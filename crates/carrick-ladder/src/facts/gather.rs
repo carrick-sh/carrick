@@ -49,6 +49,10 @@ pub fn names(ladder: &Path, kind: Kind) -> io::Result<Vec<String>> {
     };
     for file in files {
         let file = file?.file_name().to_string_lossy().into_owned();
+        // An editor keeps one of its own beside each file that is open.
+        if file.starts_with('.') {
+            continue;
+        }
         match file.strip_suffix(".rs").filter(|name| is_a_name(name)) {
             Some(name) => names.push(name.to_owned()),
             None => wrong.push(format!(
@@ -98,13 +102,8 @@ fn wrong_with(ladder: &Path, kind: Kind, names: &[String]) -> io::Result<Vec<Str
                     ));
                 }
             }
-            Kind::Calls => {
-                let call = format!("Call::{}", variant(name));
-                let mut words = text.split(|c: char| !c.is_alphanumeric() && c != ':');
-                if !words.any(|word| word == call) {
-                    wrong.push(format!("{file} should be about `{call}`"))
-                }
-            }
+            // The compiler knows them all.
+            Kind::Calls => {}
         }
     }
     Ok(wrong)
@@ -145,30 +144,39 @@ pub fn gather(ladder: &Path, kind: Kind) -> io::Result<String> {
         let asked = match kind {
             Kind::Programs => vec![
                 (
-                    format!("is_about({its}, {name:?})"),
+                    format!("check::is_about({its}, {name:?})"),
                     format!("{file} is about another program than {name}"),
                 ),
                 (
-                    format!("has_its_cases({its})"),
+                    format!("check::has_its_cases({its})"),
                     format!(
                         "{file} has a case that runs another program, or whose name isn't {name} or {name}-SOMETHING, or is there twice"
                     ),
                 ),
                 (
-                    format!("says_why({its})"),
+                    format!("check::says_why({its})"),
                     format!("{file} has a fact with an empty reason"),
                 ),
             ],
-            Kind::Calls => vec![(
-                format!("call_says_why({its})"),
-                format!("{file} has an empty reason"),
-            )],
+            Kind::Calls => {
+                let call = format!("Call::{}", variant(name));
+                vec![
+                    (
+                        format!("matches!({its}.call, crate::facts::{call})"),
+                        format!("{file} should be about `{call}`"),
+                    ),
+                    (
+                        format!("check::call_says_why({its})"),
+                        format!("{file} has an empty reason"),
+                    ),
+                ]
+            }
         };
         for (is_right, why) in asked {
             if wrong!(NobodyAsksWhy) && is_right.contains("says_why") {
                 continue;
             }
-            out += &format!("const _: () = assert!(check::{is_right}, {why:?});\n");
+            out += &format!("const _: () = assert!({is_right}, {why:?});\n");
         }
     }
     Ok(out)

@@ -1,6 +1,7 @@
 //! What we know of each program and each call is in a file of its own: `src/facts.rs`. The compiler looks at each of them. Here is
 //! what it can't see.
 use carrick_ladder::{
+    early::SLICES,
     facts::{
         self, Call, Case, Due, Facts, NotYetHeard, Program, Slice, Until, Works, check,
         gather::{self, Kind},
@@ -69,6 +70,43 @@ fn every_program_has_a_file_or_a_name() {
         let nobodys: Vec<_> = there.difference(&known).collect();
         assert_eq!(nobodys, [""; 0], "write their programs/facts/NAME.rs");
     }
+}
+
+/// The cases that nobody runs, and whose record nobody misses.
+fn on_no_list<'a>(all: impl Iterator<Item = &'a Facts>) -> Vec<&'a str> {
+    let mut listed: Vec<Case> = Vec::new();
+    for arch in programs::TargetArch::ALL {
+        listed.extend(programs::recorded(arch));
+        // `limits` too: its record depends on the CPU, so x86-64 has none.
+        listed.extend(programs::asked_of_linux(arch));
+        listed.extend(SLICES.iter().flat_map(|early| early.cases(arch)));
+    }
+    let lonely = all.filter(|facts| !listed.contains(&facts.case));
+    lonely.map(|facts| facts.case.name).collect()
+}
+/// Each list takes some of the cases, by what their facts say. One that no list takes would look done, and never run.
+#[test]
+fn every_case_is_on_a_list() {
+    assert_eq!(
+        on_no_list(facts::cases()),
+        [""; 0],
+        "nobody runs these. A slice with its first cases goes into `early::SLICES`, and a program of slice 1 has only its plain case"
+    );
+    let new = |name, program| Case {
+        name,
+        args: &["new"],
+        ..Case::plain(program)
+    };
+    let no_such_slice = Facts {
+        due: Due::With(Slice(6)),
+        ..Facts::of(new("epoll-new", "epoll"))
+    };
+    let second_of_slice_1 = Facts::of(new("hello-new", "hello"));
+    let known = Facts::of(Case::plain("hello"));
+    assert_eq!(
+        on_no_list([&no_such_slice, &known, &second_of_slice_1].into_iter()),
+        ["epoll-new", "hello-new"]
+    );
 }
 
 /// It's fine to have none if somebody else runs it.
@@ -140,14 +178,8 @@ fn a_wrong_file_stops_the_build() {
         ),
         (
             "calls/kill.rs",
-            CALL,
-            "calls/kill.rs should be about `Call::Kill`",
-        ),
-        // `tkill` isn't `kill`, and `Call::Killed` isn't either.
-        (
-            "calls/kill.rs",
-            "pub const CALL: Works = Works::wants_none(Call::Killed);\n",
-            "calls/kill.rs should be about `Call::Kill`",
+            PROGRAM,
+            "calls/kill.rs needs one `pub const CALL: Works =…`, and has 0",
         ),
     ] {
         let wrong = write(&folder, file, text);
@@ -155,7 +187,10 @@ fn a_wrong_file_stops_the_build() {
         assert_eq!(said, says);
         fs::remove_file(wrong).expect("our own file");
     }
-    both(&folder).expect("nothing is wrong any more");
+    // An editor has this beside a file that is open. It's no mistake.
+    write(&folder, "calls/.kill.rs.swp", "");
+    let still = both(&folder).expect("nothing is wrong any more");
+    assert!(still == good, "{still:?}");
 }
 
 /// What the compiler then asks, in the file that the build script writes: nobody has to remember that.
@@ -166,8 +201,13 @@ fn the_compiler_looks_at_every_file() {
         let asks = format!("const _: () = assert!(check::{asks}(&of_hello::PROGRAM");
         assert!(programs.contains(&asks), "nobody asks: {asks}");
     }
-    let asks = "const _: () = assert!(check::call_says_why(&of_rt_sigaction::CALL";
-    assert!(calls.contains(asks), "nobody asks: {asks}");
+    for asks in [
+        "check::call_says_why(&of_rt_sigaction::CALL)",
+        "matches!(&of_rt_sigaction::CALL.call, crate::facts::Call::RtSigaction)",
+    ] {
+        let asks = format!("const _: () = assert!({asks}, ");
+        assert!(calls.contains(&asks), "nobody asks: {asks}");
+    }
 }
 
 /// The questions themselves. The compiler asks them of every file, so none of ours can show that they notice anything.

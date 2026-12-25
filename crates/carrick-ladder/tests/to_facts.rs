@@ -125,6 +125,11 @@ fn whatever_it_doesnt_know_stops_it() {
             "slice 3 has programs that aren't ready",
         ),
         (
+            "    slice: 3,",
+            "    slice: 3,\n    image: Image::Small,",
+            "slice 3 has a field `image`, and no file has a place for that",
+        ),
+        (
             "Case::plain(\"accessx\"),",
             "Case::plain(\"accessx\"), Case::plain(\"kill\"),",
             "kill is on two lists of cases",

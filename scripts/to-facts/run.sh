@@ -12,12 +12,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
 ladder=crates/carrick-ladder
 room=$(mktemp -d)
-trap 'rm -rf "$room"; git worktree prune' EXIT
+# Only our own worktrees go. Somebody else's may have a folder that is away for now.
+trap 'for tree in old new; do git worktree remove --force "$room/$tree" 2>/dev/null || true; done; rm -rf "$room"' EXIT
 
 # The tool, for a tree that has nothing to lose.
 build() {
     if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
         echo "run.sh: commit first. This changes the tree" >&2
+        exit 1
+    fi
+    if [ -n "$(git status --porcelain -- "$ladder/programs/facts" "$ladder/calls")" ]; then
+        echo "run.sh: this would write over files that git doesn't know, in $ladder/programs/facts or $ladder/calls" >&2
         exit 1
     fi
     rustc --edition 2024 -O -o "$room/to-facts" "$here/to-facts.rs"
@@ -55,11 +60,22 @@ print() {
     fi
     (
         cd "$room/$2"
-        CARRICK_LISTS="$room/$2.txt" cargo test --locked -q -p carrick-ladder --test stumble -- --exact what_the_lists_say
+        # Not where the environment says: there one tree could get the program of the other.
+        CARRICK_LISTS="$room/$2.txt" cargo test --locked -q --target-dir target -p carrick-ladder --test stumble -- \
+            --exact what_the_lists_say
     ) >"$room/$2.log" 2>&1 || {
         cat "$room/$2.log" >&2
         exit 1
     }
+    # It says first which tree it was built from.
+    case $(head -n 1 "$room/$2.txt") in
+    "FROM "*"/$2/$ladder") ;;
+    *)
+        echo "run.sh: cargo ran the program of another tree: $(head -n 1 "$room/$2.txt")" >&2
+        exit 1
+        ;;
+    esac
+    tail -n +2 "$room/$2.txt" >"$room/$2.lists"
 }
 
 case ${1-} in
@@ -101,11 +117,11 @@ same)
     its=$!
     print "$new" new
     wait "$its"
-    if ! diff "$room/old.txt" "$room/new.txt"; then
+    if ! diff "$room/old.lists" "$room/new.lists"; then
         echo "run.sh: they aren't the same" >&2
         exit 1
     fi
-    echo "the same in both: $(wc -l <"$room/old.txt") lines"
+    echo "the same in both: $(wc -l <"$room/old.lists") lines"
     ;;
 *)
     sed -n 's/^# \{0,1\}//p' "$0" >&2

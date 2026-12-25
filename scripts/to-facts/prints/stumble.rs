@@ -32,6 +32,7 @@ fn what_the_lists_say() {
         ))
     }
     out.sort();
+    out.insert(0, format!("FROM {}", env!("CARGO_MANIFEST_DIR")));
     std::fs::write(
         std::env::var("CARRICK_LISTS").expect("where to"),
         out.join("\n") + "\n",

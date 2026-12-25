@@ -78,7 +78,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
 impl Early {
     /// What the [facts] say of this slice.
     pub fn from_the_facts(slice: u8) -> Early {
-        let is_its = |facts: &&Facts| facts.due.slice() == Some(facts::Slice(slice));
+        let forgotten = slice == 5 && wrong!(ASliceHasNoList);
+        let is_its = |facts: &&Facts| facts.due.slice() == Some(facts::Slice(slice)) && !forgotten;
         let has_one = |program: &&Program| program.cases.iter().any(|facts| is_its(&facts));
         let programs = facts::programs().filter(has_one);
         let later = |facts: &Facts| match facts.due {

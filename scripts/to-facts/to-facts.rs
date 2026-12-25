@@ -564,6 +564,12 @@ impl All {
                     Ok((name.to_owned(), format!(" = {}", value.trim())))
                 })
                 .collect::<Result<_>>()?;
+            let known = ["slice", "programs", "cases", "not_ready", "later"];
+            if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
+                return Err(format!(
+                    "slice {slice} has a field `{name}`, and no file has a place for that"
+                ));
+            }
             let field = |name: &str| {
                 let its = fields.get(name);
                 its.ok_or_else(|| format!("slice {slice} has no {name}"))

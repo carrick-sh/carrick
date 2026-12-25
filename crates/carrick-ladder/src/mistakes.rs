@@ -188,6 +188,8 @@ carrick_wire::mistakes! {
     AWrongFileIsBuilt => ["carrick-ladder a_wrong_file_stops_the_build" says "stops the build"];
     /// An exception without a reason is as good as any other.
     NobodyAsksWhy => ["carrick-ladder the_compiler_looks_at_every_file" says "nobody asks: const _: () = assert!(check::says_why"];
+    /// A case says which slice it's for, and that slice has no list.
+    ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.

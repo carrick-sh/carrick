@@ -7,7 +7,7 @@
 //! **To add a program from the manual pages:**
 //! 1. Write `programs/NAME.rs`, on top of `programs/shared.rs`. It has a line for each question, with what came back.
 //! 2. Write `programs/facts/NAME.rs`, with a [`Facts`] for each way to run it. One without anything special is
-//!    `Facts::of(Case::plain("NAME"))`. If its slice hasn't begun, it says so in [`Facts::due`].
+//!    `Facts::of(Case::plain("NAME"))`. If its slice hasn't begun, it says so in [`Facts::due`], and `early::SLICES` has that slice.
 //! 3. Build it for both CPUs, as [`build`] does. The test `the_programs_are_built_from_their_source`
 //!    says if the committed files are others.
 //! 4. The test `native_linux_agrees_with_the_record` prints a missing record. On x86-64 it runs here, and for arm64 CI's log has
@@ -150,7 +150,8 @@ impl Facts {
 pub enum Due {
     Now,
     With(Slice),
-    /// It is this slice's, and does so already, though the slice isn't done.
+    /// It is this slice's, and does so already, though the slice isn't done. **No test holds it to that yet.** The one that does comes
+    /// with the first case that needs this.
     AlreadyIn(Slice),
     /// It is this slice's, and asks for something that the slice doesn't bring.
     Later {
