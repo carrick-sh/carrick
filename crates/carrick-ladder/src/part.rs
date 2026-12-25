@@ -70,6 +70,7 @@ impl Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crash;
     use std::{collections::BTreeSet, fs};
 
     #[test]
@@ -197,7 +198,14 @@ mod tests {
     fn somebody_asks_linux() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let ours = fs::read_to_string(format!("{root}/.github/workflows/checks.yml"));
-        assert_eq!(nobody_asks(&ours.expect("our workflow")), [""; 0]);
+        let ours = ours.expect("our workflow");
+        assert_eq!(nobody_asks(&ours), [""; 0]);
+        let jobs = jobs(&ours);
+        for name in crash::JOBS {
+            let its = jobs.iter().find(|(job, _)| *job == name);
+            let (_, its) = its.unwrap_or_else(|| panic!("there is no job `{name}`"));
+            assert_eq!(crash::job_lacks(name, its), None);
+        }
 
         let good = format!(
             "\

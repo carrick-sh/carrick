@@ -15,5 +15,15 @@
   "stdout": "the parent's heap 4096\nthe child's 4096\n  now: p\n  it grows 12288\nthe parent's again 4096\n  now: p-\n",
   "stderr_bytes": 2,
   "stderr_sha256": "d53315bea08cec50d2591fcaf3b32dc5d289cdc6c16b7e8bed8c8e3f7ceaa34e",
-  "stderr": "pp"
+  "stderr": "pp",
+  "refused": {
+    "by_sha256": "bbf3eb4502d3dc4cbbbb3b95227792c8f8478c96ad5b78bb9a72d1bf6eefd97f",
+    "noticed": [
+      1,
+      12,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
 }

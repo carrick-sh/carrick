@@ -1,8 +1,8 @@
 {
   "program": "inherits",
   "arch": "x86_64",
-  "program_sha256": "927ba679f18ae36699e2caa674ce9d6e39e333b8901e3738442377e80e9ba005",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "98fd9cf1d1bd4c042f92c95a5e387ad89b1cd20adb91f277a13778aed17f5762",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 0
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "9850f23200a6b4efcacf984c6eee7953e2ae9ba6021e41d6d74f8387f2ef2bb5",
     "noticed": [
       1,
       56,
