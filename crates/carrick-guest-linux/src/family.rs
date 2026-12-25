@@ -205,6 +205,8 @@ impl Means {
 pub(crate) enum Stays {
     /// It's neither the caller nor a child of its: ESRCH.
     NotMine,
+    /// It's a child that runs another program by now: EACCES.
+    IsAnother,
     /// EPERM
     NotAllowed,
 }
@@ -732,20 +734,22 @@ impl<S: Sys> Member<S> {
     /// setpgid(2). A process moves itself or a child, also one that has ended. Both are in one session, and so is the group. That is
     /// there already, or it's the one that has the number of whoever moves. Whoever leads a session never leaves its group.
     ///
-    /// Two rules that the page doesn't have, from Linux 6.12 (x86-64): whoever is no child is ESRCH even if the group is bad too,
-    /// and a leader hears EPERM even if it wouldn't move at all.
+    /// Its parent can't move it any more once it has become another program, also if that was before it got this parent. It can
+    /// still move itself.
     ///
-    /// F5: a child that has done an `execve` is EACCES, after the look at its session and before the one at the group.
+    /// The page doesn't have these three, and Linux does (6.12, x86-64): whoever is no child is ESRCH even if the group is bad too. A
+    /// leader hears EPERM even if it wouldn't move at all. And of two mistakes that a child makes, its session comes first, then
+    /// that it is another program, and then the group.
     pub(crate) fn moves(&self, at: &mut At<'_, Top>, to: ToGroup) -> Result<(), Stays> {
         let who = to.who.map_or(Some(self.pid), process_of);
         let who = who.ok_or(Stays::NotMine)?;
         self.family.known.with(at, |known, at| {
-            let child =
-                |all: &mut Children<S>, _: &mut At<'_, _>| all.one(who, Sees::All).is_some();
-            let is_child = self.children.with(at, child);
+            let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.one(who, Sees::All).copied();
+            let child = self.children.with(at, child);
             let parent = if who == self.pid {
                 known.stands_with(who).map(|parent| parent.pid)
-            } else if is_child || wrong!(AnybodyMovesAnybody) && known.belongs(who).is_some() {
+            } else if child.is_some() || wrong!(AnybodyMovesAnybody) && known.belongs(who).is_some()
+            {
                 Some(self.pid)
             } else {
                 return Err(Stays::NotMine);
@@ -759,11 +763,46 @@ impl<S: Sys> Member<S> {
             let is_there = group.maker() == who
                 || there == Some(mine.session)
                 || there.is_some() && wrong!(AGroupOfAnySessionWillDo);
-            if !one_session || leads || !is_there {
+            let is_another = who != self.pid
+                && child.is_some_and(|child| child.is_another)
+                && !wrong!(AnotherProgramIsMoved);
+            if is_another && wrong!(TheProgramBeforeItsSession) {
+                return Err(Stays::IsAnother);
+            }
+            if !one_session || !is_there && wrong!(TheGroupBeforeTheProgram) {
+                return Err(Stays::NotAllowed);
+            }
+            if is_another {
+                return Err(Stays::IsAnother);
+            }
+            if leads || !is_there {
                 return Err(Stays::NotAllowed);
             }
             known.moves(at, who, parent, Belongs { group, ..its });
             Ok(())
+        })
+    }
+    /// It runs another program from now on: execve(2). So its parent can't move it to another group any more: setpgid(2). And when
+    /// it ends, its parent gets SIGCHLD, whatever that one has asked for. A plain wait sees it from now on, and one with
+    /// `__WCLONE` doesn't. Whoever sleeps in a wait looks again only once it ends.
+    ///
+    /// The children that it has already send it SIGCHLD too from now on, whatever the old program asked for, and leave nothing if that
+    /// one is ignored. No manual says so, but Linux does it (6.12, x86-64). Its waits see them as before.
+    pub(crate) fn begins_again(&self, at: &mut At<'_, Top>) {
+        #[cfg(carrick_planted)]
+        if wrong!(AnExecTellsItsOldParent) {
+            let known = &self.family.known;
+            let parent = known.with(at, |known, _| known.stands_with(self.pid).cloned());
+            if let Some(parent) = parent {
+                (parent.children).with(at, |all, _| all.is_another(self.pid))
+            }
+            return;
+        }
+        self.family.known.with(at, |known, at| {
+            if let Some(parent) = known.stands_with(self.pid) {
+                (parent.children).with(at, |all, _| all.is_another(self.pid))
+            }
+            (self.children).with(at, |all, _| all.their_parent_is_another())
         })
     }
     /// setsid(2): a session of its own, and a group of its own in it. Not if there is a group with its number, also if it has left
@@ -1003,6 +1042,8 @@ struct Children<S: Sys> {
     row: Map<Stand, Pid, S>,
     /// Whose turn is next.
     next: Turn,
+    /// Whoever came before this turn came before this parent last became another program.
+    since: Turn,
     /// Another parent is just leaving it these. Until it has left, they are here for nobody.
     coming: Option<Coming>,
     /// Only while it is told, in one hold of the gate: this one has ended. Whoever sleeps in a wait for it looks again.
@@ -1063,6 +1104,8 @@ struct Child {
     at_first: Option<Signal>,
     /// The same as in [`Belongs`]. A wait looks only at what is in its own gate, so it's here too.
     group: Group,
+    /// It has become another program since its fork.
+    is_another: bool,
 }
 #[derive(Clone, Copy)]
 enum Life {
@@ -1112,7 +1155,10 @@ impl Child {
         }
     }
     /// An orphan is an ordinary child of its new parent, whatever its first one asked for (#4694).
-    fn of_another(self) -> Child {
+    fn of_another(mut self) -> Child {
+        if wrong!(AnOrphanIsTheOldProgram) {
+            self.is_another = false
+        }
         if wrong!(AnOrphanKeepsItsSignal) {
             return self;
         }
@@ -1156,6 +1202,7 @@ impl<S: Sys> Children<S> {
             all: Map::new(),
             row: Map::new(),
             next: Turn::FIRST,
+            since: Turn::FIRST,
             coming: None,
             ended: None,
             came_in: None,
@@ -1216,6 +1263,7 @@ impl<S: Sys> Children<S> {
         let child = Child {
             turn,
             at_its_end,
+            is_another: child.is_another && !wrong!(WhoGoesBackIsTheOldProgram),
             ..child
         };
         Some((place, child))
@@ -1260,6 +1308,7 @@ impl<S: Sys> Children<S> {
             at_its_end,
             at_first: at_its_end,
             group,
+            is_another: false,
         };
         self.puts(place, pid, child)
     }
@@ -1289,6 +1338,33 @@ impl<S: Sys> Children<S> {
         }
         self.puts(place, pid, child)
     }
+    /// It keeps its turn.
+    fn is_another(&mut self, pid: Pid) {
+        const NOT_ITS: &str = "a child becomes another program that isn't its parent's";
+        let (place, mut child) = must(self.loses(pid), NOT_ITS);
+        child.is_another = true;
+        if !wrong!(AnotherProgramSendsTheSame) {
+            child.at_its_end = Some(Signal::SIGCHLD)
+        }
+        if !wrong!(TheOldProgramGoesBack) {
+            // Its parent may be just leaving, and then it goes back there when it ends.
+            child.at_first = child.at_its_end
+        }
+        self.puts(place, pid, child)
+    }
+    /// They keep their places in the row, so nobody has to look at each of them.
+    fn their_parent_is_another(&mut self) {
+        if wrong!(APlainWaitSeesTheOldOnes) {
+            let mut next = Pid::new(1);
+            while let Some((&pid, _)) = next.and_then(|next| self.all.starting_at(&next)) {
+                let (place, mut child) = must(self.loses(pid), NOT_IN_THE_ROW);
+                child.at_its_end = Some(Signal::SIGCHLD);
+                self.puts(place, pid, child);
+                next = pid.get().checked_add(1).and_then(Pid::new)
+            }
+        }
+        self.since = self.next
+    }
     fn loses(&mut self, pid: Pid) -> Option<(Place<S>, Child)> {
         let (number, child) = self.all.take(&pid)?;
         let stands = (child.stands()).map(|stand| {
@@ -1312,7 +1388,16 @@ impl<S: Sys> Children<S> {
     }
     /// The signal that this one sends when it ends.
     fn at_its_end(&self, pid: Pid) -> Option<Signal> {
-        self.all.get(&pid)?.at_its_end
+        self.sent_by(self.all.get(&pid)?)
+    }
+    /// SIGCHLD if this parent has become another program since the child came: see [`begins_again`](Member::begins_again).
+    fn sent_by(&self, child: &Child) -> Option<Signal> {
+        let is_older = child.turn < self.since || wrong!(EveryChildIsAnOldOne);
+        if is_older && !wrong!(TheOldOnesSendTheSame) {
+            Some(Signal::SIGCHLD)
+        } else {
+            child.at_its_end
+        }
     }
     /// Says whether it stays, for somebody to wait for. If this parent ignores its children, there never was a status. Whoever
     /// sleeps in a wait for it looks again now: see [`ended`](Children::ended).
@@ -1329,7 +1414,12 @@ impl<S: Sys> Children<S> {
             group: child.group,
         };
         self.ended = Some(ended);
-        let counts = child.sort() == Sort::Ordinary || wrong!(AnySignalIsIgnored);
+        let sent = if wrong!(TheOldOnesArentIgnored) {
+            child.at_its_end
+        } else {
+            self.sent_by(&child)
+        };
+        let counts = sent == Some(Signal::SIGCHLD) || wrong!(AnySignalIsIgnored);
         if remains == Remains::Nothing && counts && !wrong!(IgnoredChildStays) {
             if wrong!(AnIgnoredEndIsUnheard) {
                 self.ended = None

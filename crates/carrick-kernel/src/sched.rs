@@ -703,6 +703,15 @@ impl Left {
     }
 }
 
+/// For a mistake that only more than one CPU may show: there, the running thread is queued and taken out again so many times.
+#[cfg(carrick_planted)]
+pub(crate) fn turns_for_nothing<A: Arch>(at: &mut At<'_, Top>, turns: u32) {
+    let desk = Desk::<A>::here();
+    let cpus = desk.queue.with(at, |queue, _| queue.all.count_ones());
+    if cpus > 1 {
+        (0..turns).for_each(|_| <Real<A> as Platform>::others_run(at))
+    }
+}
 /// If others wait for a CPU, the running thread goes behind them. It's on its way back to its program, or has nothing
 /// that others wait for (see [`Cx::give_way`](crate::Cx::give_way)). So whoever waits for something in the kernel
 /// never waits for a program too.

@@ -59,6 +59,13 @@ fn entry_in<'t, S: Sys>(table: Frame, va: UserVa, Above(level): Above) -> &'t At
     let n = index(va.get() / each_has) % ENTRIES;
     must(entries::<S>(table).get(n), "a table has that many entries")
 }
+/// The entries for the pages of a turn, in the table that has them all.
+fn entries_in<'t, S: Sys>(table: Frame, turn: VaRange) -> &'t [AtomicU64] {
+    let first = index(turn.start.get() / PAGE as u64) % ENTRIES;
+    let behind = entries::<S>(table).get(first..);
+    let entries = behind.and_then(|entries| entries.get(..turn.pages.0));
+    must(entries, "PAGE: a turn goes on in another table")
+}
 /// An entry of a table that names other tables. Nobody can write a page into it, and nobody can pass over one that is there: this
 /// is the only way to read such an entry, and it stops.
 #[derive(Clone, Copy)]
@@ -94,8 +101,8 @@ impl<S: Sys> Tables<S> {
             unpublished: false,
         }
     }
-    /// The entry for the page at `va`. A table that is missing on the way comes from `spare`.
-    fn entry(&self, va: UserVa, mut spare: Option<&mut Spare<S>>) -> Result<&AtomicU64, Missing> {
+    /// The last table on the way to `va`. One that is missing on the way comes from `spare`.
+    fn last_table(&self, va: UserVa, mut spare: Option<&mut Spare<S>>) -> Result<Frame, Missing> {
         let mut table = self.first.frame();
         for level in Above::TABLES {
             let entry = NamesTable(entry_in::<S>(table, va, level));
@@ -114,7 +121,7 @@ impl<S: Sys> Tables<S> {
                 }
             };
         }
-        Ok(entry_in::<S>(table, va, Above::PAGES))
+        Ok(table)
     }
     /// The table of that level on the way to `va`, if it has come so far down.
     fn table_at(&self, va: UserVa, level: Above) -> Option<Frame> {
@@ -165,10 +172,7 @@ impl<S: Sys> Tables<S> {
     /// page: a fork does this for all that its program has.
     fn entries_of(&self, turn: VaRange) -> Option<&[AtomicU64]> {
         let table = self.table_at(turn.start, Above::PAGES)?;
-        let first = index(turn.start.get() / PAGE as u64) % ENTRIES;
-        let behind = entries::<S>(table).get(first..);
-        let entries = behind.and_then(|entries| entries.get(..turn.pages.0));
-        Some(must(entries, "PAGE: a turn goes on in another table"))
+        Some(entries_in::<S>(table, turn))
     }
     /// What a program may do at each page of a turn as things are. `None` for one that has no entry.
     pub(crate) fn look_at(&self, turn: VaRange) -> impl Iterator<Item = Option<Rights>> {
@@ -182,39 +186,59 @@ impl<S: Sys> Tables<S> {
     }
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
-        let entry = self.entry(va, None)?.load(Relaxed);
+        let table = self.last_table(va, None)?;
+        let entry = entry_in::<S>(table, va, Above::PAGES).load(Relaxed);
         Ok(match Pte::<S>::decode(entry) {
             Entry::Page(_, rights) => Some(rights),
             Entry::Absent | Entry::Table(_) => None,
         })
     }
-    /// Absent to present, for a turn of one page. Never from one page to another.
+    /// Absent to present, for each page of the turn that is there. Never from one page to another. `old` says whether some may
+    /// have an entry already.
     ///
-    /// Without `spare`, a page that has no table yet stays without an entry, and its first touch makes both. A page
+    /// Without `spare`, pages that have no table yet stay without an entry, and the first touch makes both. A page
     /// may be there without a table, because a new child has none. So nobody can count on a table but those who have
     /// brought them.
-    pub(crate) fn fill(&mut self, mut page: Turn<'_, S>, to: Rights, spare: Option<&mut Spare<S>>) {
-        let slot = page.slots.first();
-        let slot = must(slot, "a turn has a page");
-        let rights = if wrong!(ShowOpensSharedPages) {
-            to
-        } else {
-            page.rights_now(to, slot)
-        };
-        let frame = must(slot.frame(), "PAGE: an entry for a page that isn't there");
-        let entry = match self.entry(page.range.start, spare) {
-            Ok(entry) => entry,
+    pub(crate) fn fill(
+        &mut self,
+        mut turn: Turn<'_, S>,
+        to: Rights,
+        old: Old,
+        spare: Option<&mut Spare<S>>,
+    ) {
+        let table = match self.last_table(turn.range.start, spare) {
+            Ok(table) => table,
             Err(_) if wrong!(AMappingHasItsTables) => stop("every table was made"),
             Err(_) => return,
         };
-        let old = Pte::<S>::decode(entry.load(Relaxed));
-        check(
-            old == Entry::Absent,
-            "PAGE: an entry goes from one page to another",
-        );
-        page.notes(rights);
-        entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
-        self.unpublished = true;
+        let slots = turn.slots;
+        let [opens, forgets] = match old {
+            Old::Stays => [
+                wrong!(ABroughtPageMayBeWritten),
+                wrong!(ABroughtEntryIsForgotten),
+            ],
+            Old::Gone => [wrong!(ShowOpensSharedPages), false],
+        };
+        for (page, entry) in slots.iter().zip(entries_in::<S>(table, turn.range)) {
+            let Some(frame) = page.frame() else { continue };
+            match (Pte::<S>::decode(entry.load(Relaxed)), old) {
+                (Entry::Absent, _) => {}
+                (Entry::Page(its, _), Old::Stays) if its == frame => {
+                    if !wrong!(AReadWritesEachEntry) {
+                        continue;
+                    }
+                }
+                (Entry::Page(..) | Entry::Table(_), _) => {
+                    stop("PAGE: an entry goes from one page to another")
+                }
+            }
+            let rights = if opens { to } else { turn.rights_now(to, page) };
+            if !forgets {
+                turn.notes(rights)
+            }
+            entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release)
+        }
+        self.unpublished = true
     }
     /// Before the lock opens after [`fill`](Tables::fill).
     pub(crate) fn publish(&mut self) {
@@ -268,6 +292,14 @@ impl<S: Sys> Tables<S> {
             }
         }
     }
+}
+/// What [`fill`](Tables::fill) may find where it wants to write an entry.
+#[derive(Clone, Copy)]
+pub(crate) enum Old {
+    /// Nothing. Whoever calls it has seen to that.
+    Gone,
+    /// The entry of the same page. It stays as it is.
+    Stays,
 }
 /// What the entry of a page becomes.
 #[derive(Clone, Copy)]
@@ -404,6 +436,10 @@ impl<'s, S: Sys> Shootdown<'s, S> {
                 VaRange { start, pages }
             }
         })
+    }
+    /// Whether an entry has changed since the last flush.
+    pub(crate) fn has_changes(&self) -> bool {
+        self.range.is_some()
     }
     /// Flushes, waits for every CPU, and gives back the pages. After that it's empty, and can be used again.
     /// Nobody waits for a flush while holding a spinlock.

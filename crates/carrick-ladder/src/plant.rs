@@ -1071,10 +1071,18 @@ pub const PARTS: usize = 2;
 pub fn part(asked: &str) -> Option<usize> {
     (0..PARTS).find(|part| asked == format!("{}/{PARTS}", part + 1))
 }
-/// Whether that part tries the mistake at this place of the list. Neighbours take about as long as each other, so they go to
-/// different parts.
-pub fn is_in(part: usize, place: usize) -> bool {
-    place % PARTS == part && !(wrong!(APartLosesOne) && place == PARTS)
+/// What that part tries of this list, or all of it if nobody asks for a part. Mistakes with the same first test stay together: each
+/// part runs that test with nothing planted before anything else, and some take most of a minute.
+pub fn share(all: Vec<Planted>, part: Option<usize>) -> Vec<Planted> {
+    let Some(part) = part else { return all };
+    let mut places = BTreeMap::new();
+    let is_ours = |mistake: &Planted| {
+        let next = places.len();
+        let first = mistake.tests.first().map(|witness| witness.test);
+        let place = *places.entry(first).or_insert(next);
+        place % PARTS == part && !(wrong!(APartLosesOne) && place == PARTS)
+    };
+    all.into_iter().filter(is_ours).collect()
 }
 
 /// What `scripts/mistakes.sh` tries only when it's told to, by that name.

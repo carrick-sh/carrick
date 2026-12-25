@@ -1,5 +1,9 @@
 //! What can go wrong in `fork.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
+    /// so these are the fewest that always show.
+    AForkTakesFiveMore => ["carrick-ladder a_fork_costs_exactly_this"
+        says "in the machine's whole life, and 1004 are the most"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
