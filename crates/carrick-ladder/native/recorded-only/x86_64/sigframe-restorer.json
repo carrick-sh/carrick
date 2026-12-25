@@ -1,0 +1,37 @@
+{
+  "program": "sigframe",
+  "arch": "x86_64",
+  "program_sha256": "038a5fb671dea2ce1ac50f4cdb50a9e5fd6e5b62ded780cd3b7e4726a4a8cfda",
+  "args": [
+    "restorer"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 50,
+  "stdout_sha256": "2a176ca2feab06056579691cd1ead567b3e0774ce3ecfd56ef941c604d2c6988",
+  "stdout": "a handler without SA_RESTORER\n    it ends with 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9bd2fcc3dbeb06d242ed0f154256539e0a3023fe58ec92c8d28adda6b1aa52aa",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      157
+    ],
+    "unnoticed": []
+  }
+}

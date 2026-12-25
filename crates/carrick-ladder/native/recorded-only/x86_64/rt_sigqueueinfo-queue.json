@@ -1,11 +1,11 @@
 {
   "program": "rt_sigqueueinfo",
   "arch": "x86_64",
-  "program_sha256": "f45c773b2c0d99683c55865339a75dc12e58472e695ab4b252034a3bb0a7c9e1",
+  "program_sha256": "20989b5dd37b44bbaf5773151541655fbd4006c90780b17310ee81b597fd4480",
   "args": [
     "queue"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "fa0d39d5c6501380b7a44563b444c6cdbfb8e1a0e80cc7aec664d6af73d4213c",
+    "by_sha256": "b74b9564d506d499d74329a8fecec31b49d7e4a90168b22b19528c72534024c4",
     "noticed": [
       1,
       13,

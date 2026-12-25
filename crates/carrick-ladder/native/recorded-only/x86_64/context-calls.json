@@ -1,0 +1,43 @@
+{
+  "program": "context",
+  "arch": "x86_64",
+  "program_sha256": "e6c0d2f7f93cfae34b859eed98a9ae7704fa742e9c2cc7d85dd3dac23d07afcb",
+  "args": [
+    "calls"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 515,
+  "stdout_sha256": "d8a4bf7d98871aaa5b2af0808d665658754605926aa4122303e1de0bf37e3068",
+  "stdout": "a program sends itself a signal\n    the program counter is behind it, and the answer is 0\n    the handler has put 77 there, and the call says 77\nit waits in read\n    the program counter is behind it, and the answer is -4\n    the call says 77\nthe same with SA_RESTART\n    the program counter is before it\n      the number of the call is there 1\n      its first argument too 1\n    the call says 77\nit waits in nanosleep, with SA_RESTART\n    the program counter is behind it, and the answer is -4\n    the call says 77\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "76e6b306c3d5bcea7968d852fa55acac574a8411d560ee9bddff8ad5e2d03519",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      35,
+      39,
+      56,
+      61,
+      62,
+      157,
+      186,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}

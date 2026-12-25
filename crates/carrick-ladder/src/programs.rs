@@ -355,6 +355,7 @@ pub const MANUALS: &[Spec] = &[
     linux("new_code"),
     linux("no_new_privs"),
     linux("prctl"),
+    linux("poll"),
     linux("prlimit64"),
     linux("reads_input"),
     linux("robust_list"),
@@ -979,6 +980,12 @@ const SLICE_2: &[Case] = &[
         name: "prctl-memory",
         args: &["memory"],
         ..Case::plain("prctl")
+    },
+    Case::plain("poll"),
+    Case {
+        name: "poll-old",
+        args: &["old"],
+        ..Case::plain("poll")
     },
     Case::plain("prlimit64"),
     Case {

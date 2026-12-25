@@ -66,15 +66,30 @@ pub const RUN_ALREADY: &[&str] = &[
     "rlimitasdata",
 ];
 
-/// The cases to which Linux says something else on arm64 than on x86-64. Six ask for calls that only x86-64 has. In
-/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
-/// is no mistake.
+/// The cases to which Linux says something else on arm64 than on x86-64.
+///
+/// - Seven ask for calls that only x86-64 has.
+/// - `mprotect_exec` says where an instruction is, and those of the two CPUs aren't equally long.
+/// - In `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division
+///   by 0 is no mistake.
+/// - In `sigframe`, `rt_sigreturn` finds nothing, and then SIGSEGV has another code on each.
+/// - In `sigframe-restorer` a handler without `SA_RESTORER` ends the program on x86-64. On arm64 the kernel has a place that it can
+///   return to.
 pub const CPUS_DIFFER: &[&str] = &[
+    "clocks-older",
+    "clone-old",
+    "clone-old-signals",
+    "context-rights",
     "epoll-old",
+    "eventfd2-old",
     "getitimer-alarm",
+    "mprotect_exec",
+    "poll-old-waits",
     "rt_sigaction-traps",
     "rt_sigsuspend-pause",
     "select-old",
+    "sigframe",
+    "sigframe-restorer",
 ];
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
@@ -349,6 +364,11 @@ const SLICE_4: Early = Early {
         },
         Case::plain("clone"),
         Case {
+            name: "clone-old",
+            args: &["old"],
+            ..Case::plain("clone")
+        },
+        Case {
             name: "clone-parent",
             args: &["parent"],
             ..Case::plain("clone")
@@ -450,12 +470,23 @@ const SLICE_4: Early = Early {
 const SLICE_5: Early = Early {
     slice: 5,
     programs: &[
+        linux("abort"),
         linux("clock_nanosleep"),
         linux("clone"),
+        linux("context"),
+        linux("cpu_limit"),
         linux("epoll"),
+        linux("epoll_sets"),
+        linux("eventfd2"),
+        linux("fork_signals"),
         linux("futex"),
         linux("getitimer"),
         linux("kill"),
+        linux("kill_everyone"),
+        linux("mprotect_exec"),
+        linux("orphaned_group"),
+        linux("pidfd_open"),
+        linux("poll"),
         linux("rt_sigaction"),
         linux("rt_sigprocmask"),
         linux("rt_sigqueueinfo"),
@@ -463,15 +494,29 @@ const SLICE_5: Early = Early {
         linux("rt_sigtimedwait"),
         linux("select"),
         linux("sigaltstack"),
+        linux("sigframe"),
         linux("signalfd4"),
+        linux("sigpipe"),
+        linux("timerfd_create"),
         linux("tkill"),
         linux("wait4"),
     ],
     cases: &[
+        Case::plain("abort"),
+        Case {
+            name: "abort-threads",
+            args: &["threads"],
+            ..Case::plain("abort")
+        },
         Case {
             name: "clock_nanosleep-signals",
             args: &["signals"],
             ..Case::plain("clock_nanosleep")
+        },
+        Case {
+            name: "clone-old-signals",
+            args: &["old-signals"],
+            ..Case::plain("clone")
         },
         Case {
             name: "clone-pidfd",
@@ -483,7 +528,34 @@ const SLICE_5: Early = Early {
             args: &["signals"],
             ..Case::plain("clone")
         },
+        Case::plain("context"),
+        Case {
+            name: "context-calls",
+            args: &["calls"],
+            ..Case::plain("context")
+        },
+        Case {
+            name: "context-rights",
+            args: &["rights"],
+            ..Case::plain("context")
+        },
+        Case::plain("cpu_limit"),
+        Case {
+            name: "cpu_limit-keeps",
+            args: &["keeps"],
+            ..Case::plain("cpu_limit")
+        },
+        Case {
+            name: "cpu_limit-threads",
+            args: &["threads"],
+            ..Case::plain("cpu_limit")
+        },
         Case::plain("epoll"),
+        Case {
+            name: "epoll-nanoseconds",
+            args: &["nanoseconds"],
+            ..Case::plain("epoll")
+        },
         Case {
             name: "epoll-old",
             args: &["old"],
@@ -498,6 +570,34 @@ const SLICE_5: Early = Early {
             name: "epoll-wait",
             args: &["wait"],
             ..Case::plain("epoll")
+        },
+        Case::plain("epoll_sets"),
+        Case {
+            name: "epoll_sets-others",
+            args: &["others"],
+            ..Case::plain("epoll_sets")
+        },
+        Case::plain("eventfd2"),
+        Case {
+            name: "eventfd2-old",
+            args: &["old"],
+            ..Case::plain("eventfd2")
+        },
+        Case {
+            name: "eventfd2-waits",
+            args: &["waits"],
+            ..Case::plain("eventfd2")
+        },
+        Case::plain("fork_signals"),
+        Case {
+            name: "fork_signals-often",
+            args: &["often"],
+            ..Case::plain("fork_signals")
+        },
+        Case {
+            name: "fork_signals-queued",
+            args: &["queued"],
+            ..Case::plain("fork_signals")
         },
         Case {
             name: "futex-pi-signals",
@@ -539,6 +639,45 @@ const SLICE_5: Early = Early {
             name: "kill-stopped",
             args: &["stopped"],
             ..Case::plain("kill")
+        },
+        Case::plain("kill_everyone"),
+        Case {
+            name: "kill_everyone-init",
+            args: &["init"],
+            ..Case::plain("kill_everyone")
+        },
+        Case {
+            name: "kill_everyone-threads",
+            args: &["threads"],
+            ..Case::plain("kill_everyone")
+        },
+        Case::plain("mprotect_exec"),
+        Case {
+            name: "mprotect_exec-others",
+            args: &["others"],
+            ..Case::plain("mprotect_exec")
+        },
+        Case::plain("orphaned_group"),
+        Case::plain("pidfd_open"),
+        Case {
+            name: "pidfd_open-signals",
+            args: &["signals"],
+            ..Case::plain("pidfd_open")
+        },
+        Case {
+            name: "poll-old-waits",
+            args: &["old-waits"],
+            ..Case::plain("poll")
+        },
+        Case {
+            name: "poll-signals",
+            args: &["signals"],
+            ..Case::plain("poll")
+        },
+        Case {
+            name: "poll-waits",
+            args: &["waits"],
+            ..Case::plain("poll")
         },
         Case {
             name: "rt_sigaction-children",
@@ -614,6 +753,17 @@ const SLICE_5: Early = Early {
             args: &["handler"],
             ..Case::plain("sigaltstack")
         },
+        Case::plain("sigframe"),
+        Case {
+            name: "sigframe-faults",
+            args: &["faults"],
+            ..Case::plain("sigframe")
+        },
+        Case {
+            name: "sigframe-restorer",
+            args: &["restorer"],
+            ..Case::plain("sigframe")
+        },
         Case::plain("signalfd4"),
         Case {
             name: "signalfd4-others",
@@ -624,6 +774,18 @@ const SLICE_5: Early = Early {
             name: "signalfd4-read",
             args: &["read"],
             ..Case::plain("signalfd4")
+        },
+        Case::plain("sigpipe"),
+        Case {
+            name: "sigpipe-threads",
+            args: &["threads"],
+            ..Case::plain("sigpipe")
+        },
+        Case::plain("timerfd_create"),
+        Case {
+            name: "timerfd_create-expires",
+            args: &["expires"],
+            ..Case::plain("timerfd_create")
         },
         Case::plain("tkill"),
         Case {

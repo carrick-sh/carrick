@@ -1,11 +1,11 @@
 {
   "program": "getitimer",
   "arch": "x86_64",
-  "program_sha256": "dd8c00fd35e76393ae4971631ae19458e0df8d44e5bf1a10ff8b39d595b520c0",
+  "program_sha256": "498eb823ef56a14212d3c1d94ad3c1e084b557357d723214ebd35188a7b7e5a9",
   "args": [
     "alarm"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "66039ed9f9717096f915c68d73fa0426e3251b401ef2906db84ea1cf66bf5a29",
+    "by_sha256": "0e03b682be6c628bc6cd7ba668c894d810ebdcf0bb89c2a4d0b4cb8075880190",
     "noticed": [
       1,
       14,

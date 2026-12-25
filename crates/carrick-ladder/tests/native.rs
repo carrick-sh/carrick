@@ -148,7 +148,7 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Linux says the same on both CPUs, but for these four. `O_LARGEFILE` has another number on each, only arm64 looks away
+/// Linux says the same on both CPUs, but for these five. `O_LARGEFILE` has another number on each, only arm64 looks away
 /// from an address's top byte, and only x86-64 has `dup2` and `poll`. The lowest address that a program may map is 65536 on
 /// x86-64 and 32768 on arm64: `mmap_min_addr` in proc_sys_vm(5), as Debian and Ubuntu build it.
 #[test]
@@ -164,7 +164,10 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, ["maps", "mappings", "null", "descriptors"]);
+    assert_eq!(
+        differ,
+        ["maps", "mappings", "null", "descriptors", "poll-old"]
+    );
 }
 
 /// The old carrick's programs that `docs/design/linux-tests.md` gives a slice.
