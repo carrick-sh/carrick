@@ -2,7 +2,7 @@
 #![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use carrick_bare::{
-    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw, run_told,
     switch_cost::{self, SwitchCost},
 };
 #[cfg(target_os = "macos")]
@@ -179,6 +179,19 @@ fn a_stack_that_has_gone_is_named() {
         );
         assert_eq!(crash.site[4], end.out[1], "{cpus} CPUs: {end}");
     }
+}
+
+/// The boot record wants a mistake, and the kernel was built without any. If it went on, the test would pass, and look as if it didn't
+/// notice the mistake.
+#[test]
+fn a_kernel_without_mistakes_says_so() {
+    let test = "user_access_before_any_space_is_refused";
+    let end = alone(|| run_told::<Vm>(guest(), (), test, 1, |record| record.planted = 1));
+    let says = end.crashes.first().map(|crash| crash.why.as_str());
+    // A planted build's kernel has mistakes, though none with this number.
+    let wants = (!cfg!(carrick_planted))
+        .then_some("a mistake is planted, and this kernel was built without any");
+    assert_eq!(says, wants, "{end}");
 }
 
 #[test]

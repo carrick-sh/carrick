@@ -55,8 +55,12 @@ mod build {
     pub const fn planted() -> u32 {
         0
     }
-    /// Nothing can be planted in this build.
-    pub const fn plant(_: u32) {}
+    /// For a CPU layer's first lines, before any hook: what its boot record says. False if this build can't do that, and it
+    /// can't plant anything.
+    #[must_use]
+    pub fn plant(number: u32) -> bool {
+        super::without_mistakes(number)
+    }
 
     /// Is this mistake on? Goes where it would be made. Its name is in the crate's own `mistakes.rs`.
     #[macro_export]
@@ -82,15 +86,18 @@ mod build {
             static ASKED: std::sync::Once = std::sync::Once::new();
             ASKED.call_once(|| {
                 if let Ok(name) = std::env::var("CARRICK_PLANTED") {
-                    plant(super::mistake_number(&name));
+                    let _always = plant(super::mistake_number(&name));
                 }
             });
         }
         NOW.load(Relaxed)
     }
-    /// For a CPU layer's first lines, before any hook: what its boot record says.
-    pub fn plant(number: u32) {
+    /// For a CPU layer's first lines, before any hook: what its boot record says. False if this build can't do that, and it
+    /// always can.
+    #[must_use]
+    pub fn plant(number: u32) -> bool {
         NOW.store(number, Relaxed);
+        true
     }
 
     /// Is this mistake on? Goes where it would be made. Its name is in the crate's own `mistakes.rs`.
@@ -106,6 +113,22 @@ mod build {
     }
 }
 pub use build::*;
+
+/// Can a build that has no mistakes do what its boot record says? Only if that wants none. If nobody heard of it, a test would pass, and
+/// look as if it didn't notice the mistake.
+#[cfg(any(test, not(carrick_planted)))]
+fn without_mistakes(number: u32) -> bool {
+    number == 0 || crate::wrong!(NobodyHearsThatNoneIsPlanted)
+}
+#[cfg(test)]
+#[test]
+fn a_build_without_mistakes_takes_none() {
+    assert!(
+        without_mistakes(0),
+        "a kernel without mistakes doesn't start"
+    );
+    assert!(!without_mistakes(1), "nobody hears that it isn't planted");
+}
 
 /// A crate's list: what can go wrong in it, which tests notice, and what they say then.
 ///

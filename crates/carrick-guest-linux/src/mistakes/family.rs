@@ -165,7 +165,9 @@ carrick_wire::mistakes! {
         "carrick-kernel model::exits::one::an_exec_beside_the_parents_end"
             says "a child becomes another program that isn't its parent's"];
     /// A child whose parent asked for no signal becomes another program, and a plain wait still doesn't see it.
-    AnotherProgramSendsTheSame => ["carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program"];
+    AnotherProgramSendsTheSame => [
+        "carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program",
+        "carrick-ladder programs_from_the_manuals" says "wait4-after-exec: not as on Linux"];
     /// A child that sends nothing becomes another program while its parent is leaving, and ends. It goes back to that one as a child that
     /// still sends nothing. SIGCHLD is ignored there, and process 1 hears of the child all the same.
     TheOldProgramGoesBack => [
@@ -176,7 +178,8 @@ carrick_wire::mistakes! {
     TheOldOnesSendTheSame => [
         "carrick-guest-linux family::tests::its_parent_is_another_program" says "an old one",
         "carrick-guest-linux family::tests::groups_and_sessions" says "whether SIGCHLD has come",
-        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux",
+        "carrick-ladder programs_from_the_manuals" says "wait4-after-exec: not as on Linux"];
     /// The same, and a child that comes later sends SIGCHLD too.
     EveryChildIsAnOldOne => [
         "carrick-guest-linux family::tests::its_parent_is_another_program" says "one that ended before that",
@@ -253,4 +256,17 @@ carrick_wire::mistakes! {
             says "1 children, and so many made a step",
         "carrick-kernel model::forks::one::a_kill_of_everybody"
             says "1 children, and so many made a step"];
+    /// A program asks for its child's limits, or sets them, and it's its own that it reads and changes.
+    EverybodyIsTheCaller => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
+    /// A child has ended, and its parent hears that nobody has its number. It hasn't waited for it yet.
+    TheDeadHaveNoLimits => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
+    /// A child of process 1 sends SIGUSR1 at its end and leaves an orphan that had ended. Process 1 hears only of the first.
+    ItsOwnSignalHidesTheOrphans => ["carrick-ladder a_last_signal_waits_beside_the_orphans"
+        says "how the parent ended"];
+    /// `clone` makes a child that sends nothing when it ends. Every wait takes it for such a child, but its parent gets SIGCHLD.
+    NoSignalIsSigchld => [
+        "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
+    /// Process 1 gets an orphan that had ended, and hears the signal that its first parent had asked for, and no SIGCHLD.
+    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
 }
