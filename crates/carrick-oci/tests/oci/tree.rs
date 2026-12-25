@@ -775,11 +775,17 @@ fn whoever_waits_is_asked_between_names() {
     });
 }
 
-/// The layer is short, and each of its folders is in the place of a link with a long way behind it.
+/// The layer is short, and each of its folders is in the place of a link with a long way behind it. The way may lead to a
+/// folder, or nowhere.
 #[test]
 fn whoever_waits_is_asked_between_links() {
+    asks_between_links_to("d");
+    asks_between_links_to("nope");
+}
+fn asks_between_links_to(end: &str) {
     let many = 100;
-    let mut below = vec![folder("d"), link("l0", &format!("{}d", "./".repeat(2000)))];
+    let first = link("l0", &format!("{}{end}", "./".repeat(2000)));
+    let mut below = vec![folder("d"), first];
     below.extend((1..40).map(|n| {
         link(
             &format!("l{n}"),
@@ -805,7 +811,7 @@ fn whoever_waits_is_asked_between_links() {
     };
     // Each way costs 39 links with four kilobytes of text, so each hundred of them are 17 MiB of work.
     let more = heard(&both) - heard(&alone);
-    assert!(more >= 15, "nobody was asked: {more}");
+    assert!(more >= 15, "nobody was asked on the way to {end}: {more}");
 }
 
 /// The store keeps such a layer, and nobody can read its files yet.

@@ -173,8 +173,14 @@ to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:
 
 The specification says nothing about it. Carrick does what most authors of images see: an image
 that breaks this way breaks on a new Docker too. The owner and the mode are containerd's, so
-that nothing from a private folder is open to everybody. If the link led to no folder, the new
-one is root's, with mode 755.
+that a private folder's own mode isn't lost. Only the folder at the end of the link counts: if
+that one is open to everybody and is in a private one, the new folder is open to everybody.
+If the link led to no folder, the new one is root's, with mode 755.
+
+Docker gave the same answers for our small images, but by containerd's code the owner and the
+mode can differ if the link and its folder are in different layers, if the layer also empties the
+folder that the link is in, or after more than 40 links. The same code says that a link to a
+*private* file gives a folder of root's there too. Nobody has asked Docker about these four.
 
 The same happens if a link of the layer's own leads there. Say the layer brings `m`, a link to
 `lib`, and the file `m/x`. Then `lib` becomes a real folder too, and what was in `usr/lib` can't

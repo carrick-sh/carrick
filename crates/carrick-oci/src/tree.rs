@@ -765,21 +765,20 @@ impl<'image> Tree<'image> {
                     continue;
                 };
                 let (old, by_link) = if self.folder(old).is_some() {
-                    (old, here.by_link)
+                    (Some(old), here.by_link)
                 } else {
                     let whole: Vec<_> = way.iter().chain([&name]).map(|part| &**part).collect();
-                    match self.find(ROOT, &whole, Missing::Left) {
-                        Ok(Some(old)) => (old, true),
-                        Ok(None) => continue,
-                        Err(_) => return Err(self.names.too_many()),
-                    }
+                    let old = self.find(ROOT, &whole, Missing::Left);
+                    (old.map_err(|_| self.names.too_many())?, true)
                 };
+                // Also if the way leads to no folder: it can be as long.
+                if self.names.is_long() && !wrong!(NobodyAsksForRights) {
+                    archive.ask()?;
+                }
+                let Some(old) = old else { continue };
                 if by_link && !own.said.contains(&new) {
                     self.has_rights_of(new, old)
                         .map_err(|_| self.names.too_many())?;
-                }
-                if self.names.is_long() && !wrong!(NobodyAsksForRights) {
-                    archive.ask()?;
                 }
                 open.push(Passed {
                     new,
