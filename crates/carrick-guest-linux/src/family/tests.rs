@@ -1492,6 +1492,8 @@ fn what_a_sleeper_hears() {
 ///
 /// Some children want a signal when their parent ends, and some change their mind meanwhile, or ask who their parent is. Once a parent has
 /// left, just those have it who wanted it then. Before that they may have it only if their parent has ended.
+///
+/// In some rounds the parents are so far down that whoever gets their children isn't found in one hold.
 #[test]
 fn leaving_is_one_step() {
     const ROUNDS: usize = if cfg!(miri) { 2 } else { 800 };
@@ -1506,6 +1508,15 @@ fn leaving_is_one_step() {
             };
             let mut all = World::new(at, first);
             let mut parents = [1].to_vec();
+            // In some rounds they are far down, and some of those above them want orphans as well.
+            if round % 8 == 7 {
+                let how_many = others_mixed.below(3 * AT_ONCE as u32) as usize;
+                let row = all.one_below_the_other(at, how_many);
+                for one in &row {
+                    all.wants_orphans(at, *one, others_mixed.below(12) == 0)
+                }
+                parents.extend(row.last())
+            }
             for _ in 0..3 {
                 let of = parents[mixed.below(parents.len() as u32) as usize];
                 let parent = all.forks(at, of, CHLD);
@@ -1552,6 +1563,7 @@ fn leaving_is_one_step() {
                         all.wants_a_signal(at, one, a_signal(&mut others_mixed));
                     }
                     (1, Some(one)) if !first_leaves_too => all.asks_for_its_parent(at, one),
+                    (2, Some(one)) => all.wants_orphans(at, one, others_mixed.below(2) == 0),
                     _ => {}
                 }
                 let first_can = !first_leaves_too && all.sleeps.is_none();
@@ -1606,14 +1618,110 @@ fn leaving_is_one_step() {
                 }
                 return all.all_go(at);
             }
-            // Whoever is over by now has nobody who could wait for it, so its number is free.
-            let numbers = all.plain.numbers();
-            assert_eq!(taken(at, first), numbers, "whose number is taken");
-            while let Some(one) = all.living.first().cloned() {
-                assert_eq!(one.parent(at), None, "a parent that has gone");
-                all.ends(at, one.pid.get())
+            all.all_go_after_the_first(at)
+        })
+    })
+}
+impl World<'_> {
+    /// So many processes, one below the other. Process 1 is above them all.
+    fn one_below_the_other(&mut self, at: &mut At<'_, Top>, how_many: usize) -> Vec<u32> {
+        let mut above = 1;
+        let below = |_| {
+            above = self.forks(at, above, CHLD);
+            above
+        };
+        (0..how_many).map(below).collect()
+    }
+    /// Process 1 has left. Now the others do, and nobody waits for them.
+    fn all_go_after_the_first(&mut self, at: &mut At<'_, Top>) {
+        // Whoever is over by now has nobody who could wait for it, so its number is free.
+        let numbers = self.plain.numbers();
+        assert_eq!(taken(at, self.first), numbers, "whose number is taken");
+        while let Some(one) = self.living.first().cloned() {
+            assert_eq!(one.parent(at), None, "a parent that has gone");
+            self.ends(at, one.pid.get())
+        }
+        assert_eq!(taken(at, self.first), [], "whose number is taken in the end")
+    }
+}
+/// Many processes are above one that ends. As long as none in the family wants orphans, nobody goes that way, and one hold is enough for
+/// its end. That is so again once whoever has wanted them doesn't any more, or has left.
+#[test]
+fn nobody_looks_for_an_heir_that_there_isnt() {
+    alone("family::tests::nobody_looks_for_an_heir_that_there_isnt", || {
+        first_process_of_each(5, |what, at, first| {
+            let mut all = World::new(at, first);
+            let row = all.one_below_the_other(at, 2 * AT_ONCE);
+            let (top, ends) = (row[0], all.get(row[2 * AT_ONCE - 1]));
+            all.forks(at, ends.pid.get(), CHLD);
+            let beside = all.forks(at, 1, CHLD);
+            let who = [None, Some(1), Some(top), Some(beside), Some(top)][what];
+            if let Some(who) = who {
+                all.wants_orphans(at, who, true)
             }
-            assert_eq!(taken(at, first), [], "whose number is taken in the end")
+            match what {
+                2 => {
+                    all.wants_orphans(at, top, true);
+                    all.wants_orphans(at, top, false)
+                }
+                3 => all.ends(at, beside),
+                _ => {}
+            }
+            let mut holds = 1;
+            while !all.takes_a_hold(at, &ends) {
+                holds += 1
+            }
+            let so_many = if what == 4 { 2 } else { 1 };
+            assert_eq!(holds, so_many, "how many holds an end takes, number {what}");
+            is_in_the_middle_as_plain(at, &all);
+            all.all_go(at)
+        })
+    })
+}
+/// One that wants orphans is far above one that ends. After one hold nobody has found it. Then somebody else ends or says something, and that
+/// comes after the whole end. On real Linux an end is one step, so nobody can come in between.
+#[test]
+fn what_happens_while_somebody_looks_for_an_heir() {
+    let name = "family::tests::what_happens_while_somebody_looks_for_an_heir";
+    alone(name, || {
+        first_process_of_each(7, |what, at, first| {
+            let mut all = World::new(at, first);
+            let row = all.one_below_the_other(at, 2 * AT_ONCE + 3);
+            all.wants_orphans(at, row[0], true);
+            let ends = all.get(row[2 * AT_ONCE + 2]);
+            let orphan = all.forks(at, ends.pid.get(), CHLD);
+            assert!(!all.takes_a_hold(at, &ends), "one hold finds the heir");
+            // It has looked at these, and the look goes on above the second one.
+            let (passed, place) = (row[2 * AT_ONCE + 1], row[AT_ONCE + 2]);
+            let is_there = matches!(
+                first.family.known.with(at, |known, _| {
+                    known.leaving.as_ref().map(|leaving| leaving.heir)
+                }),
+                Some(Heir::IsAbove(it)) if it == pid(place)
+            );
+            assert!(is_there, "where the look goes on");
+            is_in_the_middle_as_plain(at, &all);
+            match what {
+                0 => all.ends(at, passed),
+                1 => all.ends(at, place),
+                2 => all.ends(at, row[0]),
+                3 => all.ends(at, orphan),
+                4 => {
+                    all.wants_orphans(at, passed, true);
+                    all.wants_orphans(at, row[0], false)
+                }
+                5 => all.wants_orphans(at, row[0], false),
+                _ => {
+                    all.first_leaves = true;
+                    all.ends(at, 1)
+                }
+            }
+            while !all.takes_a_hold(at, &ends) {}
+            if all.first_leaves {
+                return all.all_go_after_the_first(at);
+            }
+            is_in_the_middle_as_plain(at, &all);
+            all.all_go(at)
         })
     })
 }

@@ -339,6 +339,7 @@ pub const MANUALS: &[Spec] = &[
     linux("itself"),
     linux("kill"),
     linux("mprotect"),
+    linux("nested"),
     linux("new_code"),
     linux("no_new_privs"),
     linux("prctl"),
@@ -913,6 +914,7 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case::plain("nested"),
     Case {
         brings: &["new_code"],
         ..Case::plain("new_code")
