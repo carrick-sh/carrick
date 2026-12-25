@@ -125,6 +125,40 @@ fn what_is_forgotten_goes_back() {
         })
     })
 }
+/// A program throws pages away in the middle of others, and then goes through all of them in order. Whichever touch brings a page,
+/// it has zeros, and those that were never thrown away have what they had.
+#[test]
+fn what_comes_in_order_after_a_forget_is_new() {
+    alone("forgets::what_comes_in_order_after_a_forget_is_new", || {
+        once(16 << 20, |cx| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 1024, WRITE).expect("room");
+            // Behind a single page, behind many, and over the end of a block.
+            for (first, len) in [(1, 9), (70, 200), (500, 100)] {
+                for page in 0..1024 {
+                    shared_tests::write(cx, &space, pages(page, 1).start, 7)
+                        .expect("it may be written");
+                }
+                assert_eq!(forget(cx, &space, pages(first, len)), Ok(()));
+                let gone = first..first + len as u64;
+                for page in 0..1024 {
+                    let is_new = gone.contains(&page);
+                    if is_new {
+                        // Only its last byte, so whatever else came with it is still to be seen.
+                        let last = UserVa::new(pages(page, 1).end() - 1).expect("it's in the page");
+                        shared_tests::write(cx, &space, last, 8).expect("it may be written");
+                    }
+                    let want = if is_new { 0 } else { 7 };
+                    assert_eq!(
+                        byte(cx, &space, page),
+                        Some(want),
+                        "page {page}, after {len} from {first} have gone"
+                    )
+                }
+            }
+        })
+    })
+}
 /// `forget` goes over the pages as `unmap` does, so it flushes as often. And nobody flushes if nobody has touched them.
 #[test]
 fn a_forget_flushes_as_an_unmap_does() {

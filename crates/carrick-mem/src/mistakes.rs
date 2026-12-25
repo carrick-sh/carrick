@@ -320,6 +320,8 @@ carrick_wire::mistakes! {
     /// The same for pages that a program only throws away. Its mapping still reaches them, so it goes on seeing them.
     WhatIsForgottenMayStay => ["carrick-ladder forgets::a_relative_keeps_what_another_forgets"
         says "without memory for a list of its own"];
+    /// A program throws a page away, and goes on seeing it, because its CPU remembers where it was.
+    AForgetDoesntFlush => ["carrick-ladder rows::a_forgotten_page_is_gone_everywhere" says "a CPU still has page"];
     /// A program throws away all pages of a block, and the block stays with its list and its page table.
     ForgottenBlocksStay => ["carrick-ladder forgets::what_is_forgotten_goes_back" says "frames are still out"];
     /// A mapping isn't for the copy of a space, and is there all the same.

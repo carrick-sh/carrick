@@ -1239,6 +1239,9 @@ impl<S: Sys> Space<S> {
             }
             Becomes::Other(_) => wrong!(EachPieceFlushes),
         };
+        if matches!(to, Becomes::Forgotten) && wrong!(AForgetDoesntFlush) {
+            old.pretend()
+        }
         if flushes {
             old.release(at)
         }

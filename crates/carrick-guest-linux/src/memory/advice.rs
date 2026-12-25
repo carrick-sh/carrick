@@ -116,7 +116,7 @@ fn goes_over<S: Sys>(
             break;
         }
         if is_there && matches!(advice, Advice::DontFork | Advice::DoFork) {
-            stays_here(all, at, me, &part, advice == Advice::DontFork)?
+            says_for_a_child(all, at, me, &part, advice)?
         }
         next = UserVa::new(part.range.end())
             .filter(|start| start.get() < range.end())
@@ -133,15 +133,16 @@ fn before(range: VaRange, part: &Part) -> Option<VaRange> {
 fn takes(part: &Part, advice: Advice) -> bool {
     advice != Advice::Free || part.shows == Shows::Zeros || wrong!(AnythingMayBeFreed)
 }
-/// The rights stay as they are, so no page table changes.
-fn stays_here<S: Sys>(
+/// `MADV_DONTFORK` or `MADV_DOFORK` for one mapping. The rights stay as they are, so no page table changes.
+fn says_for_a_child<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     part: &Part,
-    stays_here: bool,
+    advice: Advice,
 ) -> Result<(), Early> {
     let kept = Kept::of(part);
+    let stays_here = advice == Advice::DontFork;
     if kept.stays_here == stays_here {
         return Ok(());
     }
