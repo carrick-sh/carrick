@@ -267,6 +267,24 @@ impl Stumbles {
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
     }
+    /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
+    fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
+        self.test().begin(Stumble::WaitOnce, Spots::Late(place));
+        let running = program.runs_in(&self.machine).map_err(broken)?;
+        let since = Instant::now();
+        while !self.test().got_there() {
+            if since.elapsed() > HANGS {
+                return Err(format!("it hasn't got there after {HANGS:?}"));
+            }
+            thread::yield_now()
+        }
+        running.kill().map_err(broken)?;
+        let ran = self.ends(Ok(running), false)?;
+        match ran.end {
+            Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
+            end => Err(format!("it was killed there, and its end is {end:?}")),
+        }
+    }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
         let (tell, hear) = channel();
@@ -1298,6 +1316,46 @@ fn whatever_is_taken_has_a_place() {
 )]
 fn every_wait_may_take_a_while() {
     everywhere(Stumble::WaitOnce)
+}
+/// A program is killed in the middle of an `execve` that would work, once at each place where that could wait. One of them is right
+/// before `narrow`, when the new program is complete and nothing has changed yet. Of that one nothing stays either.
+///
+/// Its thread stays there until the kill has come, so no time decides about that. `a_kill_ends_an_exec_anywhere` tries what lies
+/// between these places, by chance.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_kill_ends_an_exec_at_each_wait() {
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "becomes");
+        let [program] = &all[..] else {
+            panic!("there is one `becomes`")
+        };
+        let mut test = Stumbles::new(2);
+        let its = test.looks_at(program, Stumble::WaitOnce, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        // Two that find no file come before the one that works, and that one has the most places.
+        let execs = its
+            .kinds
+            .iter()
+            .filter(|turns| is_an_execve(turns.kind.doing));
+        let last = execs.max_by_key(|turns| turns.first.step);
+        let Place { who, errand, .. } = last.expect("it has an `execve`").first;
+        let list = its.list.as_ref().expect("it has few places");
+        let places = list
+            .iter()
+            .filter(|place| (place.who, place.errand) == (who, errand));
+        let mut kills = 0;
+        for &place in places {
+            let done = test.kills(program, place);
+            done.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::At(place))));
+            kills += 1
+        }
+        println!("it was killed at {kills} places");
+        assert!(kills > 1, "an `execve` waits for more than its `narrow`")
+    })
 }
 /// Nobody has to think of these tests when a new program runs.
 ///
