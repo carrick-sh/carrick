@@ -187,6 +187,7 @@ impl<S: Sys> Job<S> {
         }
     }
     fn report(this: &Ref<Self>, at: &mut At<'_, Drain>, news: News) {
+        if let News::Ended(end) = &news && end.how == carrick_wire::How::OutOfMemory { panic!("REC {}", carrick_mem::rec::Show) }
         let reports = &this.requests.reports;
         if wrong!(SecondReportIsLost) && !reports.with(at, |reports, _| reports.is_here()) {
             return;

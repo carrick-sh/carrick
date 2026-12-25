@@ -343,6 +343,7 @@ impl<S: Sys> State for FreeFrames<S> {
         if found.is_none() && wish.or_ends && !wrong!(NobodyWaitsForItsEnd) {
             self.line.ends = true
         }
+        rec::note::<S>(if found.is_some() { 1 } else { 2 }, self.out, self.line.long, wish.or_ends, self.line.ends, S::memory().frames.gives.load(Relaxed));
         self.line.next(S::memory().frames.gives.load(Relaxed));
         found
     }
@@ -508,7 +509,8 @@ impl<S: Sys> Frames<S> {
                 if wrong!(NotesBeforeItsInLine) {
                     gives &= before
                 }
-                free.line.join(gives)
+                free.line.join(gives);
+                rec::note::<S>(3, free.out, free.line.long, false, free.line.ends, free.line.waits_for)
             };
             found = S::with_me(|me, space| {
                 let or_ends = space.is_some();
@@ -879,7 +881,8 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     }
     if frames.is_gone.load(Relaxed) == u64::from(id) + 1 {
         frames.is_gone.store(0, Relaxed);
-        free.line.ends = false
+        free.line.ends = false;
+        rec::note::<S>(4, free.out, free.line.long, false, false, free.line.waits_for)
     }
     if !wrong!(NobodySaysThatAllIsBack) {
         free.line.gave_all(cpu)
@@ -977,4 +980,29 @@ impl<S: Sys> Drop for Counted<S> {
 pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
     Image(Frame),
+}
+
+#[allow(missing_docs, clippy::all, clippy::pedantic)]
+pub mod rec {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    pub static NEXT: AtomicU64 = AtomicU64::new(0);
+    pub static RING: [[AtomicU64; 9]; 64] = [const { [const { AtomicU64::new(0) }; 9] }; 64];
+    pub fn note<S: Sys>(what: u64, out: u64, long: u32, or_ends: bool, ends: bool, waits: u64) {
+        let r = &RING[(NEXT.fetch_add(1, SeqCst) % 64) as usize];
+        for (w, v) in r.iter().zip([what, S::A::cpu().id.0 as u64, 0, out, long as u64, or_ends as u64, ends as u64, waits, S::A::now().0]) { w.store(v, SeqCst) }
+    }
+    pub struct Show;
+    impl core::fmt::Display for Show {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let next = NEXT.load(SeqCst);
+            for n in next.saturating_sub(10)..next {
+                let r = &RING[(n % 64) as usize];
+                let v = |i: usize| r[i].load(SeqCst);
+                let what = ["?", "got", "REFUSED", "joins", "gone"][v(0) as usize];
+                write!(f, "[{what} c{} o{} l{} oe{} e{} w{:b} t{}]", v(1), v(3), v(4), v(5), v(6), v(7), v(8) / 1000 % 10000000)?
+            }
+            Ok(())
+        }
+    }
 }

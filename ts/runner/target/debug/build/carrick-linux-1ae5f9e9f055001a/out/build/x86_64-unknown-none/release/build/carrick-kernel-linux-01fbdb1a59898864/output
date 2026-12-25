@@ -1,0 +1,4 @@
+cargo:rerun-if-changed=../../build/kernel-file.rs
+cargo:rerun-if-changed=/var/tmp/w4964/c1/crates/carrick-kernel-linux/../carrick-cpu-x86/kernel.ld
+cargo:rustc-link-arg-bins=-T/var/tmp/w4964/c1/crates/carrick-kernel-linux/../carrick-cpu-x86/kernel.ld
+cargo:rustc-link-arg-bins=--no-pie
