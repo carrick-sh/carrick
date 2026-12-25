@@ -52,7 +52,7 @@ fn no_bytes() -> Vec<u8> {
     raw_file(1, 0, b"\0")
 }
 fn written(args: &[&CStr], env: &[&CStr], files: &[File<'_>]) -> Vec<u8> {
-    let first = First::brought(Features::default());
+    let first = First::brought(Features::EVERYTHING);
     written_with(&first, args, env, files)
 }
 fn written_with(first: &First<'_>, args: &[&CStr], env: &[&CStr], files: &[File<'_>]) -> Vec<u8> {
@@ -289,7 +289,12 @@ fn a_payload_says_which_features_are_off() {
     let without = |off: &[Feature]| Features::without(off.iter().copied()).expect("a good set");
     let each = Feature::ALL.iter().filter(|one| **one != Feature::Sockets);
     let sets = each.map(|one| without(&[*one]));
-    for set in sets.chain([Features::default(), without(Feature::ALL)]) {
+    let others = [
+        Features::default(),
+        Features::EVERYTHING,
+        without(Feature::ALL),
+    ];
+    for set in sets.chain(others) {
         let first = First::brought(set);
         let bytes = written_with(&first, &[c"a"], &[c"B=1"], &[File::unnamed(b"program")]);
         let payload = Payload::read(&bytes).expect("what we wrote");

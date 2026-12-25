@@ -8,12 +8,14 @@ mod family;
 mod files;
 mod linux;
 mod load;
+mod machine;
 mod memory;
 mod pipe;
 mod process;
 mod regs;
 mod signal;
 mod start;
+mod users;
 mod write;
 carrick_wire::mistakes_of!(
     about,
@@ -25,11 +27,13 @@ carrick_wire::mistakes_of!(
     files,
     linux,
     load,
+    machine,
     memory,
     pipe,
     process,
     regs,
     signal,
     start,
+    users,
     write
 );

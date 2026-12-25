@@ -23,6 +23,9 @@ carrick_wire::mistakes! {
     /// A stack that is prepared again goes on with whoever was there before.
     TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
         says "somebody came back from the dead"];
+    /// A toy program has ended, and its object still has its input. So its job is over before the host has answered the last `Recv`.
+    AToyKeepsItsStreams => ["carrick-ladder a_close_overtakes_a_recv" says "it says too early that it's over",
+        "carrick-ladder a_close_comes_before_the_recv_that_it_counts" says "it says too early that it's over"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
     /// A CPU has found that something is wrong and halts, and the machine waits for one that waits for that CPU.
@@ -310,6 +313,9 @@ carrick_wire::mistakes! {
     /// Nobody tells the listener that the container is gone, so it waits until its time is over.
     NobodyHangsUp => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
         says "hasn't called"] only_on "x86_64";
+    /// What Docker takes to make a container counts as the program's time. On a busy machine it's over before the program has begun.
+    DockersTimeCountsToo => ["carrick-ladder listen::tests::a_programs_time_begins_when_it_comes"
+        says "it had all the time it needed to come"] only_on "x86_64";
     /// The refused calls of `wait4-groups` are taken for those of `wait4-clones`, because it is the same program.
     ArgumentsDontCount => ["carrick-ladder native::tests::a_list_is_of_one_case" says "it is another case"]
         only_on "x86_64";
@@ -330,6 +336,8 @@ carrick_wire::mistakes! {
         says "it came late"] only_on "x86_64";
     /// Whoever listens lets the call through that he has to refuse.
     NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
+    /// Whoever listens keeps a program's input to himself. It finds the null device, and says something else than its record.
+    WhoIsHeardHasNoInput => ["carrick-ladder who_is_heard_says_the_same" says "reads_input"] only_on "x86_64";
     /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
     ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
         says "nobody saw the new call"];

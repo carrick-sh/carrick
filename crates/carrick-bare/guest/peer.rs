@@ -19,7 +19,7 @@ mod guest {
         SlotTable, Span, Verb,
     };
     use core::{
-        fmt::{self, Write},
+        fmt::Write,
         panic::PanicInfo,
         ptr::NonNull,
         sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*},
@@ -341,22 +341,11 @@ mod guest {
                     .cast::<CrashRecord>()
                     .as_ref()
             };
-            let mut words = Words(mine, 0);
+            let mut words = mine.last_words();
             let _ = write!(words, "{}", info.message()); // what doesn't fit is left out
-            mine.text_len.store(words.1 as u32, Release);
+            words.end();
         }
         A::halt(HaltCode::FATAL)
-    }
-    struct Words(&'static CrashRecord, usize);
-    impl Write for Words {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            for byte in s.bytes() {
-                let place = self.0.text.get(self.1).ok_or(fmt::Error)?;
-                place.store(byte, Relaxed);
-                self.1 += 1;
-            }
-            Ok(())
-        }
     }
 
     #[used]
