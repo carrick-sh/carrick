@@ -36,6 +36,8 @@ carrick_wire::mistakes! {
     ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There is no large page, and what was at that place is still there. On Linux it's gone.
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A limit refuses a large page, but only when what was at that place is gone.
+    LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// A program has set a limit on its memory, and gets more all the same.

@@ -434,8 +434,9 @@ arguments! {
 /// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
 /// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
 /// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
-/// and last whether the process may have so much, and whether there is memory. For large pages it has made room before that, and looks
-/// only then whether the offset is one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails.
+/// and last whether the process may have so much, and whether there is memory. For large pages it makes room between these two, and
+/// looks only then whether the offset is one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails, unless a
+/// limit has stopped it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -493,6 +494,14 @@ where
                 return Err(Early::Unwritten);
             }
         }
+        let kept = |promise: Promise| Kept {
+            is_shared: kind == MapKind::Shared,
+            ..promise.into()
+        };
+        let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
+        if !is_too_late && !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
+            return Err(Errno::ENOMEM.into());
+        }
         if its_pages != Pages(1) {
             // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
             // all the same, and each touch is a SIGBUS.
@@ -510,13 +519,6 @@ where
                 Errno::EINVAL
             }
             .into());
-        }
-        let kept = |promise: Promise| Kept {
-            is_shared: kind == MapKind::Shared,
-            ..promise.into()
-        };
-        if !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
-            return Err(Errno::ENOMEM.into());
         }
         let mut promise = if flags.is_unreserved() {
             Promise::Waived
