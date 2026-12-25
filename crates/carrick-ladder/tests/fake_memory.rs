@@ -54,6 +54,7 @@ use std::{
         atomic::{
             AtomicPtr, AtomicU32,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
+            fence,
         },
     },
     time::Instant,
@@ -1365,11 +1366,17 @@ impl Killer {
         let mut kill = self.comes.comes(times);
         for _ in 0..times {
             kill.wait();
-            // SAFETY: a leaked one, stored before the other CPU came there.
-            let who = unsafe { &*self.who.load(Acquire) };
-            who.kill(&mut cx.at);
+            self.kills_who_stays(cx);
             kill.come()
         }
+    }
+    /// Whoever has come as the victim. A [`Meeting`] orders no memory, so this has an order of its own, and it begins in
+    /// [`new_thread`](Victim::new_thread).
+    fn kills_who_stays(&self, cx: &mut Cx) {
+        fence(Acquire);
+        // SAFETY: a leaked one, stored before the other CPU came there.
+        let who = unsafe { &*self.who.load(Relaxed) };
+        who.kill(&mut cx.at)
     }
     fn victim(&'static self, times: u32) -> Victim {
         let stays = Rc::new(RefCell::new(self.comes.stays(times)));
@@ -1388,7 +1395,9 @@ impl Victim {
     /// A new thread on this CPU, and the next one that dies.
     fn new_thread(&self, cx: &mut Cx) {
         let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-        self.killer.who.store(word, Release);
+        self.killer.who.store(word, Relaxed);
+        // For whoever finds this CPU at the meeting.
+        fence(Release);
         // SAFETY: this thread's own. The one before is never used again.
         cx.me = unsafe { Current::new(word) }
     }
@@ -1411,6 +1420,35 @@ impl Victim {
         self.new_thread(cx);
         (done, all - n)
     }
+}
+/// The killer kills the thread that has come, and not one that was there before. A meeting orders no memory, and only Miri shows
+/// what that means: no x86-64 CPU does.
+#[test]
+fn a_killer_finds_whoever_stays() {
+    static KILLER: Killer = Killer::new("a kill comes while somebody stays");
+    const KILLS: u32 = 8;
+    alone("a_killer_finds_whoever_stays", || {
+        on(2, SMALL, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let mut kill = KILLER.comes.comes(KILLS);
+                for _ in 0..KILLS {
+                    kill.wait();
+                    KILLER.kills_who_stays(cx);
+                    kill.come();
+                    cx.meet()
+                }
+                return;
+            }
+            let victim = KILLER.victim(KILLS);
+            for n in 0..KILLS {
+                victim.new_thread(cx);
+                victim.stays.borrow_mut().stay();
+                cx.meet();
+                let is_killed = cx.me.word().alive().is_err();
+                assert!(is_killed, "another thread was killed, and not number {n}")
+            }
+        })
+    })
 }
 /// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
 /// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more. And the next fork is as good
@@ -1665,9 +1703,7 @@ fn a_kill_ends_the_wait_for_a_new_right() {
     alone("a_kill_ends_the_wait_for_a_new_right", || {
         on(3, 16 << 20, 0, |cx| {
             let done = WAITS.with(cx, |cx, _, _, goes_on| {
-                // SAFETY: a leaked one, stored before the other CPU slept.
-                let who = unsafe { &*WAITS.comes.who.load(Acquire) };
-                who.kill(&mut cx.at);
+                WAITS.comes.kills_who_stays(cx);
                 goes_on()
             });
             let killed = |done: &_| matches!(done, Err(TouchError::Killed(_)));
