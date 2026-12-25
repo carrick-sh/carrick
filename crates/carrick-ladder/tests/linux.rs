@@ -11,6 +11,7 @@ use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
 use carrick_linux_abi::{AuxKey, Program as Parsed, Signal, Status};
+use carrick_wire::Cursor;
 use std::{
     collections::BTreeMap,
     sync::LazyLock,
@@ -1697,12 +1698,8 @@ impl Look {
         let before = now();
         let said = run(&looks_at_the_clocks());
         let after = now();
-        let times: Vec<_> = (said.chunks_exact(8))
-            .map(|word| u64::from_ne_bytes(word.try_into().expect("8 bytes")))
-            .collect();
-        let [secs, nanos, later_secs, later_nanos] = times[..] else {
-            panic!("two times: {times:?}")
-        };
+        let times: Option<[u64; 4]> = Cursor::new(&said).take();
+        let [secs, nanos, later_secs, later_nanos] = times.expect("two times");
         let time = |secs, nanos: u64| Duration::new(secs, nanos.try_into().expect("nanoseconds"));
         Look {
             before,
