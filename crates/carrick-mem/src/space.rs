@@ -318,7 +318,12 @@ impl<S: Sys> Layout<S> {
         };
         let (before, from_here) = block.list.slots().split_at(place(page));
         let is_there = |slot: &&PageSlot<S>| slot.frame().is_some();
-        let before = before.iter().rev().take(n.min(NEW_AT_ONCE));
+        let in_mapping = if wrong!(AnothersPagesCount) {
+            NEW_AT_ONCE
+        } else {
+            n
+        };
+        let before = before.iter().rev().take(in_mapping.min(NEW_AT_ONCE));
         let many = if wrong!(ATouchAlwaysBringsMany) {
             NEW_AT_ONCE
         } else {
@@ -1451,6 +1456,20 @@ impl<S: Sys> Space<S> {
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
         let mut has = Supplies::none();
+        let done = self.with_page_and(at, me, va, access, f, &mut has);
+        has.give_back(at);
+        done
+    }
+    /// The same. What `has` still has after that is left over.
+    fn with_page_and<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        f: impl Fn(&Racy<'_>) -> R,
+        has: &mut Supplies<S>,
+    ) -> Result<R, TouchError> {
         if wrong!(AFrameJustInCase) {
             has.pages = Singles::of(S::memory().frames.take(at)?)
         }
@@ -1471,7 +1490,7 @@ impl<S: Sys> Space<S> {
                 has.pages = Singles::of(new)
             }
             let done = self.layout.write(at, me, |layout, at| {
-                let frame = self.repair(at, me, layout, va, access, &mut has)?;
+                let frame = self.repair(at, me, layout, va, access, has)?;
                 // SAFETY: a page that the space keeps as long as the list is held, and all its uses are atomic, or a program's.
                 // Or an image's page, which is there for as long as the machine. Nobody writes to that one: for a write,
                 // `repair` has put a copy there.
@@ -1876,13 +1895,8 @@ struct Supplies<S: Sys> {
 }
 impl<S: Sys> Drop for Supplies<S> {
     fn drop(&mut self) {
-        if wrong!(UnusedIsntCounted) {
-            return;
-        }
         let lists = self.list.iter().count() + self.their_block.iter().count();
-        for _ in 0..self.pages.left().0 + lists + self.tables.left() {
-            S::count(Count::FrameUnused)
-        }
+        Self::are_unused(self.pages.left().0 + lists + self.tables.left())
     }
 }
 impl<S: Sys> Supplies<S> {
@@ -1894,6 +1908,24 @@ impl<S: Sys> Supplies<S> {
             their_block: None,
             tables: Spare::none(),
         }
+    }
+    /// Bare: a count of frames.
+    fn are_unused(frames: usize) {
+        for _ in 0..frames {
+            if !wrong!(UnusedIsntCounted) {
+                S::count(Count::FrameUnused)
+            }
+        }
+    }
+    /// Nobody needs what is left. Pages are free again when this returns, because there may be up to 64 of them that nobody has asked
+    /// for, and somebody else may need one just now. The rest goes back at the next drain point.
+    fn give_back<H: MaySleep>(&mut self, at: &mut At<'_, H>) {
+        if wrong!(UnusedPagesTakeTheirTime) {
+            return;
+        }
+        let pages = mem::replace(&mut self.pages, Singles::none());
+        Self::are_unused(pages.left().0);
+        S::memory().frames.give_back(at, pages)
     }
     fn for_everybody(&mut self) -> Brings<'_, S> {
         Brings {

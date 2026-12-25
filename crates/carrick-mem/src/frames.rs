@@ -18,7 +18,7 @@ use core::{
     array,
     cell::Cell,
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     ops::{Range, RangeInclusive},
     ptr::NonNull,
     slice,
@@ -237,10 +237,28 @@ impl FreeFrames {
     fn runs(&mut self, n: u8) -> &mut FreeList {
         must(self.runs.get_mut(usize::from(n)), "no run is that long")
     }
-    /// Less than a sixteenth of `all` is free. Whoever wants more than it needs gets only that then. A sixteenth is a guess.
-    fn is_short(&self, Pages(all): Pages) -> bool {
-        let free = (all as u64).saturating_sub(self.out);
-        free < all as u64 / 16 && !wrong!(NobodyLooksHowMuchIsLeft)
+    /// So many frames, which were so many runs.
+    ///
+    /// Bare: a count of frames, and one of runs.
+    fn came_back(&mut self, frames: u64, runs: u64) {
+        let left = |out: u64, back| {
+            let left = out.checked_sub(back);
+            must(left, "PAGE: more frames came back than were out")
+        };
+        self.out = left(self.out, frames);
+        self.runs_out = left(self.runs_out, runs)
+    }
+    /// The longest run for somebody who needs one frame of it, and only would like the others. A sixteenth of `all` stays free after
+    /// that, for those who need theirs. If that much isn't free any more, it's one frame. A sixteenth is a guess.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    fn longest_wish(&self, Pages(all): Pages) -> u8 {
+        if wrong!(NobodyLooksHowMuchIsLeft) {
+            return LARGEST;
+        }
+        let all = all as u64;
+        let spare = all.saturating_sub(self.out).saturating_sub(all / 16);
+        low_byte(spare.max(1).ilog2().into())
     }
 }
 impl<S: Sys> Frames<S> {
@@ -297,6 +315,29 @@ impl<S: Sys> Frames<S> {
             from: PhantomData,
         })
     }
+    /// Those that nobody has taken are free again when this returns. Nobody else has ever heard of them, so they need no drain point.
+    pub(crate) fn give_back<H: MaySleep>(&self, at: &mut At<'_, H>, mut unused: Singles<S>) {
+        let (Frame(first), left) = (unused.next, mem::take(&mut unused.left));
+        if left == 0 {
+            return;
+        }
+        let each = || (first..first + left as u64).map(Frame);
+        for frame in each() {
+            check(
+                self.let_go(frame),
+                "PAGE: a frame that nobody took has two owners",
+            );
+            S::count(Count::FrameBack);
+            // SAFETY: that was the only count.
+            unsafe { poison(S::A::window(frame), PAGE) }
+        }
+        self.free.with(at, |free, _| {
+            for frame in each() {
+                self.give(free, frame, 0)
+            }
+            free.came_back(left as u64, left as u64)
+        })
+    }
     /// 2ⁿ neighbours, already zeroed, aligned to their own size. `NoMemory` if there aren't that many
     /// side by side.
     ///
@@ -340,8 +381,11 @@ impl<S: Sys> Frames<S> {
         }
         let found = self.free.with(at, |free, _| {
             let lengths = match owners {
-                Owners::Each if free.is_short(self.all()) => 0..=0,
-                Owners::Each | Owners::One => lengths,
+                Owners::Each => {
+                    let most = free.longest_wish(self.all()).min(*lengths.end());
+                    most.min(*lengths.start())..=most
+                }
+                Owners::One => lengths,
             };
             let longest = |n| self.find(free, n).map(|found| (found, n));
             // All memory comes from here, so this is the one place where it runs out.
@@ -703,12 +747,7 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         let frames = &S::memory().frames;
         frames.free.with(at, |free, _| {
             frames.give(free, first, n);
-            let left = |out: u64, back| {
-                let left = out.checked_sub(back);
-                must(left, "PAGE: more frames came back than were out")
-            };
-            free.out = left(free.out, 1 << n);
-            free.runs_out = left(free.runs_out, 1)
+            free.came_back(1 << n, 1)
         })
     }
     let errand = Errand {

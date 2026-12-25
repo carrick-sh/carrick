@@ -263,7 +263,10 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         map(cx, space, Some(place(0)), MANY, WRITE).expect("room")
     });
     for page in 0..MANY {
-        assert_eq!(on(cx, &parent, Write, page), [1, 0, 0, 0], "a new page");
+        // As many come at once as lie before the first one of them: 1, 1, 2, 4, 8 and so on. The last 6 come as 4 and 2.
+        let first = u64::from([0, 1, 2, 4, 8, 16, 32, 64, 68].contains(&page));
+        let cost = on(cx, &parent, Write, page);
+        assert_eq!(cost, [first, 0, 0, 0], "new page {page}");
         assert_eq!(on(cx, &parent, Write, page), [0, 0, 0, 0], "it was there");
     }
     let (child, first) = fork(cx);

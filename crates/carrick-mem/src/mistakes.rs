@@ -207,6 +207,11 @@ carrick_wire::mistakes! {
     NewPagesAreNeeded => ["carrick-ladder new_pages_come_alone_without_neighbours" says "there is memory"];
     /// Memory is short, and whoever touches a page takes 63 more that nobody has asked for.
     NobodyLooksHowMuchIsLeft => ["carrick-ladder new_pages_leave_the_last_memory_alone" says "little is left"];
+    /// Whoever touches the first page of a mapping gets many, because pages of another one lie right before it.
+    AnothersPagesCount => ["carrick-ladder rows::new_pages_stay_in_their_place"
+        says "10 pages of another mapping lie before it"];
+    /// Pages that came for nothing are free only after the next drain point.
+    UnusedPagesTakeTheirTime => ["carrick-ladder what_a_wish_took_is_there_for_others" says "free at once"];
     /// Pages that came together are counted as one that is out, and each comes back by itself.
     ARunIsCountedOnce => ["carrick-ladder rows::new_pages_in_order_come_together"
         says "PAGE: more frames came back than were out"];
