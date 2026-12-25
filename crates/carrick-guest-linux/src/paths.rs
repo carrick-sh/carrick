@@ -208,7 +208,9 @@ pub(crate) fn node_of<S: Sys>(file: &OpenFile<S>) -> Option<Node<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
         What::File(node, _) | What::Folder(node, _) | What::Place(node) => Some(node.clone()),
-        What::Null(_) | What::Stream(_) | What::Reading(_) | What::Writing(_) => None,
+        What::Null(_) | What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+            None
+        }
     }
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.

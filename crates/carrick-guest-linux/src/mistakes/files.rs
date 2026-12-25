@@ -32,4 +32,8 @@ carrick_wire::mistakes! {
         says "what isn't written"];
     /// `ioctl` with `FIONBIO` sets `O_NONBLOCK`, and clears what else `F_SETFL` has set.
     FionbioForgetsTheRest => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "waits no more, and still appends"];
+    /// The host has input for a program, and the program gets the null device.
+    NobodyHandsTheInputOver => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
+    /// The host can't say what comes next in an input, and the program hears EPIPE, as if it had written.
+    ABrokenInputIsAPipe => ["carrick-ladder an_input_that_the_host_refuses" says "how it ended"];
 }

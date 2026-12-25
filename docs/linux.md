@@ -42,7 +42,9 @@ machine. A program isn't started, with `StartError::NoMemory`, if
 Linux starts a program with too large a part, or without room for a stack, and then kills
 it.
 
-Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
+Descriptor 0 is its input. Whoever starts it gives it some bytes, writes into a pipe, or
+lends it their own standard input. If they give none, it's `/dev/null`. 1 and 2 are its
+outputs.
 
 How far a program with a C library gets depends on the library. All of this was seen on
 x86-64:
@@ -80,7 +82,7 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `read` | both | From a pipe, from a file of the image, and from descriptor 0, which is at its end at once. An output can't be read (EBADF) |
+| `read` | both | From a pipe, and from the program's input. With `O_NONBLOCK`, a `read` that would wait answers EAGAIN. An output can't be read (EBADF), and there is nothing else |
 | `readv` | both | Like one `read` that fills one buffer after the other |
 | `pipe` | x86-64 | All of it |
 | `pipe2` | both | With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets |
@@ -324,6 +326,7 @@ any time.
 | **The heap and the data in the program's file** | `RLIMIT_DATA` also says how long the heap may be. Linux adds the data that the program's file has to that, so if the two together are over the limit, `brk` does nothing there, even if the heap would shrink or only grow within its last page. Here only the heap counts for this, and only as long as it will be, so it can still do both if it's within the limit then. It can't get a page past the limit on either: all data counts for that | A program that gives memory back can do no harm |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
+| **A `read` of the input that runs into a bad address** | It counts whole pages from where the buffer begins, and the rest stays for the next `read`. If less than one page is good, the answer is EFAULT and no byte is lost. On Linux it's the same for less than a page. After that it depends on how the bytes were written | No program can know how they were written |
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
@@ -332,6 +335,9 @@ any time.
 | **Coarse clocks are as fine as the others** | `clock_getres` says 4 ms for them, as on Debian, and they show each nanosecond that the counter can tell. On Linux they are behind by up to such a step | Nothing here ticks every 4 ms |
 | **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's** | On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead | Nobody here can correct a clock. A Linux where nobody has says the same |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
+| **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
+| **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
+| **An input is always a pipe** | `fstat` says so also if `Stdin::Inherit` leads to a file or a terminal. After an end there is never more, where a terminal goes on after Ctrl-D | A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 5 |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **How many names a folder has** | 2, and 1 for each folder in it, as on most file systems. In Docker, a folder that comes from more than one layer has 1 | Here nobody can tell how many layers there were |
 | **When a file was read, and when it was changed** | Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image | An image has only that one. So a program finds the same in each run |

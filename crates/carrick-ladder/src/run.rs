@@ -4,7 +4,7 @@ use crate::{
     programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
-use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
+use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
 use carrick_elf::{
     Address, FileHeader, FileKind, FileOffset, Ident, Machine as Cpu, Segment, SegmentFlags,
     SegmentKind,
@@ -186,7 +186,10 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
-    with_output(LaunchSpec::from(started(case)))
+    with_output(LaunchSpec {
+        stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
+        ..started(case).into()
+    })
 }
 /// What process 1 is then, and all that its image has.
 fn started(case: &Case) -> Container {

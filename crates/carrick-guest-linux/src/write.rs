@@ -104,7 +104,7 @@ fn send_all<S: Sys>(
     let to = match file.what() {
         // It takes everything and looks at nothing.
         What::Null(_) => return Ok(ByteCount::capped(len)),
-        What::Stream(to) => to,
+        What::Output(to) => to,
         What::Writing(end) => {
             #[cfg(carrick_planted)]
             if wrong!(AByteTakesFourMore) {
@@ -126,7 +126,7 @@ fn send_all<S: Sys>(
             }
         }
         // None of these is ever open for writing.
-        What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
+        What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
             return Err(Early::Unwritten);
         }
     };

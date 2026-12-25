@@ -548,7 +548,8 @@ impl<S: Sys> Wanted<S> {
             What::File(node, _) => Some(node.object(&mut cx.at)),
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF),
             What::Null(_)
-            | What::Stream(_)
+            | What::Input(_)
+            | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
             | What::Folder(..)

@@ -1214,7 +1214,7 @@ A job is an object, not a thread. Every step is a grant:
 |---|---|---|
 | Loading | `Loaded` at the process's gate | `Report Loaded`, or `NotStarted` and the reason |
 | Running | `Closed` at the same gate | |
-| Emptying | `Taken` on each of its streams: every byte written before the end | |
+| Emptying | `Taken` on each output: every byte written before the end. `LetGo` on its input: the host brings nothing more (SLICE3.md, 3.10) | |
 | Reporting | the one report slot, first come, first served | `Report Ended` |
 
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.

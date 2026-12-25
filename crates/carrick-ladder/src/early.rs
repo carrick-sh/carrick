@@ -11,7 +11,7 @@
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
 use crate::images::Official;
-use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
+use crate::programs::{Archive, Case, Input, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
 use carrick_wire::wrong;
 
 /// What programs find beside themselves.
@@ -447,7 +447,7 @@ const SLICE_3_FILES: Early = Early {
         linux("paths"),
         linux("readfile"),
         linux("readonly"),
-        linux("reads_input"),
+        linux("hears_letters"),
         linux("scripts"),
         linux("starts"),
         linux("whatfiles"),
@@ -466,8 +466,8 @@ const SLICE_3_FILES: Early = Early {
         part("readonly-access", "readonly", &["access"]),
         part("readonly-running", "readonly", &["running"]),
         Case {
-            wants_letters: true,
-            ..Case::plain("reads_input")
+            input: Input::Letters,
+            ..Case::plain("hears_letters")
         },
         Case::plain("scripts"),
         part("scripts-programs", "scripts", &["programs"]),

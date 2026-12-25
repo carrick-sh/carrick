@@ -14,7 +14,7 @@ use carrick_ladder::{
     early::{Early, Image, RUN_ALREADY, SLICES},
     native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
-    programs::{Case, TargetArch},
+    programs::{Case, Input, TargetArch},
     run::status,
 };
 use carrick_wire::Count;
@@ -99,7 +99,7 @@ fn all_in(which: impl Fn(Image) -> bool + Send + 'static) {
             for case in early.cases(arch) {
                 let waits = early.later.iter().any(|later| later.case == case.name);
                 // Standard input is 3.10's. Whoever brings it gives these cases their letters here.
-                if waits || case.wants_letters {
+                if waits || case.input == Input::Letters {
                     continue;
                 }
                 let linux = early_record_of(case, arch, &now).expect("its record");
