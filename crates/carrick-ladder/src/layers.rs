@@ -1,5 +1,5 @@
-//! What Docker makes of layers that change each other in every way that the OCI image specification has, and in some that it leaves open.
-//! Whoever unpacks layers can compare: `tests/native/layers.rs` asks Docker itself.
+//! What Docker and carrick make of layers that change each other in every way that the OCI image specification has, and in some that it
+//! leaves open. `tests/native/layers.rs` asks both.
 //!
 //! **Docker's store overlay2 has two ways,** and the kernel decides which one. By itself it unpacks each layer into a folder of its own,
 //! where the lower ones can't be seen, and lets the kernel put them together. So it refuses a hard link to a file of a lower layer, for
@@ -7,9 +7,13 @@
 //! over the lower ones: `Native Overlay Diff` is then false in `docker info`. GitHub's machines are like that. [`Odd::over`] has what
 //! differs there. Nobody has asked Docker's other store yet, the one of containerd.
 //!
-//! **Neither way is always right.** Where they contradict the specification, carrick follows that, and `docs/linux.md` has a row for each
-//! difference. [`Odd::strange`] says where the first way isn't the one to follow. Everywhere else carrick does as that one does, also
-//! where the folder above a name is a link in a lower layer: a real folder takes the link's place, and nobody follows it.
+//! **Each run of the test asks for one way only,** the one of its machine. On GitHub that's the second. The first was last asked on
+//! 24 December 2026, by hand: Docker 26.1.5 on Linux 6.12 for x86-64. So no check notices yet if it changes. A machine that is there to ask
+//! for one of them says so with `CARRICK_UNPACKS`.
+//!
+//! **Neither way is always right,** so carrick has one of its own, and `docs/linux.md` has a row for each difference. [`Odd::strange`] says
+//! where that isn't Docker's first way, and why. Everywhere else it is, also where the folder above a name is a link in a lower layer: a
+//! real folder takes the link's place, and nobody follows it.
 
 use crate::yardstick::{Entry, What};
 use carrick_linux_abi::{Gid, Mode, Uid};
@@ -22,13 +26,22 @@ pub enum Unpacks {
     /// Over the lower ones.
     Over,
 }
-/// What Docker says.
+impl Unpacks {
+    /// `CARRICK_UNPACKS` has it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Unpacks::Alone => "alone",
+            Unpacks::Over => "over",
+        }
+    }
+}
+/// What comes of the layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Docker {
+pub enum Outcome {
     /// All that is there, sorted: `folder/`, `file=its text`, `link>where it leads`, and the rights in brackets if they aren't the usual
     /// ones.
     Shows(&'static str),
-    /// It loads no such image. These words are in its reason.
+    /// There is no such image. These words are in the reason.
     Refuses(&'static str),
 }
 /// What somebody puts into a layer.
@@ -43,7 +56,7 @@ pub enum Put {
     /// The empty file whose name begins with `.wh.`.
     Mark,
 }
-use Docker::{Refuses, Shows};
+use Outcome::{Refuses, Shows};
 use Put::{File, Folder, Link, Mark, Rights, Same};
 
 /// A layer over [`BELOW`], and what comes of it.
@@ -52,21 +65,25 @@ pub struct Odd {
     pub name: &'static str,
     /// In this order.
     pub layer: &'static [(&'static str, Put)],
-    pub alone: Docker,
-    pub over: Docker,
-    /// Why carrick doesn't do as [`Unpacks::Alone`] does.
-    pub strange: Option<&'static str>,
+    pub alone: Outcome,
+    pub over: Outcome,
+    /// Why carrick doesn't do as [`Unpacks::Alone`] does, and what it does.
+    pub strange: Option<(&'static str, Outcome)>,
 }
 impl Odd {
-    pub fn docker(&self, unpacks: Unpacks) -> Docker {
+    pub fn docker(&self, unpacks: Unpacks) -> Outcome {
         match unpacks {
             Unpacks::Alone => self.alone,
             Unpacks::Over => self.over,
         }
     }
+    /// If it refuses what Docker refuses too, it does so in its own words.
+    pub fn carrick(&self) -> Outcome {
+        self.strange.map_or(self.alone, |(_, outcome)| outcome)
+    }
 }
 /// The same in both ways.
-const fn odd(name: &'static str, layer: &'static [(&'static str, Put)], docker: Docker) -> Odd {
+const fn odd(name: &'static str, layer: &'static [(&'static str, Put)], docker: Outcome) -> Odd {
     Odd {
         name,
         layer,
@@ -76,12 +93,12 @@ const fn odd(name: &'static str, layer: &'static [(&'static str, Put)], docker: 
     }
 }
 /// Whoever unpacks over the lower ones says this instead.
-const fn over(says: Docker, odd: Odd) -> Odd {
+const fn over(says: Outcome, odd: Odd) -> Odd {
     Odd { over: says, ..odd }
 }
-const fn strange(why: &'static str, odd: Odd) -> Odd {
+const fn strange(why: &'static str, carrick: Outcome, odd: Odd) -> Odd {
     Odd {
-        strange: Some(why),
+        strange: Some((why, carrick)),
         ..odd
     }
 }
@@ -151,6 +168,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the specification says that a mark is only about lower layers, whichever comes first",
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=new l>d top=below"),
         over(
             Shows("d/ d/deep/(700) d/deep/old=below l>d top=below"),
             odd(
@@ -162,6 +180,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the folder of below is gone, so nothing of it can be in the new one",
+        Shows("d/ d/new=new l>d top=below"),
         over(
             Shows("d/ d/new=new l>d top=below"),
             odd(
@@ -173,6 +192,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "as for a file",
+        Shows("d/ d/new=new l>d top=below"),
         over(
             Refuses("no such file or directory"),
             odd(
@@ -210,9 +230,23 @@ pub const ODD: &[Odd] = &[
         &[("d/.wh..wh..opq", Mark)],
         Shows("d/ l>d top=below"),
     ),
+    strange(
+        "the specification makes no exception for the root",
+        Shows("new=new"),
+        // Nobody has asked Docker for this one yet. It has to be so, because it unpacks over what is there.
+        over(
+            Shows("new=new"),
+            odd(
+                "all goes from the root",
+                &[(".wh..wh..opq", Mark), ("new", File("new"))],
+                Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d new=new top=below"),
+            ),
+        ),
+    ),
     // What is above a name.
     strange(
         "only its owner may enter this folder, and now everybody may, though the layer doesn't say so",
+        Shows("d/ d/deep/(700) d/deep/new=new d/deep/old=below d/old=below l>d top=below"),
         over(
             Shows("d/ d/deep/(700) d/deep/new=new d/deep/old=below d/old=below l>d top=below"),
             odd(
@@ -259,6 +293,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the specification lets a name be for a file of a lower layer",
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below d/same=below l>d top=below"),
         over(
             Shows("d/ d/deep/(700) d/deep/old=below d/old=below d/same=below l>d top=below"),
             odd(
@@ -269,7 +304,8 @@ pub const ODD: &[Odd] = &[
         ),
     ),
     strange(
-        "the new name is for the mark itself, and so it's gone too",
+        "the new name is for the file of below, which only loses its old one",
+        Shows("d/ d/deep/(700) d/deep/old=below d/same=below l>d top=below"),
         over(
             Refuses("no such file or directory"),
             odd(
@@ -290,10 +326,14 @@ pub const ODD: &[Odd] = &[
         Refuses("no such file or directory"),
     ),
     // The names themselves.
-    odd(
-        "a name comes twice",
-        &[("new", File("one")), ("new", File("two"))],
-        Refuses("duplicates of file paths not supported"),
+    strange(
+        "it's the same as unpacking one after the other",
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d new=two top=below"),
+        odd(
+            "a name comes twice",
+            &[("new", File("one")), ("new", File("two"))],
+            Refuses("duplicates of file paths not supported"),
+        ),
     ),
     odd(
         "dots and slashes that say nothing",
@@ -302,6 +342,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "carrick refuses every name with two dots, so nobody has to think about where one leads",
+        Refuses("`..`"),
         odd(
             "two dots",
             &[("d/../new", File("new"))],
@@ -310,16 +351,36 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "nobody means the image's root when they write that",
+        Refuses("`..`"),
         odd(
             "two dots at the root",
             &[("../new", File("new"))],
             Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d new=new top=below"),
         ),
     ),
-    odd(
-        "through a link that leads out",
-        &[("out", Link("../../../tmp")), ("out/new", File("new"))],
-        Refuses("no such file or directory"),
+    strange(
+        "carrick makes the folder, as it does for one that no layer names. The root is as far up as a link can lead",
+        Shows(
+            "d/ d/deep/(700) d/deep/old=below d/old=below l>d out>../../../tmp tmp/ tmp/new=new top=below",
+        ),
+        odd(
+            "through a link that leads out",
+            &[("out", Link("../../../tmp")), ("out/new", File("new"))],
+            Refuses("no such file or directory"),
+        ),
+    ),
+    strange(
+        "it's the same as if the folder were in this layer",
+        Shows("d/ d/deep/(700) d/deep/old=below d/new=new d/old=below l>d m>d top=below"),
+        // Nobody has asked Docker for this one yet. It has to be so, because it unpacks over what is there.
+        over(
+            Shows("d/ d/deep/(700) d/deep/old=below d/new=new d/old=below l>d m>d top=below"),
+            odd(
+                "through a new link to a folder below",
+                &[("m", Link("d")), ("m/new", File("new"))],
+                Refuses("no such file or directory"),
+            ),
+        ),
     ),
     odd(
         "one more name for a file outside",

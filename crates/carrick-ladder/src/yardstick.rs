@@ -451,7 +451,10 @@ pub fn layers(arch: TargetArch) -> io::Result<Vec<Vec<Entry>>> {
         file("gone/file", "gone\n"),
     ]);
     if !wrong!(AMarkIsForgotten) {
-        second.extend([mark("tree/.wh.gone"), mark(".wh.gone")]);
+        second.push(mark("tree/.wh.gone"))
+    }
+    if !wrong!(AMarkInTheRootIsForgotten) {
+        second.push(mark(".wh.gone"))
     }
     // Each layer names the folders above what it brings, as those of a build do. If it doesn't, Docker makes them anew, as of now.
     let folders = entries(arch)?;
@@ -509,7 +512,11 @@ pub fn into_folder(entries: &[Entry], root: &Path) -> io::Result<()> {
                 continue;
             }
         };
-        fs::set_permissions(&path, Permissions::from_mode(entry.mode.0 | readable))?
+        let mode = match wrong!(EverybodyMayDoAll) {
+            true => 0o777,
+            false => entry.mode.0 | readable,
+        };
+        fs::set_permissions(&path, Permissions::from_mode(mode))?
     }
     Ok(())
 }

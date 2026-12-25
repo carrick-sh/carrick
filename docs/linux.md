@@ -145,21 +145,36 @@ Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, own
 sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
 will show a difference.
 
-| A layer with | Docker 26.1.5 with overlay2 | carrick | Why |
-|---|---|---|---|
-| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
-| **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
-| **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
-| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755 | The folder stays as the lower layers have it | The layer says nothing about it |
-| **folders that no layer names** | They were changed when Docker unpacked them | They were changed on 1 January 1970 | The same image always has the same files |
-| **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
-| **one name twice** | Refuses the image | The last one counts | It's the same as unpacking one after the other |
-| **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
-| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | The files are in the folder where the link leads | The same as if the folder were in this layer |
-| **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
-| **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
-| **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
-| **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+**Docker's store overlay2 has two ways of its own.** It unpacks each layer *alone*, or *over*
+the older ones. The machine's kernel decides that: it's the second if overlays may rename
+folders, as on Ubuntu on GitHub's machines, and `docker info` says "Native Overlay Diff: false"
+then. Nobody has asked Docker's other store yet, the one of containerd. "–" means that nobody has
+asked this way.
+
+A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`. `.wh..wh..opq` is a
+mark for all that the older layers have in a folder.
+
+| A layer with | Docker, each layer alone | Docker, over the older ones | carrick | Why |
+|---|---|---|---|---|
+| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | As the second | The specification: a mark hides all from below |
+| **a mark that empties the image's root** | Nothing goes | – | Everything from below goes | The specification makes no exception |
+| **a mark behind the file that it names** | Refuses the image | The new file goes too | The new file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
+| **a mark behind the folder that it names** | Refuses the image | Refuses the image | The new folder stays, and has nothing from below | As for a file |
+| **files in new folders, and `.wh..wh..opq` behind them** | All of them are there | A folder that had the name of an older one is gone, with the new file in it | As the first | As for a file |
+| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755. So a private one is open to everybody | The folder stays as the lower layers have it | As the second | The layer says nothing about it |
+| **folders that no layer names** | They were changed when Docker unpacked them | – | They were changed on 1 January 1970 | The same image always has the same files |
+| **a device with the number 0:0** | It works as a mark, and the name goes | – | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
+| **one name twice** | Refuses the image | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **another name for a file of a lower layer** | Refuses the image | Both names have the file | As the second | The layer is a list of changes to what is there |
+| **a mark for a file, and another name for it** | The new name is missing, and nobody hears of it | Refuses the image | The new name has the file | The mark is about the old name |
+| **a file under a name that is a file in a lower layer** | A folder takes that file's place | Refuses the image | As the first | The layer says that there is a folder |
+| **a file or a mark under a name that is a link in a lower layer** | A folder takes the link's place. What the link led to can't be reached by that name any more | Follows the link, inside the image | As the first | The specification doesn't say it |
+| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | – | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **a link to a folder that isn't there, and files behind that link** | Refuses the image | Refuses the image | The folder is there, with the files. If the link leads out of the image, it's inside the image all the same | As for a folder that no layer names |
+| **`..` in a name** | Doesn't go further up than the root | The same | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
+| **a file in a folder whose name begins with `.wh.`** | It is there | – | Refuses the image | The specification keeps such names for marks |
+| **a file in the place of the root** | Goes on without it | – | Refuses the image | It can't be what somebody meant |
+| **an owner with the number 2^32 - 1 or above** | It becomes root's | – | Refuses the image | Nobody should become root by mistake |
 
 What else is refused, with an error that names the layer:
 
@@ -265,31 +280,6 @@ any time.
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
 | **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
-
-### The layers of an image
-
-**Images aren't there yet.** When they are, carrick puts their layers together as the OCI
-image specification says. Docker's store overlay2 has two ways of its own, and in a few odd
-layers they differ from it and from each other. It unpacks each layer *alone*, or *over* the
-older ones. The second is so if the machine's kernel lets overlays rename folders, as
-Ubuntu's does on GitHub: `docker info` says "Native Overlay Diff: false" then. A test asks
-whichever is there. Nobody has asked Docker's other store yet, the one of containerd.
-
-A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`, and `.wh..wh..opq`
-is a mark for all that the older layers have in a folder.
-
-| A layer | Docker, each layer alone | Docker, over the older ones | carrick |
-|---|---|---|---|
-| **brings a file, and then a mark for the same name** | Refuses the image | The new file is gone, and the old one too | The new file is there. A mark is only about older layers, wherever it stands |
-| **brings a folder, and then a mark for the same name** | Refuses the image | Refuses the image | The new folder is there, for the same reason |
-| **removes a folder, and brings one of that name** | What the older layers had in it is there again | Only what this layer brings is in it | As the second |
-| **brings files in new folders, and then `.wh..wh..opq` beside them** | All of them are there | A folder that had the name of an older one is gone, with the new file in it | As the first |
-| **brings a file, and doesn't name the older folder that it's in** | Makes the folder anew, with the rights 755. So a private one is open to everybody | The folder keeps its rights | As the second |
-| **has a hard link to a file of an older layer** | Refuses the image. The specification allows that too | One more name for that file | As the second |
-| **removes a file, and has a hard link to it** | The new name is missing, and nobody hears of it | Refuses the image | Refuses the image: there is no such file |
-| **has a name with `..` in it** | Follows the dots, and drops them at the image's root | The same | Refuses the image. The specification doesn't say what such a name means |
-| **brings a file under a name that is a file in an older layer** | A folder takes that file's place | Refuses the image | As the first |
-| **brings or removes something under a name that is a link in an older layer** | A folder takes the link's place. What the link led to can't be reached by that name any more | Follows the link, inside the image | As the first. The specification doesn't say it |
 
 ## Different for now
 
