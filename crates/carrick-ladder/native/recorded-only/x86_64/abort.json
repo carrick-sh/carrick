@@ -1,0 +1,38 @@
+{
+  "program": "abort",
+  "arch": "x86_64",
+  "program_sha256": "641b8aa91b0a9268b7fe343d66073df0ea247b8274042726f103ddf53ab29a33",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 641,
+  "stdout_sha256": "668693112b5e9f2927914eb1409cd957569cc489598b28dc7961d18b8fd250e9",
+  "stdout": "SIGABRT, and how a child ends that aborts\n  by default 6\n  it's blocked 6\n  every signal is blocked 6\n  it's ignored 6\n  it's ignored and blocked 6\n  a handler comes back 6\n    its handler has run 1\n  a handler, and it's blocked 6\n    its handler has run 1\n  a handler with SA_RESETHAND 6\n    its handler has run 1\n  a handler ends the process with 5 1280\nwhat its parent hears\n  waitid 0\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 6\n  signals 1\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 6\n  wait4 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "059c356709a7b00ec752a04bac64aa2a519ef8ea6e97d62f353c9322a097bcc8",
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      39,
+      56,
+      61,
+      102,
+      157,
+      186,
+      234,
+      247
+    ],
+    "unnoticed": []
+  }
+}

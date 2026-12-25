@@ -1,11 +1,11 @@
 {
   "program": "futex",
   "arch": "x86_64",
-  "program_sha256": "51bd468f38c8b2adf859268787d6ef7d4c708a8c6915f3bd0f0ae8676c47543d",
+  "program_sha256": "4f06e99c51375a3583e73316f5d77084cb513d0198ab47cdae302d6eefdc5ff6",
   "args": [
     "processes"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "211dc0089f2c5873c4549ded09c1a1a3371508656c2a74ccca414796c5c7c189",
+    "by_sha256": "1df9942e47aaf3ac6bcfe6d1ebe888e77056512f3301903c569f1a8041f94dfd",
     "noticed": [
       0,
       1,
