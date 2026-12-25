@@ -2,7 +2,7 @@
 //! operation takes, and whether there may be a core file or new rights.
 //!
 //! The man pages don't say what a child has of all this. Where this file does, Linux 6.12 was asked, on x86-64.
-use crate::{Answer, FromAnyArg, FromArg, Signal, call::only_here::OnlyHere};
+use crate::{Answer, Dumpable, FromAnyArg, FromArg, Signal, call::only_here::OnlyHere};
 use carrick_wire::{record, wrong};
 use core::fmt;
 
@@ -16,8 +16,6 @@ pub struct Itself {
     /// What the thread began with. An `execve` doesn't change it.
     late_at_first: TimerSlack,
     pub broken_memory: BrokenMemory,
-    pub huge_pages: HugePages,
-    new_code: NewCode,
 }
 impl Itself {
     /// For the first process of a container.
@@ -28,21 +26,13 @@ impl Itself {
         late: TimerSlack::FIRST,
         late_at_first: TimerSlack::FIRST,
         broken_memory: BrokenMemory::AsTheMachine,
-        huge_pages: HugePages::MayBe,
-        new_code: NewCode::May,
     };
-    /// It gets no signal, and no orphans. All else is as its parent has it, and that is also what its timers were at first. Its memory is
-    /// new: [`NewCode::in_new_memory`].
+    /// It gets no signal, and no orphans. All else is as its parent has it, and that is also what its timers were at first.
     pub fn for_a_child(self) -> Itself {
         let mut child = Itself {
             at_its_parents_end: AtItsParentsEnd(None),
             orphans: Orphans::GoOn,
             late_at_first: self.late,
-            new_code: if wrong!(ItsChildrenMayNotEither) {
-                self.new_code
-            } else {
-                self.new_code.in_new_memory()
-            },
             ..self
         };
         if wrong!(AChildGetsItsParentsSignal) {
@@ -56,7 +46,7 @@ impl Itself {
         }
         child
     }
-    /// After an `execve` a thread has said nothing about its rights, and its memory is new: [`NewCode::in_new_memory`]. All else stays.
+    /// After an `execve` a thread has said nothing about its rights. All else stays.
     pub fn for_another_program(self) -> Itself {
         if wrong!(ANewProgramSaysNothing) {
             return Itself::FIRST;
@@ -66,11 +56,6 @@ impl Itself {
                 self.keeps_rights
             } else {
                 KeepsRights::No
-            },
-            new_code: if wrong!(TheNextProgramMayNotEither) {
-                self.new_code
-            } else {
-                self.new_code.in_new_memory()
             },
             ..self
         }
@@ -85,6 +70,50 @@ impl Itself {
             to => to,
         }
     }
+    pub fn secure_bits(self) -> SecureBits {
+        SecureBits(self.keeps_rights)
+    }
+}
+
+/// All that a process has said about its memory. Linux keeps it there. So whoever is in the same memory has said it too, such as a child
+/// of `vfork` and its parent (6.12, x86-64: `vforks`, `new_code`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItsMemory {
+    pub dumpable: Dumpable,
+    pub huge_pages: HugePages,
+    new_code: NewCode,
+}
+impl ItsMemory {
+    /// For the first process of a container.
+    pub const FIRST: ItsMemory = ItsMemory {
+        dumpable: Dumpable::Yes,
+        huge_pages: HugePages::MayBe,
+        new_code: NewCode::May,
+    };
+    /// For a child with a copy of the memory.
+    #[must_use]
+    pub fn copied(self) -> ItsMemory {
+        let new_code = if wrong!(ItsChildrenMayNotEither) {
+            self.new_code
+        } else {
+            self.new_code.in_new_memory()
+        };
+        ItsMemory { new_code, ..self }
+    }
+    /// For the memory of the next program. That may leave a core file again: execve(2). Not so on Linux if it has rights that the old one
+    /// hadn't, and here no program has any of its own.
+    #[must_use]
+    pub fn for_another_program(self) -> ItsMemory {
+        ItsMemory {
+            dumpable: Dumpable::Yes,
+            huge_pages: self.huge_pages,
+            new_code: if wrong!(TheNextProgramMayNotEither) {
+                self.new_code
+            } else {
+                self.new_code.in_new_memory()
+            },
+        }
+    }
     pub fn new_code(self) -> NewCode {
         self.new_code
     }
@@ -95,9 +124,6 @@ impl Itself {
         }
         self.new_code = to;
         Ok(())
-    }
-    pub fn secure_bits(self) -> SecureBits {
-        SecureBits(self.keeps_rights)
     }
 }
 
@@ -376,7 +402,7 @@ impl From<HugePages> for Answer {
 /// Whether a process may get new code: memory that it can write to and run, or that it can run from now on. PR_SET_MDWE(2const). Any
 /// other number is EINVAL, and all 64 bits count.
 ///
-/// It's in [`Itself`], and only [`Itself::may_get_code`] changes it.
+/// It's in [`ItsMemory`], and only [`ItsMemory::may_get_code`] changes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewCode {
     May,

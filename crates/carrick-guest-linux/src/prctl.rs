@@ -63,10 +63,11 @@ pub(crate) fn prctl<S: Sys>(
             done()
         }
         Prctl::SetDumpable => {
-            about.sets_dumpable(at, one_of(value)?);
+            let may = one_of(value)?;
+            about.its_memory(at, |its| its.dumpable = may);
             done()
         }
-        Prctl::Dumpable => about.dumpable(at).into(),
+        Prctl::Dumpable => about.its_memory(at, |its| its.dumpable).into(),
         Prctl::SetKeepsRights => {
             let keeps: KeepsRights = one_of(value)?;
             about.itself(at, |itself| itself.keeps_rights = keeps);
@@ -114,23 +115,23 @@ pub(crate) fn prctl<S: Sys>(
                 return Err(unwritten::<S>());
             }
             let huge = value.any();
-            about.itself(at, |itself| itself.huge_pages = huge);
+            about.its_memory(at, |its| its.huge_pages = huge);
             done()
         }
         Prctl::HugePages => {
             zeros([value, third, fourth, fifth])?;
-            about.itself(at, |itself| itself.huge_pages).into()
+            about.its_memory(at, |its| its.huge_pages).into()
         }
         Prctl::SetNewCode => {
             let code = one_of(value)?;
             zeros([third, fourth, fifth])?;
-            let went = about.itself(at, |itself| itself.may_get_code(code));
+            let went = about.its_memory(at, |its| its.may_get_code(code));
             went.map_err(|NoWayBack| Errno::EPERM)?;
             done()
         }
         Prctl::NewCode => {
             zeros([value, third, fourth, fifth])?;
-            about.itself(at, |itself| itself.new_code()).into()
+            about.its_memory(at, |its| its.new_code()).into()
         }
         Prctl::Unknown => return Err(Errno::EINVAL.into()),
         Prctl::Unwritten => return Err(unwritten::<S>()),

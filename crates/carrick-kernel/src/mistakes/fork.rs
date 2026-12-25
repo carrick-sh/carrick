@@ -1,5 +1,13 @@
 //! What can go wrong in `fork.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
+    ALentSpaceIsACopy => ["carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
+    /// A child counts as one more program in its parent's space, though it may never be there.
+    ABorrowerCountsTooEarly => [
+        "carrick-ladder vfork::a_vfork_without_memory_is_refused"
+            says "LEAVE: a space goes, and a program still has it",
+        "carrick-ladder a_parent_without_memory_for_the_number_is_killed"
+            says "LEAVE: a space goes, and a program still has it"];
     /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
     /// so these are the fewest that always show.
     AForkTakesFiveMore => ["carrick-ladder a_fork_costs_exactly_this"

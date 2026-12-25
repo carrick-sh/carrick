@@ -2,6 +2,7 @@
 //! `carrick-guest-linux` are compiled in here by their paths. So the scenarios run the very code that a real program's `fork`,
 //! `wait4`, `kill` and exit run, and only what is around it is the model's.
 use super::{
+    about::Memory,
     linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
     machine::first_program,
     platform::top,
@@ -104,12 +105,25 @@ impl<S: Sys> Its<S> {
     }
     /// As `fork` asks.
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        let child = self.member.expects(&mut cx.at, Some(Signal::SIGCHLD));
+        let child = self
+            .member
+            .expects(&mut cx.at, Some(Signal::SIGCHLD), Memory::Copied);
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let ready = cx
             .fork(roles.expect("there is memory"), |_| true, |_| ())
             .ok();
+        let ready = ready.expect("there is memory");
+        Ready { ready, child }
+    }
+    /// As `vfork` asks.
+    pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
+        let child = self
+            .member
+            .expects(&mut cx.at, Some(Signal::SIGCHLD), Memory::Lent);
+        let child = child.ok().expect("there is memory");
+        let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
+        let ready = cx.lend(roles.expect("there is memory"), |_| ()).ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }

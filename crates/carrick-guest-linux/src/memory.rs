@@ -196,7 +196,7 @@ fn new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> NewCode {
     if wrong!(NewCodeIsAlwaysWelcome) {
         return NewCode::May;
     }
-    me.about().itself(&mut cx.at, |itself| itself.new_code())
+    me.about().its_memory(&mut cx.at, |its| its.new_code())
 }
 fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
     new_code(cx, me) != NewCode::May
@@ -502,7 +502,7 @@ impl<S: Sys> Wanted<S> {
         let object = match file.what() {
             What::File(node, _) => Some(node.object(&mut cx.at)),
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF),
-            What::Null
+            What::Null(_)
             | What::Input(_)
             | What::Output(_)
             | What::Reading(_)

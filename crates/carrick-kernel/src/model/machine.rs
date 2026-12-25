@@ -11,11 +11,11 @@ use crate::{
     trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Ref, Space, Sys};
+use carrick_mem::{Memory, Note, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing, WallTime};
 use loom::{
-    sync::atomic::AtomicU32,
+    sync::atomic::{AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
 };
 use std::{
@@ -86,6 +86,8 @@ loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
+    /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
+    static NOTE: Cell<*const ()> = Cell::new(null());
 }
 
 /// All that one order's machine has.
@@ -200,6 +202,10 @@ fn sit_down<const ONE: bool>(cpu: usize) {
 pub fn runs<const ONE: bool>(me: Current<'static, Loom<ONE>>) {
     ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
 }
+/// It sees to a page fault from now on, and this is its note.
+pub fn faults<const ONE: bool>(note: &'static Note<Loom<ONE>>) {
+    NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
+}
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
     let others = &home::<Loom<ONE>>().others;
@@ -297,7 +303,11 @@ fn out() -> [u64; 3] {
 fn prepare(seat: &Seat, stack: KernelStack) {
     STACK_OF.with_borrow_mut(|all| all.push((seat, stack)))
 }
+/// Whoever asks this has ended its thread, or drops the last count on it. A child can do that for its lender, on a CPU of its own. It
+/// sees what the lender did last, because a [`Ref`] goes with [`Release`] and [`Acquire`]. But that count isn't loom's, so here a
+/// fence says the same. `the_last_ref_sees_what_the_others_did` shows under Miri that the count itself does.
 fn unused_stack(seat: &Seat) -> Option<KernelStack> {
+    fence(SeqCst);
     STACK_OF.with_borrow_mut(|all| {
         let place = all.iter().position(|(of, _)| ptr::eq(*of, seat))?;
         Some(all.swap_remove(place).1)
@@ -323,10 +333,14 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     }
     /// Whoever is ready runs whenever Loom wants that, so nobody has to give it a turn.
     fn pauses(_: &mut At<'_, ChangeL>) {}
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
-        Some(f(&unsafe { Current::new(me.as_ref()?) }, None))
+        let me = unsafe { Current::new(me.as_ref()?) };
+        // SAFETY: as above, from `faults`.
+        Some(f(&me, unsafe {
+            NOTE.with(Cell::get).cast::<Note<Self>>().as_ref()
+        }))
     }
 }
 

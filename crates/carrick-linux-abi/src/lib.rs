@@ -20,6 +20,7 @@
     clippy::unimplemented
 )]
 
+mod about;
 mod arm64_cpu;
 mod call;
 mod clock;
@@ -45,6 +46,9 @@ mod signal;
 mod stack;
 mod status;
 
+pub use about::{
+    AccessFlags, Control, ControlNumber, FileAdvice, PathFlags, StatFlags, StatxFlags, Wanted,
+};
 pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
@@ -70,7 +74,7 @@ pub use pid::{
 };
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
-    Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
+    ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;

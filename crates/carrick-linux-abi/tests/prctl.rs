@@ -1,8 +1,8 @@
 //! What a thread says about itself with prctl(2).
 use carrick_linux_abi::{
-    Ambient, Answer, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, FromAnyArg, FromArg,
-    HugePages, InAnInt, IsIn, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, Prctl,
-    Signal, TimerSlack,
+    Ambient, Answer, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, Dumpable, FromAnyArg,
+    FromArg, HugePages, InAnInt, IsIn, ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack,
+    Orphans, Prctl, Signal, TimerSlack,
 };
 use carrick_wire::{Cursor, bytes_of};
 
@@ -48,7 +48,6 @@ fn a_child_and_the_next_program_have_most_of_it() {
     says.orphans = Orphans::ComeHere;
     says.keeps_rights = KeepsRights::Yes;
     says.broken_memory = BrokenMemory::Early;
-    says.huge_pages = HugePages::Never;
     says.may_be_late(slack(12_345));
 
     let child = says.for_a_child();
@@ -60,7 +59,6 @@ fn a_child_and_the_next_program_have_most_of_it() {
     assert_eq!(child.orphans, Orphans::GoOn, "a child's orphans");
     assert_eq!(child.keeps_rights, KeepsRights::Yes);
     assert_eq!(child.broken_memory, BrokenMemory::Early);
-    assert_eq!(child.huge_pages, HugePages::Never);
     assert_eq!(late(child), 12_345, "a child's timers");
 
     // What the next program has of the parent's.
@@ -82,6 +80,18 @@ fn a_child_and_the_next_program_have_most_of_it() {
     }
 }
 
+/// What is said about a memory stays in a copy of it. The next program's may leave a core file again.
+#[test]
+fn a_copied_memory_says_the_same() {
+    let mut says = ItsMemory::FIRST;
+    says.dumpable = Dumpable::No;
+    says.huge_pages = HugePages::Never;
+    assert_eq!(says.copied(), says, "a child with a copy");
+    let next = says.for_another_program();
+    says.dumpable = Dumpable::Yes;
+    assert_eq!(next, says, "the next program's memory");
+}
+
 /// PR_SET_MDWE(2const). There is no way back. If a process has asked for its own memory only, its children are free of it, and so is the
 /// next program.
 #[test]
@@ -89,7 +99,7 @@ fn whoever_gets_no_new_code_gets_none_any_more() {
     const ALL: [NewCode; 3] = [NewCode::May, NewCode::Never, NewCode::NeverHere];
     for first in ALL {
         for then in ALL {
-            let mut its = Itself::FIRST;
+            let mut its = ItsMemory::FIRST;
             assert_eq!(its.new_code(), NewCode::May);
             its.may_get_code(first).expect("it has said nothing yet");
             let free = first == NewCode::May || first == then;
@@ -104,7 +114,7 @@ fn whoever_gets_no_new_code_gets_none_any_more() {
             };
             let next = its.for_another_program().new_code();
             assert_eq!(next, in_new_memory, "the next program, {what}");
-            let child = its.for_a_child().new_code();
+            let child = its.copied().new_code();
             assert_eq!(child, in_new_memory, "a child, {what}");
         }
     }

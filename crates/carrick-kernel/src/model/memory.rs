@@ -2,11 +2,12 @@
 //!
 //! Here the bits that say who gives are loom's, so whoever reads one without the lock may see an old value.
 use super::{
-    machine::{beside, join_all, nothing_is_left, reach, runs, start_with, wait_for},
+    machine::{beside, faults, join_all, nothing_is_left, reach, runs, start_with, wait_for},
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
-use carrick_mem::{Bytes, Counted, Sys};
+use carrick_mem::{Bytes, Counted, Note, Ref, Space, Sys};
+use loom::sync::atomic::{AtomicU32, Ordering::AcqRel};
 use std::iter;
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
@@ -17,6 +18,8 @@ scenarios! {
     three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3);
     a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None;
     a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3);
+    two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3);
+    a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -88,6 +91,81 @@ fn beside_a_piece<const ONE: bool>() {
     wait_for::<ONE>(1);
     let frame = take::<ONE>();
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
+    drop(frame);
+    over(all)
+}
+
+/// A count on a space. Loom doesn't see the number in a [`Ref`], and so it doesn't know that whoever drops the last one sees all that
+/// the others did before. This says that to it.
+#[derive(Clone)]
+struct Has<const ONE: bool> {
+    space: Ref<Space<Loom<ONE>>>,
+    seen: &'static AtomicU32,
+}
+impl<const ONE: bool> Has<ONE> {
+    /// A program lets go of the space.
+    fn lets_go(&self, note: Option<&Note<Loom<ONE>>>) {
+        self.space.lets_go(&mut top(), note)
+    }
+    fn goes(self) {
+        self.seen.fetch_add(1, AcqRel);
+        drop(self.space)
+    }
+}
+/// Two programs are in one space, and nobody has a free frame. This CPU's program is refused a page.
+fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Note<Loom<ONE>>) {
+    let (_, mut all) = with_free::<ONE>(2);
+    let space = Space::<Loom<ONE>>::new(&mut top());
+    let space = space.expect("one for its root, and one to cut");
+    (0..2).for_each(|_| space.is_for_one_more(&mut top()));
+    all.extend(iter::from_fn(take::<ONE>));
+    let note = Box::leak(Box::default());
+    faults(note);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(
+        note.is_here(),
+        "it was refused a page, and doesn't end of it"
+    );
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    (all, Has { space, seen }, note)
+}
+/// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
+fn has_gone<const ONE: bool>(note: &Note<Loom<ONE>>) {
+    note.goes();
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    faults::<ONE>(Box::leak(Box::default()))
+}
+/// Both let go at the same moment, and one of them had been refused a page. Exactly one of the two is the last: the space itself looks
+/// when it goes. And whoever wants frames afterwards gets what the space had, and then hears that there is none.
+fn two_let_go<const ONE: bool>() {
+    let (all, space, note) = refused::<ONE>();
+    let theirs = space.clone();
+    beside::<ONE>(move || {
+        theirs.lets_go(None);
+        theirs.goes()
+    });
+    space.lets_go(Some(note));
+    space.goes();
+    has_gone(note);
+    join_all::<ONE>();
+    // If the note were still there, the last of these would wait for ever.
+    let its: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    assert!(!its.is_empty(), "no memory, and a space has gone");
+    drop(its);
+    over(all)
+}
+/// The other program has let go before, and the refused one is the last. But a CPU still has a count on the space, and drops it only
+/// now. Whoever is next in line waits for that, and gets a frame.
+fn is_the_last<const ONE: bool>() {
+    let (all, space, note) = refused::<ONE>();
+    let of_a_cpu = space.clone();
+    space.lets_go(None);
+    beside::<ONE>(move || of_a_cpu.goes());
+    space.lets_go(Some(note));
+    space.goes();
+    has_gone(note);
+    let frame = take::<ONE>();
+    assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
     over(all)
 }
