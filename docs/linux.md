@@ -367,7 +367,7 @@ Nobody has chosen these for good. Don't rely on them.
 ## Missing, and often wanted
 
 - **Files.** A program can read the files of an image, but no program can start with one yet, and it
-  can't write any. There is no `/proc`, `/dev` or `/tmp`.
+  can't write any. There is no `/proc` or `/tmp`.
 - **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
   and a child gets a copy of that.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
