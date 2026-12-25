@@ -289,7 +289,7 @@ mod tests {
                     let asked = Questions::about(name).map(|about| about.of(all_of(arch)).len());
                     let on = arch.name();
                     assert!(
-                        asked > Ok(0),
+                        matches!(asked, Ok(1..)),
                         "nobody asks Linux about {name} on {on}: {asked:?}"
                     );
                 }
