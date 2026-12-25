@@ -187,22 +187,24 @@ const PAGE: u64 = 4096;
 const LEN: u64 = 5000;
 /// What comes back: the same, zeros up to the end of that page, and then a page of zeros that nobody has touched.
 const BACK: u64 = 3 * PAGE;
+/// Where a child's last byte is. It's so far behind the others that no kernel brings its page along with one of theirs.
+const LAST: u64 = 100 * PAGE;
 /// Pages that nobody touches before a child does.
 #[repr(C, align(4096))]
-struct Untouched(UnsafeCell<[u8; 4 * PAGE as usize]>);
+struct Untouched(UnsafeCell<[u8; (LAST + PAGE) as usize]>);
 // SAFETY: this program has no threads.
 unsafe impl Sync for Untouched {}
-static UNTOUCHED: Untouched = Untouched(UnsafeCell::new([0; 4 * PAGE as usize]));
+static UNTOUCHED: Untouched = Untouched(UnsafeCell::new([0; (LAST + PAGE) as usize]));
 
-/// Sends back what it reads, and more. Its very last act is a byte of its own, 0, from yet another page. So if that has gone out,
-/// nothing can come between.
+/// Sends back what it reads, and more. Its very last act is a byte of its own, 0, from yet another page. So it needs memory while it has
+/// the output's turn. Once that byte has gone out, nothing can come between.
 fn child(from: u64, to: u64) -> ! {
     let pages = UNTOUCHED.0.get().cast::<u8>();
     if take(from, pages, LEN + 1) != LEN {
         exit(6)
     }
     give(to, pages, BACK);
-    give(1, pages.wrapping_add(BACK as usize), 1);
+    give(1, pages.wrapping_add(LAST as usize), 1);
     exit(7)
 }
 /// Did all go as it should? If not, its child was killed.

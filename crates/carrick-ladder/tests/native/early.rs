@@ -489,7 +489,7 @@ fn every_source_is_on_a_list() {
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
-    ask_linux(|image| !matches!(image, Image::Official(_)))
+    ask_linux(|_| true) // Never lands: it asks for the official images too, for their records.
 }
 
 /// The same for the official images. No check may depend on somebody else's server, so this one has to be asked for. It asks the server
