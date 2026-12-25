@@ -234,18 +234,35 @@ thread_start:
 // copy_out_asm(x0 = to the program, x1 = from, x2 = len). Words are aligned on the program's side.
 // So none reaches into a second page, a refused one has moved nothing, and each of the program's
 // bytes is read or written once.
+//
+// Eight words for each turn, as long as there are so many. No instruction that asks for the program's
+// own rights moves two. If one is refused, `refused_after_\n` knows how many of its turn have gone before it.
 copy_in_asm:
     cbz x2, copied
     tst x1, #7
     b.ne copy_in_byte
-    subs x3, x2, #8
-    b.lo copy_in_byte
+    subs x3, x2, #64
+    b.lo 2f
+1:
+    .irp n, 0, 8, 16, 24, 32, 40, 48, 56
+copy_in_\n:
+    ldtr x4, [x1, #\n]
+    str x4, [x0, #\n]
+    .endr
+    add x0, x0, #64
+    add x1, x1, #64
+    mov x2, x3
+    subs x3, x3, #64
+    b.hs 1b
+2:  subs x3, x2, #8
+    b.lo 3f
 copy_in_word:
     ldtr x4, [x1]
     str x4, [x0], #8
     add x1, x1, #8
     mov x2, x3
-    b copy_in_asm
+    b 2b
+3:  cbz x2, copied
 copy_in_byte:
     ldtrb w4, [x1]
     strb w4, [x0], #1
@@ -256,16 +273,44 @@ copy_in_byte:
 copy_out_asm:
     cbz x2, copied
     tst x0, #7
-    b.ne 1f
-    subs x3, x2, #8
-    b.lo 1f
+    b.ne 4f
+    subs x3, x2, #64
+    b.lo 2f
+1:  ldp x4, x5, [x1]
+    ldp x6, x7, [x1, #16]
+    ldp x8, x9, [x1, #32]
+    ldp x10, x11, [x1, #48]
+copy_out_0:
+    sttr x4, [x0]
+copy_out_8:
+    sttr x5, [x0, #8]
+copy_out_16:
+    sttr x6, [x0, #16]
+copy_out_24:
+    sttr x7, [x0, #24]
+copy_out_32:
+    sttr x8, [x0, #32]
+copy_out_40:
+    sttr x9, [x0, #40]
+copy_out_48:
+    sttr x10, [x0, #48]
+copy_out_56:
+    sttr x11, [x0, #56]
+    add x0, x0, #64
+    add x1, x1, #64
+    mov x2, x3
+    subs x3, x3, #64
+    b.hs 1b
+2:  subs x3, x2, #8
+    b.lo 3f
     ldr x4, [x1], #8
 copy_out_word:
     sttr x4, [x0]
     add x0, x0, #8
     mov x2, x3
-    b copy_out_asm
-1:  ldrb w4, [x1], #1
+    b 2b
+3:  cbz x2, copied
+4:  ldrb w4, [x1], #1
 copy_out_byte:
     sttrb w4, [x0]
     add x0, x0, #1
@@ -274,6 +319,11 @@ copy_out_byte:
 copied:
     mov x0, x2
     ret
+.irp n, 0, 8, 16, 24, 32, 40, 48, 56
+refused_after_\n:
+    sub x0, x2, #\n
+    ret
+.endr
 
 // What was at x0, or REFUSED. user_swap_asm puts w2 there if it was w1.
 user_load_asm:
@@ -295,9 +345,13 @@ refused:
     ret
 
 .section .rodata, "a"
-// The only kernel instructions that may fault, and where each goes on.
+// The only kernel instructions that may fault, and where each goes on. The words of a turn come first: `cpu.rs` counts on it.
 .balign 8
 recovery:
+    .irp n, 0, 8, 16, 24, 32, 40, 48, 56
+    .quad copy_in_\n, refused_after_\n
+    .quad copy_out_\n, refused_after_\n
+    .endr
     .quad copy_in_word, copied
     .quad copy_in_byte, copied
     .quad copy_out_word, copied

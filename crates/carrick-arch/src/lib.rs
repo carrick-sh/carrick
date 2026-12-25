@@ -114,6 +114,15 @@ pub unsafe trait Arch: Sized + 'static {
     /// Where the kernel sees this frame. The address never changes, and neighbouring frames are
     /// neighbours there too.
     fn window(frame: Frame) -> NonNull<u8>;
+    /// Makes zeros of so many neighbouring frames, from this one on. A CPU that has something better for whole frames than
+    /// for any other bytes uses it here.
+    ///
+    /// # Safety
+    /// They are RAM, and nobody else reads or writes there meanwhile.
+    unsafe fn clear(first: Frame, Pages(pages): Pages) {
+        // SAFETY: the caller's.
+        unsafe { Self::window(first).write_bytes(0, pages * PAGE) }
+    }
 
     /// Copies from the program whose space is active, up to the first byte that the CPU refuses. Returns
     /// how many were *not* copied. It never sleeps and never repairs a page.
