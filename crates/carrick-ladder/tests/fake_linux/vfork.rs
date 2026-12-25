@@ -548,3 +548,249 @@ fn two_programs_do_what_they_want_in_one_memory() {
         },
     )
 }
+/// The child is about to fill memory, and somebody else to want some.
+const FILLS: u64 = FIRST;
+const WANTS: u64 = SECOND;
+/// The parent has found all as it has to be.
+const GOES_ON: u64 = THIRD;
+/// The first process begins with these two: [`beside_a_refused_borrower`].
+const BEGINS: u64 = SECOND + 40;
+const NOW: u64 = SECOND + 48;
+/// Where the child's pages are, and how many frames there are when it begins. It wants more. The first page has a mark.
+const PLACE: u32 = 0x1000_0000;
+const LEN: u32 = PAGE as u32;
+const FRAMES: u64 = 20;
+const MANY: Range<u32> = IN_THE_PIPE..IN_THE_PIPE + 40;
+const MARK: u64 = 77;
+/// So many pages somebody else wants, and so many has the child's pipe.
+const SOME: u32 = 10;
+const IN_THE_PIPE: u32 = 16;
+fn touches(all: &mut Family, pages: Range<u32>) {
+    let steps = pages.map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+    all.0.extend(steps)
+}
+/// A child that has its parent's memory, and fills the machine's.
+fn fills_memory(all: &mut Family, has_a_pipe: bool) -> Begin {
+    let child = all.here();
+    if has_a_pipe {
+        all.pipes(OWN, 0, [3, 4]);
+        let len = IN_THE_PIPE * LEN;
+        all.moves(WRITE, [4, len], PLACE.into(), bytes(len as usize))
+    }
+    all.0.push(Step::Store(PLACE.into(), MARK));
+    all.comes_to(FILLS);
+    touches(all, MANY);
+    all.ends();
+    child
+}
+/// The first process begins, and has room for those pages.
+fn has_the_pages(all: &mut Family) -> Begin {
+    let begins = all.here();
+    // It stops twice before it does anything. It may be its CPU that hears of the thief, and only between the two.
+    all.comes_to(BEGINS);
+    all.comes_to(NOW);
+    all.maps([PLACE, MANY.end * LEN], WRITES, 0, true);
+    begins
+}
+/// Memory is full, and the child of a `vfork` wants one page more. It is refused that, and ends of it. Somebody else needs memory just
+/// then, and is next in line. That one has to wait until all is back that comes back with the child, and no longer: the memory itself
+/// lives on with whoever else has it.
+///
+/// When the child wants its last page, a piece of the heap is on its way on another CPU, so the child waits for that. It's no page, so
+/// the child is refused. But its CPU, which has been woken, doesn't come, as if a program there computed for ever. So the other one
+/// gets in line first, and then its CPU has nobody else to run than the child.
+///
+/// Before all that somebody may be at a place for a while, and somebody else isn't there yet.
+fn beside_a_refused_borrower(
+    name: &str,
+    all: &Family,
+    begins: Begin,
+    before: Option<(u64, &[u64])>,
+) {
+    /// The size of the piece: 1,024 bytes. Nobody here wants one.
+    const SIZE: u64 = 4;
+    let its = super::HERE;
+    let thief = [
+        Step::Load(its),
+        Step::Call([DROP_ONE, FRAMES, SIZE]),
+        Step::Load(THERE),
+        Step::Call([GIVE, 0, 0]),
+    ];
+    alone(name, || {
+        let (mut host, mut slow) = (with_a_thief(5), Slow::new(PAGE));
+        let are_at = |host: &mut Host, slow: &mut Slow, want: &[u64], what| {
+            slow.serve(host, |_, _| ());
+            let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            let mut want = want.to_vec();
+            places.sort();
+            want.sort();
+            assert_eq!(places, want, "{what}")
+        };
+        let first = before.map(|(first, _)| first);
+        let holds = [BEGINS, NOW, WANTS, FILLS, GOES_ON, its, HAS_DROPPED, THERE];
+        let all_places = holds.into_iter().chain(first);
+        all_places.for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        are_at(&mut host, &mut slow, &[BEGINS], "nobody else is there");
+        launch(&mut host, 2, [0; 3], &code(&thief));
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(BEGINS);
+        are_at(&mut host, &mut slow, &[NOW, its], "the thief is there");
+        host.let_go(NOW);
+        if let Some((first, others)) = before {
+            let want = [&[its, first], others].concat();
+            are_at(&mut host, &mut slow, &want, "before all that");
+            host.let_go(first)
+        }
+        let want = [its, WANTS, FILLS];
+        are_at(&mut host, &mut slow, &want, "all are there");
+        let held = host.held();
+        let own = held.iter().find(|(_, at)| *at == FILLS);
+        let (own, _) = *own.expect("that was just now");
+        let woken = Host::WOKEN + u64::from(own.0);
+        // Lets go of the first, and then these are held.
+        let steps = [
+            (its, vec![HAS_DROPPED, WANTS, FILLS], "memory is taken"),
+            (FILLS, vec![HAS_DROPPED, WANTS], "the child waits"),
+            (
+                HAS_DROPPED,
+                vec![THERE, WANTS, woken],
+                "its CPU doesn't come",
+            ),
+            // The other one waits, and leaves its CPU to the child.
+            (WANTS, vec![THERE, woken, GOES_ON], "the parent goes on"),
+            (woken, vec![THERE, GOES_ON], "nobody was there"),
+            (GOES_ON, vec![THERE], "all have ended"),
+        ];
+        for (at, then, what) in steps {
+            if at == HAS_DROPPED {
+                host.hold_woken(own)
+            }
+            host.let_go(at);
+            are_at(&mut host, &mut slow, &then, what)
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the first ended");
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        stop(host)
+    })
+}
+/// What comes back with the child.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GivesBack {
+    /// The pages of a pipe that nobody else has.
+    APipe,
+    /// The kernel keeps up to 15 stacks that nobody uses. The child's is the 16th, and then the frames of eight go back.
+    Stacks,
+    /// Less than a page.
+    Nothing,
+}
+/// Another program is the next in line. The parent finds in its memory what the child has written.
+fn another_program_is_next(name: &str, gives: GivesBack) {
+    /// So many programs have a stack each, and are all there at once.
+    const HAVE_STACKS: u64 = FOURTH;
+    const STACKS: u32 = 15;
+    const OTHER: u32 = 2;
+    const FIRST_OF_THEM: u32 = 3;
+    let has_stacks = gives == GivesBack::Stacks;
+    let mut all = Family::new();
+    let other = all.here();
+    all.comes_to(WANTS);
+    touches(&mut all, MANY.start..MANY.start + SOME);
+    all.ends();
+    let child = fills_memory(&mut all, gives == GivesBack::APipe);
+    // One in the memory of the other, and each sleeps until the next one has ended.
+    let ends = all.here();
+    all.ends();
+    let have_stacks = all.here();
+    all.0.push(Step::Call(VFORK));
+    all.back(ends, 0);
+    let times = (STACKS - 2).into();
+    all.0.push(Step::Repeat { back: 2, times });
+    all.moves(WRITE, [4, 8], WORD, bytes(8));
+    all.comes_to(HAVE_STACKS);
+    all.ends();
+    let begins = has_the_pages(&mut all);
+    all.forks(other, OTHER);
+    let number = if has_stacks {
+        all.pipes(OWN, 0, [3, 4]);
+        all.forks(have_stacks, FIRST_OF_THEM);
+        // Then those are all there, and the next number is the child's.
+        all.moves(READ, [3, 8], WORD, bytes(8));
+        FIRST_OF_THEM + STACKS
+    } else {
+        OTHER + 1
+    };
+    // From here on that page is its own, and a wait needs no memory for it.
+    all.0.push(Step::Store(WORD, 0));
+    all.lends(LIKE_POSIX_SPAWN, child, number);
+    all.finds_at(PLACE.into(), MARK);
+    all.waits_for_one_that(number, SIGKILL);
+    all.comes_to(GOES_ON);
+    let end_of_the_other = match gives {
+        GivesBack::Nothing => SIGKILL,
+        GivesBack::APipe | GivesBack::Stacks => 0,
+    };
+    all.waits_for_one_that(OTHER, end_of_the_other);
+    // Until nobody is left.
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    let n = Answer::from(Errno::ECHILD).register();
+    all.0.push(Step::Until { back: 1, n });
+    all.ends();
+    let before = has_stacks.then_some((HAVE_STACKS, &[WANTS, FILLS][..]));
+    beside_a_refused_borrower(name, &all, begins, before)
+}
+#[test]
+fn a_refused_borrowers_pipe_is_for_the_next() {
+    another_program_is_next(
+        "vfork::a_refused_borrowers_pipe_is_for_the_next",
+        GivesBack::APipe,
+    )
+}
+#[test]
+fn a_refused_borrowers_stack_is_for_the_next() {
+    another_program_is_next(
+        "vfork::a_refused_borrowers_stack_is_for_the_next",
+        GivesBack::Stacks,
+    )
+}
+/// Then the next one is refused too. That shows that the other two tests are about what comes back.
+#[test]
+fn nobody_waits_for_a_memory_that_lives_on() {
+    another_program_is_next(
+        "vfork::nobody_waits_for_a_memory_that_lives_on",
+        GivesBack::Nothing,
+    )
+}
+/// The next in line is in the same memory. A program had lent it to one that had lent it on, and the one in the middle has been killed.
+/// So both run at the same time, and only one of them was refused.
+#[test]
+fn a_refused_borrower_ends_alone() {
+    const KILLS: u64 = FOURTH;
+    let mut all = Family::new();
+    let child = fills_memory(&mut all, true);
+    let middle = all.here();
+    all.lends(LIKE_POSIX_SPAWN, child, 4);
+    all.ends();
+    let killer = all.here();
+    all.comes_to(KILLS);
+    all.does([KILL, 3, SIGKILL]);
+    all.ends();
+    let begins = has_the_pages(&mut all);
+    all.forks(killer, 2);
+    // From here on that page is its own, and a wait needs no memory for it.
+    all.0.push(Step::Store(WORD, 0));
+    all.lends(VFORK, middle, 3);
+    all.comes_to(WANTS);
+    // The child never comes so far.
+    touches(&mut all, MANY.end - SOME..MANY.end);
+    all.finds_at(PLACE.into(), MARK);
+    all.waits_for_a_good_one(2);
+    all.waits_for_one_that(3, SIGKILL);
+    all.waits_for_one_that(4, SIGKILL);
+    all.waits_for_nobody();
+    all.comes_to(GOES_ON);
+    all.ends();
+    let before = Some((KILLS, &[FILLS][..]));
+    beside_a_refused_borrower("vfork::a_refused_borrower_ends_alone", &all, begins, before)
+}
