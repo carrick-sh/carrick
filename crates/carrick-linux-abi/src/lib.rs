@@ -21,6 +21,7 @@
 )]
 
 mod about;
+mod arm64_cpu;
 mod call;
 mod errno;
 mod fd;
@@ -29,6 +30,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod open;
@@ -44,6 +46,7 @@ mod status;
 pub use about::{
     AccessFlags, Advice, Control, ControlNumber, PathFlags, StatFlags, StatxFlags, Wanted,
 };
+pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
 };
@@ -53,6 +56,10 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use mapping::{
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
+    Stretch,
+};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{File, First, Payload, Told};
@@ -62,8 +69,8 @@ pub use pid::{
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
-pub use signal::{MaskChange, Signal, SignalSet};
-pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
+pub use signal::{Does, MaskChange, Signal, SignalSet};
+pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.

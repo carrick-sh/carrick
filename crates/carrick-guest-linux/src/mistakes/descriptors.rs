@@ -3,6 +3,8 @@ carrick_wire::mistakes! {
     /// `cp /dev/null x` stops, because the device that it has opened isn't the file that it has found.
     AnOpenNullIsAnotherFile => ["carrick-guest-linux attributes::tests::an_open_device_is_the_file_that_was_there"
         says "stat(/null), and fstat of the open one"];
+    /// Whoever sleeps at a pipe hears that it has been killed, and nothing else. So SIGTERM ends it, and SIGQUIT never does.
+    ASleeperIsDeaf => ["carrick-ladder a_signal_ends_a_pipes_wait" says "in a read, signal 3"];
     /// `fstat` says that a program's output and its errors are the same file.
     EveryOutputIsOneFile => ["carrick-guest-linux descriptors::tests::what_a_file_is"
         says "two outputs"];
@@ -64,6 +66,16 @@ carrick_wire::mistakes! {
     OnlyThreeSurviveAnExec => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
         "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
+    /// Whoever closes half a million descriptors keeps the CPU until all are closed, and doesn't hear a kill.
+    ClosingIsOneStretch => ["carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at"];
+    /// It gives way after each stretch, but goes on when it has been killed.
+    ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "turns after a kill"];
+    /// After its first stretch it has given way, and forgets the rest.
+    ClosingStopsAtABreath => ["carrick-ladder whoever_closes_many_gives_way" says "how the parent ended"];
+    /// Each stretch but the first begins one number too late, and that one stays open.
+    ALaterStretchSkipsOne => ["carrick-guest-linux descriptors::tests::no_hold_is_long" says "still open"];
+    /// Only the first stretch knows where the range ends. The others close whatever comes behind it.
+    ALaterStretchHasNoEnd => ["carrick-guest-linux descriptors::tests::no_hold_is_long" says "closed too much"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",

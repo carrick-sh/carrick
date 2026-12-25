@@ -8,11 +8,14 @@
 //! answered that. If several children have ended, it doesn't say who comes first, so nobody asks that here.
 //!
 //! Without an argument, it waits for one child or for any, until that one ends. The other questions each have an argument: `options`,
-//! `groups`, `usage`, `ignored` for a parent that doesn't want to hear of its children, and `clones` for children that don't end with
-//! SIGCHLD. Children that stop, go on or are killed need `kill`, and so does EINTR. They come with the signals.
+//! `groups`, `usage`, `ignored` for a parent that doesn't want to hear of its children, `clones` and `clones-usr1` for children that
+//! end without a signal or with another one than SIGCHLD, and `signals` for children that stop, go on or are killed, and for a wait
+//! that a handler interrupts.
 
 mod shared;
+mod shared_signals;
 use shared::*;
+use shared_signals::*;
 
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
@@ -244,9 +247,9 @@ fn options() {
     say_nobody(b"  and the lowest number ", LOWEST, WRONG);
     let bad = [living.child, NOWHERE, WNOHANG | WRONG, NOWHERE];
     say(b"  and no place for an answer ", call(WAIT4, bad));
-    let bad = [living.child, NOWHERE, WNOHANG, NOWHERE];
+    let bad = [living.child, NOWHERE, WNOHANG];
     say(
-        b"WNOHANG, a child that lives, no place for an answer ",
+        b"WNOHANG, a child that lives, no place for its status ",
         call(WAIT4, bad),
     );
     let child = living.let_go();
@@ -299,10 +302,12 @@ fn groups() {
     );
     say_nobody(b"  once more ", 0, 0);
     let with_it = with_it.let_go();
+    // If a kernel hasn't let it into that group, only the first one is there, and a wait that sleeps would never end.
+    has_ended(with_it);
     say_wait(
         b"the second one ends, a wait for its group ",
         group,
-        0,
+        WNOHANG,
         with_it,
     );
     say_nobody(b"  for a group with its number ", with_it.wrapping_neg(), 0);
@@ -348,6 +353,8 @@ fn usage() {
         b"  the place for the usage is as before ",
         (usage == OLD_USAGE).into(),
     );
+    let bad = [living.child, NOWHERE, WNOHANG, NOWHERE];
+    say(b"  no place for an answer ", call(WAIT4, bad));
     let child = living.let_go();
     let answer = wait_for(child, 0, &mut status, &mut usage);
     say(b"a child that ends ", is(answer, child));
@@ -457,15 +464,8 @@ fn ignored() {
 }
 /// clone(2): the lowest byte of the flags is the signal that the parent gets at the child's end. For wait4, a child with another one
 /// than SIGCHLD is a clone.
-fn clones() {
-    const SIGUSR1: u64 = 10;
-    // It would end this process.
-    sigaction(SIGUSR1, SIG_IGN, 0);
-    for (words, signal) in [
-        (&b"a child that ends with SIGCHLD"[..], SIGCHLD),
-        (b"a child that ends with SIGUSR1", SIGUSR1),
-        (b"a child that ends without a signal", 0),
-    ] {
+fn clones<const N: usize>(each: [(&[u8], u64); N]) {
+    for (words, signal) in each {
         title(words);
         let living = Living::new(signal, 1);
         for (words, options) in [
@@ -500,6 +500,84 @@ fn clones() {
     }
 }
 
+/// Waits until that has happened to a child, and leaves it to be told again: waitid(2).
+fn has(child: u64, what: u64) {
+    const P_PID: u64 = 1;
+    const WNOWAIT: u64 = 1 << 24;
+    must(call(WAITID, [P_PID, child, 0, what | WNOWAIT]));
+}
+fn signals() {
+    const WEXITED: u64 = 4;
+    let send = |child: u64, signal: u64| _ = must(call(KILL, [child, signal]));
+    block_only(NONE_AT_ALL);
+    for signal in [SIGTERM, SIGUSR1, LAST_SIGNAL, SIGCHLD] {
+        Action::plain(DEFAULT).set(signal);
+    }
+    title(b"a signal ends a child");
+    for signal in [SIGTERM, SIGUSR1, SIGKILL, LAST_SIGNAL] {
+        let Living { child, go: _go } = Living::new(SIGCHLD, 0);
+        send(child, signal);
+        say_wait(b"  its parent waits ", child, 0, child);
+    }
+    title(b"a child is stopped");
+    let Living { child, go: _go } = Living::new(SIGCHLD, 0);
+    let say_look = |words: &[u8], options: u64| say_wait(words, child, options | WNOHANG, child);
+    send(child, SIGSTOP);
+    has(child, WUNTRACED);
+    say_look(b"  no option ", 0);
+    say_look(b"  WCONTINUED ", WCONTINUED);
+    say_wait(b"  WUNTRACED, for any child ", ANY, WUNTRACED, child);
+    say_look(b"  once more ", WUNTRACED);
+    title(b"it goes on");
+    send(child, SIGCONT);
+    has(child, WCONTINUED);
+    say_look(b"  no option ", 0);
+    say_look(b"  WUNTRACED ", WUNTRACED);
+    say_wait(b"  WCONTINUED, for any child ", ANY, WCONTINUED, child);
+    say_look(b"  once more ", WCONTINUED);
+    title(b"it's stopped and goes on, and nobody waits in between");
+    send(child, SIGSTOP);
+    has(child, WUNTRACED);
+    send(child, SIGCONT);
+    has(child, WCONTINUED);
+    say_look(b"  WUNTRACED ", WUNTRACED);
+    say_look(b"  WUNTRACED and WCONTINUED ", WUNTRACED | WCONTINUED);
+    say_look(b"  once more ", WUNTRACED | WCONTINUED);
+    title(b"it's stopped and killed, and nobody waits in between");
+    send(child, SIGSTOP);
+    has(child, WUNTRACED);
+    send(child, SIGKILL);
+    has(child, WEXITED);
+    say_look(b"  WUNTRACED ", WUNTRACED);
+    title(b"SIGCHLD has a handler. A wait hears of its child all the same");
+    Action::heard(0).set(SIGCHLD);
+    let child = ends_with(5);
+    say_wait(b"  ", child, 0, child);
+    say_heard(b"  heard ");
+    title(b"another signal comes again and again");
+    let counts = Counts::new();
+    counts.action(0).set(SIGUSR1);
+    let living = Living::new(SIGCHLD, 6);
+    let caller = Caller::new(SIGUSR1);
+    let (answer, status) = wait(living.child, 0);
+    caller.enough();
+    say(b"  ", answer);
+    say(b"    the status ", status.into());
+    let child = living.let_go();
+    say_wait(b"  nobody sends it any more ", child, 0, child);
+    counts.action(SA_RESTART).set(SIGUSR1);
+    let caller = Caller::new(SIGUSR1);
+    let child = clone(SIGCHLD);
+    if child == 0 {
+        // Its parent hears some more first.
+        counts.wait_for_more(20);
+        exit(7)
+    }
+    say_wait(b"  with SA_RESTART ", child, 0, child);
+    caller.enough();
+}
+const SA_RESTART: u64 = 0x1000_0000;
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -512,7 +590,16 @@ fn main(start: Start) {
         b"groups" => groups(),
         b"usage" => usage(),
         b"ignored" => ignored(),
-        b"clones" => clones(),
+        b"clones" => clones([
+            (b"a child that ends with SIGCHLD", SIGCHLD),
+            (b"a child that ends without a signal", 0),
+        ]),
+        b"clones-usr1" => {
+            // It would end this process.
+            sigaction(SIGUSR1, SIG_IGN, 0);
+            clones([(b"a child that ends with SIGUSR1", SIGUSR1)])
+        }
+        b"signals" => signals(),
         _ => no_such_part(),
     }
 }

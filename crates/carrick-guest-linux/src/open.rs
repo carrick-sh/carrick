@@ -75,7 +75,8 @@ where
         args.flags.read(),
     )
 }
-/// Linux's order: the flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads.
+/// The flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads. That is Linux
+/// 6.12's order. 7.0 looks for the number before the text, and carrick does as 6.12 for now.
 fn open_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -87,11 +88,17 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
+    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
+    let open = &me.process.files.open;
+    if wrong!(ANumberComesFirst) {
+        let none = open.open_new(cx, |cx| &mut cx.at, numbers, |_, [_]| Err(Errno::ENOENT));
+        if none == Err(Errno::EMFILE) {
+            return Err(Errno::EMFILE.into());
+        }
+    }
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
-    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
     let mut number = None;
-    let open = &me.process.files.open;
     open.open_new(
         cx,
         |cx| &mut cx.at,
@@ -271,7 +278,7 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
-    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, why))?;
+    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }
@@ -316,7 +323,7 @@ fn way_of<S: Sys>(
         None => itself(cx, me, folder)?,
     };
     let way = link.target(&mut cx.at, &cx.me, Until::default());
-    let way = way.map_err(|why| early(cx, why, Errno::ENOENT))?;
+    let way = way.map_err(|why| early(cx, me, why, Errno::ENOENT))?;
     put(cx, to.first(way.len())?, &way)
 }
 fn link_at<S: Sys>(

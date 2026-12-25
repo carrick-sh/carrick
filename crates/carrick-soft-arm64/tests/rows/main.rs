@@ -21,12 +21,12 @@ mod machine;
 mod native;
 
 use carrick_soft_arm64::{
-    cpu::Cpu,
+    cpu::{Cpu, WINDOW_BLOCKS},
     dispatch::Stop,
     exception::Syndrome,
-    state::{StackSelect, VirtualAddress},
+    state::{RegisterValue, Sctlr, StackSelect, VirtualAddress},
 };
-use machine::{BASE, Machine, NODES, SH};
+use machine::{BASE, Flushed, Found, Machine, NODES, SH};
 use std::{
     hint,
     io::Write as _,
@@ -277,7 +277,7 @@ macro_rules! natively {
     };
 }
 natively! {
-    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair casp_casp casp_pair stray_casp slow_casp many_casp long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
     rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
@@ -296,6 +296,14 @@ rows! {
     cas_ldxr: [add_cas add_ldxr], MANY, N, Sum, "an add was lost";
     lock: [add_locked add_locked], MANY, N, Sum, "two had the lock";
     pair: [add_pair add_pair], MANY, N, Sum, "half of a pair was old";
+    casp_casp: [add_casp add_casp], MANY, N, Sum, "half of a pair was old";
+    casp_pair: [add_casp add_pair], MANY, N, Sum, "half of a pair was old";
+    /// One of them has an exclusive store left over that failed.
+    stray_casp: [stray_then_casp add_casp], MANY, N, Sum, "half of a pair was old";
+    /// One of them does it in Rust, with the other CPU stopped.
+    slow_casp: [add_casp_slowly add_casp], N, N / 10, Sum, "half of a pair was old";
+    /// Three of them stop all others, each for a window that the engine can't copy.
+    many_casp: [add_casp_slowly add_casp_slowly add_casp_slowly add_casp], N, N / 10, Sum, "half of a pair was old";
     /// The engine can't copy this window, so it stops the other CPU.
     long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
     long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
@@ -403,6 +411,45 @@ fn a_space_flush_is_for_a_programs_data() {
     let answers = Machine::new().a_program_reads_its_own();
     assert_eq!(answers, [[1, 2]; 2], "it used a page that was gone");
 }
+/// A CPU's tables have few places for many pages. A loop that uses two pages with the same ones mustn't throw one of them out
+/// for the other each time: it would walk the tables at every turn. That is what a kernel did whose stack and data
+/// happened to be so (#4682). Translations have four places, and pages that translated code uses by itself have two.
+#[test]
+fn pages_with_the_same_places_stay() {
+    let _one = one();
+    let costs = |pages| [5, 55].map(|rounds| Machine::new().costs_of_going_round(pages, rounds));
+    let [[few, _], [many, _]] = costs(4);
+    assert_eq!(few, many, "it walked the tables for them again");
+    let [[_, few], [_, many]] = costs(2);
+    assert_eq!(few, many, "translated code asked for them again");
+}
+/// So a flush has to look at each of those places. This goes over what a CPU has for a program's loads, stores and calls.
+#[test]
+fn a_flush_reaches_every_place() {
+    every_place(false);
+}
+#[test]
+fn another_cpus_flush_reaches_every_place() {
+    every_place(true);
+}
+fn every_place(by_another: bool) {
+    let _one = one();
+    let mut wrong = String::new();
+    for (flushed, name) in [
+        (Flushed::Page, "a page"),
+        (Flushed::Space, "a space"),
+        (Flushed::Everything, "everything"),
+    ] {
+        // As many as there are places of either kind. With more pages than places, some have gone before the flush.
+        for pages in [2, 4] {
+            let found = Machine::new().finds(pages, flushed, by_another);
+            if found != Found::all_right(pages) {
+                wrong += &format!("a flush of {name} left some of {pages}: {found:?}\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
 /// The one that it waits for may have no core, if there are more CPUs than those.
 #[test]
 fn whoever_waits_gives_its_core_away() {
@@ -487,6 +534,78 @@ fn a_loop_in_one_block_counts_its_steps() {
     assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
     assert_eq!(steps, 98);
     assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
+}
+/// `CASP` needs its page to be lent once. The slow way stops all other CPUs, and that is for pages that nobody may lend.
+#[test]
+fn a_swapped_pair_stays_in_translated_code() {
+    let _one = one();
+    // A lent page has its place by the last bits of its number. The two pairs differ in the bit that doesn't count, so a look
+    // at the wrong place finds one of them all the same.
+    for pair in [SH, SH + (2 << 20)] {
+        let machine = Machine::new();
+        let mut cpu = machine.cpu(at!(add_casp));
+        for (number, value) in [(0, machine.seen(pair)), (28, 1000)] {
+            cpu.state
+                .write_operand(machine::register(number), RegisterValue(value));
+        }
+        let (_, stop) = cpu.run(100_000);
+        assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+        assert_eq!(machine.get(pair), 1000);
+        let times = cpu.work.memory_exits;
+        // The load at the start finds no page either.
+        assert!(
+            times <= 1,
+            "it left translated code {times} times for {pair:#x}"
+        );
+    }
+}
+/// A `CASP` or a `CAS` isn't part of any exclusive that was there before it. It finishes, and stays in translated code. Only
+/// a load that nobody stored behind keeps the CPU out of it, and no longer than its window.
+#[test]
+fn an_exclusive_that_is_left_over_stops_no_atomic() {
+    let _one = one();
+    // Each of the two exclusives leaves it, and so does the load at the start.
+    for (name, entry, most) in [
+        ("a stray store and CASP", at!(stray_then_casp), 2),
+        ("a stray store and CAS", at!(stray_then_cas), 3),
+        (
+            "a stray store, CLREX, ERET and CASP",
+            at!(stray_and_back),
+            2,
+        ),
+        ("a load and CASP", at!(open_then_casp), 2 + WINDOW_BLOCKS),
+        (
+            "a load elsewhere and CASP",
+            at!(open_elsewhere_then_casp),
+            2 + WINDOW_BLOCKS,
+        ),
+    ] {
+        let (sum, times) = adds_alone(entry, |_| {});
+        assert_eq!(sum, 1000, "{name}: it never finished");
+        assert!(
+            times <= most,
+            "{name}: it left translated code {times} times"
+        );
+    }
+}
+/// Without the MMU no page is ever lent, so all of it runs in Rust.
+#[test]
+fn atomics_finish_without_the_mmu() {
+    let _one = one();
+    for (name, entry) in [("LDXR and STXR", at!(add_ldxr)), ("CASP", at!(add_casp))] {
+        let (sum, _) = adds_alone(entry, |cpu| cpu.state.el1.sctlr = Sctlr(0));
+        assert_eq!(sum, 1000, "{name}: it never finished");
+    }
+}
+/// 1,000 rounds on the machine's only CPU: how far the word is then, and how often it left translated code.
+fn adds_alone(entry: u64, change: impl FnOnce(&mut Cpu)) -> (u64, u64) {
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(entry);
+    cpu.state
+        .write_operand(machine::register(28), RegisterValue(1000));
+    change(&mut cpu);
+    let _ = cpu.run(100_000);
+    (machine.get(SH), cpu.work.memory_exits)
 }
 /// So do the choice of a stack pointer, the other one's value, and masking interrupts.
 #[test]
@@ -609,6 +728,7 @@ fn faults_are_those_of_a_real_cpu() {
         odd_acquire: SIGBUS
         odd_release: SIGBUS
         odd_exclusive: SIGBUS
+        odd_pair: SIGBUS
         odd_jump: SIGBUS
         nothing_there: SIGSEGV
         breakpoint: SIGTRAP

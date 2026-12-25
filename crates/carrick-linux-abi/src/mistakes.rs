@@ -71,22 +71,48 @@ carrick_wire::mistakes! {
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
+    /// A program maps memory to run code in, and can't run it.
+    MappedCodeCantRun => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mmap takes 0x4"];
+    /// `mprotect` changes something although it doesn't know what it was asked for.
+    MprotectTakesAnyRight => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mprotect takes 0x10"];
+    /// The last bytes of a mapping that aren't a whole page aren't there.
+    AByteMoreIsNoPage => ["carrick-linux-abi a_length_is_in_whole_pages" says "1 bytes"];
+    /// A length that wraps around once it's in large pages is only too long.
+    ALargeLengthNeverWraps => ["carrick-linux-abi a_length_in_large_pages" says "0xffffffffffe00001 bytes",
+        "carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A file is mapped from another place than the program has said.
+    AnyOffsetWillDo => ["carrick-linux-abi an_offset_is_a_whole_page" says "offset 0x1"];
+    /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
+    AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
+    /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
+    NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
+    /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
+    ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
+    /// A program that waives the promise of memory gets the limit all the same.
+    NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.
     ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
     /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
     AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
-    /// A program can hold SIGKILL back, or have it handled.
+    /// A program can hold SIGKILL back, or have it handled. The programs of the manual pages notice it too, but `kill` is the
+    /// first of them and never ends then. That says nothing about the reason, and takes a minute.
     AnySignalCanBeHeldBack => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
         "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
     /// `SIG_BLOCK` forgets which signals were held back before.
-    ABlockForgetsTheOthers => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
+    ABlockForgetsTheOthers => [
+        "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "rt_sigprocmask: not as on Linux"];
     /// A program that asks which flags of an action there are hears that it has them all.
-    EveryActionFlagIsKept => ["carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+    EveryActionFlagIsKept => [
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "rt_sigaction: not as on Linux"];
     /// A stack for signals may be too short for one.
-    AnyStackIsLongEnough => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
+    AnyStackIsLongEnough => [
+        "carrick-ladder another_stack_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
     /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
@@ -107,4 +133,11 @@ carrick_wire::mistakes! {
     NoProgramHeaders => [
         "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
         "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
+    /// An arm64 program that looks for a register that Linux keeps to itself finds 0 there.
+    EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
+    /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
+    TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
+    /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
+    /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
+    TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
 }

@@ -661,6 +661,32 @@ fn a_mask_has_nine_bits() {
     });
     assert_eq!(code_of(same), 0);
 }
+/// PR_SET_DUMPABLE(2const): only 0 and 1, and all 64 bits count. Of the operation only the low half does.
+#[test]
+fn a_process_may_leave_a_core_or_not() {
+    let raws = [0, 1, 2, 3, 1 << 32, 1 << 32 | 1, u64::MAX];
+    for raw in raws {
+        let linux = child(|| {
+            let set = ask(host::SYS_PRCTL, [1 << 32 | 4, raw]);
+            let now = ask(host::SYS_PRCTL, [1 << 32 | 3]);
+            // A child begins with what this process has, and that is 1.
+            set.map_or(2, |_| 0) | now.map_or(4, |now| now as i32)
+        });
+        let ours = Dumpable::from_arg(raw);
+        let may = Answer::from(ours.unwrap_or(Dumpable::Yes)).register() as i32;
+        let refused = if ours.is_none() { 2 } else { 0 };
+        assert_eq!(code_of(linux), refused | may, "{raw:#x}");
+    }
+    for (raw, what) in [
+        (3, Prctl::Dumpable),
+        (1 << 32 | 3, Prctl::Dumpable),
+        (4, Prctl::SetDumpable),
+        (1 << 32, Prctl::Another),
+        (u64::MAX, Prctl::Another),
+    ] {
+        assert_eq!(Prctl::from_any_arg(raw), what, "{raw:#x}");
+    }
+}
 #[test]
 fn a_descriptor_has_one_flag() {
     let null = File::open("/dev/null").expect("everybody's");

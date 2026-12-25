@@ -17,16 +17,17 @@ mod threads;
 
 pub use crate::one_each::OneEach as Fake;
 pub use host::{Asked, Host, total};
-pub use memory::{FakeFlush, FakePte, FakeRoot, frame_at};
+pub use memory::{FakeFlush, FakePte, FakeRoot, at_a_roots_end, frame_at, page_among_tables};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
 use crate::{
     alone,
     one_each::{Errands, OwnSeat, errands},
+    toy::map_pages,
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
-use carrick_mem::{ImageBytes, Mapped, NewMapping, Space};
+use carrick_mem::{ImageBytes, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -568,16 +569,13 @@ impl Fake {
         f: impl FnOnce(&mut At<'_, Top>, &Space<Fake>, UserVa) -> R,
     ) -> R {
         let space = Space::new(at).expect("memory for a space");
-        let new = NewMapping {
-            at: UserVa::new(1 << 22),
-            pages: Pages(pages),
-            rights: Rights {
-                write: true,
-                execute: false,
-            },
-            what: Mapped::Private(None),
+        let start = UserVa::new(1 << 22).expect("a program's address");
+        let pages = Pages(pages);
+        let rights = Rights {
+            write: true,
+            execute: false,
         };
-        let start = space.map(at, me, new).expect("memory for its pages");
+        map_pages(&space, at, me, VaRange { start, pages }, rights).expect("memory for its list");
         // SAFETY: `space` stays until `deactivate`.
         unsafe { space.activate() };
         let done = f(at, &space, start);
@@ -748,8 +746,20 @@ type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
 fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
     at.lock().expect("a panic ends the process")
 }
+std::thread_local!(static AT_FLUSH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) });
+/// Does `f` on this thread, and `then` in the middle of its first flush of stacks: no CPU can use them any more, and one may
+/// still know them.
+pub fn at_stack_flush<R>(then: impl FnOnce() + 'static, f: impl FnOnce() -> R) -> R {
+    AT_FLUSH.set(Some(Box::new(then)));
+    let done = f();
+    assert!(AT_FLUSH.take().is_none(), "there was no flush of stacks");
+    done
+}
 /// No CPU knows the stacks at these places any more.
 fn stacks_are_gone(places: Vec<usize>) {
+    if let Some(then) = AT_FLUSH.take() {
+        then()
+    }
     for place in places {
         let pages = lock(&STACK_AT[place]).take();
         for frame in pages.expect("there was a stack at this place") {

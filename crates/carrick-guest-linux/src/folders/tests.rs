@@ -480,6 +480,52 @@ fn a_long_list_is_killed() {
     })
 }
 
+/// The child lists the folder, and its parent sends it SIGQUIT. Their container goes on, so only the signal ends the list. As in
+/// `a_signal_ends_a_long_read`, SIGKILL wouldn't do here.
+#[test]
+fn a_signal_ends_a_long_list() {
+    const NAMES: usize = 3000;
+    const ROOM_FOR_ALL: u32 = 32 * NAMES as u32;
+    const CHILD: u32 = 2;
+    const SIGQUIT: u32 = 3;
+    alone("folders::tests::a_signal_ends_a_long_list", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/all");
+        let (parent, status) = (DATA + 1024, DATA + 2048);
+        let to = DATA + PAGE as u32;
+        let kills = [
+            Step::Load(parent.into()),
+            call(SYS_KILL, [CHILD, SIGQUIT]),
+            call(SYS_WAIT4, [CHILD, status, 0, 0]),
+            call(SYS_WRITE, [1, status, 4]),
+        ];
+        let both = forks(&[call(SYS_GETDENTS64, [FOLDER, to, ROOM_FOR_ALL])], &kills);
+        let steps = [&[call(SYS_OPEN, [path, 0])], &both[..]].concat();
+        let program = file_with(&steps, &texts.0, PAGE + ROOM_FOR_ALL as usize);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let image = tree((0..NAMES).map(|n| format!("{n}")));
+        let there = host.map_image(image.file());
+        // 256 names fit into 8 KiB.
+        let soon = to + (16 << 10);
+        for place in [parent, to, soon] {
+            host.hold(place.into())
+        }
+        let mut slow = Slow::new(ROOM);
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [parent, to]);
+        host.let_go(parent.into());
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held(), [], "it goes on and on");
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        assert_eq!(slow.closed[0], SIGQUIT.to_le_bytes(), "its status");
+        stop(host)
+    })
+}
+
 /// What Linux 6.12.115 said to `whatfiles lists`: a program with too little room, or a hole where the names go, or something that
 /// isn't a folder. The lengths of 2^31 and more are beside Linux in `tests/linux.rs`.
 #[test]

@@ -160,6 +160,53 @@ impl FromArg for ArchPrctl {
     }
 }
 
+/// What prctl(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prctl {
+    /// `PR_GET_DUMPABLE`
+    Dumpable,
+    /// `PR_SET_DUMPABLE`
+    SetDumpable,
+    /// Nobody has written it, or Linux doesn't know it either.
+    Another,
+}
+impl OnlyHere for Prctl {}
+impl FromAnyArg for Prctl {
+    fn from_any_arg(raw: u64) -> Prctl {
+        match low_half(raw) {
+            3 => Prctl::Dumpable,
+            4 => Prctl::SetDumpable,
+            _ => Prctl::Another,
+        }
+    }
+}
+/// Whether a process may leave a core file: PR_SET_DUMPABLE(2const). Anything but 0 and 1 is EINVAL, and here the upper half counts.
+/// 2 is for Linux itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dumpable {
+    No,
+    Yes,
+}
+impl OnlyHere for Dumpable {}
+impl FromArg for Dumpable {
+    fn from_arg(raw: u64) -> Option<Dumpable> {
+        match raw {
+            0 => Some(Dumpable::No),
+            1 => Some(Dumpable::Yes),
+            2 if wrong!(TwoIsAYes) => Some(Dumpable::Yes),
+            _ => None,
+        }
+    }
+}
+impl From<Dumpable> for Answer {
+    fn from(may: Dumpable) -> Answer {
+        Answer::number(match may {
+            Dumpable::No => 0,
+            Dumpable::Yes => 1,
+        })
+    }
+}
+
 /// What getrandom(2) may be asked for: `GRND_NONBLOCK` (1), `GRND_RANDOM` (2), and `GRND_INSECURE` (4), which the man page
 /// doesn't have yet. Anything else is EINVAL, and so are the last two together.
 ///
@@ -793,22 +840,28 @@ impl SigStack {
             len,
         }
     }
-    /// What a new program has, and what `sigaltstack` says after somebody has disabled it.
+    /// What a program has that the host starts.
     pub const NONE: SigStack = SigStack::new(
         Word::ZERO,
         SigStackFlags(SigStackFlag::DISABLE.0),
         Word::ZERO,
     );
-    /// What Linux makes of one that a program passes. Of the flags only `AUTODISARM` stays, and `DISABLE`. Then nothing is
-    /// left of the place.
+    /// Nothing is left of the place then, but whether it had `AUTODISARM` can still be seen. sigaltstack(2) doesn't say so, and
+    /// Linux does it, for a program that wants no other stack any more and for the next one after an `execve`.
+    #[must_use]
+    pub fn disabled(self) -> SigStack {
+        let disarms = self.flags.only(SigStackFlag::AUTODISARM.into());
+        SigStack {
+            flags: disarms.with(SigStackFlag::DISABLE),
+            ..SigStack::NONE
+        }
+    }
+    /// What Linux makes of one that a program passes. Of the flags only `AUTODISARM` stays, and `DISABLE`.
     pub fn kept<C: Cpu>(self) -> Result<SigStack, Errno> {
         let disarms = self.flags.only(SigStackFlag::AUTODISARM.into());
         match self.flags.disables() {
             None => Err(Errno::EINVAL),
-            Some(true) => Ok(SigStack {
-                flags: disarms.with(SigStackFlag::DISABLE),
-                ..SigStack::NONE
-            }),
+            Some(true) => Ok(self.disabled()),
             Some(false) if self.is_long_enough::<C>() || wrong!(AnyStackIsLongEnough) => {
                 Ok(SigStack::new(self.base, disarms, self.len))
             }

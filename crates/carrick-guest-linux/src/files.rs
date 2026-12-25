@@ -104,7 +104,7 @@ pub(crate) fn read<S: Sys>(
     let file = to_read(cx, me, args.fd.read()?)?;
     let whole = args.to.read()?;
     let (all, _) = split(whole, ByteCount::MAX);
-    take(cx, &file, whole.len(), all.len(), iter::once(all))
+    take(cx, me, &file, whole.len(), all.len(), iter::once(all))
 }
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
@@ -123,7 +123,7 @@ pub(crate) fn readv<S: Sys>(
     if len == 0 && !wrong!(NoBytesOfAFolder) {
         return Ok(ByteCount::capped(0));
     }
-    take(cx, &file, len, len, pieces_of(&all)?)
+    take(cx, me, &file, len, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for reading.
 fn to_read<S: Sys>(
@@ -145,6 +145,7 @@ fn to_read<S: Sys>(
 /// Bare: counts of bytes.
 fn take<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &OpenFile<S>,
     asked: usize,
     len: usize,
@@ -161,9 +162,9 @@ fn take<S: Sys>(
             };
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
             let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-            got.map(ByteCount::capped).map_err(|why| why.early(cx))
+            got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
-        What::File(file, next) => read::on(cx, file, next, asked, len, buffers),
+        What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, next, asked).into()),
         // Slice 3: standard input. The other two are never open for reading.
         What::Stream(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
@@ -196,7 +197,31 @@ pub(crate) fn close_range<S: Sys>(
     args: CloseRangeArgs,
 ) -> Result<(), Early> {
     let (which, flags) = (args.which.read()?, args.flags.read()?);
-    me.process.files.open.close_range(&mut cx.at, which, flags);
+    let open = &me.process.files.open;
+    in_stretches(cx, which, |at, which| open.close_range(at, which, flags))
+}
+/// For `execve`: the new program has none of the descriptors with close-on-exec.
+pub(crate) fn close_for_exec<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
+    let open = &me.process.files.open;
+    in_stretches(cx, Fd::STDIN, |at, first| open.close_for_exec(at, first))
+}
+/// Whoever is ready has a turn after each stretch, and a kill is heard there. `one` says what is left.
+fn in_stretches<S: Sys, T>(
+    cx: &mut Cx<'_, S>,
+    all: T,
+    mut one: impl FnMut(&mut At<'_, Top>, T) -> Option<T>,
+) -> Result<(), Early> {
+    let mut left = one(&mut cx.at, all);
+    while let Some(some) = left {
+        let alive = cx.breathe();
+        if !wrong!(ClosingIsDeaf) {
+            alive.or(Err(Early::Dying))?
+        }
+        if wrong!(ClosingStopsAtABreath) {
+            break;
+        }
+        left = one(&mut cx.at, some)
+    }
     Ok(())
 }
 arguments! {
@@ -307,8 +332,8 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
-        FileCommand::SetPipeSize => pipe::set_size(cx, &file, args.with.read())?.into(),
+        FileCommand::PipeSize => pipe::size(cx, me, &file)?.into(),
+        FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
@@ -420,8 +445,8 @@ pub(crate) fn ioctl<S: Sys>(
         }
         Control::Ready => {
             let ready = match file.what() {
-                What::File(file, next) => read::left(cx, file, next)?,
-                What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
+                What::File(file, next) => read::left(cx, me, file, next)?,
+                What::Reading(_) | What::Writing(_) => pipe::ready(cx, me, &file)?,
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }

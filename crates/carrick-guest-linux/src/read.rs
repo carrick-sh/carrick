@@ -9,7 +9,7 @@ use crate::{
     arguments,
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
-    paths,
+    paths, signal,
     write::{behind, split},
 };
 use carrick_files::{Attr, Node, ReadEnd};
@@ -49,9 +49,9 @@ impl Stretch {
         self.from.behind(done as u64).unwrap_or(self.from)
     }
 }
-fn attr<S: Sys>(cx: &mut Cx<'_, S>, file: &Node<S>) -> Result<Attr, Early> {
+fn attr<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<Attr, Early> {
     let attr = file.attr(&mut cx.at, &cx.me, Until::default());
-    attr.map_err(|why| paths::early(cx, why, Errno::EINVAL))
+    attr.map_err(|why| paths::early(cx, me, why, Errno::EINVAL))
 }
 
 /// Goes on where the last read has ended.
@@ -62,13 +62,14 @@ fn attr<S: Sys>(cx: &mut Cx<'_, S>, file: &Node<S>) -> Result<Attr, Early> {
 /// Bare: counts of bytes, as [`Stretch::of`] takes them.
 pub(crate) fn on<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &Node<S>,
     next: &Locked<Next, ObjectL, S>,
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
-    let attr = attr(cx, file)?;
+    let attr = attr(cx, me, file)?;
     let stretch = next.with(&mut cx.at, |next, _| {
         let stretch = Stretch::of(&attr, next.0, asked, len)?;
         let claimed = !wrong!(AReaderCopiesFirst);
@@ -77,7 +78,7 @@ pub(crate) fn on<S: Sys>(
         }
         Ok::<_, Errno>(stretch)
     })?;
-    let (done, end) = copy(cx, file, stretch, buffers);
+    let (done, end) = copy(cx, me, file, stretch, buffers);
     if wrong!(AReaderCopiesFirst) {
         next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
     }
@@ -117,26 +118,33 @@ fn so_far(done: usize, end: Result<(), Early>) -> Result<ByteCount, Early> {
 }
 /// How many bytes went to the program, and why there weren't more.
 ///
-/// Nothing is held meanwhile, so it can breathe. A handler for a signal doesn't end it: signal(7) has files among what is
-/// never interrupted.
+/// Nothing is held meanwhile, so it can breathe. A signal ends it only if it ends the process. A handler doesn't: signal(7) has
+/// files among what is never interrupted.
 ///
 /// Bare: a count of bytes.
 fn copy<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &Node<S>,
     stretch: Stretch,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> (usize, Result<(), Early>) {
     let mut done = 0;
     while done < stretch.len {
-        if done > 0 && !wrong!(ALongReadNeverBreathes) && cx.breathe().is_err() {
-            return (done, Err(Early::Dying));
+        if done > 0 && !wrong!(ALongReadNeverBreathes) {
+            let goes_on = if wrong!(ALongReadIsDeafToSignals) {
+                cx.breathe().map_err(Early::from)
+            } else {
+                signal::breathe(cx, me)
+            };
+            if goes_on.is_err() {
+                return (done, goes_on);
+            }
         }
         let some = stretch.len.saturating_sub(done).min(IN_ONE_STRETCH);
         let from = stretch.after(done).get();
         let mut to = Transfer::of_pieces(&cx.space, behind(buffers.clone(), done), some);
-        let (at, me) = (&mut cx.at, &cx.me);
-        let end = file.read(at, me, from, &mut to, Until::default());
+        let end = file.read(&mut cx.at, &cx.me, from, &mut to, Until::default());
         let copied = some.saturating_sub(to.left());
         if done == 0 || copied == some || !wrong!(ALaterHoleTakesItsStretch) {
             done = done.saturating_add(copied)
@@ -146,7 +154,9 @@ fn copy<S: Sys>(
             // The file has become shorter. An image doesn't.
             Ok(_) => break,
             Err(ReadEnd::Memory(why)) => return (done, Err(not_copied(cx, why).into())),
-            Err(ReadEnd::File(why)) => return (done, Err(paths::early(cx, why, Errno::EISDIR))),
+            Err(ReadEnd::File(why)) => {
+                return (done, Err(paths::early(cx, me, why, Errno::EISDIR)));
+            }
         }
     }
     (done, Ok(()))
@@ -156,10 +166,11 @@ fn copy<S: Sys>(
 /// than none.
 pub(crate) fn left<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &Node<S>,
     next: &Locked<Next, ObjectL, S>,
 ) -> Result<ControlNumber, Early> {
-    let size = attr(cx, file)?.size;
+    let size = attr(cx, me, file)?.size;
     let here = next.with(&mut cx.at, |next, _| next.0);
     let left = size.cast_signed().saturating_sub(here.get().cast_signed());
     Ok(ControlNumber::new(left))
@@ -201,9 +212,9 @@ pub(crate) fn pread64<S: Sys>(
         }
     };
     let (all, _) = split(whole, ByteCount::MAX);
-    let attr = attr(cx, file)?;
+    let attr = attr(cx, me, file)?;
     let stretch = Stretch::of(&attr, from, whole.len(), all.len())?;
-    let (done, end) = copy(cx, file, stretch, iter::once(all));
+    let (done, end) = copy(cx, me, file, stretch, iter::once(all));
     if wrong!(PreadMovesThePosition) {
         next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
     }
@@ -235,7 +246,7 @@ pub(crate) fn lseek<S: Sys>(
         What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::File(file, next) => (next, Position::new(attr(cx, file)?.size)),
+        What::File(file, next) => (next, Position::new(attr(cx, me, file)?.size)),
         What::Folder(_, next) => (next, None),
     };
     let end = || size.ok_or(Errno::EINVAL);

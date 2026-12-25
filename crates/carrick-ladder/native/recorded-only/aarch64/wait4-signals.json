@@ -1,0 +1,43 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "f10bd47b6022896d9377314d95a6abcb14047c6996c1a1b770a8a4bcb0f11f1b",
+  "args": [
+    "signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1078,
+  "stdout_sha256": "8dce65e3873b2a52293e3d379e4be9fdb6e97c14f2fb129676d0d0c3cebc0ca5",
+  "stdout": "a signal ends a child\n  its parent waits 1\n    the status 15\n  its parent waits 1\n    the status 10\n  its parent waits 1\n    the status 9\n  its parent waits 1\n    the status 64\na child is stopped\n  no option 0\n    the status 1515870810\n  WCONTINUED 0\n    the status 1515870810\n  WUNTRACED, for any child 1\n    the status 4991\n  once more 0\n    the status 1515870810\nit goes on\n  no option 0\n    the status 1515870810\n  WUNTRACED 0\n    the status 1515870810\n  WCONTINUED, for any child 1\n    the status 65535\n  once more 0\n    the status 1515870810\nit's stopped and goes on, and nobody waits in between\n  WUNTRACED 0\n    the status 1515870810\n  WUNTRACED and WCONTINUED 1\n    the status 65535\n  once more 0\n    the status 1515870810\nit's stopped and killed, and nobody waits in between\n  WUNTRACED 1\n    the status 9\nSIGCHLD has a handler. A wait hears of its child all the same\n  1\n    the status 1280\n  heard 1\n      17\nanother signal comes again and again\n  -4\n    the status 1515870810\n  nobody sends it any more 1\n    the status 1536\n  with SA_RESTART 1\n    the status 1792\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      101,
+      124,
+      129,
+      134,
+      135,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

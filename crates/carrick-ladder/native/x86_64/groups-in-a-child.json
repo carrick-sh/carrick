@@ -1,8 +1,8 @@
 {
   "program": "groups",
   "arch": "x86_64",
-  "program_sha256": "c9f52a89a41024fe433dbd1c707fbc4c6cc14a2ebc628e276529d96e988e69b9",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "eed477ac55ac4f9ded443cb106b25933f89291328abc32c0f862cfa5891b4518",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 2

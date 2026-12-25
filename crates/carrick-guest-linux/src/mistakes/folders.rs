@@ -17,4 +17,6 @@ carrick_wire::mistakes! {
     ASeekInThePauseIsMissed => ["carrick-guest-linux folders::tests::a_seek_in_the_pause_ends_a_list" says "a name twice in one answer"];
     /// However many names a folder has, all of them are copied before anybody else gets a turn or a kill is heard.
     AListNeverBreathes => ["carrick-guest-linux folders::tests::a_long_list_is_killed" says "it goes on and on"];
+    /// It breathes, and hears that its process has ended, but not a signal that its thread has to take first, such as SIGQUIT.
+    ALongListIsDeafToSignals => ["carrick-guest-linux folders::tests::a_signal_ends_a_long_list" says "it goes on and on"];
 }

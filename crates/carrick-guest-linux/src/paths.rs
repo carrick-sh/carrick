@@ -11,10 +11,10 @@ use crate::{
     exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
-    write,
+    signal,
 };
 use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
-use carrick_kernel::{Cx, StreamEnd};
+use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, Mode, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
@@ -142,12 +142,12 @@ pub(crate) fn find<S: Sys>(
 ) -> Result<Found<S>, Early> {
     let place = begin(cx, me, to, &path)?;
     let found = walk(&mut Steps::new(cx), place, path, last);
-    found.map_err(|why| walk_end(cx, why))
+    found.map_err(|why| walk_end(cx, me, why))
 }
-pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, why: WalkEnd) -> Early {
+pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: WalkEnd) -> Early {
     match why {
         WalkEnd::Refused(why) => why.into(),
-        WalkEnd::File(why) => early(cx, why, Errno::ENOTDIR),
+        WalkEnd::File(why) => early(cx, me, why, Errno::ENOTDIR),
         WalkEnd::Killed => Early::Dying,
     }
 }
@@ -180,9 +180,14 @@ fn begin<S: Sys>(
     Ok(Place { folder, ..place })
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
-pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, why: FileEnd, other_kind: Errno) -> Early {
+pub(crate) fn early<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    why: FileEnd,
+    other_kind: Errno,
+) -> Early {
     match why {
-        FileEnd::Ended(why) => write::early(cx, StreamEnd::Ended(why)),
+        FileEnd::Ended(why) => signal::ended(cx, me, why),
         FileEnd::NoMemory => Errno::ENOMEM.into(),
         FileEnd::Damaged => Errno::EIO.into(),
         FileEnd::OtherKind => other_kind.into(),

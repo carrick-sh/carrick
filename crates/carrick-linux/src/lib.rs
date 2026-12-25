@@ -2,12 +2,11 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use carrick::{LaunchSpec, Machine, Stdio, System};
-//! use carrick_linux::Program;
+//! use carrick::{LaunchSpec, Machine, Stdio};
+//! use carrick_linux::{Program, linux};
 //! use std::time::Duration;
 //!
-//! let system = System::from_kernel_file(std::fs::read("carrick-kernel-linux")?);
-//! let machine = Machine::new(system, Duration::from_secs(10))?;
+//! let machine = Machine::new(linux(), Duration::from_secs(10))?;
 //! let hello = Program {
 //!     path: c"/bin/hello".into(),
 //!     file: std::fs::read("hello")?,
@@ -34,6 +33,8 @@ pub mod mistakes;
 mod pack;
 
 use carrick::LaunchSpec;
+#[cfg(not(miri))]
+use carrick::System;
 use carrick_linux_abi::{self as abi, First, LINUX, Payload};
 pub use carrick_linux_abi::{Device, Feature, Features, Gid, MissingNeed, Mode, Uid};
 pub use carrick_wire::WallTime;
@@ -45,6 +46,18 @@ use std::{
     ffi::{CStr, CString},
     fmt, iter,
 };
+
+/// The kernel for Linux programs. It comes with this crate, for the CPU that you build for, so you need no other file.
+///
+/// Building it needs Rust's target `x86_64-unknown-none` or `aarch64-unknown-none-softfloat`. If that isn't there, the
+/// build says which command installs it. It needs nothing from the internet, and no flag, profile or Cargo config file of
+/// yours changes the kernel. Only on a nightly Rust, `[unstable]` in such a file still counts. And with `RUSTC_BOOTSTRAP` under
+/// `[env]` there, the kernel's symbols get other names, but its instructions stay the same.
+#[cfg(not(miri))]
+pub fn linux() -> System {
+    let file: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-kernel-linux"));
+    System::from_kernel_file(file)
+}
 
 /// A Linux program, and what it finds when it starts.
 #[derive(Clone, Debug, Default)]

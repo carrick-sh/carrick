@@ -9,6 +9,7 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 
+use carrick_wire::index;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
 
 pub const PAGE: usize = 4096;
@@ -20,6 +21,12 @@ const _: () = carrick_wire::check(
 /// A number of pages. A number of bytes is a plain integer, and every other size has a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pages(pub usize);
+impl Pages {
+    /// The most that there can be, if they are too many for a number.
+    pub const fn bytes(self) -> u64 {
+        self.0.saturating_mul(PAGE) as u64
+    }
+}
 
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
 ///
@@ -84,13 +91,13 @@ pub unsafe trait Arch: Sized + 'static {
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
     /// # Safety
-    /// `table` is zeroed, and nobody else uses it. It lives as long as the root, and so does every table that it
-    /// comes to name.
+    /// `table` is zeroed, and nobody else uses it. It lives as long as the root. Every table that it comes to name lives until
+    /// its name is gone and every CPU has flushed.
     unsafe fn new_root(table: Frame) -> Self::Root;
     /// Only `carrick-mem` calls it, and notes in [`CpuHead::space`] what is active.
     ///
     /// # Safety
-    /// `root` and every table under it live until this CPU activates something else.
+    /// `root` lives until this CPU activates something else, and so does every table that it names by then.
     unsafe fn activate(root: &Self::Root);
     /// No user mappings at all, so no program's flush needs to interrupt this CPU. One of
     /// [stacks](Arch::flush_stacks) does. Only `carrick-mem` calls it, as above.
@@ -98,8 +105,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// After writing entries that were absent. Every CPU's next look at a page table finds what this
     /// CPU wrote there before. A flush does this too.
     fn publish_entries();
-    /// Starts to drop every CPU's cached translations of `range`. **Change the entries first:** a CPU may look
-    /// at them again at once, and then keep what it finds, whatever is written there afterwards.
+    /// Starts to drop every CPU's cached translations of `range`, and what it remembers of the tables on the way there.
+    /// **Change the entries first:** a CPU may look at them again at once, and then keep what it finds, whatever is written
+    /// there afterwards.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
@@ -182,7 +190,20 @@ pub enum UserFault {
         va: u64,
         access: Access,
     },
+    /// It asks the CPU what that is or can do, in a way that only the kernel may. So a personality can answer instead. Only
+    /// arm64 has it: on x86-64 a program asks with `CPUID`, and hears what the host has chosen.
+    ReadsId(ReadsId),
 }
+/// The CPU has done nothing yet, and the program still is at this instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadsId {
+    pub from: IdRegister,
+    /// Which general register gets the answer. arm64's number 31 is none, and then nobody does.
+    pub into: u8,
+}
+/// A register in which a CPU says what it is or can do. The CPU's own layer says how it is numbered: `carrick_wire::arm64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdRegister(pub u32);
 
 pub trait UserRegs: Clone + Send + 'static {
     /// A new program's registers. Everything else is zero.
@@ -301,10 +322,15 @@ pub struct VaRange {
     pub pages: Pages,
 }
 impl VaRange {
+    /// Every whole page from `start` up to this address. None if that is below.
+    pub fn up_to(start: UserVa, end: u64) -> VaRange {
+        let len = end.saturating_sub(start.get());
+        let pages = Pages(index(len / PAGE as u64));
+        VaRange { start, pages }
+    }
     /// The first address behind it.
     pub fn end(self) -> u64 {
-        let len = self.pages.0.saturating_mul(PAGE) as u64;
-        self.start.get().saturating_add(len)
+        self.start.get().saturating_add(self.pages.bytes())
     }
     /// Whether there is a page that both have.
     pub fn meets(self, other: VaRange) -> bool {
