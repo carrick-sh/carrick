@@ -4,7 +4,8 @@
 //! PR_SET_MDWE(2const): a process says that it gets no new code. From then on nothing that it can write to can be run, and nothing
 //! becomes code that wasn't. The page names EACCES. It doesn't say what wins if something else is wrong too, nor whether a refused
 //! mapping leaves what was in its place, nor what the next program finds, also if the old one has asked for no new code only in its own
-//! memory (`PR_MDWE_NO_INHERIT`). Real Linux has answered that.
+//! memory (`PR_MDWE_NO_INHERIT`). And both pages, this one and PR_SET_THP_DISABLE(2const), say it of the process, and nothing of a child
+//! that has its parent's own memory: vfork(2). Real Linux has answered that.
 //!
 //! `prctl memory` asks which numbers the operation takes, and what a child has.
 
@@ -16,6 +17,10 @@ use shared_signals::*;
 
 const SET_MDWE: u64 = 65;
 const GET_MDWE: u64 = 66;
+const SET_THP_DISABLE: u64 = 41;
+const GET_THP_DISABLE: u64 = 42;
+/// What `vfork` is, with a stack of its own for the child.
+const LIKE_VFORK: u64 = CLONE_VM | CLONE_VFORK | SIGCHLD;
 
 /// `PR_MDWE_REFUSE_EXEC_GAIN` and `PR_MDWE_NO_INHERIT`
 const ONLY_HERE: u64 = 3;
@@ -101,6 +106,37 @@ fn only_here(path: &CStr) {
         say(b"  new memory for all three ", map(0, ONE, ALL, OWN));
         title(b"  the next program");
         again(path, c"free")
+    })
+}
+extern "C" fn says_both(_: u64) {
+    must(prctl([SET_THP_DISABLE, 1]));
+    must(prctl([SET_MDWE, ONLY_HERE]));
+    exit(0)
+}
+fn what_it_has() {
+    say(b"    no new code ", prctl([GET_MDWE]));
+    say(b"    no huge pages ", prctl([GET_THP_DISABLE]));
+    say(b"    new memory for all three ", map(0, ONE, ALL, OWN));
+}
+/// `path` is the program's own.
+extern "C" fn has_both(path: u64) {
+    title(b"  another child has");
+    what_it_has();
+    title(b"  the next program of that child");
+    // SAFETY: nobody changes it, and it's as long as the program.
+    again(unsafe { CStr::from_ptr(path as *const _) }, c"free")
+}
+/// The parent sleeps until its child has ended, or has become another program.
+fn one_memory(path: &CStr) {
+    title(b"two who have one memory");
+    in_a_child(|| {
+        ended(must(clone_does(LIKE_VFORK, [0; 3], says_both, 0)), 0);
+        title(b"  a child has said both, and its parent has");
+        what_it_has();
+        let child = clone_does(LIKE_VFORK, [0; 3], has_both, path.as_ptr() as u64);
+        ended(must(child), 0);
+        title(b"  after that the parent has");
+        what_it_has()
     })
 }
 fn new_mappings() {
@@ -233,6 +269,7 @@ fn main(start: Start) {
         b"" => {
             the_arguments();
             only_here(start.path);
+            one_memory(start.path);
             let [code, data, both] = [READ | EXEC, READ | WRITE, ALL].map(|may| pages(4, may));
             say(b"no new code from now on ", prctl([SET_MDWE, 1]));
             new_mappings();

@@ -27,8 +27,8 @@ carrick_wire::mistakes! {
     ItsNumberIsAnother => ["carrick-ladder programs_from_the_manuals" says "robust_list-others: not as on Linux"];
     /// A process that may not leave a core file has a child that may.
     EveryChildMayLeaveACore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
-    /// A process lends its memory, and the child still speaks only for itself about core files.
-    ALentMemoryHasItsOwnWord => ["carrick-ladder programs_from_the_manuals" says "vforks: not as on Linux"];
+    /// A process lends its memory, and the child still speaks only for itself about core files and new code.
+    ALentMemoryHasItsOwnWord => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// A child with a copy of the memory speaks for its parent too.
     ACopyHasItsParentsWord => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
     /// A child leaves a memory that it had from its parent, and what is said of that changes too.
