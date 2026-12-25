@@ -11,7 +11,7 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{launch, launch_file, on_carrick, on_linux},
+    run::{launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
@@ -48,7 +48,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
@@ -120,7 +120,7 @@ fn all_run(features: Features) {
             eprintln!("{}: {counts:?}", spec.name);
             leaves_only_for_that(&counts, 2);
             if SLICE_2.contains(&spec.name) {
-                assert_eq!(count(&counts, Count::UnknownCall), 0, "{}", spec.name)
+                assert_eq!(gaps(&counts), 0, "{}", spec.name)
             }
             ran += 1;
         }
@@ -140,7 +140,7 @@ fn whatever_isnt_timed_yet_lacks_something() {
             let running = machine.run(launch(programs::named(name), &["1"]));
             let output = running.expect("a launch").wait_with_output();
             output.expect("it runs");
-            let lacks = count(&stop(machine), Count::UnknownCall);
+            let lacks = gaps(&stop(machine));
             assert!(
                 lacks > 0,
                 "{name} lacks nothing, so it's no longer true that {why}. Move it from `NOT_TIMED_YET` to `TIMED`"
@@ -193,6 +193,10 @@ fn leaves_only_for_that(counts: &Counts, cpus: u64) {
 }
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
+}
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(counts: &Counts) -> u64 {
+    count(counts, Count::UnknownCall) + count(counts, Count::HandlerMissed)
 }
 /// What is still out in the end.
 fn left(counts: &Counts) -> Out {
@@ -573,6 +577,28 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl
+        | Call::Mremap
+        | Call::Madvise
+        | Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo
         | Call::Unknown(_) => false,
     }
 }

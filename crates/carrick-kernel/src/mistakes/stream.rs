@@ -41,6 +41,9 @@ carrick_wire::mistakes! {
         says "SLOT: the host took no bytes, and doesn't say why"];
     /// The host never opened a stream, and is asked to close it.
     CloseUnknown => ["carrick-ladder an_open_that_the_host_refuses" says "the host knows no such stream"];
+    /// A `Close` says how many requests came before it, and leaves out those that brought bytes.
+    ACloseForgetsTheSends => ["carrick-ladder the_last_end_closes_after_the_bytes"
+        says "requests about it have come before its `Close`"];
     /// The host closes its end while somebody copies, and those bytes stay queued.
     WroteAfterBroken => ["carrick-ladder a_host_that_closes_beside_a_writer"
         says "the host takes no more, and gets more"];

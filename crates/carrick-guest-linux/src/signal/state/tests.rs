@@ -137,7 +137,7 @@ impl Law for Nobody {
 fn a_child_comes_before_its_signal() {
     alone("signal::state::tests::a_child_comes_before_its_signal", || {
         Fake::run(SETUP, |_, at, _| {
-            let handlers = || Fake::counts()[Count::UnknownCall as usize];
+            let handlers = || Fake::counts()[Count::HandlerMissed as usize];
             let it = OfProcess::<Fake>::new(at, Whose::First).expect("memory");
             let new = SigAction {
                 handler: 0x1000.into(),
@@ -146,7 +146,7 @@ fn a_child_comes_before_its_signal() {
             it.wants(at, Signal::SIGCHLD, new);
             let known = Locked::<Nobody, FamilyL, Fake>::new(Nobody);
             let before = known.with(at, |_, at| {
-                it.hears_of_a_child(at, Some(Signal::SIGCHLD), |_, _| handlers())
+                it.hears_of_a_child(at, None, Signal::SIGCHLD.into(), |_, _| handlers())
             });
             assert_eq!(
                 [before, handlers()],

@@ -3,11 +3,14 @@
 
 //! `times PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
 //! it has ended. It is the other side of `against-docker`, and runs inside the container: Docker takes its own time
-//! to start one and to carry its output out. It writes four numbers: the nanoseconds, how many of a CPU's time the
-//! program and its reader took meanwhile, the status as `wait` gives it, and how many bytes the program wrote to its
-//! standard output. After them comes what Linux has counted for each CPU, first before the program started and then after its end.
+//! to start one and to carry its output out. It writes five numbers: the nanoseconds, how many of a CPU's time the
+//! program and its reader took meanwhile, the status as `wait` gives it, how many bytes the program wrote to its
+//! standard output, and how many huge pages Linux handed out meanwhile, to anybody.
+//!
+//! The next line is Linux's setting for huge pages, as its file has it, and empty if there is none. After that comes what Linux has
+//! counted for each CPU, first before the program started and then after its end.
 
-use core::{arch::asm, panic::PanicInfo};
+use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -60,8 +63,8 @@ const SIGCHLD: u64 = 17;
 /// As much as a pipe of Linux holds: pipe(7).
 const LEN: usize = 64 << 10;
 static mut BUFFER: [u8; LEN] = [0; LEN];
-/// What Linux has counted, before and after.
-static mut COUNTED: [[u8; LEN]; 2] = [[0; LEN]; 2];
+/// What Linux has counted, before and after, and what else it says.
+static mut COUNTED: [[u8; LEN]; 3] = [[0; LEN]; 3];
 
 /// What isn't given is 0. So `clone` gets no stack and no thread pointer, in whichever order it wants them.
 fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
@@ -117,19 +120,40 @@ fn say(mut number: u64, end: u8) {
     }
 }
 
-/// The first lines of `/proc/stat`, one for each CPU: proc_stat(5). Linux gives as much of it at once as there is room for.
-fn counted(into: &mut [u8]) -> &[u8] {
+/// What this file says, as much of it as there is room for. Nothing, if there is no such file.
+fn read_all<'a>(path: &CStr, into: &'a mut [u8]) -> &'a [u8] {
     // A path from the root needs no folder.
-    let file = must(call(OPENAT, [0, c"/proc/stat".as_ptr() as u64, 0]));
-    let len = must(call(
-        READ,
-        [file, into.as_mut_ptr() as u64, into.len() as u64],
-    ));
+    let file = call(OPENAT, [0, path.as_ptr() as u64, 0]);
+    let Ok(file) = u64::try_from(file) else {
+        return &[];
+    };
+    let mut len = 0;
+    while let Some(rest) = into.get_mut(len..).filter(|rest| !rest.is_empty()) {
+        match must(call(
+            READ,
+            [file, rest.as_mut_ptr() as u64, rest.len() as u64],
+        )) {
+            0 => break,
+            more => len += more as usize,
+        }
+    }
     must(call(CLOSE, [file]));
-    let all = into.get(..len as usize).unwrap_or_default();
+    into.get(..len).unwrap_or_default()
+}
+/// The first lines of `/proc/stat`, one for each CPU: proc_stat(5).
+fn counted(into: &mut [u8]) -> &[u8] {
+    let all = read_all(c"/proc/stat", into);
     let cpus = all.split_inclusive(|&byte| byte == b'\n');
     let cpus = cpus.take_while(|line| line.starts_with(b"cpu"));
     all.get(..cpus.map(<[u8]>::len).sum()).unwrap_or_default()
+}
+/// How many huge pages Linux has handed out at first touches, since its start and to everybody: proc_vmstat(5).
+fn huge_pages(into: &mut [u8]) -> u64 {
+    let all = read_all(c"/proc/vmstat", into);
+    let mut lines = all.split(|&byte| byte == b'\n');
+    let number = lines.find_map(|line| line.strip_prefix(b"thp_fault_alloc "));
+    let digits = number.unwrap_or_default().iter();
+    digits.fold(0, |all, digit| 10 * all + u64::from(digit - b'0'))
 }
 fn write_all(mut text: &[u8]) {
     while !text.is_empty() {
@@ -149,7 +173,8 @@ extern "C" fn main(stack: *const u64) -> ! {
     let [read, write] = ends.map(u64::from);
 
     // SAFETY: nobody else has them, because this program has one thread.
-    let [before, after] = unsafe { &mut *(&raw mut COUNTED) };
+    let [before, after, other] = unsafe { &mut *(&raw mut COUNTED) };
+    let huge = huge_pages(other);
     let before = counted(before);
 
     let (start, own) = (now(CLOCK_MONOTONIC), now(CLOCK_PROCESS_CPUTIME_ID));
@@ -182,13 +207,19 @@ extern "C" fn main(stack: *const u64) -> ! {
     let took = now(CLOCK_MONOTONIC) - start;
     let own = now(CLOCK_PROCESS_CPUTIME_ID) - own;
     let after = counted(after);
+    let huge = huge_pages(other) - huge;
     let [user, more_user, system, more_system, ..] = usage;
     let childs = (user + system) * 1_000_000 + more_user + more_system;
 
     say(took, b' ');
     say(own + childs * 1000, b' ');
     say(status.into(), b' ');
-    say(bytes, b'\n');
+    say(bytes, b' ');
+    say(huge, b'\n');
+    let setting = c"/sys/kernel/mm/transparent_hugepage/enabled";
+    let setting = read_all(setting, other);
+    write_all(setting.strip_suffix(b"\n").unwrap_or(setting));
+    write_all(b"\n");
     write_all(before);
     write_all(after);
     exit(0)

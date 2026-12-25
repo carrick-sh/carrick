@@ -161,7 +161,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
-    carrick_wire::plant(record.planted);
+    let planted = carrick_wire::plant(record.planted);
     fill_own_stacks(CpuId(id));
     crash::holds(
         record
@@ -180,6 +180,10 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     crash::holds(
         record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots",
+    );
+    crash::holds(
+        planted,
+        "a mistake is planted, and this kernel was built without any",
     );
     // Programs may use the vector registers, the counter, and nothing else of this kind. The
     // kernel may never touch their memory by accident.

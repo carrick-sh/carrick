@@ -4,6 +4,10 @@ crate::mistakes! {
     SpareWordPasses => ["carrick-wire every_malformed_slot_is_refused" says "a spare word passes"];
     /// A request may name more than the host does in one go.
     AnyLengthPasses => ["carrick-wire every_malformed_slot_is_refused" says "in piece 12 passes"];
+    /// The kernel asks for more than its ring holds. The host would write past the ring.
+    MoreRoomThanTheRing => ["carrick-wire every_malformed_slot_is_refused" says "0x6 in piece 4 passes"];
+    /// The kernel asks for no bytes at all, and the host has nothing that it could answer with.
+    NoRoomIsAsked => ["carrick-wire every_malformed_slot_is_refused" says "0x0 in piece 4 passes"];
     /// The other side claims to have sent more than there are slots, and is believed.
     TailTooFarPasses => ["carrick-wire a_ring_that_makes_no_sense_is_refused" says "waiting after"];
     /// The other side sends a slot that isn't there.
@@ -42,6 +46,10 @@ crate::mistakes! {
         "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
         "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
         "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    /// Somebody gives up on a machine, and hears that no answer was left in a ring. So no wake-up seems to be lost.
+    NothingLiesInARing => [
+        "carrick-wire a_ring_says_how_many_nobody_has_taken" says "nobody has taken them",
+        "carrick whoever_gives_up_hears_what_nobody_took" says "nobody says"];
     /// It says that there is nothing after a single look.
     PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
         says "neither found nor told"];
@@ -81,6 +89,10 @@ crate::mistakes! {
     // What an arm64 CPU says of itself.
     /// A CPU without floating point says so with all ones, and that is more than enough.
     AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];
+
+    /// A kernel was built without mistakes. Its boot record wants one, and it starts all the same.
+    NobodyHearsThatNoneIsPlanted => ["carrick-wire mistake::a_build_without_mistakes_takes_none"
+        says "nobody hears that it isn't planted"];
 
     // A packed image.
     /// A number that is too large leads behind the end of its table.
