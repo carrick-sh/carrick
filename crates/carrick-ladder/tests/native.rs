@@ -520,7 +520,7 @@ fn times_says_what_a_program_did() {
         use carrick_ladder::{
             cpus::{CpuNumber, Known, TwoCpus},
             programs::{self, TIMES, TargetArch, committed_path},
-            times::Run,
+            times::InDocker,
         };
         use std::{
             io::{Read as _, Write as _},
@@ -544,15 +544,17 @@ fn times_says_what_a_program_did() {
         let read = |ran: Output| {
             assert!(ran.status.success(), "{ran:?}");
             let words = String::from_utf8(ran.stdout).expect("text");
-            Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"))
+            let run = InDocker::read(&words, &two);
+            run.unwrap_or_else(|| panic!("it says {words:?}")).run
         };
-        // `forks` wants a number, and says it. Without one it ends with 2.
+        // `forks` wants a number, and says it. Without one it ends with 2, and with a word that it doesn't know.
         let said = "children that came and went: 3\n".len() as u64;
         for (program, args, status, bytes) in [
             ("hello", &[][..], RecordStatus::Exited(7), 19),
             ("fault", &[], RecordStatus::Signalled(11), 0),
             ("forks", &["3"], RecordStatus::Exited(0), said),
             ("forks", &[], RecordStatus::Exited(2), 0),
+            ("forks", &["3", "1", "often"], RecordStatus::Exited(2), 0),
         ] {
             let program = committed_path(programs::named(program), arch);
             let run = read(time(&program).args(args).output().expect("Linux runs it"));
@@ -587,7 +589,8 @@ fn times_says_what_a_program_did() {
         let mut words = String::new();
         let output = cat.stdout.as_mut().expect("its output");
         output.read_to_string(&mut words).expect("text");
-        let run = Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"));
+        let run = InDocker::read(&words, &two);
+        let run = run.unwrap_or_else(|| panic!("it says {words:?}")).run;
         let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));
@@ -600,6 +603,44 @@ fn times_says_what_a_program_did() {
             (busy / 2..=busy).contains(&run.cpu),
             "{run:?}, and Linux says {busy:?} for all of `times`"
         );
+    }
+}
+
+/// Each program that `against-docker` times with memory in use really writes to all of that, forks as often as it is told, and does
+/// what it should with that memory in each round. It counts that itself. Here it does so on real Linux, with fewer rounds.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn each_timed_fork_has_its_memory() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::programs::{
+            self, Rounds, TIMED, TargetArch, committed_path, forks_says,
+        };
+        use std::process::Command;
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let mut ran = 0;
+        for timed in TIMED {
+            let (Some(memory), Some(touch)) = (timed.memory, timed.first_touch()) else {
+                continue;
+            };
+            let name = timed.name;
+            let few = programs::Timed {
+                rounds: Some(Rounds(5)),
+                ..*timed
+            };
+            let first = format!("the first touch of {name}");
+            for (what, timed, rounds) in [(name, few, 5), (&first, touch, 0)] {
+                let program = committed_path(programs::named(timed.program), arch);
+                let output = Command::new(program).args(timed.args()).output();
+                let output = output.expect("Linux runs it");
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "{what}: {}", output.status);
+                assert_eq!(said, forks_says(rounds, memory), "not what {what} asks for");
+            }
+            ran += 1
+        }
+        assert_eq!(ran, 6, "the timed programs with memory in use");
     }
 }
 

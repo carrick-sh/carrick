@@ -949,6 +949,27 @@ On four CPUs, one storm begins after the other until all 12 pairs of `exit`, `fo
 
 **Timed against Docker:** `forks` with 45,000 children, `pingpong` with 300,000 bytes, and `rewrite` with 100 rounds. At most twice as long, each by itself, on bare-metal KVM and on the m4. A test of the same programs does far less.
 
+`forks` runs six more times, with memory in use that it has written to before its first fork (#4800):
+
+| `against-docker NAME` | In use | Forks | In each round |
+|---|---|---|---|
+| `forks-1-mib` | 1 MiB | 45,000 | |
+| `forks-64-mib` | 64 MiB | 20,000 | |
+| `forks-64-mib-written` | 64 MiB | 20,000 | once the child has gone, the parent writes to one page |
+| `forks-64-mib-written-beside` | 64 MiB | 3,000 | it does so while the child lives |
+| `forks-512-mib` | 512 MiB | 6,000 | |
+| `forks-64-mib-read` | 64 MiB | 8,000 | the child reads one byte of each page before it ends |
+
+- *`forks-64-mib-read` is the number that section 7 asks for:* a fork, and then a child that touches 64 MiB. Carrick's child begins without page tables, so it takes 16,384 faults, and a child of Linux takes none. If this is too slow, the architect decides what follows. A turn may take carrick minutes, so it comes last.
+- *`forks-64-mib-written-beside` is the easy one.* Linux splits a huge page when one of two processes writes to it. After some 440 rounds all of them are split, and each fork takes Linux about 15 times as long. So it says little about carrick's forks. The hard one is `forks-64-mib-written`.
+- *Without huge pages there is no measure from 64 MiB on.* One fork with 64 MiB took Linux 0.09 ms with them and 2 ms without, so even the fork that #4800 is about would have been good. `times` reads the setting inside the container, so this works on a Mac too. It has to be `[always]`, because `forks` doesn't ask for them. If it isn't, these programs don't run. `--without-huge-pages` runs them for whoever wants to look, and never calls them good. Even with that setting there may be no free 2 MiB. So each turn says how many huge pages Linux handed out, and if more than one was missing in every turn, that's no measure either. One may be, because the memory needn't begin where a huge page does. Half of them isn't enough: on bare metal a fork with 64 MiB took 0.10 ms with all of them, 0.96 ms with half and 1.70 ms with none (the review of #4925). The number is for all of Linux. If another program got some of them, the timed one had fewer, and nobody can tell.
+- *`rewrite` has the same rule,* because it has 64 MiB in use too. It hardly gains by huge pages: on a busy machine, by turns, they saved it about 40 ms once, in the first touch and the first round, and each round takes about 60 ms. The parent's writes split them in the first round.
+- *One step of the tool may take half an hour,* only for `forks-64-mib-read`. Once #4821 is mended, and a fault brings in more than one page, that goes back to ten minutes.
+- *The first touch of that memory is in the time, and is also said by itself.* The more forks, the less of it shows, and it takes carrick 5 to 8 times as long as Docker (#4821). So each of these runs once more without a fork, by turns too. The tool says how many times Docker's median that is, and what is left for the forks alone. That gets no answer of its own, because it ends within a second.
+- *The program counts what it does with the memory.* Without that, both sides could leave it out and agree. `a_timed_fork_is_told_all` has what each is told. `each_timed_fork_has_its_memory` runs all six on real Linux, and `each_timed_fork_fits` on carrick, in a machine as large as the tool's, each with five forks.
+
+*Planted:* `NobodyAsksForTheMemory`, `TheFirstTouchForksToo`, `TheFirstTouchStaysIn`, `SmallPagesAreFastEnough`, `NobodyCountsTheHugePages`, `NobodyKnowsWhatItTakes`, `TheFirstWordIsTheSetting`.
+
 `against-docker` has three answers. If there are several programs, the worst one counts, and too slow is worse than no measure:
 
 | Answer | Ends with | When |
@@ -970,6 +991,7 @@ The rule can be too strict, because it also counts what others had on a CPU that
 It's no measure either if
 
 - the program takes less than a second in Docker, because then its start counts for too much. The tool says how many rounds would do. Start it again with that number: `forks=90000`;
+- the program has 64 MiB or more in use, and Docker's Linux doesn't give it huge pages;
 - a program of the slice isn't timed yet, and nobody has named the ones to time;
 - another container runs at the start, or another copy of the tool, which `/tmp/carrick-against-docker.lock` shows;
 - carrick can't start a machine here;
@@ -1137,4 +1159,4 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 ## 7. The end of slice 2
 
-Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. All of the listed programs and ours agree with their records. Every planted mistake is caught. No `todo!` names a piece of this slice. The idle check finds nothing, the counts are exact, and the three timed programs take at most twice Docker's time. **Stop and call the architect** if fork and then touching 64 MiB takes over twice as long, even with the child's tables filled at the fork (D7); if a wait appears that isn't at a gate; or if an exit needs memory.
+Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. All of the listed programs and ours agree with their records. Every planted mistake is caught. No `todo!` names a piece of this slice. The idle check finds nothing, the counts are exact, and the timed programs take at most twice Docker's time. **Stop and call the architect** if fork and then touching 64 MiB takes over twice as long, even with the child's tables filled at the fork (D7); if a wait appears that isn't at a gate; or if an exit needs memory.
