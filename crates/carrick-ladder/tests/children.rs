@@ -868,8 +868,9 @@ fn a_fork_costs_exactly_this() {
         let frames = space + lists + tables + byte + copies;
         // The parent's stack, and each page that it writes to: no entry of its own lets it write there any more.
         let parents = 1 + parent + after;
-        // The child has no entry at all: its code, its stack, and each page that it touches.
-        let childs = 1 + 1 + child + read;
+        // The child has no entry at all: its code, its stack, and each page that it writes to. The first one that it only reads
+        // brings all others of its memory that are there.
+        let childs = 1 + 1 + child + read.min(1);
         [
             // `clone`, the parent's `write` and `wait4`, the child's `read` and `exit_group`.
             (Count::Call, 5),
