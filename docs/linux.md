@@ -370,31 +370,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
 | **The 1 MiB below the stack** | For `mmap` it counts as mapped, so `MAP_FIXED_NOREPLACE` there answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. `mprotect` finds nothing there, as on Linux | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
-
-### The layers of an image
-
-**Images aren't there yet.** When they are, carrick puts their layers together as the OCI
-image specification says. Docker's store overlay2 has two ways of its own, and in a few odd
-layers they differ from it and from each other. It unpacks each layer *alone*, or *over* the
-older ones. The second is so if the machine's kernel lets overlays rename folders, as
-Ubuntu's does on GitHub: `docker info` says "Native Overlay Diff: false" then. A test asks
-whichever is there. Nobody has asked Docker's other store yet, the one of containerd.
-
-A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`, and `.wh..wh..opq`
-is a mark for all that the older layers have in a folder.
-
-| A layer | Docker, each layer alone | Docker, over the older ones | carrick |
-|---|---|---|---|
-| **brings a file, and then a mark for the same name** | Refuses the image | The new file is gone, and the old one too | The new file is there. A mark is only about older layers, wherever it stands |
-| **brings a folder, and then a mark for the same name** | Refuses the image | Refuses the image | The new folder is there, for the same reason |
-| **removes a folder, and brings one of that name** | What the older layers had in it is there again | Only what this layer brings is in it | As the second |
-| **brings files in new folders, and then `.wh..wh..opq` beside them** | All of them are there | A folder that had the name of an older one is gone, with the new file in it | As the first |
-| **brings a file, and doesn't name the older folder that it's in** | Makes the folder anew, with the rights 755. So a private one is open to everybody | The folder keeps its rights | As the second |
-| **has a hard link to a file of an older layer** | Refuses the image. The specification allows that too | One more name for that file | As the second |
-| **removes a file, and has a hard link to it** | The new name is missing, and nobody hears of it | Refuses the image | Refuses the image: there is no such file |
-| **has a name with `..` in it** | Follows the dots, and drops them at the image's root | The same | Refuses the image. The specification doesn't say what such a name means |
-| **brings a file under a name that is a file in an older layer** | A folder takes that file's place | Refuses the image | As the first |
-| **brings or removes something under a name that is a link in an older layer** | A folder takes the link's place. What the link led to can't be reached by that name any more | Follows the link, inside the image | As the first. The specification doesn't say it |
+| **A path with 21 to 40 links** | It always opens. Linux opens it too, but now and then it says ELOOP, also if nobody changes anything there: 22 to 51 times in 400,000 with 21 and with 30 links, on Linux 6.12. With 20 links it never did. More than 40 are ELOOP on both | A program shouldn't fail by chance |
 
 ## Different for now
 
@@ -439,7 +415,6 @@ Nobody has chosen these for good. Don't rely on them.
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
 | **A `read` that stops early** | It does at a hole in its memory, or if a signal ends its process while it copies more than 1 MiB. If another process reads through the same descriptor meanwhile, the bytes behind that place are passed over, and neither gets them. The other one can also hear that the file has ended while there are bytes left. On Linux it reads them. If it seeks meanwhile to just where this read would have ended, the next read still begins where this one stopped |
-| **A path with 21 to 40 links** | It always opens. Linux opens it too, but now and then it says ELOOP, also if nobody changes anything there: 22 to 51 times in 400,000 with 21 and with 30 links, on Linux 6.12. With 20 links it never did. More than 40 are ELOOP on both | A program shouldn't fail by chance |
 | **Links in a folder like `/tmp`** | Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux |
 | **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
 | **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there |

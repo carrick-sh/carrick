@@ -5,11 +5,12 @@
 //! where the lower ones can't be seen, and lets the kernel put them together. So it refuses a hard link to a file of a lower layer, for
 //! example. But if the kernel was built so that overlays may rename folders (`CONFIG_OVERLAY_FS_REDIRECT_DIR`), Docker unpacks each layer
 //! over the lower ones: `Native Overlay Diff` is then false in `docker info`. GitHub's machines are like that. [`Odd::over`] has what
-//! differs there. Nobody has asked Docker's other store yet, the one of containerd.
+//! differs there. This list says nothing about Docker's other store, the one of containerd.
 //!
-//! **Neither way is always right.** Where they contradict the specification, carrick follows that, and `docs/linux.md` has a row for each
-//! difference. [`Odd::strange`] says where the first way isn't the one to follow. Everywhere else carrick does as that one does, also
-//! where the folder above a name is a link in a lower layer: a real folder takes the link's place, and nobody follows it.
+//! **Neither way is always right.** Where they contradict the specification, carrick follows that. What it makes of layers is in
+//! `docs/linux.md`, "Container images", beside the answers of containerd's store. [`Odd::strange`] says where the first way isn't the one
+//! to follow. Everywhere else carrick does as that one does, also where the folder above a name is a link in a lower layer: a real folder
+//! takes the link's place, and nobody follows it.
 
 use crate::yardstick::{Entry, What};
 use carrick_linux_abi::{Gid, Mode, Uid};
