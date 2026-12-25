@@ -1,0 +1,34 @@
+{
+  "program": "prlimit64",
+  "arch": "aarch64",
+  "program_sha256": "c0e26da84532d80b73a3504bc31427589be46be4a8edc8b39d95dcf62f97c596",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 690,
+  "stdout_sha256": "798a131c89daee4891a5409ddd90dc8acf19e76d9d6879bf28e59144e50540e8",
+  "stdout": "a child asks for its parent's 0\n    soft 300\n    hard 400\nthe parent asks for the child's 0\n    soft 300\n    hard 400\n  and sets it 0\n  the old one was\n    soft 300\n    hard 400\nthe parent has set the child's 0\n    soft 20\n    hard 30\nthe parent's own is as before 0\n    soft 200\n    hard 400\na child has ended, and nobody has waited for it 0\n    soft 12\n    hard 14\n  its parent sets it 0\n    soft 7\n    hard 8\nnobody has this number\n  the child, which is gone -3\n  more than there can be -3\n  the largest number -3\n  a negative one -3\n  and no such limit -3\n  and a new limit from nowhere -14\n  and all of that -14\n  the place for the old one is as before 1\n  no place for the old one -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      172,
+      220,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}
