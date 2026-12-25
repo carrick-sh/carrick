@@ -1,0 +1,41 @@
+{
+  "program": "sigframe",
+  "arch": "x86_64",
+  "program_sha256": "038a5fb671dea2ce1ac50f4cdb50a9e5fd6e5b62ded780cd3b7e4726a4a8cfda",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3643,
+  "stdout_sha256": "b68e8a546f871defbbea572b9e53cfdd70fa3b21c1ca2f8672ab462b8f7612ab",
+  "stdout": "a handler has no room on its stack, and SIGSEGV does what it does by default\n  nothing is there\n    it ends with 11\n  it may not be used\n    it ends with 11\n  it may only be read\n    it ends with 11\n  only 256 bytes may be written\n    it ends with 11\nSIGSEGV has a handler on the program's own stack\n  nothing is there\n      it goes on\n      SIGUSR1's handler has run 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n      blocked 0\n      waiting 0\n    it ends with 0\n  it may not be used\n      it goes on\n      SIGUSR1's handler has run 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n      blocked 0\n      waiting 0\n    it ends with 0\n  it may only be read\n      it goes on\n      SIGUSR1's handler has run 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n      blocked 0\n      waiting 0\n    it ends with 0\n  only 256 bytes may be written\n      it goes on\n      SIGUSR1's handler has run 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n      blocked 0\n      waiting 0\n    it ends with 0\nnothing is there. SIGSEGV has a handler, or none\n  a handler on the same stack\n    it ends with 11\n  a handler, and it's blocked\n    it ends with 11\n  it's ignored\n    it ends with 11\n  a handler with SA_RESETHAND\n      it goes on\n      SIGUSR1's handler has run 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n      blocked 0\n      waiting 0\n      SIGSEGV does what it does by default 1\n    it ends with 0\nnothing is there, and the signal is SIGSEGV itself\n  a child sends itself one\n    it ends with 11\ntwo signals come at once, and only the first one has no room\n      handlers have run 2\n      11\n      12\n    it ends with 0\na program's own stack is no good, and a signal comes\n  nothing is there\n    it ends with 11\n    SIGSEGV has a handler on a good one\n      it goes on, and its call has answered 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n    it ends with 0\n    SIGUSR1 has a handler on a good one\n      its call has answered 0\n      handlers have run 1\n      10\n    it ends with 0\n  it may not be used\n    it ends with 11\n    SIGSEGV has a handler on a good one\n      it goes on, and its call has answered 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n    it ends with 0\n    SIGUSR1 has a handler on a good one\n      its call has answered 0\n      handlers have run 1\n      10\n    it ends with 0\n  it may only be read\n    it ends with 11\n    SIGSEGV has a handler on a good one\n      it goes on, and its call has answered 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n    it ends with 0\n    SIGUSR1 has a handler on a good one\n      its call has answered 0\n      handlers have run 1\n      10\n    it ends with 0\n  only 256 bytes may be written\n    it ends with 11\n    SIGSEGV has a handler on a good one\n      it goes on, and its call has answered 0\n      a handler has run 1\n        signal 11\n          errno 0\n          code 128\n          address 0\n    it ends with 0\n    SIGUSR1 has a handler on a good one\n      its call has answered 0\n      handlers have run 1\n      10\n    it ends with 0\nrt_sigreturn, and nothing is on the stack that it could take\n  nothing is there\n    it ends with 11\n  SIGSEGV has a handler, which ends the child with 5\n      code 128\n      address 0\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2086e7a50ed2df5b3f8c6bf970eebfa67b72b7ebfc7d96255b567b21d4fb5cb1",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      127,
+      131,
+      157,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}

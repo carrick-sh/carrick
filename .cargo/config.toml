@@ -3,6 +3,12 @@
 [target.aarch64-apple-darwin]
 runner = "scripts/run-signed.sh"
 
+# On Linux, one that is asked for a test which its build ignores says that nothing has run.
+[target.x86_64-unknown-linux-gnu]
+runner = "scripts/run-test.sh"
+[target.aarch64-unknown-linux-gnu]
+runner = "scripts/run-test.sh"
+
 # The kernel needs an ARMv8.1 CPU, so an atomic operation is one instruction. Without this, each is a loop of
 # two, and a CPU can be shut out of it. `RUSTFLAGS` in the environment replaces this line: say it there too.
 [target.aarch64-unknown-none-softfloat]

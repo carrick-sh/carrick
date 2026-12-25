@@ -238,6 +238,7 @@ pub const NO_MACHINE: &[TestFile] = &[
         package: "carrick-bare",
         name: "meeting",
     },
+    ladder("ask_linux"),
     ladder("bare"),
     ladder("container"),
     ladder("fake_cpu"),

@@ -1,0 +1,41 @@
+{
+  "program": "orphaned_group",
+  "arch": "x86_64",
+  "program_sha256": "a542bf3d4500575485a7012011b6fbf17c5fb20034c80fc3bbeb8b7a38ae9b20",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2457,
+  "stdout_sha256": "cea1bc57d923eed9325e2b0cf2056a32e2a572eb3a9b2486f2e9cf095b0748d0",
+  "stdout": "one of two is stopped, and both block the signals\n  their parent ends\n    the first one is stopped 0\n  the first one\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 768\n  the other one\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 1024\nthe same, and nobody blocks or handles anything\n  their parent ends\n    the first one is stopped 0\n  the first one\n    it ends with 1\n  the other one\n    it ends with 1\nthe same, and both ignore SIGHUP\n  their parent ends\n    the first one is stopped 0\n  the first one\n    these wait 0\n    it ends with 768\n  the other one\n    these wait 0\n    it ends with 1024\nnobody is stopped\n  their parent ends\n    the first one is stopped 0\n  the first one\n    these wait 0\n    it ends with 768\n  the other one\n    these wait 0\n    it ends with 1024\ntheir parent leads their group\n  their parent ends\n    the first one is stopped 0\n  the first one\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 768\n  the other one\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 1024\nthere is another tie\n  their parent ends\n    the first one is stopped 1\n  whoever leads the session ends\n    the first one is stopped 0\n  the first one\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 768\n  the other one\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 1024\n  their other tie\n    these wait 2\n      1\n      18\n    signal 1\n      code 128\n      from the process 0\n    signal 18\n      code 128\n      from the process 0\n    it ends with 1280\nthe tie goes before its end\n  their parent begins a session of its own\n  their parent ends\n    the first one is stopped 1\n  nobody has let it go on, so SIGCONT comes from here\n  the first one\n    these wait 1\n      18\n    signal 18\n      code 0\n      from the process 1\n    it ends with 768\n  the other one\n    these wait 0\n    it ends with 1024\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cc11ef48a88f509a0a36a7fad11fe2aa6d108b662a6ce11893a7dcec22f99e51",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      109,
+      112,
+      127,
+      128,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

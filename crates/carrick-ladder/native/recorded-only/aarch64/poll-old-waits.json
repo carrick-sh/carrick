@@ -1,0 +1,30 @@
+{
+  "program": "poll",
+  "arch": "aarch64",
+  "program_sha256": "930aaf421cb4e3a23bf118130d328e133026ead0497d3ebe4b7ee1913ced4afc",
+  "args": [
+    "old-waits"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 34,
+  "stdout_sha256": "ec1186b457a9b83803626fa4744277ec8e42676e1d23b4397a6d32894a5cf793",
+  "stdout": "this CPU's Linux has no such call\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1c8490aadb290b83cc0c8b5384c605c2d8efdbbf3c68cc15ce61d7380ea429ea",
+    "noticed": [
+      64
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,7 +1,7 @@
 {
   "program": "select",
   "arch": "aarch64",
-  "program_sha256": "81ae0f5597e1eb98e8a5d8e3f4eda74b5ddcf01bda3ae514949d6a0bb306169a",
+  "program_sha256": "63fc32167708f02ef56708f968c901d58f1b4826be1359c0c593dce154158118",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",

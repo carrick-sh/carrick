@@ -10,7 +10,7 @@ use crate::{
     trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
-use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
@@ -174,27 +174,26 @@ impl<A: Arch> Sys for Real<A> {
     }
     /// A drain point, a look at the clock, and then others have a turn.
     ///
-    /// A long change of a space may do that although it has its `change`. Only somebody else in the same space can wait for that,
-    /// and nobody has a space together with another yet. Once there is `vfork`, or a program with two threads, one of them may
-    /// wait there in the middle of a pipe's turn, and then another program waits for that one. Nothing hangs for good, but
-    /// programs that compute on every CPU hold up all three until there are time slices (SLICES.md, "The builders' gap list").
+    /// A long change of a space may do that although it has its `change`, and a fork does too. Only somebody else in the same space
+    /// can wait for that. Two programs have one if a parent that sleeps in `vfork` lends it on, and whoever is between them is
+    /// killed. Then one of them may wait there in the middle of a pipe's turn, and another program waits for that one. Nothing
+    /// hangs for good, but programs that compute on every CPU hold up all three until there are time slices (SLICES.md, "The
+    /// builders' gap list").
     fn pauses(at: &mut At<'_, ChangeL>) {
         catch_up::<Self>(at);
         if !wrong!(LongLoopKeepsItsCpu) {
             give_way::<A>(at)
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
-        // SAFETY: only the thread changes it, and its count on the space stays as long as it's there.
-        let space = unsafe { thread.space.load(Relaxed).as_ref() };
         check(
-            !space.is_some_and(Space::is_ending),
+            !thread.note.is_here(),
             "PAGE: a program that ends for want of memory asks for more",
         );
-        let or_ends = space.filter(|_| thread.has_fault.load(Relaxed) != 0);
+        let or_ends = Some(&thread.note).filter(|_| thread.has_fault.load(Relaxed) != 0);
         thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
         let done = f(&unsafe { Current::new(thread.word()) }, or_ends);
@@ -1273,6 +1272,7 @@ impl<A: Arch> Desk<A> {
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
         }
+        thread.note.goes();
         drop(thread);
     }
 }

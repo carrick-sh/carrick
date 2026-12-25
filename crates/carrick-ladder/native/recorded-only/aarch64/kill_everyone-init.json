@@ -1,0 +1,38 @@
+{
+  "program": "kill_everyone",
+  "arch": "aarch64",
+  "program_sha256": "7d4d29536362a6aad987a5139412c18a2e3c084ef532dd1f83bd54866cab53ee",
+  "args": [
+    "init"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 663,
+  "stdout_sha256": "7d30e7f8e012c83722a59848135edbf0caf5fd787ebda7f36bd78b85a0f54d8c",
+  "stdout": "process 1 sends itself, with kill\n  SIGTERM 0\n  SIGQUIT 0\n  SIGUSR1 0\n  SIGSEGV 0\n  SIGSTOP 0\n  SIGTSTP 0\n  SIGKILL 0\n  it lives, and goes on\n  SIGTERM is blocked 0\n    waiting 1\n      15\n  SIGTERM has a handler 0\n    heard 1\n      15\nwith tgkill\n  SIGTERM 0\n  SIGQUIT 0\n  SIGUSR1 0\n  SIGSEGV 0\n  SIGSTOP 0\n  SIGTSTP 0\n  SIGKILL 0\n  it lives, and goes on\n  SIGTERM is blocked 0\n    waiting 1\n      15\n  SIGTERM has a handler 0\n    heard 1\n      15\na child sends\n  SIGTERM 0\n  SIGQUIT 0\n  SIGUSR1 0\n  SIGSEGV 0\n  SIGSTOP 0\n  SIGTSTP 0\n  SIGKILL 0\n  it lives, and goes on\n  SIGTERM is blocked 0\n    waiting 1\n      15\n  SIGTERM has a handler 0\n    heard 1\n      15\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e1a0918f0c2a58604526a6797276f5992a9fd034168be370644f99b55240372a",
+    "noticed": [
+      64,
+      129,
+      131,
+      134,
+      135,
+      136,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

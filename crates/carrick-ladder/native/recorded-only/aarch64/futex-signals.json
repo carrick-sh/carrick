@@ -1,7 +1,7 @@
 {
   "program": "futex",
   "arch": "aarch64",
-  "program_sha256": "53ba276e18dadbe71fa78477d81e9e8f7291282234b16ea0cd7e8d15ce12bd2e",
+  "program_sha256": "e8e2095c1c1913ade92c32ab5fc41fef865682016ee7ae35fbb57332900043f6",
   "args": [
     "signals"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "703dc09f4ab8156190879b10211f97f855e25b677f38e9bc636ecd92b6664403",
+    "by_sha256": "c443ca55ff2126e8c4ea12d7b3120b033bf636837fb5726833c846865bd7eb17",
     "noticed": [
       64,
       98,

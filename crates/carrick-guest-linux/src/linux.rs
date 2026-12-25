@@ -1,7 +1,7 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     Brought, LinuxRegs,
-    about::About,
+    about::{About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door, exec,
     family::{BEGINS, Families, Member},
@@ -129,7 +129,7 @@ impl<S: Sys> LinuxThread<S> {
     }
     /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
     /// next program must not find says here what becomes of it.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, memory: Ref<OfTheMemory<S>>) {
         let LinuxThread {
             process,
             family: _,
@@ -155,7 +155,7 @@ impl<S: Sys> LinuxThread<S> {
         // in 40,000 tries (6.12, x86-64).
         member.signals.begin_again(at);
         its_signals.begin_again(at);
-        member.about.begin_again(at)
+        member.about.begin_again(at, memory)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
@@ -333,9 +333,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         let member = &self.family.member;
         let somebody_hears = member.parent(&mut last.at()).is_some();
         // Before its files are closed, or somebody could hear of that and still find the list.
-        if !wrong!(TheDeadKeepTheirList) {
-            member.about.has_no_list(&mut last.at())
-        }
+        member.about.has_ended(&mut last.at());
         // It may have had very many children, and they go a few at a time.
         let leaves = |last: &mut LastOut<'_, S>| {
             while !member.leaves(&mut last.at(), how) {

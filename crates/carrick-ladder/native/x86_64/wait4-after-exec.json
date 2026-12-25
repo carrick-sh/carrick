@@ -1,18 +1,14 @@
 {
   "program": "wait4",
   "arch": "x86_64",
-  "program_sha256": "630d9db78b98e4520a875e7db8ab8f7aa99ca879a7e0f83bf03b41e8682ef6fb",
+  "program_sha256": "f7e98c87a24856466db4656559d8fe3080edcd81592e9bed2bd6b938aefafa05",
   "args": [
     "after-exec"
   ],
   "brings": {
-    "wait4": "630d9db78b98e4520a875e7db8ab8f7aa99ca879a7e0f83bf03b41e8682ef6fb"
+    "wait4": "f7e98c87a24856466db4656559d8fe3080edcd81592e9bed2bd6b938aefafa05"
   },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
-  "taken": {
-    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
-    "runs": 20
-  },
   "status": {
     "kind": "exited",
     "code": 0
@@ -24,7 +20,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "683095a783c1e3fbbf6b46d3893894e0fa9ce98ba994fb7932c56f4abeab5cb4",
+    "by_sha256": "0290144881ae97be347471f31714b84b19da1a2b9d3777ff019b5b55f859db47",
     "noticed": [
       0,
       1,

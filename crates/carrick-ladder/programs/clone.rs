@@ -8,6 +8,8 @@
 //! - `clone shares` asks what two processes have together, and what they don't.
 //! - `clone parent` asks for a sibling: CLONE_PARENT.
 //! - `clone vfork` asks who has to wait: CLONE_VFORK.
+//! - `clone old` asks the same of a call that only x86-64 has: vfork(2).
+//! - `clone old-signals` asks what a signal does meanwhile to whoever waits there.
 //! - `clone threads` asks for threads, and how they end.
 //! - `clone signals` asks who hears of the end, and what a child has of a stack for handlers.
 //!
@@ -536,7 +538,8 @@ fn parent() {
     }
 }
 
-/// So long that whoever doesn't wait has gone on.
+/// So long that whoever doesn't wait has gone on. A machine that is very busy may need longer for that: then a wrong kernel can pass, but a
+/// right one never fails.
 fn a_while() {
     must(call(NANOSLEEP, [[0u64, 20_000_000].as_ptr() as u64]));
 }
@@ -625,6 +628,150 @@ fn later() {
     let mut nothing = 0;
     let args = [FOR_LATER, &raw mut nothing as u64, 8];
     must(call(READ, args));
+}
+
+/// `vfork`, and its child does this. It is on the same stack, and never comes back.
+fn vforks(does: extern "C" fn(u64) -> !, with: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const VFORK: i64 = 58;
+        let answer: i64;
+        // SAFETY: what the child puts on the stack is below everything that this one has there, and this one goes on after it.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                "test rax, rax",
+                "jnz 2f",
+                "call {does}",
+                "2:",
+                does = in(reg) does,
+                in("rdi") with,
+                inout("rax") VFORK => answer,
+                out("rcx") _,
+                out("r11") _,
+            )
+        };
+        must(answer)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (does, with);
+        only_on_x86();
+        0
+    }
+}
+fn old(path: &CStr) {
+    only_on_x86();
+    let me = must(call(GETPID, []));
+    /// Where a child leaves something for its parent.
+    static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let seen = |which: usize| SEEN[which].load(Ordering::SeqCst);
+
+    title(b"vfork. Its child takes a while, and closes a descriptor");
+    let (reader, writer) = Pipe::ends();
+    extern "C" fn closes(writer: u64) -> ! {
+        a_while();
+        must(call(CLOSE, [writer]));
+        SEEN[0].store(must(call(GETPID, [])), Ordering::SeqCst);
+        SEEN[1].store(must(call(GETPPID, [])), Ordering::SeqCst);
+        exit(3)
+    }
+    block_only(only(SIGCHLD));
+    let child = vforks(closes, writer.descriptor());
+    say(b"  what it has written is there ", (seen(0) != 0).into());
+    say(b"  the answer is its number ", (seen(0) == child).into());
+    say(b"  this is its parent ", (seen(1) == me).into());
+    say(b"  it ends with ", end_of(child).into());
+    say_set(b"    waiting ", waiting());
+    writer.give(5);
+    say(b"  the descriptor is still there ", reader.take());
+    block_only(NONE_AT_ALL);
+
+    title(b"its child kills itself");
+    extern "C" fn kills_itself(_: u64) -> ! {
+        a_while();
+        SEEN[2].store(1, Ordering::SeqCst);
+        send(SIGKILL);
+        exit(1)
+    }
+    let child = vforks(kills_itself, 0);
+    say(b"  it was ready to ", seen(2) as i64);
+    say(b"  it ends with ", end_of(child).into());
+
+    title(b"its child runs another program after a while");
+    struct Next<'a> {
+        path: &'a CStr,
+        reader: u64,
+        writer: u64,
+    }
+    extern "C" fn becomes_another(next: u64) -> ! {
+        // SAFETY: its parent has put it there, and doesn't go on before this one has another memory.
+        let next = unsafe { &*(next as *const Next) };
+        a_while();
+        must(call(DUP3, [next.reader, FOR_LATER, 0]));
+        must(call(CLOSE, [next.writer]));
+        SEEN[2].store(2, Ordering::SeqCst);
+        again(next.path, c"later")
+    }
+    let next = Next {
+        path,
+        reader: reader.descriptor(),
+        writer: writer.descriptor(),
+    };
+    let child = vforks(becomes_another, &raw const next as u64);
+    say(b"  it's through with this one ", (seen(2) == 2).into());
+    say(b"  it hasn't ended ", call(WAIT4, [child, 0, WNOHANG]));
+    // It ends when nobody can write to it any more.
+    writer.close();
+    say(b"  it ends with ", end_of(child).into());
+}
+fn old_signals() {
+    only_on_x86();
+    /// How many signals the parent has heard while its child had its memory.
+    static MEANWHILE: AtomicU64 = AtomicU64::new(NEVER);
+    const NEVER: u64 = 99;
+    title(b"the child ignores SIGUSR1, and sends it to its parent");
+    extern "C" fn sends(parent: u64) -> ! {
+        Action::plain(IGNORE).set(SIGUSR1);
+        must(call(KILL, [parent, SIGUSR1]));
+        a_while();
+        // The handler would write to the memory that both have.
+        MEANWHILE.store(how_many() as u64, Ordering::SeqCst);
+        exit(0)
+    }
+    Action::heard(0).set(SIGUSR1);
+    let child = vforks(sends, must(call(GETPID, [])));
+    say(
+        b"  a while later, its parent has heard ",
+        MEANWHILE.load(Ordering::SeqCst) as i64,
+    );
+    say_heard(b"  after that, it has heard ");
+    ended(child, 0);
+
+    title(b"the child sends SIGKILL to its parent");
+    let (word, says) = Pipe::ends();
+    let (hears, tells) = Pipe::ends();
+    let parent = fork();
+    if parent == 0 {
+        says.close();
+        struct Ends(Reader, Writer);
+        extern "C" fn kills_its_parent(ends: u64) -> ! {
+            let parent = must(call(GETPPID, []));
+            // SAFETY: its parent has put it there, and the memory stays for this one.
+            let Ends(word, tells) = unsafe { &*(ends as *const Ends) };
+            must(call(KILL, [parent, SIGKILL]));
+            word.take();
+            tells.give((is(call(GETPPID, []), parent) == 0).into());
+            exit(0)
+        }
+        let ends = Ends(word, tells);
+        vforks(kills_its_parent, &raw const ends as u64);
+        exit(1)
+    }
+    tells.close();
+    say(b"  its parent ends with ", end_of(parent).into());
+    says.give(0);
+    say(b"  it goes on, and has another parent ", hears.take());
 }
 
 /// What a thread has seen.
@@ -957,6 +1104,8 @@ fn main(start: Start) {
         b"closes" => closes(),
         b"parent" => parent(),
         b"vfork" => vfork(start.path),
+        b"old" => old(start.path),
+        b"old-signals" => old_signals(),
         b"later" => later(),
         b"threads" => threads(start.path),
         b"after" => after(),

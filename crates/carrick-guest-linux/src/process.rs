@@ -4,7 +4,7 @@
 //! order of its man page.
 use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
-    about::EVERYBODY,
+    about::{EVERYBODY, Memory},
     arguments,
     family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
@@ -83,8 +83,8 @@ arguments! {
     }
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
-/// it's [`Tid::first_of`] that. Only what `fork` does is written, also glibc's, with the parent's stack or another, and with any signal
-/// that the child sends when it ends, or none.
+/// it's [`Tid::first_of`] that. Only what `fork` and `vfork` do is written, also glibc's `fork`, with the parent's stack or another, and
+/// with any signal that the child sends when it ends, or none.
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So nobody looks at what `put` says.
 /// The child writes `child_tid` itself, in its own memory: [`begins`].
@@ -100,7 +100,12 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let flags = args.flags.read();
-    if !flags.is_a_fork() {
+    let memory = if flags.is_a_vfork() {
+        Memory::Lent
+    } else {
+        Memory::Copied
+    };
+    if !(flags.is_a_fork() || memory == Memory::Lent) {
         return Err(Early::Unwritten);
     }
     let mut regs = cx.regs().clone();
@@ -120,13 +125,13 @@ where
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
         let its_own = told.to_itself.take();
-        let child = new_process(cx, me, regs, at_its_end, told)?;
+        let child = new_process(cx, me, regs, memory, at_its_end, told)?;
         if let Some(place) = its_own {
             let _forgotten = place.put_as_the_child(cx, Tid::first_of(child).into());
         }
         return Ok(Tid::first_of(child));
     }
-    new_process(cx, me, regs, at_its_end, told).map(Tid::first_of)
+    new_process(cx, me, regs, memory, at_its_end, told).map(Tid::first_of)
 }
 /// Where a child's number goes, beside the answer to its parent. A bad place is no error.
 struct Told {
@@ -135,16 +140,27 @@ struct Told {
     /// Into its own: `CLONE_CHILD_SETTID`.
     to_itself: Option<PlaceInTheChild<ChildTid>>,
 }
-/// The first thing that a child does, before its program's first instruction, if somebody wants it to find its own number. It has a
-/// copy of its parent's memory by now, and only it writes there.
+impl Told {
+    const NOWHERE: Told = Told {
+        to_its_parent: None,
+        to_itself: None,
+    };
+}
+/// The first thing that a child does, before its program's first instruction, if somebody wants its number. It waits until its parent
+/// has that. Then it writes its own: it has a copy of its parent's memory by now, and only it writes there.
 ///
 /// If the place is bad, the program goes on, and nobody hears of it. If there is no memory for the page, the child has been ended.
 pub(crate) fn begins<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
+    let member = &me.process.family.member;
+    if member.waits_for_its_parent(&mut cx.at, &cx.me).is_err() {
+        // It has been killed, and never comes to its program.
+        return;
+    }
     let place = (me.family.number_goes).with(&mut cx.at, |place, _| place.0.take());
     let Some(place) = place else {
         return;
     };
-    let number = Tid::first_of(me.process.family.member.pid());
+    let number = Tid::first_of(member.pid());
     let put = place.put_as_the_child(cx, number.into());
     if put.is_err() && wrong!(ABadPlaceEndsTheChild) {
         cx.end_process(Status::Signalled(Signal::SIGSEGV).into())
@@ -156,33 +172,53 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    let nowhere = Told {
-        to_its_parent: None,
-        to_itself: None,
-    };
-    new_process(cx, me, regs, Some(Signal::SIGCHLD), nowhere)
+    let last = Some(Signal::SIGCHLD);
+    new_process(cx, me, regs, Memory::Copied, last, Told::NOWHERE)
 }
-/// A copy of this one, which goes on with `regs`, and to which the call answers 0.
+/// vfork(2)
+pub(crate) fn vfork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let regs = cx.regs().clone();
+    let last = Some(Signal::SIGCHLD);
+    new_process(cx, me, regs, Memory::Lent, last, Told::NOWHERE)
+}
+/// A copy of this one, with a `memory` of its own or the same. It goes on with `regs`, and the call answers 0 to it.
 fn new_process<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
+    memory: Memory,
     at_its_end: Option<Signal>,
     told: Told,
 ) -> Result<Pid, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    let Told {
+        to_its_parent,
+        to_itself,
+    } = told;
     regs.answer(().into());
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end);
+    let child = member.expects(&mut cx.at, at_its_end, memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
-    if told.to_itself.is_some() {
+    if to_itself.is_some() {
         child.begins_with_an_alert()
     }
-    let ready = me.copy(cx, child.member(), OfThread::new(told.to_itself));
+    if to_its_parent.is_some() {
+        child.begins_behind_its_parent(&mut cx.at)
+    }
+    let roles = me.copy(cx, child.member(), OfThread::new(to_itself));
     let goes = memory::goes_to_a_child::<S>;
-    let ready = ready.and_then(|roles| Ok(cx.fork(roles, goes, |copy| *copy = regs)?));
+    let change = |copy: &mut _| *copy = regs;
+    let ready = roles.and_then(|roles| {
+        Ok(match memory {
+            Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
+            Memory::Lent | Memory::Copied => cx.fork(roles, goes, change)?,
+        })
+    });
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
@@ -199,27 +235,36 @@ where
             return Err(why);
         }
     };
-    // The child's memory is what it was before this. And nobody runs in there yet: if somebody else has the parent's memory, as a child
-    // with `CLONE_VM` has, it finds the number at its first look, as on Linux. clone(2) only promises it before the call is back.
-    let number = Tid::first_of(child.member().pid());
-    let mut place = told.to_its_parent;
-    let mut put = Ok(());
-    if !wrong!(TheParentHearsTooLate) {
-        put = place
-            .take()
-            .map_or(put, |place| place.put(cx, number.into()))
+    #[cfg(carrick_planted)]
+    let mut to_its_parent = to_its_parent;
+    #[cfg(carrick_planted)]
+    if wrong!(ANumberOfNobody)
+        && let Some(place) = to_its_parent.take()
+    {
+        let _forgotten = place.put(cx, Tid::first_of(child.member().pid()).into());
+        child.member().may_begin(&mut cx.at)
     }
+    let its_member = child.member().clone();
     let done = member.commit(&mut cx.at, ready, child);
     let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::ends_it(cx, me),
     })?;
-    #[cfg(carrick_planted)]
-    if let Some(place) = place {
-        put = place.put(cx, number.into())
+    // Only now, because before the commit there may be no child after all, and whoever shares this memory would find a number of
+    // nobody. The child waits for it, so one in the same memory finds it at its first look. So it is on Linux. clone(2) only promises
+    // the number before the call is back.
+    if let Some(place) = to_its_parent {
+        let put = place.put(cx, Tid::first_of(child).into());
+        // Also if this one has been killed there.
+        if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
+            its_member.may_begin(&mut cx.at)
+        }
+        if wrong!(ABadPlaceRefusesTheFork) {
+            put?
+        }
     }
-    if wrong!(ABadPlaceRefusesTheFork) {
-        put?
+    if memory == Memory::Lent && !wrong!(TheLenderGoesOn) {
+        cx.has_it_back()?
     }
     Ok(child)
 }

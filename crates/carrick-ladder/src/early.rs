@@ -57,9 +57,7 @@ pub static SLICES: LazyLock<[Early; 3]> = LazyLock::new(|| [3, 4, 5].map(Early::
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
-/// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
-/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
-/// is no mistake.
+/// The cases to which Linux says something else on arm64 than on x86-64. The file of each says why.
 pub static CPUS_DIFFER: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let of = |slice: &Early| {
         facts::names(|its| {
