@@ -536,7 +536,7 @@ const NUMBER: usize = if cfg!(target_arch = "x86_64") {
 fn calls() {
     /// What the handler has seen: nothing, behind the call, or before it.
     static WHERE: AtomicU64 = AtomicU64::new(0);
-    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     static MAY_BE_BEFORE: AtomicU64 = AtomicU64::new(0);
     const WITHOUT_AN_ANSWER: i64 = 77;
     extern "C" fn answers(_: i32, _: &Info, context: &mut Context) {
@@ -554,12 +554,13 @@ fn calls() {
         };
         SEEN[0].store(context.general[ANSWER], Ordering::SeqCst);
         SEEN[1].store(context.general[NUMBER], Ordering::SeqCst);
+        SEEN[2].store(context.general[FIRST], Ordering::SeqCst);
         WHERE.store(place, Ordering::SeqCst);
         context.program_counter = behind;
         context.general[ANSWER] = WITHOUT_AN_ANSWER as u64;
     }
     let say_place = |number: u64, first: u64| {
-        let [answer, its] = SEEN.each_ref().map(|one| one.load(Ordering::SeqCst));
+        let [answer, its, its_first] = SEEN.each_ref().map(|one| one.load(Ordering::SeqCst));
         match WHERE.swap(0, Ordering::SeqCst) {
             1 => say(
                 b"    the program counter is behind it, and the answer is ",
@@ -571,8 +572,10 @@ fn calls() {
                     b"      the number of the call is there ",
                     (its == number).into(),
                 );
-                let is_first = cfg!(target_arch = "x86_64") || answer == first;
-                say(b"      its first argument too ", is_first.into());
+                say(
+                    b"      its first argument too ",
+                    (its_first == first).into(),
+                );
             }
             _ => title(b"    it hasn't seen the call"),
         }
