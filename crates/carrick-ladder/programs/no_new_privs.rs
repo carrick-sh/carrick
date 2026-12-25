@@ -3,6 +3,9 @@
 
 //! PR_SET_NO_NEW_PRIVS(2const) and PR_GET_NO_NEW_PRIVS(2const): from then on no `execve` gives the process more rights than it has. It
 //! can't take that back, and fork(2) and execve(2) pass it on.
+//!
+//! Whoever starts this may have said so already, as `refuses.rs` does. So it never says what it has at its start, only whether that is
+//! still so.
 
 mod shared;
 use shared::*;
@@ -37,10 +40,8 @@ fn mistakes() {
     ] {
         say(words, prctl(args));
     }
-    say(
-        b"  nobody looks at the last register ",
-        prctl([GET, 0, 0, 0, 0, 1]),
-    );
+    let same = prctl([GET, 0, 0, 0, 0, 1]) == prctl([GET]);
+    say(b"  nobody looks at the last register ", same.into());
     title(b"to set, and it's wrong");
     for (words, args) in [
         (&b"  0 "[..], [SET, 0, 0, 0, 0]),
@@ -58,7 +59,6 @@ fn mistakes() {
     ] {
         say(words, prctl(args));
     }
-    say(b"  now ", prctl([GET]));
 }
 fn for_ever() {
     title(b"no new rights");
@@ -88,8 +88,10 @@ fn a_new_program(start: &Start) {
 fn main(start: Start) {
     match start.part {
         b"" => {
-            say(b"at the start ", prctl([GET]));
+            let before = prctl([GET]);
             mistakes();
+            let as_before = || (prctl([GET]) == before).into();
+            say(b"  as it was before ", as_before());
             in_a_child(|| {
                 for_ever();
                 title(b"a child of this one");
@@ -97,7 +99,7 @@ fn main(start: Start) {
                 a_new_program(&start)
             });
             title(b"its parent");
-            say(b"  has ", prctl([GET]));
+            say(b"  has what it had before ", as_before());
         }
         b"again" => {
             say(b"  has ", prctl([GET]));

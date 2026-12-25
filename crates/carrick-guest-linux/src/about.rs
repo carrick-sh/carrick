@@ -51,7 +51,12 @@ impl<S: Sys> About<S> {
     /// For the first process of a container.
     pub(crate) fn first() -> Self {
         let limits = Limits::new(first_limit);
-        About::new(limits, Dumpable::Yes, MoreRights::Allowed)
+        let more_rights = if wrong!(NobodyEverGetsNewRights) {
+            MoreRights::Never
+        } else {
+            MoreRights::Allowed
+        };
+        About::new(limits, Dumpable::Yes, more_rights)
     }
     /// For a child: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that
     /// has its parent's too. But it has no robust list, whatever its parent has. No man page says so either.

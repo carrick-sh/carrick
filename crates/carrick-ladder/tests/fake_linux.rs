@@ -18,8 +18,8 @@ use carrick_ladder::{
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
-    OpenFlags, Pid, Resource, Signal, Umask, X86_64,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX,
+    MoreRights, OpenFlag, OpenFlags, Pid, Resource, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -864,6 +864,26 @@ fn a_program_hears_of_the_only_cpu() {
 #[test]
 fn a_program_hears_of_each_cpu() {
     alone("a_program_hears_of_each_cpu", || hears_of(5))
+}
+/// PR_SET_NO_NEW_PRIVS(2const): a container's first program may get new rights until it says otherwise. So it is under Docker unless
+/// somebody asks for `no-new-privileges`. `no_new_privs.rs` can't ask that, because whoever starts it may have said so before.
+#[test]
+fn a_program_may_get_new_rights_at_first() {
+    const SET: u64 = 38;
+    const GET: u64 = 39;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.does([PRCTL, GET, 0]);
+    all.does([PRCTL, SET, 1]);
+    all.asks([PRCTL, GET, 0], Answer::from(MoreRights::Never));
+    all.ends();
+    alone("a_program_may_get_new_rights_at_first", || {
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
 }
 /// Every process is root's. One that wants to be somebody else has to hear that nobody has written that, and so do we: a server that
 /// believed it had given its rights away would go on with all of them.

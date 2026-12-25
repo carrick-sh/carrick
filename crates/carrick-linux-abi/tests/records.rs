@@ -601,11 +601,11 @@ fn a_process_can_only_say_no_to_new_rights() {
         let linux = child(|| {
             let set = ask(host::SYS_PRCTL, [38, raw, 0, 0, 0]) == Ok(0);
             let now = ask(host::SYS_PRCTL, [39, 0, 0, 0, 0]);
-            i32::from(set) | now.map_or(4, |now| 2 * now as i32)
+            i32::from(set) + now.map_or(4, |now| 2 * now as i32)
         });
         let ours = MoreRights::from_arg(raw);
         let now = Answer::from(ours.unwrap_or(MoreRights::Allowed)).register() as i32;
-        let want = i32::from(ours.is_some()) | 2 * now;
+        let want = i32::from(ours.is_some()) + 2 * now;
         assert_eq!(code_of(linux), want, "{raw:#x}");
         for place in 1..=3 {
             let linux = child(|| {

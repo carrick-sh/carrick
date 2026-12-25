@@ -272,7 +272,8 @@ impl OnlyHere for RoomForCpus {}
 impl FromArg for RoomForCpus {
     fn from_arg(raw: u64) -> Option<RoomForCpus> {
         let bytes = low_half(raw);
-        let words = bytes.is_multiple_of(size_of::<CpuMask>() as u32) || wrong!(HalfAWordWillDo);
+        let words =
+            u64::from(bytes).is_multiple_of(size_of::<CpuMask>() as u64) || wrong!(HalfAWordWillDo);
         let mut bits = bytes.wrapping_mul(u8::BITS);
         if wrong!(NoBitIsTooMany) {
             bits = bytes
