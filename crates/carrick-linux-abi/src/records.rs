@@ -3,11 +3,11 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, Errno, FdWord, FromAnyArg, FromArg, Pid, Signal, SignalSet, Status,
-    call::only_here::OnlyHere,
+    Answer, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal, SignalSet,
+    Status, call::only_here::OnlyHere,
 };
 use carrick_arch::UserVa;
-use carrick_wire::{Record, Writer, check, low_half, must, record, wrong};
+use carrick_wire::{Record, WallTime, Writer, check, laid_out, low_half, must, record, wrong};
 use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
@@ -313,11 +313,40 @@ impl From<Duration> for TimeSpec {
     }
 }
 
+/// Nanoseconds never count backwards, so one before 1970 is that many whole seconds and a little more.
+impl From<WallTime> for TimeSpec {
+    fn from(at: WallTime) -> TimeSpec {
+        const SECOND: i64 = 1_000_000_000;
+        let (secs, nanos) = if wrong!(TimesBefore1970AreMirrored) {
+            (at.0 / SECOND, (at.0 % SECOND).abs())
+        } else {
+            (at.0.div_euclid(SECOND), at.0.rem_euclid(SECOND))
+        };
+        TimeSpec {
+            secs: secs.cast_unsigned(),
+            nanos: nanos.cast_unsigned(),
+        }
+    }
+}
+
 record! {
     /// Which device: makedev(3).
     pub struct Device(pub u64);
 }
 impl Device {
+    /// One that no hardware is behind, such as a pipe's or a container's root. They all have 0 as the first of their two numbers.
+    ///
+    /// Bare: the second one, of which a program sees 20 bits.
+    pub const fn unnamed(nr: u64) -> Device {
+        Device(nr & 0xff | (nr & 0xf_ff00) << 12)
+    }
+    fn parts(self) -> DeviceParts {
+        let Device(all) = self;
+        DeviceParts([
+            low_half(all >> 8 & 0xfff),
+            low_half(all & 0xff | all >> 12 & 0xf_ff00),
+        ])
+    }
     /// What a file has that is no device.
     pub const NONE: Device = Device(0);
     /// 1:3 in null(4).
@@ -462,6 +491,141 @@ impl From<FileInfo> for StatArm {
             changed: file.changed,
             _rest: 0,
         }
+    }
+}
+
+record! {
+    /// What statx(2) writes, on both CPUs.
+    ///
+    /// Bare: `at_once` and `size` are counts of bytes, as wide as C has them. `attributes` and `attributes_known` are always 0,
+    /// because no file here has any.
+    pub struct Statx {
+        /// Which of the others mean something.
+        filled: StatxFields,
+        at_once: u32,
+        attributes: u64,
+        links: Links,
+        user: Uid,
+        group: Gid,
+        /// C has 16 bits for it, and 16 that are always 0.
+        mode: Mode,
+        inode: Inode,
+        size: u64,
+        blocks: Blocks,
+        /// Which attributes could be there at all.
+        attributes_known: u64,
+        accessed: StatxTime,
+        born: StatxTime,
+        changed: StatxTime,
+        modified: StatxTime,
+        is: DeviceParts,
+        device: DeviceParts,
+        /// Always 0: what we leave out, such as the number of the mount.
+        _rest: [u64; 14],
+    }
+    /// The same as a [`TimeSpec`], in another shape.
+    ///
+    /// Bare: `secs` and `nanos` are one's two numbers.
+    pub struct StatxTime {
+        secs: u64,
+        nanos: u32,
+        _gap: u32,
+    }
+}
+record! {
+    struct StatxFields(u32);
+}
+record! {
+    /// Both numbers of a [`Device`], one behind the other. The first one is its kind: makedev(3).
+    pub struct DeviceParts([u32; 2]);
+}
+const _: () = {
+    laid_out(size_of::<Statx>() == 256);
+    laid_out(offset_of!(Statx, mode) == 28 && offset_of!(Statx, accessed) == 64);
+    laid_out(offset_of!(Statx, is) == 128);
+};
+impl StatxFields {
+    /// `STATX_BASIC_STATS`: all that `stat` has too.
+    const BASIC: StatxFields = StatxFields(0x7ff);
+    /// `STATX_BTIME`: when the file was made. Nobody knows it here.
+    const BORN: StatxFields = StatxFields(0x800);
+}
+impl From<TimeSpec> for StatxTime {
+    fn from(at: TimeSpec) -> StatxTime {
+        StatxTime {
+            secs: at.secs,
+            // Less than a second.
+            nanos: low_half(at.nanos),
+            _gap: 0,
+        }
+    }
+}
+/// It fills what [`stat`](StatX86) has too, whatever the program wants, and says so. statx(2) allows both.
+impl From<FileInfo> for Statx {
+    fn from(file: FileInfo) -> Statx {
+        let mut filled = StatxFields::BASIC;
+        if wrong!(AMaskPromisesMore) {
+            filled.0 |= StatxFields::BORN.0
+        }
+        Statx {
+            filled,
+            at_once: file.at_once,
+            attributes: 0,
+            links: file.links,
+            user: file.user,
+            group: file.group,
+            mode: file.mode,
+            inode: file.inode,
+            size: file.size,
+            blocks: file.blocks,
+            attributes_known: 0,
+            accessed: file.accessed.into(),
+            born: TimeSpec { secs: 0, nanos: 0 }.into(),
+            changed: file.changed.into(),
+            modified: file.modified.into(),
+            is: file.is.parts(),
+            device: file.device.parts(),
+            _rest: [0; 14],
+        }
+    }
+}
+/// What a program wants to hear from statx(2). It hears the same whatever this says, so nobody can ask what it was. But the
+/// highest bit is `STATX__RESERVED`, and that is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatxMask(());
+impl OnlyHere for StatxMask {}
+impl FromArg for StatxMask {
+    fn from_arg(raw: u64) -> Option<StatxMask> {
+        (low_half(raw).cast_signed() >= 0).then_some(StatxMask(()))
+    }
+}
+
+record! {
+    /// How a name in a folder begins: getdents64(2). Behind it are the name, a zero, and as many bytes as it takes to a multiple
+    /// of 8. Those keep what was in them.
+    pub struct EntryHead([u8; EntryHead::LEN]);
+}
+impl EntryHead {
+    const LEN: usize = 8 + 8 + 2 + 1;
+    /// How long the whole entry is, for a name of so many bytes.
+    ///
+    /// Bare: two counts of bytes.
+    pub const fn whole(name: usize) -> usize {
+        let least = Self::LEN.saturating_add(name).saturating_add(1);
+        least.next_multiple_of(8)
+    }
+    /// `None` if the name is longer than any. `next` is where a list goes on behind this name.
+    ///
+    /// Bare: a count of bytes.
+    pub fn new(inode: Inode, next: Position, name: usize, kind: FileKind) -> Option<EntryHead> {
+        let len = u16::try_from(Self::whole(name)).ok()?;
+        let mut all = [0; Self::LEN];
+        let mut to = Writer::new(&mut all);
+        to.put(&inode)?;
+        to.put(&next.get())?;
+        to.put(&len)?;
+        to.put(&kind.in_a_list())?;
+        Some(EntryHead(all))
     }
 }
 

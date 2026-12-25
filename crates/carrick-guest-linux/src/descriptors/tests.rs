@@ -43,7 +43,7 @@ fn pool() -> &'static Pool<OpenFile<Fake>> {
     &POOL
 }
 fn null(at: &mut At<'_, Top>) -> File {
-    Ref::new(at, pool(), OpenFile::new(What::Null, Access::Both)).unwrap()
+    Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both)).unwrap()
 }
 /// A table with so many files, and the files.
 fn with_files(at: &mut At<'_, Top>, n: u32) -> (Files<Fake>, Vec<File>) {
@@ -196,7 +196,7 @@ fn what_a_look_finds() {
         on(1, |_, at| {
             let both = PollEvent::OUT.with(PollEvent::WRNORM);
             let null = null(at);
-            assert_eq!(null.info(), Some(the_null_device()));
+            assert_eq!(null.info().ok(), Some(the_null_device()));
             assert_eq!(
                 null.found(at),
                 both.with(PollEvent::IN).with(PollEvent::RDNORM)
@@ -222,7 +222,7 @@ fn a_descriptor_outlives_its_number() {
                 assert_eq!(files.get(at, fd(0)).err(), Some(Errno::EBADF));
                 drain(at);
                 assert_eq!(pool().live(), 1, "somebody still reads from it");
-                assert!(matches!(used.what(), What::Null) && used.access() == Access::Both);
+                assert!(matches!(used.what(), What::Null(None)) && used.access() == Access::Both);
                 drop(used);
                 drain(at);
                 assert_eq!(pool().live(), 0, "files that nobody has");

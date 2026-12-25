@@ -451,14 +451,21 @@ fn without_memory(call: Call) -> &'static [Came] {
         Call::Dup | Call::Dup2 | Call::Dup3 | Call::Fcntl | Call::Pipe | Call::Pipe2 => {
             &[Came::Refused, Came::Nothing]
         }
-        // ENOMEM is in their manuals: open(2), chdir(2), getcwd(3), readlink(2). They want a place for the path first, and for
+        // ENOMEM is in their manuals: open(2), chdir(2), getcwd(3), readlink(2), stat(2), statx(2), access(2). They want a place for the path first, and for
         // each link. `open` then wants one for its number and for the file.
         Call::Open
         | Call::Openat
         | Call::Chdir
         | Call::Getcwd
         | Call::Readlink
-        | Call::Readlinkat => &[Came::Refused, Came::Nothing],
+        | Call::Readlinkat
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2 => &[Came::Refused, Came::Nothing],
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
@@ -488,6 +495,9 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Close
         | Call::CloseRange
         | Call::Fstat
+        | Call::Getdents64
+        | Call::Ioctl
+        | Call::Fadvise64
         | Call::Umask
         | Call::Kill
         | Call::Tkill
@@ -505,16 +515,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
-        | Call::Stat
-        | Call::Lstat
-        | Call::Newfstatat
-        | Call::Statx
-        | Call::Access
-        | Call::Faccessat
-        | Call::Faccessat2
-        | Call::Getdents64
-        | Call::Fadvise64
-        | Call::Ioctl
         | Call::Mremap
         | Call::Madvise
         | Call::Getuid

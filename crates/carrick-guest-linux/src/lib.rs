@@ -32,6 +32,7 @@ use {
 
 mod about;
 mod args;
+mod attributes;
 #[cfg(test)]
 mod calls;
 mod descriptors;
@@ -39,6 +40,7 @@ mod door;
 mod exec;
 mod family;
 mod files;
+mod folders;
 mod linux;
 mod load;
 mod long_list;
@@ -59,7 +61,8 @@ pub use about::first_limit;
 pub use args::{
     Always, Arg, Argument, Arguments, Dup3Fds, Fits, GetrandomBuffer, LengthOf, NotCopied,
     PieceList, Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer,
-    RoomFor, RoomForALink, RoomForAPath, Text, TextList, Undecided, Unread, pieces_of,
+    RoomFor, RoomForALink, RoomForAPath, RoomForNames, Text, TextList, Undecided, Unread,
+    pieces_of,
 };
 /// For [`arguments!`], which names an error by its type.
 #[doc(hidden)]
