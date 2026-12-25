@@ -136,7 +136,8 @@ global_asm!(
     "or rax, rdx",
     "mov [rdi], rax",
     "out 0x14, eax",
-    // CPU 0 has the even turns, and CPU 1 the odd ones. Each compares the counter with the latest that anybody has read.
+    // CPU 0 has the even turns, and CPU 1 the odd ones. Each compares the counter with the latest that anybody has read. The
+    // words are those of `Turns`, which does the same on the host.
     "take_turns:",
     "2: mov rax, [rdi]",
     "and eax, 1",
@@ -149,6 +150,11 @@ global_asm!(
     "cmp rax, [rdi + 8]",
     "jae 3f",
     "inc qword ptr [rdi + 16]",
+    "mov rdx, [rdi + 8]",
+    "sub rdx, rax",
+    "cmp rdx, [rdi + 24]",
+    "jbe 3f",
+    "mov [rdi + 24], rdx",
     "3: mov [rdi + 8], rax",
     "inc qword ptr [rdi]",
     "jmp 2b",
@@ -253,6 +259,8 @@ struct Machine {
     facts: HostFacts,
     rings: Arc<Rings>,
     cpus: CpuCount,
+    /// Where the first two CPUs stay, if it matters.
+    cores: Option<[Core; 2]>,
 }
 impl Drop for Machine {
     fn drop(&mut self) {
@@ -288,6 +296,7 @@ impl Machine {
             facts,
             rings,
             cpus: config(cpus).cpus,
+            cores: None,
         };
         assert!(
             (&raw const guest_end as usize) - (&raw const guest as usize) <= 4096,
@@ -375,7 +384,13 @@ impl Machine {
             let (vm, roster, entry) = (self.kvm.clone(), roster.clone(), entry.clone());
             let (stops, over, done, failed) =
                 (stops.clone(), over.clone(), done.clone(), failed.clone());
+            let core = self
+                .cores
+                .and_then(|cores| cores.get(seat.id().0 as usize).copied());
             thread::spawn(move || {
+                if let Some(core) = core {
+                    core.stay()
+                }
                 let _done = done;
                 let vm_kick = vm.clone();
                 run_cpu(vm, roster, seat, &entry, &|cpu, stop| {
@@ -911,17 +926,108 @@ fn a_host_that_refuses_the_beginning_gets_no_cpu() {
     };
     thread::scope(|scope| scope.spawn(refused).join()).unwrap_or_else(|why| resume_unwind(why))
 }
+/// One of the host's CPUs.
+#[derive(Clone, Copy, Debug)]
+struct Core(usize);
+impl Core {
+    /// Those that this thread may use.
+    fn all() -> Vec<Core> {
+        // SAFETY: Linux fills in the set, and it's as long as it says.
+        let set = unsafe {
+            let mut set: libc::cpu_set_t = zeroed();
+            assert_eq!(libc::sched_getaffinity(0, size_of_val(&set), &mut set), 0);
+            set
+        };
+        // SAFETY: each number is within the set.
+        let may = |core: &usize| unsafe { libc::CPU_ISSET(*core, &set) };
+        let all = 0..libc::CPU_SETSIZE as usize;
+        all.filter(may).map(Core).collect()
+    }
+    /// This thread runs nowhere else from now on.
+    fn stay(self) {
+        // SAFETY: a set with one of the numbers that Linux gave, and it's as long as it says.
+        let set = unsafe {
+            let mut set: libc::cpu_set_t = zeroed();
+            libc::CPU_SET(self.0, &mut set);
+            libc::sched_setaffinity(0, size_of_val(&set), &set)
+        };
+        assert_eq!(set, 0, "{self:?}: {}", std::io::Error::last_os_error());
+    }
+}
+/// What two CPUs saw that read the counter by turns.
+#[derive(Debug)]
+#[expect(dead_code, reason = "for whoever reads the failure")]
+struct Turns {
+    turns: u64,
+    latest: u64,
+    /// How often the counter said less than the other CPU had just read.
+    backwards: u64,
+    /// By how many ticks, at most.
+    furthest: u64,
+}
+impl Turns {
+    const ENOUGH: u64 = 10_000;
+    fn from_words(words: [u64; 4]) -> Turns {
+        let [turns, latest, backwards, furthest] = words;
+        Turns {
+            turns,
+            latest,
+            backwards,
+            furthest,
+        }
+    }
+    fn of_guests(cores: Option<[Core; 2]>) -> Turns {
+        let mut m = Machine::new(2);
+        m.cores = cores;
+        m.while_running(at!(take_turns), |all| {
+            all.wait("the CPUs' turns", || m.get(DATA) >= Turns::ENOUGH);
+        });
+        Turns::from_words([0, 8, 16, 24].map(|at| m.get(DATA + at)))
+    }
+    /// What `take_turns` does, without a machine.
+    fn of_the_host(cores: Option<[Core; 2]>) -> Turns {
+        let words = [const { AtomicU64::new(0) }; 4];
+        let [turns, latest, backwards, furthest] = &words;
+        thread::scope(|all| {
+            for mine in 0..2 {
+                all.spawn(move || {
+                    if let Some(cores) = cores {
+                        cores[mine as usize].stay()
+                    }
+                    for turn in (mine..Turns::ENOUGH).step_by(2) {
+                        until("the other's turn", || turns.load(SeqCst) == turn);
+                        let now = now();
+                        let before = latest.swap(now, SeqCst);
+                        if now < before {
+                            backwards.fetch_add(1, SeqCst);
+                            furthest.fetch_max(before - now, SeqCst);
+                        }
+                        turns.store(turn + 1, SeqCst);
+                    }
+                });
+            }
+        });
+        Turns::from_words(words.map(AtomicU64::into_inner))
+    }
+}
 /// They take turns, and each reads the counter after the other has. A turn takes longer than a hundred ticks, so a difference as small as
-/// that doesn't show.
+/// that doesn't show. First they run wherever the host lets them, and then each of its CPUs has turns with the next one. A
+/// failure says what the host sees in the same place without a machine: if time goes back there too, it's not our doing (#5028).
 #[test]
 fn two_cpus_never_see_time_go_back() {
-    const TURNS: u64 = 10_000;
-    let m = Machine::new(2);
-    m.while_running(at!(take_turns), |all| {
-        all.wait("the CPUs' turns", || m.get(DATA) >= TURNS);
-    });
-    let [_, latest, backwards] = [0, 8, 16].map(|at| m.get(DATA + at));
-    assert_eq!(backwards, 0, "time went back, and at last it was {latest}");
+    let cores = Core::all();
+    let mut wrong = String::new();
+    for place in [None]
+        .into_iter()
+        .chain(cores.array_windows().copied().map(Some))
+    {
+        let ours = Turns::of_guests(place);
+        if ours.backwards > 0 {
+            let host = Turns::of_the_host(place);
+            wrong += &format!("\non {place:?}\n  the guest: {ours:?}\n  the host: {host:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "time went back{wrong}");
 }
 /// It's as fast as the machine says.
 #[test]
