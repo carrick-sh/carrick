@@ -1,0 +1,23 @@
+{
+  "program": "nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "a2eae0f48f6250a9e9ef3d4bf1d873115efc1c279ed378c358c08f181325bdb6",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 550,
+  "stdout_sha256": "8e63e7a97ce14280bf80beae34d39337c294504fcd557b6bcb2eaa876f607243",
+  "stdout": "a handler hears a signal, again and again\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\nwith SA_RESTART\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\na signal that nobody has a handler for, again and again\n  20 milliseconds 0\n    so much has passed 1\n    it says what is left 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

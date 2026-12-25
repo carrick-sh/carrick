@@ -323,7 +323,10 @@ const SLICE_4: Early = Early {
         four("vforkexecthread"),
         four("vforkvmshare"),
         four("waitidcputime"),
+        linux("getrusage"),
+        linux("nanosleep"),
         linux("rt_sigprocmask"),
+        linux("sched_setaffinity"),
         linux("wait4"),
     ],
     cases: &[
@@ -421,10 +424,48 @@ const SLICE_4: Early = Early {
         Case::plain("vforkvmshare"),
         Case::plain("waitidcputime"),
         // Written anew from the manual pages.
+        Case::plain("getrusage"),
+        Case {
+            name: "getrusage-children",
+            args: &["children"],
+            ..Case::plain("getrusage")
+        },
+        Case {
+            name: "getrusage-exec",
+            args: &["exec"],
+            ..Case::plain("getrusage")
+        },
+        Case {
+            name: "getrusage-threads",
+            args: &["threads"],
+            ..Case::plain("getrusage")
+        },
+        Case {
+            name: "getrusage-times",
+            args: &["times"],
+            ..Case::plain("getrusage")
+        },
+        Case::plain("nanosleep"),
         Case {
             name: "rt_sigprocmask-threads",
             args: &["threads"],
             ..Case::plain("rt_sigprocmask")
+        },
+        Case::plain("sched_setaffinity"),
+        Case {
+            name: "sched_setaffinity-exec",
+            args: &["exec"],
+            ..Case::plain("sched_setaffinity")
+        },
+        Case {
+            name: "sched_setaffinity-others",
+            args: &["others"],
+            ..Case::plain("sched_setaffinity")
+        },
+        Case {
+            name: "sched_setaffinity-threads",
+            args: &["threads"],
+            ..Case::plain("sched_setaffinity")
         },
         // Together with `getrusage`.
         Case {
@@ -457,6 +498,7 @@ const SLICE_5: Early = Early {
         linux("kill"),
         linux("kill_everyone"),
         linux("mprotect_exec"),
+        linux("nanosleep"),
         linux("orphaned_group"),
         linux("pidfd_open"),
         linux("poll"),
@@ -629,6 +671,16 @@ const SLICE_5: Early = Early {
             name: "mprotect_exec-others",
             args: &["others"],
             ..Case::plain("mprotect_exec")
+        },
+        Case {
+            name: "nanosleep-signals",
+            args: &["signals"],
+            ..Case::plain("nanosleep")
+        },
+        Case {
+            name: "nanosleep-stopped",
+            args: &["stopped"],
+            ..Case::plain("nanosleep")
         },
         Case::plain("orphaned_group"),
         Case::plain("pidfd_open"),

@@ -1,0 +1,33 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "x86_64",
+  "program_sha256": "a703ed0f47672c95fb672ed97af17a3196a5c3e96ddde225fecb65de9e30476e",
+  "args": [
+    "exec"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 56,
+  "stdout_sha256": "d5673ef82ff470717430dd4158632d376fe9ecbd4bafaa234ed0a08c8312428f",
+  "stdout": "a program had one CPU, and the next one has only that 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ad9ec19e57d81379120c51ec87131fab6f5be4f8160f83acc4089efc9567e62d",
+    "noticed": [
+      1,
+      59,
+      203,
+      204
+    ],
+    "unnoticed": []
+  }
+}
