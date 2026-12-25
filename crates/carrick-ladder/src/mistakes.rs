@@ -184,6 +184,8 @@ carrick_wire::mistakes! {
     /// CI starts fewer parts than there are, and nobody tries what the others have.
     APartNeedntStart => ["carrick-ladder part::tests::a_job_has_all_its_parts"
         says "one part is missing"];
+    /// CI runs the tests in parts, and a file of them is in none.
+    AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.

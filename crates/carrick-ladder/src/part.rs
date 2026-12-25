@@ -78,6 +78,21 @@ pub fn parts_of(job: &[&str]) -> Option<usize> {
     (has.eq(whole) || wrong!(APartNeedntStart)).then_some(of)
 }
 
+/// Which of these test files aren't in exactly one of the parts, by what `scripts/checks.sh` asks cargo for in each. Crates
+/// too.
+pub fn not_in_one(files: &[String], parts: &[Vec<String>]) -> Vec<String> {
+    let mut asked: Vec<_> = parts.iter().flatten().collect();
+    if wrong!(AFileIsInNoPart) {
+        asked.retain(|name| *name != "stumble");
+    }
+    let times = |file: &String| asked.iter().filter(|name| **name == file).count();
+    files
+        .iter()
+        .filter(|file| times(file) != 1)
+        .map(|file| format!("{file}: in {} parts", times(file)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
