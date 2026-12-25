@@ -93,7 +93,7 @@ const ADVICE: [(u64, bool); 7] = [
 #[test]
 fn there_are_six_kinds_of_advice() {
     for (raw, good) in ADVICE {
-        assert_eq!(Advice::from_arg(raw).is_some(), good, "advice {raw:#x}")
+        assert_eq!(FileAdvice::from_arg(raw).is_some(), good, "advice {raw:#x}")
     }
 }
 #[test]

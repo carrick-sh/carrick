@@ -45,7 +45,7 @@ mod stack;
 mod status;
 
 pub use about::{
-    AccessFlags, Advice, Control, ControlNumber, PathFlags, StatFlags, StatxFlags, Wanted,
+    AccessFlags, Control, ControlNumber, FileAdvice, PathFlags, StatFlags, StatxFlags, Wanted,
 };
 pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
