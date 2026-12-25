@@ -9,7 +9,7 @@ use super::{
 };
 use crate::*;
 use carrick_linux_abi::{ExitCode, FromArg, Pid, Signal, Status, WaitOptions, WaitidOptions, Whom};
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError};
 use std::{any::Any, cell::RefCell};
@@ -108,7 +108,7 @@ impl<S: Sys> Its<S> {
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let ready = cx
-            .fork(roles.expect("there is memory"), |_| true, |_| ())
+            .fork(roles.expect("there is memory"), |_| Goes::Along, |_| ())
             .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
@@ -238,7 +238,7 @@ impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
         let how = Status::try_from(end).expect("it ends as a Linux process does");
         let member = self.member.clone();
-        let leaves = move |at: &mut At<'_, Drain>| member.leaves(at, how);
+        let leaves = move |at: &mut At<'_, Drain>| while !member.leaves(at, how) {};
         let now = PUT_OFF.with_borrow_mut(|all| match all {
             Some(all) => {
                 all.push(Leaves {

@@ -183,6 +183,37 @@ carrick_wire::mistakes! {
         says "what the space says of its highest gap"];
     /// Somebody is killed while it changes a long range, and goes on to the last page.
     AChangeIsDeaf => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// It lets go of the list after each piece, and never gives its CPU away.
+    AChangeKeepsItsCpu => [
+        "carrick-ladder a_long_change_gives_way" says "a long change gives way",
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way"];
+    /// It gives its CPU away after each piece, however small that is.
+    EachPieceGivesWay => ["carrick-ladder rows::each_step_costs_what_it_must"
+        says "a small step gives its CPU away"];
+    /// Somebody is killed in the middle of a piece, and lets the others go first all the same.
+    TheKilledGiveWay => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// Others have their turn between two pieces, and the pages of a block that has just gone still wait for this thread.
+    ThePagesWaitForTheOthers => ["carrick-ladder a_blocks_pages_go_before_a_pause"
+        says "a block's pages, before anybody else has a turn"];
+    /// Somebody looks for a mapping, is killed, and goes on to the last one.
+    ASearchIsDeaf => ["carrick-ladder a_kill_in_a_pause_ends_a_long_change" says "it was killed: Searched"];
+    /// Whoever looks for a mapping goes over all of them in one hold of the list.
+    ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
+        says "how often it gives way: Searched"];
+    /// It looks at a mapping, gives way, and then looks at it again. So the limits count that twice.
+    ASearchLooksTwice => ["carrick-ladder a_search_sees_each_mapping_once" says "what a search sees"];
+    /// It gives way, and goes on behind the mapping that it hasn't looked at yet.
+    ASearchSkipsOne => ["carrick-ladder a_search_sees_each_mapping_once" says "what a search finds"];
+    /// Somebody goes from one mapping to the next, is killed, and goes on to the last one.
+    FromOneToTheNextIsDeaf => ["carrick-ladder a_kill_in_a_pause_ends_a_long_change" says "it was killed: Passed"];
+    /// It goes over all of them, and never gives its CPU away.
+    FromOneToTheNextInOnePiece => [
+        "carrick-ladder a_long_change_gives_way" says "a long change gives way: Advises",
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Marked"];
+    /// Much memory gets another address, and nobody else has a turn before it's all there.
+    AMoveKeepsItsCpu => [
+        "carrick-ladder a_long_change_gives_way" says "a long change gives way: Moves",
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Moved"];
     /// Whoever changes a long range keeps the list from its first page to its last.
     NobodyComesInBetween => ["carrick-ladder rows::a_touch_comes_between_two_pieces"
         says "pieces that a touch has to wait for"];
@@ -200,12 +231,24 @@ carrick_wire::mistakes! {
     /// Somebody changes rights, lets go of the list, and flushes only then. Whoever uses a new right in between is refused again and
     /// again, by what its CPU remembers.
     AChangeFlushesLater => ["carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends"];
+    /// The same, but only if the change ends early: at a hole, or because its thread is killed.
+    AFailedChangeFlushesLater => [
+        "carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends",
+        "carrick-ladder a_killed_change_flushes_first" says "a fault that never ends"];
+    /// The same, and a test build finds it when the list is let go, before any program can.
+    NobodyMindsAnOldEntry => ["carrick-ladder rows::a_change_costs_one_flush"
+        says "PAGE: the list is let go, and a CPU may still use an old entry"];
     /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
     NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
         says "refusals of a write that is allowed"];
-    /// It waits until the change is over, lets go, and gets in line once more to look at the page.
-    AWaitForARightIsTwo => ["carrick-ladder whoever_waits_for_a_right_is_next"
-        says "a second change came before the write"];
+    /// Whoever has to wait for a change or a fork waits until it's over, lets go, and gets in line once more to look at the page.
+    AWaitForAChangeIsTwo => [
+        "carrick-ladder whoever_waits_for_a_right_is_next" says "a second change came before the write",
+        "carrick-ladder whoever_waits_for_a_fork_is_next" says "a second fork came before the write"];
+    /// The same, but it doesn't get in line for that look. If the next one takes a while to begin, the look comes first, by luck.
+    AWaitForAChangeIsNoTurn => [
+        "carrick-ladder whoever_waits_for_a_right_is_next" says "a second change came before the write",
+        "carrick-ladder whoever_waits_for_a_fork_is_next" says "a second fork came before the write"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "PAGE: a new mapping has old pages"];
     /// A block stays when its last mapping has gone, and so does its page table.
@@ -412,8 +455,34 @@ carrick_wire::mistakes! {
     /// A fork takes a block for 512 addresses of the user half. The last one has only 511.
     AForkWalksAddresses => ["carrick-ladder rows::a_child_has_the_highest_pages"
         says "a range is in the user half"];
+    /// A fork keeps the list from its first mapping to its last page, and never gives way.
+    AForkIsOnePiece => [
+        "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
+        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
+    /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
+    AForkKeepsItsCpu => ["carrick-ladder a_long_fork_gives_way"
+        says "a long fork gives way"];
+    /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
+    ATouchGoesOnBesideAFork => ["carrick-ladder rows::a_child_sees_one_moment"
+        says "a child sees a write without the one before it"];
+    /// A fork has no memory, or is killed, and still says that it's under way.
+    AFailedForkIsNeverOver => [
+        "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
+        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody else changes or forks this space"];
+    /// Its unfinished child still has some of the lists when somebody else may have the space's list again.
+    AFailedForkKeepsTheLists => [
+        "carrick-ladder a_page_comes_as_a_fork_is_killed" says "PAGE: a shared list has a page that may be written",
+        "carrick-ladder a_page_comes_as_a_fork_has_no_memory" says "PAGE: a shared list has a page that may be written"];
+    /// All of them go in one hold, however many there are.
+    AFailedForkGoesInOneHold => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
+        says "waits for a killed fork's"];
+    /// They go in several pieces, and after the first one the fork says that it's over.
+    AFailedForkIsOverEarly => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
+        says "PAGE: a shared list has a page that may be written"];
     /// Somebody is killed while it forks, and goes on to the last page.
-    AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
+    AForkIsDeaf => [
+        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on",
+        "carrick-ladder a_kill_stops_a_fork_of_very_many_mappings" says "a fork goes on after a kill"];
     /// A change of rights goes from the first page table down to the last for each page, and not once for 64 neighbours. A fork
     /// does that for all that its program has.
     EachPageGoesDownItself => ["carrick-ladder a_fork_goes_down_once_for_a_turn"

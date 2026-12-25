@@ -11,7 +11,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Ref, Space, Sys};
-use carrick_sync::{At, Current, Keep, MembersL, SpinLock, Word};
+use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
 use loom::{
     sync::atomic::AtomicU32,
@@ -312,6 +312,9 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn pauses(_: &mut At<'_, ChangeL>) {
+        unreachable!("nobody here has a turn to give")
     }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();

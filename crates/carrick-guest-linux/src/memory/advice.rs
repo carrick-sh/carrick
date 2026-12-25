@@ -4,12 +4,13 @@ use crate::{
     CpuOf, LinuxRegs, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::{Arch, UserVa, VaRange};
+use carrick_arch::{Arch, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Advice, Cpu, Errno, Length, MarkedVa, Stretch};
 use carrick_mem::{Allowed, MapError, Mappings, Part, Shows, Sys};
 use carrick_sync::{At, ChangeL, Current};
 use carrick_wire::wrong;
+use core::ops::ControlFlow;
 
 arguments! {
     pub(crate) struct MadviseArgs<C: Cpu> {
@@ -99,32 +100,28 @@ fn goes_over<S: Sys>(
         is_refused: false,
         has_a_hole: false,
     };
-    let mut next = Some(range);
-    while let Some(left) = next {
-        me.word().alive()?;
-        let Some(part) = all.first_in(at, me, left) else {
-            came.has_a_hole = true;
-            break;
-        };
+    // What is before this address has heard it. It may be the end of the user half.
+    let mut heard = range.start.get();
+    all.each_in(at, me, range, |all, at, part| {
         // What is kept free below a stack is nothing to a program.
         let is_there = part.shows != Shows::Nothing || wrong!(WhatIsKeptFreeTakesAdvice);
-        came.has_a_hole |= part.range.start > left.start || !is_there;
+        came.has_a_hole |= part.range.start.get() > heard || !is_there;
         if came.has_a_hole && wrong!(AHoleStopsTheAdvice) {
-            came.upto = before(range, &part);
-            break;
+            came.upto = before(range, part);
+            return Ok(ControlFlow::Break(()));
         }
-        if is_there && !takes(&part, advice) {
+        if is_there && !takes(part, advice) {
             came.is_refused = true;
-            came.upto = before(range, &part);
-            break;
+            came.upto = before(range, part);
+            return Ok(ControlFlow::Break(()));
         }
         if is_there && matches!(advice, Advice::DontFork | Advice::DoFork) {
-            says_for_a_child(all, at, me, &part, advice)?
+            says_for_a_child(all, at, me, part, advice)?
         }
-        next = UserVa::new(part.range.end())
-            .filter(|start| start.get() < range.end())
-            .map(|start| VaRange::up_to(start, range.end()))
-    }
+        heard = part.range.end();
+        Ok::<_, Early>(ControlFlow::Continue(()))
+    })?;
+    came.has_a_hole |= heard < range.end();
     Ok(came)
 }
 /// What is in `range` before this mapping.

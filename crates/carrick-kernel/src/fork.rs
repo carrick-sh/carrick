@@ -9,7 +9,7 @@
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
-use carrick_mem::{NoFork, Part, Ref, Sys, Vacant};
+use carrick_mem::{Goes, NoFork, Part, Ref, Sys, Vacant};
 use carrick_sync::{At, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
@@ -45,11 +45,11 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
     ///
-    /// `goes` says of each mapping whether the child has it too.
+    /// `goes` says of each mapping whether the child has it too, and whether there may be memory for that.
     pub fn fork(
         &mut self,
         child: Roles<S>,
-        goes: impl Fn(&Part) -> bool,
+        goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         #[cfg(carrick_planted)]

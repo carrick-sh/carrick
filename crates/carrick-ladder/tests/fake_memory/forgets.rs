@@ -219,7 +219,13 @@ fn a_copy_has_what_goes_along() {
                             .expect("it may be written");
                     }
                 }
-                let goes = |part: &carrick_mem::Part| part.mark != STAYS;
+                let goes = |part: &carrick_mem::Part| {
+                    if part.mark == STAYS {
+                        Goes::Nowhere
+                    } else {
+                        Goes::Along
+                    }
+                };
                 space.duplicate(&mut cx.at, &cx.me, goes).expect("memory")
             });
             Active::with(cx, &copy, |cx, space| {

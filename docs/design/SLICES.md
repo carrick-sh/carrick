@@ -1710,9 +1710,11 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | No test notices a `pipe2` that calls `open_new` twice, once for each end *(found by the review of #4780)* | **Slice 4,** when `clone` makes threads: `pipe2` beside a fork. One thread calls `pipe2`, and another one forks meanwhile, also on a real CPU. Until then no program has two threads |
 | No program gets to the wait in the middle of a long change of rights, so `every_wait_may_take_a_while` never delays it. Only the space's own tests do *(#4946)* | **Slice 4,** when `clone` makes threads: one thread gives over 512 pages their right to write back, and another one writes there meanwhile |
 | A sleeping wait for a group hears of a child that ended before, if it's moved into that group only now. On real Linux (7.0 and 6.12) it sleeps on until a signal comes *(found by the review of #4775)* | **Slice 4,** when `clone` makes threads. Only a parent may move its child, and while its one thread sleeps in a wait, nobody else can. Then a program with two threads asks that, and `ready` in `family.rs` follows it |
-| A fork that is killed while it copies its open files leaves its unfinished copy in the table *(found by the review of #4783)* | **Whoever lets a fork give way between two pieces of its copy.** Until then nothing ends it there but a lack of memory, and that takes the copy out. A copy that stays would get every later change too, and each would need memory for it. `Copying` says so |
-| Each fork that copies a table makes every change of it longer, and nothing limits how many there are *(found by the review of #4783)* | **The same change.** Until then a fork keeps its CPU, so there are never more of them than CPUs. `each_copy` has the numbers |
+| A fork that is killed while it copies its open files leaves its unfinished copy in the table *(found by the review of #4783)* | **Done** with the fork that gives way: `breaks_off` takes it out. `each_fork_has_its_own_number` and `a_kill_ends_a_long_fork` |
+| Each fork that copies a table makes every change of it longer, and nothing limits how many there are *(found by the review of #4783)* | **Slice 4,** when `clone` makes threads. A table belongs to one process, and that has one thread, so at most one fork copies it at a time. With threads there may be as many as those, because a fork gives way in the middle. `each_copy` has the numbers |
+| A fork gives its CPU away while it has its space's `change`, and so does a long change of what is mapped. Whoever else is in that space and needs a page that the fork or a new right is about to change, or wants to change something too, waits until that is over, perhaps with a turn at a pipe that another program waits for *(#4652, #4965)* | **Slice 4,** with time slices. Until `vfork` (3.11) nobody shares a space. From then on two programs can, if the one between them is killed. Nothing hangs for good, but programs that compute on every CPU hold up all of these, as they do everybody else |
 | A process that ends keeps its CPU until it has let go of everything. With 524,200 open files that is about a tenth of a second *(#4652)* | **Slice 4,** with time slices. Its thread is prompt, so it comes before whatever computes. If it gave way without slices, a kill could wait for ever. Until then it pauses after each 128 files, for alarms and for what they leave behind. Its memory still goes in one stretch |
+| A fork that fails lets go of its unfinished child's mappings in one stretch, and keeps its CPU meanwhile. There may be 524,288, and if it had no memory, the program lives on *(found by the review of #4652)* | **Slice 4,** with the row above. The end of any space does the same |
 | Nothing shows that a thread's saved registers reach the next CPU | Loom does, with the real `Word` (`ParkRelaxed`). The whole kernel would only in a short moment, because its one lock nearly always carries them over: 1.2 has the reasons |
 | No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
 | `stacks_2` read relaxed, `affinity` without a barrier | **Done:** 1.0d looked at both again, after #4414. `stacks_2` is written with `AcqRel` and read with `Acquire`. `affinity` is `SeqCst`, and there is a `dsb sy; isb` before the interrupt goes out |
@@ -1769,3 +1771,35 @@ There are 564 of them, and they are our own code. #4438 sorts them by the slice 
 **Slice 1 was closed on 23 December 2026.** The final times are in 1.6b. This is what it had to show:
 
 Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Every planted mistake is caught, on each kind of CPU that can show it. No `todo!` names a piece of this slice. The idle check runs with every program and finds nothing. The counts are exact, and `calls` and `lines` take at most twice Docker's time on both. **Stop and call the architect** if the requests of a system call can't be made constant, something needs to wait that is neither a thread nor an object, or a piece needs a file that another one owns.
+
+## The end of slice 2
+
+**Closed on 2026-12-25.** 19 of 19 are shown, all on `71b45d06e3`. Section 7 of `SLICE2.md` has the list, what shows each, and the final times.
+
+**What works now, on KVM and on a Mac:**
+
+- **Ordinary static programs run,** without a library or with musl. They take memory with `mmap` and `brk` and give it back, and a page costs nothing until somebody touches it. The limits that a program sets on its memory hold.
+- **A program can have children.** `fork` copies no page before somebody writes to it. A child can become another program with `execve`. Its parent hears how it ended, and orphans go to process 1.
+- **They talk through pipes, and end each other with signals:** one process, a group, or all of them.
+- **"Not yet" and "no memory" are answers, and no crash.** The tests try both at every place in turn. A program that finds no free page waits as long as some is on its way back, but for the cases below. Two thousand children that were killed, left an orphan or became another program leave nothing behind.
+- **Each of the slice's programs says what it says on real Linux,** as process 1, as a child, and after an `execve`, but for the two cases below. `docs/linux.md` has the differences.
+
+**What stays open:**
+
+| What | Issue | When |
+|---|---|---|
+| **New memory is slow.** The first touch of 64 MiB or more takes 3.6 to 7.3 times as long as in Docker on x86-64, and 7.1 to 8.4 times on the M4. That's over our limit of twice, and whoever fills much memory notices it | #4821 | step 2, beside slice 3 |
+| **When memory is completely full, whoever asks next dies,** and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4980 | slice 5 chooses who dies |
+| A program that was killed and hasn't ended yet isn't waited for. So a second one can die, although memory comes back in a moment | #4983 | slice 5, with #4980 |
+| Waiting for memory relies on a space that has only one thread. That's so today | #4985 | with the first change that lets two share one, probably `vfork` |
+| Whoever needs a piece of the kernel's heap, and not a whole page, doesn't stand in line. It can be refused while pieces are on their way back | #4967, its review | not decided |
+| **The wait for memory costs a little** (#4967). With one CPU on x86-64, `munmap` of one page takes 8.2 % longer than before, `munmap` of 64 MiB 6.2 %, and a fork whose child writes to 1,024 pages 5.4 % | #4967, its review | not decided |
+| The search for a free process number is one long hold of a lock when very many in a row are taken. It takes about four million forks to get there | #4962 | the mend comes right after the slice |
+| The test of a fork's file table notices its planted mistake only if two CPUs meet. That's nearly always so by now | #4982 | the mend comes right after the slice |
+| A signal to a group or to everybody visits every process in one hold of a lock. That hold is what makes it complete beside a fork | #4763 | when a container can limit its processes, or the lock is split |
+| A long change of memory keeps its CPU until it's over. With one CPU, not even a kill comes in between | #4965 | beginning of slice 3 |
+| Smaller findings of the second review, such as a SIGCHLD that comes too late | #4968 | most at the beginning of slice 3 |
+
+**Two cases are unfinished:** `waits` needs the CPU time that a child has used, and `clones` needs flags of `clone` that a fork doesn't use. Both come with slice 4.
+
+**What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4. Handlers for signals are built beside slice 3 (#4825).
