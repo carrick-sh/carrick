@@ -2480,3 +2480,156 @@ fn a_child_that_ends_first() {
 fn a_parent_hears_the_low_byte() {
     two_children([0x1234, u32::MAX], false)
 }
+
+/// Review of #4965.
+#[test]
+fn review_long_changes() {
+    include!("/var/tmp/r4965/body.rs")
+}
+fn review_cases() -> Vec<Case> {
+    include!("/var/tmp/r4965/cases.rs")
+}
+/// All at once, on few CPUs, and some are killed.
+#[test]
+fn review_many_at_once() {
+    use ::carrick::{Machine, System};
+    use std::time::{Duration, Instant};
+    carrick::alone(|| {
+        for cpus in [std::env::var("CPUS").unwrap().parse::<u32>().unwrap()] {
+            let t0 = Instant::now();
+            let kernel = System::from_kernel_file(carrick::BOTH.clone());
+            let machine = Machine::builder(kernel).cpus(cpus).memory(1 << 30).start(Duration::from_secs(60)).expect("a machine");
+            let all = review_cases();
+            let slowest = std::sync::Mutex::new(Duration::ZERO);
+            let hit = std::sync::atomic::AtomicU32::new(0);
+            for round in 0..3 {
+                println!("{cpus} CPUs, round {round} at {:?}", t0.elapsed());
+                std::thread::scope(|scope| {
+                    for case in &all {
+                        scope.spawn(|| carrick::runs(&machine, case));
+                    }
+                    for n in 0..24u64 {
+                        let (all, machine, slowest, hit) = (&all, &machine, &slowest, &hit);
+                        scope.spawn(move || {
+                            let case = &all[n as usize % all.len()];
+                            let running = machine.run(carrick::spec(&FILE, case)).expect("it runs");
+                            std::thread::sleep(Duration::from_millis(60 + n * 137 % 1900));
+                            let began = Instant::now();
+                            running.kill().expect("a kill");
+                            let Ok(end) = running.wait() else { return };
+                            let took = began.elapsed();
+                            if end != carrick_wire::End::from(exited(0)) {
+                                hit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let mut slowest = slowest.lock().unwrap();
+                                *slowest = took.max(*slowest)
+                            }
+                        });
+                    }
+                });
+            }
+            println!("{cpus} CPUs: {hit:?} of 72 killed in time, the slowest end took {slowest:?}");
+            println!("stops at {:?}", t0.elapsed());
+            carrick::stop(machine);
+            println!("stopped at {:?}", t0.elapsed());
+        }
+    })
+}
+
+/// How many MiB a program may touch in this machine.
+fn review_tight(cpus: u32, kills: bool) {
+    use ::carrick::{Machine, System};
+    use carrick_wire::End;
+    use std::{collections::BTreeMap, sync::Mutex, time::{Duration, Instant}};
+    const M: u64 = 1 << 20;
+    const P: u64 = 4096;
+    const AT: u64 = 0x10_0000_0000;
+    const FIXED: u64 = 0x32;
+    let (mmap, munmap, mprotect) = if X86 { (9, 11, 10) } else { (222, 215, 226) };
+    let gr = GETRANDOM as u32;
+    let fills = move |s: &mut Steps, len: u64| {
+        s.call(mmap, [AT, len, 3, FIXED, u64::MAX, 0], AT as i64);
+        s.call(gr, [AT, len, 0], len as i64)
+    };
+    let kernel = System::from_kernel_file(carrick::BOTH.clone());
+    let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20).start(Duration::from_secs(60)).expect("a machine");
+    let most = || {
+        let mut most = 0;
+        for mib in (8..64).rev() {
+            let mut s = Steps::default();
+            fills(&mut s, mib * M);
+            if carrick::run(&machine, carrick::spec(&FILE, &s.case())).expect("it runs").end == End::from(exited(0)) {
+                most = mib;
+                break;
+            }
+        }
+        most
+    };
+    let before = most();
+    // Four of them, and 6 MiB for all that they need besides. No wish for more than there is.
+    let len = (before - 6) * M / 4 / P * P;
+    let case = |rounds: u64| {
+        let mut s = Steps::default();
+        fills(&mut s, len);
+        for round in 0..rounds {
+            s.put(AT + len / 2, &[round]);
+            let mut c = Steps::default();
+            c.finds(AT + len / 2, &[round]);
+            match round % 3 {
+                0 => c.call(munmap, [AT, len], 0),
+                1 => c.call(mprotect, [AT, len, 1], 0),
+                _ => c.again(),
+            }
+            s.child(c, 0);
+            s.finds(AT + len / 2, &[round]);
+            s.call(mprotect, [AT, len, 1], 0);
+            s.call(mprotect, [AT, len, 3], 0);
+            if round % 2 == 0 { s.call(munmap, [AT, len], 0) }
+            fills(&mut s, len);
+        }
+        s.again();
+        fills(&mut s, len);
+        s.case()
+    };
+    let case = case(5);
+    let t0 = Instant::now();
+    let ends = Mutex::new(BTreeMap::<String, u32>::new());
+    let slowest = Mutex::new(Duration::ZERO);
+    std::thread::scope(|scope| {
+        for n in 0..4u64 {
+            let (case, machine, ends, slowest) = (&case, &machine, &ends, &slowest);
+            scope.spawn(move || {
+                for turn in 0..6u64 {
+                    if kills && n % 2 == 1 {
+                        for k in 0..8u64 {
+                            let running = machine.run(carrick::spec(&FILE, case)).expect("it runs");
+                            std::thread::sleep(Duration::from_millis(20 + (k * 131 + turn * 57 + n * 29) % 700));
+                            let began = Instant::now();
+                            running.kill().expect("a kill");
+                            let _ = running.wait();
+                            let mut slowest = slowest.lock().unwrap();
+                            *slowest = began.elapsed().max(*slowest);
+                        }
+                        continue;
+                    }
+                    let got = carrick::run(machine, carrick::spec(&FILE, case)).expect("it runs");
+                    let err = String::from_utf8_lossy(&got.stderr.bytes).into_owned();
+                    let first = err.lines().zip(case.err.lines()).position(|(a, b)| a != b);
+                    let word = format!("{:?}, wrong answer {first:?} {:?}", got.end, first.and_then(|n| err.lines().nth(n)));
+                    *ends.lock().unwrap().entry(word).or_default() += 1;
+                }
+            });
+        }
+    });
+    let after = most();
+    println!("{cpus} CPUs, kills {kills}: {len} bytes each, {ends:?}, slowest kill {slowest:?}, {:?}; at most {before} MiB before, {after} after", t0.elapsed());
+    carrick::stop(machine);
+    assert_eq!(before, after, "memory is lost");
+    let ends = ends.into_inner().unwrap();
+    assert!(ends.len() == 1 && ends.keys().all(|k| k.contains("None")), "{ends:?}");
+}
+#[test]
+fn review_tight_1() { LazyLock::force(&carrick::BOTH); review_tight(1, false); review_tight(1, true) }
+#[test]
+fn review_tight_2() { LazyLock::force(&carrick::BOTH); review_tight(2, false); review_tight(2, true) }
+#[test]
+fn review_tight_4() { LazyLock::force(&carrick::BOTH); review_tight(4, false); review_tight(4, true) }
