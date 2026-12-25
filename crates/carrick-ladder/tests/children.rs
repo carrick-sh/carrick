@@ -674,7 +674,11 @@ fn an_orphan_goes_a_long_way_up() {
             let running = machine.run(launch_case(&case)).expect("a launch");
             let output = running.wait_with_output().expect("it runs");
             let said = String::from_utf8_lossy(&output.stdout.bytes);
-            assert_eq!(said, SAYS, "on {cpus} CPUs: {:?}", output.end);
+            assert_eq!(
+                said, SAYS,
+                "whose child an orphan is: not as on Linux, on {cpus} CPUs: {:?}",
+                output.end
+            );
             assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
             stop(machine);
         }

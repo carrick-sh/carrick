@@ -52,6 +52,10 @@ carrick_wire::mistakes! {
     TheWholeWayInOneHold => [
         "carrick-guest-linux family::tests::what_happens_while_somebody_looks_for_an_heir" says "one hold finds the heir",
         "carrick-ladder an_orphan_goes_a_long_way_up" says "LOCK: too many steps in one hold"];
+    /// One hold hasn't found anybody who wants orphans, and process 1 gets them, although one further up does.
+    FarAwayIsNobody => [
+        "carrick-guest-linux family::tests::what_happens_while_somebody_looks_for_an_heir" says "one hold finds the heir",
+        "carrick-ladder an_orphan_goes_a_long_way_up" says "whose child an orphan is: not as on Linux, on 1 CPUs"];
     /// Nobody in the family wants orphans, and whoever ends asks everybody above it all the same.
     AllAreAskedForNothing => [
         "carrick-guest-linux family::tests::nobody_looks_for_an_heir_that_there_isnt" says "how many holds an end takes"];
@@ -64,7 +68,7 @@ carrick_wire::mistakes! {
     /// A process has ended and looks for its heir. One that it has passed wants orphans now, and then the one further up doesn't any more. So its
     /// children go past both of them, although one of the two wanted them at every moment.
     AWishBesideALook => [
-        "carrick-guest-linux family::tests::what_happens_while_somebody_looks_for_an_heir" says "whose child",
+        "carrick-guest-linux family::tests::what_happens_while_somebody_looks_for_an_heir" says "what process 1 sees of",
         "carrick-kernel model::exits::many::one_wishes_and_another_one_no_more" says "and somebody wanted it",
         "carrick-kernel model::exits::one::one_wishes_and_another_one_no_more" says "and somebody wanted it"];
     /// A child has asked for a signal when its parent ends, and hears nothing.

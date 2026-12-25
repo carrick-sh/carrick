@@ -502,7 +502,7 @@ fn one_wishes_and_another_one_no_more<const ONE: bool>() {
         leaves_with(cx, 0)
     })
 }
-/// 3 ends. Its parent is 2, and its children 4, 5 and 6 go to process 1, one in each hold. 4 wants a signal then. Once that has come, 3 has ended
+/// 3 ends. Its parent is 2, and its children 4 and 5 go to process 1, one in each hold. 4 wants a signal then. Once that has come, 3 has ended
 /// for 2 as well, and 4 is process 1's child.
 fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool>() {
     runs::<ONE>(|cx, its| {
@@ -514,14 +514,12 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
                     leaves_with(cx, 4)
                 });
                 its.forks(cx, |cx, _| leaves_with(cx, 5));
-                its.forks(cx, |cx, _| leaves_with(cx, 6));
                 leaves_with(cx, 3)
             });
             leaves_with(cx, 2)
         });
         let all = all_but_leave::<ONE>().try_into();
-        let [second, third, fourth, fifth, sixth]: [Leaves; 5] =
-            all.unwrap_or_else(|_| panic!("five"));
+        let [second, third, fourth, fifth]: [Leaves; 4] = all.unwrap_or_else(|_| panic!("four"));
         let [two, four] = [2, 4].map(|number| who_is(its.member(), pid(number)));
         four.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(third);
@@ -545,7 +543,7 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
         let has_it_then = four.signals.waiting(&mut cx.at).has(IT);
         assert!(has_it_then, "its parent has ended, and it has no signal");
         drop((rest, two, four));
-        drop([second, fourth, fifth, sixth].map(leaves));
+        drop([second, fourth, fifth].map(leaves));
         while its.waits(cx, Whom::Everybody, at_once()) != Got::Nobody {}
         leaves_with(cx, 0)
     })

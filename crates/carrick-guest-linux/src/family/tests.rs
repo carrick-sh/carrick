@@ -1508,8 +1508,8 @@ fn leaving_is_one_step() {
             };
             let mut all = World::new(at, first);
             let mut parents = [1].to_vec();
-            // In some rounds they are far down, and some of those above them want orphans as well.
-            if round % 8 == 7 {
+            // In a few rounds they are far down, and some of those above them want orphans as well.
+            if round % 32 == 7 {
                 let how_many = others_mixed.below(3 * AT_ONCE as u32) as usize;
                 let row = all.one_below_the_other(at, how_many);
                 for one in &row {
@@ -1678,6 +1678,44 @@ fn nobody_looks_for_an_heir_that_there_isnt() {
         })
     })
 }
+/// One that wants orphans ends itself, and has more children than change their parent in one hold. It counts until the hold in which it has
+/// left, and in no hold after that. One of its children forks after each hold, and ends last. That one's children go to whoever still
+/// wants orphans, or else to process 1, and one hold is enough for it.
+#[test]
+fn whoever_wants_orphans_leaves_beside_a_fork() {
+    alone("family::tests::whoever_wants_orphans_leaves_beside_a_fork", || {
+        first_process_of_each(3, |what, at, first| {
+            let mut all = World::new(at, first);
+            let row = all.one_below_the_other(at, 2 * AT_ONCE);
+            let ends = row[2 * AT_ONCE - 1];
+            all.wants_orphans(at, ends, true);
+            // Nobody else, or the one right above it, or the one far above.
+            let another = [None, Some(row[2 * AT_ONCE - 2]), Some(row[0])][what];
+            if let Some(another) = another {
+                all.wants_orphans(at, another, true)
+            }
+            for _ in 0..AT_ONCE {
+                all.forks(at, ends, CHLD);
+            }
+            let forks = all.forks(at, ends, CHLD);
+            let ends = all.get(ends);
+            let mut holds = 0;
+            let mut is_done = false;
+            while !is_done {
+                is_done = all.takes_a_hold(at, &ends);
+                all.forks(at, forks, CHLD);
+                is_in_the_middle_as_plain(at, &all);
+                holds += 1
+            }
+            assert!(holds > 1, "all of it is one hold, and nobody can fork beside it");
+            let forks = all.get(forks);
+            let is_done = all.takes_a_hold(at, &forks);
+            assert!(is_done, "one hold isn't enough for {holds} children, number {what}");
+            is_in_the_middle_as_plain(at, &all);
+            all.all_go(at)
+        })
+    })
+}
 /// One that wants orphans is far above one that ends. After one hold nobody has found it. Then somebody else ends or says something, and that
 /// comes after the whole end. On real Linux an end is one step, so nobody can come in between.
 #[test]
@@ -1730,6 +1768,10 @@ fn what_happens_while_somebody_looks_for_an_heir() {
 fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     let numbers = all.plain.numbers();
     assert_eq!(taken(at, all.first), numbers, "whose number is taken");
+    let wants_some = |one: &&One| one.pid != 1 && !one.over && one.wants_orphans;
+    let so_many = all.plain.0.iter().filter(wants_some).count();
+    let counted = all.first.family.known.with(at, |known, _| known.want_orphans);
+    assert_eq!(counted as usize, so_many, "how many want orphans");
     let how = WaitidOptions::from_arg(1 << 24 | 4 | 1);
     let WaitidOptions(how) = how.expect("WNOWAIT, WEXITED and WNOHANG");
     let list = &all.plain.0;

@@ -554,6 +554,9 @@ impl<S: Sys> Known<S> {
             }
             below = above.pid
         }
+        if wrong!(FarAwayIsNobody) {
+            return Heir::Is(Some(Pid::FIRST));
+        }
         Heir::IsAbove(below)
     }
     /// What `who` says about orphans has changed.
