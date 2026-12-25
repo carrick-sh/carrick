@@ -15,7 +15,7 @@ carrick_wire::mistakes! {
         says "somebody else has moved it"];
     /// However long a read is, all of it is copied before anybody else gets a turn or a kill is heard.
     ALongReadNeverBreathes => ["carrick-guest-linux read::tests::a_long_read_is_killed" says "it goes on and on"];
-    /// It breathes, and hears that its container ends, but not a signal that ends only this process.
+    /// It breathes, and hears that its process has ended, but not a signal that its thread has to take first, such as SIGQUIT.
     ALongReadIsDeafToSignals => ["carrick-guest-linux read::tests::a_signal_ends_a_long_read" says "it goes on and on"];
     /// `pread` changes where the next `read` begins.
     PreadMovesThePosition => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes"

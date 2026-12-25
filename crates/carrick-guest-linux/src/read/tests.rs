@@ -250,12 +250,13 @@ fn a_long_read_is_killed() {
     })
 }
 
-/// The child reads, and its parent sends it a signal. Their container goes on, so only the signal ends the read.
+/// The child reads, and its parent sends it SIGQUIT. Their container goes on, so only the signal ends the read. SIGKILL wouldn't do
+/// here: it ends the process at once, and whoever breathes hears of that anyway. This one waits until the thread takes it.
 #[test]
 fn a_signal_ends_a_long_read() {
     const LEN: u32 = 8 << 20;
     const CHILD: u32 = 2;
-    const SIGKILL: u32 = 9;
+    const SIGQUIT: u32 = 3;
     alone("read::tests::a_signal_ends_a_long_read", || {
         let mut texts = Texts::default();
         let path = texts.at("/numbers");
@@ -263,7 +264,7 @@ fn a_signal_ends_a_long_read() {
         let to = DATA + PAGE as u32;
         let kills = [
             Step::Load(parent.into()),
-            call(SYS_KILL, [CHILD, SIGKILL]),
+            call(SYS_KILL, [CHILD, SIGQUIT]),
             call(SYS_WAIT4, [CHILD, status, 0, 0]),
             call(SYS_WRITE, [1, status, 8]),
         ];
@@ -288,7 +289,7 @@ fn a_signal_ends_a_long_read() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held(), [], "it goes on and on");
         assert_eq!(slow.news.last(), Some(&(1, ENDED)));
-        assert_eq!(words(&slow.closed[0]), [u64::from(SIGKILL)], "its status");
+        assert_eq!(words(&slow.closed[0]), [u64::from(SIGQUIT)], "its status");
         stop(host)
     })
 }
