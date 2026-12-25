@@ -55,6 +55,9 @@ carrick_wire::mistakes! {
     /// What it drops stays on this CPU's list until it's over.
     LongLoopKeepsErrands => ["carrick-ladder a_long_loop_breathes"
         says "what the loop has dropped is still there"];
+    /// An alarm rings during a long loop, and its CPU hears that only afterwards.
+    LongLoopMissesTheAlarm => ["carrick-ladder a_long_loop_breathes"
+        says "a time has come, and the loop goes on without a look at the clock"];
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];

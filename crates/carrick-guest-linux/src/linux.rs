@@ -1,7 +1,7 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     Brought, LinuxRegs,
-    descriptors::OpenFile,
+    descriptors::{Closing, OpenFile},
     door, exec,
     family::{Families, Member},
     files,
@@ -314,14 +314,20 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             Status::try_from(end).ok(),
             "no Linux process ends like that",
         );
-        let (member, mut at) = (&self.family.member, last.at());
-        let somebody_hears = member.parent(&mut at).is_some();
+        let member = &self.family.member;
+        let somebody_hears = member.parent(&mut last.at()).is_some();
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how)
+            member.leaves(&mut last.at(), how)
         }
-        if !wrong!(AnEndLeavesFilesOpen) {
-            self.files.open.close_all(&mut at)
+        // It may have half a million, and meanwhile an alarm rings, or somebody waits for a file that is closed already.
+        let files = &self.files.open;
+        let mut closing = (!wrong!(AnEndLeavesFilesOpen)).then(|| files.close_all(&mut last.at()));
+        while closing.as_mut().is_some_and(Closing::goes_on) && !wrong!(AnEndStopsAtItsFirstPause) {
+            if !wrong!(AnEndNeverPauses) {
+                last.pauses()
+            }
         }
+        let mut at = last.at();
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
