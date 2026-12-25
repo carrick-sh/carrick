@@ -1110,49 +1110,55 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
 }
-/// There is no memory for a page of a child, and before the child can end for that, its parent's signal has ended it. The parent
-/// can't tell. `carries` kills its last 400 children one after another at some moment, so that happens to them by chance too.
+/// There is no memory for a page of a child, and before the child can end for that, a signal has ended it. Its parent can't tell.
+/// In `carries` that happens by chance too (#4908).
 ///
-/// Once a child is at its place, it waits for the signal. But the signal may come before it's there, and then the run says nothing.
-/// So it's another child's turn, until each signal has come first once. The last children have the longest time.
+/// In `kills`, "a child that waits" forks, and its own child tells process 1 that all is ready. Only then does the signal come. If
+/// the first child lacks a page right after its fork, it waits there for the signal, so no time decides about that. Only if it's
+/// slower on its way there than its child, process 1 and the signal together, the run says nothing, and there's another one.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_signal_may_come_before_the_end() {
-    const LAST: u32 = 409;
     const TRIES: u32 = 40;
+    /// The first thing that this thread wants after its fork. No page takes as many steps as a fork.
+    fn after_its_fork(who: u32, list: &[Place]) -> Option<Place> {
+        let its = || list.iter().filter(|place| place.who == who);
+        let fork = its().max_by_key(|place| place.step)?.errand;
+        its().find(|place| place.errand > fork).copied()
+    }
     carrick_bare::alone(LIMIT, || {
-        let all = Program::all(|name| name == "carries");
+        let all = Program::all(|name| name == "kills");
         let [program] = &all[..] else {
-            panic!("there is one `carries`")
+            panic!("there is one `kills`")
         };
         let mut test = Stumbles::new(2);
-        // These end the children by turns.
-        for (signal, last) in [("SIGKILL", LAST), ("SIGTERM", LAST - 1)] {
+        // Process 1 makes six children for each signal, one after another, and the third one makes one of its own.
+        for (signal, who) in [("SIGTERM", 4), ("SIGKILL", 11)] {
             let mut late = 0;
-            // The first thing that a child does is a write to its stack.
-            let came_first = (0..TRIES).any(|n| {
-                let place = Spots::Late(Place {
-                    who: last - 2 * n,
-                    errand: 1,
-                    step: 0,
-                });
-                let budget = &mut Budget::of_one_in(1);
-                let came = test.stumble(program, Stumble::NoMemory, place, budget);
-                let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
-                match came {
-                    Came::EndedBefore => true,
-                    Came::Missed => {
-                        late += 1;
-                        false
-                    }
-                    other => panic!("{signal} should have come first, and it was {other:?}"),
+            let mut place = None;
+            let came_first = (0..TRIES).any(|_| {
+                if place.is_none() {
+                    let its = test.looks_at(program, Stumble::NoMemory, 0);
+                    let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+                    place = after_its_fork(who, &its.list.expect("it has few places"))
                 }
+                let came = place.map_or(Ok(Came::Missed), |place| {
+                    let budget = &mut Budget::of_one_in(1);
+                    test.stumble(program, Stumble::NoMemory, Spots::Late(place), budget)
+                });
+                let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
+                assert!(
+                    came == Came::EndedBefore || came == Came::Missed,
+                    "{signal} should have come first, and it was {came:?}"
+                );
+                late += u32::from(came == Came::Missed);
+                came == Came::EndedBefore
             });
-            assert!(came_first, "{signal}: none of {TRIES} children was in time");
-            println!("{signal} came first, and {late} children were late for it")
+            assert!(came_first, "{signal}: the child was late {TRIES} times");
+            println!("{signal} came first, at {place:?}, and the child was late {late} times")
         }
     })
 }
