@@ -259,7 +259,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     ) -> R {
         let goes = Goes::here::<P>();
         if goes == Goes::Late || self.turn.try_briefly(at, &share).is_none() {
-            self.turn.wait_promptly(at, me, share, goes);
+            self.turn.wait_promptly(at, me, share, goes, |_| ());
         }
         let r = f(&mut at.take::<LayoutL>());
         self.turn.with(at, |t, _| t.give_back(share));

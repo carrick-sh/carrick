@@ -66,7 +66,10 @@ fn takes_all_but(cx: &mut Cx<'_, Fakes>, left: usize) -> Frames {
     drain_here::<Fakes>(&mut cx.at.lend());
     let mut hoard = Frames::new();
     hoard.reserve(&mut cx.at, RAM / PAGE).expect("room");
-    while let Ok(frame) = Fakes::memory().frames.take(&mut cx.at) {
+    let frames = &Fakes::memory().frames;
+    // It doesn't ask for more than there are, or it would wait for what another CPU has on its drain list. That one may be held.
+    while frames.free(&mut cx.at.lend()).0 > 0 {
+        let frame = frames.take(&mut cx.at).expect("one is free");
         hoard.push(frame).ok().expect("there aren't that many")
     }
     (0..left).for_each(|_| drop(hoard.pop()));
