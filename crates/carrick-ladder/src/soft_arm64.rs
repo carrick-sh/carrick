@@ -181,7 +181,8 @@ impl Said {
 
 /// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
 /// answer. This list may get shorter, never longer.
-const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
+static TOO_SLOW: LazyLock<Vec<(&str, &str)>> =
+    LazyLock::new(|| facts::each(|facts| facts.too_slow_on_soft_arm64));
 /// The names of those that are left out, wherever this runs.
 pub fn too_slow() -> impl Iterator<Item = &'static str> {
     let old = wrong!(ASlowOneIsNoCase).then_some("ppid");

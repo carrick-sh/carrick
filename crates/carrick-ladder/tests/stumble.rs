@@ -40,7 +40,7 @@
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    facts::{self, ABORTS, Came, exits, faults},
+    facts::{self, ABORTS, Came, exits},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{launch, launch_case, status, watched},
@@ -87,46 +87,32 @@ const HAS: [(&str, Count, Count); 3] = [
 ];
 
 /// Those of the slice's programs that stumble nowhere.
-const NOT_HERE: [(&str, &str); 3] = [
-    (
-        "calls",
-        "it makes 25 million calls that Linux doesn't have, and none of them wants anything. The rest is `hello`",
-    ),
-    (
-        "lines",
-        "each of its 4 million lines is a trip to the host, and all are alike",
-    ),
-    ("limits", "its record is of another CPU"),
-];
+static NOT_HERE: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+    facts::each(|facts| match facts.stumbles {
+        facts::Stumbles::Nowhere(why) => Some(why),
+        facts::Stumbles::AsTimeAllows
+        | facts::Stumbles::Everywhere(_)
+        | facts::Stumbles::AtNight(_) => None,
+    })
+});
 /// It goes on when a call says ENOMEM and when it loses a child, so it does what it always does. After a `fork` and a `write` that
 /// were refused, it also looks whether they have done anything all the same.
 const AGAIN: &str = "again";
-/// They stumble at each of their places, however long the others take. The second one is there for `execve`: whatever that wants
-/// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
-const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
-/// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`]. `getrandom`
-/// fills 32 MiB, and that was a quarter of the time of all programs.
-const AT_NIGHT: &[&str] = &["getrandom"];
+/// They stumble at each of their places, however long the others take.
+static EVERYWHERE: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
+/// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`].
+static AT_NIGHT: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::AtNight(_))));
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
-const ON_TWO: &[&str] = &["init", "kills", "packs", "strikes", "targets"];
-/// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
-/// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
-/// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-/// `orphans` and its crowd want a word from each child too, and so does `another`. `regroup` waits until its child has one of its own. In `packs` and
-/// `targets` process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers
-/// write, and holds the writing end itself.
-#[rustfmt::skip]
-const NEVER_END: &[&str] = &[
-    "another", "costs-pipe", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
-    "sleepers", "targets", "thousand",
-];
-/// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
-#[rustfmt::skip]
-const NOT_YET: &[&str] = &[
-    // Threads, and a wait with a signal to its caller.
-    "clones", "waits",
-];
+static ON_TWO: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.cpus, facts::Cpus::Two(_))));
+/// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them then.
+static NEVER_END: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|facts| facts.may_never_end.is_some()));
+/// Those that carrick can't run yet. Whoever builds what they lack takes that out of their facts.
+static NOT_YET: LazyLock<Vec<&str>> = LazyLock::new(|| unfinished(host(), Form::First).collect());
 
 /// A program, and all that each run of it needs.
 struct Program {
@@ -420,175 +406,14 @@ fn broken(why: Error) -> String {
 /// What this call may do if there is no memory for one thing that it wants. If a page of its program is missing, the program
 /// ends, whichever call that is.
 fn without_memory(call: Call) -> &'static [Came] {
-    match call {
-        // ENOMEM is in the manuals: clone(2), poll(2).
-        Call::Clone | Call::Fork | Call::Execve | Call::Poll | Call::Ppoll => &[Came::Refused],
-        // dup(2) has it too. For `fcntl` and `pipe2` the manuals don't, but a new number takes the same memory there. All of
-        // them get that first, and then the program's own mistakes come before a lack of it. So a call that
-        // fails anyway, or that copies a number over itself, says what it always says.
-        Call::Dup | Call::Dup2 | Call::Dup3 | Call::Fcntl | Call::Pipe | Call::Pipe2 => {
-            &[Came::Refused, Came::Nothing]
-        }
-        // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
-        // some bytes are in the pipe already, the answer is how many.
-        Call::Write | Call::Writev => &[Came::Refused, Came::Part],
-        // read(2) leaves that open as well. `readv` needs room for its list before it reads anything, so it has read nothing.
-        Call::Readv => &[Came::Refused],
-        // mmap(2), munmap(2) and mprotect(2) have it, for a mapping more than there may be.
-        Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
-        // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
-        Call::Brk => &[Came::Part],
-        // These want none, or aren't written yet.
-        Call::Wait4
-        | Call::Waitid
-        | Call::Exit
-        | Call::ExitGroup
-        | Call::Getpid
-        | Call::Getppid
-        | Call::Setpgid
-        | Call::Getpgid
-        | Call::Getpgrp
-        | Call::Setsid
-        | Call::Getsid
-        | Call::Gettid
-        | Call::SchedYield
-        | Call::Read
-        | Call::Close
-        | Call::CloseRange
-        | Call::Fstat
-        | Call::Umask
-        | Call::Kill
-        | Call::Tkill
-        | Call::Tgkill
-        | Call::RtSigaction
-        | Call::RtSigprocmask
-        | Call::RtSigpending
-        | Call::Sigaltstack
-        | Call::ArchPrctl
-        | Call::Prctl
-        | Call::SetTidAddress
-        | Call::SetRobustList
-        | Call::GetRobustList
-        | Call::Rseq
-        | Call::Prlimit64
-        | Call::Getrandom
-        | Call::Uname
-        | Call::Stat
-        | Call::Lstat
-        | Call::Newfstatat
-        | Call::Statx
-        | Call::Access
-        | Call::Faccessat
-        | Call::Faccessat2
-        | Call::Getdents64
-        | Call::Fadvise64
-        | Call::Ioctl
-        | Call::Mremap
-        | Call::Madvise
-        | Call::Getuid
-        | Call::Geteuid
-        | Call::Getgid
-        | Call::Getegid
-        | Call::Setuid
-        | Call::Setgid
-        | Call::ClockGettime
-        | Call::ClockGetres
-        | Call::Gettimeofday
-        | Call::Time
-        | Call::SchedGetaffinity
-        | Call::Sysinfo
-        | Call::Unknown(_) => &[],
-    }
+    let its = facts::calls().find(|works| works.call == call);
+    its.map_or(&[], |works| works.without_memory)
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 66] = [
-    // They say what each call has answered, and go on.
-    ("descriptors", &[exits(0), exits(1)]),
-    ("execs", &[exits(0), exits(1)]),
-    ("groups", &[exits(0), exits(1)]),
-    ("manyfiles", &[exits(0), exits(1)]),
-    ("null", &[exits(0)]),
-    ("pingpong", &[exits(0), exits(1)]),
-    // Its children say how each of their steps has gone, and 2 is for one that should have gone well.
-    ("another", &[exits(0), exits(1), exits(2)]),
-    // These want a word from each child. If one is lost after that, they go on to their end.
-    ("init", &[exits(1), exits(5)]),
-    ("thousand", &[exits(0), exits(1)]),
-    // Before they have any children, these two try a pipe, and 92 says that it had no room for a byte.
-    ("orphans", &[exits(1), exits(92)]),
-    ("orphans-crowd", &[exits(1), exits(5), exits(92)]),
-    ("deepstack", &[exits(0), exits(1)]),
-    ("exitfork", &[exits(0), exits(1)]),
-    ("maps", &[exits(0), exits(1)]),
-    ("orders", &[exits(0), exits(1)]),
-    ("pages", &[exits(0), exits(1)]),
-    // They also write to what `brk` should have given them.
-    ("mappings", &[exits(0), exits(1), faults(11)]),
-    ("mappings-child", &[exits(0), exits(1), faults(11)]),
-    ("brkheapgrow", &[exits(0), exits(1), faults(11)]),
-    // They have a code of their own for `mmap` and `munmap`.
-    ("mmapanonreuse", &[exits(0), exits(43), ABORTS]),
-    ("mmapreuse", &[exits(0), exits(43), ABORTS]),
-    // They want `munmap` to work, and else they panic.
-    ("forksnapshot", &[exits(0), exits(101), ABORTS]),
-    ("mmaprecl", &[exits(0), exits(101), ABORTS]),
-    ("mmapzerofill", &[exits(0), exits(101), ABORTS]),
-    // They ask what `dup`, a child or a call for memory does, and that is one of the answers.
-    ("prlimit64", &[exits(0), exits(1)]),
-    ("prlimit64-memory", &[exits(0), exits(1)]),
-    // Nobody asks how each of its many children has ended.
-    ("after_echild", &[exits(0), exits(1)]),
-    ("wait4", &[exits(0), exits(1)]),
-    ("wait4-clones", &[exits(0), exits(1)]),
-    ("wait4-clones-usr1", &[exits(0), exits(1)]),
-    ("wait4-groups", &[exits(0), exits(1)]),
-    ("wait4-ignored", &[exits(0), exits(1)]),
-    ("wait4-after-exec", &[exits(0), exits(1)]),
-    ("wait4-last-signals", &[exits(0), exits(1)]),
-    ("wait4-options", &[exits(0), exits(1)]),
-    // It counts those that have ended as they should.
-    ("ends-exit", &[exits(0), exits(1)]),
-    ("ends-orphan", &[exits(0), exits(1)]),
-    ("ends-exec", &[exits(0), exits(1)]),
-    ("ends-kill", &[exits(0), exits(1)]),
-    // It wants to be refused, and tries half as much then. How its children have ended, it doesn't ask.
-    ("refusedforks", &[exits(0), exits(1)]),
-    // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
-    ("first_program", &[exits(0), exits(1)]),
-    ("inherits", &[exits(0), exits(1)]),
-    ("regroup", &[exits(0), exits(1)]),
-    ("regroup-ignored", &[exits(0), exits(1)]),
-    ("storm", &[exits(0), exits(1)]),
-    ("storm-exit-orphan", &[exits(0), exits(1)]),
-    ("subshell", &[exits(0), exits(1)]),
-    // They say how each child has ended, or what a call has answered, and go on.
-    ("clocks", &[exits(0), exits(1)]),
-    ("kill", &[exits(0), exits(1)]),
-    ("mprotect", &[exits(0), exits(1)]),
-    ("reads_input", &[exits(0), exits(1)]),
-    ("below_the_stack", &[exits(0), exits(1)]),
-    // They say how each child has ended, and go on. With an argument the last thing is always 5.
-    ("kills", &[exits(0), exits(1)]),
-    ("dumpable", &[exits(0), exits(1)]),
-    ("carries", &[exits(0), exits(1)]),
-    ("packs", &[exits(0), exits(1)]),
-    ("pipes", &[exits(0), exits(1)]),
-    ("signals", &[exits(0), exits(1)]),
-    ("sleepers", &[exits(0), exits(1)]),
-    ("strikes", &[exits(0), exits(1)]),
-    ("targets", &[exits(0), exits(1)]),
-    ("kills-sigpipe", &[exits(1), exits(5)]),
-    ("kills-abort", &[exits(1), exits(5)]),
-    // It says how its child has ended, and then does the same.
-    ("kills-fault", &[exits(1), faults(11)]),
-    // It goes on without a number for a file. Behind its `execve` is an instruction that no CPU has: signal 4 on x86-64, and 5 on
-    // arm64.
-    ("fresh", &[exits(0), exits(1), faults(4), faults(5)]),
-    // A code for each thing that can go wrong: no number for a file, and no new program.
-    ("often", &[exits(3), exits(4)]),
-];
+static AFTER: LazyLock<Vec<(&str, &[End])>> =
+    LazyLock::new(|| facts::each(|facts| facts.after.map(|after| after.ends)));
 const OTHERS: &[End] = &[exits(1)];
 /// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
 /// there is no child. Otherwise they say what a call has answered, and go on.
