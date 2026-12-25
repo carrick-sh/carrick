@@ -1,6 +1,6 @@
 //! Address spaces, and the objects they map.
 use crate::{
-    About, Counted, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Last, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     list::{List, PageSlot, SLOTS, Turn},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
@@ -21,6 +21,8 @@ pub struct Space<S: Sys> {
     /// because they have to live as long as it does.
     root: <S::A as Arch>::Root,
     tables: Locked<Tables<S>, TablesL, S>,
+    /// Behind all that has memory.
+    last: Last<S>,
 }
 /// The lock on a [`Layout`], and the only way to one.
 ///
@@ -946,8 +948,17 @@ impl<S: Sys> Space<S> {
             layout: LayoutLock::new(),
             tables: Locked::new(Tables::new(table)),
             root,
+            last: Last::new(),
         };
         Ref::new(at, &memory.spaces, space)
+    }
+    /// Its program was refused a page, and ends of it.
+    pub(crate) fn ends(&self) {
+        self.last.ends()
+    }
+    /// Is its program about to end because it was refused a page? Then it asks for no more memory, and never goes on.
+    pub fn is_ending(&self) -> bool {
+        self.last.is_noted()
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks

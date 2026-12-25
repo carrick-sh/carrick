@@ -52,6 +52,12 @@ impl AtomU64 for Slow {
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
+    fn set_bits(&self, bits: u64, o: Ordering) {
+        self.0.fetch_or(bits, o);
+    }
+    fn clear_bits(&self, bits: u64, o: Ordering) {
+        self.0.fetch_and(!bits, o);
+    }
 }
 struct Lock(SpinLock<Os>);
 impl RawLock for Lock {

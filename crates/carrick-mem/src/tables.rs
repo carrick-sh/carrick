@@ -5,6 +5,7 @@
 )]
 use crate::{
     Array, Counted, NoMemory, PageRef, Space, Sys,
+    frames::gives_soon,
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
 };
@@ -404,7 +405,14 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             return;
         }
         check(self.list.is_none(), "there is room for this list");
+        self.takes_some();
         self.list = Some(list)
+    }
+    /// Its first page since the last flush leaves its owner. A flush may take long, and whoever finds no memory meanwhile waits.
+    fn takes_some(&self) {
+        if self.used == 0 && self.list.is_none() && !wrong!(AnUnmapTellsNobody) {
+            gives_soon::<S>()
+        }
     }
     /// The list that no CPU uses any more, for whoever has let go of the locks.
     pub(crate) fn flushed(&mut self) -> Option<List<S>> {
@@ -412,6 +420,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     }
     /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
     pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {
+        self.takes_some();
         match self.pages.get_mut(self.used) {
             Some(place) => *place = page,
             None => return Err(page),

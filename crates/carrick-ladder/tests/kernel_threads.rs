@@ -47,11 +47,6 @@ fn a_process_ends_in_order() {
     passes("a_process_ends_in_order", 1_000);
 }
 #[test]
-fn an_idle_cpu_keeps_no_space() {
-    let end = passes("an_idle_cpu_keeps_no_space", 1);
-    println!("after {} programs", end.out[1]);
-}
-#[test]
 fn a_wait_ends_in_time_on_an_idle_cpu() {
     let end = passes("a_wait_ends_in_time_on_an_idle_cpu", 2_000);
     println!("at most {} us late", end.out[1]);

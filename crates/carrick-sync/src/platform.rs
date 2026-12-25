@@ -98,6 +98,8 @@ pub trait AtomU64: Send + Sync {
     fn load(&self, o: Ordering) -> u64;
     fn store(&self, v: u64, o: Ordering);
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64>;
+    fn set_bits(&self, bits: u64, o: Ordering);
+    fn clear_bits(&self, bits: u64, o: Ordering);
 }
 pub trait AtomPtr<T>: Send + Sync {
     fn new(v: *mut T) -> Self;
@@ -137,6 +139,14 @@ impl AtomU64 for AtomicU64 {
     #[inline]
     fn store(&self, v: u64, o: Ordering) {
         self.store(v, o)
+    }
+    #[inline]
+    fn set_bits(&self, bits: u64, o: Ordering) {
+        self.fetch_or(bits, o);
+    }
+    #[inline]
+    fn clear_bits(&self, bits: u64, o: Ordering) {
+        self.fetch_and(!bits, o);
     }
     #[inline]
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
