@@ -1772,7 +1772,7 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 
 ## The end of slice 2
 
-**Not closed yet.** 19 of 19 are shown, all on `71b45d06e3`. Section 7 of `SLICE2.md` has the list, what shows each, and the final times.
+**Closed on 2026-12-25.** 19 of 19 are shown, all on `71b45d06e3`. Section 7 of `SLICE2.md` has the list, what shows each, and the final times.
 
 **What works now, on KVM and on a Mac:**
 
@@ -1787,8 +1787,8 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 | What | Issue | When |
 |---|---|---|
 | **New memory is slow.** The first touch of 64 MiB or more takes 3.6 to 7.3 times as long as in Docker on x86-64, and 7.1 to 8.4 times on the M4. That's over our limit of twice, and whoever fills much memory notices it | #4821 | step 2, beside slice 3 |
-| **When memory is completely full, whoever asks next dies,** and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4980 | proposed for slice 5 |
-| A program that was killed and hasn't ended yet isn't waited for. So a second one can die, although memory comes back in a moment | #4983 | proposed for slice 5, with #4980 |
+| **When memory is completely full, whoever asks next dies,** and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4980 | slice 5 chooses who dies |
+| A program that was killed and hasn't ended yet isn't waited for. So a second one can die, although memory comes back in a moment | #4983 | slice 5, with #4980 |
 | Waiting for memory relies on a space that has only one thread. That's so today | #4985 | with the first change that lets two share one, probably `vfork` |
 | Whoever needs a piece of the kernel's heap, and not a whole page, doesn't stand in line. It can be refused while pieces are on their way back | #4967, its review | not decided |
 | **The wait for memory costs a little** (#4967). With one CPU on x86-64, `munmap` of one page takes 8.2 % longer than before, `munmap` of 64 MiB 6.2 %, and a fork whose child writes to 1,024 pages 5.4 % | #4967, its review | not decided |

@@ -1183,7 +1183,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 ## 7. The end of slice 2
 
-**Not closed yet.** 19 of 19 are shown, all on one commit: `71b45d06e3` on `main` (batch 59, #4984).
+**Closed on 2026-12-25.** 19 of 19 are shown, all on one commit: `71b45d06e3` on `main` (batch 59, #4984).
 
 **The list is frozen** (owner, 2026-12-25). Only a wrong result, a crash or a hang, a security hole, or something that this plan already demands gets onto it. Everything else becomes an issue of its own.
 
