@@ -7,7 +7,7 @@ use crate::{
     args::Passed,
     attributes, clock, exec, files, folders,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, process, read, signal, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -176,7 +176,7 @@ where
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
         Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
-        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
+        Call::Prctl => passed.to(|args| prctl::prctl(cx, me, args)),
         Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
         Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
         Call::Uname => passed.to(|args| start::uname(cx, me, args)),

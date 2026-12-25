@@ -106,7 +106,7 @@ carrick_wire::mistakes! {
     /// What is only open for writing can be mapped, and then read.
     AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
-    /// Somebody who may never write to a shared file hears that there is no memory.
+    /// Somebody who may never write to a shared file hears that there is no memory. So does whoever gets no new code.
     ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
     /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
     AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
@@ -119,7 +119,7 @@ carrick_wire::mistakes! {
     /// `PROT_GROWSDOWN` where nothing is. The mapping above has none of these pages, and it's asked whether it grows down.
     AHoleBelongsToTheNextOne => ["carrick-ladder programs_from_the_manuals" says "below_the_stack: not as on Linux"];
     /// A program has set a limit on its memory, and gets more all the same.
-    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.
     NoDataIsNone => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The first stack counts as data, as every other private page does that can be written.
@@ -151,5 +151,20 @@ carrick_wire::mistakes! {
     /// may find no memory.
     ItIsBroughtAllTheSame => ["carrick-ladder a_program_that_is_too_large_takes_nothing" says "frames, however often AddressSpace refuses it"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.
-    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// A process has said that it gets no new code, and gets some all the same.
+    NewCodeIsAlwaysWelcome => [
+        "carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended",
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// Its data becomes code. Only memory that is both at once is refused.
+    DataBecomesCode => [
+        "carrick-guest-linux memory::tests::a_file_brings_no_new_code" says "step 10: ",
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// It wants to write to code that a pipe shall bring, and hears that it gets no new code. A pipe brings nothing at all.
+    NewCodeComesBeforeTheFile => ["carrick-guest-linux memory::tests::a_file_brings_no_new_code" says "step 7: "];
+    /// It becomes another program, and that one has a part that it can write to and run.
+    ANewProgramBringsNewCode => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
+    /// A process gets no new code in the memory that it has, and that goes with its `execve`. The new program could be written and run, and
+    /// is refused.
+    TheOldMemoryCounts => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
 }

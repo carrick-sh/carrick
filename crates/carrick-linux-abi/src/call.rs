@@ -3,7 +3,9 @@
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
-use crate::{Errno, Fd, FileInfo, Group, Pid, Position, Seconds, Session, StatArm, StatX86, Tid};
+use crate::{
+    Errno, Fd, FileInfo, Group, Pid, Position, Seconds, Session, StatArm, StatX86, Tid, TimerSlack,
+};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
 use core::fmt::{self, Debug, Formatter};
@@ -559,7 +561,8 @@ impl ByteCount {
 /// ```
 ///
 /// The only minus sign in this crate is where an [`Errno`] becomes one (NUMBER). So it is a very large number, and
-/// nothing else that becomes an answer is nearly as large. Only the [`Seconds`] of a clock that shows a time just before 1970 are.
+/// nothing else that becomes an answer is nearly as large. Only the [`Seconds`] of a clock that shows a time just before 1970 are, and a
+/// [`TimerSlack`] of centuries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer(u64);
 
@@ -639,5 +642,10 @@ impl From<Position> for Answer {
 impl From<Seconds> for Answer {
     fn from(Seconds(at): Seconds) -> Self {
         Answer(at)
+    }
+}
+impl From<TimerSlack> for Answer {
+    fn from(TimerSlack(late): TimerSlack) -> Self {
+        Answer(late)
     }
 }

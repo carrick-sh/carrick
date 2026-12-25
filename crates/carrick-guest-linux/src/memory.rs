@@ -15,7 +15,7 @@ use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewRights, PageSize, Resource, Rlimit, Stretch,
+    MoveFlags, NewCode, NewRights, PageSize, Resource, Rlimit, Stretch,
 };
 use carrick_mem::{
     Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
@@ -209,6 +209,44 @@ impl Most {
 /// Whether so many pages are within a limit.
 fn is_within(has: Pages, more: Pages, most: Limit) -> bool {
     Pages(has.0.saturating_add(more.0)).bytes() <= most.0
+}
+/// Whether pages may have these rights, although the process gets no new code: PR_SET_MDWE(2const). `had` is what they have now, or
+/// `None` for a new mapping. That one may be code, as long as nobody can write there.
+fn is_old_code(rights: Option<Rights>, had: Option<Option<Rights>>) -> bool {
+    let runs = |rights: Option<Rights>| rights.is_some_and(|rights| rights.execute);
+    let both = rights.is_some_and(|rights| rights.write && rights.execute);
+    let gains = had.is_some_and(|had| !runs(had) && !wrong!(DataBecomesCode));
+    let is_new = runs(rights) && gains;
+    !both && !is_new
+}
+fn new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> NewCode {
+    if wrong!(NewCodeIsAlwaysWelcome) {
+        return NewCode::May;
+    }
+    me.about().its_memory(&mut cx.at, |its| its.new_code())
+}
+fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
+    new_code(cx, me) != NewCode::May
+}
+/// Whether a new program is one that this process may become, if its new memory gets no new code: no part of it can be written and run.
+/// Its stack may, as on Linux.
+pub(crate) fn has_only_old_code<S: Sys>(
+    space: &Space<S>,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+) -> Result<bool, Killed> {
+    let mut code = new_code(cx, me);
+    if !wrong!(TheOldMemoryCounts) {
+        code = code.in_new_memory()
+    }
+    if code == NewCode::May || wrong!(ANewProgramBringsNewCode) {
+        return Ok(true);
+    }
+    let who = &cx.me;
+    space.change(&mut cx.at, who, |all, at| {
+        let new = |part: &Part| !Kept::of(part).grows_down && !is_old_code(part.rights, None);
+        Ok(all.find(at, who, new)?.is_none())
+    })
 }
 /// Whether these count as data: private pages that can be written, but not a stack.
 fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
@@ -686,8 +724,9 @@ impl<E: Into<Early>> From<E> for Denied {
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
 /// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
 /// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file that can't
-/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), whether the process
-/// may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it makes room between these
+/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), code that can be written
+/// in a process that gets no new code (EACCES, *record of `new_code`*), whether the process may have so much (ENOMEM), and last whether
+/// there is memory. For large pages and for shared memory it makes room between these
 /// two, and looks only then whether the offset of a large page is one of theirs (EINVAL). So what was at a fixed place is gone,
 /// although the call fails, unless a limit has stopped it *(record of `mmap-limits`)*. Shared memory takes any offset, and no notice
 /// of it.
@@ -729,6 +768,7 @@ where
     };
     let MapRights(rights) = args.rights.read();
     let locked = me.about().locked_memory(&mut cx.at);
+    let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
     let done = cx.space.change(&mut cx.at, who, |all, at| {
@@ -741,13 +781,18 @@ where
         }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
-        let source = match file {
-            Some(file) => Some(file.source((flags, kind), rights, PageNr(offset.0.0 as u64))?),
-            None if flags.is_special() || kind == MapKind::Droppable => {
-                return Err(Early::Unwritten.into());
-            }
-            None => None,
-        };
+        let is_new_code = no_new_code && !is_old_code(rights, None);
+        if is_new_code && wrong!(NewCodeComesBeforeTheFile) {
+            return Err(Errno::EACCES.into());
+        }
+        let source = file.map(|file| file.source((flags, kind), rights, PageNr(offset.0.0 as u64)));
+        let source = source.transpose()?;
+        if is_new_code {
+            return Err(Errno::EACCES.into());
+        }
+        if source.is_none() && (flags.is_special() || kind == MapKind::Droppable) {
+            return Err(Early::Unwritten.into());
+        }
         let promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
@@ -913,8 +958,8 @@ arguments! {
 }
 /// mprotect(2). Linux's order: an address inside a page and rights that contradict each other (EINVAL), nothing to do (0), a
 /// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page. What can stop it is a
-/// hole, the end of the user half, or more to write to than there is memory or than the process may have (ENOMEM), and a shared
-/// file that isn't open for writing (EACCES). What came before that has its new rights.
+/// hole, the end of the user half, or more to write to than there is memory or than the process may have (ENOMEM). Or it's a shared
+/// file that isn't open for writing, or new code in a process that gets none (EACCES). What came before that has its new rights.
 pub(crate) fn mprotect<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -940,6 +985,7 @@ where
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
+    let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
@@ -961,7 +1007,11 @@ where
         };
         let says = |part: &Part| {
             is_its_own(part).then_some(())?;
-            is_denied = !part.can_have(rights);
+            let is_new_code = no_new_code && !is_old_code(rights, Some(part.rights));
+            is_denied = is_new_code || !part.can_have(rights);
+            if is_new_code {
+                return None;
+            }
             let mut kept = Kept::of(part);
             if let Some(has) = &mut has
                 && is_data(rights, kept)
