@@ -98,7 +98,7 @@ mod libcs {
             SYS_FACCESSAT SYS_faccessat, SYS_FACCESSAT2 SYS_faccessat2, SYS_FADVISE64 SYS_fadvise64,
             SYS_GETDENTS64 SYS_getdents64, SYS_GETEGID SYS_getegid, SYS_GETEUID SYS_geteuid, SYS_GETGID SYS_getgid,
             SYS_GETUID SYS_getuid, SYS_IOCTL SYS_ioctl, SYS_MADVISE SYS_madvise, SYS_MREMAP SYS_mremap,
-            SYS_NEWFSTATAT SYS_newfstatat, SYS_PRCTL SYS_prctl,
+            SYS_NEWFSTATAT SYS_newfstatat,
             SYS_SCHED_GETAFFINITY SYS_sched_getaffinity, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo,
         };
