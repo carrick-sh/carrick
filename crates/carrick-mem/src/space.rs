@@ -1590,20 +1590,7 @@ impl<S: Sys> Space<S> {
             let mapping = layout.mappings.get_mut(&start);
             must(mapping, "it was there just now").is_touched = true
         }
-        if let Some(list) = has
-            .list
-            .take_if(|_| needs.room || (needs.list && !wrong!(ASharedListIsChanged)))
-        {
-            match has.room.take_if(|_| needs.room) {
-                Some(room) => layout.front.add(nr, room, list),
-                None => {
-                    self.own_list(at, layout, nr, list);
-                    if wrong!(TheNewListLeavesOneOut) && matches!(found, Found::Shared(_)) {
-                        *layout.front.slot_mut(page) = PageSlot::empty()
-                    }
-                }
-            }
-        }
+        self.put_list(at, layout, page, &needs, has);
         // Before any entry says that it may run.
         let forgets = match &does {
             Does::Keep => false,
@@ -1634,6 +1621,30 @@ impl<S: Sys> Space<S> {
             self.bring_neighbours(at, me, &mut layout.front, mapped, page, rights)
         }
         Ok(layout.front.frame(page))
+    }
+    /// The page's block is there after this, and its list is the space's own, if the touch needs that.
+    fn put_list(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        page: UserVa,
+        needs: &Needs,
+        has: &mut Supplies<S>,
+    ) {
+        let takes = needs.room || (needs.list && !wrong!(ASharedListIsChanged));
+        let Some(list) = has.list.take_if(|_| takes) else {
+            return;
+        };
+        let nr = BlockNr::of(page);
+        if let Some(room) = has.room.take_if(|_| needs.room) {
+            return layout.front.add(nr, room, list);
+        }
+        let leaves_out =
+            wrong!(TheNewListLeavesOneOut) && matches!(layout.front.find(page), Found::Shared(_));
+        self.own_list(at, layout, nr, list);
+        if leaves_out {
+            *layout.front.slot_mut(page) = PageSlot::empty()
+        }
     }
     /// Somebody reads a page of an image for the first time. The pages around it come too, as far as they are the same mapping's
     /// and the file's, and their places are empty.
