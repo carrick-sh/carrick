@@ -160,16 +160,31 @@ where
     if wrong!(ANameComesTooEarly) {
         me.about().is_called(&mut by.cx.at, chain.name)
     }
-    let program = chain.program().map_err(not_started)?;
-    let stack = first_stack(by.cx, given.told, path, &program).map_err(not_started)?;
-    let asked = fits(by.cx, me, &chain, &stack);
-    if wrong!(ItIsBroughtAllTheSame) {
-        let _too_early = bring(by, &chain, &stack, lists, own)?;
-    }
-    asked?;
-    let (space, start) = bring(by, &chain, &stack, lists, own)?;
+    let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;
     Ok(New { space, start, name })
+}
+/// The chain in a new space. `told` counts all strings of the new program, and `own` those of its caller.
+fn begin<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    chain: &Chain<S>,
+    told: Told,
+    path: &CStr,
+    lists: &Lists,
+    own: Told,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let program = chain.program().map_err(not_started)?;
+    let stack = first_stack(by.cx, told, path, &program).map_err(not_started)?;
+    let asked = fits(by.cx, me, chain, &stack);
+    if wrong!(ItIsBroughtAllTheSame) {
+        let _too_early = bring(by, chain, &stack, lists, own)?;
+    }
+    asked?;
+    bring(by, chain, &stack, lists, own)
 }
 /// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
 fn fits<S: Sys>(
@@ -193,12 +208,12 @@ fn bring<S: Sys>(
     chain: &Chain<S>,
     stack: &FirstStack<'_>,
     lists: &Lists,
-    told: Told,
+    own: Told,
 ) -> Result<(Ref<Space<S>>, Start), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let mut strings = Again::new(lists, told);
+    let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, stack, &mut strings);

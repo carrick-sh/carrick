@@ -8,7 +8,7 @@
 use crate::{
     LinuxRegs, Start, Strings,
     exec::Room,
-    load::{Loader, Opened, Steps, piece, place, will_have},
+    load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
     paths::{self, Last, Path, Place, There, WalkEnd, walk},
 };
@@ -265,6 +265,22 @@ where
         let object = &self.program.object;
         place(space, by, object, interpreter, stack, &mut strings)
     }
+}
+/// The first program of a container, which nobody has to ask whether it fits.
+pub(crate) fn begin<'a, 'b, S: Sys, F: Strings<Steps<'a, 'b, S>>>(
+    chain: &Chain<S>,
+    space: &Space<S>,
+    by: &mut Steps<'a, 'b, S>,
+    told: Told,
+    path: &CStr,
+    rest: &mut F,
+) -> Result<Start, F::Error>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let program = chain.program()?;
+    let stack = first_stack(by.cx, told, path, &program)?;
+    chain.enter(space, by, &stack, rest)
 }
 /// Another program that has to load this one, if it says so.
 fn loads<S: Sys>(
