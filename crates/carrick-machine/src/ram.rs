@@ -164,13 +164,15 @@ impl Drop for GuestRam {
     }
 }
 
-/// Miri knows no such mapping. For it, RAM is an allocation.
+/// Miri knows no such mappings. For it, RAM is an allocation, and so is an image, with a copy of the file.
 #[cfg(miri)]
 mod in_miri {
     use super::BLOCK;
     use std::{
         alloc::{Layout, alloc_zeroed, dealloc},
+        fs::File,
         io,
+        os::unix::fs::FileExt,
         ptr::NonNull,
     };
     fn blocks(len: usize) -> io::Result<Layout> {
@@ -181,8 +183,16 @@ mod in_miri {
         let host = unsafe { alloc_zeroed(blocks(len)?) };
         NonNull::new(host).ok_or_else(|| io::ErrorKind::OutOfMemory.into())
     }
+    pub fn map_file(file: &File, len: usize) -> io::Result<NonNull<u8>> {
+        let mut bytes = vec![0; len];
+        file.read_exact_at(&mut bytes, 0)?;
+        let host = reserve(len)?;
+        // SAFETY: both are `len` bytes long, and nobody else knows the new one yet.
+        unsafe { host.copy_from_nonoverlapping(NonNull::from(&bytes[..]).cast(), len) }
+        Ok(host)
+    }
     /// # Safety
-    /// `host` came from `reserve(len)`, and nobody uses it again.
+    /// `host` came from `reserve(len)` or `map_file(_, len)`, and nobody uses it again.
     pub unsafe fn give_back(host: NonNull<u8>, len: usize) {
         if let Ok(blocks) = blocks(len) {
             // SAFETY: the caller's promise.
@@ -194,10 +204,10 @@ mod in_miri {
     }
 }
 #[cfg(miri)]
-use in_miri::{give_back, keep_from_children, reserve};
+use in_miri::{give_back, keep_from_children, map_file, reserve};
 
 /// # Safety
-/// `host` came from `reserve(len)`, and nobody uses it again.
+/// `host` came from `reserve(len)` or `map_file(_, len)`, and nobody uses it again.
 #[cfg(not(miri))]
 unsafe fn give_back(host: NonNull<u8>, len: usize) {
     // SAFETY: the caller's promise.
@@ -220,6 +230,20 @@ fn reserve(len: usize) -> io::Result<NonNull<u8>> {
         Ok(host)
     }
 }
+/// The first `len` bytes of the file, for reading only.
+#[cfg(not(miri))]
+fn map_file(file: &File, len: usize) -> io::Result<NonNull<u8>> {
+    // Private, because HVF refuses memory that could never be written, and a shared mapping of
+    // a read-only file is that on macOS (#4400). Nobody writes it, so it stays the host's one
+    // copy of the file.
+    let protection = if wrong!(AnImageTakesWrites) {
+        libc::PROT_READ | libc::PROT_WRITE
+    } else {
+        libc::PROT_READ
+    };
+    map(len, protection, libc::MAP_PRIVATE, file.as_raw_fd())
+}
+#[cfg(not(miri))]
 fn map(len: usize, protection: i32, flags: i32, file: i32) -> io::Result<NonNull<u8>> {
     // SAFETY: a new mapping, at an address the host chooses.
     let at = unsafe { libc::mmap(null_mut(), len, protection, flags, file, 0) };
@@ -230,6 +254,7 @@ fn map(len: usize, protection: i32, flags: i32, file: i32) -> io::Result<NonNull
 }
 /// # Safety
 /// The range is part of a mapping that nobody uses again.
+#[cfg(not(miri))]
 unsafe fn unmap(at: *mut u8, len: usize) {
     if len != 0 {
         // SAFETY: the caller's promise.
@@ -290,17 +315,8 @@ impl ImageFile {
         if len == 0 || !whole_blocks(len) {
             return Err(MapError::NotWhole);
         }
-        // Private, because HVF refuses memory that could never be written, and a shared mapping of
-        // a read-only file is that on macOS (#4400). Nobody writes it, so it stays the host's one
-        // copy of the file.
-        let protection = if wrong!(AnImageTakesWrites) {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
-        let flags = libc::MAP_PRIVATE;
         let len = usize::try_from(len).map_err(|e| MapError::Host(io::Error::other(e)))?;
-        let host = map(len, protection, flags, file.as_raw_fd()).map_err(MapError::Host)?;
+        let host = map_file(file, len).map_err(MapError::Host)?;
         Ok(ImageFile { host, len })
     }
     /// For the hypervisor. Whoever hands it over keeps the `ImageFile` for as long.
@@ -311,7 +327,7 @@ impl ImageFile {
 impl Drop for ImageFile {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `open`, and nobody can reach it any more.
-        unsafe { unmap(self.host.as_ptr(), self.len) }
+        unsafe { give_back(self.host, self.len) }
     }
 }
 

@@ -99,7 +99,17 @@ These work:
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
-| `fstat` | both | ENOSYS for a file or a folder of an image. An input or an output is a pipe that belongs to root, or the null device if there is none. All times are 1970 |
+| `stat` | x86-64 | All of it. "Different on purpose" has the few things that an image doesn't say |
+| `lstat` | x86-64 | The same |
+| `fstat` | both | The same. An input or an output is a pipe that belongs to root, or the null device if there is none. The times of these are 1970, and so are those of a pipe from `pipe2`. On Linux a pipe has the time when it was made |
+| `newfstatat` | both | The same. An unknown flag is always EINVAL, as Linux 6.12 has it. With an empty or null path, `AT_EMPTY_PATH` and a descriptor, Linux 7.0 doesn't look at unknown flags, and answers. `statx` is the same. For now carrick does as 6.12 ([#4936](https://github.com/carrick-sh/carrick/issues/4936)). But a null path with `AT_EMPTY_PATH` is an empty one, as Linux 7.0 has it. On 6.12 that is EFAULT for every number below 0, and so for the working folder ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
+| `statx` | both | What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so |
+| `access` | x86-64 | All of it. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0 |
+| `faccessat` | both | The same |
+| `faccessat2` | both | The same |
+| `getdents64` | both | All of it |
+| `ioctl` | both | `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system |
+| `fadvise64` | both | It takes any advice that Linux knows, and does nothing. All of an image is in memory |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
@@ -154,8 +164,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `statx`
-- Only on x86-64: `access`, `lstat`, `stat`
+- On both CPUs: `madvise`, `mremap`, `rseq`
 
 ## Container images
 
@@ -342,9 +351,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 | **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's** | On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead | Nobody here can correct a clock. A Linux where nobody has says the same |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
+| **`FIONREAD` before the first `read` of an input** | It says 0, although somebody may have written already. From then on the bytes are on their way, and the next time it counts them. `poll` with time 0 is the same. On Linux both know at once what is in a pipe | Nobody asks the host for bytes before a program wants some |
+| **How far `FIONREAD` counts an input** | While nobody reads, the number grows until more than 60 KiB are there. A pipe of Linux holds 64 KiB, and it counts all of that | Whoever counts between small reads would otherwise make the host send a few bytes each time |
 | **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
 | **An input is always a pipe** | `fstat` says so also if `Stdin::Inherit` leads to a file or a terminal. After an end there is never more, where a terminal goes on after Ctrl-D | A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 5 |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
+| **How many names a folder has** | 2, and 1 for each folder in it, as on most file systems. In Docker, a folder that comes from more than one layer has 1 | Here nobody can tell how many layers there were |
+| **When a file was read, and when it was changed** | Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image | An image has only that one. So a program finds the same in each run |
+| **How much room a file takes** | Its size in whole pages. A folder has 4,096 bytes. In Docker both depend on the host's file system | It's the same on every host |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
@@ -388,6 +402,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
 | **An answer that is half in a bad address** | `wait4` with its status, `time`, `gettimeofday` with its seconds, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
+| **All files are on one file system** | `stat` says the same device for each of them, and nothing can be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only |
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |

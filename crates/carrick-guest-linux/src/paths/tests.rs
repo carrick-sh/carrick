@@ -38,7 +38,6 @@ impl Loader<Fake> for By<'_, '_, '_> {
         Ok(())
     }
 }
-/// Miri can't map a file, so it runs none of these.
 pub(crate) fn in_the_kernel(name: &str, test: impl Fn(&mut By<'_, '_, '_>) + Sync) {
     alone(name, || {
         let setup = Setup {
@@ -177,7 +176,7 @@ fn by_its_text(
 /// All paths of up to five of these. The process's root is a folder of the image, and what is beside it has the same names. So
 /// whoever leaves the root finds the wrong ones.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn every_path_leads_where_it_should() {
     const NAMES: [&str; 11] = [
         ".",
@@ -281,7 +280,6 @@ fn every_path_leads_where_it_should() {
 }
 /// What is there, once a call wants it to be there.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_slash_wants_a_folder() {
     let tree = [
         ("file", Is::File),
@@ -313,7 +311,6 @@ fn a_slash_wants_a_folder() {
 }
 /// One inside the other, and one behind the other.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn forty_links() {
     let mut tree: Tree = [("0".to_string(), Is::File), ("here".into(), Is::Link("."))].into();
     for n in 1..=41 {
@@ -341,7 +338,7 @@ fn forty_links() {
 }
 /// The longest ways there are. A thread that goes there gives way and hears of a kill, and one with an ordinary path doesn't.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn a_long_walk_breathes() {
     let long: &'static str = String::leak(format!("{}.", "./".repeat(2047)));
     let tree: Tree = [
@@ -407,7 +404,6 @@ fn a_long_walk_is_killed() {
 }
 /// Wherever memory ends, that is ENOMEM.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn no_memory_on_the_way() {
     // Each text takes a page, so no piece of an old one is there for it.
     let long: &'static str = String::leak(format!("{}usr/link", "/".repeat(3000)));
@@ -451,7 +447,7 @@ fn no_memory_on_the_way() {
 
 /// For each of the nine bits that say who may read, write and run it.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn root_may() {
     let both = |mode| {
         [
@@ -487,7 +483,6 @@ fn root_may() {
 
 /// Up to the process's root, and no further.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn the_way_to_a_folder() {
     let tree: Tree = ["a", "a/bc", "a/bc/d"]
         .map(|path| (path.to_string(), Is::Folder))
@@ -511,7 +506,7 @@ fn the_way_to_a_folder() {
 }
 /// 4096 bytes with the zero fit, and one more doesn't. Below that nobody climbs all the way up to find it out.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn getcwd_stops_climbing() {
     const DEEP: usize = 5000;
     let path = |depth: usize| format!("dd{}", "/d".repeat(depth - 1));
