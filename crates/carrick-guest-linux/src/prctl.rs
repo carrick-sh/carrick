@@ -173,8 +173,8 @@ fn ambient(does: Arg, one: Arg, others: [Arg; 2]) -> Result<Answer, Errno> {
         Ambient::Raise | Ambient::Lower | Ambient::Clear => Ok(().into()),
     }
 }
-/// PR_MCE_KILL(2const). A bad request changes nothing here. On Linux 6.12 one with 2^32 does, by accident: it's EINVAL, and the thread
-/// hears late from then on.
+/// PR_MCE_KILL(2const). A bad request changes nothing here. On Linux 6.12 one does, with any time that isn't one of the three: it's
+/// EINVAL, and if the thread has said neither early nor late, it hears late from then on.
 fn broken_memory(does: Arg, when: Arg, others: [Arg; 2]) -> Result<BrokenMemory, Errno> {
     zeros(others)?;
     match one_of(does)? {
