@@ -871,6 +871,65 @@ fn a_named_test_that_is_ignored_is_an_error() {
     }
 }
 
+/// A name that no test has. Cargo gives each test program all names, so only one that is alone knows that a name is wrong.
+#[test]
+fn a_mistyped_name_is_an_error() {
+    use std::os::unix::process::CommandExt;
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/run-test.sh");
+    // Somebody who is called cargo, was asked for `asked`, and runs us as cargo does.
+    let by_cargo = |asked: &str, args: &str| {
+        let mut cargo = Command::new("sh");
+        cargo.arg0("cargo").env_remove("CARRICK_PLANTED");
+        cargo.args(["-c", "eval $START"]).args(asked.split(' '));
+        cargo.env("START", r#""$RUNNER" "$US" $ARGS; exit $?"#);
+        cargo.env("RUNNER", &runner);
+        cargo.env("US", env::current_exe().expect("this program"));
+        let out = cargo.env("ARGS", args).output().expect("it's there");
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let wrong = "--exact a_test_that_nobody_has";
+    for alone in [
+        "test -p carrick-ladder --test plant",
+        "test --package=carrick-ladder --test=plant -q",
+        "test -pcarrick-ladder --lib",
+        // Only this crate has a `plant`.
+        "test --test plant -- --exact a_test_that_nobody_has",
+    ] {
+        let (code, said) = by_cargo(alone, wrong);
+        assert_eq!(code, Some(1), "{alone}: {said}");
+        let why = "has no test with the whole name a_test_that_nobody_has, so that didn't run";
+        assert!(said.contains(why), "{alone}: {said}");
+        let right = "a_test_that_nobody_ran_has_noticed_nothing";
+        for args in [
+            format!("--exact {right}"),
+            format!("--exact {right} --skip nobody --test-threads 1"),
+            "--exact --include-ignored stand_in::always_passes".to_owned(),
+        ] {
+            let (code, said) = by_cargo(alone, &args);
+            assert_eq!(code, Some(0), "{alone}, {args}: {said}");
+        }
+    }
+    for several in [
+        "test",
+        "test -p carrick-ladder",
+        "test -p carrick-ladder --test plant --test limits",
+        "test -p carrick-ladder --test pl*",
+        "test -p carrick-ladder -p carrick-kernel --lib",
+        "test --lib",
+        "test --tests --test plant",
+        // More than one crate has a `linux`.
+        "test --test linux",
+        "test -- --test plant",
+    ] {
+        let (code, said) = by_cargo(several, wrong);
+        assert_eq!(code, Some(0), "{several}: {said}");
+    }
+}
+
 /// Somebody may have set the variable by hand, to try one.
 #[test]
 fn a_healthy_run_has_nothing_planted_from_outside() {
