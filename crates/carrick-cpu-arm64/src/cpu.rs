@@ -5,7 +5,7 @@ mod crash;
 
 pub(crate) use bytes::clear_by_words;
 
-use crate::{Extra, Pte, Regs, ZeroBlock, pte, trap};
+use crate::{Extra, Pte, Regs, pte, trap, zeros::ZeroBlock};
 use arm::{read, write};
 use carrick_arch::*;
 use carrick_wire::{BootRecord, MAX_CPUS, REACH, arm64, check, must, stop, wrong};

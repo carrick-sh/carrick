@@ -7,9 +7,9 @@
 //! All memory that these see is ordinary and `SCTLR_EL1.A` is off, so an access may begin at any byte. What reads or writes is
 //! assembly: the compiler would turn such a loop in Rust into a call of the function that it is in.
 use super::window;
-use crate::ZeroBlock;
+use crate::zeros::ZeroBlock;
 use carrick_arch::{Frame, PAGE, Pages};
-use carrick_wire::wrong;
+use carrick_wire::{low_byte, wrong};
 use core::arch::asm;
 
 /// What one turn of a loop moves.
@@ -263,8 +263,9 @@ unsafe extern "C" fn memcpy(to: *mut u8, from: *const u8, len: usize) -> *mut u8
 /// As the C standard has it. Only the lowest byte of `byte` counts.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memset(to: *mut u8, byte: i32, len: usize) -> *mut u8 {
+    let byte = low_byte(u64::from(byte.cast_unsigned()));
     // SAFETY: the caller's.
-    unsafe { fill(to, byte as u8, len) };
+    unsafe { fill(to, byte, len) };
     to
 }
 

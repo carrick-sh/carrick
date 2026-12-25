@@ -34,8 +34,6 @@ pub use cpu::{Arm64, Flushing, Root};
 pub use note::note;
 pub use pte::Pte;
 pub use regs::{Extra, Regs};
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-use zeros::ZeroBlock;
 
 /// Where RAM starts, and the kernel file with it.
 const RAM: u64 = 4 << 30;
