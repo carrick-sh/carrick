@@ -1,7 +1,7 @@
 //! How a program gets into its space.
 use crate::{
     LinuxRegs,
-    memory::{Kept, Promise, begin_heap},
+    memory::{Counted, Kept, Promise, begin_heap},
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{FileOffset, FileRange};
@@ -145,13 +145,12 @@ where
 {
     let program = stack.program();
     let its = interpreter.map(Opened::program).transpose()?;
-    // One that goes anywhere is put where there is room, once all others have their places.
-    let stays = its.as_ref().filter(|its| its.room().is_none());
+    let stays = that_stays(its.as_ref());
     if stays.is_some_and(|its| meet(program, its)) {
         return Err(StartError::SharedPage.into());
     }
     put_parts(space, by, file, program)?;
-    let range = make_stack(space, by, stack, stays)?;
+    let StackPlace { range, begins } = make_stack(space, by, stack, stays)?;
     let its = match interpreter.zip(its) {
         Some((other, its)) => Some(put_somewhere(space, by, &other.object, its)?),
         None => None,
@@ -166,10 +165,14 @@ where
     if !wrong!(ANewProgramHasNoHeap) {
         let highest = its.filter(|_| wrong!(TheHeapIsBehindTheInterpreter));
         let heap = behind(highest.as_ref().unwrap_or(program));
-        by.with(|at, me| begin_heap(space, at, me, heap, begins_at(range, stack)))
+        by.with(|at, me| begin_heap(space, at, me, heap, begins))
             .or(Err(StartError::Killed))?
     }
     Ok(start)
+}
+/// An interpreter that has a place of its own. One that goes anywhere is put where there is room, once all others have their places.
+fn that_stays<'a, 'b>(interpreter: Option<&'a Program<'b>>) -> Option<&'a Program<'b>> {
+    interpreter.filter(|its| its.room().is_none())
 }
 fn meet(one: &Program<'_>, other: &Program<'_>) -> bool {
     let mut parts = one.parts();
@@ -463,20 +466,9 @@ fn make_stack<S: Sys>(
     by: &mut impl Loader<S>,
     stack: &FirstStack<'_>,
     interpreter: Option<&Program<'_>>,
-) -> Result<VaRange, StartError> {
-    let len = stack.len();
-    // `execve` lets its strings have three quarters of that at most, so there is always some left.
-    let room = if wrong!(StackHas128KiB) {
-        len.saturating_add(32 * PAGE)
-    } else {
-        STACK.max(len)
-    };
-    let programs = [Some(stack.program()), interpreter];
-    let range = hole(&programs, Pages(room.div_ceil(PAGE)));
-    if wrong!(AStackAlwaysFits) {
-        must(range, "there is always room for a stack");
-    }
-    let range = range.ok_or(StartError::NoMemory)?;
+) -> Result<StackPlace, StartError> {
+    let place = StackPlace::of(stack, interpreter)?;
+    let range = place.range;
     // On Linux a stack begins short, and grows as the program needs it. Each step is promised by itself, so a machine may have
     // less memory than the longest stack. This one is as long from the start, so nothing may be promised for it.
     let promise = if wrong!(AStackIsPromisedWhole) {
@@ -485,20 +477,16 @@ fn make_stack<S: Sys>(
     } else {
         Promise::Waived
     };
-    let kept = Kept {
-        grows_down: true,
-        ..Kept::from(promise)
-    };
     let new = NewMapping {
         rights: Some(WRITE),
-        mark: kept.mark(),
+        mark: a_stack(promise).mark(),
         what: Mapped::Private(None),
     };
     map(space, by, range, new)?;
     if !wrong!(NoGuardBelow) {
         keep_free(space, by, range.start)?
     }
-    Ok(range)
+    Ok(place)
 }
 /// Returns the program's `sp`.
 fn fill_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
@@ -523,8 +511,62 @@ fn fill_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     allow(space, by, range, Some(rights))?;
     Ok(sp)
 }
-/// On Linux a program's first stack has a page for each that its strings are in, and 32 below them. That is so whatever else it
-/// finds there *(record: `prlimit64-memory`)*.
+fn a_stack(promise: Promise) -> Kept {
+    Kept {
+        grows_down: true,
+        ..Kept::from(promise)
+    }
+}
+/// Where a program's first stack goes. It's known before anything is mapped.
+struct StackPlace {
+    range: VaRange,
+    /// Where Linux's would begin.
+    begins: UserVa,
+}
+impl StackPlace {
+    /// `interpreter` only if it has a place of its own. Any other goes where there is room, later.
+    fn of(
+        stack: &FirstStack<'_>,
+        interpreter: Option<&Program<'_>>,
+    ) -> Result<StackPlace, StartError> {
+        let len = stack.len();
+        // `execve` lets its strings have three quarters of that at most, so there is always some left.
+        let room = if wrong!(StackHas128KiB) {
+            len.saturating_add(32 * PAGE)
+        } else {
+            STACK.max(len)
+        };
+        let programs = [Some(stack.program()), interpreter];
+        let range = hole(&programs, Pages(room.div_ceil(PAGE)));
+        if wrong!(AStackAlwaysFits) {
+            must(range, "there is always room for a stack");
+        }
+        let range = range.ok_or(StartError::NoMemory)?;
+        let begins = begins_at(range, stack);
+        Ok(StackPlace { range, begins })
+    }
+}
+/// What the limits will count of this program at its start, and of the interpreter that loads it. All of that stands in their files, but
+/// for the strings on the stack, so this takes no memory.
+pub(crate) fn will_have(
+    stack: &FirstStack<'_>,
+    interpreter: Option<&Program<'_>>,
+) -> Result<Counted, StartError> {
+    let mut all = Counted::NOTHING;
+    let its = interpreter.filter(|_| !wrong!(NobodyCountsTheInterpreter));
+    let programs = [Some(stack.program()), its];
+    for part in programs.iter().flatten().flat_map(|one| one.parts()) {
+        all.adds(part.pages.pages, part.rights, Promise::NotYet.into())
+    }
+    let StackPlace { range, begins } = StackPlace::of(stack, that_stays(interpreter))?;
+    let its = VaRange::up_to(begins, range.end()).pages;
+    let rights = Some(stack.program().stack());
+    all.adds(its, rights, a_stack(Promise::Waived));
+    Ok(all)
+}
+/// On Linux a program's first stack has a page for each that its strings are in, and 32 below them *(record: `prlimit64-memory`)*. The
+/// pointers to its strings lie there, 8 bytes for each, however short the string is. If they need more than those 32, the stack has as many
+/// as it needs. (Asked on Linux 6.12. It begins at a random place there, which is a page more or less, so that is no record.)
 fn begins_at(range: VaRange, stack: &FirstStack<'_>) -> UserVa {
     const BELOW: usize = 32;
     let strings = if wrong!(LongStringsAreOnePage) {
@@ -532,7 +574,12 @@ fn begins_at(range: VaRange, stack: &FirstStack<'_>) -> UserVa {
     } else {
         stack.strings().div_ceil(PAGE)
     };
-    let pages = Pages(strings.saturating_add(BELOW));
+    let needs = if wrong!(PointersTakeNoPages) {
+        0
+    } else {
+        stack.len().div_ceil(PAGE)
+    };
+    let pages = Pages(strings.saturating_add(BELOW).max(needs));
     let begins = UserVa::new(range.end().saturating_sub(pages.bytes()));
     begins.map_or(range.start, |begins| begins.max(range.start))
 }

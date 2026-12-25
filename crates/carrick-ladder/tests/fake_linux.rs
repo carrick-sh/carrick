@@ -19,12 +19,14 @@ use carrick_ladder::{
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, OpenFlag,
-    OpenFlags, Pid, Resource, Signal, Umask, X86_64,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
+    OpenFlag, OpenFlags, Pid, Resource, Signal, Umask, X86_64,
 };
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
+use carrick_wire::{
+    Count, End, HostError, How, News, PersonalityName, Request, StartError, bytes_of,
+};
 use std::{
     hint::spin_loop,
     mem,
@@ -53,7 +55,7 @@ const GIVE: u64 = 2;
 const TAKE_AWAY: u64 = 3;
 /// It leaves this many frames and no piece of this size. Then it drops one, and stops at [`HAS_DROPPED`] before that has come back.
 const DROP_ONE: u64 = 4;
-const HAS_DROPPED: u64 = Host::WOKEN + 64;
+const HAS_DROPPED: u64 = Host::A_TESTS_OWN;
 const RAM: u64 = 64 << 20;
 
 impl<S: Sys> Pooled for Thread<S> {
@@ -180,6 +182,10 @@ const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
+const SHARED: u32 = 1;
+const PRIVATE: u32 = 2;
+const FIXED: u32 = 0x10;
+const ANONYMOUS: u32 = 0x20;
 const MPROTECT: u64 = 10;
 const MUNMAP: u64 = 11;
 const BRK: u64 = 12;
@@ -212,6 +218,9 @@ const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
+const SCHED_GETAFFINITY: u64 = 204;
+const SETUID: u64 = 105;
+const SETGID: u64 = 106;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -444,8 +453,7 @@ impl Family {
     }
     /// New pages at this place, and with these flags beside the usual ones.
     fn maps(&mut self, [at, len]: [u32; 2], may: u32, flags: u32, works: bool) {
-        const PRIVATE_FIXED_ANONYMOUS: u32 = 0x32;
-        let len = with_a_fourth(len, PRIVATE_FIXED_ANONYMOUS | flags);
+        let len = with_a_fourth(len, PRIVATE | FIXED | ANONYMOUS | flags);
         let there = UserVa::new(at.into()).expect("a user address").into();
         let answer = if works { there } else { Errno::ENOMEM.into() };
         self.asks([MMAP, with_a_third(at, may), len], answer)
@@ -889,6 +897,79 @@ impl OneByOne {
         };
         (news, gaps)
     }
+}
+/// sched_getaffinity(2): one bit for each CPU of this machine, and never those of the host. `sched_getaffinity.rs` can't know how many
+/// there are, so it asks only what holds on every machine. A program with more room finds nothing behind the first word.
+fn hears_of(cpus: u32) {
+    const LEN: u64 = 8;
+    let mut all = Family::new();
+    let begins = all.here();
+    let answer = Answer::from(ByteCount::capped(LEN as usize));
+    for room in [LEN, 2 * LEN] {
+        let words = (GIVES.into()..).step_by(8).take(2);
+        all.0.extend(words.map(|at| Step::Store(at, u64::MAX)));
+        all.asks([SCHED_GETAFFINITY, with_a_third(0, GIVES), room], answer);
+        all.finds(&[(1 << cpus) - 1, u64::MAX])
+    }
+    all.ends();
+    let mut one = OneByOne::on(linux_with(cpus));
+    let gaps = one.gaps_of(&all, begins);
+    assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+    stop(one.host)
+}
+#[test]
+fn a_program_hears_of_the_only_cpu() {
+    alone("a_program_hears_of_the_only_cpu", || hears_of(1))
+}
+#[test]
+fn a_program_hears_of_each_cpu() {
+    alone("a_program_hears_of_each_cpu", || hears_of(5))
+}
+/// PR_SET_NO_NEW_PRIVS(2const): a container's first program may get new rights until it says otherwise. So it is under Docker unless
+/// somebody asks for `no-new-privileges`. `no_new_privs.rs` can't ask that, because whoever starts it may have said so before.
+#[test]
+fn a_program_may_get_new_rights_at_first() {
+    const SET: u64 = 38;
+    const GET: u64 = 39;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.does([PRCTL, GET, 0]);
+    all.does([PRCTL, SET, 1]);
+    all.asks([PRCTL, GET, 0], Answer::from(MoreRights::Never));
+    all.ends();
+    alone("a_program_may_get_new_rights_at_first", || {
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// Every process is root's. One that wants to be somebody else has to hear that nobody has written that, and so do we: a server that
+/// believed it had given its rights away would go on with all of them.
+#[test]
+fn nobody_becomes_somebody_else() {
+    const NOBODY: u64 = 65_534;
+    let others = [1, NOBODY, u64::from(u32::MAX) - 1];
+    let mut all = Family::new();
+    let begins = all.here();
+    for call in [SETUID, SETGID] {
+        for other in others {
+            all.asks([call, other, 0], Errno::ENOSYS.into())
+        }
+        // These are no gaps.
+        all.asks([call, u32::MAX.into(), 0], Errno::EINVAL.into());
+        all.does([call, 0, 0])
+    }
+    all.ends();
+    alone("nobody_becomes_somebody_else", || {
+        let each = 2 * others.len() as u64;
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(each),
+            "calls that nobody has written"
+        )
+    })
 }
 /// A child has its parent's handler, and makes a mistake. The handler doesn't run before slice 5, so that is counted, and the
 /// parent hears which signal it was. A child that holds the signal back, or has taken the handler back, ends in the same way on
@@ -3612,8 +3693,12 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     ) -> Result<(), StartError> {
         self.0.load(cx, what)
     }
-    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
+    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. Of an `mmap`
+    /// only the last one is the program's own.
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        if cx.regs().call[0] == MMAP {
+            self.shares_without_memory(cx, imm)
+        }
         let before = cx.regs().clone();
         self.0.syscall(cx, imm);
         if before.call[0] == CLONE {
@@ -3632,7 +3717,50 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
         self.0.ending(cx)
     }
 }
+/// So often does shared memory need some: once for its object, and once for the list of mappings.
+const SHARES: u32 = 2;
 impl ShortThread {
+    /// The program asks for shared memory at a fixed place, and has a page of its own there each time. Without memory for the
+    /// object that page is gone, as if there were too little for all that is to be shared. If only the list has no room, it's still
+    /// there, as with new private memory. After a mistake like this one, POSIX lets both be.
+    fn shares_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let asked = cx.regs().clone();
+        let [_, place, len] = asked.call;
+        let answers = |cx: &mut Cx<'_, Real<FakeCpu>>, call| {
+            cx.regs().call = call;
+            self.0.syscall(cx, imm);
+            let answer = cx.regs().call[0];
+            *cx.regs() = asked.clone();
+            answer
+        };
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        let places = each_place(|frames, _, short| {
+            all.leave(&mut cx.at, Free::Apart(ENOUGH), None, None);
+            let own = [MMAP, place, len ^ with_a_fourth(0, SHARED ^ PRIVATE)];
+            let there = place & u64::from(u32::MAX);
+            assert_eq!(answers(cx, own), there, "a page of its own");
+
+            all.leave(&mut cx.at, Free::Apart(frames), None, short);
+            let before = total(Count::PieceOut) + total(Count::FrameOut);
+            let answer = answers(cx, asked.call);
+            let had = total(Count::PieceOut) + total(Count::FrameOut) - before;
+            // Only where something is mapped can the rights change.
+            let is_there = answers(cx, [MPROTECT, place, len & u64::from(u32::MAX)]) == 0;
+            let is_refused = answer == Answer::from(Errno::ENOMEM).register();
+            assert_eq!(
+                (is_refused || answer == there, is_there),
+                (true, !is_refused || had > 0),
+                "what is there after place {had}, and `mmap` said {answer:#x}"
+            );
+            is_refused.then_some(had)
+        });
+        all.give_back(&mut cx.at);
+        assert_eq!(
+            places,
+            (1 << SHARES) - 1,
+            "shared memory finds none at these places: {places:b}"
+        )
+    }
     fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
         let places = each_place(|frames, stacks, short| {
@@ -3714,6 +3842,28 @@ fn a_fork_without_memory_is_refused() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+
+/// There is enough memory for all that is to be shared, but none for the kernel to know of it. `mmap` says ENOMEM, and what was at
+/// its place is gone.
+#[test]
+fn shared_memory_without_its_object_is_refused() {
+    let mut all = Family::new();
+    let begins = all.here();
+    let place = with_a_third(OWN as u32, 3);
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    let there = UserVa::new(OWN).expect("a user address");
+    all.asks([MMAP, place, len], there.into());
+    all.finds_at(OWN, 0);
+    all.ends();
+    alone("shared_memory_without_its_object_is_refused", || {
+        let mut host = short::<false>();
+        let mut slow = Slow::new(PAGE);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
     })
 }
@@ -3884,58 +4034,137 @@ fn a_new_program_has_its_own_heap() {
         stop(host)
     })
 }
-/// Of a new program count its code, what it may write to, and 33 pages of its stack. If its process may
-/// not have that much, `execve` is ENOMEM, and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the
-/// process: docs/linux.md. What counts besides, `prlimit64 memory` asks.
+/// Of a new program count its code, what it may write to, and its stack: 33 pages if there is little on it, and all that is in use if its
+/// arguments need more. If its process may not have that much, `execve` is ENOMEM, and the old program goes on. On Linux the old one has
+/// gone by then, so SIGSEGV ends the process: docs/linux.md. What counts besides, `prlimit64 memory` asks.
 #[test]
 fn a_new_program_fits_into_its_limits() {
     const PAGES: u64 = PAGE as u64;
     /// `file` gives it these pages to write to, and one for its code.
     const DATA: u64 = 1 + (MOST as u64).div_ceil(PAGES) + 1;
-    const ALL: u64 = 1 + DATA + 33;
     const NEW_ONE: u64 = OWN + 16;
     const ANYTHING: u64 = u64::MAX;
-    // The new program has the old one's limits. So it knows that it didn't start before they were large enough.
-    let mut other = Family::new();
-    let begins = other.here();
-    for (what, most) in [(Resource::AddressSpace, ALL), (Resource::Data, DATA)] {
-        other.does(limit(what.number(), 0, GIVES));
-        other.finds(&[most * PAGES, ANYTHING])
-    }
-    other.ends();
-    let other = file(&[], &other.0, begins.0);
-
-    let mut all = Family::new();
-    let begins = all.here();
-    all.0.push(Step::Store(NEW_ONE + 8, ANYTHING));
-    let may_have = |all: &mut Family, addresses: u64, data: u64| {
-        for (what, most) in [(Resource::AddressSpace, addresses), (Resource::Data, data)] {
-            all.0.push(Step::Store(NEW_ONE, most));
-            let new = u32::try_from(NEW_ONE).expect("half a register");
-            all.does(limit(what.number(), new, 0))
+    /// Empty ones. Their zeros take 8 pages and the pointers 64. What else there is on a stack fits into one more.
+    const MANY: usize = 32 << 10;
+    /// The list of arguments comes behind it.
+    const PATH: &[u8] = b"/other\0\0";
+    const LIST: u64 = FAR + PATH.len() as u64;
+    let calls = |arguments: usize, stack: u64| {
+        let all_of_it = 1 + DATA + stack;
+        // The new program has the old one's limits. So it knows that it didn't start before they were large enough.
+        let mut other = Family::new();
+        let begins = other.here();
+        for (what, most) in [(Resource::AddressSpace, all_of_it), (Resource::Data, DATA)] {
+            other.does(limit(what.number(), 0, GIVES));
+            other.finds(&[most * PAGES, ANYTHING])
         }
+        // What was counted from its file is what it has: there is no page left, and with one more there is just that one.
+        let place = [1 << 28, PAGE as u32];
+        let [read, write] = [1, 3];
+        other.maps(place, read, 0, false);
+        let one_more = |other: &mut Family, what: Resource, most: u64| {
+            other.puts(&[(most + 1) * PAGES, ANYTHING]);
+            other.does(limit(what.number(), TAKES, 0))
+        };
+        one_more(&mut other, Resource::AddressSpace, all_of_it);
+        other.maps(place, write, 0, false);
+        other.maps(place, read, 0, true);
+        one_more(&mut other, Resource::Data, DATA);
+        other.maps(place, write, 0, true);
+        other.ends();
+        let other = file(&[], &other.0, begins.0);
+
+        let mut all = Family::new();
+        let begins = all.here();
+        all.0.push(Step::Store(NEW_ONE + 8, ANYTHING));
+        let may_have = |all: &mut Family, addresses: u64, data: u64| {
+            for (what, most) in [(Resource::AddressSpace, addresses), (Resource::Data, data)] {
+                all.0.push(Step::Store(NEW_ONE, most));
+                let new = u32::try_from(NEW_ONE).expect("half a register");
+                all.does(limit(what.number(), new, 0))
+            }
+        };
+        for (addresses, data) in [
+            (all_of_it * PAGES - 1, ANYTHING),
+            (ANYTHING, DATA * PAGES - 1),
+        ] {
+            may_have(&mut all, addresses, data);
+            all.asks([EXECVE, FAR, LIST], Errno::ENOMEM.into())
+        }
+        may_have(&mut all, all_of_it * PAGES, DATA * PAGES);
+        all.asks([EXECVE, FAR, LIST], ().into());
+        // The path, and then a pointer to its zero for each argument.
+        let zero = FAR + PATH.len() as u64 - 1;
+        let far = [PATH, &bytes_of(&zero).repeat(arguments), bytes_of(&0_u64)].concat();
+        let first = file(&far, &all.0, begins.0);
+        let files = [
+            File::unnamed(&first),
+            File {
+                path: c"/other",
+                ..File::unnamed(&other)
+            },
+        ];
+        linux_files(Features::default(), &files)
     };
-    for (addresses, data) in [(ALL * PAGES - 1, ANYTHING), (ANYTHING, DATA * PAGES - 1)] {
-        may_have(&mut all, addresses, data);
-        all.asks([EXECVE, FAR, 0], Errno::ENOMEM.into())
-    }
-    may_have(&mut all, ALL * PAGES, DATA * PAGES);
-    all.asks([EXECVE, FAR, 0], ().into());
-    let first = file(b"/other\0", &all.0, begins.0);
-    let files = [
-        File::unnamed(&first),
-        File {
-            path: c"/other",
-            ..File::unnamed(&other)
-        },
-    ];
-    let payload = linux_files(Features::default(), &files);
     alone("a_new_program_fits_into_its_limits", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_linux(&mut host, 1, [0; 3], &payload);
-        slow.serve(&mut host, |_, _| ());
-        let last = slow.news.last();
-        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        for (ran, (arguments, stack)) in (1..).zip([(0, 33), (MANY, 73)]) {
+            launch_linux(&mut host, ran, [0; 3], &calls(arguments, stack));
+            slow.serve(&mut host, |_, _| ());
+            let (last, well) = (slow.news.last(), Some(&(ran, EXITED)));
+            assert_eq!(
+                last, well,
+                "how the new program ended, with {arguments} arguments"
+            );
+        }
+        stop(host)
+    })
+}
+/// What a program will have stands in its file. So one that its process may not have is never brought, and takes memory from nobody. Six
+/// calls that are refused take no more frames than one: not a page, a page table or a list for the new program.
+#[test]
+fn a_program_that_is_too_large_takes_nothing() {
+    const NEW_ONE: u64 = OWN + 16;
+    let other = file(&[], &[], 0);
+    let calls = |refused: usize, what: Resource| {
+        let mut all = Family::new();
+        let begins = all.here();
+        all.0.push(Step::Store(NEW_ONE, PAGE as u64));
+        all.0.push(Step::Store(NEW_ONE + 8, u64::MAX));
+        let new = u32::try_from(NEW_ONE).expect("half a register");
+        all.does(limit(what.number(), new, 0));
+        for _ in 0..refused {
+            all.asks([EXECVE, FAR, 0], Errno::ENOMEM.into())
+        }
+        all.ends();
+        let first = file(b"/other\0", &all.0, begins.0);
+        let files = [
+            File::unnamed(&first),
+            File {
+                path: c"/other",
+                ..File::unnamed(&other)
+            },
+        ];
+        linux_files(Features::default(), &files)
+    };
+    alone("a_program_that_is_too_large_takes_nothing", || {
+        // One CPU, so nobody else takes any.
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let mut ran = 0;
+        let mut frames = |refused, what| {
+            ran += 1;
+            let before = host.counts()[Count::FrameOut as usize];
+            launch_linux(&mut host, ran, [0; 3], &calls(refused, what));
+            slow.serve(&mut host, |_, _| ());
+            let last = slow.news.last();
+            assert_eq!(last, Some(&(ran, EXITED)), "how the old program ended");
+            host.counts()[Count::FrameOut as usize] - before
+        };
+        for what in [Resource::AddressSpace, Resource::Data] {
+            // The heap has what it needs after the first one.
+            let [_, once, often] = [6, 1, 6].map(|refused| frames(refused, what));
+            assert_eq!(often, once, "frames, however often {what:?} refuses it")
+        }
         stop(host)
     })
 }

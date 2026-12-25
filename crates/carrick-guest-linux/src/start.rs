@@ -13,8 +13,8 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Prctl, Resource, Rlimit,
-    RobustList, ThreadName, Tid, UtsText, Utsname, Word,
+    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, MoreRights, Prctl, Resource,
+    Rlimit, RobustList, ThreadName, Tid, UtsText, Utsname, Word, Zero,
 };
 use carrick_mem::{AccessError, Ref, Sys, Transfer, UserRange};
 use carrick_wire::{Count, Racy, must, wrong};
@@ -63,9 +63,13 @@ arguments! {
     pub(crate) struct PrctlArgs {
         operation: Prctl,
         value: Arg,
+        third: Arg,
+        fourth: Arg,
+        fifth: Arg,
     }
 }
-/// prctl(2), so far only for what the thread is called, and for whether the process may leave a core file.
+/// prctl(2), so far only for what the thread is called, for whether the process may leave a core file, and whether another program may
+/// give it more rights. What the last one doesn't need has to be 0. The others take anything there.
 ///
 /// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
 /// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
@@ -91,6 +95,18 @@ pub(crate) fn prctl<S: Sys>(
             args.value.read().place().put(cx, name)?;
             Ok(().into())
         }
+        Prctl::SetNoNewPrivs => {
+            let to: MoreRights = args.value.read().read(Errno::EINVAL)?;
+            let others = [args.third, args.fourth, args.fifth];
+            others.into_iter().try_for_each(|one| zero(one.read()))?;
+            me.about().sets_more_rights(&mut cx.at, to);
+            Ok(().into())
+        }
+        Prctl::NoNewPrivs => {
+            let others = [args.value, args.third, args.fourth, args.fifth];
+            others.into_iter().try_for_each(|one| zero(one.read()))?;
+            Ok(me.about().more_rights(&mut cx.at).into())
+        }
         Prctl::Another => {
             if !wrong!(AnotherOperationIsNoGap) {
                 S::count(Count::UnknownCall)
@@ -111,6 +127,9 @@ fn name_at<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ThreadName, Not
         len = len.saturating_add(come.len())
     }
     Ok(ThreadName::new(&all))
+}
+fn zero(what: Arg) -> Result<(), Errno> {
+    what.read::<Zero>(Errno::EINVAL).map(|_| ())
 }
 arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }
@@ -184,7 +203,8 @@ arguments! {
     }
 }
 /// It comes in slice 4. Whoever only remembered the area would promise a program what it doesn't do: Linux writes the CPU's
-/// number there each time that the thread moves. ENOSYS is what a program hears from an old Linux, so each knows what to do.
+/// number there each time that the thread moves. ENOSYS is what a program hears from an old Linux, so each knows what to do. Until then
+/// nobody comes here unless somebody switches the feature on: [`Features::default`](carrick_linux_abi::Features).
 ///
 /// `rseq` has no man page, and nobody has asked Linux yet which of its mistakes comes first.
 pub(crate) fn rseq<S: Sys>(
@@ -227,7 +247,7 @@ pub(crate) fn prlimit64<S: Sys>(
     Ok(())
 }
 /// Of whoever has this number, dead or alive, or of the caller. ESRCH if nobody is called so.
-fn about<S: Sys>(
+pub(crate) fn about<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     who: Option<Tid>,

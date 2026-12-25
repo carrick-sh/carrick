@@ -1926,7 +1926,8 @@ mod on_carrick {
                 let machine = start(kernel, None);
                 runs(&machine, &Case::into_nothing(&all));
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
-                let want = all.len() as u64;
+                // `rseq` is off at first, so that is how the program was meant to find it.
+                let want = (all.len() - calls_of(Feature::Rseq).count()) as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
             // CPU time is a limit that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
@@ -2086,8 +2087,11 @@ mod on_carrick {
             let every = calls().count() as u64;
             let words = calls().flat_map(|call| [call, (good(5, 5), 5)]);
             let case = Case::calls(words);
-            let gaps = |kernel: &[u8], off: &[Feature]| {
-                let features = Features::without(off.iter().copied()).expect("a good set");
+            let without = |off: &[Feature]| {
+                let features = Features::without(off.iter().copied());
+                features.expect("a good set")
+            };
+            let gaps = |kernel: &[u8], features: Features| {
                 let machine = start(kernel, None);
                 let got = run(&machine, spec_with(features, &FILE, &case)).expect("it runs");
                 let (out, err) = (&got.stdout.bytes, &got.stderr.bytes);
@@ -2101,16 +2105,22 @@ mod on_carrick {
                 stop(machine).kernel[Count::UnknownCall as usize]
             };
             for kernel in [&SHIPS, &BOTH] {
-                assert_eq!(gaps(kernel, &[]), every, "gaps with everything");
-                assert_eq!(gaps(kernel, Feature::ALL), 0, "gaps without everything");
+                let all = gaps(kernel, Features::EVERYTHING);
+                assert_eq!(all, every, "gaps with everything");
+                let none = gaps(kernel, without(Feature::ALL));
+                assert_eq!(none, 0, "gaps without everything");
             }
             for &feature in Feature::ALL {
                 // Whatever needs it goes with it.
                 let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
                 let mut off = vec![feature];
                 off.extend(Feature::ALL.iter().filter(needs_it));
-                let left = every - calls_of(feature).count() as u64;
-                assert_eq!(gaps(&BOTH, &off), left, "gaps without {feature:?}");
+                // `rseq` is off anyway.
+                off.push(Feature::Rseq);
+                let gone = Feature::ALL.iter().filter(|one| off.contains(one));
+                let own = gone.flat_map(|one| calls_of(*one)).count() as u64;
+                let left = gaps(&BOTH, without(&off));
+                assert_eq!(left, every - own, "gaps without {feature:?}");
             }
         })
     }

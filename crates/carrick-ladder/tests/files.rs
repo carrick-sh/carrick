@@ -414,10 +414,9 @@ fn each_word_changed() {
                 at % size_of::<PackedNode>(),
             )
         });
-        let (begins, spare) = ([16, 20, 24, 28], 44);
+        let begins = [16, 20, 24, 28];
         let nobodys = ["file", "link", "special"].map(|kind| [PARENT, OWN].map(|at| (kind, at)));
-        let spares = ["file", "folder", "link", "special"].map(|kind| (kind, spare));
-        let nobodys = nobodys.into_iter().flatten().chain(spares);
+        let nobodys = nobodys.into_iter().flatten();
         let nobodys = nobodys.chain(begins.map(|at| ("special", at)));
         assert_eq!(unseen.collect::<BTreeSet<_>>(), nobodys.collect());
     })

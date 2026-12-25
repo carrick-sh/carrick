@@ -184,7 +184,12 @@ fn a_payload_says_which_features_are_off() {
     let without = |off: &[Feature]| Features::without(off.iter().copied()).expect("a good set");
     let each = Feature::ALL.iter().filter(|one| **one != Feature::Sockets);
     let sets = each.map(|one| without(&[*one]));
-    for set in sets.chain([Features::default(), without(Feature::ALL)]) {
+    let others = [
+        Features::default(),
+        Features::EVERYTHING,
+        without(Feature::ALL),
+    ];
+    for set in sets.chain(others) {
         let first = here(set);
         let bytes = written_with(&first, &[c"a"], &[c"B=1"]);
         let payload = Payload::read(&bytes).expect("what we wrote");

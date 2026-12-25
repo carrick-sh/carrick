@@ -59,14 +59,21 @@ fn a_call_that_is_off_is_no_gap() {
             let job = jobs.next().expect("there are many");
             missing(&mut host, job, features, steps)
         };
-        assert_eq!(count(Features::default(), &all), every, "all of them on");
+        assert_eq!(count(Features::EVERYTHING, &all), every, "all of them on");
         assert_eq!(count(without(Feature::ALL), &all), 0, "all of them off");
+        let rseq = calls_of(Feature::Rseq).count() as u64;
+        let at_first = count(Features::default(), &all);
+        assert_eq!(at_first, every - rseq, "`rseq` is off at first");
         for &feature in Feature::ALL {
             // The internet needs sockets, so it goes with them.
             let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
             let mut off = vec![feature];
             off.extend(Feature::ALL.iter().filter(needs_it));
-            let own = calls_of(feature).count() as u64;
+            // `rseq` is off anyway.
+            off.push(Feature::Rseq);
+            let gone = |feature: &Feature| off.contains(feature);
+            let own = Feature::ALL.iter().filter(|one| gone(one));
+            let own = own.flat_map(|one| calls_of(*one)).count() as u64;
             let left = count(without(&off), &all);
             assert_eq!(left, every - own, "gaps without {feature:?}");
         }
@@ -129,7 +136,7 @@ fn a_call_that_isnt_on_the_list_is_a_gap() {
             .filter(|(_, call)| !WRITTEN.contains(call));
         for (job, (n, call)) in (1..).zip(others) {
             let steps = [Step::Call([(*n).into(), u32::MAX.into(), 0]), end];
-            let gaps = missing(&mut host, job, Features::default(), &steps);
+            let gaps = missing(&mut host, job, Features::EVERYTHING, &steps);
             assert_eq!(gaps, 1, "{call:?} works, and isn't in WRITTEN");
         }
         stop(host)
@@ -153,7 +160,7 @@ fn a_child_has_its_parents_features() {
         let none = missing(&mut host, 1, without(Feature::ALL), &all);
         assert_eq!(none, 0, "a child's gaps, with all of them off");
         let every = 2 * all_calls().count() as u64;
-        let both = missing(&mut host, 2, Features::default(), &all);
+        let both = missing(&mut host, 2, Features::EVERYTHING, &all);
         assert_eq!(both, every, "two processes' gaps, with all of them on");
         stop(host)
     })

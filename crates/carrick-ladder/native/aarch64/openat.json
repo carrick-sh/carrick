@@ -1,0 +1,28 @@
+{
+  "program": "openat",
+  "arch": "aarch64",
+  "program_sha256": "62c1d19314bd6f58dc6ce20cc94d0ae5588b81b0ce40bb23062f23641592f258",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 511,
+  "stdout_sha256": "219f05e44e4b0b412564c59c1f20d8ea7d86372eca87e7cfe328b1f3a6b7b41e",
+  "stdout": "there is a number\n  an address with nothing at it -14\n  an empty path -2\n  a path that is too long -36\n  flags -22\n  flags, and the path -22\n  nothing there -2\n  no such beginning -9\nthere is none\n  another descriptor -24\n  flags -22\n  flags, and the path -22\n  nothing there -24\n  no such beginning -24\nthere is none, and the path is wrong: 1 if the answer is what this version of Linux says\n  an address with nothing at it 1\n  an empty path 1\n  a path that is too long 1\nthere is one again\n  nothing there -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6b10b81e74cfd2f6ca7d088395573eb3f94d6e3b2dc68ea66c362ca76eb81d69",
+    "noticed": [
+      23,
+      56,
+      57,
+      64,
+      160,
+      261
+    ],
+    "unnoticed": []
+  }
+}

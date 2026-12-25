@@ -674,7 +674,7 @@ fn a_name_ends_at_its_zero() {
 fn another_operation_of_prctl_is_counted() {
     alone("calls::another_operation_of_prctl_is_counted", || {
         let mut host = boot();
-        const WRITTEN: [u32; 4] = [3, 4, 15, 16];
+        const WRITTEN: [u32; 6] = [3, 4, 15, 16, 38, 39];
         // `PR_SET_PTRACER` and `PR_SET_VMA` are far from all the others.
         const FAR: [u32; 4] = [0x5961_6d61, 0x5356_4d41, 1000, u32::MAX];
         let others = (0..=100).filter(|operation| !WRITTEN.contains(operation));
@@ -687,6 +687,9 @@ fn another_operation_of_prctl_is_counted() {
             (call(SYS_PRCTL, [4, 0]), 0),
             (call(SYS_PRCTL, [3]), 0),
             (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
+            // About new rights. They want a 0 as their fifth argument, and it's an 8 for every call here.
+            (call(SYS_PRCTL, [38, 1]), no(Errno::EINVAL)),
+            (call(SYS_PRCTL, [39]), no(Errno::EINVAL)),
         ];
         let steps = [&others[..], &written.map(|(step, _)| step)].concat();
         let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
