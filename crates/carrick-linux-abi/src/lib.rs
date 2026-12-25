@@ -37,6 +37,7 @@ pub mod mistakes;
 mod owner;
 mod payload;
 mod pid;
+mod prctl;
 mod program;
 mod records;
 mod signal;
@@ -64,6 +65,10 @@ pub use payload::{File, First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
+};
+pub use prctl::{
+    Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn, Itself,
+    KeepsRights, MceKill, Orphans, SecureBits, TimerSlack,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;

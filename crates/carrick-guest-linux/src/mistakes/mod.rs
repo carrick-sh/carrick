@@ -12,6 +12,7 @@ mod load;
 mod machine;
 mod memory;
 mod pipe;
+mod prctl;
 mod process;
 mod regs;
 mod signal;
@@ -32,6 +33,7 @@ carrick_wire::mistakes_of!(
     machine,
     memory,
     pipe,
+    prctl,
     process,
     regs,
     signal,

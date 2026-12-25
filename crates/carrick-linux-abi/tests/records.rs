@@ -602,8 +602,8 @@ fn a_process_may_leave_a_core_or_not() {
         (38, Prctl::SetNoNewPrivs),
         (1 << 32 | 38, Prctl::SetNoNewPrivs),
         (39, Prctl::NoNewPrivs),
-        (1 << 32, Prctl::Another),
-        (u64::MAX, Prctl::Another),
+        (1 << 32, Prctl::Unknown),
+        (u64::MAX, Prctl::Unknown),
     ] {
         assert_eq!(Prctl::from_any_arg(raw), what, "{raw:#x}");
     }

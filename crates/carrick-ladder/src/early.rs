@@ -194,11 +194,6 @@ const SLICE_3: Early = Early {
         Case::plain("openempty"),
         Case::plain("prctl"),
         Case {
-            name: "prctl-capabilities",
-            args: &["capabilities"],
-            ..Case::plain("prctl")
-        },
-        Case {
             name: "prctl-family",
             args: &["family"],
             ..Case::plain("prctl")

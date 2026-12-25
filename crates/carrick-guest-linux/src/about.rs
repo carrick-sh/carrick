@@ -1,12 +1,13 @@
 //! What a program can ask about any process in its container: its limits, and where its robust list is. It can change the limits too.
-//! Beside them is what a process says only about itself: whether it may leave a core file, and that no program gives it new rights.
+//! Beside them is what a process says only about itself: whether it may leave a core file, that no program gives it new rights, and all
+//! that [`Itself`] has.
 //!
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
 use carrick_linux_abi::{
-    Dumpable, Errno, Gid, Limit, Limits, MoreRights, Resource, Rlimit, Uid, Word,
+    Dumpable, Errno, Gid, Itself, Limit, Limits, MoreRights, Resource, Rlimit, Uid, Word,
 };
 use carrick_mem::{Pooled, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
@@ -22,9 +23,11 @@ struct All {
     robust_list: Word,
     /// Its thread's too. Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
     more_rights: MoreRights,
+    itself: Itself,
 }
 impl Law for All {
-    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number.
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, and what is in [`Itself`]
+    /// never depends on each other.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for About<S> {
@@ -37,12 +40,13 @@ pub(crate) enum Stays {
     Unwritten,
 }
 impl<S: Sys> About<S> {
-    fn new(limits: Limits, dumpable: Dumpable, more_rights: MoreRights) -> Self {
+    fn new(limits: Limits, dumpable: Dumpable, more_rights: MoreRights, itself: Itself) -> Self {
         let all = All {
             limits,
             dumpable,
             robust_list: Word::ZERO,
             more_rights,
+            itself,
         };
         About {
             all: Locked::new(all),
@@ -56,7 +60,7 @@ impl<S: Sys> About<S> {
         } else {
             MoreRights::Allowed
         };
-        About::new(limits, Dumpable::Yes, more_rights)
+        About::new(limits, Dumpable::Yes, more_rights, Itself::FIRST)
     }
     /// For a child: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that
     /// has its parent's too. But it has no robust list, whatever its parent has. No man page says so either.
@@ -77,7 +81,8 @@ impl<S: Sys> About<S> {
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let child = About::new(limits, dumpable, more_rights);
+        let itself = self.itself(at, |itself| *itself).for_a_child();
+        let child = About::new(limits, dumpable, more_rights, itself);
         if wrong!(AChildHasItsParentsRobustList) {
             child.sets_robust_list(at, list)
         }
@@ -113,6 +118,14 @@ impl<S: Sys> About<S> {
     }
     pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
         self.all.with(at, |all, _| all.more_rights = to)
+    }
+    /// What else the process says about itself, or has said.
+    pub(crate) fn itself<R>(
+        &self,
+        at: &mut At<'_, impl Level>,
+        says: impl FnOnce(&mut Itself) -> R,
+    ) -> R {
+        self.all.with(at, |all, _| says(&mut all.itself))
     }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
@@ -168,6 +181,7 @@ impl<S: Sys> About<S> {
             if wrong!(ANewProgramMayGetNewRights) {
                 all.more_rights = MoreRights::Allowed
             }
+            all.itself = all.itself.for_another_program()
         })
     }
     /// The memory goes that the list was in: the process gets another program, get_robust_list(2), or has ended. Whoever asks after that

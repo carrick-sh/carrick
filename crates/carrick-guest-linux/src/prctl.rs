@@ -1,0 +1,157 @@
+//! prctl(2): what a program says about itself, and what it asks. Each operation has a man page of its own.
+use crate::{
+    Arg, arguments,
+    linux::{Early, LinuxThread},
+};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{
+    Ambient, Answer, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, Errno, FromArg,
+    InAnInt, IsIn, KeepsRights, MceKill, MoreRights, Prctl, Zero,
+};
+use carrick_mem::Sys;
+use carrick_wire::{Count, wrong};
+
+arguments! {
+    pub(crate) struct PrctlArgs {
+        operation: Prctl,
+        value: Arg,
+        third: Arg,
+        fourth: Arg,
+        fifth: Arg,
+    }
+}
+/// prctl(2). A few operations want a 0 in each argument that they don't need. All others take anything there, and no man page says which
+/// (Linux 6.12, x86-64).
+///
+/// EINVAL is what Linux says of an operation that it doesn't know, and so do we. A program goes on then as on an older Linux. But if
+/// Linux does know it, that is a gap in carrick, and it's counted.
+pub(crate) fn prctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PrctlArgs,
+) -> Result<Answer, Early> {
+    let PrctlArgs {
+        operation,
+        value,
+        third,
+        fourth,
+        fifth,
+    } = args;
+    // What each of these is depends on the operation, so none of them can be wrong before that.
+    let [value, third, fourth, fifth] = [value, third, fourth, fifth].map(|arg| arg.read());
+    let about = me.about();
+    let at = &mut cx.at;
+    let answer = match operation.read() {
+        Prctl::SetAtItsParentsEnd => {
+            let signal: AtItsParentsEnd = one_of(value)?;
+            about
+                .itself(at, |itself| itself.at_its_parents_end = signal)
+                .into()
+        }
+        Prctl::AtItsParentsEnd => {
+            let signal = about.itself(at, |itself| itself.at_its_parents_end);
+            value.place::<InAnInt>().put(cx, signal.into())?.into()
+        }
+        Prctl::SetOrphans => {
+            let orphans = value.any();
+            about.itself(at, |itself| itself.orphans = orphans).into()
+        }
+        Prctl::Orphans => {
+            let orphans = about.itself(at, |itself| itself.orphans);
+            value.place::<InAnInt>().put(cx, orphans.into())?.into()
+        }
+        Prctl::SetDumpable => about.sets_dumpable(at, one_of(value)?).into(),
+        Prctl::Dumpable => about.dumpable(at).into(),
+        Prctl::SetKeepsRights => {
+            let keeps: KeepsRights = one_of(value)?;
+            about
+                .itself(at, |itself| itself.keeps_rights = keeps)
+                .into()
+        }
+        Prctl::KeepsRights => about.itself(at, |itself| itself.keeps_rights).into(),
+        Prctl::SecureBits => about.itself(at, |itself| itself.secure_bits()).into(),
+        Prctl::SetNoNewPrivs => {
+            let more: MoreRights = one_of(value)?;
+            zeros([third, fourth, fifth])?;
+            about.sets_more_rights(at, more).into()
+        }
+        Prctl::NoNewPrivs => {
+            zeros([value, third, fourth, fifth])?;
+            about.more_rights(at).into()
+        }
+        Prctl::MayEverHave => Capabilities::OF_A_CONTAINER.has(one_of(value)?).into(),
+        Prctl::Ambient => ambient(value, third, [fourth, fifth])?,
+        // 0 is the only way that Linux has, although the page has another one: PR_SET_TIMING(2const).
+        Prctl::SetTiming => zeros([value])?.into(),
+        Prctl::Timing => ().into(),
+        Prctl::SetTimerSlack => {
+            let late = value.any();
+            about.itself(at, |itself| itself.may_be_late(late)).into()
+        }
+        Prctl::TimerSlack => about.itself(at, |itself| itself.late()).into(),
+        Prctl::SetBrokenMemory => {
+            let hears = broken_memory(value, third, [fourth, fifth])?;
+            about
+                .itself(at, |itself| itself.broken_memory = hears)
+                .into()
+        }
+        Prctl::BrokenMemory => {
+            zeros([value, third, fourth, fifth])?;
+            about.itself(at, |itself| itself.broken_memory).into()
+        }
+        Prctl::SetHugePages => {
+            zeros([fourth, fifth])?;
+            // Since Linux 6.18 it can have a flag.
+            if zeros([third]).is_err() {
+                return Err(unwritten::<S>());
+            }
+            let huge = value.any();
+            about.itself(at, |itself| itself.huge_pages = huge).into()
+        }
+        Prctl::HugePages => {
+            zeros([value, third, fourth, fifth])?;
+            about.itself(at, |itself| itself.huge_pages).into()
+        }
+        Prctl::Unknown => return Err(Errno::EINVAL.into()),
+        Prctl::Unwritten => return Err(unwritten::<S>()),
+    };
+    Ok(answer)
+}
+fn unwritten<S: Sys>() -> Early {
+    if !wrong!(AnotherOperationIsNoGap) {
+        S::count(Count::UnknownCall)
+    }
+    Errno::EINVAL.into()
+}
+fn one_of<T: FromArg>(value: Arg) -> Result<T, Errno> {
+    value.read(Errno::EINVAL)
+}
+/// They mean nothing yet.
+fn zeros<const N: usize>(args: [Arg; N]) -> Result<(), Errno> {
+    args.into_iter()
+        .try_for_each(|arg| one_of::<Zero>(arg).map(|_| ()))
+}
+/// PR_CAP_AMBIENT(2const). The ambient set is empty, and stays so. Whoever raises one needs it in its inheritable set, capabilities(7),
+/// and that is empty too: nobody has written `capset`.
+fn ambient(does: Arg, one: Arg, others: [Arg; 2]) -> Result<Answer, Errno> {
+    zeros(others)?;
+    let does: Ambient = one_of(does)?;
+    if does == Ambient::Clear {
+        return Ok(zeros([one])?.into());
+    }
+    let _: Capability = one_of(one)?;
+    match does {
+        Ambient::Has => Ok(IsIn::No.into()),
+        Ambient::Raise if !wrong!(ARightThatNobodyHas) => Err(Errno::EPERM),
+        Ambient::Raise | Ambient::Lower | Ambient::Clear => Ok(().into()),
+    }
+}
+/// PR_MCE_KILL(2const). A bad request changes nothing here. On Linux 6.12 one with 2^32 does, by accident: it's EINVAL, and the thread
+/// hears late from then on.
+fn broken_memory(does: Arg, when: Arg, others: [Arg; 2]) -> Result<BrokenMemory, Errno> {
+    zeros(others)?;
+    match one_of(does)? {
+        MceKill::Clear => zeros([when]).map(|_| BrokenMemory::AsTheMachine),
+        MceKill::Set => one_of(when),
+    }
+}

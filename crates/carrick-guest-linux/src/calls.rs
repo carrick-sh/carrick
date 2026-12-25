@@ -523,24 +523,33 @@ fn an_unwritten_case_is_counted() {
     })
 }
 
-/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
-/// those that nobody knows with them.
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows some of them, or will some day, and those the
+/// kernel counts.
 #[test]
 fn another_operation_of_prctl_is_counted() {
     alone("calls::another_operation_of_prctl_is_counted", || {
         let mut host = boot();
-        const PDEATHSIG: u32 = 1;
         const NAME: u32 = 15;
-        const KEEPCAPS: u32 = 7;
         const SECCOMP: u32 = 21;
-        let others = [PDEATHSIG, NAME, KEEPCAPS, SECCOMP, 0, 1000, u32::MAX];
-        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        const DROP: u32 = 24;
+        const SET_VMA: u32 = 0x5356_4d41;
+        let linux_knows = [NAME, SECCOMP, DROP, SET_VMA, 999];
+        // It gives out its numbers one by one, so it won't come to these for a long time.
+        let nobody_does = [0, 1000, u32::MAX];
+        let gaps = linux_knows.len();
+        let others = [&linux_knows[..], &nobody_does].concat();
+        let others = others.into_iter();
+        let others: Vec<_> = others
+            .map(|operation| call(SYS_PRCTL, [operation, DATA]))
+            .collect();
         let written = [
             (call(SYS_PRCTL, [3]), 1),
             (call(SYS_PRCTL, [4, 0]), 0),
             (call(SYS_PRCTL, [3]), 0),
             (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
-            // About new rights. They want a 0 as their fifth argument, and it's an 8 for every call here.
+            // The flag that huge pages can have. Its fifth argument has to be 0, and it's an 8 for every call here.
+            (call(SYS_PRCTL, [41, 1, 2]), no(Errno::EINVAL)),
+            // The same goes for new rights.
             (call(SYS_PRCTL, [38, 1]), no(Errno::EINVAL)),
             (call(SYS_PRCTL, [39]), no(Errno::EINVAL)),
         ];
@@ -550,7 +559,7 @@ fn another_operation_of_prctl_is_counted() {
         want.extend(written.map(|(_, answer)| answer));
         assert_eq!(answers, want, "what `prctl` says");
         let counted = host.counts()[Count::UnknownCall as usize];
-        assert_eq!(counted, others.len() as u64, "gaps in carrick");
+        assert_eq!(counted, gaps as u64, "gaps in carrick");
         stop(host)
     })
 }

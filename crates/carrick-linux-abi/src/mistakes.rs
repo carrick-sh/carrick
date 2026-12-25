@@ -65,6 +65,48 @@ carrick_wire::mistakes! {
     NobodyWantsAZero => [
         "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "at place 1",
         "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+    /// A child gets a signal at its parent's end that only its parent has asked for.
+    AChildGetsItsParentsSignal => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's signal",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// Whoever wants orphans has a child, and that wants them too.
+    AChildGetsOrphansToo => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's orphans",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A child's timers may be as late as those of the first process, whatever its parent has said.
+    AChildsTimersBeginAnew => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's timers",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// After an `execve` a process has said nothing about itself.
+    ANewProgramSaysNothing => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A process keeps its capabilities as another user, although only its last program wanted that.
+    ANewProgramKeepsItsRights => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A 0 lets no timer be late, and there is no way back.
+    NoTimeIsATime => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "itself goes back",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// Only the low half of a signal at a parent's end counts, as with `kill`.
+    HalfASignalWillDo => ["carrick-linux-abi an_operation_takes_only_its_numbers" says "a signal at its parent's end 0x100000001"];
+    /// Any number but 0 is a yes, whoever asks.
+    AnyNumberKeepsThem => [
+        "carrick-linux-abi an_operation_takes_only_its_numbers" says "whether it keeps its rights 0x2",
+        "carrick-ladder programs_from_the_manuals" says "prctl-capabilities: not as on Linux"];
+    /// A program asks for capabilities until there are no more, and there are always more.
+    ThereAreMoreCapabilities => [
+        "carrick-linux-abi an_operation_takes_only_its_numbers" says "a capability 0x29",
+        "carrick-ladder programs_from_the_manuals" says "prctl-capabilities: not as on Linux"];
+    /// Root in a container hears that it may do anything. So it tries, and nobody has written that.
+    RootMayDoAnything => [
+        "carrick-linux-abi root_has_dockers_capabilities" says "0x1ffffffffff",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// Whoever asks `prctl` for operation 1000 finds a gap in carrick, and Linux has none there either.
+    EveryNumberIsLinuxs => [
+        "carrick-linux-abi an_unknown_operation_is_far_behind_all_others" says "operation 0x3e8",
+        "carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick"];
     /// `setuid(-1)` is for user 4294967295.
     MinusOneIsSomebody => [
         "carrick-linux-abi minus_1_is_nobody" says "user 0xffffffff",

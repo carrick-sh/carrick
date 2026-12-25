@@ -49,6 +49,7 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod pipe;
+mod prctl;
 mod process;
 mod regs;
 mod signal;

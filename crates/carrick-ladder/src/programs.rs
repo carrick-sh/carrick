@@ -333,9 +333,11 @@ pub const MANUALS: &[Spec] = &[
     linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
+    linux("itself"),
     linux("kill"),
     linux("mprotect"),
     linux("no_new_privs"),
+    linux("prctl"),
     linux("prlimit64"),
     linux("robust_list"),
     linux("rt_sigaction"),
@@ -899,11 +901,20 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case {
+        brings: &["itself"],
+        ..Case::plain("itself")
+    },
     Case::plain("kill"),
     Case::plain("mprotect"),
     Case {
         brings: &["no_new_privs"],
         ..Case::plain("no_new_privs")
+    },
+    Case {
+        name: "prctl-capabilities",
+        args: &["capabilities"],
+        ..Case::plain("prctl")
     },
     Case::plain("prlimit64"),
     Case {
