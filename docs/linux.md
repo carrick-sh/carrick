@@ -170,8 +170,9 @@ says otherwise here. That is as on Linux.
 
 ## Container images
 
-`carrick-oci` pulls an image from a registry, keeps it, and says which files are in it. **Carrick
-can't start a program from an image yet.**
+`carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
+can map. It also takes along what the image says about how to start its program. **Carrick can't start
+a program from an image yet.**
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -231,7 +232,25 @@ What else is refused, with an error that names the layer:
 - **Sparse files,** which leave out their holes. Docker refuses them too.
 - **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
   than 1 GiB, is refused, unless you say otherwise in `TreeLimits`. The work with the names
-  counts there, and not only their memory.
+  counts there, and not only their memory. These limits are for whoever packs. If an image is
+  packed already, only the size of its packed file counts: 16 GiB, or less if you say so.
+
+### How an image's program is started
+
+`Container::new(image)` takes this from the image, and you can change each field before
+`launch()`:
+
+| What | With carrick | With `docker run` |
+|---|---|---|
+| The program and its arguments | The image's entry point, and behind it the image's command. `command(...)` replaces only the second | The same |
+| Its variables | `PATH`, `HOSTNAME`, then those of the image, then `HOME`. The image's own win over the first two, and `HOME` is only added if the image has none. What you add wins over all of them, and a name without a `=` takes a variable away | The same order, by the code of Docker 28.0.4 and runc 1.3.0. Debian 13 and Alpine 3.22 bring only `PATH`, and show it for the first two and the last. What you add with `-e` comes before what only the image has. `HOME` is always there |
+| `HOSTNAME` | Always `carrick`, as `uname` says | The container's own name |
+| `HOME` if nobody says another | Always `/root`, because only root can run a program. An empty `HOME=` counts as none | What `/etc/passwd` says of the user. An empty one counts as none too, by runc's code |
+| The folder that it begins in | The image's, or `/`. If the image has no such folder, the program won't start | The same, but Docker makes a folder that is missing |
+| Its user | **Only root.** If the image names another one, `launch()` refuses it, and says so. `as_root()` says that root is fine: then the program may do more in its container than the image's author had in mind | The image's |
+
+An image can also name the signal that ends its program, folders that outlive the container, and ports.
+Carrick doesn't look at these.
 
 ## Features that you can switch off
 
@@ -272,7 +291,7 @@ the table above.
 ## Files that carrick puts into each image
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
-will map. **No program can start from one yet.** Docker mounts some files over each image, and carrick
+will map, and `carrick-oci` does the same with the images that it has pulled. **No program can start from one yet.** Docker mounts some files over each image, and carrick
 has no mounts yet. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
@@ -298,8 +317,9 @@ the machine it can only be read. But whoever may write to the file on the host c
 program of that image may find the new ones, at any moment. If it gets shorter, the machine may break when somebody
 reads what is gone, or the process that runs the machine may end with SIGBUS, with all its other machines. A Mac may
 also go on with the old bytes, so that nobody notices at first. `Image::pack` and `Image::of` write a file that has no
-name, so nobody else can open it. For one that you keep, see to it that only you can write to it. You may delete it at
-any time.
+name, so nobody else can open it. The store of `carrick-oci` keeps its packed files, and nobody may write to them, but
+their owner can change that. For one that you keep yourself, see to it that only you can write to it. You may delete it
+at any time, and so may the store's `clean_up`: a machine that has the file keeps it until it ends.
 
 ## Different on purpose
 
@@ -326,6 +346,7 @@ any time.
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **The signal at a parent's end** (`PR_SET_PDEATHSIG`) | 16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child | With thousands of children nobody else could do anything meanwhile |
+| **A long `mmap` over old memory, or a long `mprotect`, that another thread sees** | It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks. No program can see it yet, because there are no threads | Nobody waits for a whole gigabyte to touch a page. A program whose threads use memory while another one replaces it can't rely on either |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
 | **A machine's clocks begin at its start** | `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` are 0 when the machine starts, and all its containers share them. Under Docker they count from the start of the host | The machine is the computer that its programs run on, and that has just been switched on |
 | **On x86-64 the clocks are as steady as the host's counter** | Carrick also runs on a host whose CPU doesn't promise that its counter is steady, and there a program may see time run at another speed, or go back when it comes to another CPU | Many virtual machines don't show that promise, and work well. `CPUID` tells a program whether the host made it |
@@ -352,7 +373,7 @@ Nobody has chosen these for good. Don't rely on them.
 |---|---|
 | **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
-| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
+| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits with it, and is the next one after that. Linux gives each of them a turn. This goes away with time slices, in slice 4 |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
 | **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops |

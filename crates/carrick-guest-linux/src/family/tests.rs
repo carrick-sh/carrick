@@ -7,7 +7,7 @@ use carrick_arch::PAGE;
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, Refuse, Setup},
-    one_each::own_errands,
+    one_each::{Place, own_errands},
 };
 use carrick_linux_abi::{
     ExitCode, FromArg, Group, SigAction, SigActionFlag, SignalSet, WaitidOptions,
@@ -71,6 +71,10 @@ fn pid(n: u32) -> Pid {
 /// How a child ends that has this number, so that nobody takes another one's end for it.
 fn end_of(pid: Pid) -> Status {
     Status::Exited(ExitCode::new(pid.get() & 0xff).expect("it's small"))
+}
+/// It leaves its family, however many holds that takes.
+fn goes(who: &Member<Fake>, at: &mut At<'_, Drain>, how: Status) {
+    while !who.leaves(at, how) {}
 }
 /// What `fork` asks for.
 const CHLD: Option<Signal> = Some(Signal::SIGCHLD);
@@ -156,13 +160,13 @@ fn a_row_keeps_its_order() {
                 for one in who {
                     let child = all.iter().find(|child| child.pid == *one);
                     let child = child.expect("one of them");
-                    child.leaves(&mut at.lend(), end_of(*one))
+                    goes(child, &mut at.lend(), end_of(*one))
                 }
             };
             let orphans = mixed(row[from..to].to_vec());
             let (early, _) = orphans.split_at(orphans.len() / 2);
             ends(at, &children, early);
-            parent.leaves(&mut at.lend(), end_of(parent.pid));
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
             children.extend(comes(at, first, &row[to..]));
             let mut late = mixed(row.clone());
             late.retain(|one| !early.contains(one));
@@ -380,7 +384,7 @@ fn many_numbers_hold_nobody_up() {
     })
 }
 /// Numbers are taken and given back in any order. Each time it's the next one that is free after the last, as a plain list says it, and
-/// after the highest the search begins again at 300.
+/// after the highest the search begins again at 300. A child that never came was not the last.
 #[test]
 fn each_number_is_the_next_that_is_free() {
     const STEPS: u32 = if cfg!(miri) { 200 } else { 20_000 };
@@ -415,8 +419,9 @@ fn each_number_is_the_next_that_is_free() {
                     _ => {
                         let at_least = any(ROOM) + AND_THEN;
                         let one = all.range(at_least..).next().map(|(&n, _)| n);
-                        if let Some(child) = one.and_then(|n| all.remove(&n)) {
-                            first.never_comes(at, child)
+                        if let Some((n, child)) = one.and_then(|n| all.remove_entry(&n)) {
+                            first.never_comes(at, child);
+                            last -= u32::from(n == last)
                         }
                     }
                 }
@@ -437,7 +442,7 @@ fn whom_a_call_means() {
         first_process(|at, first| {
             let [parent, over] = [(); 2].map(|_| has_a_child(at, first));
             let child = has_a_child(at, &parent);
-            over.leaves(&mut at.lend(), end_of(over.pid));
+            goes(&over, &mut at.lend(), end_of(over.pid));
             let comes = first.expects(at, CHLD).ok().expect("a number");
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
                 let (mut lives, mut left) = (Vec::new(), Vec::new());
@@ -489,7 +494,7 @@ fn whom_a_call_means() {
             first.forgets(at, over.pid);
             let _ = first.children.with(at, |all, _| all.take(&just(over.pid)));
             for one in [child, parent] {
-                one.leaves(&mut at.lend(), end_of(one.pid));
+                goes(&one, &mut at.lend(), end_of(one.pid));
             }
             for one in [4, 2] {
                 let _ = first.children.with(at, |all, _| all.take(&just(pid(one))));
@@ -598,7 +603,7 @@ fn ignored_children_leave_nothing() {
     alone("family::tests::ignored_children_leave_nothing", || {
         first_process(|at, first| {
             let ends = |at: &mut At<'_, Top>, child: &Member<Fake>| {
-                child.leaves(&mut at.lend(), end_of(child.pid))
+                goes(child, &mut at.lend(), end_of(child.pid))
             };
             let hears = |at: &mut At<'_, Top>, who: &Member<Fake>, wants| asks(at, who, &wants);
             let is_there =
@@ -706,10 +711,10 @@ fn one_ends_while_its_parent_leaves(
         };
         assert!(!a_hold(at), "one hold is enough");
         before(at, first_one);
-        first_one.leaves(&mut at.lend(), end_of(first_one.pid));
+        goes(first_one, &mut at.lend(), end_of(first_one.pid));
         while !a_hold(at) {}
         for one in others {
-            one.leaves(&mut at.lend(), end_of(one.pid))
+            goes(one, &mut at.lend(), end_of(one.pid))
         }
         let mut all = [parent.pid].to_vec();
         all.extend((heard == Heard::ByProcess1).then_some(first_one.pid));
@@ -727,11 +732,11 @@ fn an_orphan_is_an_ordinary_child() {
             let parent = has_a_child(at, first);
             let row = [(); 2].map(|_| has_a_child_that_sends(at, &parent, None));
             let [before, after] = &row;
-            before.leaves(&mut at.lend(), end_of(before.pid));
+            goes(before, &mut at.lend(), end_of(before.pid));
             let own = parent.children.with(at, |all, _| all.take(&anybody()));
             assert!(matches!(own, Got::Nobody), "its first parent's plain wait");
-            parent.leaves(&mut at.lend(), end_of(parent.pid));
-            after.leaves(&mut at.lend(), end_of(after.pid));
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            goes(after, &mut at.lend(), end_of(after.pid));
             gets_all(at, first, &[parent.pid, before.pid, after.pid]);
             assert_eq!(taken(at, first), []);
         })
@@ -755,7 +760,7 @@ fn another_program_is_an_ordinary_child() {
                 [None, Some(Hears::Nobody)],
                 "of another program"
             );
-            child.leaves(&mut at.lend(), end_of(child.pid));
+            goes(&child, &mut at.lend(), end_of(child.pid));
             let got = asks(at, first, &clones()).map(hears);
             assert_eq!(got, Some(Hears::Nobody), "of one that has ended");
             gets_all(at, first, &[child.pid]);
@@ -777,7 +782,7 @@ fn its_parent_is_another_program() {
             assert!(!first.signals.has_come(at, Signal::SIGCHLD));
             // Whether SIGCHLD comes when it ends, and whether anything is left of it.
             let ends = |at: &mut At<'_, Top>, child: &Member<Fake>| {
-                child.leaves(&mut at.lend(), end_of(child.pid));
+                goes(child, &mut at.lend(), end_of(child.pid));
                 let comes = first.signals.has_come(at, Signal::SIGCHLD);
                 (comes, taken(at, first).contains(&child.pid))
             };
@@ -825,7 +830,7 @@ fn orphans_go_to_the_nearest_that_wants_them() {
                     (0..how_many).map(|_| has_a_child(at, of)).collect()
                 };
                 let ends = |at: &mut At<'_, Top>, who: &Member<Fake>| {
-                    who.leaves(&mut at.lend(), end_of(who.pid))
+                    goes(who, &mut at.lend(), end_of(who.pid))
                 };
                 let whose = |at: &mut At<'_, Top>, all: &[Ref<Member<Fake>>], who: Pid| {
                     for child in all {
@@ -907,8 +912,8 @@ fn whoever_has_its_signal_has_another_parent() {
                 let what = std::format!("child {n} after question {question}");
                 assert_eq!(child.parent(at), Some(nearest.pid), "the parent of {what}")
             }
-            parent.leaves(&mut at.lend(), end);
-            nearest.leaves(&mut at.lend(), end_of(nearest.pid));
+            goes(&parent, &mut at.lend(), end);
+            goes(&nearest, &mut at.lend(), end_of(nearest.pid));
             for (n, child) in children.iter().enumerate() {
                 let wants = match n {
                     0 => question == 2,
@@ -919,7 +924,7 @@ fn whoever_has_its_signal_has_another_parent() {
                 assert_eq!(has_come, wants, "the next signal of child {n} after question {question}")
             }
             for child in &children {
-                child.leaves(&mut at.lend(), end_of(child.pid))
+                goes(child, &mut at.lend(), end_of(child.pid))
             }
             let all = [&nearest, &parent].into_iter().chain(&children);
             let all: Vec<_> = all.map(|one| one.pid).collect();
@@ -1644,6 +1649,45 @@ impl World<'_> {
         assert_eq!(taken(at, self.first), [], "whose number is taken in the end")
     }
 }
+/// A process has more children than go in three holds, and all of them want a signal when it ends. After the first hold somebody helps it to
+/// its end. On real Linux nobody has to. So others have the CPU between two holds, as they do when the process ends by itself. After
+/// the last hold there is nothing to wait for.
+#[test]
+fn whoever_helps_gives_its_cpu_away() {
+    alone("family::tests::whoever_helps_gives_its_cpu_away", || {
+        first_process_of_each(4, |what, at, first| {
+            let parent = has_a_child(at, first);
+            let children = (0..=3 * AT_ONCE).map(|_| has_a_child(at, &parent));
+            let children: Vec<_> = children.collect();
+            for child in &children {
+                child.signals.holds_back(at, Signal::SIGTERM);
+                child.hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)))
+            }
+            let is_done = parent.leaves(&mut at.lend(), end_of(parent.pid));
+            assert!(!is_done, "one hold is enough");
+            let (one, mut pauses) = (&children[0], 0);
+            let counts = || {
+                pauses += 1;
+                false
+            };
+            Fake::during_if(Place::Pauses, counts, || match what {
+                0 => assert_eq!(one.parent(at), Some(Pid::FIRST), "whose child it is"),
+                1 => one.gets_orphans(at, Orphans::ComeHere),
+                2 => one.hears_of_its_parent(at, AtItsParentsEnd(None)),
+                _ => first.helps_whoever_leaves(at),
+            });
+            assert_eq!(pauses, 2, "how often a helper gives its CPU away, number {what}");
+            let has_left = first.family.known.with(at, |known, _| !known.knows(&parent));
+            assert!(has_left, "it hasn't helped to the end");
+            for child in &children {
+                goes(child, &mut at.lend(), end_of(child.pid))
+            }
+            let all = iter::once(&parent).chain(&children);
+            let all: Vec<_> = all.map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
 /// Many processes are above one that ends. As long as none in the family wants orphans, nobody goes that way, and one hold is enough for
 /// its end. That is so again once whoever has wanted them doesn't any more, or has left.
 #[test]
@@ -1899,7 +1943,7 @@ fn a_signal_to_a_group_while_a_parent_leaves() {
                 }
             }
             for one in &children {
-                one.leaves(&mut at.lend(), end_of(one.pid))
+                goes(one, &mut at.lend(), end_of(one.pid))
             }
             let mut all = [parent.pid].to_vec();
             all.extend(children.iter().map(|one| one.pid));
@@ -1923,7 +1967,7 @@ fn whoever_leaves_hears_nothing() {
             let children: Vec<_> = (0..=AT_ONCE + 1).map(|_| has_a_child(at, &parent)).collect();
             let (before, rest) = children.split_first().expect("there are some");
             let handlers = || Fake::counts()[Count::HandlerMissed as usize];
-            before.leaves(&mut at.lend(), end_of(before.pid));
+            goes(before, &mut at.lend(), end_of(before.pid));
             assert_eq!(handlers(), 1, "handlers that would have run while the parent lived");
             let leaves = |known: &mut Known<Fake>, at: &mut At<'_, _>| {
                 known.leaves(at, &parent, end_of(parent.pid)).is_done
@@ -1931,12 +1975,12 @@ fn whoever_leaves_hears_nothing() {
             assert!(!first.family.known.with(at, leaves), "one hold is enough");
             // One that is on its way to process 1, and one that isn't yet.
             for one in [rest.first(), rest.last()].into_iter().flatten() {
-                one.leaves(&mut at.lend(), end_of(one.pid))
+                goes(one, &mut at.lend(), end_of(one.pid))
             }
             assert_eq!(handlers(), 1, "handlers that would have run");
             while !first.family.known.with(at, leaves) {}
             for one in rest.iter().take(rest.len() - 1).skip(1) {
-                one.leaves(&mut at.lend(), end_of(one.pid))
+                goes(one, &mut at.lend(), end_of(one.pid))
             }
             let mut all = [parent.pid].to_vec();
             all.extend(children.iter().map(|one| one.pid));

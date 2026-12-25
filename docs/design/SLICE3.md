@@ -461,7 +461,7 @@ The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`
 - **The records' fields are private.** `Tables` compares each number with the tables, and gives back a `Piece`, which is inside the file. `ImageBytes` (3.1) takes nothing else. So 3.3 can't use a number from a damaged file unchecked.
 - **`Tables::what(nr, node)` also asks whether the node can be there.** Node 1 is a folder in itself, without a name. Any other folder has a name, and a larger number than the one that it's in. So whoever climbs gets to the root. A link's target has 1 to 4,095 bytes.
 - **`Name` and `BadName` are the one place that says what a name may be:** 1 to 255 bytes, without `/` and without a zero, and neither `.` nor `..`. They are in `carrick_wire::image`, because the packer, the reader of layers and the kernel need them.
-- **The version goes up whenever the same files give other bytes,** and not only with the layout. 3.8 names a stored file by it. If only a rule for layers changed, or one of carrick's own files, old packs would be used for ever otherwise. `carrick-linux` keeps the digest of a small image for each version, and `carrick-oci` will keep that of a few small layers.
+- **The version goes up whenever the same files give other bytes,** and not only with the layout. 3.8 names a stored file by it. If only a rule for layers changed, or one of carrick's own files, old packs would be used for ever otherwise. `carrick-linux` keeps the digest of a small image for each version, and `carrick-oci` keeps that of a few small layers.
 - **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. Only where a file's bytes lie depends on the order of the files, because they are written as they come and nobody knows before how many there will be. 3.8 always has the order of the layers. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
@@ -510,13 +510,17 @@ impl Image {
     pub fn file(&self) -> &File;
 }
 /// What to run in an image. It takes the place of `Program`.
-#[derive(Clone)] pub struct Container { pub image: Image, pub args: Vec<CString>, pub env: Vec<CString>, pub folder: CString, pub features: Features }
-impl Container {   // used as in D4.9: `Container::new(image).command(["/bin/echo", "hello"])`
+/// All texts are bytes, so that `launch` can say which one has a zero in it.
+#[derive(Clone)] pub struct Container { pub image: Image, pub entry_point: Vec<Vec<u8>>, pub args: Vec<Vec<u8>>, pub env: Vec<Vec<u8>>, pub folder: Vec<u8>, pub user: Vec<u8>, pub features: Features }
+impl Container {   // used as in D4.9: `Container::new(image).command(["/bin/echo", "hello"]).launch()?`
     /// What the image's settings say (3.8). Without any: no command, `PATH` as Docker sets it, the folder `/`, all features.
     pub fn new(image: Image) -> Container;
     pub fn command(self, args: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> Container;
+    /// Root is fine, whoever the image names (3.8).
+    pub fn as_root(self) -> Container;
+    /// No command, a zero in a text, a folder that isn't absolute, or a user that isn't root is a `BadContainer`.
+    pub fn launch(self) -> Result<LaunchSpec, BadContainer>;
 }
-impl From<Container> for LaunchSpec { /* … */ }
 ```
 
 - **The first argument is the program,** as with Docker. A container without a command is refused when it's launched. So `AT_EXECFN` is that too, or what the search in `PATH` found.
@@ -853,8 +857,8 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 ```rust
 // carrick-oci
 impl Image {
-    /// The packed file. Makes it if it isn't there.
-    pub fn packed(&self) -> Result<carrick_linux::Image, Error>;
+    /// The packed file. Makes it if it isn't there. `watch` can stop that, as it can stop `tree`.
+    pub fn packed(&self, limits: &TreeLimits, watch: Watch<'_>) -> Result<carrick_linux::Image, Error>;
 }
 ```
 
@@ -876,13 +880,25 @@ So **each layer is first read into a tree of its own, and that is laid over what
 - **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits what all names together take: memory, and the work with them.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
-**Where it lies.** In the store, in a folder of its own beside the layers. `packed` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree. It is written under another name, and renamed when it's whole. `clean_up` treats it like a layer. Two processes that want the same one take the store's lock for it, and the second finds it done.
+**Where it lies.** In the store, in a folder of its own beside the layers, `packed`. `packed()` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree.
 
-**From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` remembers how many of its arguments are the entry point. The environment and the working folder come from there too, and the embedder can change each field afterwards. **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine.
+- **It has its name only when it's whole.** Until then it's in `partial`, as every blob is. It's on the disk before it's renamed, and nobody may write to it any more. If whoever packs dies, the half stays where nobody opens it. It has a name that only packers of this image and version use, so the next one deletes it and begins again.
+- **Each image has a lock of its own,** beside its packed file. Two processes that want the same one pack it once: the second waits, looks again, and finds it done. Two that want different ones don't wait for each other. Whoever packs also shares the store's lock for blobs, because it has the image open.
+- **`clean_up` has that lock alone.** So nobody is packing, and it deletes every packed file whose image has no name any more, those of other versions, the halves and the locks. A machine that has the file open keeps it until it ends.
+- **The digests are checked before it gets its name.** The digest of a layer is only right or wrong at the layer's end, and the packer may have all it wants before that. So the rest is read too.
+- **The limits are for the work and the size while somebody packs.** If the file is there, that work is done, whoever has done it and with whatever limits. Only its size is still held against the limit, so nobody maps more than they allow.
+- **A packed file whose head is damaged is made again.** Everything else in it is checked by the kernel as it reads.
+- **Paths have a limit of their own.** The tree has each name once. The packer gets whole paths, and a link can put a short name very deep. So the bytes of all paths count against the same number as the names, once more, and whoever waits is asked in between.
+
+**From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` has a field for each of the two. The environment and the working folder come from there too, and the embedder can change each field afterwards. `launch()` makes a `LaunchSpec` of it, or says as a `BadContainer` why it can't.
+
+- **The environment has one rule for every container,** whether its image was pulled or packed from a folder: `PATH` as Docker sets it, `HOSTNAME`, all that `env` has, and `HOME=/root` if nobody has said another. If a name is there twice, the last one counts, in the place of the first. So what the embedder adds wins over all else. A name without a `=` takes the variable away. An empty `HOME=` counts as none, as in runc. Docker puts them in the same order: the records of Debian 13 and Alpine 3.22 have `PATH`, `HOSTNAME`, `HOME` *(asked)*, and by the code of Docker 28.0.4 the image's other variables come between the last two.
+- **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine, with `as_root()`. Once programs can run as others, that will mean the same as now.
+- **What nobody looks at yet:** the signal that ends the program, volumes and ports. A working folder that isn't in the image makes the start fail with `NotFound` (3.6). Docker makes one, as its documentation of `WORKDIR` says.
 
 **The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It has folders of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same one *(tried)*. If Rust's bare target isn't installed, the build stops with the command that installs it. Flags and profile of whoever builds the crate stay out: `-C overflow-checks=off` would give a kernel that doesn't stop when a number wraps, and nobody would hear of it *(tried)*. A Cargo config file in any folder above can say the same, so the script says each key of our own profile again, in a config file on the command line, which counts most. It uses `cargo install`, because `cargo build` first looks for every crate that our tests use, and asks the internet for them. The kernel needs none. Under Miri no machine can start, so there is no `linux()`. *Built on its own, before the layers.*
 
-*Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `clean_up_beside_a_launch`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`.
+*Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `whoever_packs_next_deletes_the_half`, `a_clean_up_waits_for_whoever_packs`, `a_clean_up_takes_what_nobody_can_name`, `a_packed_file_has_what_the_tree_has`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`, `HalvesPileUp`, `TwoPackAtOnce`, `TheNextFileWillDo`.
 
 *Leaves out:* sharing layers between packed files. Each image is flattened into one file (`DESIGN.md` 6.2), so two images on one base have that base twice.
 

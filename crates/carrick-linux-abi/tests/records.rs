@@ -185,6 +185,23 @@ fn the_older_calls_write_a_zone_and_a_number() {
 }
 
 #[test]
+fn a_device_has_the_number_that_the_libc_crate_gives_it() {
+    let (majors, minors) = ([0, 1, 0xff, 0xfff], [0, 3, 0xff, 0x100, 0xf_ffff]);
+    for (major, minor) in majors
+        .into_iter()
+        .flat_map(|one| minors.map(|two| (one, two)))
+    {
+        let ours = Device::new(major, minor).expect("both fit");
+        assert_eq!(ours, Device(libc::makedev(major, minor)), "{major}:{minor}");
+        assert_eq!(ours.numbers(), [major, minor]);
+    }
+    assert_eq!(Device::new(1, 3), Some(Device::NULL));
+    for (major, minor) in [(1 << 12, 0), (0, 1 << 20)] {
+        assert_eq!(Device::new(major, minor), None, "{major}:{minor}");
+    }
+}
+
+#[test]
 fn a_files_record_is_linuxs() {
     let mut kinds = Vec::new();
     let (pipe, _other) = std::io::pipe().expect("a pipe");

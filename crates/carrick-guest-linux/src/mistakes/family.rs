@@ -113,6 +113,9 @@ carrick_wire::mistakes! {
     AWaitHelpsOnce => [
         "carrick-kernel model::exits::many::the_parent_and_the_heir_are_two_and_the_parent_waits" says "has ended for its parent",
         "carrick-kernel model::exits::one::the_parent_and_the_heir_are_two_and_the_parent_waits" says "has ended for its parent"];
+    /// Whoever helps a process with thousands of children to its end keeps its CPU for all of them.
+    AHelperNeverPauses => [
+        "carrick-guest-linux family::tests::whoever_helps_gives_its_cpu_away" says "how often a helper gives its CPU away"];
     /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [
@@ -195,6 +198,12 @@ carrick_wire::mistakes! {
     /// A fork has got its child's number, and then there is no memory. Nobody else gets that number again.
     NoMemoryKeepsTheNumber => ["carrick-guest-linux family::tests::no_memory_for_a_child"
         says "a child that never was has a number"];
+    /// A fork has got its child's number, and then there is no memory. The next child gets a later one, and on Linux it gets this one.
+    AFailedForkUsesUpItsNumber => [
+        "carrick-ladder a_promise_is_for_one_mapping"
+            says "how a program that asks for much memory ended",
+        "carrick-guest-linux family::tests::each_number_is_the_next_that_is_free"
+            says "the next one after"];
     /// A process is killed in the middle of a fork, just before its child would be there. Nobody else gets that one's number
     /// again.
     KilledForkKeepsTheNumber => ["carrick-ladder a_kill_beside_a_fork"
