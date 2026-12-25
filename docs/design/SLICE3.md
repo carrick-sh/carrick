@@ -1045,6 +1045,7 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 | A touch at any moment of a move finds the page, never zeros or a hole, and one of another page waits for one block at most | `a_touch_at_any_look_of_a_move`, `a_touch_beside_a_move` | `ATouchMeetsAMove`, `AMoveKeepsTheList` |
 | A child keeps what it had, and a write at either side stays there | `a_child_keeps_what_its_parent_moves` | `ASharedListIsChanged` (was there already) |
 | Without memory the old place is as it was, at each place where some is asked for | `a_move_without_memory`, `memory_may_run_out_anywhere` with `again` | `AMoveBeginsTooEarly` |
+| A move that gives up gives back the blocks that it has brought to the new place | `a_move_that_gives_up_leaves_no_block` | `GivingUpLeavesItsBlocks` |
 | A kill leaves all or nothing, and is heard before the first page moves | `a_kill_leaves_no_half_moved_mapping` | `AKillHalvesAMove`, `AMoveIsDeaf` |
 | A move takes no frame for pages, no copy, and one flush for each 2 MiB. After it nobody faults | `a_move_costs_exactly_this` | `AnEvenMoveGoesPageByPage`, `AMoveDropsTheEntries` |
 | The new place is right beside the old one, in the same block | `a_move_to_the_next_pages` | `ABlockGoesBeforeItsPagesCome`, `ABlockGoesWithTheOldMapping` |
@@ -1060,6 +1061,8 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 | A copy that doesn't get a mapping finds nothing old at its place, and holds on to no block that has nothing for it | `a_copy_has_what_goes_along` | `ACopyHasEveryMapping`, `ACopyHasEveryBlock` |
 | Which advice there is, and that only the low half of the number counts | `what_the_advice_of_madvise_says` | `AnyAdviceWillDo`, `AdviceHasTwoHalves` |
 | The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `cases_that_run_already` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
+| What is behind the last page of a program's addresses is a hole too | `cases_that_run_already` with `advice` | `NobodyHearsOfTheEnd` |
+| A kill between two mappings ends `madvise` | none yet: nothing can hold it there. Once #4965 is in, it can give way at `Sys::pauses`, and a test holds it at that place. This belongs to the merge of the two | none yet |
 | A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `cases_that_run_already` with `advice stays` | `AChildGetsWhatStays` |
 | No memory is promised for it either. `DONTNEED` keeps a promise | `a_promise_is_for_one_mapping` | `WhatStaysIsPromisedToo` |
 
