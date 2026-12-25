@@ -1,0 +1,38 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "aarch64",
+  "program_sha256": "db2f122416ca90f3b9d257a198110459edcb9299b8888dc1b8ea44531e644eb1",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 265,
+  "stdout_sha256": "16233f6e72740d25beaf51b60c600d2f65505425d8d3df2edab90e76c434c251",
+  "stdout": "a new thread\n  has what the first one has 1\n  has all now, by its number 1\n  the first one has what it had 1\nthe first one\n  has all, by the process's number 1\n  gives the other one less 0\n    it has that 1\n  has what the first one has given it 1\n  still has all 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4843baa9c0f034a037939f87f6dee8f846611e25a876a48b5606b18e2e09ec97",
+    "noticed": [
+      64,
+      98,
+      122,
+      123,
+      124,
+      172,
+      178,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

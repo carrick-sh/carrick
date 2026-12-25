@@ -1,0 +1,42 @@
+{
+  "program": "abort",
+  "arch": "aarch64",
+  "program_sha256": "8cc4607decf60a87cca6bebdb96c6bb26d0af44fecdcf24a8ee445db8dfee1ba",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 92,
+  "stdout_sha256": "7adf1caa8fd45d950edf42eee1aa758b1f970f5f591273847ff1e7a307f0dcbe",
+  "stdout": "a second thread aborts, while the first one sleeps\n  its pipe has nobody left 0\n  its end 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9fcecb6249b3e78b4da51185aaa6a8dff96c82dd3459623b6f6a419ebfc49c2b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      131,
+      135,
+      167,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

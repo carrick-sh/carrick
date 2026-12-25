@@ -7,6 +7,7 @@
 //! - `epoll` asks how to make one, and what its list takes.
 //! - `epoll wait` asks what somebody hears, and when.
 //! - `epoll signals` asks about `epoll_pwait` and signals.
+//! - `epoll nanoseconds` asks what `epoll_pwait2` does otherwise. It takes its time from memory, and that is a `struct timespec`.
 //! - `epoll old` asks about the two calls that only x86-64 has: `epoll_create` and `epoll_wait`.
 //!
 //! ENOSPC depends on the machine, and EPOLLWAKEUP on who runs this.
@@ -18,92 +19,6 @@ mod shared_signals;
 use shared::*;
 use shared_signals::*;
 
-const EPOLL_CREATE1: u64 = if cfg!(target_arch = "x86_64") {
-    291
-} else {
-    20
-};
-const EPOLL_CTL: u64 = if cfg!(target_arch = "x86_64") {
-    233
-} else {
-    21
-};
-const EPOLL_PWAIT: u64 = if cfg!(target_arch = "x86_64") {
-    281
-} else {
-    22
-};
-const ADD: u64 = 1;
-const DEL: u64 = 2;
-const MOD: u64 = 3;
-const EPOLLIN: u32 = 1;
-const EPOLLPRI: u32 = 2;
-const EPOLLOUT: u32 = 4;
-const EPOLLRDHUP: u32 = 0x2000;
-const EPOLLEXCLUSIVE: u32 = 1 << 28;
-const EPOLLONESHOT: u32 = 1 << 30;
-const EPOLLET: u32 = 1 << 31;
-
-/// `struct epoll_event`. On x86-64 there is no gap in it.
-#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
-#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
-#[derive(Clone, Copy)]
-struct Event {
-    events: u32,
-    data: u64,
-}
-/// What the program puts there before a call.
-const OLD_EVENT: Event = Event {
-    events: 0xa5a5_a5a5,
-    data: 0xa5a5,
-};
-const AT_ONCE: u64 = 0;
-const FOR_EVER: u64 = -1i64 as u64;
-
-struct Epoll(u64);
-impl Epoll {
-    #[track_caller]
-    fn new() -> Epoll {
-        Epoll(must(call(EPOLL_CREATE1, [])))
-    }
-    fn control(&self, does: u64, descriptor: u64, events: u32, data: u64) -> i64 {
-        let event = Event { events, data };
-        call(
-            EPOLL_CTL,
-            [self.0, does, descriptor, &raw const event as u64],
-        )
-    }
-    #[track_caller]
-    fn add(&self, descriptor: u64, events: u32, data: u64) {
-        must(self.control(ADD, descriptor, events, data));
-    }
-    #[track_caller]
-    fn remove(&self, descriptor: u64) {
-        must(self.control(DEL, descriptor, 0, 0));
-    }
-    fn wait_raw(&self, events: u64, count: u64, time: u64) -> i64 {
-        call(EPOLL_PWAIT, [self.0, events, count, time])
-    }
-    /// How many there are, and then each of them. The page doesn't say in which order they come, so they are sorted by their data.
-    fn say(&self, words: &[u8], count: usize, time: u64) {
-        let mut events = [OLD_EVENT; 8];
-        let answer = self.wait_raw(events.as_mut_ptr() as u64, count as u64, time);
-        say(words, answer);
-        let (come, rest) = events.split_at_mut(answer.max(0) as usize);
-        come.sort_unstable_by_key(|event| event.data);
-        for event in come {
-            say(b"      for ", { event.data } as i64);
-            say(b"        events ", { event.events }.into());
-        }
-        if rest.iter().any(|event| { event.data } != { OLD_EVENT.data } || { event.events } != { OLD_EVENT.events }) {
-            title(b"      and there is something behind them");
-        }
-    }
-    #[track_caller]
-    fn close(self) {
-        close(self.0)
-    }
-}
 #[track_caller]
 fn close(descriptor: u64) {
     must(call(CLOSE, [descriptor]));
@@ -648,6 +563,121 @@ fn signals() {
     }
 }
 
+const SECOND: i64 = 1_000_000_000;
+fn nanoseconds() {
+    const EPOLL_PWAIT2: u64 = 441;
+    let epoll = Epoll::new();
+    let mut events = [OLD_EVENT; 2];
+    let good = events.as_mut_ptr() as u64;
+    let ask = |events: u64, count: u64, time: u64, mask: u64, len: u64| {
+        call(EPOLL_PWAIT2, [epoll.0, events, count, time, mask, len])
+    };
+    /// No address: it waits for ever.
+    const NO_TIME: u64 = 0;
+    static AT_ONCE: [i64; 2] = [0; 2];
+    let at_once = AT_ONCE.as_ptr() as u64;
+    title(b"its list is empty");
+    say(b"  no time ", ask(good, 2, at_once, 0, 0));
+    for (words, some) in [
+        (&b"  a nanosecond "[..], 1),
+        (b"  20 milliseconds ", 20_000_000),
+        (b"  1.001 seconds ", SECOND + 1_000_000),
+    ] {
+        let time = [some / SECOND, some % SECOND];
+        let begin = time_by(MONOTONIC);
+        let answer = ask(good, 2, time.as_ptr() as u64, 0, 0);
+        let end = time_by(MONOTONIC);
+        say(words, answer);
+        say(
+            b"    so much time has passed ",
+            (end - begin >= some).into(),
+        );
+    }
+    let (reader, writer) = Pipe::ends();
+    epoll.add(reader.descriptor(), EPOLLIN, 5);
+    let child = fork();
+    if child == 0 {
+        // This may be before its parent waits, or after that.
+        writer.give(1);
+        exit(0)
+    }
+    say(b"a child writes: for ever ", ask(good, 2, NO_TIME, 0, 0));
+    say(b"  for ", { events[0].data } as i64);
+    say(b"    events ", { events[0].events }.into());
+    ended(child, 0);
+    title(b"something is there");
+    say(b"  no time ", ask(good, 2, at_once, 0, 0));
+    title(b"a time that there isn't");
+    for (words, time) in [
+        (&b"  -1 second "[..], [-1, 0]),
+        (b"  the smallest number of seconds ", [i64::MIN, 0]),
+        (b"  -1 nanosecond ", [0, -1]),
+        (b"  10^9 nanoseconds ", [0, SECOND]),
+        (b"  as many as there are, less one ", [i64::MAX, SECOND - 1]),
+    ] {
+        let time = time.as_ptr() as u64;
+        say(words, ask(good, 2, time, 0, 0));
+        say(b"    and the events nowhere ", ask(NOWHERE, 2, time, 0, 0));
+        say(
+            b"    and a set nowhere ",
+            ask(good, 2, time, NOWHERE, SET_LEN),
+        );
+    }
+    title(b"a time at a wrong address");
+    for (words, time) in [
+        (&b"  nowhere "[..], NOWHERE),
+        (b"  in the kernel ", KERNELS),
+    ] {
+        say(words, ask(good, 2, time, 0, 0));
+        say(b"    and room for 0 ", ask(good, 0, time, 0, 0));
+        say(
+            b"    and a set of length 4 ",
+            ask(good, 2, time, NOWHERE, 4),
+        );
+    }
+    title(b"other mistakes");
+    say(b"  room for 0 ", ask(good, 0, at_once, 0, 0));
+    say(b"  the events nowhere ", ask(NOWHERE, 1, at_once, 0, 0));
+    say(b"  a set nowhere ", ask(good, 2, at_once, NOWHERE, SET_LEN));
+    let none = NONE_AT_ALL;
+    let mask = &raw const none as u64;
+    say(b"  a set of length 4 ", ask(good, 2, at_once, mask, 4));
+    say(b"  no set, and length 4 ", ask(good, 2, at_once, 0, 4));
+
+    read(&reader);
+    block_only(only(SIGUSR1));
+    Action::heard(0).set(SIGUSR1);
+    title(b"SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked");
+    for (words, time) in [(&b"  for ever "[..], NO_TIME), (b"  no time ", at_once)] {
+        send(SIGUSR1);
+        say(words, ask(good, 2, time, mask, SET_LEN));
+        say_heard(b"    heard ");
+        say_set(b"    blocked ", blocked());
+    }
+    block_only(NONE_AT_ALL);
+    const SA_RESTART: u64 = 0x1000_0000;
+    Action {
+        handler: nothing as *const () as u64,
+        ..Action::heard(SA_RESTART)
+    }
+    .set(SIGUSR1);
+    title(b"SIGUSR1 comes again and again, with SA_RESTART");
+    let mut long = [1_000i64, 5];
+    let a_long_time = long.as_mut_ptr() as u64;
+    for (words, time) in [
+        (&b"  for ever "[..], NO_TIME),
+        (b"  1,000 seconds ", a_long_time),
+    ] {
+        let caller = Caller::new(SIGUSR1);
+        let answer = ask(good, 2, time, 0, 0);
+        caller.enough();
+        say(words, answer);
+    }
+    let [seconds, nanoseconds] = long;
+    say(b"    there are still so many seconds ", seconds);
+    say(b"      nanoseconds ", nanoseconds);
+}
+
 fn old() {
     only_on_x86();
     const EPOLL_CREATE: u64 = 213;
@@ -714,6 +744,7 @@ fn main(start: Start) {
             sleeps();
         }
         b"signals" => signals(),
+        b"nanoseconds" => nanoseconds(),
         b"old" => old(),
         _ => no_such_part(),
     }

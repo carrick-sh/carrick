@@ -13,13 +13,13 @@ pub const ASK_LINUX: [&str; 2] = [
     "early::the_records_are_what_linux_says",
 ];
 
-/// Those of [`ASK_LINUX`] that a test program doesn't have, by what it says to `--list`.
-pub fn gone(list: &str) -> Vec<&'static str> {
+/// Those of these tests that a test program doesn't have, by what it says to `--list`.
+pub fn gone(list: &str, tests: &[&'static str]) -> Vec<&'static str> {
     let has_gone = |name: &&str| {
         let mut tests = list.lines().filter_map(|line| line.strip_suffix(": test"));
         !tests.any(|test| test == *name) && !wrong!(ATestThatAsksHasGone)
     };
-    ASK_LINUX.into_iter().filter(has_gone).collect()
+    tests.iter().copied().filter(has_gone).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +127,11 @@ mod tests {
             names.iter().map(|name| format!("{name}: test\n")).collect()
         };
         let [first, second] = ASK_LINUX;
-        assert_eq!(gone(&list(&["other", first, second])), [""; 0]);
-        assert_eq!(gone(&list(&[first, "early::renamed"])), [second], "renamed");
+        let gone = |names: &[&str]| gone(&list(names), &ASK_LINUX);
+        assert_eq!(gone(&["other", first, second]), [""; 0]);
+        assert_eq!(gone(&[first, "early::renamed"]), [second], "renamed");
         let longer = format!("{first}_too");
-        assert_eq!(gone(&list(&[&longer, second])), [first], "a longer name");
+        assert_eq!(gone(&[&longer, second]), [first], "a longer name");
     }
 
     #[test]
@@ -186,7 +187,12 @@ mod tests {
         // Whoever writes it in another way isn't understood below, so nobody may.
         let code = workflow.lines().map(str::trim);
         let odd: Vec<String> = code
-            .filter(|line| !line.starts_with('#') && line.contains("CARRICK_PART"))
+            .filter(|line| !line.starts_with('#'))
+            // The last two are for somebody who came for new records, and there such a one is no mistake: `src/ask.rs`.
+            .filter(|line| {
+                let mut ours = ["CARRICK_PART", "CARRICK_ASK", "ask-linux"].into_iter();
+                ours.any(|its| line.contains(its))
+            })
             .filter(|line| ![PART, "CARRICK_PART: elsewhere"].contains(line))
             .map(|line| format!("what is `{line}`?"))
             .collect();
@@ -286,6 +292,14 @@ jobs:
             (
                 "        part:",
                 "        exclude: [{part: 1/2}]\n        part:",
+            ),
+            (
+                "      - run:",
+                "      - env: {CARRICK_ASK: hello}\n        run:",
+            ),
+            (
+                "      - run:",
+                "      - run: scripts/ask-linux.sh --here hello\n      - run:",
             ),
             ("PART: elsewhere", "PART: \"elsewhere\""),
             ("PART: elsewhere", "PART: 1/2"),

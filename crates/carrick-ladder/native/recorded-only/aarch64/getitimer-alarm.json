@@ -1,7 +1,7 @@
 {
   "program": "getitimer",
   "arch": "aarch64",
-  "program_sha256": "ca6b11b7b08e0239bf48b39e47787b3f2ff57b74b2aa76d4d249fa49334942ec",
+  "program_sha256": "ffba5ac20413d9a35eaaf8e66c0e3b6a238636c3ab0f7aeebdaed26229ac5a1b",
   "args": [
     "alarm"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7494c3461cb5b69080dfb27595ce792ae9822cbe98ac0862ee30445f1a121d71",
+    "by_sha256": "def5c798d5d14bd2c2e5a579ccea3b83d0c132fafe8c08d201d6df65611bc6a4",
     "noticed": [
       64
     ],

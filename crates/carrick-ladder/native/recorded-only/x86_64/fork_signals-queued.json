@@ -1,0 +1,38 @@
+{
+  "program": "fork_signals",
+  "arch": "x86_64",
+  "program_sha256": "41c4c8c01dd4b3bef13189b88d68373791fe08fa2fd250c6bc3fd42e2e6a3a48",
+  "args": [
+    "queued"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 262,
+  "stdout_sha256": "17bd6d1dcf60010edcc65e98d2243ef607f5f7bda82f680f2da5da931abe77e1",
+  "stdout": "three of one real-time signal wait\n  before 1\n      40\n  for the child 0\n    it has heard 0\n  for its parent, afterwards 2\n      17\n      40\n    it has heard 3\n      40\n        with the value 1\n      40\n        with the value 2\n      40\n        with the value 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "52177bea4b1b51343d824f00e79d82fbccb2b7dbee1c6c93ddc0045e6c557e41",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      102,
+      127,
+      129
+    ],
+    "unnoticed": []
+  }
+}

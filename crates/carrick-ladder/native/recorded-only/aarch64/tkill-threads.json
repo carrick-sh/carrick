@@ -1,7 +1,7 @@
 {
   "program": "tkill",
   "arch": "aarch64",
-  "program_sha256": "bcb09662e968312be6cab6e2fe6f7a0422e1e4838a879be748cf04912dc1992c",
+  "program_sha256": "826cc1332aa4ad9d0feef65a74feeac9154e1137ad3b078eb3436e9e5a2a82a6",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0e54b79894aa271f5cca4ffa009599c32394b0e9b5662ddde1e9faf80bdb85d6",
+    "by_sha256": "7cfdabea17744e816b9b55819d1165c5751d341adbab03026633f972d9f1d76e",
     "noticed": [
       59,
       63,
