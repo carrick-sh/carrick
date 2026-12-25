@@ -954,27 +954,27 @@ impl Core {
         assert_eq!(set, 0, "{self:?}: {}", std::io::Error::last_os_error());
     }
 }
-/// The smallest steps that two CPUs have seen while they read the counter by turns: from the second one's reading to the
-/// first one's, and back.
-struct Steps([i64; 2]);
+/// The smallest steps that two CPUs saw while they read the counter by turns: from the second one's reading to the first
+/// one's, and back. If the second CPU's counter is ahead, that is in both numbers: its step is longer by it, and the first
+/// one's is shorter.
+#[derive(Debug)]
+struct Steps {
+    to_first: i64,
+    to_second: i64,
+}
 impl Steps {
     const TURNS: u64 = 20_000;
     /// The words of `take_turns` before anybody has had a turn. Both CPUs go on until there have been so many.
     fn begin(until: u64) -> [u64; 5] {
         [0, 0, i64::MAX as u64, i64::MAX as u64, until]
     }
-    fn add(&mut self, [_, _, first, second, _]: [u64; 5]) {
-        let Steps([to_first, to_second]) = self;
-        *to_first = (first as i64).min(*to_first);
-        *to_second = (second as i64).min(*to_second);
+    fn end([_, _, first, second, _]: [u64; 5]) -> Steps {
+        Steps {
+            to_first: first as i64,
+            to_second: second as i64,
+        }
     }
-    /// At its quickest, a turn takes as long in one direction as in the other. So if the second CPU's counter is ahead, its
-    /// step is longer by that, and the first one's is shorter.
-    fn second_is_ahead(&self) -> i64 {
-        let Steps([to_first, to_second]) = self;
-        (to_second - to_first) / 2
-    }
-    fn in_a_machine(&mut self, cores: [Core; 2]) {
+    fn in_a_machine(cores: [Core; 2]) -> Steps {
         let words = [0, 8, 16, 24, 32].map(|at| DATA + at);
         let mut m = Machine::new(2);
         m.cores = Some(cores);
@@ -984,9 +984,9 @@ impl Steps {
         m.while_running(at!(take_turns), |all| {
             all.wait("the CPUs' turns", || m.get(DATA) >= Steps::TURNS);
         });
-        self.add(words.map(|at| m.get(at)))
+        Steps::end(words.map(|at| m.get(at)))
     }
-    fn on_the_host(&mut self, cores: [Core; 2]) {
+    fn on_the_host(cores: [Core; 2]) -> Steps {
         let words = Steps::begin(Steps::TURNS).map(AtomicU64::new);
         // SAFETY: a function for these two arguments, and it changes no register that its caller needs.
         let turns: extern "sysv64" fn(*const AtomicU64, u64) =
@@ -1000,33 +1000,28 @@ impl Steps {
                 });
             }
         });
-        self.add(words.map(AtomicU64::into_inner))
+        Steps::end(words.map(AtomicU64::into_inner))
     }
-    /// By how many ticks the second CPU's counter is ahead, on the host and in a machine. On a busy host one direction can stay
-    /// slow for as long as two threads run. So both sides begin anew ten times, and the quickest turn counts.
-    fn both(cores: [Core; 2]) -> [i64; 2] {
-        let [mut host, mut ours] = [const { Steps([i64::MAX; 2]) }; 2];
-        for _ in 0..10 {
-            host.on_the_host(cores);
-            ours.in_a_machine(cores);
-        }
-        [host, ours].map(|steps| steps.second_is_ahead())
+    /// Nobody can take a turn in less than no time. So a step there on one side and a step back on the other make up two turns,
+    /// and what the CPUs differ by cancels out. If the sum is below 0, the two sides differ, however busy the host is.
+    fn may_differ_as(&self, other: &Steps) -> bool {
+        self.to_first + other.to_second >= 0 && self.to_second + other.to_first >= 0
     }
 }
-/// How many ticks the two sides may be apart when they are the same. TOLERANCE_WHY
-const SAME: u64 = 50;
 /// Each CPU of the host has its turns with the next one, and then two CPUs of a machine have theirs in the same place. The
 /// counters of some hosts differ a little, and no machine can hide it: 75 ticks on one of GitHub's (#5028). But a machine adds
-/// nothing. This needs a host with two CPUs that lets a thread choose one of them, and fails without.
+/// nothing. A difference that is shorter than two turns, a few hundred ticks, doesn't show here:
+/// `every_cpu_begins_at_the_same_tick` has those. This needs a host with two CPUs that lets a thread choose one of them, and
+/// fails without.
 #[test]
 fn two_cpus_differ_as_the_hosts_do() {
     let cores = Core::all();
     assert!(cores.len() > 1, "this needs two CPUs, and has {cores:?}");
     let mut wrong = String::new();
     for pair in cores.array_windows() {
-        let [host, ours] = Steps::both(*pair);
-        if ours.abs_diff(host) > SAME {
-            wrong += &format!("\non {pair:?} by {ours} ticks, and the host's by {host}");
+        let [host, ours] = [Steps::on_the_host(*pair), Steps::in_a_machine(*pair)];
+        if !ours.may_differ_as(&host) {
+            wrong += &format!("\non {pair:?}\n  the machine: {ours:?}\n  the host: {host:?}");
         }
     }
     assert!(wrong.is_empty(), "the machine's CPUs differ{wrong}");
@@ -1417,24 +1412,4 @@ fn the_vcpu_closes_before_the_vm_drops() {
         !ram_mapped.load(SeqCst),
         "GuestRam was still mapped when Bell dropped"
     );
-}
-#[test]
-#[ignore = "a probe"]
-fn probe_5028() {
-    let cores = Core::all();
-    for round in 0..5 {
-        for (i, a) in cores.iter().enumerate() {
-            for b in &cores[i + 1..] {
-                let start = Instant::now();
-                let [host, ours] = Steps::both([*a, *b]);
-                println!(
-                    "PAIR round={round} {}-{} host={host} ours={ours} adds={} ms={}",
-                    a.0,
-                    b.0,
-                    ours - host,
-                    start.elapsed().as_millis()
-                );
-            }
-        }
-    }
 }

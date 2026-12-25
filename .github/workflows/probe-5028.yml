@@ -32,18 +32,10 @@ jobs:
           bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
           busy=; for i in $(seq 16); do sh -c 'while :; do :; done' & busy="$busy $!"; done
           for i in 1 2 3 4 5 6 7 8 9 10; do sudo "$bin" two_cpus_differ 2>&1 | grep -vE '^$|^running|^note' || true; done
-          sudo "$bin" --ignored --nocapture probe_5028 | sed "s/PAIR/BUSYPAIR/"
           kill $busy
-      - name: the pairs
-        run: |
-          bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
-          sudo "$bin" --ignored --nocapture probe_5028
-          grep -m1 'model name' /proc/cpuinfo
       - name: planted
         env:
           RUSTFLAGS: --cfg carrick_planted
-          CARGO_TARGET_DIR: target/planted
         run: |
-          cargo test --locked -p carrick-kvm --test kvm --no-run
-          bin=$(ls target/planted/debug/deps/kvm-* | grep -v '\.d$')
-          for i in 1 2 3 4 5; do sudo CARRICK_PLANTED=carrick_kvm::TheOtherCpusAreAhead "$bin" two_cpus_differ 2>&1 | grep -E 'by|\.\.\.' | sed 's/^/PLANTED /' || true; done
+          cargo test --locked -p carrick-kvm --lib every_cpu
+          for m in OnlyTheFirstCpuBegins TheOtherCpusAreAhead; do CARRICK_PLANTED=carrick_kvm::$m cargo test --locked -p carrick-kvm --no-fail-fast cpu 2>&1 | grep -E 'FAILED|differ|says' | sed "s/^/PLANTED $m /" || true; done

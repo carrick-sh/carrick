@@ -445,6 +445,35 @@ fn format_fail_entry(reason: u64, HostCpu(host_cpu): HostCpu) -> String {
 mod tests {
     use super::*;
 
+    /// What KVM adds to the host's counter for this CPU.
+    fn added(cpu: &VcpuFd) -> u64 {
+        let mut offset = 0u64;
+        let attribute = kvm_device_attr {
+            group: KVM_VCPU_TSC_CTRL,
+            attr: KVM_VCPU_TSC_OFFSET.into(),
+            addr: &raw mut offset as u64,
+            flags: 0,
+        };
+        // SAFETY: KVM reads the attribute and writes the number during the call.
+        unsafe { ioctl(cpu, request::GET_DEVICE_ATTR, &raw const attribute) }.unwrap();
+        offset
+    }
+    /// KVM itself says so, to the tick. With turns nobody could tell a hundred ticks from a slow host.
+    #[test]
+    fn every_cpu_begins_at_the_same_tick() {
+        let vm = kvm_ioctls::Kvm::new().unwrap().create_vm().unwrap();
+        let began = HostTicks(1 << 40);
+        let cpus = [0, 1, 2].map(|id| {
+            let cpu = vm.create_vcpu(id).unwrap();
+            begin_counter(&cpu, CpuId(id as u32), began).unwrap();
+            added(&cpu).wrapping_add(began.0)
+        });
+        assert_eq!(
+            cpus, [0; 3],
+            "what each CPU says when the host's says {began:?}"
+        );
+    }
+
     const SEVEN: u64 = INVALID_CONTROL_FIELDS;
 
     #[test]

@@ -42,6 +42,6 @@ carrick_wire::mistakes! {
     OnlyTheFirstCpuBegins => ["carrick-kvm two_cpus_differ_as_the_hosts_do"
         says "the machine's CPUs differ"] only_on "x86_64";
     /// The counters of all other CPUs are a hundred ticks ahead. That's a few dozen nanoseconds.
-    TheOtherCpusAreAhead => ["carrick-kvm two_cpus_differ_as_the_hosts_do"
-        says "the machine's CPUs differ"] only_on "x86_64";
+    TheOtherCpusAreAhead => ["carrick-kvm cpu::tests::every_cpu_begins_at_the_same_tick"
+        says "what each CPU says"] only_on "x86_64";
 }
