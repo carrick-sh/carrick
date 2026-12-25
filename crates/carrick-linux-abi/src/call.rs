@@ -117,6 +117,7 @@ calls! {
     /// Only x86-64 has it.
     ArchPrctl,
     SetTidAddress,
+    Futex,
     SetRobustList,
     GetRobustList,
     Rseq,
@@ -217,6 +218,7 @@ pub mod x86_64 {
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
         SYS_TKILL = 200 => Tkill,
+        SYS_FUTEX = 202 => Futex,
         SYS_SCHED_GETAFFINITY = 204 => SchedGetaffinity,
         SYS_GETDENTS64 = 217 => Getdents64,
         SYS_SET_TID_ADDRESS = 218 => SetTidAddress,
@@ -299,6 +301,7 @@ pub mod aarch64 {
         SYS_EXIT_GROUP = 94 => ExitGroup,
         SYS_WAITID = 95 => Waitid,
         SYS_SET_TID_ADDRESS = 96 => SetTidAddress,
+        SYS_FUTEX = 98 => Futex,
         SYS_SET_ROBUST_LIST = 99 => SetRobustList,
         SYS_GET_ROBUST_LIST = 100 => GetRobustList,
         SYS_CLOCK_GETTIME = 113 => ClockGettime,

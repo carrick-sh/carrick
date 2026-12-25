@@ -20,8 +20,8 @@ use crate::linux::Early;
 use carrick_arch::{PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd,
-    Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitsFor, Word,
+    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber, Iovec,
+    Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -387,7 +387,7 @@ impl Text {
 impl Argument<1> for Text {
     type Read = Text;
     fn read([at]: [Arg; 1]) -> Text {
-        Text { at: at.address() }
+        at.text()
     }
 }
 /// Where a list of strings is, with a null pointer at its end: what execve(2) gives to a new program.
@@ -762,11 +762,26 @@ impl Arg {
         let (at, len) = (self.0, low_half(len.0));
         RoomForNames { at, len }
     }
+    /// Where a string is, for a call that takes one only sometimes.
+    pub(crate) fn text(self) -> Text {
+        Text { at: self.address() }
+    }
     /// Where a record is. A null pointer is a bad address like any other, but nobody knows that before the copy.
     pub fn place<T: Record>(self) -> Place<T> {
         let what = PhantomData;
         let range = self.range(size_of::<T>() as u64).ok();
         Place { range, what }
+    }
+    /// Where the number of futex(2) is. Not at a multiple of its size is EINVAL, and that comes before EFAULT, for one that isn't in the
+    /// user half. Whether anything is there, nobody has asked then.
+    pub(crate) fn futex_number(self) -> Result<Place<FutexNumber>, Errno> {
+        const LEN: u64 = size_of::<FutexNumber>() as u64;
+        if !self.0.is_multiple_of(LEN) && !wrong!(AFutexIsAnywhere) {
+            return Err(Errno::EINVAL);
+        }
+        let range = Some(self.range(LEN)?);
+        let what = PhantomData;
+        Ok(Place { range, what })
     }
     /// The same if null is how a program leaves the record out.
     pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {

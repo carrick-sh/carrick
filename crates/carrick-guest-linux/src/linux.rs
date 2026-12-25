@@ -1,13 +1,11 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
-    Brought, LinuxRegs,
+    LinuxRegs,
     about::About,
     descriptors::{Closing, OpenFile},
-    door, exec,
+    door,
     family::{Families, Member},
-    files,
-    load::{Start, Steps, first_stack, parse, place},
-    memory, paths,
+    files, launch, memory, paths,
     pipe::{self, Pipes},
     process,
     regs::Heard,
@@ -16,7 +14,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::Node;
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, LINUX, Payload, Program, Signal, Status};
+use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -80,7 +78,6 @@ impl<S: Sys> LinuxThread<S> {
         let LinuxProcess {
             linux,
             features,
-            exec,
             family: _,
             files,
             pipe,
@@ -103,7 +100,6 @@ impl<S: Sys> LinuxThread<S> {
         let process = LinuxProcess {
             linux,
             features,
-            exec: exec.clone(),
             family: process::OfProcess {
                 member: member.clone(),
             },
@@ -125,8 +121,8 @@ impl<S: Sys> LinuxThread<S> {
         linux.roles(at, process, thread)
     }
     /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
-    /// next program must not find says here what becomes of it.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+    /// next program must not find says here what becomes of it. `name` is the new one's.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
         let LinuxThread {
             process,
             family: _,
@@ -138,7 +134,6 @@ impl<S: Sys> LinuxThread<S> {
         let LinuxProcess {
             linux: _,
             features: _,
-            exec: _,
             family: process::OfProcess { member },
             // There may be very many, so `execve` closes them once a kill may come in between.
             files: _,
@@ -152,7 +147,7 @@ impl<S: Sys> LinuxThread<S> {
         // in 40,000 tries (6.12, x86-64).
         member.signals.begin_again(at);
         its_signals.begin_again(at);
-        member.about.begin_again(at)
+        member.about.begin_again(at, name)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
@@ -173,13 +168,13 @@ where
         } else {
             payload.first().features
         };
-        // The host has written the image. If it's no image, that is no program either.
-        let root = what.image.map(Node::root_of).transpose();
-        let root = root.map_err(|_| StartError::BadProgram)?;
+        // A program is a file of an image, and so is all that it can see. The host has written it. If it's no image, that is no
+        // program either.
+        let image = what.image.ok_or(StartError::BadProgram)?;
+        let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
         let process = LinuxProcess {
             linux: self,
             features,
-            exec: exec::OfProcess::new(&payload, &what.payload),
             family: process::OfProcess {
                 member: self.families.first(at)?,
             },
@@ -205,22 +200,6 @@ where
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
-}
-
-/// Puts a launch's program and its first stack into the space that the thread already has. What describes that stack is
-/// large, so it's in a frame of its own here.
-fn first_program<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    payload: &Payload<'_>,
-    program: &Program<'_>,
-) -> Result<Start, StartError>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
-    let stack = first_stack(cx, payload.told(), payload.program.path, program)?;
-    let mut strings = Brought(payload.strings());
-    let space = cx.space.share();
-    place(&space, &mut Steps::new(cx), &stack, &mut strings)
 }
 
 /// Why a call returned early.
@@ -261,8 +240,7 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let program = parse::<S>(payload.program.bytes)?;
-        let start = first_program(cx, &payload, &program)?;
+        let start = launch::begin(cx, self, &payload)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
@@ -306,7 +284,6 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
-    pub(crate) exec: exec::OfProcess<S>,
     pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,

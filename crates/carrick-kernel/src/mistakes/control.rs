@@ -19,5 +19,5 @@ carrick_wire::mistakes! {
     /// A launch fails, and the control thread waits until the host has opened its streams.
     WaitsForTheOpens => ["carrick-ladder a_failed_launch_holds_up_nobody" says "the first launch is stuck"];
     /// The kernel has room for a command of 64 KiB, and a program with a C library doesn't fit in.
-    OnlyShortCommands => ["carrick-ladder on_carrick::a_program_as_long_as_a_request" says "TooBig"];
+    OnlyShortCommands => ["carrick-ladder on_carrick::a_launch_as_long_as_a_request" says "TooBig"];
 }

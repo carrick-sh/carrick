@@ -1,0 +1,322 @@
+//! From the file that somebody wants to run to the program that runs then.
+//!
+//! That may take several files. A script's first line names the one that runs it: execve(2), "Interpreter scripts". And a program
+//! may name one that loads it, such as `ld.so`: elf(5), `PT_INTERP`. Whoever has no permission to run one of them can't run the
+//! first one either.
+//!
+//! All of this happens before the old program is gone, and nothing here changes it. It holds no lock from one file to the next.
+use crate::{
+    LinuxRegs, Start, Strings,
+    exec::Room,
+    load::{Loader, Opened, Steps, first_stack, piece, place},
+    paths::{self, Last, Path, Place, There, WalkEnd, walk},
+};
+use carrick_arch::Arch;
+use carrick_elf::{FileHeader, FileRange};
+use carrick_files::{Kind, Node};
+use carrick_linux_abi::{Errno, Program, Script, ThreadName, Told, Wanted, path_of_interpreter};
+use carrick_mem::{Array, Space, Sys};
+use carrick_wire::{StartError, must, wrong};
+use core::{ffi::CStr, iter::once};
+
+/// So many scripts can run each other, and with one more it's ELOOP. execve(2) says four, and Linux 6.12 takes five. A test of
+/// `carrick-linux-abi` asks it.
+const MOST_SCRIPTS: usize = 5;
+
+/// Why a file doesn't run.
+pub(crate) enum NotRun {
+    /// One that it needs isn't there, or may not be run, or isn't what it should be.
+    Way(WalkEnd),
+    /// The program itself is none that we can run.
+    Program(StartError),
+}
+impl<E: Into<WalkEnd>> From<E> for NotRun {
+    fn from(why: E) -> NotRun {
+        NotRun::Way(why.into())
+    }
+}
+/// What a path leads to, if it may be run.
+pub(crate) fn look_up<S: Sys>(
+    by: &mut impl Loader<S>,
+    from: Place<S>,
+    path: &Path<S>,
+) -> Result<Node<S>, WalkEnd> {
+    let found = walk(by, from, path, Last::Follow)?;
+    Ok(may_run(found.there()?)?)
+}
+/// Whatever isn't a file is EACCES: execve(2).
+fn may_run<S: Sys>(There { node, attr }: There<S>) -> Result<Node<S>, Errno> {
+    if attr.kind != Kind::File && !wrong!(AFolderIsRun) {
+        return Err(Errno::EACCES);
+    }
+    paths::may(paths::Who::Root, &attr, Wanted::RUN)?;
+    Ok(node)
+}
+/// The same for a path that comes from a file, such as a script's first line. An empty one is EACCES, because it leads to the
+/// folder where the caller is.
+///
+/// Bare: a path without a zero.
+fn interpreter_at<S: Sys>(
+    by: &mut impl Loader<S>,
+    from: &Place<S>,
+    path: &[u8],
+) -> Result<Node<S>, WalkEnd> {
+    let path = by.with(|at, _| Path::of(at, &[path]))?;
+    let path = path.ok_or(Errno::EACCES)?;
+    let mut from = from.clone();
+    if wrong!(AnInterpreterIsFromTheRoot) {
+        from.folder = from.root.clone()
+    }
+    if wrong!(AnyInterpreterWillDo) {
+        return Ok(walk(by, from, &path, Last::Follow)?.there()?.node);
+    }
+    look_up(by, from, &path)
+}
+
+/// The strings that a new program gets from whoever starts it.
+pub(crate) struct Given {
+    pub(crate) told: Told,
+    /// How long the first argument is, with its zero. 0 if there is none.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) first: usize,
+    /// How much more there may be. `None` for a launch: that is an embedder's, and only memory limits it.
+    pub(crate) room: Option<Room>,
+}
+impl Given {
+    /// Bare: a count of bytes.
+    fn takes(&mut self, len: usize) -> Result<(), Errno> {
+        match &mut self.room {
+            Some(room) if !wrong!(AScriptsStringsAreFree) => room.bytes(len),
+            Some(_) | None => Ok(()),
+        }
+    }
+}
+/// What a script puts in the place of its caller's first argument: the interpreter, the argument in its first line if there is
+/// one, and its own path. If the interpreter is a script too, what that puts there comes before all this.
+struct Front<S: Sys> {
+    /// Each with its zero. Backwards for as long as it grows.
+    ///
+    /// Bare: strings for a program's stack.
+    texts: Array<u8, S>,
+    /// Bare: a count of strings.
+    count: usize,
+}
+impl<S: Sys> Front<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    /// The first file on the way that is no script.
+    fn up_to_a_program(
+        &mut self,
+        by: &mut impl Loader<S>,
+        from: &Place<S>,
+        mut file: Node<S>,
+        path: &CStr,
+        given: &mut Given,
+    ) -> Result<(Node<S>, Opened<S>), NotRun> {
+        let mut scripts = 0usize;
+        loop {
+            let most = MOST_SCRIPTS.saturating_add(usize::from(wrong!(SixScripts)));
+            if scripts > most {
+                return Err(Errno::ELOOP.into());
+            }
+            let opened = Opened::read(by, &file)?;
+            let Some(script) = Script::read(opened.head())? else {
+                return Ok((file, opened));
+            };
+            if scripts == 0 {
+                // Without any argument there is an empty one, and that counts.
+                if let Some(room) = &mut given.room {
+                    room.gets_back(given.first.max(1))
+                }
+                self.puts(by, given, path.to_bytes())?;
+            }
+            self.runs(by, given, &script)?;
+            if wrong!(NobodyLooksBehindTheSixth) && scripts == MOST_SCRIPTS {
+                return Err(Errno::ELOOP.into());
+            }
+            file = interpreter_at(by, from, script.interpreter)?;
+            scripts = scripts.saturating_add(1);
+        }
+    }
+    /// What the program gets is this, and then what is left of the caller's strings.
+    fn replaces(&mut self, given: &mut Given) {
+        self.texts.reverse();
+        let Told { args, bytes, .. } = &mut given.told;
+        if self.count > 0 && !wrong!(AScriptKeepsItsFirstArgument) {
+            *args = args.saturating_sub(1);
+            *bytes = bytes.saturating_sub(given.first)
+        }
+        *args = args.saturating_add(self.count);
+        *bytes = bytes.saturating_add(self.texts.len())
+    }
+    /// Who runs the script, if there is one. For the planted mistake below.
+    fn first(&self) -> Option<&CStr> {
+        CStr::from_bytes_until_nul(&self.texts).ok()
+    }
+    /// What a script's first line says.
+    fn runs(
+        &mut self,
+        by: &mut impl Loader<S>,
+        given: &mut Given,
+        script: &Script<'_>,
+    ) -> Result<(), WalkEnd> {
+        if let Some(argument) = script.argument {
+            self.puts(by, given, argument)?;
+        }
+        self.puts(by, given, script.interpreter)
+    }
+    /// Before all that is there. Takes a string without its zero.
+    ///
+    /// Bare: a path, or a string for a program.
+    fn puts(
+        &mut self,
+        by: &mut impl Loader<S>,
+        given: &mut Given,
+        text: &[u8],
+    ) -> Result<(), WalkEnd> {
+        let len = text.len().saturating_add(1);
+        given.takes(len)?;
+        by.with(|at, _| self.texts.reserve(at, len))?;
+        for byte in once(&0).chain(text.iter().rev()) {
+            must(self.texts.push(*byte).ok(), "there is room for all of it")
+        }
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+}
+/// The files that run, and what they add to the arguments.
+pub(crate) struct Chain<S: Sys> {
+    /// What the thread is called that runs all this. A script has a name of its own, and not that of whoever runs it.
+    pub(crate) name: ThreadName,
+    program: Opened<S>,
+    interpreter: Option<Opened<S>>,
+    front: Front<S>,
+}
+impl<S: Sys> Chain<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    /// `file` is what `path` leads to, and `from` is where the caller is. Every other path begins there too.
+    ///
+    /// `given` changes if the file is a script: its first argument goes, and others come. They count against the same limit, and
+    /// Linux looks at that before it looks for the interpreter.
+    pub(crate) fn of(
+        by: &mut impl Loader<S>,
+        from: &Place<S>,
+        file: Node<S>,
+        path: &CStr,
+        given: &mut Given,
+    ) -> Result<Chain<S>, NotRun> {
+        let mut front = Front {
+            texts: Array::new(),
+            count: 0,
+        };
+        let (node, program) = front.up_to_a_program(by, from, file, path, given)?;
+        let interpreter = loads(by, from, &node, &program)?;
+        front.replaces(given);
+        let mut name = ThreadName::of_program(path);
+        if wrong!(AScriptIsCalledAsWhoRunsIt)
+            && let Some(first) = front.first()
+        {
+            name = ThreadName::of_program(first)
+        }
+        Ok(Chain {
+            name,
+            program,
+            interpreter,
+            front,
+        })
+    }
+    /// How many of the caller's arguments a script takes away: 1 at most.
+    ///
+    /// Bare: a count of strings.
+    pub(crate) fn takes_away(&self) -> usize {
+        usize::from(self.front.count > 0 && !wrong!(AScriptKeepsItsFirstArgument))
+    }
+    /// Puts it all into a new space. `rest` are the caller's strings, but for those that a script
+    /// [takes away](Chain::takes_away).
+    pub(crate) fn enter<'a, 'b, F: Strings<Steps<'a, 'b, S>>>(
+        &self,
+        space: &Space<S>,
+        by: &mut Steps<'a, 'b, S>,
+        told: Told,
+        path: &CStr,
+        rest: &mut F,
+    ) -> Result<Start, F::Error> {
+        let program = self.program.program()?;
+        let stack = first_stack(by.cx, told, path, &program)?;
+        let interpreter = self.interpreter.as_ref();
+        let mut strings = Both {
+            front: &self.front.texts,
+            rest,
+        };
+        let object = &self.program.object;
+        place(space, by, object, interpreter, &stack, &mut strings)
+    }
+}
+/// Another program that has to load this one, if it says so.
+fn loads<S: Sys>(
+    by: &mut impl Loader<S>,
+    from: &Place<S>,
+    node: &Node<S>,
+    file: &Opened<S>,
+) -> Result<Option<Opened<S>>, NotRun>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let Some(there) = named_by(file)? else {
+        return Ok(None);
+    };
+    let mut path = Array::new();
+    piece(by, node, there, &mut path)?;
+    let node = interpreter_at(by, from, path_of_interpreter(&path)?)?;
+    let other = Opened::read(by, &node)?;
+    if other.head().len() < size_of::<FileHeader>() {
+        return Err(Errno::EIO.into());
+    }
+    // If it wants an interpreter too, nobody looks at that.
+    let program = other.program().or(Err(Errno::ELIBBAD))?;
+    if wrong!(AnInterpreterStartsInItsCode) && !starts_in_its_code(&program) {
+        return Err(Errno::ELIBBAD.into());
+    }
+    Ok(Some(other))
+}
+/// Nobody has to care, as on Linux.
+fn starts_in_its_code(program: &Program<'_>) -> bool {
+    program.parts().any(|part| {
+        let there = part.pages.start.get()..part.pages.end();
+        part.rights.is_some_and(|rights| rights.execute) && there.contains(&program.entry.get())
+    })
+}
+/// Where a program says which one loads it.
+fn named_by<S: Sys>(file: &Opened<S>) -> Result<Option<FileRange>, NotRun>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let program = file.program().map_err(NotRun::Program)?;
+    Ok(program.interpreter()?)
+}
+/// What a script puts in front, and then what its caller has given.
+struct Both<'a, F> {
+    /// Bare: strings, each with its zero.
+    front: &'a [u8],
+    rest: &'a mut F,
+}
+impl<L, F: Strings<L>> Strings<L> for Both<'_, F> {
+    type Error = F::Error;
+    fn next(&mut self, by: &mut L, into: &mut [u8]) -> Result<usize, F::Error> {
+        if self.front.is_empty() {
+            return self.rest.next(by, into);
+        }
+        let n = into.len().min(self.front.len());
+        let (now, later) = self.front.split_at_checked(n).unwrap_or((self.front, &[]));
+        must(into.get_mut(..n), "at most all of it").copy_from_slice(now);
+        self.front = later;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,7 +2,7 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, NotCopied, Place, PlaceOrNull, Text, Undecided,
     about::{About, Stays},
     args::not_copied,
     arguments,
@@ -14,7 +14,7 @@ use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Prctl, Resource, Rlimit,
-    RobustList, Tid, UtsText, Utsname, Word,
+    RobustList, ThreadName, Tid, UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Ref, Sys, Transfer, UserRange};
 use carrick_wire::{Count, Racy, must, wrong};
@@ -65,7 +65,7 @@ arguments! {
         value: Arg,
     }
 }
-/// prctl(2), so far only for whether the process may leave a core file.
+/// prctl(2), so far only for what the thread is called, and for whether the process may leave a core file.
 ///
 /// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
 /// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
@@ -81,6 +81,16 @@ pub(crate) fn prctl<S: Sys>(
             me.about().sets_dumpable(&mut cx.at, to);
             Ok(().into())
         }
+        Prctl::SetName => {
+            let name = name_at(cx, args.value.read().text())?;
+            me.about().is_called(&mut cx.at, name);
+            Ok(().into())
+        }
+        Prctl::Name => {
+            let name = me.about().name(&mut cx.at);
+            args.value.read().place().put(cx, name)?;
+            Ok(().into())
+        }
         Prctl::Another => {
             if !wrong!(AnotherOperationIsNoGap) {
                 S::count(Count::UnknownCall)
@@ -88,6 +98,19 @@ pub(crate) fn prctl<S: Sys>(
             Err(Errno::EINVAL.into())
         }
     }
+}
+/// Linux looks at no more bytes than a name can have. So what is behind them may be a hole.
+fn name_at<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ThreadName, NotCopied> {
+    let (mut all, mut len) = ([0; ThreadName::LONGEST], 0usize);
+    while let Some(into) = all.get_mut(len..).filter(|left| !left.is_empty()) {
+        let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
+        let come = come.map_err(|why| not_copied(cx, why))?;
+        if come.contains(&0) && !wrong!(ANameGoesOnBehindItsZero) {
+            break;
+        }
+        len = len.saturating_add(come.len())
+    }
+    Ok(ThreadName::new(&all))
 }
 arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }

@@ -530,14 +530,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        // So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
+        // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
+        // `prctl` writes a name.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
         | Call::Wait4
         | Call::Waitid
         | Call::Pipe
-        | Call::Pipe2 => {
+        | Call::Pipe2
+        | Call::Prctl => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -587,10 +589,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The mask and the actions are its own, and it never asks for them.
         Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // It can only wake somebody so far, and nobody waits.
+        Call::Futex => false,
         // Nobody has written these.
         Call::Umask
         | Call::ArchPrctl
-        | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq

@@ -1,5 +1,5 @@
 //! What a program says about its memory: mmap(2), munmap(2), mprotect(2). The program `mappings` asks real Linux.
-use crate::{Cpu, FromAnyArg, FromArg, Position, call::only_here::OnlyHere};
+use crate::{Cpu, Errno, FromAnyArg, FromArg, Position, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
 use core::marker::PhantomData;
@@ -184,7 +184,7 @@ pub enum MapKind {
     Private,
     /// `MAP_SHARED`, and `MAP_SHARED_VALIDATE`, which also refuses flags that it doesn't know.
     Shared,
-    /// `MAP_DROPPABLE`, since Linux 6.11.
+    /// `MAP_DROPPABLE`, since Linux 6.11, and only for small pages without a file.
     Droppable,
 }
 /// What the address means that mmap(2) gets.
@@ -215,10 +215,9 @@ const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const GROWSDOWN: u32 = 0x100;
 const LOCKED: u32 = 0x2000;
-const SYNC: u32 = 0x8_0000;
-/// What `MAP_SHARED_VALIDATE` lets pass: [`KINDS`], what is above, the flags that mean nothing any more, and the size of a
-/// large page *(asked on Linux 6.12, one by one)*.
-const VALID: u32 = 0x7c07_f8ff;
+/// What `MAP_SHARED_VALIDATE` lets pass: [`KINDS`], what is above, the flags that mean nothing any more, and the size of
+/// a large page *(asked on Linux 6.12, x86-64, one by one)*.
+const VALID: u32 = 0x7c07_f9ff;
 const NORESERVE: u32 = 0x4000;
 const HUGETLB: u32 = 0x4_0000;
 const FIXED_NOREPLACE: u32 = 0x10_0000;
@@ -233,17 +232,21 @@ impl<C: Cpu> MapFlags<C> {
     const fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
     }
-    /// `None` is EINVAL.
-    pub fn kind(self) -> Option<MapKind> {
+    /// EINVAL if it's nothing that Linux knows. Large pages without a file are one to Linux, so they have the same kinds as a file.
+    ///
+    /// `MAP_SHARED_VALIDATE` wants a flag that nobody knows to be refused, and that is EOPNOTSUPP, for `MAP_SYNC` too: no file system
+    /// that we have can do it. Small pages without a file don't know the kind itself *(record of `mapflags`)*.
+    pub fn kind(self) -> Result<MapKind, Errno> {
+        let is_large = self.has(HUGETLB) && !wrong!(LargePagesAreNoFile);
+        let is_a_file = !self.is_anonymous() || is_large;
+        let is_unknown = self.0 & !VALID != 0 && !wrong!(ValidateTakesAnything);
         match self.0 & KINDS {
-            SHARED => Some(MapKind::Shared),
-            // It asks for flags that it doesn't know to be refused, and `MAP_ANONYMOUS` is one of those *(record)*.
-            SHARED_VALIDATE if !self.is_anonymous() || wrong!(ValidateKnowsAnonymous) => {
-                Some(MapKind::Shared)
-            }
-            PRIVATE => Some(MapKind::Private),
-            DROPPABLE => Some(MapKind::Droppable),
-            _ => None,
+            SHARED => Ok(MapKind::Shared),
+            SHARED_VALIDATE if is_a_file && is_unknown => Err(Errno::EOPNOTSUPP),
+            SHARED_VALIDATE if is_a_file || wrong!(ValidateKnowsAnonymous) => Ok(MapKind::Shared),
+            PRIVATE => Ok(MapKind::Private),
+            DROPPABLE if !is_a_file || wrong!(AFileCanBeDropped) => Ok(MapKind::Droppable),
+            _ => Err(Errno::EINVAL),
         }
     }
     pub fn place(self) -> MapPlace {
@@ -279,15 +282,13 @@ impl<C: Cpu> MapFlags<C> {
             PageSize::Large(Pages((1 << size) / PAGE))
         })
     }
-    /// Whether it asks for something that nobody has written yet: `MAP_GROWSDOWN`, or x86-64's `MAP_32BIT`. But whoever says
-    /// where a mapping goes needn't say that it has to be low.
-    pub fn is_special(self) -> bool {
-        self.has(GROWSDOWN) || self.has(C::MAP_32BIT) && self.place() == MapPlace::Hint
+    /// `MAP_GROWSDOWN`: it becomes longer, downwards, when somebody touches the page below it.
+    pub const fn grows_down(self) -> bool {
+        self.has(GROWSDOWN)
     }
-    /// The same for a file. `MAP_SYNC`, and what `MAP_SHARED_VALIDATE` doesn't know, depend on the file system.
-    pub fn is_special_for_a_file(self) -> bool {
-        let asks = self.0 & KINDS == SHARED_VALIDATE && self.0 & !VALID != 0;
-        asks && !wrong!(ValidateTakesAnything) || self.has(SYNC) || self.is_special()
+    /// x86-64's `MAP_32BIT`. But whoever says where a mapping goes needn't say that it has to be low.
+    pub fn has_to_be_low(self) -> bool {
+        self.has(C::MAP_32BIT) && self.place() == MapPlace::Hint
     }
 }
 impl<C: Cpu> OnlyHere for MapFlags<C> {}

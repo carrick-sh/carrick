@@ -6,11 +6,11 @@ use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Step},
     hosted::{
-        EXITED, MEMORY, PAGE, Slow, boot_linux, boot_with, kill, launch_as, linux_payload,
+        EXITED, MEMORY, PAGE, Slow, boot_linux, boot_with, kill, launch_linux, linux_payload,
         only_one_is_at, stop, with_a_third,
     },
 };
-use carrick_linux_abi::{Features, LINUX, PollFd, x86_64};
+use carrick_linux_abi::{Features, PollFd, x86_64};
 use carrick_wire::{End, How, News};
 
 /// A program wants 64 KiB of random bytes, and is killed before it has them. There is one CPU, so nobody even hears of
@@ -29,7 +29,7 @@ fn a_kill_ends_a_long_getrandom() {
         host.hold(within);
         host.hold(LAST);
         let program = linux_payload(Features::default(), &steps, LEN);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        launch_linux(&mut host, 1, [0; 3], &program);
         let mut slow = Slow::new(PAGE);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, within);
@@ -113,7 +113,7 @@ fn leaves_room_for_the_next(test: &str, until_enomem: Step) {
         let mut slow = Slow::new(PAGE);
         for (job, steps) in [(1, &greedy[..]), (2, modest), (3, &greedy[..]), (4, modest)] {
             let program = linux_payload(Features::default(), steps, PAGE);
-            launch_as(&mut host, LINUX, job, [0; 3], &program);
+            launch_linux(&mut host, job, [0; 3], &program);
             slow.serve(&mut host, |_, _| ());
             let news = [(job, News::Loaded), (job, EXITED)];
             assert_eq!(slow.news, news, "program {job}");
@@ -144,7 +144,7 @@ fn is_killed_in_a_long_poll(places: &[u64], never: u64) {
     let (mut host, mut slow) = (boot_linux(1), Slow::new(PAGE));
     let (&last, before) = places.split_last().expect("one at least");
     host.hold(places[0]);
-    launch_as(&mut host, LINUX, 1, [0; 3], &program);
+    launch_linux(&mut host, 1, [0; 3], &program);
     slow.serve(&mut host, |_, _| ());
     for (&here, &next) in before.iter().zip(&places[1..]) {
         only_one_is_at(&host, here);

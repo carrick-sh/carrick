@@ -5,12 +5,15 @@
 //! carrick.
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use carrick_arch::PAGE;
-use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
+use carrick_ladder::{
+    programs::{ASKS, TargetArch, committed_bytes},
+    run::parsed,
+};
 #[cfg(target_arch = "aarch64")]
 use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
-use carrick_linux_abi::{AuxKey, Program as Parsed, Signal, Status};
+use carrick_linux_abi::{AuxKey, Program, Signal, Status};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 /// What a program's standard output is, and what comes out there.
@@ -87,14 +90,8 @@ static END: LazyLock<u64> = LazyLock::new(|| {
     let (_, end) = *parts().last().expect("it has a buffer");
     end
 });
-fn program() -> Parsed<'static> {
-    use carrick_elf::Machine;
-    let machine = if X86 {
-        Machine::X86_64
-    } else {
-        Machine::AARCH64
-    };
-    Parsed::parse(&FILE, machine).expect("a program")
+fn program() -> Program<'static> {
+    parsed(&FILE)
 }
 /// Where each part of the program begins and ends, in order.
 fn parts() -> Vec<(u64, u64)> {
@@ -248,8 +245,9 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
-    use carrick_ladder::run::watched;
-    use carrick_linux::{Features, Program};
+    use carrick_ladder::run::{self, InRoot, image_of, watched};
+    use carrick_linux::{Features, Image};
+    use carrick_linux_abi::First;
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
 
@@ -263,7 +261,7 @@ mod carrick {
     });
     /// Far longer than any test takes.
     const LIMIT: HangLimit = HangLimit::secs(30);
-    const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
+    pub const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks in
     /// both files for the names of its functions, and for what the idle check says.
@@ -310,9 +308,21 @@ mod carrick {
         spec_with(Features::default(), file, case)
     }
     pub fn spec_with(features: Features, file: &[u8], case: &Case) -> LaunchSpec {
+        // A machine keeps each image that it has seen.
+        static ASKS: LazyLock<Image> = LazyLock::new(|| image(&FILE));
+        let image = if *file == **FILE {
+            ASKS.clone()
+        } else {
+            image(file)
+        };
         let text = |all: &[String]| -> Vec<CString> {
             let all = all.iter().map(|one| CString::new(one.as_str()));
             all.collect::<Result<_, _>>().expect("no zeros")
+        };
+        let first = First {
+            path: c"/asks",
+            folder: c"/",
+            features,
         };
         LaunchSpec {
             stdout: match case.out {
@@ -320,17 +330,16 @@ mod carrick {
                 Out::Bytes(_) | Out::Any(_) => ALL,
             },
             stderr: ALL,
-            ..Program {
-                // It can become itself.
-                path: c"/asks".into(),
-                file: file.to_vec(),
-                args: text(&case.args),
-                env: text(&case.env),
-                features,
-                ..Program::default()
-            }
-            .into()
+            ..run::start(image, &first, &text(&case.args), &text(&case.env))
         }
+    }
+    /// It can become itself.
+    fn image(file: &[u8]) -> Image {
+        image_of(vec![InRoot {
+            name: "asks".into(),
+            runs: true,
+            bytes: file.into(),
+        }])
     }
     pub fn run(machine: &Machine, spec: LaunchSpec) -> Result<Output, Error> {
         machine.run(spec)?.wait_with_output()
@@ -1766,16 +1775,20 @@ mod on_carrick {
     use super::{carrick::*, *};
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
     use carrick_elf::*;
-    use carrick_ladder::programs::{LINUX as PROGRAMS, TOY, WRITTEN};
+    use carrick_ladder::{
+        programs::{LINUX as PROGRAMS, TOY, WRITTEN},
+        run::{self as runs_from, image_of, loaded_by},
+    };
     use carrick_linux::{Feature, Features};
-    use carrick_linux_abi::LINUX;
     #[cfg(target_arch = "aarch64")]
     use carrick_linux_abi::aarch64::CALLS;
     #[cfg(target_arch = "x86_64")]
     use carrick_linux_abi::x86_64::CALLS;
+    use carrick_linux_abi::{First, LINUX};
     use carrick_wire::{Count, How, Writer, bytes_of};
     use std::{
         env,
+        ffi::CString,
         io::{self, Read},
         process::Command,
     };
@@ -2212,10 +2225,9 @@ mod on_carrick {
             stop(machine);
         })
     }
+    const HERE_AS_THERE: &[u8; 14] = b"here as there\n";
     /// Its file says that it begins at 0, where nothing may be. Its code finds its text from where it is itself.
-    #[test]
-    fn a_program_goes_anywhere() {
-        const SAYS: &[u8; 14] = b"here as there\n";
+    fn goes_anywhere() -> Vec<u8> {
         #[cfg(target_arch = "x86_64")]
         // lea rsi, [rip + 29]; mov edi, 1; mov edx, 14; mov eax, 1; syscall; mov edi, 7; mov eax, 231; syscall
         const CODE: &[u8] = b"\x48\x8d\x35\x1d\x00\x00\x00\xbf\x01\x00\x00\x00\xba\x0e\x00\x00\x00\
@@ -2224,7 +2236,7 @@ mod on_carrick {
         // adr x1, .+32; mov x0, 1; mov x2, 14; mov x8, 64; svc 0; mov x0, 7; mov x8, 94; svc 0
         const CODE: &[u8] = b"\x01\x01\x00\x10\x20\x00\x80\xd2\xc2\x01\x80\xd2\x08\x08\x80\xd2\
             \x01\x00\x00\xd4\xe0\x00\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4";
-        let code = [CODE, SAYS].concat();
+        let code = [CODE, HERE_AS_THERE].concat();
         let front = size_of::<FileHeader>() + size_of::<Segment>();
         let len = (front + code.len()) as u64;
         let header = FileHeader {
@@ -2242,6 +2254,11 @@ mod on_carrick {
         to.put(&header).expect("room");
         to.put(&whole).expect("room");
         file.extend(code);
+        file
+    }
+    #[test]
+    fn a_program_goes_anywhere() {
+        let file = goes_anywhere();
         alone(move || {
             let machine = machine();
             let case = Case {
@@ -2250,7 +2267,58 @@ mod on_carrick {
             };
             let got = run(&machine, spec(&file, &case)).expect("it runs");
             assert_eq!((got.end.how, got.end.code), (How::Exited, 7));
-            assert_eq!(got.stdout.bytes, SAYS);
+            assert_eq!(got.stdout.bytes, HERE_AS_THERE);
+            stop(machine);
+        })
+    }
+    /// A script that is found by its name alone, and a program that another one loads: one that has its own place, and one that
+    /// goes anywhere. `carrick-linux-abi/tests/stack.rs` asks real Linux what each of them is told.
+    #[test]
+    fn a_file_of_an_image_runs_another_one() {
+        let files = [
+            ("real", FILE.to_vec()),
+            ("anywhere", goes_anywhere()),
+            ("bin/script", b"#! /real args\n".to_vec()),
+            ("bin/wants_real", loaded_by(c"/real")),
+            ("bin/wants_another", loaded_by(c"/anywhere")),
+        ];
+        let image = image_of(
+            files
+                .map(|(name, bytes)| runs_from::runs(name, bytes))
+                .into(),
+        );
+        alone(move || {
+            let machine = machine();
+            for (path, args, says) in [
+                (
+                    c"script",
+                    &[c"zero", c"one"][..],
+                    // Then it ends, because it doesn't know what a `/bin/script` is.
+                    &b"/real\nargs\n/bin/script\none\n"[..],
+                ),
+                (
+                    c"/bin/wants_real",
+                    // It becomes itself first, and that is an `execve`.
+                    &[c"zero", c"again", c"args", c"named:1f"],
+                    b"again\nargs\nnamed:1f\n/bin/wants_real\n",
+                ),
+                (c"/bin/wants_another", &[c"zero"], HERE_AS_THERE),
+            ] {
+                let first = First {
+                    path,
+                    folder: c"/",
+                    features: Features::default(),
+                };
+                let args: Vec<_> = args.iter().map(|one| CString::from(*one)).collect();
+                let env = [c"PATH=/nowhere:/bin".to_owned()];
+                let spec = LaunchSpec {
+                    stdout: ALL,
+                    ..runs_from::start(image.clone(), &first, &args, &env)
+                };
+                let got = run(&machine, spec).expect("it runs");
+                let said = String::from_utf8_lossy(&got.stdout.bytes);
+                assert_eq!(said, String::from_utf8_lossy(says), "{path:?}");
+            }
             stop(machine);
         })
     }
@@ -2324,20 +2392,22 @@ mod on_carrick {
     fn a_hole_costs_no_random_byte() {
         check(vec![Case::into_nothing(&random_holes(ODD))]);
     }
-    /// The longest that the kernel takes, and one byte more. A program doesn't mind what is behind its last part.
+    /// The most that the kernel takes, and one byte more.
     #[test]
-    fn a_program_as_long_as_a_request() {
-        let mut long = FILE.clone();
-        let short = spec(&long, &random_and_others()).payload.len();
+    fn a_launch_as_long_as_a_request() {
+        let mut case = Case {
+            env: vec!["LONG=".into()],
+            ..random_and_others()
+        };
+        let short = spec(&FILE, &case).payload.len();
         let most = carrick_wire::MOST_BYTES as usize - size_of::<carrick_wire::Command>();
-        long.resize(long.len() + most - short, 0);
+        case.env[0].push_str(&"x".repeat(most - short));
         alone(move || {
             let machine = machine();
-            let run = |file: &[u8]| run(&machine, spec(file, &random_and_others()));
-            let got = run(&long).expect("it runs");
+            let got = run(&machine, spec(&FILE, &case)).expect("it runs");
             are_random("carrick", &got.stdout.bytes);
-            long.push(0);
-            match run(&long) {
+            case.env[0].push('x');
+            match run(&machine, spec(&FILE, &case)) {
                 Err(Error::TooBig { most: says }) => assert_eq!(says, most),
                 other => panic!("a byte too many: {other:?}"),
             }

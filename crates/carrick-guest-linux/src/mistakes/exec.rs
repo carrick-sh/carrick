@@ -1,8 +1,5 @@
 //! What can go wrong in `exec.rs`, and who notices.
 carrick_wire::mistakes! {
-    /// The first program can run the files that came with it, and its children can't.
-    AChildFindsNoFiles => ["carrick-ladder a_child_becomes_another_program"
-        says "child: execve is -2"];
     /// Whoever asks for a file that isn't there hears of its bad list first.
     ListsBeforeTheFile => ["carrick-ladder what_an_exec_refuses" says "no file, and a bad list: -14"];
     /// The arguments are looked at before the environment, so of two bad strings the wrong one is found.
@@ -18,6 +15,8 @@ carrick_wire::mistakes! {
     ASmallStackHoldsAll => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
     /// A program is killed when the next one is all there but for its first step. That one's memory never comes back.
     AKilledExecKeepsItsNewSpace => ["carrick-ladder a_kill_ends_an_exec_anywhere" says "frames, pieces and stacks"];
+    /// The thread is called as its new program before that one is there. If there never is one, the old program has the name.
+    ANameComesTooEarly => ["carrick-guest-linux chain::tests::a_new_program_has_a_name_of_its_own" says "what /renamed is called"];
     /// The process is never told that its new program may have more threads.
     AnExecNeverReopens => ["carrick-ladder a_program_becomes_another_one" says "LEAVE: nobody reopened a process"];
     /// Descriptors with close-on-exec are closed before the new program is there. Then there is none, and they are gone.

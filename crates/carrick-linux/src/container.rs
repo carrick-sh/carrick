@@ -1,7 +1,7 @@
 //! What to run in an image.
-use crate::{Image, payload};
+use crate::Image;
 use carrick::LaunchSpec;
-use carrick_linux_abi::{Features, First, LINUX};
+use carrick_linux_abi::{Features, First, LINUX, Payload};
 use carrick_wire::wrong;
 use std::ffi::{CStr, CString};
 
@@ -18,9 +18,10 @@ use std::ffi::{CStr, CString};
 /// # }
 /// ```
 ///
-/// **It doesn't start yet.** The kernel gets the image and the command, but it can't read a program from an image yet. So the
-/// launch fails with [`StartError::BadProgram`](carrick::StartError::BadProgram). [`Program`](crate::Program) starts one that
-/// comes with the launch.
+/// The program is an ELF file for this CPU, or a script whose first line names one. Whatever it needs to run, such as `ld.so`,
+/// is in the image too. If its name has no slash, it's looked for in each folder of `PATH`, as Docker does it. If it isn't
+/// there, or there is no such folder to begin in, the launch ends with
+/// [`StartError::NotFound`](carrick::StartError::NotFound).
 #[derive(Clone, Debug)]
 pub struct Container {
     /// All that the program can see of files.
@@ -63,7 +64,7 @@ const PATH: &CStr = c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 
 impl From<Container> for LaunchSpec {
     fn from(what: Container) -> LaunchSpec {
-        // A launch without a command is no payload, so the kernel refuses it.
+        // Without a command there is no path, and the kernel refuses that.
         let path = what.args.first().map_or(c"", |arg| arg.as_c_str());
         let first = First {
             path,
@@ -75,7 +76,7 @@ impl From<Container> for LaunchSpec {
         } else {
             &what.args
         };
-        let payload = payload(&first, args, &what.env, &[]);
+        let payload = payload(&first, args, &what.env);
         LaunchSpec {
             image: (!wrong!(TheImageStaysAtHome)).then(|| what.image.shared()),
             ..LaunchSpec::new(LINUX, payload.unwrap_or_default())
@@ -83,11 +84,21 @@ impl From<Container> for LaunchSpec {
     }
 }
 
+/// `None` if there are 2³² arguments or more, or as many strings in the environment. What the kernel gets then is
+/// no payload, so it refuses that.
+fn payload(first: &First<'_>, args: &[CString], env: &[CString]) -> Option<Vec<u8>> {
+    let args: Vec<&CStr> = args.iter().map(CString::as_c_str).collect();
+    let env: Vec<&CStr> = env.iter().map(CString::as_c_str).collect();
+    let mut payload = vec![0; Payload::len(first, &args, &env)?];
+    Payload::write(first, &args, &env, &mut payload)?;
+    Some(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Packer;
-    use carrick_linux_abi::{Feature, Payload};
+    use crate::{Packer, without};
+    use carrick_linux_abi::Feature;
     use std::sync::Arc;
 
     fn empty() -> Image {
@@ -105,6 +116,21 @@ mod tests {
         assert!(Arc::ptr_eq(&file, &image.shared()));
         assert_eq!(launch.personality, LINUX);
     }
+    /// What the kernel gets, it can read, and it's what the container asked for.
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_launch_takes_its_features_along() {
+        for off in [&[][..], &["rseq"], &["internet", "sockets"]] {
+            let one = Container {
+                features: without(off).expect("a good set"),
+                ..Container::new(empty()).command(["/it"])
+            };
+            let features = one.features;
+            let launch = LaunchSpec::from(one);
+            let payload = Payload::read(&launch.payload).expect("a payload");
+            assert_eq!(payload.first().features, features, "without {off:?}");
+        }
+    }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]
     fn a_container_says_what_to_run() {
@@ -121,14 +147,15 @@ mod tests {
             features: off,
         };
         let (args, env) = ([c"echo", c"hello", c"you"], [c"A=1", c"B=2"]);
-        let mut wanted = vec![0; Payload::len(&first, &args, &env, &[]).expect("it's short")];
-        Payload::write(&first, &args, &env, &[], &mut wanted).expect("room");
+        let mut wanted = vec![0; Payload::len(&first, &args, &env).expect("it's short")];
+        Payload::write(&first, &args, &env, &mut wanted).expect("room");
         let launch = LaunchSpec::from(one);
         assert_eq!(launch.payload, wanted, "what the kernel gets to run");
-        // Nobody can start either of them, the first only until the kernel reads programs from an image.
-        assert!(Payload::read(&launch.payload).is_none());
+        assert!(Payload::read(&launch.payload).is_some());
+        // Without a command nothing can start.
         let none = LaunchSpec::from(Container::new(empty()));
-        assert!(Payload::read(&none.payload).is_none());
+        let none = Payload::read(&none.payload).expect("a payload");
+        assert_eq!((none.first().path, none.args().count()), (c"", 0));
     }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]

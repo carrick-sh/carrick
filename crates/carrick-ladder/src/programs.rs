@@ -40,6 +40,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Getrandom,
     Call::ArchPrctl,
     Call::Prctl,
+    Call::Futex,
     Call::RtSigaction,
     Call::RtSigprocmask,
     Call::RtSigpending,
@@ -340,6 +341,7 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("dumpable"),
     linux("getppid"),
+    linux("futex_wake"),
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
@@ -426,7 +428,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
 }
 
 /// Who runs a program. What it does is the same, but for a few that ask who they are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Form {
     /// Its container starts with it, so it is process 1.
     First,
@@ -922,6 +924,7 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("dumpable")
     },
     Case::plain("getppid"),
+    Case::plain("futex_wake"),
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),

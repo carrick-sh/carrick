@@ -1,11 +1,11 @@
 //! What a program can ask about any process in its container: its limits, and where its robust list is. It can change the limits too.
-//! Beside them is what a process says only about itself: whether it may leave a core file.
+//! Beside them is what a process says only about itself: whether it may leave a core file, and what it's called.
 //!
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
-use carrick_linux_abi::{Dumpable, Errno, Limit, Limits, Resource, Rlimit, Uid, Word};
+use carrick_linux_abi::{Dumpable, Errno, Limit, Limits, Resource, Rlimit, ThreadName, Uid, Word};
 use carrick_mem::{Pooled, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
 
@@ -18,9 +18,12 @@ struct All {
     /// Where the list of the locks begins that its thread still has when it ends, as that says itself. Nobody looks there yet: that
     /// comes with the futexes in slice 4. Until then a process has one thread, so what is a thread's is in here once.
     robust_list: Word,
+    /// What its thread is called. So far only that itself can ask: `/proc` comes later.
+    name: ThreadName,
 }
 impl Law for All {
-    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number.
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, and [`ThreadName`] is
+    /// always a good name.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for About<S> {
@@ -33,26 +36,32 @@ pub(crate) enum Stays {
     Unwritten,
 }
 impl<S: Sys> About<S> {
-    fn new(limits: Limits, dumpable: Dumpable) -> Self {
+    fn new(limits: Limits, dumpable: Dumpable, name: ThreadName) -> Self {
         let all = All {
             limits,
             dumpable,
             robust_list: Word::ZERO,
+            name,
         };
         About {
             all: Locked::new(all),
         }
     }
-    /// For the first process of a container.
+    /// For the first process of a container. It gets its name with its program.
     pub(crate) fn first() -> Self {
-        About::new(Limits::new(first_limit), Dumpable::Yes)
+        let name = ThreadName::new(&[]);
+        About::new(Limits::new(first_limit), Dumpable::Yes, name)
     }
-    /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too. But
-    /// it has no robust list, whatever its parent has. No man page says so either.
+    /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too. So it
+    /// has the name of whoever has forked. But it has no robust list, whatever its parent has. No man page says so either.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
         let (mut limits, mut dumpable, list) = self
             .all
             .with(at, |all, _| (all.limits, all.dumpable, all.robust_list));
+        let mut name = self.name(at);
+        if wrong!(AChildHasNoName) {
+            name = ThreadName::new(&[])
+        }
         if wrong!(AChildHasTheFirstLimits) {
             limits = Limits::new(first_limit)
         }
@@ -62,7 +71,7 @@ impl<S: Sys> About<S> {
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let child = About::new(limits, dumpable);
+        let child = About::new(limits, dumpable, name);
         if wrong!(AChildHasItsParentsRobustList) {
             child.sets_robust_list(at, list)
         }
@@ -132,9 +141,15 @@ impl<S: Sys> About<S> {
     pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
-    /// For the next program. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on Linux if it has
-    /// rights that the old one hadn't, and here no program has any of its own.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
+        self.all.with(at, |all, _| all.name = name)
+    }
+    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
+        self.all.with(at, |all, _| all.name)
+    }
+    /// For the next program, which has this name. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so
+    /// on Linux if it has rights that the old one hadn't, and here no program has any of its own.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
         // Both at once: nobody else may see the old list because the new program lets everybody look.
         self.all.with(at, |all, _| {
             if !wrong!(ANewProgramLeavesNoCore) {
@@ -142,6 +157,9 @@ impl<S: Sys> About<S> {
             }
             if !wrong!(ARobustListStays) {
                 all.robust_list = Word::ZERO
+            }
+            if !wrong!(ANewProgramKeepsTheOldName) {
+                all.name = name
             }
         })
     }

@@ -2,12 +2,15 @@
 mod about;
 mod args;
 mod attributes;
+mod chain;
 mod descriptors;
 mod door;
 mod exec;
 mod family;
 mod files;
 mod folders;
+mod futex;
+mod launch;
 mod linux;
 mod load;
 mod memory;
@@ -24,12 +27,15 @@ carrick_wire::mistakes_of!(
     about,
     args,
     attributes,
+    chain,
     descriptors,
     door,
     exec,
     family,
     files,
     folders,
+    futex,
+    launch,
     linux,
     load,
     memory,
