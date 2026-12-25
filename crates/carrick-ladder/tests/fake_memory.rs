@@ -1547,8 +1547,16 @@ fn a_kill_ends_a_read_within_a_turn() {
 struct WaitsForAChange {
     in_the_middle: Meeting,
     until_somebody_came: Meeting,
+    until_the_second_is_over: Meeting,
     /// Whoever comes once the writer sleeps, and can kill it.
     comes: Killer,
+}
+/// What the third CPU does once the writer waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comes {
+    ToKill,
+    /// It makes a change of its own, for which it stands in line behind the writer.
+    Second,
 }
 /// In which page the writer writes, and what.
 const WRITES: (u64, u8) = (1, 2);
@@ -1557,17 +1565,22 @@ impl WaitsForAChange {
         WaitsForAChange {
             in_the_middle: Meeting::new("a write comes in the middle of a change"),
             until_somebody_came: Meeting::new("something else has come before the change is over"),
+            until_the_second_is_over: Meeting::new(
+                "a second change is over before the writer goes on",
+            ),
             comes: Killer::new("somebody comes while a write waits for a change"),
         }
     }
     /// All of that, on two CPUs. `change` calls what it gets twice: first it goes on when the writer sleeps, and then when somebody has
     /// come. The third CPU does `meanwhile` once the writer waits for all of the change, and calls what that gets when it has come.
     ///
-    /// The writer sleeps `sleeps` times: once for the change, and once before that if this has the list when it stops first. Says to the
-    /// writer what became of its write.
+    /// The writer sleeps `sleeps` times: once for the change, and once before that if this has the list when it stops first. If a
+    /// second change stands in line behind it, it stops as soon as it lets that one go on, until that is over. So whatever it still has
+    /// to do then comes too late, and never by luck in time. Says to the writer what became of its write.
     fn with(
         &'static self,
         cx: &mut Cx,
+        who: Comes,
         sleeps: u32,
         before: impl FnOnce(&mut Cx, &Space),
         change: impl FnOnce(&mut Cx, &Space, &mut dyn FnMut()),
@@ -1593,6 +1606,9 @@ impl WaitsForAChange {
             1 => {
                 let mut middle = self.in_the_middle.comes(1);
                 let writer = self.comes.victim(1);
+                let second = &self.until_the_second_is_over;
+                let mut second = (who == Comes::Second).then(|| second.stays(1));
+                let waits = Cell::new(false);
                 writer.new_thread(cx);
                 cx.meet();
                 middle.wait();
@@ -1604,13 +1620,25 @@ impl WaitsForAChange {
                     }
                     let is_last = slept == sleeps;
                     if is_last {
+                        waits.set(true);
                         writer.stays.borrow_mut().stay()
                     }
                     is_last
                 };
-                let done = OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
-                    let at = range_of(pages(WRITES.0, 1).start.get(), 1).expect("a page");
-                    Transfer::new(&space, at).put_bytes(&mut cx.at, &cx.me, &[WRITES.1])
+                // Before that, it's the first change that it lets go on.
+                let lets_go = || {
+                    if waits.get()
+                        && let Some(second) = &mut second
+                    {
+                        second.stay()
+                    }
+                    waits.get()
+                };
+                let done = OneEach::during_if(Place::LetsGo, lets_go, || {
+                    OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
+                        let at = range_of(pages(WRITES.0, 1).start.get(), 1).expect("a page");
+                        Transfer::new(&space, at).put_bytes(&mut cx.at, &cx.me, &[WRITES.1])
+                    })
                 });
                 writer.new_thread(cx);
                 Some(done)
@@ -1625,6 +1653,11 @@ impl WaitsForAChange {
                     change.wait();
                     change.come()
                 });
+                if who == Comes::Second {
+                    let mut writer = self.until_the_second_is_over.comes(1);
+                    writer.wait();
+                    writer.come()
+                }
                 None
             }
         };
@@ -1636,6 +1669,7 @@ impl WaitsForAChange {
     fn with_a_right(
         &'static self,
         cx: &mut Cx,
+        who: Comes,
         meanwhile: impl FnOnce(&mut Cx, &Space, &mut dyn FnMut()),
     ) -> Option<Result<(), AccessError>> {
         let before = |cx: &mut Cx, space: &Space| {
@@ -1655,12 +1689,13 @@ impl WaitsForAChange {
             });
             done.expect("it's mapped")
         };
-        self.with(cx, 2, before, change, meanwhile)
+        self.with(cx, who, 2, before, change, meanwhile)
     }
     /// The change is a fork, in many pieces. The writer's page needs a new entry, which would change what the child gets.
     fn with_a_fork(
         &'static self,
         cx: &mut Cx,
+        who: Comes,
         meanwhile: impl FnOnce(&mut Cx, &Space, &mut dyn FnMut()),
     ) -> Option<Result<(), AccessError>> {
         const BLOCKS: u64 = 70;
@@ -1683,7 +1718,7 @@ impl WaitsForAChange {
                 "a write waited for a fork, and its child sees it"
             )
         };
-        self.with(cx, 1, before, change, meanwhile)
+        self.with(cx, who, 1, before, change, meanwhile)
     }
     /// What the third CPU does to kill the writer. That goes at once, and doesn't wait for the rest of the change.
     fn kills(&'static self) -> impl FnOnce(&mut Cx, &Space, &mut dyn FnMut()) {
@@ -1704,7 +1739,7 @@ fn a_kill_ends_the_wait_for_a_new_right() {
     static WAITS: WaitsForAChange = WaitsForAChange::new();
     alone("a_kill_ends_the_wait_for_a_new_right", || {
         on(3, 16 << 20, 0, |cx| {
-            let done = WAITS.with_a_right(cx, WAITS.kills());
+            let done = WAITS.with_a_right(cx, Comes::ToKill, WAITS.kills());
             assert!(
                 matches!(done, None | Some(Err(AccessError::Killed(_)))),
                 "a write waited for all of a change, and had been killed: {done:?}"
@@ -1717,7 +1752,7 @@ fn a_kill_ends_the_wait_for_a_fork() {
     static WAITS: WaitsForAChange = WaitsForAChange::new();
     alone("a_kill_ends_the_wait_for_a_fork", || {
         on(3, 16 << 20, 0, |cx| {
-            let done = WAITS.with_a_fork(cx, WAITS.kills());
+            let done = WAITS.with_a_fork(cx, Comes::ToKill, WAITS.kills());
             assert!(
                 matches!(done, None | Some(Err(AccessError::Killed(_)))),
                 "a write waited for all of a fork, and had been killed: {done:?}"
@@ -1732,7 +1767,7 @@ fn whoever_waits_for_a_right_is_next() {
     static WAITS: WaitsForAChange = WaitsForAChange::new();
     alone("whoever_waits_for_a_right_is_next", || {
         on(3, 16 << 20, 0, |cx| {
-            let done = WAITS.with_a_right(cx, |cx, space, has_come| {
+            let done = WAITS.with_a_right(cx, Comes::Second, |cx, space, has_come| {
                 let change = || protect(cx, space, two_pieces(), Some(READ));
                 let done = OneEach::during(Place::FallsAsleep, has_come, change);
                 done.expect("it's mapped")
@@ -1750,7 +1785,7 @@ fn whoever_waits_for_a_fork_is_next() {
     static WAITS: WaitsForAChange = WaitsForAChange::new();
     alone("whoever_waits_for_a_fork_is_next", || {
         on(3, 16 << 20, 0, |cx| {
-            let done = WAITS.with_a_fork(cx, |cx, space, has_come| {
+            let done = WAITS.with_a_fork(cx, Comes::Second, |cx, space, has_come| {
                 let fork = || shared_tests::fork(cx, space);
                 let child = OneEach::during(Place::FallsAsleep, has_come, fork);
                 assert_eq!(

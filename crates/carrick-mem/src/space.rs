@@ -1604,6 +1604,13 @@ impl<S: Sys> Space<S> {
         if let Some(done) = self.touch(at, me, va, access, &mut has, &f)? {
             return Ok(done);
         }
+        #[cfg(carrick_planted)]
+        while wrong!(AWaitForAChangeIsNoTurn) {
+            self.change(at, me, |_, _| Ok::<_, Killed>(()))?;
+            if let Some(done) = self.touch(at, me, va, access, &mut has, &f)? {
+                return Ok(done);
+            }
+        }
         if wrong!(AWaitForAChangeIsTwo) {
             self.change(at, me, |_, _| Ok::<_, Killed>(()))?
         }

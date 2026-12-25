@@ -162,6 +162,10 @@ carrick_wire::mistakes! {
     AWaitForAChangeIsTwo => [
         "carrick-ladder whoever_waits_for_a_right_is_next" says "a second change came before the write",
         "carrick-ladder whoever_waits_for_a_fork_is_next" says "a second fork came before the write"];
+    /// The same, but it doesn't get in line for that look. If the next one takes a while to begin, the look comes first, by luck.
+    AWaitForAChangeIsNoTurn => [
+        "carrick-ladder whoever_waits_for_a_right_is_next" says "a second change came before the write",
+        "carrick-ladder whoever_waits_for_a_fork_is_next" says "a second fork came before the write"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "PAGE: a new mapping has old pages"];
     /// A block stays when its last mapping has gone, and so does its page table.
