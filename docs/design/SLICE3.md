@@ -1230,7 +1230,7 @@ pub const HANDLERS_RUN: bool = false;
 | **17** | `mremap` moves a page that another CPU still has in its TLB (from slice 4 on) | Old entries out, flush, new entries in, with the list held alone | `AMoveForgetsTheFlush`, on the fake CPU |
 | **18** | A kill, and a long `execve` | F5's `step` hears it between pieces. The new space goes, and the old one was never changed | `an_exec_is_killed_in_the_middle` |
 | **19** | A `Close` from one CPU reaches the host before the `Recv` in another CPU's outbox | The `Close` says how many requests went out before it. The host has seen one fewer, and keeps the `Close`, without blocking that CPU's thread, until the `Recv` has come | `a_close_comes_before_the_recv_that_it_counts` for the kernel, `a_close_waits_for_a_recv_that_is_still_to_come` for the host |
-| **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | the same, in both orders |
+| **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | `either_cpu_hears_last_of_an_input` |
 | **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_it_is_open` |
 | **22** | A child of glibc's `fork` starts on another CPU while its parent is still in `clone` | The place and the alert are there before the family's lock opens, and the child runs only after that | `the_child_knows_its_number_first` |
 

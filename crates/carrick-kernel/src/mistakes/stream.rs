@@ -141,6 +141,10 @@ carrick_wire::mistakes! {
         says "is over, and an `Open` of it isn't answered"];
     /// Nobody closes an input before the host has brought bytes, which may be never.
     ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
+    /// Once a CPU has heard that a stream is closed, the kernel expects nothing more about it. But another CPU may still have the answer
+    /// to a `Recv`.
+    NothingComesAfterTheClose => ["carrick-ladder either_cpu_hears_last_of_an_input"
+        says "SLOT: an answer came after that of the `Close`"];
     /// `poll` finds nothing in an input, and nobody asks the host for some. So it never finds anything.
     ALookAsksForNothing => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
 }

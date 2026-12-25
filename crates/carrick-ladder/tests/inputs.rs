@@ -9,7 +9,7 @@ use carrick_ladder::{
     },
     toy::{COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
-use carrick_wire::{Cursor, HostError, News, Request, bytes_of};
+use carrick_wire::{Count, Cursor, HostError, News, Request, bytes_of};
 use std::iter;
 
 /// The toy's second page, and where that ends.
@@ -39,6 +39,12 @@ fn launch_both(host: &mut Host, slow: &mut Slow, job: u32, program: &[u8]) {
     launch(host, job, [1, 2, 0], program);
     let recv = slow.keep_the_recv(host);
     host.brings(recv, b"1")
+}
+/// So many requests are out whose answers no CPU has seen, but for the question for a command.
+fn unheard(host: &Host) -> u64 {
+    let counts = host.counts();
+    let [sent, seen] = [Count::Request, Count::Reply].map(|count| counts[count as usize]);
+    sent - seen - 1
 }
 fn is_recv(_: &Slow, request: &Request) -> bool {
     matches!(request, Request::Recv { .. })
@@ -239,6 +245,69 @@ fn a_close_comes_before_the_recv_that_it_counts() {
         assert_eq!((late, host.early_closes()), (1, 0));
         assert_eq!(slow.closed.concat(), b"1", "a dead program got bytes");
         assert_eq!(slow.news, [LOADED, (1, EXITED)]);
+        stop(host)
+    })
+}
+/// The answers to a `Recv` and to the `Close` behind it go to two CPUs, and either may hear first. The job is over with the second
+/// one, which can't come before the `Recv` has its answer. Whoever hears last gives back what the two have in common: the ring, the
+/// stream's number and its slots. The next job may get them, and at the end the kernel misses none.
+#[test]
+fn either_cpu_hears_last_of_an_input() {
+    alone("either_cpu_hears_last_of_an_input", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(ROOM));
+        let program = beside(
+            &[
+                Step::Load(WAIT),
+                Step::Call([KILL, 0, 0]),
+                Step::Load(THERE),
+                LEAVE,
+            ],
+            &[Step::Load(HERE), copy(BUFFER, 100), LEAVE],
+        );
+        for (job, close_first) in (1..).zip([true, false, true]) {
+            for at in [WAIT, THERE, HERE] {
+                host.hold(at)
+            }
+            slow.news.clear();
+            launch_both(&mut host, &mut slow, job, &program);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 2, "each has a CPU of its own");
+            host.let_go(HERE);
+            let recv = slow.keep_the_recv(&mut host);
+            // The reader goes, and the other one still has the input. So that one's CPU closes it.
+            host.let_go(WAIT);
+            slow.serve(&mut host, |_, _| ());
+            let ends = only_one_is_at(&host, THERE);
+            host.let_go(THERE);
+            let Request::Recv { stream: input, .. } = recv.request else {
+                panic!("{recv:?}")
+            };
+            let is_close = |_: &Slow, request: &Request| matches!(request, Request::Close { stream, .. } if *stream == input);
+            let closes = slow.keep(&mut host, is_close);
+            let [close] = <[Asked; 1]>::try_from(closes).expect("it closes its input");
+            assert_eq!(close.cpu, ends);
+            assert_ne!(close.cpu, recv.cpu, "one CPU hears both");
+            // The host answers the `Recv` first, as it has to.
+            let late = host.answer_ahead(recv, refused(HostError::Closed));
+            let late = late.expect("its CPU sleeps");
+            let news = [(job, News::Loaded), (job, EXITED)];
+            if close_first {
+                host.answer(close, DONE);
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news, news);
+                assert_eq!(unheard(&host), 1, "the `Recv` has been heard of too");
+                host.interrupts(late)
+            } else {
+                host.interrupts(late);
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news, news[..1], "it says too early that it's over");
+                assert_eq!(unheard(&host), 1, "nobody has heard of the `Recv`");
+                host.answer(close, DONE)
+            }
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(unheard(&host), 0);
+            assert_eq!(slow.news, news)
+        }
         stop(host)
     })
 }

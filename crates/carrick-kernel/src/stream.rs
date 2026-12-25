@@ -770,7 +770,12 @@ impl<S: Sys> Flow<S> {
             self.give_up(HostEnd::Gone(why), why)
         }
     }
+    /// This may come after the answer to the stream's `Close`, if another CPU has heard of that one.
     fn received(&mut self, slot: OwnedSlot, reply: Reply) {
+        if wrong!(NothingComesAfterTheClose) {
+            let is_closed = self.over && self.control.is_some();
+            check(!is_closed, "SLOT: an answer came after that of the `Close`")
+        }
         self.receive = Some(slot);
         self.incoming_mut().inbox.hear(reply)
     }

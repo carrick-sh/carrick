@@ -34,6 +34,10 @@ pub struct Asked {
     slot: SlotId,
     pub request: Request,
 }
+/// An interrupt on its way to this CPU, which has an answer.
+#[must_use = "the CPU may sleep, and hears of its answer only with this"]
+#[derive(Debug)]
+pub struct Late(CpuId);
 /// What the kernel has sent, and nobody has taken.
 #[derive(Default)]
 pub(super) struct Inbox {
@@ -155,11 +159,20 @@ impl Host {
         }
     }
     pub fn answer(&mut self, asked: Asked, reply: Reply) {
-        if self.hand_over(&asked, reply) {
-            let one = self.machine.cpu(asked.cpu);
-            if one.head.pending.fetch_or(CpuHead::HOST, Release) == 0 {
-                self.machine.interrupt(one)
-            }
+        if let Some(late) = self.answer_ahead(asked, reply) {
+            self.interrupts(late)
+        }
+    }
+    /// The answer is there, and its interrupt is still on its way. So another CPU may hear of a later answer first. `None` if the CPU
+    /// looks by itself.
+    #[must_use]
+    pub fn answer_ahead(&mut self, asked: Asked, reply: Reply) -> Option<Late> {
+        self.hand_over(&asked, reply).then_some(Late(asked.cpu))
+    }
+    pub fn interrupts(&mut self, Late(cpu): Late) {
+        let one = self.machine.cpu(cpu);
+        if one.head.pending.fetch_or(CpuHead::HOST, Release) == 0 {
+            self.machine.interrupt(one)
         }
     }
     /// These bytes have come for a `Recv`. They go where it says, and on from where the ring begins.
