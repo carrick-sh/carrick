@@ -355,6 +355,7 @@ pub const MANUALS: &[Spec] = &[
     linux("after_echild"),
     linux("below_the_stack"),
     linux("clocks"),
+    linux("counts_input"),
     linux("dumpable"),
     linux("getppid"),
     linux("futex_wake"),
@@ -945,6 +946,10 @@ const SLICE_2: &[Case] = &[
         name: "clocks-older",
         args: &["older"],
         ..Case::plain("clocks")
+    },
+    Case {
+        input: Input::Counted(200_000),
+        ..Case::plain("counts_input")
     },
     Case {
         brings: &["dumpable"],
