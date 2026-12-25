@@ -11,7 +11,7 @@ carrick_wire::mistakes! {
     /// A handler cuts a call short, and the program goes on behind it. It takes the call's own number for its answer.
     ACallIsntMadeAgain => [
         "carrick-ladder a_handler_cuts_a_wait_short" says "how the parent ended",
-        "carrick-ladder a_handler_comes_before_a_fork" says "how the parent ended"];
+        "carrick-ladder a_handler_comes_before_a_fork" says "process 1 has heard of its child"];
     /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
     /// refused.
     RseqStaysReachable => [
