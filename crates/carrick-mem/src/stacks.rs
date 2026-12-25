@@ -164,6 +164,23 @@ impl<S: Sys> Stacks<S> {
             Ok(())
         })
     }
+    /// Review: the deepest use of any that is mapped, and its words.
+    pub fn words_of_the_deepest(&self, at: &mut At<'_, Drain>, f: &mut dyn FnMut(usize, u64)) -> usize {
+        let (mut from, mut most, mut which) = (0, 0, None);
+        while let Some(place) = self.free.with(at, |free, _| free.places.next(from)) {
+            from = place + 1;
+            let lowest = S::A::stack_at(place);
+            let deep = unsafe { StackUse::of(lowest, KernelStack::LEN).deepest };
+            if deep > most { most = deep; which = Some(lowest) }
+        }
+        if let Some(lowest) = which {
+            for i in (KernelStack::LEN - most..KernelStack::LEN).step_by(8) {
+                #[allow(clippy::disallowed_methods)]
+                f(KernelStack::LEN - i, unsafe { lowest.add(i).cast::<u64>().read_volatile() })
+            }
+        }
+        most
+    }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
         may_run_out::<S>()?;

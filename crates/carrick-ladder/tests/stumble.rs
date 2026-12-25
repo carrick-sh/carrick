@@ -318,6 +318,9 @@ impl Stumbles {
             }
             thread::yield_now()
         }
+        static MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let deep = self.test().why_not();
+        if MOST.fetch_max(deep, Relaxed) < deep { println!("DEEP {deep}") }
         let test = self.test();
         Ok(Ran {
             end,
