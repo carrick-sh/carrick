@@ -174,8 +174,9 @@ code yet:
 ## Container images
 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
-can map. It also takes along what the image says about how to start its program. **Carrick can't start
-a program from an image yet.**
+can map. It also takes along what the image says about how to start its program, and that is
+["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
+tried so far, and most others still ask for something that is missing.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).

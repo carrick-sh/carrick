@@ -8,11 +8,10 @@
 use carrick::{Counts, LaunchSpec, Machine, Output, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
+    gets_on::{GetsOn, Limits, Work},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
-    run::{
-        GetsOn, image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code,
-    },
+    run::{image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code},
 };
 use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
@@ -30,6 +29,11 @@ use std::{
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(60);
+/// For a program that takes minutes on a busy host.
+const LONG: Limits = Limits {
+    silent: Duration::from_secs(60),
+    at_all: Duration::from_secs(240),
+};
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
@@ -99,21 +103,23 @@ fn launched_as_on_linux(machine: &Machine, case: &Case, launch: LaunchSpec) {
     said_as_on_linux(case, &running.wait_with_output().expect("it runs"))
 }
 /// The same for one that has hundreds of children, one after the other. It takes a second or two, and beside other work it may take
-/// minutes. So it hangs only if there is no new child for so long. Each has a kernel stack.
-fn as_on_linux_child_by_child(machine: &Machine, case: &Case) {
+/// minutes. Without a signal that it waits for, a child becomes itself for ever, and [`LONG`] ends that.
+fn as_on_linux_in_its_own_time(machine: &Machine, case: &Case) {
+    let work = || {
+        let count = |what| machine.count_so_far(what);
+        Work(count(Count::Call) + count(Count::Fault))
+    };
     let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
-    let mut children = GetsOn::within(LIMIT.time(), Instant::now());
+    let mut gets_on = GetsOn::new(LONG, Instant::now(), work());
     let output = loop {
         match ended.recv_timeout(Duration::from_millis(20)) {
             Ok(output) => break output.expect("it runs"),
             Err(RecvTimeoutError::Timeout) => {
-                let so_far = machine.count_so_far(Count::StackOut);
-                if children.hangs(so_far, Instant::now()) {
-                    let (name, limit) = (case.name, LIMIT.time());
+                if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
                     let does = machine.give_up();
-                    panic!("{name} has had no new child for {limit:?}, after {so_far}\n{does}")
+                    panic!("{} still ran {stuck}\n{does}", case.name)
                 }
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
@@ -215,15 +221,16 @@ fn what_a_new_program_finds() {
 /// ignores is still ignored. No handler is. And a signal ends a process at every moment of an `execve`, 400 times.
 #[test]
 fn a_new_program_has_the_signals_that_wait() {
-    // Each program has its own limit.
     LazyLock::force(&KERNEL);
-    carrick_bare::alone(HangLimit::secs(3_600), || {
-        for cpus in [1, 2, 4] {
+    for cpus in [1, 2, 4] {
+        // The program has its own limit. What is left of this one is for the machine's start and its end.
+        let limit = HangLimit::secs(LONG.at_all.as_secs() + 60);
+        carrick_bare::alone(limit, move || {
             let machine = machine(cpus);
-            as_on_linux_child_by_child(&machine, case("carries"));
+            as_on_linux_in_its_own_time(&machine, case("carries"));
             stop(machine);
-        }
-    })
+        })
+    }
 }
 /// The smallest machine that has room for a program, as in `tests/ladder.rs`. Less than 4 MiB are free, and that is 2 KiB for
 /// each of 2,000 programs.

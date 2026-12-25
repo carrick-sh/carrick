@@ -387,6 +387,4 @@ carrick_wire::mistakes! {
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];
-    /// A program is slow, because the machine has other work, and counts as one that hangs.
-    OnlyTheWholeTimeCounts => ["carrick-ladder run::tests::a_slow_program_gets_on" says "2 pieces are done"];
 }
