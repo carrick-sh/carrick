@@ -986,6 +986,9 @@ impl<'a> World<'a> {
                 let leaving = known.leaving.as_ref().filter(|leaving| leaving.has_left);
                 leaving.map(|leaving| leaving.who.clone())
             };
+            let told = self.plain.leaves(gone);
+            let sends = |one: &One| one.sends || one.parent != 1;
+            self.hears(at, &told, told.iter().any(sends));
             while let Some(its) = known.with(at, rest) {
                 // `who` may have lost its last child just now. Then it only goes, and helps nobody.
                 let helps = !who.children.with(at, |all, _| all.is_empty());
@@ -994,10 +997,9 @@ impl<'a> World<'a> {
                 if same(by, who) {
                     is_done = done
                 }
+                // A wait may have said by now that nobody is left, and then SIGCHLD never comes again: see the program `after_echild`.
+                self.hears(at, &[], false)
             }
-            let told = self.plain.leaves(gone);
-            let sends = |one: &One| one.sends || one.parent != 1;
-            self.hears(at, &told, told.iter().any(sends));
             self.wakes(at, &told)
         } else {
             self.hears(at, &[], false)
