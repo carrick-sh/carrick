@@ -17,7 +17,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "a_program_becomes_another" => a_program_becomes_another(row),
         "a_kill_beside_a_commit" => a_kill_beside_a_commit(row),
         "a_program_changes_2000_times" => a_program_changes_2000_times(row),
-        "an_old_space_waits_for_every_cpu" => an_old_space_waits_for_every_cpu(row),
+        "an_old_space_goes_from_every_cpu" => an_old_space_goes_from_every_cpu(row),
         "an_old_space_has_to_be_released" => {
             let forgets = launch(row, Execs::ForgetsTheOldOne, 0);
             row.end_of(&forgets);
@@ -61,9 +61,9 @@ fn a_program_changes_2000_times(row: &mut Row<'_, '_, '_>) {
     let process = launch(row, Execs::ChangesOften, 0);
     assert_eq!(row.end_of(&process), WELL, "how the last one left");
 }
-/// The program has been on this CPU, which now runs a thread of the kernel's own and so keeps the program's space. The
-/// program goes on at the other CPU, and becomes another there.
-fn an_old_space_waits_for_every_cpu(row: &mut Row<'_, '_, '_>) {
+/// The program has been on this CPU, which now runs a thread of the kernel's own and so has let go of the program's space. The
+/// program goes on at the other CPU, and becomes another there. The old space goes at once.
+fn an_old_space_goes_from_every_cpu(row: &mut Row<'_, '_, '_>) {
     for _ in 0..rounds() {
         STEP.store(0, Relaxed);
         let keeper = launch(row, Execs::KeepsItsCpu, 0);
@@ -74,7 +74,6 @@ fn an_old_space_waits_for_every_cpu(row: &mut Row<'_, '_, '_>) {
         // The other CPU is free now, and takes the program.
         STEP.store(2, Release);
         spin_until(|| STEP.load(Acquire) == 3);
-        // We sleep, and so this CPU lets go of the old space.
         assert_eq!(row.end_of(&process), WELL, "how the program left");
         row.end_of(&keeper);
         round_done()
@@ -92,7 +91,7 @@ fn a_sole_is_only_its_own_threads(row: &mut Row<'_, '_, '_>) {
 
 /// How many programs have made their first call.
 static PROGRAMS: AtomicU32 = AtomicU32::new(0);
-/// How far `an_old_space_waits_for_every_cpu` has come.
+/// How far `an_old_space_goes_from_every_cpu` has come.
 static STEP: AtomicU32 = AtomicU32::new(0);
 /// A thread's number, as a [`Sole`] has it, for `a_sole_is_only_its_own_threads`.
 static LENT: AtomicPtr<Gate<Lent, ObjectL, Machine>> = AtomicPtr::new(null_mut());
@@ -308,9 +307,12 @@ impl ExecThread {
         let before = frames();
         self.exec(cx, |_, _| {}).expect("nobody kills it");
         cx.breathe().expect("nobody kills it");
-        assert!(frames() > before, "the old space went, and a CPU has it");
+        assert_eq!(
+            frames(),
+            before,
+            "the old space stays, and only a CPU has it"
+        );
         STEP.store(3, Release);
-        spin_until_or("the old space never went", || frames() == before);
         cx.end_process(WELL)
     }
 }
