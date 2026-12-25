@@ -161,7 +161,7 @@ const PIPELINE: Option<After> = After::ends(
 /// The shell ends well, whatever has become of a program before the last line. But it may end itself first.
 const EACH_BY_ITSELF: Option<After> = After::ends(
     &[exits(0), exits(1), exits(2), exits(127)],
-    "the shell says 1 if it can't keep its own output for later, as `>` needs it, 2 if it can't fork, and 127 if its loader finds no library. Else it ends well: what has become of `expr` stands in what the last line prints. `strace` has refused one call after another on real Linux",
+    "the shell says 1 if it has no memory itself, or can't keep its output for later, as `>` needs it. It says 2 if it can't fork, and 127 if its loader finds no library. Else it ends well: what has become of `expr` stands in what the last line prints. `strace` has refused one call after another on real Linux",
 );
 /// What slice 3 has to show at its end.
 const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
