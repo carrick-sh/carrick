@@ -439,6 +439,7 @@ const SLICE_5: Early = Early {
         linux("kill"),
         linux("kill_everyone"),
         linux("mprotect_exec"),
+        linux("orphaned_group"),
         linux("pidfd_open"),
         linux("poll"),
         linux("rt_sigaction"),
@@ -579,6 +580,7 @@ const SLICE_5: Early = Early {
             args: &["others"],
             ..Case::plain("mprotect_exec")
         },
+        Case::plain("orphaned_group"),
         Case::plain("pidfd_open"),
         Case {
             name: "pidfd_open-signals",
