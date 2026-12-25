@@ -159,6 +159,10 @@ pub unsafe fn switch_with_full_registers(seed: u64, from: *mut SavedSp, to: Save
     unsafe { full_switch(seed, from, to, switch) }
 }
 
+/// All ways in which this kernel may clear frames. Which one [`Arch::clear`] takes is the CPU's choice, and the other one works on
+/// each CPU too.
+pub const WAYS_TO_CLEAR: &[unsafe fn(Frame, Pages)] = &[Arm64::clear, crate::cpu::clear_by_words];
+
 /// Whether interrupts reach this CPU, as far as its own flag says.
 pub fn interrupts_are_on() -> bool {
     const IRQ: u64 = 1 << 7;

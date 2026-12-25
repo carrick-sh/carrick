@@ -17,7 +17,7 @@
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "by_sha256": "be6a383c2b7de89577f5c581bc0f52a2c301b26b288d86ac5ed6d3af7d699209",
     "noticed": [
       64,
       157,

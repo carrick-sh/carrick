@@ -1,7 +1,7 @@
 {
   "program": "regroup",
   "arch": "aarch64",
-  "program_sha256": "313a4f02e56820942224bc0b8d9df32ef92a333a853e6edec0219c950c351244",
+  "program_sha256": "93fb5ffbbf810202c8a248817f0f847e2262f85424e68a1c8d587e1fb65b2eb4",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,8 +14,9 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "by_sha256": "ce20ef3e4ab78201cc37012a0184b43e2f428690f0498cd1a81c04967bd13df2",
     "noticed": [
+      56,
       57,
       59,
       63,
@@ -28,8 +29,6 @@
       220,
       260
     ],
-    "unnoticed": [
-      56
-    ]
+    "unnoticed": []
   }
 }
