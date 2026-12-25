@@ -1,7 +1,7 @@
 {
   "program": "context",
   "arch": "x86_64",
-  "program_sha256": "e6c0d2f7f93cfae34b859eed98a9ae7704fa742e9c2cc7d85dd3dac23d07afcb",
+  "program_sha256": "042a766de981fc716508e96fc42bff48f25ff752f289d3c540b76dba5c17f753",
   "args": [
     "calls"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "76e6b306c3d5bcea7968d852fa55acac574a8411d560ee9bddff8ad5e2d03519",
+    "by_sha256": "8002888129b748b61061d41992e8999615cad585e7e7dfb2dad2b5fc8a2ff260",
     "noticed": [
       0,
       1,

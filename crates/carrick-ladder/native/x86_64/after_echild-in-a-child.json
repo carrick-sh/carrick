@@ -1,7 +1,7 @@
 {
   "program": "after_echild",
   "arch": "x86_64",
-  "program_sha256": "a3d2d52d47680ae74a5fd4d636b3117722c73c06daf5d7ed07d9ed321a91c0ec",
+  "program_sha256": "26c6ba3bac2228c8892f3c53c894ee5a71391e70ab75e38bf90d52bc2e43f72c",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

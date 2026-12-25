@@ -1,7 +1,7 @@
 {
   "program": "context",
   "arch": "x86_64",
-  "program_sha256": "e6c0d2f7f93cfae34b859eed98a9ae7704fa742e9c2cc7d85dd3dac23d07afcb",
+  "program_sha256": "042a766de981fc716508e96fc42bff48f25ff752f289d3c540b76dba5c17f753",
   "args": [
     "rights"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ae2777384d96442823945ad0c298385c5b8ce10f060e28b1c725bb5789a96c0d",
+    "by_sha256": "ed323da1ae427bb904e54bea8e9121e628e94640c045d856726331ebe76ec9df",
     "noticed": [
       1,
       9,
