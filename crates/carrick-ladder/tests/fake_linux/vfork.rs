@@ -54,16 +54,17 @@ fn both_have_one_memory(cpus: u32) {
     );
     stop(one.host)
 }
-/// The child is held at a place, and everybody else does what they can meanwhile. The parent can do nothing.
+/// The child is held at a place, and everybody else does what they can meanwhile. The parent can do nothing. If it went on, the child
+/// would find what it wrote, also if that was before the child began.
 #[test]
 fn a_parent_sleeps_while_its_child_has_its_memory() {
     let mut all = Family::new();
     let child = all.here();
-    all.0.push(Step::Store(WORD, 1));
     all.comes_to(FIRST);
     all.finds_at(WORD, 1);
     all.ends();
     let begins = all.here();
+    all.0.push(Step::Store(WORD, 1));
     all.lends(LIKE_POSIX_SPAWN, child, 2);
     all.0.push(Step::Store(WORD, 2));
     all.waits_for_a_good_one(2);
