@@ -45,7 +45,7 @@ carrick_wire::mistakes! {
     /// `PROT_GROWSDOWN` where nothing is. The mapping above has none of these pages, and it's asked whether it grows down.
     AHoleBelongsToTheNextOne => ["carrick-ladder programs_from_the_manuals" says "below_the_stack: not as on Linux"];
     /// A program has set a limit on its memory, and gets more all the same.
-    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.
     NoDataIsNone => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The first stack counts as data, as every other private page does that can be written.
@@ -72,7 +72,7 @@ carrick_wire::mistakes! {
     /// may find no memory.
     ItIsBroughtAllTheSame => ["carrick-ladder a_program_that_is_too_large_takes_nothing" says "frames, however often AddressSpace refuses it"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.
-    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// A process has said that it gets no new code, and gets some all the same.
     NewCodeIsAlwaysWelcome => [
         "carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended",

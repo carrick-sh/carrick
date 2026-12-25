@@ -64,7 +64,7 @@ carrick_wire::mistakes! {
     /// `prctl` takes anything where it wants a 0. A later Linux may mean something by it.
     NobodyWantsAZero => [
         "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x1 behind it",
-        "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// A child gets a signal at its parent's end that only its parent has asked for.
     AChildGetsItsParentsSignal => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's signal",
@@ -72,7 +72,7 @@ carrick_wire::mistakes! {
     /// Whoever wants orphans has a child, and that wants them too.
     AChildGetsOrphansToo => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's orphans",
-        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "more have stopped wanting orphans"];
     /// A child's timers may be as late as those of the first process, whatever its parent has said.
     AChildsTimersBeginAnew => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's timers",
@@ -80,7 +80,7 @@ carrick_wire::mistakes! {
     /// After an `execve` a process has said nothing about itself.
     ANewProgramSaysNothing => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
-        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "somebody still counts who wants orphans"];
     /// A process keeps its capabilities as another user, although only its last program wanted that.
     ANewProgramKeepsItsRights => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
@@ -107,7 +107,7 @@ carrick_wire::mistakes! {
     /// A process gets no new code, takes that back, and then it does.
     NewCodeComesBack => [
         "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "Never, and then May",
-        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// A process says that only it gets no new code, and its children don't get any either.
     ItsChildrenMayNotEither => [
         "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "a child, ",
