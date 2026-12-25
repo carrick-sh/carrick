@@ -8,12 +8,21 @@
 # - Linux says something else than a record that is here. If you mean that, delete the old record first.
 # - the run had another program than this tree, or ran it in another way. Then the run is too old, or this is the wrong branch.
 # - a record isn't whole, or no list of ours has its case.
+# - the calls that it notices were asked of another program, or by another `refuses`.
+# - the run is of a fork.
 #
 # It takes from each of these jobs that is over, and says so if one isn't. Then call it again later. It needs `gh`.
 set -eu
 cd "$(dirname "$0")/.."
 run=${1:?which run? Its number is in the address of its page}
 repo=repos/${GITHUB_REPOSITORY:-carrick-sh/carrick}
+# Its programs run with our tests, and what they print becomes our files. So it has to be a run of ours.
+from=$(gh api "$repo/actions/runs/$run" --jq '"\(.head_repository.full_name) \(.repository.full_name) \(.head_branch) \(.head_sha[:10]) \(.actor.login)"')
+read -r of here branch commit who <<END
+$from
+END
+[ "$of" = "$here" ] || { echo "run $run is of a fork, $of. Nothing is written" >&2; exit 1; }
+echo "run $run is of $branch at $commit, by $who" >&2
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 jobs=$(gh api --paginate "$repo/actions/runs/$run/jobs?per_page=100" \
