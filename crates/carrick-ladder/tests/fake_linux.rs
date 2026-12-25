@@ -3679,7 +3679,7 @@ fn a_new_program_brings_no_new_code() {
     let good = file(&[], &good.0, begins.0);
     let both = Part {
         at: AT,
-        may: SegmentFlags::WRITE | SegmentFlags::EXECUTE,
+        may: SegmentFlags(SegmentFlags::WRITE.0 | SegmentFlags::EXECUTE.0),
         bytes: &code(&[Step::Call([EXIT_GROUP, 4, 0])]),
         len: PAGE,
     };
