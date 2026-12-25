@@ -2,9 +2,9 @@
   "program": "openempty",
   "arch": "x86_64",
   "program_sha256": "6f1282815d155f1f427d1e19619849f5aaa5d084b9e5847a48371f822673f70e",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ff1ebbf2facd97ce619a22205254c1889f50b7c5a30c3dc77075dde069cf5d8e",
+    "by_sha256": "bedf0a0aec685a27e28b96b42aff1900a64bf426b5c526d39aabf2f2f022cdd5",
     "noticed": [
       1,
       2,

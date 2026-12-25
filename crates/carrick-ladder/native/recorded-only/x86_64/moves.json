@@ -2,9 +2,9 @@
   "program": "moves",
   "arch": "x86_64",
   "program_sha256": "dc943d058fff22dc62180dd30f4ceebd99ab754a232af1a7f151f430f327ca25",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e1873163e90214f67c5ad7ed489db4ef50798d0019f5d9a4f77db63d0aa3c8d7",
+    "by_sha256": "898228506506a5b8242fc155e0b4855c8d5f50ae995376abc46af2917b2d6d24",
     "noticed": [
       0,
       1,

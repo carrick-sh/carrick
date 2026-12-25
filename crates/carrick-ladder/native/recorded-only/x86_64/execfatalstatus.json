@@ -2,9 +2,9 @@
   "program": "execfatalstatus",
   "arch": "x86_64",
   "program_sha256": "4d1df2df998e91348eeecd80014f9560f3c5108ba0da62981fa790f0fccc4135",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d71717e4e874a7d636990d6141a1512d10c79bfc33015cbaa4ed7ccf5606ae27",
+    "by_sha256": "c54407ca9a4204c7dcc1b007c6ab0c5070e583a39f7c7e7e51fef3922ef5809b",
     "noticed": [
       1,
       7,

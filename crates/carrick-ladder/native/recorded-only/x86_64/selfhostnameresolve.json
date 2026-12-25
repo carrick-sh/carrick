@@ -2,9 +2,9 @@
   "program": "selfhostnameresolve",
   "arch": "x86_64",
   "program_sha256": "b9bf7d73774f7a0b00410b2fbfc22cab3001ea7b5f639feba485ec34bf41851b",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "24fa25d8504e8d2f4d17ba86b589fdcc04ce3df0335fda4a17dc247fb510103f",
+    "by_sha256": "60f116d6ee0698e286b1a79448953e19ac788f514ebaeb3b76bc142b7399ced8",
     "noticed": [
       0,
       1,

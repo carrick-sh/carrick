@@ -4,7 +4,7 @@
   "program_sha256": "303d0080463c521e75065d68e3ba3e463ee97d3ef891947bf3cbe0e4b5e171a9",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "9eb6de435d5632499638df895b017a835853349b07af69e31aa17db7af1af636",
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "70d5b7eb5473928b9960133f770691fe6143cc2835340d9c9eee8005df694da5",
+    "by_sha256": "fb920f81612f535e6c6fc68f81f81c60d43469110393c30eb05ce5c70657a4f1",
     "noticed": [
       64,
       73,

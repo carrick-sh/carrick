@@ -14,10 +14,10 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "57bd1cae9a14b2d36fddb35ebf1aef48556a4b3c6136bdba0d28d6eff0137a49",
+    "by_sha256": "ca713302a4e4a000df0a18e15f989b901b2d7cbce410fafa9515f2ab40af92bd",
     "noticed": [
       64,
-      160,
+      80,
       214,
       215,
       222,

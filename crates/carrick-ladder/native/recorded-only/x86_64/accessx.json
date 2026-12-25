@@ -2,9 +2,9 @@
   "program": "accessx",
   "arch": "x86_64",
   "program_sha256": "5442b1d8649a49ee0c4c29de5a1345bb2cf0a9ac1c94db3c3522df5cab5925bf",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a87ecb2194df7eeb0b03304b17eb22fcfc2b2c4bd562215684e4b3e6612c55b6",
+    "by_sha256": "7de23ad512fd30a6f2e94a0dbad5142d4f810a899de6e63276dd113d77d4f27b",
     "noticed": [
       1,
       7,

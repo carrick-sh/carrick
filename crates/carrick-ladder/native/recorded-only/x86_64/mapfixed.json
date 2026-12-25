@@ -2,9 +2,9 @@
   "program": "mapfixed",
   "arch": "x86_64",
   "program_sha256": "4614813c0030e0b3e0d0ed270c194d9c474f145ccc61c77d87879de13d8e1d74",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "72f999244bd191834da4b191b0aae8fa4554acfb916661e8a448f083ca79264d",
+    "by_sha256": "2967ecf88f0ec9270d16af9619b7a9ad7a9a4f697e04638f491527dfd4debbe6",
     "noticed": [
       0,
       1,

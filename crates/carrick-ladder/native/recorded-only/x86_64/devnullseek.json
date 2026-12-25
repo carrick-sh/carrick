@@ -2,9 +2,9 @@
   "program": "devnullseek",
   "arch": "x86_64",
   "program_sha256": "a65c33d014e8c95fe1fd652a1f03073817e071f1e7af5477c7d474701a7052b7",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3aaa8f63ff95650eed6c63e841338f3f4a8f984df0ada9aa889d9c80b733419b",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7138dcd4af1f7d4345bdc67b977e4048e36451678d1b9f94d5c45a3c4a5525fb",
+    "by_sha256": "1447154ed221e93d655a8b6df61adb20582ca528c3c8f34b64c55b6c2e8675df",
     "noticed": [
       1,
       2,
