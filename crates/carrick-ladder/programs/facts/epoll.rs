@@ -9,6 +9,14 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "epoll-nanoseconds",
+                args: &["nanoseconds"],
+                ..Case::plain("epoll")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
             otherwise_on_arm64: Some("it asks for calls that only x86-64 has"),
             ..Facts::of(Case {
                 name: "epoll-old",

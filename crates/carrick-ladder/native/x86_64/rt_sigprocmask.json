@@ -1,7 +1,7 @@
 {
   "program": "rt_sigprocmask",
   "arch": "x86_64",
-  "program_sha256": "804342254ac083c44726fd95428531f6d0356e379144305b48963c629d11c0b9",
+  "program_sha256": "e05106d13708595f429e00b8f8b605ef95e876a98c2de604deb4221f893f0511",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "3ea76e3db42c9e508bc68cca67938fe08b3a422bd26b799b988377757c5c3627",
+    "by_sha256": "3714654b95021fe8b9a8aef7e4e5e86449229472e59a68fc9ac0de1f7b6e18bb",
     "noticed": [
       1,
       14

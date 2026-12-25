@@ -1,0 +1,37 @@
+{
+  "program": "kill_everyone",
+  "arch": "aarch64",
+  "program_sha256": "7d4d29536362a6aad987a5139412c18a2e3c084ef532dd1f83bd54866cab53ee",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 533,
+  "stdout_sha256": "e6988d4ade2ec6814ff13da73b2e6501b28406de424a3f4db9cb23bd2cf1a424",
+  "stdout": "-1, and nobody is there but process 1, which asks\n  nothing is sent -3\n  SIGURG -3\n  a signal that there isn't -3\nprocess 1 asks, and has two children\n  nothing is sent 0\n  a signal that there isn't -22\n  SIGURG 0\n    the first child has heard 1\n    the second 1\n    process 1 0\na child asks, and has a brother\n  SIGURG 0\n    it has heard 0\n    its brother 1\n    process 1 0\nsomebody has ended, and nobody has waited for it\n  SIGURG 0\n  somebody has waited for it -3\nSIGKILL for everybody\n  a child ends with 9\n  a child ends with 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0f902c0e0030b38293ff286e4b597686e9bebbde80d9bdce5bfe8f1ea89dba28",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      129,
+      134,
+      135,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

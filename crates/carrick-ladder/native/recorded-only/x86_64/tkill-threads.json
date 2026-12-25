@@ -1,11 +1,11 @@
 {
   "program": "tkill",
   "arch": "x86_64",
-  "program_sha256": "8eaf824b7e5c534b8e89aec884ad4c7c36c5664fd3f580465780826f0b6dce15",
+  "program_sha256": "44299e124c108ba6fa57721ef4013097b672dc47a7d7c976a2970ff5daac5a3a",
   "args": [
     "threads"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "5ba643c4197b3590cd2e18ea71a15f7f6dd69b18435a10afd40088475f3dfb41",
+    "by_sha256": "b28aee7dd0cd02cb8a8bd65d63680c1aab5409121818a9f4718822f5ff9b08a9",
     "noticed": [
       0,
       1,

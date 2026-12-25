@@ -1,0 +1,33 @@
+{
+  "program": "mprotect_exec",
+  "arch": "aarch64",
+  "program_sha256": "845bcdfa8a72937eecdd2664d7740eb0d8eece6f923240f0ac2900a6d9b7c0bf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1303,
+  "stdout_sha256": "15d3064e2119d22df57994d4edd95158892009e0a0d3d80299b2aa7dfe0542b0",
+  "stdout": "a function is written, and nobody may run it yet\n  a child runs it, and ends with 11\n  PROT_READ 0\n    a child 11\n  PROT_READ and PROT_EXEC 0\n    a child 0\n    it gives 1\n  PROT_READ again 0\n    a child 11\n  PROT_NONE 0\n    a child 11\na handler gives the right\n  PROT_READ \n    a handler hears 11\n      code 2\n      so far behind the page's beginning 0\n    it gives 1\n  PROT_READ and PROT_WRITE \n    a handler hears 11\n      code 2\n      so far behind the page's beginning 0\n    it gives 1\n  PROT_NONE \n    a handler hears 11\n      code 2\n      so far behind the page's beginning 0\n    it gives 1\na hundred functions in the same place, one after the other\n  wrong numbers 0\n  with all three rights, wrong numbers 0\nthe right to write is gone, and a child writes\n  it ends with 11\n  the function gives 199\na function in two pages, and only the first one may be run\n    a handler hears 11\n      code 2\n      so far behind the page's beginning 0\n  it gives 5\n  only the second one\n    a handler hears 11\n      code 2\n      so far behind the page's beginning 4092\n  it gives 5\na page of the program's own code\n  it gives 3\n  a child writes new code there, and it gives 4\n  its parent's gives 3\n  the right is taken\n    a handler hears 11\n      code 2\n      so far behind the page's beginning 0\n  it gives 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5634d639d3ae99edd9e111ac3fcb239358965e1b59764741c57c80a9907bea24",
+    "noticed": [
+      64,
+      134,
+      167,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

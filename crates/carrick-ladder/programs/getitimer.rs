@@ -332,9 +332,10 @@ fn ends() {
     let child = fork();
     if child == 0 {
         Action::plain(DEFAULT).set(SIGALRM);
-        block_only(NONE_AT_ALL);
         SOON.set(REAL);
-        Pipe::silent().read_to(&mut 0);
+        // Its signal is blocked until the child sleeps. Otherwise it could end the child before this call.
+        let none = NONE_AT_ALL;
+        call(RT_SIGSUSPEND, [&raw const none as u64, SET_LEN]);
         exit(0)
     }
     say(b"  it ends with ", end_of(child).into());
