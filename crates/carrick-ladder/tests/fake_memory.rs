@@ -2699,6 +2699,9 @@ fn a_kill_ends_a_change_within_a_turn() {
     }
     const ALL: [How; 3] = [How::Unmapped, How::Replaced, How::Closed];
     const LEN: usize = 1000;
+    /// After 512 pages it gives way, and before that it gives those back. That looks twice at each. If the kill comes there, it still
+    /// does the rest of that.
+    const GIVES_BACK: u32 = 2 * 512;
     alone("a_kill_ends_a_change_within_a_turn", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
@@ -2737,8 +2740,15 @@ fn a_kill_ends_a_change_within_a_turn() {
             for how in ALL {
                 let space = before(cx);
                 let was: Vec<_> = (0..LEN).map(|page| is(cx, &space, page)).collect();
-                let (done, looks) = at_look(u32::MAX, || (), || change(cx, &space, how));
+                let mut pauses = vec![];
+                let then = || pauses.push(looks_so_far());
+                let (done, looks) = at_look(
+                    u32::MAX,
+                    || (),
+                    || at_each_pause(then, || change(cx, &space, how)),
+                );
                 assert_eq!(done, Ok(()));
+                assert_eq!(pauses.len(), 1, "how often it gives way: {how:?}");
                 drop(space);
                 cx.drain();
                 let new = match how {
@@ -2754,6 +2764,13 @@ fn a_kill_ends_a_change_within_a_turn() {
                     let at = looks / KILLS * n;
                     let (done, more) = victim.dies(cx, at, || (), |cx| change(cx, &space, how));
                     let killed = matches!(done, Err(MapError::Killed(_)));
+                    let gives_back = |pause: &&u32| {
+                        !matches!(how, How::Closed) && (**pause - GIVES_BACK..**pause).contains(&at)
+                    };
+                    let turn = match pauses.iter().find(gives_back) {
+                        Some(pause) => pause - at,
+                        None => turn,
+                    };
                     assert!(
                         more <= turn && (killed || (done.is_ok() && looks - at <= turn)),
                         "a change went on for {more} looks, after a kill at {at} of {looks}: {how:?}, {done:?}"

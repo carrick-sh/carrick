@@ -261,12 +261,18 @@ const IN_ONE_PIECE: usize = 64;
 struct Since(Pages);
 impl Since {
     /// One more piece is done, and there is more to come.
-    fn goes_on<S: Sys>(&mut self, at: &mut At<'_, ChangeL>, more: Pages) {
+    fn goes_on<S: Sys>(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, more: Pages) {
         self.0.0 = self.0.0.saturating_add(more.0);
         if self.0.0 >= SLOTS && !wrong!(AChangeKeepsItsCpu) {
             self.0 = Pages(0);
-            S::pauses(at)
+            gives_way(at, me)
         }
+    }
+}
+/// In the middle of something long the others have a turn. But whoever has been killed ends first, and hears of that in its next step.
+fn gives_way<S: Sys>(at: &mut At<'_, ChangeL>, me: &Current<'_, S>) {
+    if me.word().alive().is_ok() || wrong!(TheKilledGiveWay) {
+        S::pauses(at)
     }
 }
 /// Whoever looks for a mapping goes over so many in one hold of the list, and then gives way. Among half a million of them each takes
@@ -1107,7 +1113,7 @@ impl<S: Sys> Space<S> {
             }
             left = done?;
             if let Some(left) = left {
-                since.goes_on::<S>(at, Pages(range.pages.0.saturating_sub(left.pages.0)))
+                since.goes_on(at, me, Pages(range.pages.0.saturating_sub(left.pages.0)))
             }
         }
         Ok(())
@@ -1426,9 +1432,9 @@ impl<S: Sys> Space<S> {
             if is_over {
                 break;
             }
-            // Not if it has failed. Whoever is killed goes on until it has ended, and gives nobody else its CPU before that.
+            // Not if it has failed: then it ends first.
             if failed.is_none() && !wrong!(AForkKeepsItsCpu) {
-                S::pauses(at)
+                gives_way(at, me)
             }
         }
         if flushes_alone {
@@ -2170,14 +2176,12 @@ impl<S: Sys> Mappings<'_, S> {
                 me.word().alive()?
             }
             let found = self.space.layout.read(at, me, |layout, _| {
-                let mut looked = 0;
                 next = None;
-                for (start, mapping) in layout.each_from(from) {
+                for (looked, (start, mapping)) in layout.each_from(from).enumerate() {
                     if looked == IN_ONE_LOOK && !wrong!(ASearchIsOnePiece) {
                         next = Some(start);
                         break;
                     }
-                    looked += 1;
                     let part = mapping.part(start);
                     if like(&part) {
                         return Some(part);
@@ -2189,7 +2193,7 @@ impl<S: Sys> Mappings<'_, S> {
                 return Ok(found);
             }
             if next.is_some() {
-                S::pauses(at)
+                gives_way(at, me)
             }
         }
         Ok(None)

@@ -638,7 +638,7 @@ pub fn at_look<R>(n: u32, then: impl FnOnce() + 'static, f: impl FnOnce() -> R) 
     THEN.set(None);
     (done, looks)
 }
-/// How often this CPU's kernel has looked at a frame by now. Not in the middle of an [`at_look`].
+/// How often this CPU's kernel has looked at a frame by now. In the middle of an [`at_look`] it's how often since that began.
 pub fn looks_so_far() -> u32 {
     LOOKS.get().0
 }
