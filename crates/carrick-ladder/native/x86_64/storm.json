@@ -15,5 +15,19 @@
   "stdout": "lines of children: 400\nlines of children that leave one: 400\nlines of those that are left over: 400\nlines of those that wait: 400\nlines of new programs: 400\nlines of those that go on: 400\nother lines: 0\nall their numbers together: 2398000\nended by themselves: 1200\nall their codes together: 57800\ninherited: 400\nkilled: 800\nthe last wait answers -10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      59,
+      61,
+      62,
+      293
+    ],
+    "unnoticed": []
+  }
 }
