@@ -91,7 +91,7 @@ impl Promise {
             Promise::Given | Promise::Waived => Some(self),
         }
     }
-    /// Nobody may write there from now on. If nobody ever has, Linux forgets that it was promised *(record)*.
+    /// Nobody may write there from now on. If nobody has ever touched it, Linux forgets that it was promised *(record)*.
     fn closes(self, part: &Part) -> Promise {
         match self {
             Promise::Given if !part.is_touched && !wrong!(APromiseStays) => Promise::NotYet,

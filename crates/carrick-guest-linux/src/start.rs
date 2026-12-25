@@ -13,11 +13,11 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Resource, Rlimit, RobustList, Tid,
-    UtsText, Utsname, Word,
+    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Prctl, Resource, Rlimit,
+    RobustList, Tid, UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Ref, Sys, Transfer, UserRange};
-use carrick_wire::{Racy, must, wrong};
+use carrick_wire::{Count, Racy, must, wrong};
 use core::ffi::CStr;
 
 arguments! {
@@ -57,6 +57,36 @@ where
             Ok(address.place().put(cx, now.ok_or(Errno::EINVAL)?)?)
         }
         ArchPrctl::Cpuid | ArchPrctl::States | ArchPrctl::ShadowStack => Err(Early::Unwritten),
+    }
+}
+arguments! {
+    pub(crate) struct PrctlArgs {
+        operation: Prctl,
+        value: Arg,
+    }
+}
+/// prctl(2), so far only for whether the process may leave a core file.
+///
+/// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
+/// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
+pub(crate) fn prctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PrctlArgs,
+) -> Result<Answer, Early> {
+    match args.operation.read() {
+        Prctl::Dumpable => Ok(me.about().dumpable(&mut cx.at).into()),
+        Prctl::SetDumpable => {
+            let to = args.value.read().read(Errno::EINVAL)?;
+            me.about().sets_dumpable(&mut cx.at, to);
+            Ok(().into())
+        }
+        Prctl::Another => {
+            if !wrong!(AnotherOperationIsNoGap) {
+                S::count(Count::UnknownCall)
+            }
+            Err(Errno::EINVAL.into())
+        }
     }
 }
 arguments! {

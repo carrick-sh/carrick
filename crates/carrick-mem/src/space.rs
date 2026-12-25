@@ -1227,7 +1227,8 @@ impl<S: Sys> Space<S> {
         }
         // Nothing can fail from here on.
         let was_touched = mapping.is_touched;
-        if !was_touched && !wrong!(ATouchLeavesNoTrace) {
+        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
+        if !was_touched && !unnoticed && !wrong!(ATouchLeavesNoTrace) {
             let mapping = layout.mappings.get_mut(&start);
             must(mapping, "it was there just now").is_touched = true
         }

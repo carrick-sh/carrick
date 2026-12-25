@@ -1,10 +1,11 @@
 //! What a program can ask about any process in its container: its limits, and where its robust list is. It can change the limits too.
+//! Beside them is what a process says only about itself: whether it may leave a core file.
 //!
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
-use carrick_linux_abi::{Errno, Limit, Limits, Resource, Rlimit, Uid, Word};
+use carrick_linux_abi::{Dumpable, Errno, Limit, Limits, Resource, Rlimit, Uid, Word};
 use carrick_mem::{Pooled, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
 
@@ -13,6 +14,7 @@ pub(crate) struct About<S: Sys> {
 }
 struct All {
     limits: Limits,
+    dumpable: Dumpable,
     /// Where the list of the locks begins that its thread still has when it ends, as that says itself. Nobody looks there yet: that
     /// comes with the futexes in slice 4. Until then a process has one thread, so what is a thread's is in here once.
     robust_list: Word,
@@ -31,29 +33,36 @@ pub(crate) enum Stays {
     Unwritten,
 }
 impl<S: Sys> About<S> {
-    fn with_limits(limits: Limits) -> Self {
-        let robust_list = Word::ZERO;
+    fn new(limits: Limits, dumpable: Dumpable) -> Self {
+        let all = All {
+            limits,
+            dumpable,
+            robust_list: Word::ZERO,
+        };
         About {
-            all: Locked::new(All {
-                limits,
-                robust_list,
-            }),
+            all: Locked::new(all),
         }
     }
     /// For the first process of a container.
     pub(crate) fn first() -> Self {
-        About::with_limits(Limits::new(first_limit))
+        About::new(Limits::new(first_limit), Dumpable::Yes)
     }
-    /// For a child: getrlimit(2). It has no robust list, whatever its parent has. No man page says so, but real Linux does.
+    /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too. But
+    /// it has no robust list, whatever its parent has. No man page says so either.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
+        let (mut limits, mut dumpable, list) = self
+            .all
+            .with(at, |all, _| (all.limits, all.dumpable, all.robust_list));
         if wrong!(AChildHasTheFirstLimits) {
-            return About::first();
+            limits = Limits::new(first_limit)
         }
-        let (mut limits, list) = self.all.with(at, |all, _| (all.limits, all.robust_list));
+        if wrong!(EveryChildMayLeaveACore) {
+            dumpable = Dumpable::Yes
+        }
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let child = About::with_limits(limits);
+        let child = About::new(limits, dumpable);
         if wrong!(AChildHasItsParentsRobustList) {
             child.sets_robust_list(at, list)
         }
@@ -77,9 +86,18 @@ impl<S: Sys> About<S> {
     pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
         self.limit(at, Resource::LockedMemory).soft
     }
-    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, core(5).
+    pub(crate) fn dumpable(&self, at: &mut At<'_, Top>) -> Dumpable {
+        self.all.with(at, |all, _| all.dumpable)
+    }
+    pub(crate) fn sets_dumpable(&self, at: &mut At<'_, Top>, to: Dumpable) {
+        self.all.with(at, |all, _| all.dumpable = to)
+    }
+    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
-        self.limit(at, Resource::Core).soft != Limit(0)
+        self.all.with(at, |all, _| {
+            let wants = all.dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
+            wants && all.limits.of(Resource::Core).soft != Limit(0)
+        })
     }
     /// The limit is this from now on. Gives back what it was before.
     ///
@@ -106,8 +124,18 @@ impl<S: Sys> About<S> {
     pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
-    /// The memory goes that the list was in: the process gets another program, or has ended. Whoever asks after that hears of none
-    /// (Linux 6.12, x86-64).
+    /// For the next program. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on Linux if it has
+    /// rights that the old one hadn't, and here no program has any of its own.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ANewProgramLeavesNoCore) {
+            self.sets_dumpable(at, Dumpable::Yes)
+        }
+        if !wrong!(ARobustListStays) {
+            self.has_no_list(at)
+        }
+    }
+    /// The memory goes that the list was in: the process gets another program, get_robust_list(2), or has ended. Whoever asks after that
+    /// hears of none (Linux 6.12, x86-64).
     pub(crate) fn has_no_list<H: Level>(&self, at: &mut At<'_, H>) {
         self.all.with(at, |all, _| all.robust_list = Word::ZERO)
     }

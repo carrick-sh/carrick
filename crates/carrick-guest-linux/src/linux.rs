@@ -144,10 +144,7 @@ impl<S: Sys> LinuxThread<S> {
         } = &**process;
         member.signals.begin_again(at);
         its_signals.begin_again(at);
-        // Its limits stay: getrlimit(2). For the list, see get_robust_list(2).
-        if !wrong!(ARobustListStays) {
-            member.about.has_no_list(at)
-        }
+        member.about.begin_again(at)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
