@@ -33,6 +33,7 @@
 //! `whoever_runs_stumbles_too` fails as soon as one of them does.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
@@ -100,6 +101,9 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take. The second one is there for `execve`: whatever that wants
 /// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
 const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
+/// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`]. `getrandom`
+/// fills 32 MiB, and that was a quarter of the time of all programs.
+const AT_NIGHT: &[&str] = &["getrandom"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init", "kills", "packs", "strikes", "targets"];
@@ -109,13 +113,12 @@ const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-/// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end. `orphans` and
-/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and `targets`
-/// process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers write, and
-/// holds the writing end itself.
+/// `orphans` and its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and
+/// `targets` process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers
+/// write, and holds the writing end itself.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
+    "costs-pipe", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
     "sleepers", "targets", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
@@ -123,9 +126,9 @@ const NEVER_END: &[&str] = &[
 const NOT_YET: &[&str] = &[
     // Threads, and a wait with a signal to its caller.
     "clones", "waits",
-    // What no program needs yet: how much CPU time a child has used, one that ends with another signal,
-    // limits that nobody holds, and what belongs to another process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-options", "wait4-usage",
+    // What no program needs yet: a child that ends with another signal, limits that nobody holds, and what belongs to another
+    // process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1",
 ];
 
 /// A program, and all that each run of it needs.
@@ -156,6 +159,7 @@ impl Program {
     fn runs_in(&self, machine: &Machine) -> Result<Running, Error> {
         machine.run(LaunchSpec {
             payload: self.launch.payload.clone(),
+            image: self.launch.image.clone(),
             ..self.launch
         })
     }
@@ -497,7 +501,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 48] = [
+const AFTER: [(&str, &[End]); 52] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -530,8 +534,10 @@ const AFTER: [(&str, &[End]); 48] = [
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
+    ("wait4-clones", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
     ("wait4-ignored", &[exits(0), exits(1)]),
+    ("wait4-options", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
@@ -542,6 +548,9 @@ const AFTER: [(&str, &[End]); 48] = [
     ("storm", &[exits(0), exits(1)]),
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
+    // They say how each child has ended, or what a call has answered, and go on.
+    ("kill", &[exits(0), exits(1)]),
+    ("mprotect", &[exits(0), exits(1)]),
     // They say how each child has ended, and go on. With an argument the last thing is always 5.
     ("kills", &[exits(0), exits(1)]),
     ("carries", &[exits(0), exits(1)]),
@@ -853,8 +862,10 @@ impl Together {
     const SOME: u32 = 100;
     /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
     ///
-    /// On KVM about 1 in 100 does with two CPUs, and with one CPU none did. On the fake CPU, with a host that takes up to 200 µs
-    /// for an answer, it was 7 in 100 at most. And if all names are out of date, it's every one (#4759).
+    /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
+    /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
+    /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
+    /// most. And if all names are out of date, it's every one (#4759).
     const ONE_IN: u32 = 4;
     fn has_tried(&self, came: Came) -> Result<(), String> {
         let missed = u32::from(came == Came::Missed);
@@ -1017,7 +1028,10 @@ fn everywhere(what: Stumble) {
     carrick_bare::alone(LIMIT * times(), move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
-        let mut programs = Program::all(|name| !NOT_YET.contains(&name));
+        let is_night = times() > 1;
+        let mut programs = Program::all(|name| {
+            !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name))
+        });
         // This one knows best what is wrong.
         programs.sort_by_key(|program| program.name != AGAIN);
         let each = programs.iter();

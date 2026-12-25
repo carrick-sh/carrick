@@ -1,0 +1,45 @@
+{
+  "program": "epoll",
+  "arch": "aarch64",
+  "program_sha256": "17cd6939a476b55313fd6093e0ccd0d46980404d1d1ec9109d47d84ac683cc87",
+  "args": [
+    "wait"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3610,
+  "stdout_sha256": "50c79b0dfb60ad134270e29a8f3d5e5818ee7c24ca62f29f58b2a74f4e32a75f",
+  "stdout": "its list is empty 0\n  for 20 milliseconds 0\n    so much time has passed 1\na pipe's reading end, EPOLLIN and EPOLLOUT\n  nothing is in it 0\n  two numbers 1\n      for -2\n        events 1\n  once more 1\n      for -2\n        events 1\n  somebody has read one 1\n      for -2\n        events 1\n  somebody has read both 0\nits writing end\n  EPOLLIN and EPOLLOUT 1\n      for 3\n        events 4\n  EPOLLIN 0\n  nothing 0\n  there is a number, and nobody asks for EPOLLIN 0\n  now somebody does, and gets other data 1\n      for 7\n        events 1\nthe writing end of a pipe that is full\n  before that 2\n      for 5\n        events 4\n      for 7\n        events 1\n  now 1\n      for 7\n        events 1\n  somebody has read nearly all 2\n      for 5\n        events 4\n      for 7\n        events 1\nthe other end is closed\n  there is a number, and nobody can write 1\n      for 7\n        events 17\n  nobody can write 1\n      for 7\n        events 16\n  and nobody asks for anything 1\n      for 8\n        events 16\n  nobody can read, and nobody asks for anything 1\n      for 9\n        events 8\n  EPOLLOUT 1\n      for 9\n        events 12\n  the last end is closed 0\na stream socket\n  EPOLLIN, EPOLLOUT, EPOLLPRI and EPOLLRDHUP 1\n      for 1\n        events 4\n  the other end has shut down writing 1\n      for 1\n        events 8197\n  EPOLLIN alone 1\n      for 1\n        events 1\n  all four, and the other end is closed 1\n      for 1\n        events 8213\n  and nobody asks for anything 1\n      for 1\n        events 16\nEPOLLET\n  somebody has written before 1\n      for 1\n        events 1\n  once more 0\n  somebody has read a part 0\n  somebody has written more 1\n      for 1\n        events 1\n  once more 0\n  after EPOLL_CTL_MOD 1\n      for 2\n        events 1\n  once more 0\n  nobody can write 1\n      for 2\n        events 17\n  once more 0\nEPOLLONESHOT\n  somebody has written before 1\n      for 1\n        events 1\n  once more 0\n  somebody has read a part 0\n  somebody has written more 0\n  once more 0\n  after EPOLL_CTL_MOD 1\n      for 2\n        events 1\n  once more 0\n  nobody can write 0\n  once more 0\nEPOLLET and EPOLLONESHOT\n  somebody has written before 1\n      for 1\n        events 1\n  once more 0\n  somebody has read a part 0\n  somebody has written more 0\n  once more 0\n  after EPOLL_CTL_MOD 1\n      for 2\n        events 1\n  once more 0\n  nobody can write 0\n  once more 0\nthree always have something. All of them have their turn\n  room for one, three times: how often was it the first 1\n    the second 1\n    the third 1\n  room for two, three times: the first 2\n    the second 2\n    the third 2\n  room for three, once: the first 1\n    the second 1\n    the third 1\nnothing is there\n  room for 0 -22\n  for -1 -22\n  for 2^31 - 1 -22\n  for 2^32 + 1 0\n  for the events nowhere 0\n  in the kernel -14\n  where one may only read 0\n  nowhere, and room for 0 -22\n  a closed descriptor -9\n  -1 -9\n  a pipe -22\n  a pipe, and the events in the kernel -14\nsomething is there\n  room for 0 -22\n  for -1 -22\n  for 2^31 - 1 -22\n  for 2^32 + 1 1\n  for the events nowhere -14\n  in the kernel -14\n  where one may only read -14\n  nowhere, and room for 0 -22\n  a closed descriptor -9\n  -1 -9\n  a pipe -22\n  a pipe, and the events in the kernel -14\nwritten there 0\nit's still there 1\n      for 1\n        events 1\nEPOLLET -14\n  it's still there 1\n      for 1\n        events 1\nEPOLLONESHOT -14\n  it's still there 1\n      for 1\n        events 1\na child writes: for ever 1\n      for 1\n        events 1\nnobody can write any more: for a long time 1\n      for 1\n        events 16\nits list is empty, and a second thread puts something in it\n  for ever 1\n      for 2\n        events 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      20,
+      21,
+      22,
+      23,
+      25,
+      57,
+      59,
+      63,
+      64,
+      98,
+      113,
+      199,
+      210,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

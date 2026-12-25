@@ -7,6 +7,7 @@ mod collections;
 mod frames;
 mod free_list;
 mod heap;
+mod image;
 mod list;
 mod live;
 #[cfg(carrick_planted)]
@@ -19,6 +20,7 @@ mod transfer;
 
 pub use collections::*;
 pub use frames::*;
+pub use image::*;
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;

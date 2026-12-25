@@ -420,7 +420,7 @@ The origin lives in the commit trailer and one line at the top of the crate. No 
 2. Every host write to guest RAM goes through one call. The soft CPUs need it to drop stale code. This includes writes by the host file and network code.
 3. A CPU is made, run and dropped on one thread. The only handle that crosses threads can do nothing but kick.
 4. A kick is owed to the next run if the CPU isn't running, and kicks merge. HVF does this itself; KVM and soft must match.
-5. All backends use the pinned CPU model in `cpuid.rs`. On arm64 the soft CPU gives user code no LSE, so a common model means hiding LSE elsewhere or adding it to the soft CPU. **This needs a decision.**
+5. All backends use the pinned CPU model in `cpuid.rs`. On arm64 the soft CPU gave user code no LSE. **Decided with #4711:** it gets LSE, and every arm64 host shows one list, `carrick_wire::arm64::SHOWN` (`DESIGN.md` 4.3).
 
 **Kernel core**
 

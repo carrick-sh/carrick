@@ -177,7 +177,7 @@ impl Packed {
         let (node, what) = self.node(nr)?;
         let what = match what {
             What::Folder(_) => Inside::Folder,
-            What::File(bytes) => Inside::File(self.piece(bytes).into()),
+            What::File(bytes) => Inside::File(self.piece(bytes.piece()).into()),
             What::Link(way) => Inside::Link(self.piece(way).into()),
             What::Special => Inside::Special,
         };
@@ -366,7 +366,7 @@ fn packing_twice_gives_the_same_bytes() {
     let bytes = root
         .iter()
         .filter_map(|(_, _, nr)| match first.node(*nr).unwrap().1 {
-            What::File(bytes) => Some(bytes.at()),
+            What::File(bytes) => Some(bytes.piece().at()),
             What::Folder(_) | What::Link(_) | What::Special => None,
         });
     let bytes: Vec<_> = bytes.collect();
@@ -605,7 +605,7 @@ fn nothing_lies_between_two_files() {
     let mut last = 0;
     let nodes = (1..).map_while(|nr| packed.node(node_nr(nr)).ok());
     let bytes = nodes.filter_map(|(_, what)| match what {
-        What::File(bytes) => Some(bytes),
+        What::File(bytes) => Some(bytes.piece()),
         What::Folder(_) | What::Link(_) | What::Special => None,
     });
     let bytes: Vec<_> = bytes.collect();
