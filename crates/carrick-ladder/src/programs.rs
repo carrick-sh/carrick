@@ -863,9 +863,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
-    // `mmap`, for a list at the end of a page.
-    ("poll", Lacks::Everywhere),
-    ("poll-old", Lacks::Everywhere),
     ("wait4-clones-usr1", Lacks::Everywhere),
     // In a child it says that it has to be process 1, and ends.
     ("wait4-last-signals", Lacks::As(Form::First)),
