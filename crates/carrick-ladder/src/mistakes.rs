@@ -3,6 +3,12 @@ carrick_wire::mistakes! {
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder layers::our_image_is_the_same_in_layers_and_as_one"
         says "assertion `left == right` failed"];
+    /// The same in the root. Nobody asks for that name but `lists ours`.
+    AMarkInTheRootIsForgotten => ["carrick-ladder layers::our_image_is_the_same_in_layers_and_as_one"
+        says "assertion `left == right` failed"];
+    /// Each file and folder in a folder of ours has every right.
+    EverybodyMayDoAll => ["carrick-ladder layers::a_folder_has_what_our_image_has"
+        says "has the rights 777"];
     /// Two names of one file become two files.
     AHardLinkIsACopy => ["carrick-ladder layers::a_folder_has_what_our_image_has"
         says "is another file"];

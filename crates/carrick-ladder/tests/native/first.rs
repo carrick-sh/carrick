@@ -21,8 +21,13 @@ fn docker_starts_what_the_list_says() {
             let run = run.expect("Docker answers");
             let said = run.stdout.unwrap_or_default();
             let mut want = vec![format!("argument {}", first.command)];
+            let mut reason = "";
             let codes: &[u8] = match first.docker {
                 Docker::Ends(code) => &[code],
+                Docker::Refuses(words) => {
+                    reason = words;
+                    &[125]
+                }
                 Docker::Fails => &[1, 255],
                 Docker::Starts(path) => {
                     if path == "/bin/script" {
@@ -43,7 +48,9 @@ fn docker_starts_what_the_list_says() {
             let mut lines = said.lines();
             // In this order, and with others between them.
             let heard = want.iter().all(|want| lines.any(|line| line == want));
-            if !ended || heard != matches!(first.docker, Docker::Starts(_)) {
+            let why = run.stderr.as_deref().unwrap_or_default();
+            if !ended || !why.contains(reason) || heard != matches!(first.docker, Docker::Starts(_))
+            {
                 let mut wrong = wrong.lock().expect("nobody panics with it");
                 let said = (run.status, said, run.stderr);
                 wrong.push(format!("{first:?}: {said:?}"))
