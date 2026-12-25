@@ -1,5 +1,27 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// The packed file of an image has its name while somebody still writes it.
+    HalfAPackHasAName => ["carrick-oci packed::a_pack_that_was_interrupted_isnt_used" says "half of it has a name"];
+    /// Each process that is killed while it packs leaves a file as large as the image, and only a clean-up takes it away.
+    HalvesPileUp => ["carrick-oci packed::whoever_packs_next_deletes_the_half" says "more than one half"];
+    /// Two processes pack the same image at once, and take twice the disk and the time.
+    TwoPackAtOnce => ["carrick-oci packed::two_processes_pack_once" says "it doesn't wait"];
+    /// Whoever had to wait for a packed file makes it once more.
+    TheSecondDoesntLook => ["carrick-oci packed::two_processes_pack_once" says "it packs once more"];
+    /// A packed file whose head is damaged stays, and nobody can start the image again.
+    ADamagedPackStays => ["carrick-oci packed::a_damaged_pack_is_made_again" says "BadImage"];
+    /// The image has a file that carrick replaces, and every file behind that one has the bytes of the one before it.
+    TheNextFileWillDo => ["carrick-oci packed::a_file_that_carrick_replaces_is_passed_over" says "of another file"];
+    /// Somebody has packed the image with larger limits, and whoever has smaller ones gets it.
+    OnlyThePackerLooksAtTheSize => ["carrick-oci packed::a_packed_file_can_be_too_large" says "larger than allowed"];
+    /// The container starts without the image's own command.
+    TheSettingsStayBehind => ["carrick-oci packed::a_packed_image_says_how_it_is_started" says "what the image says"];
+    /// To make the paths of all files takes long, and nobody can stop it.
+    NobodyAsksForPaths => ["carrick-oci packed::whoever_waits_is_asked_between_paths" says "nobody was asked"];
+    /// One file has a very long name and many short ones. The long one counts once, and somebody goes along it each time.
+    TheFirstNameIsFree => ["carrick-oci packed::a_long_name_counts_for_each_other_one" says "it isn't refused"];
+    /// The packed files of images that are gone fill the disk.
+    PackedFilesStay => ["carrick-oci packed::a_clean_up_takes_what_nobody_can_name" says "it's still there"];
     /// A blob has its name while its bytes are still coming. After a kill there is a bad file under a good digest.
     NamedAtOnce => ["carrick-oci kill::a_kill_at_any_step_leaves_a_good_store" says "a bad file under a good digest"];
     /// An image has its name before its layers are here.

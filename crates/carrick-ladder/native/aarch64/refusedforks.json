@@ -1,0 +1,28 @@
+{
+  "program": "refusedforks",
+  "arch": "aarch64",
+  "program_sha256": "802ec7b303f1b1287d152a8e69306fae9f8a793234520e062dde8b7674deac86",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 81,
+  "stdout_sha256": "92e5c26b91917a442170e9ffa8d4c0aa2ae395f6d4cfd56c52aaed61cf864df1",
+  "stdout": "a fork is refused -12\n  and once more -12\nthe next child's number is higher by 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "15fbf16335e3fa957d4752a715818591d57c83c3c362668de9739ed36f8bafda",
+    "noticed": [
+      64,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

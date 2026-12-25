@@ -28,6 +28,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_fork_in_the_middle_of_a_touch"),
     each_cpu("a_touch_waits_for_a_fork"),
     each_cpu("a_touch_comes_between_two_pieces"),
+    each_cpu("a_child_sees_one_moment"),
     each_cpu("a_write_comes_before_the_flush"),
     each_cpu("a_fork_finds_each_open_page"),
     each_cpu("what_goes_in_one_stays_in_the_other"),

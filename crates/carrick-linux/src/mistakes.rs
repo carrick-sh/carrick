@@ -13,6 +13,18 @@ carrick_wire::mistakes! {
     WhatWasThereStays => ["carrick-linux nothing_lies_between_two_files" says "behind the end of a file"];
     /// `echo hello` in a container writes an empty line.
     OnlyItsNameGoesAlong => ["carrick-linux container::tests::a_container_says_what_to_run" says "what the kernel gets to run"];
+    /// `docker run image help` runs `help`, and not the image's own program with that word.
+    TheCommandReplacesAll => ["carrick-linux container::tests::an_image_says_how_it_is_started"
+        says "what was behind the entry point"];
+    /// An image wants to run as `nobody`, and runs as root without a word.
+    AnotherUserIsRoot => ["carrick-linux container::tests::another_user_is_refused_until_somebody_says_root"
+        says "nobody said so"];
+    /// Whoever starts a container sets a variable, and the program gets the image's.
+    TheFirstVariableCounts => ["carrick-linux container::tests::whoever_starts_it_has_the_last_word"
+        says "the last one counts"];
+    /// An image says `HOME=`, and its program doesn't know where its home is.
+    AnEmptyHomeStays => ["carrick-linux container::tests::whoever_starts_it_has_the_last_word"
+        says "an empty HOME is none"];
     /// Whoever writes to one name of a file doesn't see it under the other.
     AHardLinkIsACopy => ["carrick-linux a_folder_comes_back_as_it_was" says "links: 1"];
     /// The image has a file of the host that isn't in the folder.
@@ -34,7 +46,7 @@ carrick_wire::mistakes! {
     /// Somebody changes what is packed, and an image from before that is used for ever.
     OtherBytesHaveTheSameVersion => ["carrick-linux other_bytes_have_another_version" says "raise `VERSION`"];
     /// An image without an end fills the disk.
-    AnyAmountIsPacked => ["carrick-linux pack::tests::an_image_that_no_machine_can_map_is_refused" says "there is no room"];
+    AnyAmountIsPacked => ["carrick-linux pack::tests::an_image_that_no_machine_can_map_is_refused" says "with /, the image is too large"];
     /// The room for all texts is as large as the names need, and a file's bytes lie where the links lead. Nobody sees it in a
     /// small image, because the texts are filled up to a page.
     LinksTakeNoRoom => ["carrick-linux long_texts_have_room" says "a long text has lost its room"];

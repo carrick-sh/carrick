@@ -27,6 +27,9 @@ carrick_wire::mistakes! {
     /// A process ends with very many open files, and its CPU hears nothing until all are closed.
     AnEndNeverPauses => ["carrick-ladder an_end_with_many_files_looks_at_the_clock"
         says "the parent goes on before the sleeper"];
+    /// The same for one that has very many children, until all of them have another parent.
+    AParentsEndNeverPauses => ["carrick-ladder an_end_with_many_children_looks_at_the_clock"
+        says "the parent goes on before the sleeper"];
     /// It closes some of them, and its parent hears of the end while the others are still open.
     AnEndStopsAtItsFirstPause => ["carrick-ladder the_last_of_many_closes_beside_the_parent"
         says "is still open for the host"];
