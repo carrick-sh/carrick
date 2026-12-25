@@ -1194,15 +1194,7 @@ impl<S: Sys> Space<S> {
                     self.give_back(at, layout, piece, old)
                 }
             }
-            Becomes::Forgotten => {
-                self.own_lists(at, layout, now, rooms);
-                self.pages_go(at, layout, now, rooms, old);
-                if now.is_whole {
-                    self.block_goes(at, layout, BlockNr::of(piece.start), old)
-                } else if rooms.has_taken && !wrong!(ForgottenBlocksStay) {
-                    self.give_back_empty(at, layout, piece, left, old)
-                }
-            }
+            Becomes::Forgotten => self.forget_piece(at, layout, now, left, rooms, old),
             Becomes::New(new) => {
                 self.take_out(at, layout, now, rooms, old);
                 if now.is_whole {
@@ -1248,6 +1240,24 @@ impl<S: Sys> Space<S> {
         match stops {
             Some(_) => Err(MapError::Refused),
             None => Ok(left),
+        }
+    }
+    /// The pages of a piece go, and its mappings stay. `left` is what is behind it.
+    fn forget_piece(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        now: Piece,
+        left: Option<VaRange>,
+        rooms: &mut Rooms<S>,
+        old: &mut Shootdown<'_, S>,
+    ) {
+        self.own_lists(at, layout, now, rooms);
+        self.pages_go(at, layout, now, rooms, old);
+        if now.is_whole {
+            self.block_goes(at, layout, BlockNr::of(now.range.start), old)
+        } else if rooms.has_taken && !wrong!(ForgottenBlocksStay) {
+            self.give_back_empty(at, layout, now.range, left, old)
         }
     }
     /// The first mapping in `piece` becomes as `new` says, as far as it is in there. Returns what is behind it.
