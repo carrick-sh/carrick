@@ -96,6 +96,7 @@ These work:
 | `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
 | `munmap` | both | All of it |
 | `mprotect` | both | All of it |
+| `mremap` | both | All of it, for private memory. A program can have no other yet |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
 | `prctl` | both | Only `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
@@ -132,7 +133,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
 - Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
@@ -292,8 +293,9 @@ any time.
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
-| **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
+| **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved | Linux keeps something of its own for each, and there is nothing like that here |
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
+| **An `mremap` to a new place that fails** | Nothing has changed. Linux finds some mistakes late: when what should move isn't all in one mapping (EFAULT), or when the new place is too low (EPERM). By then it may have made room at the new place, and cut off the pages that are to go | Whoever hears of a mistake still has what it had |
 | **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
@@ -313,6 +315,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
 | **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
 | **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
+| **`mremap` over several mappings** | With `MREMAP_FIXED` and the same length it answers EFAULT, as Linux 6.12 does. Linux 7.0 moves them all |
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |

@@ -52,8 +52,8 @@ pub use fd::{
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use mapping::{
-    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
-    Stretch,
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, MoveFlags, NewRights,
+    PageSize, Stretch,
 };
 pub use owner::{FileKind, Owner};
 pub use payload::{File, First, Payload, Told};

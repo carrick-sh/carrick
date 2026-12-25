@@ -36,6 +36,25 @@ carrick_wire::mistakes! {
     ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There is no large page, and what was at that place is still there. On Linux it's gone.
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// `mremap` makes a mapping longer than all memory, and nobody asks whether there is enough.
+    AGrownPartIsFree => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// After `MREMAP_DONTUNMAP` there are two places that somebody may write to, and nobody asks whether there is enough for both.
+    BothPlacesShareAPromise => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// There is no room behind a mapping, and it goes elsewhere, although the program hasn't said that it may.
+    AMappingMovesUnasked => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// A mapping gets shorter, and all of it is still there.
+    WhatIsCutOffStays => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// A mapping gets shorter and goes to where its last pages have been. On Linux that is a mistake.
+    ANewPlaceMeetsWhatIsCutOff => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// `MREMAP_DONTUNMAP` doesn't look where the program would like to have the pages.
+    ANewPlaceIsNoMatter => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
+    /// A program finds the pages that nobody gets, right below its stack.
+    WhatIsKeptFreeMoves => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
 }

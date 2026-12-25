@@ -96,6 +96,7 @@ where
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
@@ -129,7 +130,7 @@ where
         | Call::Getdents64
         | Call::Fadvise64
         | Call::Ioctl => Err(Early::Unwritten),
-        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
+        Call::Madvise => Err(Early::Unwritten),
         Call::Getuid
         | Call::Geteuid
         | Call::Getgid

@@ -1,4 +1,5 @@
-//! What a program says about its memory: mmap(2), munmap(2), mprotect(2). The program `mappings` asks real Linux.
+//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2). The programs `mappings`, `moves` and
+//! `remaps` ask real Linux.
 use crate::{Cpu, FromAnyArg, FromArg, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
@@ -65,11 +66,15 @@ impl FromAnyArg for NewRights {
 }
 
 /// A length in bytes, as the whole pages that it takes. What none and too many are depends on the call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Length(Pages);
 impl Length {
     pub const fn is_none(self) -> bool {
         self.0.0 == 0
+    }
+    /// As mremap(2) has it: nothing is left if the last page is more than an address can say *(record of `remaps`)*.
+    pub fn or_none(self) -> Length {
+        self.in_large(Pages(1))
     }
     /// Up to whole large pages of this size. Nothing is left if that is more than an address can say *(record of `orders`)*.
     pub fn in_large(self, its_pages: Pages) -> Length {
@@ -112,8 +117,8 @@ impl FromArg for MapOffset {
         whole.then_some(MapOffset(Pages(index(raw.div_ceil(PAGE as u64)))))
     }
 }
-/// The address that munmap(2) and mprotect(2) take. A program on arm64 may keep a mark of its own in the top byte, and these
-/// two look away from it. mmap(2) and brk(2) don't, nor do calls that copy.
+/// The address that munmap(2) and mprotect(2) take, and the old one of mremap(2). A program on arm64 may keep a mark of its own in
+/// the top byte, and these look away from it. mmap(2) and brk(2) don't, nor do calls that copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkedVa<C: Cpu>(
     /// Without the mark. Any number that a program passes for an address.
@@ -134,6 +139,10 @@ pub enum Stretch {
 impl<C: Cpu> MarkedVa<C> {
     pub const fn is_whole_page(self) -> bool {
         self.0.is_multiple_of(PAGE as u64)
+    }
+    /// `None` if it's outside of the user half.
+    pub const fn start(self) -> Option<UserVa> {
+        UserVa::new(self.0)
     }
     /// So many pages from here on. This has to be the start of one.
     pub fn stretch(self, Length(pages): Length) -> Stretch {
@@ -268,5 +277,38 @@ impl<C: Cpu> OnlyHere for MapFlags<C> {}
 impl<C: Cpu> FromAnyArg for MapFlags<C> {
     fn from_any_arg(raw: u64) -> Self {
         MapFlags(low_half(raw), PhantomData)
+    }
+}
+
+/// The flags of mremap(2). Each combination that it refuses is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveFlags {
+    /// None of them: the mapping stays where it is, whatever length it gets.
+    Stays,
+    /// `MREMAP_MAYMOVE`: it goes elsewhere if there is no room.
+    May,
+    /// And `MREMAP_FIXED`: it goes to this place, whatever is there.
+    To,
+    /// `MREMAP_DONTUNMAP`: its pages go elsewhere, and a mapping without any stays. The place is a hint, unless it's fixed.
+    LeavesZeros { is_fixed: bool },
+}
+impl OnlyHere for MoveFlags {}
+impl FromArg for MoveFlags {
+    fn from_arg(raw: u64) -> Option<MoveFlags> {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        const DONTUNMAP: u64 = 4;
+        const TO: u64 = MAYMOVE | FIXED;
+        const LEAVES: u64 = MAYMOVE | DONTUNMAP;
+        const LEAVES_TO: u64 = LEAVES | FIXED;
+        match raw {
+            0 => Some(MoveFlags::Stays),
+            MAYMOVE => Some(MoveFlags::May),
+            TO => Some(MoveFlags::To),
+            FIXED if wrong!(APlaceIsLeaveToMove) => Some(MoveFlags::To),
+            LEAVES => Some(MoveFlags::LeavesZeros { is_fixed: false }),
+            LEAVES_TO => Some(MoveFlags::LeavesZeros { is_fixed: true }),
+            _ => None,
+        }
     }
 }

@@ -1427,7 +1427,8 @@ impl<S: Sys> Space<S> {
         moves: &Moves,
         pages: VaRange,
     ) {
-        let (mut old, mut spare) = (Shootdown::new(self), Some(Spare::none()));
+        let mut old = Shootdown::new(self);
+        let mut spare = Some(Spare::none());
         let mut next = Some(pages);
         while let Some(left) = next {
             if wrong!(AKillHalvesAMove) && me.word().alive().is_err() {

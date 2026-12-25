@@ -35,6 +35,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Mmap,
     Call::Munmap,
     Call::Mprotect,
+    Call::Mremap,
     Call::Getrandom,
     Call::ArchPrctl,
     Call::Prctl,
@@ -280,6 +281,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("pingpong"),
     linux("maps"),
     linux("mappings"),
+    linux("remaps"),
     linux("orders"),
     linux("deepstack"),
     linux("waits"),
@@ -647,6 +649,7 @@ const SLICE_2: &[Case] = &[
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("mappings"),
+    Case::plain("remaps"),
     Case::plain("orders"),
     Case {
         name: "mappings-child",

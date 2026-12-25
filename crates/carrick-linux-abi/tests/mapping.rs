@@ -1,4 +1,5 @@
-//! What mmap(2), munmap(2) and mprotect(2) take. `maps` and `mappings` ask Linux, and `carrick-ladder` compares.
+//! What mmap(2), munmap(2), mprotect(2) and mremap(2) take. `maps`, `mappings`, `moves` and `remaps` ask Linux, and
+//! `carrick-ladder` compares.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_linux_abi::*;
 
@@ -89,6 +90,10 @@ fn a_length_in_large_pages() {
         let len = Length::from_any_arg(raw).in_large(its_pages);
         assert_eq!(len.pages(), want.map(Pages), "{raw:#x} bytes");
     }
+    // As mremap(2) has it, in pages of the usual size.
+    let len = |raw| Length::from_any_arg(raw).or_none();
+    assert!(len(u64::MAX).is_none() && !len(0_u64.wrapping_sub(PAGE as u64)).is_none());
+    assert_eq!(len(PAGE as u64 + 1).pages(), Some(Pages(2)));
 }
 /// A program may name an end that no address space has. How much of that is inside, and whether it has an end at all, are two
 /// questions.
@@ -151,6 +156,25 @@ fn only_arm64_has_marks() {
         assert_eq!(at, x86, "{raw:#x} on x86-64");
         let at = start(MarkedVa::<Aarch64>::from_any_arg(raw).stretch(page));
         assert_eq!(at, arm, "{raw:#x} on arm64");
+    }
+}
+/// What mremap(2) refuses, and the records of `moves` and `remaps`.
+#[test]
+fn what_the_flags_of_mremap_say() {
+    for (raw, says) in [
+        (0, Some(MoveFlags::Stays)),
+        (1, Some(MoveFlags::May)),
+        (2, None),
+        (3, Some(MoveFlags::To)),
+        (4, None),
+        (5, Some(MoveFlags::LeavesZeros { is_fixed: false })),
+        (6, None),
+        (7, Some(MoveFlags::LeavesZeros { is_fixed: true })),
+        (8, None),
+        (9, None),
+        (1 << 32 | 1, None),
+    ] {
+        assert_eq!(MoveFlags::from_arg(raw), says, "{raw:#x}")
     }
 }
 #[test]
