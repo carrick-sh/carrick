@@ -150,6 +150,9 @@ impl Ring {
     ///
     /// Bare: a count of numbers in the ring.
     pub fn waiting(&self) -> u32 {
+        if wrong!(NothingLiesInARing) {
+            return 0;
+        }
         let head = self.head.load(Relaxed);
         self.tail.load(Relaxed).wrapping_sub(head)
     }

@@ -135,7 +135,7 @@ impl Machine {
         self.shutdown_counted(grace).map(drop)
     }
     /// Ends a machine that no longer answers, without asking its kernel. Whoever waits for something in it, on
-    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing.
+    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing, and what everybody waited for ([`Wreck::stood`]).
     ///
     /// Nothing here does this by itself, however long it takes. If there should be a limit, call it from a
     /// thread of your own when the time is up. A thread that hangs in a write to what this process has lent goes

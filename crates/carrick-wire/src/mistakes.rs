@@ -46,6 +46,10 @@ crate::mistakes! {
         "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
         "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
         "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    /// Somebody gives up on a machine, and hears that no answer was left in a ring. So no wake-up seems to be lost.
+    NothingLiesInARing => [
+        "carrick-wire a_ring_says_how_many_nobody_has_taken" says "nobody has taken them",
+        "carrick whoever_gives_up_hears_what_nobody_took" says "nobody says"];
     /// It says that there is nothing after a single look.
     PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
         says "neither found nor told"];

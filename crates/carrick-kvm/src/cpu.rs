@@ -283,7 +283,10 @@ impl Cpu for KvmCpu {
 }
 impl KvmCpu {
     /// Whether the CPU was in a HLT when it left, which interrupts wait for it, which it hasn't finished, and what time it is by the
-    /// counter that the kernel notes everything with. A CPU that sleeps while one waits is one that nobody has woken.
+    /// counter that the kernel notes everything with.
+    ///
+    /// All that is of now, and the CPU may have left long ago. So an interrupt may have come only since, from a CPU that still ran or
+    /// from a thread of the host. Only what stood before anybody was kicked can show that a wake-up is lost.
     ///
     /// Bare: what each register says, by its name.
     fn interrupts(&self) -> io::Result<[(&'static str, u64); 4]> {

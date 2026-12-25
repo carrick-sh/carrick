@@ -13,21 +13,22 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_at_zero,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
-    SlotId, SlotTable, Span, Stumbling, index, wrong,
+    SlotId, SlotTable, Span, Stumbling, Ticks, index, wrong,
 };
 use std::{
     collections::TryReserveError,
     hint, io,
+    num::NonZeroU64,
     ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// What no correct kernel does. Whoever gets it stops the machine first, and lets go of the reply after
@@ -377,24 +378,40 @@ impl Wire {
             })
             .collect();
         let notes = trace(&self.ram, &self.record);
+        // The boot record says what the wall clock was when the CPUs' counter was 0. A note from just now would say the same of it, and an
+        // older one says a later time, by its age. If somebody has set the clock since the machine began, the ages are wrong by that
+        // much, and may be negative.
+        let now = SystemTime::now();
+        let hz = NonZeroU64::new(self.record.counter_hz).unwrap_or(NonZeroU64::MIN);
+        let age = |time| {
+            let zero = wall_at_zero(now, Ticks(time), hz);
+            zero.0.saturating_sub(self.record.wall.0) / 1_000
+        };
         let latest = notes.iter().flatten().map(|note| note.time).max();
-        let latest = latest.unwrap_or_default();
-        let hz = self.record.counter_hz;
-        all.push(format!(
-            "the last note of all is of {latest:#x}, by a counter that makes {hz} ticks a second"
-        ));
+        let youngest = latest.map(age).unwrap_or_default();
+        let from = if wrong!(AgesCountFromTheLastNote) {
+            youngest
+        } else {
+            0
+        };
+        let age = |time| age(time).saturating_sub(from);
+        all.push(match latest {
+            Some(time) => format!(
+                "the last note of all is {}us old: {time:#x}, by a counter that makes {hz} ticks a second",
+                age(time)
+            ),
+            None => "no CPU has noted anything".into(),
+        });
         for (cpu, notes) in (0..self.record.cpus).zip(&notes) {
             let rings = self.rings(CpuId(cpu));
             let (requests, answers) = (rings.outbox.waiting(), rings.replies.waiting());
             let mut line = format!(
-                "cpu {cpu}: {requests} requests that we haven't taken, {answers} answers that it hasn't taken. Its last notes:"
+                "cpu {cpu}: {requests} requests that we haven't taken, {answers} answers that it hasn't taken. Its last notes, and how old they are:"
             );
             for note in notes.iter().rev().take(NOTES).rev() {
-                let before = latest.saturating_sub(note.time);
-                let us = u128::from(before).saturating_mul(1_000_000);
-                let us = us.checked_div(hz.into()).unwrap_or_default();
                 let (event, thread, about) = (note.event, note.thread, note.about);
-                line += &format!(" -{us}us {event:?}(thread {thread}, {about:#x})")
+                let us = age(note.time);
+                line += &format!(" {us}us {event:?}(thread {thread}, {about:#x})")
             }
             all.push(line)
         }

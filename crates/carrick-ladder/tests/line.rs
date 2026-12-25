@@ -20,6 +20,7 @@ use std::{
     fs::File,
     io::{self, PipeReader, Read},
     num::NonZeroU64,
+    ops::Range,
     os::fd::AsRawFd,
     sync::{
         Arc, LazyLock,
@@ -27,7 +28,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
@@ -537,8 +538,8 @@ fn busy(machine: &Machine) -> [Running; 4] {
         running
     })
 }
-/// A program computes for ever, and the other CPU sleeps. Whoever gives up on the machine hears both, and what the host still owes the
-/// kernel.
+/// A program computes for ever, and the other CPU sleeps. Whoever gives up on the machine hears both, for how long nobody has noted
+/// anything, and what the host still owes the kernel.
 ///
 /// All of that comes true a moment after the program runs, and later on a busy host. So each machine has twice as long as the one before.
 #[test]
@@ -548,8 +549,11 @@ fn whoever_gives_up_hears_how_it_stood() {
         stood: String,
         cpus: String,
         wreck: String,
+        /// How long the machine was left alone, and how old it was in the end.
+        times: Range<Duration>,
     }
     let heard = |time| {
+        let begin = Instant::now();
         let machine = machine();
         let running = machine.run(program("toy_spins")).expect("a launch");
         running.loaded().expect("it runs");
@@ -563,8 +567,14 @@ fn whoever_gives_up_hears_how_it_stood() {
         let Ok([stood, cpus]) = <[_; 2]>::try_from(all) else {
             panic!("it says two things")
         };
+        let times = time..begin.elapsed();
         let wreck = machine.give_up().to_string();
-        Heard { stood, cpus, wreck }
+        Heard {
+            stood,
+            cpus,
+            wreck,
+            times,
+        }
     };
     let lacks = |heard: &Heard| -> Option<String> {
         let nobody = |part: &str, all: &str| {
@@ -582,10 +592,21 @@ fn whoever_gives_up_hears_how_it_stood() {
         ];
         let mut both = [&heard.stood, &heard.wreck].into_iter();
         let owes = both.find_map(|all| owes.iter().find_map(|part| nobody(part, all)));
+        let age = heard.stood.split_once("the last note of all is ");
+        let age = age.and_then(|(_, says)| says.split_once("us old")?.0.parse().ok());
+        let age = Duration::from_micros(age.unwrap_or(u64::MAX));
+        // It may note something after we begin to wait.
+        let (least, most) = (heard.times.start / 2, heard.times.end);
+        let young = || {
+            let says = "nobody can say that the last note is as old as that";
+            let fits = (least..=most).contains(&age);
+            (!fits).then(|| format!("{says}: {age:?}, and not {least:?} to {most:?}"))
+        };
         // Only KVM knows whether a CPU sleeps.
         let kvm = cfg!(target_arch = "x86_64");
         let mut both = [&heard.cpus, &heard.wreck].into_iter().filter(|_| kvm);
         let states = [" halted=0x0 ", " halted=0x1 "];
+        let owes = owes.or_else(young);
         owes.or_else(|| both.find_map(|all| states.iter().find_map(|part| nobody(part, all))))
     };
     alone(move || {

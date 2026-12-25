@@ -87,6 +87,9 @@ carrick_wire::mistakes! {
         says "copies for a pipe that is full"];
     /// Somebody gives up on a machine, and nobody knows what everybody waited for.
     NobodySaysHowItStood => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says"];
+    /// Whoever gives up hears how much older each note is than the last one. If all CPUs have slept for half a minute, that looks
+    /// like a machine that was busy just now.
+    AgesCountFromTheLastNote => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "the last note is as old as that"];
     /// A test that may hang watches its machine, and the machine lives for as long as the test.
     AWatchKeepsTheMachine => ["carrick shutdown_joins_every_thread" says "after the last clone went"];
     /// The machine ends just when somebody has made room in a pipe, and the host doesn't look again.
