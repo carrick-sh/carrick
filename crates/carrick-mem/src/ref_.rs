@@ -143,16 +143,79 @@ impl<T: ?Sized> Deref for Ref<T> {
 }
 impl<T: ?Sized> Drop for Ref<T> {
     fn drop(&mut self) {
-        let inner = self.inner();
+        let bury = self.inner().pool.bury;
+        if let Some(errand) = self.lets_go() {
+            // SAFETY: that was the last count.
+            unsafe { bury(errand) }
+        }
+    }
+}
+impl<T: ?Sized> Ref<T> {
+    /// If that was the last count, the object's errand. It's ours alone then, and stays valid until it has run. Nobody uses this
+    /// `Ref` any more.
+    fn lets_go(&self) -> Option<NonNull<Errand>> {
         // Whoever ends it sees all that the others did with it before they let go.
         let order = order!(Release, ARefGoesInSilence);
-        if inner.count.fetch_sub(1, order) == 1 {
-            if !wrong!(TheLastRefLooksAtNothing) {
-                fence(Acquire);
-            }
-            // SAFETY: the errand is the first field, and that was the last count.
-            unsafe { (inner.pool.bury)(self.0.cast()) }
+        if self.inner().count.fetch_sub(1, order) != 1 {
+            return None;
         }
+        if !wrong!(TheLastRefLooksAtNothing) {
+            fence(Acquire);
+        }
+        // It's the first field.
+        Some(self.0.cast())
+    }
+}
+/// For whoever lets go of many `Ref`s, and wants the objects to end in the other order: the one that comes last ends first. It needs
+/// no memory, because each object is linked through itself. What is left goes with this.
+pub struct Later<S: Sys> {
+    /// Objects without a `Ref`. Each errand is linked to the one that came before it.
+    first: Option<NonNull<Errand>>,
+    sys: PhantomData<S>,
+}
+impl<S: Sys> Later<S> {
+    pub const fn new() -> Self {
+        let (first, sys) = (None, PhantomData);
+        Later { first, sys }
+    }
+    /// Lets go of it. If that was the last one, its object ends with [`end`](Later::end), and not before.
+    pub fn take<T: ?Sized>(&mut self, object: Ref<T>) {
+        if wrong!(LaterIsAtOnce) {
+            return drop(object);
+        }
+        let object = ManuallyDrop::new(object);
+        if let Some(errand) = object.lets_go() {
+            // SAFETY: that was the last count. So it's valid, and on no list but this one.
+            unsafe { errand.as_ref() }
+                .next
+                .set(self.first.replace(errand))
+        }
+    }
+    /// So many of them end at this CPU's next drain point, or all if there are fewer. Says whether there may be more.
+    ///
+    /// Bare: a count of objects.
+    pub fn end(&mut self, most: usize) -> bool {
+        for _ in 0..most {
+            let Some(errand) = self.first else {
+                return false;
+            };
+            // SAFETY: `take` put it here, and nobody else has it. Now it's off this list. `push` doesn't sleep.
+            unsafe {
+                self.first = errand.as_ref().next.take();
+                S::drain_list(|list| list.push(errand))
+            }
+        }
+        true
+    }
+}
+impl<S: Sys> Default for Later<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<S: Sys> Drop for Later<S> {
+    fn drop(&mut self) {
+        while !wrong!(LaterForgetsTheRest) && self.end(usize::MAX) {}
     }
 }
 // SAFETY: the object lives at one address until the last clone has gone.

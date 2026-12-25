@@ -9,7 +9,7 @@ use crate::{
     descriptors::{Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
     long_list::LongList,
-    pieces_of, pipe,
+    pieces_of, pipe, signal,
     write::split,
 };
 use carrick_arch::{Arch, PAGE};
@@ -19,7 +19,7 @@ use carrick_linux_abi::{
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
     ReadyCount, SignalSet, TimeSpec, Umask,
 };
-use carrick_mem::{NoMemory, Pool, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{Later, NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 use core::{iter, mem::replace};
@@ -189,31 +189,44 @@ pub(crate) fn close_range<S: Sys>(
 ) -> Result<(), Early> {
     let (which, flags) = (args.which.read()?, args.flags.read()?);
     let open = &me.process.files.open;
-    in_stretches(cx, which, |at, which| open.close_range(at, which, flags))
+    in_stretches(cx, me, which, |at, which, later| {
+        open.close_range(at, which, flags, later)
+    })
 }
 /// For `execve`: the new program has none of the descriptors with close-on-exec.
 pub(crate) fn close_for_exec<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
     let open = &me.process.files.open;
-    in_stretches(cx, Fd::STDIN, |at, first| open.close_for_exec(at, first))
+    in_stretches(cx, me, Fd::STDIN, |at, first, later| {
+        open.close_for_exec(at, first, later)
+    })
 }
 /// Whoever is ready has a turn after each stretch, and a kill is heard there. `one` says what is left.
+///
+/// The files themselves end afterwards, in stretches too. A kill doesn't cut that short, because nobody else has these files
+/// any more.
 fn in_stretches<S: Sys, T>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     all: T,
-    mut one: impl FnMut(&mut At<'_, Top>, T) -> Option<T>,
+    mut one: impl FnMut(&mut At<'_, Top>, T, &mut Later<S>) -> Option<T>,
 ) -> Result<(), Early> {
-    let mut left = one(&mut cx.at, all);
+    let mut later = Later::new();
+    let mut heard = Ok(());
+    let mut left = one(&mut cx.at, all, &mut later);
     while let Some(some) = left {
-        let alive = cx.breathe();
-        if !wrong!(ClosingIsDeaf) {
-            alive.or(Err(Early::Dying))?
+        heard = signal::breathe(cx, me);
+        if heard.is_err() && !wrong!(ClosingIsDeaf) {
+            break;
         }
         if wrong!(ClosingStopsAtABreath) {
             break;
         }
-        left = one(&mut cx.at, some)
+        left = one(&mut cx.at, some, &mut later)
     }
-    Ok(())
+    while later.end(Files::<S>::IN_ONE_STRETCH) && !wrong!(TheirEndIsOneStretch) {
+        heard = heard.and(signal::breathe(cx, me))
+    }
+    heard
 }
 arguments! {
     pub(crate) struct FstatArgs<C: Cpu> {

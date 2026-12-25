@@ -96,16 +96,16 @@ fn rows(at: &mut At<'_, Top>, files: &Files<Fake>) -> Vec<(Fd, *const OpenFile<F
 }
 /// The whole range, one stretch after the other. A real call gives way in between.
 fn close_range(at: &mut At<'_, Top>, files: &Files<Fake>, which: FdRange, flags: CloseRangeFlags) {
-    let mut left = Some(which);
+    let (mut left, mut later) = (Some(which), Later::new());
     while let Some(which) = left {
-        left = files.close_range(at, which, flags)
+        left = files.close_range(at, which, flags, &mut later)
     }
 }
 /// The same for `execve`.
 fn close_for_exec(at: &mut At<'_, Top>, files: &Files<Fake>) {
-    let mut next = Some(Fd::STDIN);
+    let (mut next, mut later) = (Some(Fd::STDIN), Later::new());
     while let Some(first) = next {
-        next = files.close_for_exec(at, first)
+        next = files.close_for_exec(at, first, &mut later)
     }
 }
 /// One hold of a fork's copy, in which it gets so many descriptors at most.

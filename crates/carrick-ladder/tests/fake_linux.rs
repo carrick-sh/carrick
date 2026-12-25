@@ -32,7 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
-use std::{io::Read as _, os::fd::AsRawFd as _};
+use std::{
+    io::{Read as _, Write as _},
+    os::fd::AsRawFd as _,
+};
 
 /// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
 struct Thief<S: Sys> {
@@ -475,7 +478,6 @@ fn a_wait_takes_whoever_came_first() {
 /// same, and keep their order: #4694, fact 2, on real Linux. There are more of them than change their parent in one hold.
 #[test]
 fn orphans_come_after_the_others() {
-    const THIRD: u64 = SECOND + 8;
     let orphans = 3..23;
     let mut all = Family::new();
     let child = all.here();
@@ -526,11 +528,7 @@ fn a_sleeper_gets_the_parent_before_its_orphans() {
 /// finds it. All of that is in fork(2).
 #[test]
 fn a_child_has_its_own_descriptors() {
-    const GET_MARK: u64 = 1;
-    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
     const GET_FLAGS: u64 = 3;
-    const SET_FLAGS: u64 = 4;
-    const NONBLOCK: u32 = 0o4_000;
     let mark = |fd: u32| [FCNTL, fd.into(), GET_MARK];
     let (closes, stays) = (CloseOnExec(true), CloseOnExec(false));
     let new = Fd::new(3).expect("a descriptor");
@@ -1092,8 +1090,7 @@ fn a_call_about_a_relative_is_unwritten() {
 fn a_childs_output_closes_beside_its_parent() {
     closes_beside_its_parent("a_childs_output_closes_beside_its_parent", None)
 }
-/// The same for a child with so many descriptors that its end closes them in several stretches. The output has the lowest number but
-/// one, so it's among the last.
+/// The same for a child with so many descriptors that its end closes them in several stretches. The output ends after all of them.
 #[test]
 fn the_last_of_many_closes_beside_the_parent() {
     closes_beside_its_parent("the_last_of_many_closes_beside_the_parent", Some(304))
@@ -1140,73 +1137,130 @@ fn closes_beside_its_parent(name: &str, last: Option<u32>) {
         stop(host)
     })
 }
-/// The highest number goes first when a process ends. So whoever has heard the end of one pipe finds that of another one too, if a
-/// higher number led there. The child has both, and its parent sleeps at the low one. Its end wakes the parent, and just then the
-/// child's CPU stops. Meanwhile a brother ends, so the parent has that one's CPU, and looks at the high one without a wait.
+/// How a child closes all that it has.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Ends,
+    Range,
+    Exec,
+}
+impl Way {
+    const ALL: [Way; 3] = [Way::Ends, Way::Range, Way::Exec];
+}
+/// Whoever closes many numbers, in whatever way: the files end from the highest number down, and one with several numbers goes by its
+/// highest. So whoever has heard the end of one pipe finds that of another one too, if a higher number led there.
+///
+/// The child has both, and its parent sleeps at the one that ends last. Its end wakes the parent, and just then the child's CPU
+/// stops. Meanwhile a brother ends, so the parent has that one's CPU, and looks at the other one without a wait.
 #[test]
 fn whoever_hears_of_a_low_end_finds_the_high_one() {
+    let rounds = Way::ALL
+        .into_iter()
+        .flat_map(|way| [false, true].map(|has_two| (way, has_two, ends_in_order(way, has_two))));
+    let rounds: Vec<_> = rounds.collect();
+    alone("whoever_hears_of_a_low_end_finds_the_high_one", || {
+        let mut host = linux();
+        for (job, (way, has_two, payload)) in (1..).zip(rounds) {
+            let mut slow = Slow::new(PAGE);
+            [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+            launch_as(&mut host, LINUX, job, [0; 3], &payload);
+            slow.serve(&mut host, |_, _| ());
+            let held = host.held();
+            let at = |place| {
+                held.iter()
+                    .find(|(_, at)| *at == place)
+                    .map(|(cpu, _)| *cpu)
+            };
+            let (childs, _) = (
+                at(FIRST).expect("the child"),
+                at(SECOND).expect("its brother"),
+            );
+            host.hold_waker(childs);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let wakes = host
+                .held()
+                .iter()
+                .any(|(cpu, at)| *cpu == childs && *at != SECOND);
+            assert!(wakes, "the child is about to wake its parent: {way:?}");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            host.let_go_waker(childs);
+            slow.serve(&mut host, |_, _| ());
+            let well = slow.news.last() == Some(&(job, EXITED));
+            assert!(
+                well,
+                "the high end has gone before the low one: {way:?}, with two numbers: {has_two}, {:?}",
+                slow.news
+            );
+        }
+        stop(host)
+    })
+}
+/// The launch of the parent. One pipe has the numbers 3 and 4, and the other one 5 and 6. If the first one's end `has_two` numbers,
+/// the second one is 7, so it ends before the other pipe. If not, it ends after it.
+fn ends_in_order(way: Way, has_two: bool) -> Vec<u8> {
+    let mut second = Family::new();
+    let new = second.here();
+    second.ends();
+    let second = file(&[], &second.0, new.0);
+
     let mut all = Family::new();
     let child = all.here();
+    if has_two {
+        all.asks(
+            [FCNTL, with_a_third(4, 7), DUP_AND_MARK],
+            Fd::new(7).expect("a descriptor").into(),
+        )
+    }
     all.comes_to(FIRST);
+    match way {
+        Way::Ends => {}
+        Way::Range => all.asks([CLOSE_RANGE, 3, u32::MAX.into()], ().into()),
+        Way::Exec => all.asks([EXECVE, FAR, 0], ().into()),
+    }
     all.ends();
     let brother = all.here();
     all.comes_to(SECOND);
     all.ends();
     let begins = all.here();
+    let [three, five] = THERE_AND_BACK;
+    let (first, last) = if has_two {
+        (three, five)
+    } else {
+        (five, three)
+    };
     // It has no pipe, because there is none yet.
     all.forks(brother, 2);
-    all.pipes(OWN, 0, THERE_AND_BACK[0]);
-    all.pipes(OWN, NONBLOCK.into(), THERE_AND_BACK[1]);
+    for ends in THERE_AND_BACK {
+        let waits = if ends == first { NONBLOCK } else { 0 };
+        all.pipes(OWN, (CLOSES_ON_EXEC | waits).into(), ends)
+    }
     all.forks(child, 3);
-    let [low, high] = THERE_AND_BACK;
-    all.asks([CLOSE, low[1].into(), 0], ().into());
-    all.asks([CLOSE, high[1].into(), 0], ().into());
-    all.moves(READ, [low[0], 8], OWN, bytes(0));
-    all.moves(READ, [high[0], 8], OWN, bytes(0));
+    all.asks([CLOSE, first[1].into(), 0], ().into());
+    all.asks([CLOSE, last[1].into(), 0], ().into());
+    all.moves(READ, [last[0], 8], OWN, bytes(0));
+    all.moves(READ, [first[0], 8], OWN, bytes(0));
     all.waits_for_a_good_one(2);
     all.waits_for_a_good_one(3);
     all.ends();
-    alone("whoever_hears_of_a_low_end_finds_the_high_one", || {
-        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        let held = host.held();
-        let at = |place| {
-            held.iter()
-                .find(|(_, at)| *at == place)
-                .map(|(cpu, _)| *cpu)
-        };
-        let (childs, _) = (
-            at(FIRST).expect("the child"),
-            at(SECOND).expect("its brother"),
-        );
-        host.hold_waker(childs);
-        host.let_go(FIRST);
-        slow.serve(&mut host, |_, _| ());
-        let wakes = host
-            .held()
-            .iter()
-            .any(|(cpu, at)| *cpu == childs && *at != SECOND);
-        assert!(wakes, "the child is about to wake its parent");
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        host.let_go_waker(childs);
-        slow.serve(&mut host, |_, _| ());
-        let well = slow.news.last() == Some(&(1, EXITED));
-        assert!(
-            well,
-            "the high end has gone before the low one: {:?}",
-            slow.news
-        );
-        stop(host)
-    })
+    let first = file(b"/other\0", &all.0, begins.0);
+    let second = File {
+        path: c"/other",
+        ..File::unnamed(&second)
+    };
+    linux_files(Features::default(), &[File::unnamed(&first), second])
 }
-/// The same on real Linux, each time in a process of its own. There a file goes by the highest number that it has: so if one has the
-/// highest and the lowest, it goes before all that lie in between. Here its lowest one counts, see `docs/linux.md`.
+const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+/// `F_DUPFD_CLOEXEC`
+const DUP_AND_MARK: u64 = 1030;
+/// `F_GETFD`
+const GET_MARK: u64 = 1;
+/// The same on real Linux, in all three ways. No man page says so. The child stays until its parent has looked, or the end of the
+/// process would close what the call has left open.
 ///
-/// Asked by hand too, on 6.12 (x86-64), with 3,000 files between each two numbers: the one with the higher number ended first in
-/// 132 of 150 rounds, and in 18 the two were found together. With the highest and the lowest it was 122 and 28.
+/// Asked by hand too, on 6.12 and 7.0 (x86-64), with up to 40,000 files between each two numbers: it was never the other way round,
+/// though in some rounds the two were found together. The end of a process was asked on 6.12 only.
 #[test]
 #[cfg(target_os = "linux")]
 fn linux_ends_the_highest_number_first() {
@@ -1214,34 +1268,59 @@ fn linux_ends_the_highest_number_first() {
     let [low, middle, high] = NUMBERS;
     // Where the two are, and the first one ends first.
     let rounds = [(&[high][..], &[low][..]), (&[low, high], &[middle])];
+    let rounds = Way::ALL
+        .into_iter()
+        .flat_map(|way| rounds.map(|ends| (way, ends)));
     alone("linux_ends_the_highest_number_first", || {
-        for round in 0..400 {
-            let (first, second) = rounds[round % 2];
-            let [(hears_first, first_end), (mut hears_second, second_end)] =
-                [(); 2].map(|()| std::io::pipe().expect("a pipe"));
+        for (way, (first, second)) in rounds.cycle().take(600) {
+            let [
+                (hears_first, first_end),
+                (mut hears_second, second_end),
+                (stays, mut go),
+            ] = [(); 3].map(|()| std::io::pipe().expect("a pipe"));
             let ends = [
                 (first_end.as_raw_fd(), first),
                 (second_end.as_raw_fd(), second),
             ];
+            let cat = [c"/bin/cat".as_ptr(), std::ptr::null()];
             // SAFETY: the child only makes calls that are safe after a fork.
             let child = unsafe {
                 let child = libc::fork();
                 if child == 0 {
+                    let marked = libc::O_CLOEXEC;
                     let made = (low..=high).all(|to| {
                         if let Some((end, _)) = ends.iter().find(|(_, all)| all.contains(&to)) {
-                            return libc::dup2(*end, to) == to;
+                            return libc::dup3(*end, to, marked) == to;
                         }
                         // Each of the others is a file of its own.
                         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                        libc::dup2(null, to) == to && libc::close(null) == 0
+                        libc::dup3(null, to, marked) == to && libc::close(null) == 0
                     });
                     let gone = ends.iter().all(|(end, _)| libc::close(*end) == 0);
-                    libc::_exit((!made || !gone).into())
+                    // Its parent has let go of both by then. If it did that while we close them, it could be the last one that has
+                    // the second, and close it before we come to the first.
+                    let mut byte = 0u8;
+                    let mut hears = || libc::read(0, (&raw mut byte).cast(), 1);
+                    let waits = libc::dup2(stays.as_raw_fd(), 0) == 0 && hears() == 1;
+                    let mut well = made && gone && waits;
+                    match way {
+                        Way::Ends => {}
+                        Way::Range => {
+                            well &= libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) == 0;
+                            well &= hears() == 0
+                        }
+                        Way::Exec => {
+                            libc::execve(cat[0], cat.as_ptr(), cat[1..].as_ptr());
+                            well = false
+                        }
+                    }
+                    libc::_exit((!well).into())
                 }
                 child
             };
             assert!(child > 0, "a child");
-            drop((first_end, second_end));
+            drop((first_end, second_end, stays));
+            go.write_all(b"x").expect("the child waits for it");
             let mut all = Vec::new();
             hears_second.read_to_end(&mut all).expect("its end");
             let mut there = libc::pollfd {
@@ -1254,19 +1333,26 @@ fn linux_ends_the_highest_number_first() {
             assert_eq!(
                 (found, there.revents),
                 (1, libc::POLLHUP),
-                "{first:?} went before {second:?}"
+                "{first:?} went before {second:?}: {way:?}"
             );
             let mut status = 0;
             // SAFETY: our own child, and a place for its status.
-            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
-            assert_eq!((waited, status), (child, 0), "the child had all numbers");
+            let still_there = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) } == 0;
+            assert!(
+                still_there || matches!(way, Way::Ends),
+                "only its call has closed them: {way:?}"
+            );
+            drop(go);
+            // SAFETY: as before.
+            let waited = !still_there || unsafe { libc::waitpid(child, &mut status, 0) } == child;
+            assert_eq!((waited, status), (true, 0), "all went well: {way:?}");
         }
     })
 }
 /// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. One of the lowest is a pipe's, and
-/// its parent waits for that. The end closes them in several stretches, the highest first, and it looks at the clock after each. So the sleeper is
-/// ready first, and its program loads before the parent goes on. If the end looked only once all are closed, the parent would come
-/// first.
+/// its parent waits for that. The end closes them in several stretches, and looks at the clock after each. Only then does the pipe end. So the
+/// sleeper is ready first, and its program loads before the parent goes on. If the end looked only once all are closed, the parent
+/// would come first.
 #[test]
 fn an_end_with_many_files_looks_at_the_clock() {
     const ENDS: u64 = SECOND + 8;
@@ -1332,9 +1418,6 @@ fn an_end_with_many_files_looks_at_the_clock() {
 /// anything.
 #[test]
 fn a_child_becomes_another_beside_its_parent() {
-    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
-    const GET_MARK: u64 = 1;
-    const THIRD: u64 = SECOND + 8;
     let new = Fd::new(3).expect("a descriptor");
     let mut other = Family::new();
     let begins = other.here();
@@ -1444,8 +1527,6 @@ fn a_child_reads_what_its_parent_writes() {
 #[test]
 fn a_pipe_says_that_a_child_is_another_program() {
     const CLOSES_ON_EXEC: u64 = 0o2_000_000;
-    const GET_MARK: u64 = 1;
-    const THIRD: u64 = SECOND + 8;
     const BAD: &[u8] = b"/bad\0";
     let word = OWN + 16;
     let mut other = Family::new();
@@ -1506,51 +1587,89 @@ fn a_pipe_says_that_a_child_is_another_program() {
         stop(host)
     })
 }
-/// A process may have half a million descriptors, and `execve` and `close_range` can close them all. On the only CPU, everybody
-/// else has a turn in between, and a kill is heard. Here a child closes 304 of them. The first is one pipe's writing end, and
-/// that wakes its parent. The last is another's, and it's still open then.
+const THIRD: u64 = SECOND + 8;
+/// What comes to the child in the middle of [`closes_many`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// While it goes through its numbers.
+    AKill,
+    /// While the files end.
+    ALateKill,
+    /// Its parent sends that, while the child goes through its numbers.
+    Sigquit,
+}
+/// A process may have half a million descriptors, and `execve` and `close_range` can close them all. First each number is free, and
+/// then the files end. On the only CPU, everybody else has a turn in between, both times, and a kill or a signal is heard.
 #[test]
 fn whoever_closes_many_gives_way() {
-    let ways = [[EXECVE, FAR, 0], [CLOSE_RANGE, 4, u32::MAX.into()]].map(closes_many);
+    use Meanwhile::*;
+    let ways = [[EXECVE, FAR, 0], [CLOSE_RANGE, 4, u32::MAX.into()]];
+    let each = ways.iter().flat_map(|way| {
+        [Nothing, AKill, ALateKill, Sigquit]
+            .map(|meanwhile| (way[0], meanwhile, closes_many(*way, meanwhile)))
+    });
+    let each: Vec<_> = each.collect();
     alone("whoever_closes_many_gives_way", || {
         let mut host = linux_with(1);
-        let each = ways.iter().flat_map(|way| [(way, false), (way, true)]);
-        for (job, (way, is_killed)) in (1..).zip(each) {
+        for (job, (call, meanwhile, payload)) in (1..).zip(each) {
             let mut slow = Slow::new(PAGE);
-            host.hold(FIRST);
-            launch_as(&mut host, LINUX, job, [0; 3], way);
+            let turns = |host: &Host| host.counts()[Count::Switch as usize];
+            let mut before = 0;
+            [FIRST, SECOND, THIRD]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_as(&mut host, LINUX, job, [0; 3], &payload);
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, FIRST);
-            if is_killed {
-                kill(&mut host, job)
-            }
-            let turns = |host: &Host| host.counts()[Count::Switch as usize];
-            let before = turns(&host);
             host.let_go(FIRST);
             slow.serve(&mut host, |_, _| ());
+            for (place, kills) in [(SECOND, AKill), (THIRD, ALateKill)] {
+                // The child may have ended already, and then its parent is at the second place all the same.
+                if before == 0 {
+                    only_one_is_at(&host, place);
+                    if meanwhile == kills {
+                        kill(&mut host, job);
+                        before = turns(&host)
+                    }
+                }
+                host.let_go(place);
+                slow.serve(&mut host, |_, _| ())
+            }
+            let is_killed = before > 0;
             let end = if is_killed { KILLED } else { EXITED };
-            assert_eq!(slow.news.last(), Some(&(job, end)), "how the parent ended");
+            let last = slow.news.last();
+            assert_eq!(
+                last,
+                Some(&(job, end)),
+                "how the parent ended: {call}, {meanwhile:?}"
+            );
             if is_killed {
                 // The kernel's own thread does the kill, then the child hears of it, and then the parent does. If the child
                 // went on, it would give way to its parent after the next stretch, and have one more.
-                assert_eq!(turns(&host) - before, 3, "turns after a kill")
+                assert_eq!(
+                    turns(&host) - before,
+                    3,
+                    "turns after a kill: {call}, {meanwhile:?}"
+                )
             }
         }
         stop(host)
     })
 }
-/// The launch of a parent whose child makes this call, and has all of them. The parent comes to [`FIRST`] in the middle.
+/// The launch of a parent whose child makes this call, and has 306 descriptors that it closes. The lowest is one pipe's writing end,
+/// and the highest another's. In between are 200 files that nobody else has.
+///
+/// The child wakes its parent with a byte just before. So that comes to [`SECOND`] while the child goes through its numbers, and
+/// no file has ended yet. Then it sleeps until the high pipe has ended. The low one hasn't by then, and it comes to [`THIRD`].
 /// Afterwards the child, or its new program, has none of them.
-fn closes_many(closes: [u64; 3]) -> Vec<u8> {
-    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
-    const NEVER_WAITS: u64 = 0o4000;
-    const DUP_AND_MARK: u64 = 1030;
-    const GET_MARK: u64 = 1;
-    const LAST: u32 = 304;
-    let [reads, writes] = [LAST + 1, LAST + 2];
-    let (one, other, buffer) = (OWN + 16, OWN + 24, OWN + 32);
+fn closes_many(closes: [u64; 3], meanwhile: Meanwhile) -> Vec<u8> {
+    const LAST: u32 = 308;
+    const HIGHEST: u32 = LAST + 1;
+    let [low, high, wakes] = [[3, 4], [5, 6], [7, 8]];
+    let (place, buffer) = (OWN + 16, OWN + 32);
     let has_none = |all: &mut Family| {
-        for fd in [4, LAST, writes] {
+        for fd in [low[1], high[1], LAST, HIGHEST] {
             all.asks([FCNTL, fd.into(), GET_MARK], Errno::EBADF.into())
         }
         all.ends()
@@ -1562,23 +1681,47 @@ fn closes_many(closes: [u64; 3]) -> Vec<u8> {
 
     let mut all = Family::new();
     let child = all.here();
+    let next = all.here();
+    // Two files of its own each time, and one more number for its input.
+    all.asks([PIPE2, place, CLOSES_ON_EXEC.into()], ().into());
+    let up = |fd, from| Step::Call([FCNTL, with_a_third(fd, from), DUP_AND_MARK]);
+    all.0.push(up(0, 9));
+    all.back(next, LAST);
+    all.0.push(up(high[1], LAST));
+    all.back(WRONG, HIGHEST);
+    all.moves(WRITE, [wakes[1], 1], OWN, bytes(1));
     all.asks(closes, ().into());
     has_none(&mut all);
     let begins = all.here();
-    all.pipes(one, CLOSES_ON_EXEC, [3, 4]);
-    let next = all.here();
-    let up = [FCNTL, with_a_third(0, 5), DUP_AND_MARK];
-    all.0.push(Step::Call(up));
-    all.back(next, LAST);
-    all.pipes(other, CLOSES_ON_EXEC | NEVER_WAITS, [reads, writes]);
+    // If it were interrupted before it sleeps, the child would go on, and its parent would be the last to close the low pipe.
+    alone_with_its_cpu(&mut all);
+    for (ends, waits) in [(low, NONBLOCK), (high, NONBLOCK), (wakes, 0)] {
+        all.pipes(place, (CLOSES_ON_EXEC | waits).into(), ends)
+    }
     all.forks(child, 2);
-    all.asks([CLOSE, 4, 0], ().into());
-    all.asks([CLOSE, writes.into(), 0], ().into());
-    all.moves(READ, [3, 100], buffer, bytes(0));
-    all.moves(READ, [reads, 100], buffer, Errno::EAGAIN.into());
-    all.comes_to(FIRST);
-    all.waits_for_a_good_one(2);
-    all.moves(READ, [reads, 100], buffer, bytes(0));
+    for [_, writes] in [low, high, wakes] {
+        all.asks([CLOSE, writes.into(), 0], ().into())
+    }
+    all.moves(READ, [wakes[0], 1], buffer, bytes(1));
+    all.moves(READ, [high[0], 1], buffer, Errno::EAGAIN.into());
+    all.moves(READ, [low[0], 1], buffer, Errno::EAGAIN.into());
+    all.comes_to(SECOND);
+    let mut low_one = Errno::EAGAIN.into();
+    if meanwhile == Meanwhile::Sigquit {
+        // The child hears that at once, and then its end closes everything without giving way.
+        all.asks([KILL, 2, SIGQUIT], ().into());
+        low_one = bytes(0)
+    }
+    // From now on it waits there.
+    all.asks([FCNTL, high[0].into(), SET_FLAGS], ().into());
+    all.moves(READ, [high[0], 1], buffer, bytes(0));
+    all.moves(READ, [low[0], 1], buffer, low_one);
+    all.comes_to(THIRD);
+    match meanwhile {
+        Meanwhile::Sigquit => all.waits_for_one_that(2, SIGQUIT),
+        Meanwhile::Nothing | Meanwhile::AKill | Meanwhile::ALateKill => all.waits_for_a_good_one(2),
+    }
+    all.moves(READ, [low[0], 1], buffer, bytes(0));
     all.ends();
     let first = file(b"/other\0", &all.0, begins.0);
     let second = File {
@@ -1757,9 +1900,10 @@ fn a_signal_after_a_breath() {
     })
 }
 const NONBLOCK: u32 = 0o4000;
+/// `F_SETFL`
+const SET_FLAGS: u64 = 4;
 /// `F_SETFL` with `O_NONBLOCK`, for whoever has that open file.
 fn never_waits(all: &mut Family, fd: u32) {
-    const SET_FLAGS: u64 = 4;
     all.asks([FCNTL, with_a_third(fd, NONBLOCK), SET_FLAGS], ().into())
 }
 /// A child sleeps in the middle of a write, and its parent sets `O_NONBLOCK`. That alone wakes nobody. But once a page has been
@@ -1932,7 +2076,6 @@ fn a_long_write_goes_on_where_it_was() {
 /// `pipe` has no flags: its ends stay open in a program that `execve` starts, and they wait.
 #[test]
 fn pipe_makes_plain_ends() {
-    const GET_MARK: u64 = 1;
     const GET_FLAGS: u64 = 3;
     const WRITE_ONLY: usize = 1;
     let mut all = Family::new();
@@ -2180,10 +2323,8 @@ fn a_write_that_fails_leaves_an_empty_pipe() {
 /// `pipe2` has said so for both, and each can only do one thing.
 #[test]
 fn one_read_fills_many_buffers() {
-    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
     const LIST: u64 = OWN + 0x100;
     const TO: u64 = OWN + 0x200;
-    const GET_MARK: u64 = 1;
     let mut all = Family::new();
     let begins = all.here();
     all.pipes(OWN, (NONBLOCK | CLOSES_ON_EXEC).into(), [3, 4]);

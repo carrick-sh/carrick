@@ -31,7 +31,9 @@ carrick_wire::mistakes! {
         "carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place",
         "carrick-ladder a_signal_ends_a_pipes_wait" says "in a read"];
     /// A call goes on for long without waiting, and never looks whether a signal has come.
-    LongCallIsDeafToSignals => ["carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end"];
+    LongCallIsDeafToSignals => [
+        "carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end",
+        "carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at"];
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
     UnblockDoesntLook => [
         "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",

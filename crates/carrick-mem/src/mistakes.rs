@@ -23,6 +23,13 @@ carrick_wire::mistakes! {
         says "Data race detected"] only_on "miri";
     TheLastRefLooksAtNothing => ["carrick-ladder the_last_ref_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
+    /// Whoever lets go of many objects wants the last one to end first, and each ends at once. So the files that a call closes end
+    /// from the lowest number up.
+    LaterIsAtOnce => ["carrick-ladder whoever_hears_of_a_low_end_finds_the_high_one"
+        says "the high end has gone before the low one"];
+    /// Its owner goes before all of them have ended, and the rest never do.
+    LaterForgetsTheRest => ["carrick-guest-linux descriptors::tests::two_copies_beside_any_change"
+        says "something stayed behind"];
     AFrameGoesInSilence => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
     TheLastOnAFrameLooksAtNothing => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
@@ -48,9 +55,9 @@ carrick_wire::mistakes! {
     /// The same while a map is taken apart. So a file that a process had open may close too early, or never.
     ComingApartLosesASide => ["carrick-ladder collections_keep_what_they_hold"
         says "a map that comes apart loses something"];
-    /// A map is taken apart from its lowest key on. So whoever hears that a dying process has closed a pipe may still find one
-    /// open that has a higher number.
-    ApartFromTheLowest => [
+    /// A map is taken apart from its highest key down. So the files of a dying process end from the lowest number up: whoever hears
+    /// that one pipe is closed may still find one open that has a higher number.
+    ApartFromTheHighest => [
         "carrick-ladder whoever_hears_of_a_low_end_finds_the_high_one"
             says "the high end has gone before the low one",
         "carrick-ladder collections_keep_what_they_hold"

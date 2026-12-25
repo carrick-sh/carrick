@@ -11,7 +11,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Later, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -500,19 +500,21 @@ impl<S: Sys> Files<S> {
     }
 
     /// For close_range(2). Each descriptor is a hold of its own, as on Linux, so what another thread opens meanwhile may
-    /// stay. Only marks them for `execve` if `only_on_exec`. What is left of the range is for the next stretch.
+    /// stay. Only marks them for `execve` if `only_on_exec`. What is left of the range is for the next stretch. Files that
+    /// nobody has any more end [`later`](closes).
     pub(crate) fn close_range<H: Level>(
         &self,
         at: &mut At<'_, H>,
         FdRange { first, last }: FdRange,
         CloseRangeFlags { only_on_exec }: CloseRangeFlags,
+        later: &mut Later<S>,
     ) -> Option<FdRange> {
         let first = self.walk(at, first, |table, fd| {
             if fd > last && !wrong!(RangeHasNoEnd) {
                 return ControlFlow::Break(());
             }
             if !only_on_exec || wrong!(CloseRangeAlwaysCloses) {
-                drop(table.remove(fd))
+                closes(table.remove(fd), later)
             } else if table.descriptor(fd).is_ok() || !wrong!(NobodyMarksAReservedNumber) {
                 table.marks(fd, CloseOnExec(true))
             }
@@ -523,9 +525,9 @@ impl<S: Sys> Files<S> {
         }
         Some(FdRange { first, last })
     }
-    /// So many descriptors are closed in one stretch, in less than 50 µs. A process may have 524,288 of them, and all in one
-    /// stretch took more than 130 ms.
-    const IN_ONE_STRETCH: usize = 128;
+    /// So many descriptors are closed in one stretch, in less than 50 µs, or so many files end. A process may have 524,288 of
+    /// them, and all in one stretch took more than 130 ms.
+    pub(crate) const IN_ONE_STRETCH: usize = 128;
     /// For each number that isn't free, from `first` up, in a hold of its own. After one stretch it says where the next one
     /// begins, and until then its caller has to [`breathe`](carrick_kernel::Cx::breathe).
     fn walk<H: Level>(
@@ -564,42 +566,61 @@ impl<S: Sys> Files<S> {
     }
     /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up. It needs
     /// no memory. The process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
-    /// Says where the next stretch begins.
+    /// Says where the next stretch begins. Files that nobody has any more end [`later`](closes).
     ///
     /// So no fork is half way through the table either. If one ever is, it hears of these as of any other close.
-    pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>, first: Fd) -> Option<Fd> {
+    pub(crate) fn close_for_exec<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        first: Fd,
+        later: &mut Later<S>,
+    ) -> Option<Fd> {
         self.walk(at, first, |table, fd| {
-            let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
-            if closes && !wrong!(ExecClosesNothing)
+            let on_exec = table.descriptor(fd).is_ok_and(|d| d.closes.0);
+            if on_exec && !wrong!(ExecClosesNothing)
                 || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
             {
-                drop(if wrong!(NoCopyHearsOfAnExec) {
+                let entry = if wrong!(NoCopyHearsOfAnExec) {
                     table.all.remove(&fd)
                 } else {
                     table.remove(fd)
-                })
+                };
+                closes(entry, later)
             }
             ControlFlow::Continue(())
         })
     }
     /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
-    /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
-    /// several ends with the last of them, so here its lowest one counts. On Linux its highest one does.
+    /// them all out, and then they are closed without the lock.
     pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S> {
         let table = self
             .table
             .with(at, |table, _| mem::replace(table, Table::new()));
-        Closing(table.all.apart())
+        let (all, later) = (table.all.apart(), Later::new());
+        Closing { all, later }
+    }
+}
+/// Whoever closes many numbers goes from the lowest one up. A file ends with the last of its numbers, so with its highest one. And the
+/// one that came last ends first. So the files end from the highest number down, and one with several goes by its highest, as on
+/// Linux *(real Linux; no man page says so)*. None ends before its caller has been at every number.
+fn closes<S: Sys>(entry: Option<Entry<S>>, later: &mut Later<S>) {
+    if let Some(Entry::Open(Descriptor { file, .. })) = entry {
+        later.take(file)
     }
 }
 /// What a process had open at its end. What is left goes with this.
-pub(crate) struct Closing<S: Sys>(Apart<Fd, Entry<S>, S, Row<Fd>>);
+pub(crate) struct Closing<S: Sys> {
+    all: Apart<Fd, Entry<S>, S, Row<Fd>>,
+    later: Later<S>,
+}
 impl<S: Sys> Closing<S> {
     /// Closes one stretch of them. If there may be more, the caller has to [pause](carrick_kernel::LastOut::pauses) before the
     /// next one.
     pub(crate) fn goes_on(&mut self) -> bool {
         let most = Files::<S>::IN_ONE_STRETCH;
-        self.0.by_ref().take(most).map(drop).count() == most
+        let taken = self.all.by_ref().take(most);
+        let taken = taken.map(|entry| closes(Some(entry), &mut self.later));
+        taken.count() == most || self.later.end(most)
     }
 }
 /// Why nothing has changed.
