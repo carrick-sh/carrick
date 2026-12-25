@@ -1269,22 +1269,18 @@ mod tests {
     #[test]
     fn a_case_may_lack_something_in_one_place() {
         let (x86, arm) = (TargetArch::X86_64, TargetArch::Aarch64);
-        let everywhere = [
-            (x86, Form::First),
-            (x86, Form::Child),
-            (arm, Form::First),
-            (arm, Form::Child),
-        ];
+        let everywhere = [x86, arm].map(|arch| Form::ALL.map(|form| (arch, form)));
+        let everywhere = everywhere.concat();
         let lacking = |place| {
             let lacks = |(arch, form): &(TargetArch, Form)| {
                 lacks(&[("clones", place)], "clones", *arch, *form)
             };
-            everywhere.into_iter().filter(lacks).collect::<Vec<_>>()
+            everywhere.iter().copied().filter(lacks).collect::<Vec<_>>()
         };
         assert_eq!(lacking(Lacks::Everywhere), everywhere);
         let as_process_1 = [(x86, Form::First), (arm, Form::First)];
         assert_eq!(lacking(Lacks::As(Form::First)), as_process_1);
-        let on_arm64 = [(arm, Form::First), (arm, Form::Child)];
+        let on_arm64 = Form::ALL.map(|form| (arm, form));
         assert_eq!(lacking(Lacks::On(arm)), on_arm64);
         let other = [("clones", Lacks::Everywhere)];
         assert!(!lacks(&other, "waits", x86, Form::First))

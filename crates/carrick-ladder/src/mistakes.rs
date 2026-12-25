@@ -113,6 +113,8 @@ carrick_wire::mistakes! {
     EverybodyIsProcess1 => [
         "carrick-ladder every_form_of_every_program::as_a_child" says "grandchildren that process 1 inherited",
         "carrick-ladder every_form_of_every_program::after_an_exec" says "grandchildren that process 1 inherited"];
+    /// A program that another one should become is that one's child from its start. It says the same, without any `execve`.
+    NobodyBecomesAProgram => ["carrick-ladder run::tests::a_program_after_an_exec_is_another_ones_child" says "begins as itself"];
     /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
     AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
     /// A name on that list has no case. No test could ever take it off, so the slice would never close.
