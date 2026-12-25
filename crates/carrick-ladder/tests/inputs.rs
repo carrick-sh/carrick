@@ -195,10 +195,50 @@ fn a_close_overtakes_a_recv() {
         let is_close = |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
         let closes = slow.keep(&mut host, is_close);
         let [close] = <[Asked; 1]>::try_from(closes).expect("it closes its input");
+        assert_eq!(slow.news, [LOADED], "it says too early that it's over");
         host.answer(recv, refused(HostError::Closed));
         host.answer(close, DONE);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [LOADED, (1, KILLED)]);
+        stop(host)
+    })
+}
+/// One program asks for bytes, and its CPU stops before it rings for the host. Another program kills it and ends too, on the other
+/// CPU. So the `Close` is there first, and says that a `Recv` is still to come. The job isn't over before both have their answers.
+#[test]
+fn a_close_comes_before_the_recv_that_it_counts() {
+    alone("a_close_comes_before_the_recv_that_it_counts", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(ROOM));
+        let program = beside(
+            &[Step::Load(WAIT), Step::Call([KILL, 0, 0]), LEAVE],
+            &[Step::Load(HERE), copy(BUFFER, 100), LEAVE],
+        );
+        host.hold(WAIT);
+        host.hold(HERE);
+        launch_both(&mut host, &mut slow, 1, &program);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let reads = held.iter().find(|(_, at)| *at == HERE);
+        let (reads, _) = *reads.expect("the second program is about to read");
+        assert_eq!(held.len(), 2, "each has a CPU of its own");
+        host.hold_bell(reads);
+        host.let_go(HERE);
+        slow.serve(&mut host, |slow, request| {
+            assert!(!is_recv(slow, request), "the host mustn't hear of it yet")
+        });
+        assert!(host.is_about_to_ring(reads), "it has asked for nothing");
+        host.let_go(WAIT);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.early_closes(), 1, "the other one hasn't closed it");
+        assert_eq!(slow.news, [LOADED], "it says too early that it's over");
+        host.let_go_bell(reads);
+        let mut late = 0;
+        slow.serve(&mut host, |slow, request| {
+            late += u32::from(is_recv(slow, request))
+        });
+        assert_eq!((late, host.early_closes()), (1, 0));
+        assert_eq!(slow.closed.concat(), b"1", "a dead program got bytes");
+        assert_eq!(slow.news, [LOADED, (1, EXITED)]);
         stop(host)
     })
 }

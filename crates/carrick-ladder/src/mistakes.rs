@@ -23,6 +23,9 @@ carrick_wire::mistakes! {
     /// A stack that is prepared again goes on with whoever was there before.
     TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
         says "somebody came back from the dead"];
+    /// A toy program has ended, and its object still has its input. So its job is over before the host has answered the last `Recv`.
+    AToyKeepsItsStreams => ["carrick-ladder a_close_overtakes_a_recv" says "it says too early that it's over",
+        "carrick-ladder a_close_comes_before_the_recv_that_it_counts" says "it says too early that it's over"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
     /// A CPU has found that something is wrong and halts, and the machine waits for one that waits for that CPU.

@@ -12,11 +12,12 @@ use carrick_sync::{
     Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, MayWaitForever,
     ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
+use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent, wrong};
 use core::{
     convert::Infallible,
     fmt::Write,
     hint::spin_loop,
+    mem::replace,
     ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
@@ -226,6 +227,7 @@ impl<S: Sys> Toy<S> {
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
+        let stdio = Locked::new(Stdio(stdio));
         let process = Ref::new(at, &self.processes, ToyProcess { stdio, image })?;
         let number = self.token.with(at, |token, _| {
             token.threads += 1;
@@ -567,7 +569,7 @@ impl<S: Sys> ToyThread<S> {
         from.get(&mut cx.at, &cx.me, &Racy::of(code))
             .map_err(StreamEnd::from)?;
         let payload = Bytes::new(&mut cx.at, code)?.share(&mut cx.at)?;
-        let stdio = self.process.stdio.clone();
+        let stdio = self.process.streams(&mut cx.at);
         let child = cx
             .kernel()
             .launch(
@@ -588,8 +590,8 @@ impl<S: Sys> ToyThread<S> {
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
-        let ToyProcess { stdio, image } = &*self.process;
-        let roles = self.toy.roles(&mut cx.at, stdio.clone(), *image)?;
+        let stdio = self.process.streams(&mut cx.at);
+        let roles = self.toy.roles(&mut cx.at, stdio, self.process.image)?;
         let ready = cx.fork(roles, |regs| regs.answer(0))?;
         let family = &self.toy.family;
         let child = family.with(&mut cx.at, |_, at| {
@@ -644,7 +646,7 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         let range = range_of(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
-        let [input, out, error] = &self.process.stdio;
+        let [input, out, error] = &self.process.streams(&mut cx.at);
         let answer = match call {
             WRITE_LINE => range.and_then(|line| self.write_line(cx, out, line, 1)),
             WRITE_AGAIN => range.and_then(|line| self.write_line(cx, out, line, AGAIN)),
@@ -700,14 +702,32 @@ where
 }
 
 struct ToyProcess<S: Sys> {
-    stdio: [Option<Ref<Stream<S>>>; 3],
+    stdio: Locked<Stdio<S>, ObjectL, S>,
     image: Option<ImageBytes>,
+}
+/// All that it has until it ends.
+struct Stdio<S: Sys>([Option<Ref<Stream<S>>>; 3]);
+impl<S: Sys> Law for Stdio<S> {
+    /// Nobody waits for it here.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> ToyProcess<S> {
+    fn streams(&self, at: &mut At<'_, Top>) -> [Option<Ref<Stream<S>>>; 3] {
+        self.stdio.with(at, |stdio, _| stdio.0.clone())
+    }
 }
 impl<S: Sys> Pooled for ToyProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ProcessRole<S> for ToyProcess<S> {
-    fn ending(&self, _: &mut LastOut<'_, S>, _: End) {}
+    fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
+        if wrong!(AToyKeepsItsStreams) {
+            return;
+        }
+        let none = [None, None, None];
+        let its = &self.stdio;
+        drop(its.with(&mut last.at(), |stdio, _| replace(&mut stdio.0, none)))
+    }
     /// A toy program can't be asked, only killed.
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
     fn oom_weight(&self) -> u8 {

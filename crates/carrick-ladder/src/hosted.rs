@@ -537,6 +537,9 @@ impl Slow {
                 return self.sends.push((stream, asked));
             }
             Request::Report { job, news } => self.news.push((job.0, news)),
+            Request::Recv { stream, .. } if host.is_closing(stream) => {
+                return host.answer(asked, refused(HostError::Closed));
+            }
             Request::Recv { room, .. } => {
                 let mut some = self.input.pop_front().unwrap_or_default();
                 let rest = some.split_off(some.len().min(room as usize));

@@ -413,7 +413,9 @@ pub enum Stdin {
     /// with the same input too: they still get what had come by then, and after that an error.
     ///
     /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is for the next
-    /// program of this machine that inherits the same input. Without one, it's lost.
+    /// program of this machine that inherits the same input. Without one, it's lost. It's also lost if your standard input is another file
+    /// by then, and the same happens there. And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't
+    /// hear of that.
     ///
     /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
     Inherit,

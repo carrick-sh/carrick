@@ -12,7 +12,7 @@ pub(super) struct Book {
     /// How far each has come, until it is over.
     jobs: BTreeMap<u32, Job>,
     /// Whose they are, until the kernel opens them or their job is over.
-    offers: BTreeMap<u32, JobId>,
+    offers: BTreeMap<u32, Offered>,
     /// From the kernel's `Open` until the host has answered its `Close`.
     streams: BTreeMap<u32, Stream>,
     /// The kernel's question for a command is out.
@@ -23,8 +23,14 @@ enum Job {
     Launched,
     Loaded,
 }
-struct Stream {
+#[derive(Clone, Copy)]
+struct Offered {
     job: JobId,
+    /// The program reads it.
+    is_input: bool,
+}
+struct Stream {
+    of: Offered,
     state: End,
     /// The host has bytes of it, and hasn't said yet how many it takes.
     sending: bool,
@@ -34,6 +40,8 @@ struct Stream {
     has_ended: bool,
     /// How many requests about it have come.
     asked: u32,
+    /// How many came before its `Close`, as that says.
+    after: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
@@ -51,26 +59,29 @@ impl Book {
         if command.verb != Verb::Launch as u32 {
             return;
         }
-        let id = command.job;
-        let again = self.jobs.insert(id.0, Job::Launched).is_some();
-        assert!(!again, "job {} runs already", id.0);
-        let offers = command.stdio.into_iter();
-        for offer in offers.filter(|offer| *offer != Offer::NONE) {
-            self.offers.insert(offer.0, id);
+        let job = command.job;
+        let again = self.jobs.insert(job.0, Job::Launched).is_some();
+        assert!(!again, "job {} runs already", job.0);
+        for (n, offer) in command.stdio.into_iter().enumerate() {
+            let is_input = n == 0;
+            if offer != Offer::NONE {
+                self.offers.insert(offer.0, Offered { job, is_input });
+            }
         }
     }
     /// The kernel has just asked for this. Whatever is wrong with it is the kernel's mistake.
     pub(super) fn hears(&mut self, request: &Request) {
         match *request {
             Request::Open { stream, offer } => {
-                let job = self.offers.remove(&offer.0);
+                let of = self.offers.remove(&offer.0);
                 let new = Stream {
-                    job: job.unwrap_or_else(|| panic!("it opens {offer:?}, which nobody offers")),
+                    of: of.unwrap_or_else(|| panic!("it opens {offer:?}, which nobody offers")),
                     state: End::Asked,
                     sending: false,
                     receiving: false,
                     has_ended: false,
                     asked: 1,
+                    after: 0,
                 };
                 let again = self.streams.insert(stream.0, new).is_some();
                 assert!(!again, "{stream:?} is open already")
@@ -86,7 +97,11 @@ impl Book {
                 its.asked += 1
             }
             Request::Recv { stream, .. } => {
-                let its = self.stream(stream);
+                let its = if self.is_early(stream) {
+                    self.streams.get_mut(&stream.0).expect("it's there")
+                } else {
+                    self.stream(stream)
+                };
                 assert!(
                     !its.receiving,
                     "it asks twice at once for {stream:?}'s bytes"
@@ -98,10 +113,13 @@ impl Book {
             Request::Close { stream, after } => {
                 let its = self.stream(stream);
                 let come = its.asked;
+                // One `Recv` may still lie in another CPU's outbox.
+                let is_right = after == come || its.of.is_input && after == come + 1;
                 assert!(
-                    after == come,
+                    is_right,
                     "{come} requests about it have come before its `Close`, which says {after}"
                 );
+                its.after = after;
                 assert!(
                     !its.sending,
                     "it closes {stream:?} while the host takes its bytes"
@@ -114,6 +132,16 @@ impl Book {
                 self.asking = true
             }
         }
+    }
+    /// It's to close once a `Recv` has come that is still in another CPU's outbox.
+    pub(super) fn is_early(&self, id: StreamId) -> bool {
+        let its = self.streams.get(&id.0);
+        its.is_some_and(|its| its.asked < its.after)
+    }
+    /// The kernel doesn't use it any more, and hasn't heard that it's closed.
+    pub(super) fn is_closing(&self, id: StreamId) -> bool {
+        let its = self.streams.get(&id.0);
+        its.is_some_and(|its| its.state == End::Closing)
     }
     /// The host has answered its `Open`, and the kernel hasn't asked for its `Close`.
     fn stream(&mut self, id: StreamId) -> &mut Stream {
@@ -133,14 +161,14 @@ impl Book {
             *job = Job::Loaded;
             return;
         }
-        let mut its = self.streams.values().filter(|its| its.job == id);
+        let mut its = self.streams.values().filter(|its| its.of.job == id);
         assert!(
             its.all(|its| its.state != End::Asked),
             "job {} is over, and an `Open` of it isn't answered",
             id.0
         );
         // The real host forgets them now. If the kernel opened one after this, nobody would know it.
-        self.offers.retain(|_, job| *job != id);
+        self.offers.retain(|_, of| of.job != id);
         self.jobs.remove(&id.0);
     }
     pub(super) fn answers(&mut self, request: &Request, reply: &Reply) {
