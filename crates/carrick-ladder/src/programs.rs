@@ -8,6 +8,7 @@ use crate::{early, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -977,6 +978,37 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
     let names = slice_2(arch).map(|case| case.name);
     names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
 }
+/// What became of a case.
+pub enum Did {
+    /// The same as on real Linux.
+    TheSame,
+    /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
+    Otherwise(String),
+    /// It has asked for something that nobody has written, and that it needs.
+    Unwritten,
+}
+/// All that is wrong with them at once, so that nothing hides anything else. `listed` has to name exactly those that lack something.
+/// A program that had all that it asked for still has it, and one that has it now leaves the list, or nobody would notice if it lost
+/// it again.
+pub fn findings(all: &[(&'static str, Did)], listed: &BTreeSet<&str>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (name, did) in all {
+        match (did, listed.contains(name)) {
+            (Did::Otherwise(how), _) => findings.push(format!("{name}: {how}")),
+            (Did::Unwritten, false) => {
+                findings.push(format!("{name}: unwritten calls, and not on `UNFINISHED`"))
+            }
+            (Did::TheSame, true) => findings.push(format!(
+                "{name}: one of those that have all that they ask for, so take it off `UNFINISHED`"
+            )),
+            (Did::Unwritten, true) | (Did::TheSame, false) => {}
+        }
+    }
+    if wrong!(OneFindingHidesTheOthers) {
+        findings.truncate(1)
+    }
+    findings
+}
 /// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
 /// takes the case off here.
 const DOES_WITHOUT: &[(&str, u64)] = &[];
@@ -1380,7 +1412,7 @@ fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, ffi::OsStr};
+    use std::ffi::OsStr;
 
     /// Those that no case has on a CPU where they should lack something, and those that are there twice.
     fn for_nothing(list: &[(&'static str, Lacks)]) -> Vec<&'static str> {
@@ -1419,6 +1451,24 @@ mod tests {
             ["forks-64-mib-read", "8000 64 read", "0 64 read"],
         ];
         assert_eq!(all, want, "what forks is told")
+    }
+    #[test]
+    fn no_finding_hides_another() {
+        let otherwise = || Did::Otherwise("it says something else".into());
+        let all = [
+            ("lost", Did::Unwritten),
+            ("known", Did::Unwritten),
+            ("finished", Did::TheSame),
+            ("fine", Did::TheSame),
+            ("wrong", otherwise()),
+            ("wrong-and-listed", otherwise()),
+        ];
+        let listed = BTreeSet::from(["known", "finished", "wrong-and-listed"]);
+        let findings = findings(&all, &listed);
+        let names = findings.iter().filter_map(|it| it.split(':').next());
+        let names: Vec<_> = names.collect();
+        let wanted = ["lost", "finished", "wrong", "wrong-and-listed"];
+        assert_eq!(names, wanted, "somebody isn't named: {findings:#?}");
     }
     /// A name without a case would stay for ever, because nothing runs that could take it off.
     #[test]

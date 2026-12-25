@@ -518,6 +518,8 @@ fn a_test_that_nobody_runs_is_named() {
         run.into(),
         format!("{run}\n- run: another\n{planted}"),
         format!("{of_another}\n{planted}"),
+        // The test is ignored unless it's a release.
+        format!("{}\n{planted}", run.replace(" --release", "")),
     ] {
         let errors = lost(&named, &step);
         assert_eq!(errors.len(), 1, "that step doesn't run it:\n{step}");
@@ -1471,7 +1473,7 @@ fn every_mistake_is_in_one_part() {
         format!("        part: [{}]", names.join(", ")),
         "      - run: scripts/mistakes.sh ${{ matrix.part }}".into(),
         // One part has a step more. With another number of parts, none would have it.
-        format!("      - if: matrix.part == '{}'", names[0]),
+        format!("      - if: matrix.part == '{PARTS}/{PARTS}'"),
     ] {
         assert!(job.lines().any(|it| it == line), "it has no `{line}`");
     }

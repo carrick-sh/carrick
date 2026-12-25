@@ -117,6 +117,8 @@ carrick_wire::mistakes! {
     NobodyBecomesAProgram => ["carrick-ladder run::tests::a_program_after_an_exec_is_another_ones_child" says "begins as itself"];
     /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
     AFinishedOneStaysListed => ["carrick-ladder every_form_of_every_program::as_process_1" says "have all that they ask for"];
+    /// A run of all programs says only the first thing that is wrong.
+    OneFindingHidesTheOthers => ["carrick-ladder programs::tests::no_finding_hides_another" says "somebody isn't named"];
     /// A name on that list has no case. No test could ever take it off, so the slice would never close.
     ANameWithoutACase => ["carrick-ladder programs::tests::whoever_is_unfinished_is_a_case" says "no case has these names"];
     /// A case that lacks something in one form counts as unfinished in the other one too.

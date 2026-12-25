@@ -14,13 +14,12 @@ use carrick::{Machine, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
-    programs::{Case, Form, TargetArch, does_without, slice_2, unfinished},
+    programs::{Case, Did, Form, TargetArch, does_without, findings, slice_2, unfinished},
     run::{digest, launch_case},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
 use std::{
-    collections::BTreeSet,
     fmt::Debug,
     io::{self, Write},
     sync::{
@@ -40,15 +39,6 @@ const LIMIT: HangLimit = HangLimit::secs(3_600);
 /// How often somebody looks whether a program has asked for what isn't there.
 const LOOKS: Duration = Duration::from_millis(20);
 
-/// What became of a case.
-enum Did {
-    /// The same as on real Linux.
-    TheSame,
-    /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
-    Otherwise(String),
-    /// It has asked for something that nobody has written, and that it needs.
-    Unwritten,
-}
 /// All of them, one after the other.
 fn all_did(form: Form) -> Vec<(&'static str, Did)> {
     let (tell, all) = channel();
@@ -156,39 +146,19 @@ fn watches(
     Ok(())
 }
 
-/// The list of those that lack something is exactly right. A program that had all that it asks for still has it, and one that has it
-/// now leaves the list, or nobody would notice if it lost it again.
-fn lack_what_the_list_says(form: Form, all: &[(&'static str, Did)]) {
-    let listed: BTreeSet<_> = unfinished(host(), form).collect();
-    let those = |which: fn(&Did) -> bool| -> BTreeSet<_> {
-        let all = all.iter().filter(|(_, did)| which(did));
-        all.map(|(name, _)| *name).collect()
-    };
-    let again = &those(|did| matches!(did, Did::Unwritten)) - &listed;
-    assert!(
-        again.is_empty(),
-        "{form:?}: unwritten calls, and not on `UNFINISHED`: {again:#?}"
-    );
-    let finished = &those(|did| matches!(did, Did::TheSame)) & &listed;
-    assert!(
-        finished.is_empty(),
-        "{form:?}: these have all that they ask for, so take them off `UNFINISHED`: {finished:#?}"
-    )
-}
 /// Whatever has all that it asks for does what it does on real Linux, and `UNFINISHED` names the others. One test for each form
 /// says both, because each run takes minutes, and our own arm64 CPU has them on three machines.
 mod every_form_of_every_program {
     use super::*;
 
     fn all_as_on_linux(form: Form) {
-        let all = all_did(form);
-        lack_what_the_list_says(form, &all);
-        let wrong = all.iter().filter_map(|(name, did)| match did {
-            Did::Otherwise(how) => Some(format!("{name}: {how}")),
-            Did::TheSame | Did::Unwritten => None,
-        });
-        let wrong: Vec<_> = wrong.collect();
-        assert!(wrong.is_empty(), "not as on Linux:\n{}", wrong.join("\n"))
+        let listed = unfinished(host(), form).collect();
+        let wrong = findings(&all_did(form), &listed);
+        assert!(
+            wrong.is_empty(),
+            "{form:?}, not as on Linux:\n{}",
+            wrong.join("\n")
+        )
     }
     #[test]
     fn as_process_1() {

@@ -343,6 +343,7 @@ fn without_visibility(item: &str) -> &str {
     rest.trim_start()
 }
 
+const ALL: [Build; 3] = [Build::KVM, Build::MAC, Build::ARM_LINUX];
 /// The tests that only a planted build runs, and that no mistake names, nor a step in `steps`, which is `checks.yml`. The runner
 /// runs only what a mistake names, so no pull request would ever run them.
 pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String> {
@@ -361,21 +362,22 @@ pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String
             step.extend(line.split_whitespace())
         }
     }
-    // With a planted build of its package. In any other build the test is ignored, or isn't there.
+    // With a planted build of its package that has the test, and doesn't ignore it.
     let has_a_step = |test: &Test| {
         let package = test.name.split(' ').next().unwrap_or_default();
         each_step.iter().any(|step| {
+            let has = |two: [&str; 2]| step.windows(2).any(|it| it == two);
+            let runs = |on: Build| match step.contains(&"--release") {
+                true => test.runs(on.with_mistakes().released()),
+                false => test.runs(on.with_mistakes()),
+            };
+            let its_build = has(["-p", package]) && has(["--cfg", "carrick_planted"]);
             step.contains(&test.path())
-                && (wrong!(AnyStepWillDo)
-                    || step.windows(2).any(|two| two == ["-p", package])
-                        && step
-                            .windows(2)
-                            .any(|two| two == ["--cfg", "carrick_planted"]))
+                && (wrong!(AnyStepWillDo) || its_build && ALL.into_iter().any(runs))
         })
     };
     let needs_mistakes = |test: &&Test| {
-        [Build::KVM, Build::MAC, Build::ARM_LINUX]
-            .into_iter()
+        ALL.into_iter()
             .flat_map(|on| [on, on.released()])
             .any(|on| test.runs(on.with_mistakes()) && !test.runs(on))
     };
