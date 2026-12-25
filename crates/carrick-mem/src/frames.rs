@@ -9,7 +9,7 @@ use crate::{
     heap::{Heap, Room},
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
-use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
+use carrick_sync::{At, Drain, Errand, Gate, HeapL, MaySleep, Prompt, State};
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, low_byte, must, order, wrong,
 };
@@ -23,7 +23,7 @@ use core::{
     ptr::NonNull,
     slice,
     sync::atomic::{
-        AtomicU32,
+        AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
         fence,
     },
@@ -196,14 +196,17 @@ struct Table {
 
 /// Only the table says whether a frame is free. What is written in a frame may be a program's.
 pub struct Frames<S: Sys> {
-    free: Locked<FreeFrames, HeapL, S>,
+    free: Gate<FreeFrames<S>, HeapL, S>,
+    /// A bit for each CPU that has memory on its drain list, and hasn't given all of it back yet. A CPU sets its own as the first
+    /// comes there, under whatever lock that is, and takes it back under the lock of `free`.
+    gives: AtomicU64,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
     first: Frame,
     /// Where the table itself is.
     start: Frame,
 }
-struct FreeFrames {
+struct FreeFrames<S: Sys> {
     /// Runs of 2ⁿ neighbours, each aligned to its own size.
     runs: [FreeList; LARGEST as usize + 1],
     /// Nobody has had this frame yet, nor any after it up to `end`. So they are still zero.
@@ -218,12 +221,102 @@ struct FreeFrames {
     out: u64,
     /// Bare: a count of runs.
     runs_out: u64,
+    /// Memory comes back in turns, for whoever waits for it. A turn is for some CPUs, and is over once each of them has given back
+    /// all that was on its list. The next one begins at once, with those that have something there by then. So many are over.
+    ///
+    /// Bare: a count of turns.
+    turns: u64,
+    /// A bit for each CPU that this turn still waits for. 0 if there is no turn, and then nobody waits.
+    ///
+    /// Bare: one bit for each CPU.
+    turn: u64,
+    from: PhantomData<fn() -> S>,
 }
-impl Law for FreeFrames {
-    /// Nothing waits for this lock's state.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+/// Somebody wants frames, and there were none. But some CPUs had memory on their lists just then, so it waits for those.
+///
+/// **Only for those.** On a busy machine some CPU has something there at any moment, and whoever waited for a moment without any
+/// might wait for ever. And each of these is done soon: a CPU neither sleeps nor goes back to a program before its list is empty, and
+/// a thread that has to wait leaves its CPU, which then sees to the list. So this is a [`Prompt`] wait, whatever lock its thread
+/// holds, and a kill needn't end it.
+#[derive(Clone, Copy, Debug)]
+struct Lack {
+    /// Runs of at least 2ⁿ frames, and at most.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    least: u8,
+    /// Bare until #4616: how long a run is, as a power of two.
+    most: u8,
+    /// So many turns have to be over.
+    ///
+    /// Bare: a count of turns.
+    turns: u64,
 }
-impl FreeFrames {
+/// Its first frame, whether somebody may have had it before, and how long it is.
+///
+/// Bare until #4616: how long a run is, as a power of two.
+type Found = ((Frame, bool), u8);
+impl<S: Sys> State for FreeFrames<S> {
+    type Want = Lack;
+    type Got = Option<Found>;
+    const NAME: &'static str = "memory that is on its way back";
+    /// Frames are there, or whoever had any on its list has given them back, and others have them.
+    ///
+    /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
+    fn ready(&self, want: &Lack) -> bool {
+        let mut enough = self.runs.iter().skip(usize::from(want.least));
+        let is_there = enough.any(|runs| !runs.is_empty());
+        let mut over = self.turns >= want.turns;
+        if wrong!(WaitsUntilNobodyGives) {
+            over = S::memory().frames.gives.load(Relaxed) == 0
+        }
+        is_there || over
+    }
+    fn take(&mut self, want: &Lack) -> Option<Found> {
+        self.longest(want.least..=want.most)
+    }
+}
+impl<S: Sys> Prompt for FreeFrames<S> {}
+impl<S: Sys> FreeFrames<S> {
+    /// After so many turns, each CPU that has memory on its list now has given that back. `None` if there is no such CPU.
+    ///
+    /// Bare: a bit for each CPU, and a count of turns.
+    fn turns_for(&mut self, gives: u64) -> Option<u64> {
+        if gives == 0 {
+            return None;
+        }
+        if self.turn == 0 {
+            self.turn = gives;
+            return Some(self.turns + 1);
+        }
+        // This one may have begun before some of them had anything.
+        Some(self.turns + if wrong!(AnyTurnWillDo) { 1 } else { 2 })
+    }
+    /// This CPU has given all back, and these still have something.
+    ///
+    /// Bare: one bit for each CPU.
+    fn gave_all(&mut self, cpu: u64, gives: u64) {
+        if self.turn == 0 {
+            return;
+        }
+        self.turn &= !cpu;
+        if self.turn == 0 || wrong!(TheFirstToGiveWillDo) {
+            // If nobody has anything, the next turn is over too.
+            self.turns += if gives == 0 { 2 } else { 1 };
+            self.turn = gives
+        }
+    }
+    /// The longest of these that there is, which is out from now on.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    fn longest(&mut self, lengths: RangeInclusive<u8>) -> Option<Found> {
+        let frames = &S::memory().frames;
+        let found = lengths
+            .rev()
+            .find_map(|n| frames.find(self, n).map(|found| (found, n)))?;
+        self.out += 1 << found.1;
+        self.runs_out += 1;
+        Some(found)
+    }
     /// Bare until #4616: how long a run is, as a power of two.
     fn runs(&mut self, n: u8) -> &mut FreeList {
         must(self.runs.get_mut(usize::from(n)), "no run is that long")
@@ -251,13 +344,17 @@ impl<S: Sys> Frames<S> {
         let count = index(end.saturating_sub(first));
         let table = S::A::window(Frame(start)).cast::<AtomicU32>();
         Frames {
-            free: Locked::new(FreeFrames {
+            free: Gate::new(FreeFrames {
                 runs: array::from_fn(|_| FreeList::new()),
                 untouched: first,
                 end,
                 out: 0,
                 runs_out: 0,
+                turns: 0,
+                turn: 0,
+                from: PhantomData,
             }),
+            gives: AtomicU64::new(0),
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
@@ -296,6 +393,9 @@ impl<S: Sys> Frames<S> {
     }
     /// The same, for the greatest of these `n` that there is.
     ///
+    /// All memory comes from here, so this is the one place where it runs out. That's only so if none is on its way back either:
+    /// if a CPU has some on its list, this waits for it ([`Lack`]).
+    ///
     /// Bare until #4616: how long a run is, as a power of two.
     fn take_longest<H: MaySleep>(
         &self,
@@ -306,14 +406,23 @@ impl<S: Sys> Frames<S> {
             return Err(NoMemory);
         }
         let found = self.free.with(at, |free, _| {
-            let longest = |n| self.find(free, n).map(|found| (found, n));
-            // All memory comes from here, so this is the one place where it runs out.
-            let may = S::may_allocate();
-            let found = may.then(|| lengths.rev().find_map(longest)).flatten()?;
-            free.out += 1 << found.1;
-            free.runs_out += 1;
-            Some(found)
+            if !S::may_allocate() {
+                return Err(None);
+            }
+            let (least, most) = (*lengths.start(), *lengths.end());
+            free.longest(lengths).ok_or_else(|| {
+                if wrong!(NobodyWaitsForMemory) {
+                    return None;
+                }
+                let turns = free.turns_for(self.gives.load(Relaxed))?;
+                Some(Lack { least, most, turns })
+            })
         });
+        let found = match found {
+            Ok(found) => Some(found),
+            Err(None) => None,
+            Err(Some(lack)) => S::with_me(|me| self.free.wait_prompt(at, me, lack)).flatten(),
+        };
         let ((first, used), n) = found.ok_or(NoMemory)?;
         let run = Run {
             first,
@@ -335,7 +444,7 @@ impl<S: Sys> Frames<S> {
     /// The run is out from now on. True if somebody may have had it before.
     ///
     /// Bare until #4616: how long a run is, as a power of two.
-    fn find(&self, free: &mut FreeFrames, n: u8) -> Option<(Frame, bool)> {
+    fn find(&self, free: &mut FreeFrames<S>, n: u8) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
             let longer = |m| free.runs(m).pop().map(|run| (run, m));
@@ -376,7 +485,7 @@ impl<S: Sys> Frames<S> {
     /// Joins the run to its other half, as long as that is free too. Then it is free.
     ///
     /// Bare until #4616: how long a run is, as a power of two.
-    fn give(&self, free: &mut FreeFrames, mut first: Frame, mut n: u8) {
+    fn give(&self, free: &mut FreeFrames<S>, mut first: Frame, mut n: u8) {
         while n < LARGEST {
             let other = Frame(first.0 ^ 1 << n);
             if self.now(other) != Some(Now::Free(n)) {
@@ -397,7 +506,7 @@ impl<S: Sys> Frames<S> {
         self.link(free, first, n)
     }
     /// Bare until #4616: how long a run is, as a power of two.
-    fn link(&self, free: &mut FreeFrames, first: Frame, n: u8) {
+    fn link(&self, free: &mut FreeFrames<S>, first: Frame, n: u8) {
         self.set(first, Now::Free(n));
         if wrong!(AFreeFrameIsOnNoList) {
             return;
@@ -626,8 +735,40 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
     // SAFETY: the caller's. A frame is aligned, and large enough. `push` doesn't sleep.
     unsafe {
         dead.write(Dead { errand, first, n });
-        S::drain_list(|list| list.push(dead.cast()))
+        on_its_way::<S>(dead.cast())
     }
+}
+/// All memory that comes back goes on this CPU's drain list here: a run, a piece of the heap, or an object, with all that ends
+/// with it. A space has nearly all that its program had.
+///
+/// Whoever finds no memory before the list is empty waits for that. Whoever hears of anything that this CPU does later sees the bit
+/// in `gives` too. If one doesn't, it's as if it had come before.
+///
+/// # Safety
+/// As for [`DrainList::push`](carrick_sync::DrainList::push).
+pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
+    // SAFETY: the caller's. Nothing here sleeps.
+    unsafe {
+        S::drain_list(|list| {
+            if list.at_the_end(all_is_back::<S>) {
+                let gives = &S::memory().frames.gives;
+                gives.fetch_or(1 << S::A::cpu().id.0, Relaxed);
+            }
+            list.push(errand)
+        })
+    }
+}
+/// This CPU's list is empty.
+fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
+    if wrong!(NobodySaysThatAllIsBack) {
+        return;
+    }
+    let frames = &S::memory().frames;
+    frames.free.with(at, |free, _| {
+        let cpu = 1 << S::A::cpu().id.0;
+        let gives = frames.gives.fetch_and(!cpu, Relaxed) & !cpu;
+        free.gave_all(cpu, gives)
+    })
 }
 
 /// One count on a frame of RAM. The last one gives the frame back at the next drain point.

@@ -28,7 +28,7 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::Arch;
-use carrick_sync::Platform;
+use carrick_sync::{Current, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -43,6 +43,11 @@ pub trait Sys: Platform {
     /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {
         true
+    }
+    /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
+    /// the machine boots, and then nobody waits.
+    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
+        None
     }
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).

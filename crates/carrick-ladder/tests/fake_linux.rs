@@ -28,7 +28,7 @@ use std::{
     hint::spin_loop,
     mem,
     ops::Range,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
@@ -37,14 +37,19 @@ use std::{
     os::fd::AsRawFd as _,
 };
 
-/// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
+/// A program whose calls take all the memory that is free but for so many frames, and give it back. It's launched as the toy.
 struct Thief<S: Sys> {
     toy: Toy<S>,
     threads: Pool<Thread<S>>,
+    has: Has<S>,
 }
-struct Thread<S: Sys>(Mutex<Option<Hoard<S>>>);
+/// What the thief has taken. It stays there when the program ends, and the next one can give it back.
+type Has<S> = Arc<Mutex<Option<Hoard<S>>>>;
+struct Thread<S: Sys>(Has<S>);
 const TAKE: u64 = 1;
 const GIVE: u64 = 2;
+/// Takes it, and ends.
+const TAKE_AWAY: u64 = 3;
 const RAM: u64 = 64 << 20;
 
 impl<S: Sys> Pooled for Thread<S> {
@@ -63,7 +68,7 @@ where
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
         let process = self.toy.admit(at, what)?.process;
-        let thread = Ref::new(at, &self.threads, Thread(Mutex::new(None)))?;
+        let thread = Ref::new(at, &self.threads, Thread(self.has.clone()))?;
         let thread = as_dyn!(thread, dyn ThreadRole<S>);
         Ok(Roles { process, thread })
     }
@@ -79,18 +84,25 @@ where
         load_code(cx, &what.payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        let end = |cx: &mut Cx<'_, S>| {
+            let (how, code) = (How::Exited, 0);
+            cx.end_process(End { how, code })
+        };
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
-            [TAKE, ..] => {
+            [call @ (TAKE | TAKE_AWAY), frames, ..] => {
                 let mut all = Hoard::new(&mut cx.at, RAM);
-                all.leave(&mut cx.at, Free::Apart(0), None, None);
-                *hoard = Some(all)
+                // Side by side, because a launch wants several at once.
+                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, None);
+                *hoard = Some(all);
+                if call == TAKE_AWAY {
+                    end(cx)
+                }
             }
             [GIVE, ..] => {
                 let all = hoard.take().expect("it has taken it");
                 all.give_back(&mut cx.at);
-                let (how, code) = (How::Exited, 0);
-                cx.end_process(End { how, code })
+                end(cx)
             }
             call => unreachable!("{call:?}"),
         }
@@ -214,16 +226,21 @@ fn no_memory_for_a_childs_exec() {
         a_child_without_memory([EXECVE, FAR, 0])
     })
 }
-/// It makes this call, which needs something that is on the far page.
-fn a_child_without_memory(call: [u64; 3]) {
-    let mut host = boot_with(2, RAM, |record, cpu| {
+/// So many CPUs with Linux, and the thief as the toy.
+fn with_a_thief(cpus: u32) -> Host {
+    boot_with(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             type S = Real<FakeCpu>;
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
-            kinds.add(at, Thief { toy, threads })?;
+            let has = Has::default();
+            kinds.add(at, Thief { toy, threads, has })?;
             kinds.add(at, Linux::default())
         })
-    });
+    })
+}
+/// It makes this call, which needs something that is on the far page.
+fn a_child_without_memory(call: [u64; 3]) {
+    let mut host = with_a_thief(2);
     let steps = [
         // The child. The page with both places is a new one, and takes memory. It has to have that before the thief comes, or
         // it would be killed there, and never make its call. If it lives on, it ends with 3.
@@ -1734,6 +1751,95 @@ fn a_pipe_says_that_a_child_is_another_program() {
         stop(host)
     })
 }
+/// A pipeline in a machine that is nearly full. The first program has much memory of its own, and becomes another one. That closes
+/// its end of the pipe, so the second one goes on, and needs memory itself. The first one's old pages are still on its CPU's list
+/// then, because its old space goes before its files do. So there is none for the second program, and it waits for them.
+///
+/// The first one's CPU stops as it wakes the second one. A brother ends meanwhile, and so the second one has a CPU.
+#[test]
+fn a_pipeline_waits_for_the_memory_of_an_old_program() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    /// So much does each of the two want, and there.
+    const MUCH: u32 = 4 << 20;
+    const PLACE: u32 = 0x1000_0000;
+    /// So many frames there are for everything. It's more than one of them wants, and less than both want.
+    const FRAMES: u64 = MUCH as u64 / PAGE as u64 + 500;
+    let fills = |all: &mut Family| {
+        all.maps([PLACE, MUCH], 3, 0, true);
+        let answer = bytes(MUCH as usize);
+        all.asks([GETRANDOM, PLACE.into(), MUCH.into()], answer)
+    };
+    let mut other = Family::new();
+    let begins = other.here();
+    other.ends();
+    let other = file(&[], &other.0, begins.0);
+
+    let mut all = Family::new();
+    let writer = all.here();
+    fills(&mut all);
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let brother = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.forks(brother, 2);
+    all.pipes(OWN, CLOSES_ON_EXEC, [3, 4]);
+    all.forks(writer, 3);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READ, [3, 8], OWN, bytes(0));
+    fills(&mut all);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    let first = file(b"/other\0", &all.0, begins.0);
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/other",
+            ..File::unnamed(&other)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_pipeline_waits_for_the_memory_of_an_old_program", || {
+        let (mut host, mut slow) = (with_a_thief(4), Slow::new(PAGE));
+        let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
+        launch(&mut host, 1, [0; 3], &code(&takes));
+        slow.serve(&mut host, |_, _| ());
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 2, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let at = |place| {
+            held.iter()
+                .find(|(_, at)| *at == place)
+                .map(|(cpu, _)| *cpu)
+        };
+        let writers =
+            at(FIRST).unwrap_or_else(|| panic!("the first program: {held:x?}, {:?}", slow.news));
+        host.hold_waker(writers);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let wakes = held.iter().any(|(cpu, at)| *cpu == writers && *at != FIRST);
+        assert!(wakes, "it's about to wake the second program: {held:x?}");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news
+                .iter()
+                .find(|(job, news)| *job == 2 && *news != News::Loaded),
+            None,
+            "the second program is killed, and the first one's memory was on its way back"
+        );
+        host.let_go_waker(writers);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(2, EXITED)), "how it ended");
+        launch(&mut host, 3, [0; 3], &code(&[Step::Call([GIVE, 0, 0])]));
+        slow.serve(&mut host, |_, _| ());
+        stop(host)
+    })
+}
 /// A process may have half a million descriptors, and `execve` and `close_range` can close them all. On the only CPU, everybody
 /// else has a turn in between, and a kill is heard. Here a child closes 304 of them. The first is one pipe's writing end, and
 /// that wakes its parent. The last is another's, and it's still open then.
@@ -2846,6 +2952,9 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// those pages needs nothing, because the child gets its parent's.
 /// Nobody has touched [`OWN`] yet: with that page there would be one more.
 const PLACES: u32 = 28;
+/// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
+/// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too.
+const HAS_ITS_OWN: u64 = 0b11 << 13 | 0b11 << 22;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -2963,7 +3072,7 @@ impl ShortThread {
         all.give_back(&mut cx.at);
         assert_eq!(
             places,
-            (1 << PLACES) - 1,
+            (1 << PLACES) - 1 - HAS_ITS_OWN,
             "a fork finds no memory at these places: {places:b}"
         )
     }

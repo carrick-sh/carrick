@@ -27,6 +27,33 @@ carrick_wire::mistakes! {
         says "Data race detected"] only_on "miri";
     TheLastOnAFrameLooksAtNothing => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
+    /// There is no frame, and some CPU has a few on its list. Whoever wants one doesn't wait for those, and a program is killed.
+    NobodyWaitsForMemory => [
+        "carrick-ladder a_touch_waits_for_an_unmap" says "no memory, and some was on its way back",
+        "carrick-ladder a_touch_waits_for_the_pages_of_a_space"
+            says "no memory, and some was on its way back",
+        "carrick-ladder a_touch_waits_for_its_own_cpu" says "no memory, and some was on its own list",
+        "carrick-ladder a_pipeline_waits_for_the_memory_of_an_old_program"
+            says "the second program is killed"];
+    /// An object that has frames is on a list, such as a space. Nobody hears of them before it has ended.
+    OnlyFramesAreOnTheirWay => ["carrick-ladder a_touch_waits_for_a_space_that_ends"
+        says "no memory, and some was on its way back"];
+    /// Whoever waits for a new page of the heap waits for all that is on the way back, and then forgets that it may be a piece.
+    NobodyLooksForAPieceAgain => ["carrick-ladder a_piece_waits_for_its_own_cpu"
+        says "no memory, and a piece was on its own list"];
+    /// Two CPUs have something on their lists, and whoever waits goes on after the first one.
+    TheFirstToGiveWillDo => ["carrick-ladder a_touch_waits_for_each_cpu"
+        says "a second CPU still had some"];
+    /// Whoever finds no memory while others wait for some goes on together with them. A CPU that had none yet when they began doesn't
+    /// count then.
+    AnyTurnWillDo => ["carrick-ladder a_touch_waits_for_who_came_after_the_last_one"
+        says "no memory, and a CPU had some that the last touch didn't wait for"];
+    /// Whoever waits for memory goes on once no CPU has any on its list. On a busy machine that may never be.
+    WaitsUntilNobodyGives => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
+        says "nothing is on its way that it could wait for"];
+    /// A CPU has given all back, and there was no frame. Whoever waits for one doesn't hear of that.
+    NobodySaysThatAllIsBack => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
+        says "nothing is on its way that it could wait for"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.

@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
-    OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    AlarmIs, At, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked, MaySleep,
+    MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
@@ -169,6 +169,13 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
+        let seat = Desk::<A>::here().seat.get()?;
+        // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
+        let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+        // SAFETY: its own word.
+        Some(f(&unsafe { Current::new(thread.word()) }))
     }
     fn is_about(what: Doing) {
         if cfg!(carrick_planted)

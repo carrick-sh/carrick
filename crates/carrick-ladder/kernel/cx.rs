@@ -33,6 +33,7 @@ impl Cx {
         shared: &'static Shared,
         free: Range<Gpa>,
     ) -> Cx {
+        OneEach::runs(&me);
         Cx {
             at,
             me,

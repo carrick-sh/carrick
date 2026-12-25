@@ -331,7 +331,7 @@ let (index, got) = cx.wait_any(&mut set, until)?;
 | Exec draining siblings | `Members` | I am the only member | each `leave` |
 | vfork parent | one flag | the child has let go of the space | the child, giving back its `Loan` |
 | Host queue full | the slot pool | a slot is free | whoever frees one |
-| Out of memory | the shortage list | enough pages came free | `bury`, on any CPU |
+| Out of memory | the lock of the free frames | a frame came free, or each CPU that had memory on its drain list has emptied that | `bury`, on any CPU |
 | **Fork meeting an exit** | — | **There is no such wait.** They share one short spinlock | — |
 
 A TLB flush isn't here. The machine layer spins for the other CPUs, and they answer from an interrupt wherever they are.

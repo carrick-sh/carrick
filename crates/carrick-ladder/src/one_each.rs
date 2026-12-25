@@ -10,7 +10,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
+    AlarmIs, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers,
+    Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -19,7 +20,7 @@ use core::{
     hint::spin_loop,
     mem::MaybeUninit,
     ops::Range,
-    ptr::from_ref,
+    ptr::{from_ref, null_mut},
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -49,6 +50,8 @@ struct Then {
     call: unsafe fn(*mut ()) -> bool,
 }
 struct OneCpu {
+    /// Its thread's, once that has said so. Null until then.
+    word: AtomicPtr<Word<OneEach>>,
     list: DrainList,
     /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here, and there may be one inside
     /// another.
@@ -77,6 +80,7 @@ static ALL: All = All {
     drain: UnsafeCell::new(own_errands),
     cpus: [const {
         OneCpu {
+            word: AtomicPtr::new(null_mut()),
             list: DrainList::new(),
             then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
@@ -115,6 +119,10 @@ impl OneEach {
             }
             At::enter()
         }
+    }
+    /// This CPU's thread is this one from now on. So it can wait for memory that is on its way back.
+    pub fn runs(me: &Current<'static, OneEach>) {
+        here().word.store(from_ref(me.word()).cast_mut(), Relaxed)
     }
     /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`. `body` may do the same for
     /// another place.
@@ -222,6 +230,12 @@ impl Sys for OneEach {
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
+    }
+    fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>) -> R) -> Option<R> {
+        // SAFETY: `runs` got it from this CPU's thread, for ever.
+        let word: &'static _ = unsafe { here().word.load(Relaxed).as_ref()? };
+        // SAFETY: the same thread is running.
+        Some(f(&unsafe { Current::new(word) }))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {

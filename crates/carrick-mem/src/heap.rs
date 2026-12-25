@@ -2,7 +2,7 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Sys,
-    frames::{Run, may_run_out},
+    frames::{Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
@@ -126,17 +126,14 @@ impl<S: Sys> Heap<S> {
         if !wrong!(APieceComesUnasked) {
             may_run_out::<S>()?
         }
-        let spare = self.spare(size).with(at, |spare, _| {
-            let piece = spare.pieces.pop()?;
-            spare.out += 1;
-            let page = from.frame_at(piece);
-            spare.whole -= usize::from(!from.is_shared(page));
-            from.share(page);
-            Some(piece)
-        });
-        let piece = match spare {
+        let piece = match self.spare_piece(at, from, size) {
             Some(piece) => piece,
-            None => self.cut(at, from, size)?,
+            None => match self.cut(at, from, size) {
+                Ok(piece) => piece,
+                // It may have waited for what was on its way back, and that was a piece.
+                Err(why) if wrong!(NobodyLooksForAPieceAgain) => return Err(why),
+                Err(why) => self.spare_piece(at, from, size).ok_or(why)?,
+            },
         };
         // SAFETY: it was spare, and now it's ours.
         unsafe { check_poison(piece, size.bytes()) };
@@ -145,6 +142,21 @@ impl<S: Sys> Heap<S> {
             at: piece,
             size,
             from: PhantomData,
+        })
+    }
+    fn spare_piece<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &Frames<S>,
+        size: Size,
+    ) -> Option<NonNull<u8>> {
+        self.spare(size).with(at, |spare, _| {
+            let piece = spare.pieces.pop()?;
+            spare.out += 1;
+            let page = from.frame_at(piece);
+            spare.whole -= usize::from(!from.is_shared(page));
+            from.share(page);
+            Some(piece)
         })
     }
     /// A new page. One piece is for the caller, and the others are spare.
@@ -267,7 +279,7 @@ impl<S: Sys> Drop for Piece<S> {
                 errand,
                 size: self.size,
             });
-            S::drain_list(|list| list.push(dead.cast()))
+            on_its_way::<S>(dead.cast())
         }
     }
 }
