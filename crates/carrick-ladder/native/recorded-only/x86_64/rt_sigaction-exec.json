@@ -1,11 +1,11 @@
 {
   "program": "rt_sigaction",
   "arch": "x86_64",
-  "program_sha256": "2bc3f6c13725e82a33cbb2759cc9541009ff39c99bc593302adda9c6263e87e8",
+  "program_sha256": "7a538abdb71a40b1e054711a683997be075f7020e436e9c48e8e3763d9104ede",
   "args": [
     "exec"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c1b1f65a2f43daaacbabfabf33b5d7a80aaed74bca5e5da40777118426a017bd",
+    "by_sha256": "270bf2fda07f88bc6ddf8ff3a43d5e9907d852276cda702b6380faf8c2de0a8d",
     "noticed": [
       1,
       13,

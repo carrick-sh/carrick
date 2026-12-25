@@ -1,7 +1,7 @@
 {
   "program": "rt_sigprocmask",
   "arch": "aarch64",
-  "program_sha256": "a191b42c7dc934a2fff7811097a74f925f41fbb31ce1bdedfd9fe401c074f0a0",
+  "program_sha256": "631e7a1d938168b6fddc8a8ae517c65d86fdff1df3ea5f02a92a61b9032481cc",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "bb2fe55bfaa427f6def70874e262f0018804a4c788609c761377a79d300d3eaf",
+    "by_sha256": "fa9e100f6adff04aecb9b7f079a5b2abba46640247346e2f58b0ee798f4d03e0",
     "noticed": [
       64,
       98,

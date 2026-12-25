@@ -1,11 +1,11 @@
 {
   "program": "rt_sigsuspend",
   "arch": "x86_64",
-  "program_sha256": "b626732476673c443a78dbeb664200665802cd01e140ae0b9ca80971b7884ed0",
+  "program_sha256": "3b88d877ed51456652fafe0eee8fb1f9bba90b44ad1000d1f8e8c236566e4158",
   "args": [
     "sleeps"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "eb4ae5bf3f574738c3b3457a0b9f5ee6510b7e0c376ea787094acd38d94a1e51",
+    "by_sha256": "362e6ad7aa5e6de99f09e99565b8fc2084bd976c292093e331c66af914efe515",
     "noticed": [
       1,
       9,

@@ -1,11 +1,11 @@
 {
   "program": "rt_sigprocmask",
   "arch": "x86_64",
-  "program_sha256": "804342254ac083c44726fd95428531f6d0356e379144305b48963c629d11c0b9",
+  "program_sha256": "e05106d13708595f429e00b8f8b605ef95e876a98c2de604deb4221f893f0511",
   "args": [
     "fork"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ce1a856d37a349d9fc2106331000378ca69a65015cc8e035864f38bccb634b26",
+    "by_sha256": "e0a3a62621cc11a56e031010fcd6f99434af2a649ce6b004b86f1dcc64d42212",
     "noticed": [
       1,
       13,

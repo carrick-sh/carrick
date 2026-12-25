@@ -1,0 +1,44 @@
+{
+  "program": "kill_everyone",
+  "arch": "x86_64",
+  "program_sha256": "71dbb6e1764b653eb0dc9f6b32c374d46ea8e02e23b53f7298d38e002f468232",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 336,
+  "stdout_sha256": "eb15e6cd28ad5b0fa2dc768b837d2774c7a51a8bcbc32699c7a8036e331280c8",
+  "stdout": "the second thread of a child\n  tgkill with its process and its number 0\n  tkill, SIGUSR2 0\n  tgkill with this process and its number -3\n  with its process and this thread -3\n  kill with its number, and nothing is sent 0\n    waiting for the second thread 2\n      10\n      12\n    for the first one 0\n  it has gone: tkill -3\n    tgkill -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d3210090fc9b9021f1c5cc1b094148e5b66f333d2ebb9f32441ce8f3b8b98f78",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      14,
+      39,
+      56,
+      61,
+      62,
+      127,
+      186,
+      200,
+      202,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}
