@@ -170,14 +170,20 @@ fn begin_counter(cpu: &VcpuFd, id: CpuId, began: HostTicks) -> io::Result<()> {
     if wrong!(OnlyTheFirstCpuBegins) && id != CpuId(0) {
         offset = 0
     }
-    let attribute = kvm_device_attr {
+    let mut attribute = kvm_device_attr {
         group: KVM_VCPU_TSC_CTRL,
         attr: KVM_VCPU_TSC_OFFSET.into(),
         addr: &raw const offset as u64,
         flags: 0,
     };
+    if wrong!(KvmRefusesTheBeginning) {
+        attribute.attr = u64::MAX
+    }
     // SAFETY: KVM reads both during the call.
     let set = unsafe { ioctl(cpu, request::SET_DEVICE_ATTR, &raw const attribute) };
+    if wrong!(ARefusedBeginningIsFine) {
+        return Ok(());
+    }
     set.map(|_| ()).map_err(|why| {
         let what = format!("KVM can't say when a CPU's counter begins: {why}");
         io::Error::new(why.kind(), what)

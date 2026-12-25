@@ -2,10 +2,13 @@
 use crate::{Hvf, check};
 use applevisor_sys::{hv_reg_t::*, hv_sys_reg_t::*, *};
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, EntryState, HaltCode, HostTicks, RegisterFile, Sealed, Seat,
-    Seated, Stop,
+    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, HostTicks, RegisterFile, Sealed,
+    Seat, Seated, Stop,
 };
-use carrick_wire::arm64::{HVC_BELL, HVC_HALT, START_FLAGS};
+use carrick_wire::{
+    arm64::{HVC_BELL, HVC_HALT, START_FLAGS},
+    wrong,
+};
 use std::{
     io,
     ptr::null_mut,
@@ -89,6 +92,26 @@ impl HvfCpu {
         check(unsafe { hv_vcpu_set_sys_reg(self.cpu, register, value) })
     }
 
+    /// Makes the CPU's counter 0 for the moment when the host's said `began`.
+    fn begin_counter(&self, HostTicks(began): HostTicks) -> io::Result<()> {
+        let mut offset = began;
+        if wrong!(OnlyTheFirstMacCpuBegins) && self.seat.id() != CpuId(0) {
+            offset = 0
+        }
+        if wrong!(ARefusingMacIsFine) {
+            return Ok(());
+        }
+        let said = if wrong!(TheMacRefusesTheBeginning) {
+            hv_error_t::HV_DENIED as hv_return_t
+        } else {
+            // SAFETY: this thread's own CPU, which isn't running.
+            unsafe { hv_vcpu_set_vtimer_offset(self.cpu, offset) }
+        };
+        check(said).map_err(|why| {
+            let what = format!("the hypervisor can't say when a CPU's counter begins: {why}");
+            io::Error::new(why.kind(), what)
+        })
+    }
     /// What the kernel file asks for, then the arguments.
     fn set_registers(&self, entry: &EntryState) -> io::Result<()> {
         for wanted in &entry.registers {
@@ -105,13 +128,7 @@ impl HvfCpu {
         const ALWAYS_SET: u64 = 1 << 31;
         self.set_special(MPIDR_EL1, ALWAYS_SET | (id / 16) << 8 | (id % 16))?;
         // The CPU takes this from the host's counter (Arm `CNTVOFF_EL2`). All CPUs get the same, and none has run yet.
-        let HostTicks(began) = self.vm.counter.began();
-        // SAFETY: as above.
-        let set = check(unsafe { hv_vcpu_set_vtimer_offset(self.cpu, began) });
-        set.map_err(|why| {
-            let what = format!("the hypervisor can't say when a CPU's counter begins: {why}");
-            io::Error::new(why.kind(), what)
-        })?;
+        self.begin_counter(self.vm.counter.began())?;
         self.set(CPSR, START_FLAGS)?;
         self.set(PC, entry.pc)?;
         self.set(X0, entry.record)?;
@@ -216,7 +233,7 @@ const SPECIAL: [(&str, hv_sys_reg_t); 14] = named! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_machine::{Backend, Bell, CpuCount, CpuId, RAM_BASE, Roster, VmConfig};
+    use carrick_machine::{Backend, Bell, CpuCount, RAM_BASE, Roster, VmConfig};
     use carrick_wire::bytes_of;
 
     struct Silent;
