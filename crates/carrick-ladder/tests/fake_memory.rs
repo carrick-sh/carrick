@@ -4469,13 +4469,14 @@ fn a_kill_holds_the_line_up_for_nobody() {
         }
     })
 }
-/// An unmap has taken its pages out, and waits until all CPUs have flushed. None of them is on its list yet.
+/// An unmap has taken its pages out, and waits until all CPUs have flushed. None of them is on its list yet. One page stays, and so
+/// does the block that they are in. Otherwise the block's place in the heap would go before the flush, and that says it too.
 #[test]
 fn a_touch_waits_for_the_flush_of_an_unmap() {
     waits_for(
         "a_touch_waits_for_the_flush_of_an_unmap",
         |cx, space, begin| {
-            let unmaps = || unmap(cx, &space, pages(0, 300)).expect("it needs no memory");
+            let unmaps = || unmap(cx, &space, pages(0, 299)).expect("it needs no memory");
             OneEach::during(Place::Counts(Count::Flush), begin, unmaps)
         },
     )
