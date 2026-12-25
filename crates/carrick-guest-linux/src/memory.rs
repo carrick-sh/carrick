@@ -541,23 +541,19 @@ fn shared<S: Sys>(
     promise: Promise,
 ) -> Result<Source<S>, Early> {
     let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
-    let made = enough.then(|| MemObject::zeros(at, range.pages));
-    let Some(Ok(object)) = made else {
-        let stays = if enough {
-            wrong!(NoObjectTakesNothingAway)
-        } else {
-            wrong!(SharedMemoryTakesNothingAway)
-        };
-        if !stays {
-            all.unmap(at, me, range).map_err(refused)?
+    match enough.then(|| MemObject::zeros(at, range.pages)) {
+        Some(Ok(object)) => {
+            return Ok(Source {
+                object,
+                first: PageNr(0),
+                most: ALL,
+            });
         }
-        return Err(Errno::ENOMEM.into());
-    };
-    Ok(Source {
-        object,
-        first: PageNr(0),
-        most: ALL,
-    })
+        Some(Err(_)) if wrong!(NoObjectTakesNothingAway) => {}
+        None if wrong!(SharedMemoryTakesNothingAway) => {}
+        Some(Err(_)) | None => all.unmap(at, me, range).map_err(refused)?,
+    }
+    Err(Errno::ENOMEM.into())
 }
 /// The pool of large pages is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping all the
 /// same, and each touch is a SIGBUS. It never asks for memory, so nobody looks whether there is enough for shared ones.

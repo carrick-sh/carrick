@@ -88,6 +88,21 @@ cargo test --locked -p carrick-ladder --test linux --test line
 Rust program starts a machine, look at the example at the top of
 [`crates/carrick-linux/src/lib.rs`](crates/carrick-linux/src/lib.rs).
 
+**The arm64 kernel on x86-64 Linux.** Our soft arm64 CPU runs inside QEMU's user mode,
+so you can try a change without a Mac. On Debian, install `qemu-user` and
+`gcc-aarch64-linux-gnu`. Then this runs one test:
+
+```sh
+export CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+cargo test --locked -p carrick-ladder --test space -- --exact a_page_comes_at_the_first_touch
+```
+
+Each takes one to four minutes. It shows whether the kernel does the right thing, but
+not how fast it is, nor what a real CPU may do in another order. We only run QEMU: its
+source is copyleft, so nobody who works on carrick reads it.
+
 ## Where it is going
 
 We build in slices, and each one ends with real programs that run. The first goal

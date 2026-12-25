@@ -124,6 +124,20 @@ fn copy_stops_at_a_hole() {
 }
 
 #[test]
+fn bytes_go_as_one_by_one() {
+    for cpus in [1, 4] {
+        run("bytes_go_as_one_by_one", cpus, 256);
+    }
+}
+
+#[test]
+fn cleared_frames_are_zeros() {
+    for cpus in [1, 4] {
+        run("cleared_frames_are_zeros", cpus, 20);
+    }
+}
+
+#[test]
 fn a_forged_frame_cannot_raise_privilege() {
     for cpus in [1, 2, 4] {
         run("a_forged_frame_cannot_raise_privilege", cpus, 2_000);
