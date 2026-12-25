@@ -1,7 +1,7 @@
 {
   "program": "paths",
   "arch": "x86_64",
-  "program_sha256": "38e3a1a229da35c595794832b6579f9537b73508494ffdb4b47f2d6e841879c4",
+  "program_sha256": "b08d4acaddc55b7a7d6013527ed735542b0082a4d90212e9381068372afbd8d3",
   "args": [
     "all"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8e07cbb8e9bca3f6fe00c0d10de6e18cfbb4334fc4944bde362e2037dc0033c9",
+    "by_sha256": "1424e3821c189f91236c8accc08bb683ba65ce90476a6930528d663625296f8f",
     "noticed": [
       1,
       262

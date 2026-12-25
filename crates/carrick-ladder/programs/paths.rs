@@ -70,6 +70,17 @@ fn long(before: &[u8], part: &[u8], count: usize, behind: &[u8]) -> &'static CSt
 fn ask(words: &[u8], path: &CStr) {
     say(words, opens(open(path, 0)));
 }
+/// The answer for a path with 21 to 40 links. Linux opens it, but now and then it says ELOOP all the same: about once in 10,000 times,
+/// also if nobody changes anything there. So this asks again, and says what the path is otherwise. With 20 links Linux never did that,
+/// and with 41 it always says ELOOP.
+fn at_last(mut answer: impl FnMut() -> i64) -> i64 {
+    const ELOOP: i64 = -40;
+    let other = (0..100).map(|_| answer()).find(|answer| *answer != ELOOP);
+    other.unwrap_or(ELOOP)
+}
+fn ask_until_it_opens(words: &[u8], path: &CStr) {
+    say(words, at_last(|| opens(open(path, 0))))
+}
 /// What is there: which file it is, and of which kind. Without following a link at its end.
 fn stat(path: &CStr, flags: u64) -> Result<Stat, i64> {
     Stat::of(AT_FDCWD, path, flags)
@@ -156,16 +167,22 @@ fn links() {
         (b"  to the folder above ", c"/links/up/greeting"),
         (b"  from the root ", c"/links/from_the_root"),
         (b"  with 4093 bytes ", c"/links/long"),
-        (b"  40 links ", c"/links/chain/40"),
+        (b"  20 links ", c"/links/chain/20"),
         (b"  41 links ", c"/links/chain/41"),
-        (b"  40 links to a folder ", c"/links/steps/40/one"),
+        (b"  20 links to a folder ", c"/links/steps/20/one"),
         (b"  41 links to a folder ", c"/links/steps/41/one"),
-        (b"  20 and 20 ", c"/links/steps/20/../links/chain/20"),
         (b"  20 and 21 ", c"/links/steps/20/../links/chain/21"),
     ] {
         ask(words, path);
     }
-    ask(
+    for (words, path) in [
+        (&b"  40 links "[..], c"/links/chain/40"),
+        (b"  40 links to a folder ", c"/links/steps/40/one"),
+        (b"  20 and 20 ", c"/links/steps/20/../links/chain/20"),
+    ] {
+        ask_until_it_opens(words, path);
+    }
+    ask_until_it_opens(
         b"  one link 39 times, and another ",
         long(b"/links", b"/here", 39, b"/file"),
     );
@@ -184,11 +201,19 @@ fn links() {
         (b"  to nothing, and a slash ", c"/links/nothing/"),
         (b"  to itself ", c"/links/itself"),
         (b"  to itself, and a slash ", c"/links/itself/"),
-        (b"  behind 40 others ", c"/links/steps/40/../links/file"),
+        (b"  behind 20 others ", c"/links/steps/20/../links/file"),
     ] {
-        let kind = stat(path, AT_SYMLINK_NOFOLLOW).map(|stat| stat.kind());
-        say(words, kind.unwrap_or_else(|error| error));
+        say(words, itself(path));
     }
+    say(
+        b"  behind 40 others ",
+        at_last(|| itself(c"/links/steps/40/../links/file")),
+    );
+}
+/// Of which kind a path's last part is, without following it, or the error.
+fn itself(path: &CStr) -> i64 {
+    let kind = stat(path, AT_SYMLINK_NOFOLLOW).map(|stat| stat.kind());
+    kind.unwrap_or_else(|error| error)
 }
 /// Where a relative path begins.
 fn from_a_descriptor() {

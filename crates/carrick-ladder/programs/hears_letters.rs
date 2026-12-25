@@ -36,6 +36,13 @@ fn letter(room: usize) -> i64 {
     }
 }
 
+/// What `FIONREAD` answers, and how many bytes are there.
+fn count() -> (i64, u32) {
+    let mut there = u32::MAX;
+    let answer = call(IOCTL, [0, FIONREAD, &raw mut there as u64]);
+    (answer, there)
+}
+
 fn main(_: Start) {
     // Mostly it says that there is no number 3.
     call(DUP3, [3, 0, 0]);
@@ -46,11 +53,8 @@ fn main(_: Start) {
         Stat::opened(0).map_or_else(|error| error, |stat| stat.kind()),
     );
     say(b"  lseek ", call(LSEEK, [0, 0, 1]));
-    let mut there = u32::MAX;
-    say(
-        b"  FIONREAD ",
-        call(IOCTL, [0, FIONREAD, &raw mut there as u64]),
-    );
+    let (answer, there) = count();
+    say(b"  FIONREAD ", answer);
     say(b"    so many ", there.into());
 
     title(b"more 1");
@@ -66,6 +70,14 @@ fn main(_: Start) {
     must(call(FCNTL, [0, F_SETFL, flags | O_NONBLOCK]));
     say(b"  one that doesn't want to wait ", letter(64));
     must(call(FCNTL, [0, F_SETFL, flags]));
+
+    title(b"it counts, and reads nothing before all are there");
+    for (asks, all) in [(&b"more 1"[..], 1), (b"more 1", 2), (b"more 4", 6)] {
+        title(asks);
+        while count().1 < all {}
+        say(b"  so many ", count().1.into())
+    }
+    say(b"  a read with room for more ", read(&mut [0; 64], 64));
 
     title(b"a child reads, and then its parent");
     title(b"more 2");
@@ -122,7 +134,7 @@ fn main(_: Start) {
     title(b"more 200000");
     let mut bytes = [0; 5000];
     let (mut count, mut wrong) = (0, 0);
-    let mut next = 9;
+    let mut next = 15;
     while count < 200_000 {
         let got = must(read(&mut bytes, 5000));
         for byte in &bytes[..got as usize] {
