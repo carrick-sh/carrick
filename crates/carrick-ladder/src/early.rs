@@ -176,7 +176,11 @@ const SLICE_3: Early = Early {
             args: &["dirty"],
             ..Case::plain("forkserial")
         },
-        Case::plain("forks_like_glibc"),
+        Case {
+            name: "forks_like_glibc-shared",
+            args: &["shared"],
+            ..Case::plain("forks_like_glibc")
+        },
         Case::plain("hugepage"),
         Case::plain("mapfixed"),
         Case::plain("mapfixedfork"),

@@ -620,6 +620,7 @@ const AFTER: [(&str, &[End]); 67] = [
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
     // They say how each child has ended, or what a call has answered, and go on.
+    ("forks_like_glibc", &[exits(0), exits(1)]),
     ("clocks", &[exits(0), exits(1)]),
     ("kill", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
@@ -681,8 +682,9 @@ impl Ran {
             Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
                 Came::NotStarted
             }
-            Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
-            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
+            // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
+            Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Begins | Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
