@@ -50,9 +50,14 @@ pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
 /// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
 pub const RUN_ALREADY: &[&str] = &[
+    "advice",
+    "advice-stays",
+    "hugepage",
     "mapfixed",
     "mapfixedfork",
     "mmap",
+    "mmaptrimprotect",
+    "mmapv8align",
     "mremap",
     "mremapgrow",
     "remaps-shared",
@@ -164,8 +169,23 @@ const SLICE_3: Early = Early {
             ..Case::plain("advice")
         },
         Case {
+            name: "advice-cuts",
+            args: &["cuts"],
+            ..Case::plain("advice")
+        },
+        Case {
+            name: "advice-data",
+            args: &["data"],
+            ..Case::plain("advice")
+        },
+        Case {
             name: "advice-rare",
             args: &["rare"],
+            ..Case::plain("advice")
+        },
+        Case {
+            name: "advice-stays",
+            args: &["stays"],
             ..Case::plain("advice")
         },
         Case::plain("clocks"),
@@ -261,7 +281,12 @@ const SLICE_3: Early = Early {
         Later {
             case: "advice-children",
             until: Until::AProgramNeedsIt,
-            why: "it asks for `DONTFORK` and `WIPEONFORK`",
+            why: "it asks for `WIPEONFORK`",
+        },
+        Later {
+            case: "advice-cuts",
+            until: Until::AProgramNeedsIt,
+            why: "advice that does nothing here doesn't cut a mapping either",
         },
         Later {
             case: "advice-rare",

@@ -1,5 +1,5 @@
-//! What mmap(2), munmap(2), mprotect(2) and mremap(2) take. `maps`, `mappings`, `moves` and `remaps` ask Linux, and
-//! `carrick-ladder` compares.
+//! What mmap(2), munmap(2), mprotect(2), mremap(2) and madvise(2) take. `maps`, `mappings`, `moves`, `remaps` and `advice` ask
+//! Linux, and `carrick-ladder` compares.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_linux_abi::*;
 
@@ -217,6 +217,44 @@ fn what_the_flags_of_mremap_say() {
         (1 << 32 | 1, None),
     ] {
         assert_eq!(MoveFlags::from_arg(raw), says, "{raw:#x}")
+    }
+}
+/// madvise(2) has the names, and the `libc` crate the numbers. The record of `advice` says which are EINVAL.
+#[test]
+fn what_the_advice_of_madvise_says() {
+    use Advice::{DoFork, DontFork, DontNeed, Free, Hint, Unwritten};
+    let known = [
+        (libc::MADV_NORMAL, Hint),
+        (libc::MADV_RANDOM, Hint),
+        (libc::MADV_SEQUENTIAL, Hint),
+        (libc::MADV_WILLNEED, Hint),
+        (libc::MADV_DONTNEED, DontNeed),
+        (libc::MADV_FREE, Free),
+        (libc::MADV_REMOVE, Unwritten),
+        (libc::MADV_DONTFORK, DontFork),
+        (libc::MADV_DOFORK, DoFork),
+        (libc::MADV_MERGEABLE, Hint),
+        (libc::MADV_UNMERGEABLE, Hint),
+        (libc::MADV_HUGEPAGE, Hint),
+        (libc::MADV_NOHUGEPAGE, Hint),
+        (libc::MADV_DONTDUMP, Hint),
+        (libc::MADV_DODUMP, Hint),
+        (libc::MADV_WIPEONFORK, Unwritten),
+        (libc::MADV_KEEPONFORK, Hint),
+        (libc::MADV_COLD, Hint),
+        (libc::MADV_PAGEOUT, Hint),
+        (libc::MADV_POPULATE_READ, Unwritten),
+        (libc::MADV_POPULATE_WRITE, Unwritten),
+        (libc::MADV_DONTNEED_LOCKED, DontNeed),
+        (libc::MADV_COLLAPSE, Unwritten),
+    ];
+    let known = known.map(|(raw, says)| (u64::try_from(raw).expect("a small number"), says));
+    for raw in 0..200 {
+        let says = known.iter().find(|(number, _)| *number == raw);
+        let says = says.map(|(_, says)| *says);
+        assert_eq!(Advice::from_arg(raw), says, "advice {raw:#x}");
+        let raw = raw | 1 << 32;
+        assert_eq!(Advice::from_arg(raw), says, "advice {raw:#x}")
     }
 }
 #[test]

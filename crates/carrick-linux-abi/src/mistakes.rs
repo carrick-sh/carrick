@@ -96,6 +96,10 @@ carrick_wire::mistakes! {
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
     APlaceIsLeaveToMove => ["carrick-linux-abi what_the_flags_of_mremap_say" says "0x2"];
+    /// `madvise` looks at all of its advice. Linux looks at the low half.
+    AdviceHasTwoHalves => ["carrick-linux-abi what_the_advice_of_madvise_says" says "advice 0x100000004"];
+    /// Advice that Linux doesn't know is as good as any that does nothing.
+    AnyAdviceWillDo => ["carrick-linux-abi what_the_advice_of_madvise_says" says "advice 0x5"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.

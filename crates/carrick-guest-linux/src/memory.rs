@@ -36,6 +36,8 @@ pub(crate) struct Kept {
     pub over_a_file: bool,
     /// The first stack. mprotect(2) takes `PROT_GROWSDOWN` for nothing else.
     pub grows_down: bool,
+    /// `MADV_DONTFORK`: a child doesn't get it.
+    pub stays_here: bool,
 }
 /// Whether there has to be memory for all of a mapping at once: `overcommit_memory` 0 in proc_sys_vm(5). Linux looks at each
 /// mapping by itself, so together they may want more than there is, and then a program can find none at a touch.
@@ -51,6 +53,7 @@ pub(crate) enum Promise {
 impl Kept {
     const GROWS_DOWN: u8 = 4;
     const OVER_A_FILE: u8 = 8;
+    const STAYS_HERE: u8 = 16;
     pub(crate) const fn mark(self) -> Mark {
         let promise = match self.promise {
             Promise::NotYet => 0,
@@ -63,11 +66,12 @@ impl Kept {
         } else {
             0
         };
-        Mark(promise | grows | over)
+        let stays = if self.stays_here { Kept::STAYS_HERE } else { 0 };
+        Mark(promise | grows | over | stays)
     }
     fn of(part: &Part) -> Kept {
         let Mark(bits) = part.mark;
-        let promise = match bits & !(Kept::GROWS_DOWN | Kept::OVER_A_FILE) {
+        let promise = match bits & !(Kept::GROWS_DOWN | Kept::OVER_A_FILE | Kept::STAYS_HERE) {
             1 => Promise::Given,
             2 => Promise::Waived,
             _ => Promise::NotYet,
@@ -76,6 +80,7 @@ impl Kept {
             promise,
             over_a_file: bits & Kept::OVER_A_FILE != 0,
             grows_down: bits & Kept::GROWS_DOWN != 0,
+            stays_here: bits & Kept::STAYS_HERE != 0,
         }
     }
 }
@@ -85,6 +90,7 @@ impl From<Promise> for Kept {
             promise,
             over_a_file: false,
             grows_down: false,
+            stays_here: false,
         }
     }
 }
@@ -121,13 +127,15 @@ fn is_too_much<S: Sys>(pages: Pages) -> bool {
     pages.0 > S::memory().frames.all().0 && !wrong!(PromisesWhatNeverFits)
 }
 /// A fork promises all of it once more, for each mapping by itself. Two of them may have become one since, and then that one can
-/// be too long. Linux says ENOMEM.
+/// be too long. Linux says ENOMEM. What [stays here](Kept::stays_here) promises nothing for the child.
 ///
 /// Another thread may change something between this and the fork. That does no harm: a child then has what this program had.
 pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Early> {
     let me = &cx.me;
     let too_long = |part: &Part| {
-        Kept::of(part).promise == Promise::Given && is_too_much::<S>(part.range.pages)
+        let kept = Kept::of(part);
+        let goes_too = !kept.stays_here || wrong!(WhatStaysIsPromisedToo);
+        kept.promise == Promise::Given && goes_too && is_too_much::<S>(part.range.pages)
     };
     let refused = cx.space.change(&mut cx.at, me, |all, at| {
         Ok::<_, Early>(all.find(at, me, too_long))
@@ -136,6 +144,10 @@ pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Ea
         return Err(Errno::ENOMEM.into());
     }
     Ok(())
+}
+/// Whether a child of `fork` has this mapping too.
+pub(crate) fn a_child_has(part: &Part) -> bool {
+    !Kept::of(part).stays_here || wrong!(AChildGetsWhatStays)
 }
 fn refused(why: MapError) -> Early {
     match why {
@@ -895,5 +907,6 @@ where
     Ok(to.start)
 }
 
+pub(crate) mod advice;
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,7 @@
 {
   "program": "advice",
   "arch": "x86_64",
-  "program_sha256": "fb54cd1b7b0cb63d0704c65cc931dd30bc23188663a2bbf01871bc40ae60d044",
+  "program_sha256": "e546ad57c2100dc7c331ff4033f07a48294a90e9a2cf5c346b6f5045f8df1e0f",
   "args": [
     "rare"
   ],

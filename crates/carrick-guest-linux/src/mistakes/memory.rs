@@ -51,6 +51,21 @@ carrick_wire::mistakes! {
     /// A mapping gets shorter and goes to where its last pages have been. On Linux that is a mistake.
     ANewPlaceMeetsWhatIsCutOff => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];
+    /// `madvise` goes over a hole, and the program doesn't hear of it.
+    AHoleTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// `madvise` stops at a hole, and nothing behind it hears the advice.
+    AHoleStopsTheAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// A mapping refuses the advice, and a hole before that is what the program hears of.
+    ARefusalIsAHole => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// `MADV_FREE` takes shared memory too. On Linux only private pages without a file may go.
+    AnythingMayBeFreed => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// The pages that nobody gets, right below the stack, take advice like any others.
+    WhatIsKeptFreeTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// A child gets what `MADV_DONTFORK` keeps from it.
+    AChildGetsWhatStays => ["carrick-ladder cases_that_run_already" says "advice-stays: not as on Linux"];
+    /// A mapping that no child gets is longer than all memory, and its program can't fork.
+    WhatStaysIsPromisedToo => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
     /// `MREMAP_DONTUNMAP` doesn't look where the program would like to have the pages.
     ANewPlaceIsNoMatter => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
     /// A program finds the pages that nobody gets, right below its stack.

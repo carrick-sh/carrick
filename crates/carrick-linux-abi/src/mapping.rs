@@ -1,5 +1,5 @@
-//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2). The programs `mappings`, `moves` and
-//! `remaps` ask real Linux.
+//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2), madvise(2). The programs `mappings`,
+//! `moves`, `remaps` and `advice` ask real Linux.
 use crate::{Cpu, FromAnyArg, FromArg, Position, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
@@ -334,6 +334,51 @@ impl FromArg for MoveFlags {
             FIXED if wrong!(APlaceIsLeaveToMove) => Some(MoveFlags::To),
             LEAVES => Some(MoveFlags::LeavesZeros { is_fixed: false }),
             LEAVES_TO => Some(MoveFlags::LeavesZeros { is_fixed: true }),
+            _ => None,
+        }
+    }
+}
+
+/// The advice of madvise(2). What Linux doesn't know is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advice {
+    /// How a program is going to use its memory, or what somebody outside may see of it. No program can tell whether Linux has done
+    /// anything, so nothing is a right answer. Also `MADV_KEEPONFORK`, which takes back what nobody has written yet.
+    Hint,
+    /// `MADV_DONTNEED`: the pages go at once. And `MADV_DONTNEED_LOCKED`, which takes those too that `mlock` keeps. We have none.
+    DontNeed,
+    /// `MADV_FREE`: private pages without a file may go, now or later.
+    Free,
+    /// `MADV_DONTFORK`: a child doesn't get it.
+    DontFork,
+    /// `MADV_DOFORK`: a child gets it again.
+    DoFork,
+    /// Linux does this, and a program can tell: `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and
+    /// `MADV_COLLAPSE`. Nobody has written them yet.
+    Unwritten,
+}
+impl OnlyHere for Advice {}
+impl FromArg for Advice {
+    fn from_arg(raw: u64) -> Option<Advice> {
+        let half = low_half(raw);
+        if raw != u64::from(half) && wrong!(AdviceHasTwoHalves) {
+            return None;
+        }
+        match half {
+            // `NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`.
+            0..=3 => Some(Advice::Hint),
+            4 | 24 => Some(Advice::DontNeed),
+            8 => Some(Advice::Free),
+            10 => Some(Advice::DontFork),
+            11 => Some(Advice::DoFork),
+            // `MERGEABLE`, `UNMERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE`, `DONTDUMP`, `DODUMP`.
+            12..=17 => Some(Advice::Hint),
+            // `KEEPONFORK`, `COLD`, `PAGEOUT`.
+            19..=21 => Some(Advice::Hint),
+            9 | 18 | 22 | 23 | 25 => Some(Advice::Unwritten),
+            // 100 and 101 break a page on purpose, and only a Linux that was built for that knows them. 102 and 103 are guard pages,
+            // which came with Linux 6.13.
+            _ if wrong!(AnyAdviceWillDo) => Some(Advice::Hint),
             _ => None,
         }
     }

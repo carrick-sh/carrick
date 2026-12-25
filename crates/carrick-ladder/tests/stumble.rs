@@ -472,6 +472,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
         // mremap(2) too. Once all is ready for a move, only page tables can be missing, and those come with the next touch.
         Call::Mremap => &[Came::Refused, Came::Nothing],
+        // madvise(2) calls it EAGAIN.
+        Call::Madvise => &[Came::Refused],
         // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
         Call::Brk => &[Came::Part],
         // These want none, or aren't written yet.
@@ -522,7 +524,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Getdents64
         | Call::Fadvise64
         | Call::Ioctl
-        | Call::Madvise
         | Call::Getuid
         | Call::Geteuid
         | Call::Getgid

@@ -85,7 +85,7 @@ fn place(page: usize) -> UserVa {
     va(HERE + (page * PAGE) as u64)
 }
 pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
-    match space.duplicate(&mut cx.at, &cx.me) {
+    match space.duplicate(&mut cx.at, &cx.me, |_| true) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),

@@ -1136,7 +1136,7 @@ fn a_fork_without_memory_leaves_the_parent() {
                 unmap(cx, &space, pages(4, 1)).expect("room");
                 now(cx);
                 let flushes = Fake::counts()[Count::Flush as usize];
-                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
                 if no {
                     assert!(matches!(new, Err(NoFork::NoMemory)));
                     for page in [0, 1, 2, 3, 5, 6, 7, 8, 9] {
@@ -1175,7 +1175,8 @@ fn a_new_page_after_a_fork_without_memory() {
                     map(cx, &space, Some(old), 3 * 512, WRITE).expect("room");
                     shared_tests::write(cx, &space, old, 1).expect("it may be written");
                     now(cx);
-                    let (child, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                    let (child, no) =
+                        refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
                     if !no {
                         assert!(child.is_ok());
                         return false;
@@ -1447,7 +1448,7 @@ fn a_kill_ends_a_fork_within_a_turn() {
                     cx,
                     at,
                     move || then.set(pieces()),
-                    |cx| space.duplicate(&mut cx.at, &cx.me),
+                    |cx| space.duplicate(&mut cx.at, &cx.me, |_| true),
                 );
                 // In its last turn it's as good as done.
                 let killed = matches!(new, Err(NoFork::Killed(_)));
@@ -3016,7 +3017,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                     of_write(shared_tests::write(cx, space, first(n), byte))
                 }
                 Touches => of_write(shared_tests::write(cx, space, place_of(byte), byte)),
-                Forks => match space.duplicate(&mut cx.at, &cx.me) {
+                Forks => match space.duplicate(&mut cx.at, &cx.me, |_| true) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),

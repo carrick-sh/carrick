@@ -268,7 +268,7 @@ fn a_step(
             assert_eq!(was, want, "{name}")
         }
         6 | 7 if count < SPACES => {
-            let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+            let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
             assert_eq!(no, new.is_err(), "a fork: {name}");
             met.refused += usize::from(no);
             if let Ok(new) = new {

@@ -9,7 +9,7 @@
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
-use carrick_mem::{NoFork, Ref, Sys, Vacant};
+use carrick_mem::{NoFork, Part, Ref, Sys, Vacant};
 use carrick_sync::{At, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
@@ -44,14 +44,17 @@ pub struct Forked<S: Sys> {
 impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
+    ///
+    /// `goes` says of each mapping whether the child has it too.
     pub fn fork(
         &mut self,
         child: Roles<S>,
+        goes: impl Fn(&Part) -> bool,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
-        let space = self.space.duplicate(&mut self.at, &self.me)?;
+        let space = self.space.duplicate(&mut self.at, &self.me, goes)?;
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
             None

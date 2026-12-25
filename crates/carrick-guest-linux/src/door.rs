@@ -101,7 +101,7 @@ where
         | Call::Lseek
         | Call::Pread64 => to_a_file(cx, me, call, passed),
 
-        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap => {
+        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap | Call::Madvise => {
             to_memory(cx, me, call, passed)
         }
 
@@ -137,7 +137,6 @@ where
         | Call::Getdents64
         | Call::Fadvise64
         | Call::Ioctl => Err(Early::Unwritten),
-        Call::Madvise => Err(Early::Unwritten),
         Call::Getuid
         | Call::Geteuid
         | Call::Getgid
@@ -225,6 +224,7 @@ where
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
         Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
+        Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

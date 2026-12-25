@@ -36,6 +36,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Munmap,
     Call::Mprotect,
     Call::Mremap,
+    Call::Madvise,
     Call::Getrandom,
     Call::ArchPrctl,
     Call::Prctl,

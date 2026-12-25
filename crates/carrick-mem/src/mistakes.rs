@@ -284,6 +284,16 @@ carrick_wire::mistakes! {
     AShrinkNeedsMemory => [
         "carrick-ladder a_shared_heap_shrinks_without_memory" says "a smaller heap without memory",
         "carrick-ladder giving_back_shared_pages_needs_no_memory" says "pages from"];
+    /// The same for pages that a program only throws away. Its mapping still reaches them, so it goes on seeing them.
+    WhatIsForgottenMayStay => ["carrick-ladder forgets::a_relative_keeps_what_another_forgets"
+        says "without memory for a list of its own"];
+    /// A program throws away all pages of a block, and the block stays with its list and its page table.
+    ForgottenBlocksStay => ["carrick-ladder forgets::what_is_forgotten_goes_back" says "frames are still out"];
+    /// A mapping isn't for the copy of a space, and is there all the same.
+    ACopyHasEveryMapping => ["carrick-ladder forgets::a_copy_has_what_goes_along"
+        says "what a copy has of a mapping that stays"];
+    /// It isn't there, but the copy has a hand on its pages. So they stay in use after its owner has let go of them.
+    ACopyHasEveryBlock => ["carrick-ladder forgets::a_copy_has_what_goes_along" says "frames that a copy holds on to"];
     /// There was no memory for that, so its pages stayed in the list. Whoever maps something there doesn't look for them.
     WhatStayedIsSeenAgain => ["carrick-ladder a_shared_heap_shrinks_without_memory"
         says "PAGE: a new mapping has old pages"];
