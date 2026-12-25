@@ -42,7 +42,7 @@ commit messages and the dated documents in `docs/design` still say it that way.
 - **Real Linux makes the records, never a person.** Commit and push the program,
   with `main` merged in. `scripts/ask-linux.sh NAME...` then asks GitHub's
   machines about it on both CPUs, and puts the new records into your tree. If
-  somebody else started the run for you, `scripts/ask-linux.sh --run NUMBER`
+  somebody else started the run for you, `scripts/ask-linux.sh --run`
   takes them, as long as you have committed nothing since. Read what they say
   before you commit them. If Linux says something else than a record that is
   here, find out why, and delete that record only if you mean the change.
