@@ -1354,7 +1354,9 @@ fn no_memory_for_a_launch_is_reported() {
         );
         // Without room for its payload, a launch still gets its job, or nobody could say so. Without room for its job,
         // it has its payload. So each time it has got something.
-        let each = (1..all).collect();
+        // But for the last place, where it wants 128 bytes for a mapping. It has given as many back earlier, so they are on its own
+        // CPU's drain list, and it waits for them (#4964).
+        let each = (1..all - 1).collect();
         assert_eq!(places, each, "how much it had got each time that it failed");
         stop(tight.host)
     })

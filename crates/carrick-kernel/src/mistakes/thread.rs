@@ -38,6 +38,9 @@ carrick_wire::mistakes! {
     /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once, and finds some.
     NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere"
         says "nobody has said that this may come of it"];
+    /// Whoever ends for want of memory asks for some on its way out. It would stand in line behind those that wait for its end.
+    AnEndTakesMemory => ["carrick-ladder one_cpu_is_enough_for_an_end"
+        says "PAGE: a program that ends for want of memory asks for more"];
     /// Somebody else has ended the process first, and the kernel doesn't say that a want of memory came second.
     NobodySaysItCameSecond => ["carrick-ladder a_signal_may_come_before_the_end"
         says "nobody has said that this may come of it"];
@@ -48,7 +51,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_call_sets_a_time"
             says "nobody has heard it: 1"] only_waits 1;
     /// A call has let an object go, and the program runs on before the object has heard it.
-    CallsErrandsWait => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 0"];
+    CallsErrandsWait => ["carrick-ladder a_call_sets_a_time"
+        says "PAGE: a CPU goes on, and memory is still on its way there"];
     /// A thread looks whether it has been killed, and only then does what its call has left to do.
     LooksBeforeItDrains => ["carrick-ladder a_call_ends_its_own_program"
         says "a killed program goes on"];
@@ -92,4 +96,10 @@ carrick_wire::mistakes! {
     /// The same, for a program that slept when it was killed.
     KilledSleeperWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "a command waits for programs that compute"];
+    /// Whoever has waited for memory goes behind the programs that are ready, and perhaps others wait for it.
+    MemoryComesBehindPrograms => ["carrick-ladder whoever_waited_for_memory_goes_on_first"
+        says "a program ran before whoever had its memory"];
+    /// Whoever has waited for memory once goes before all programs for ever.
+    MemoryStaysInFront => ["carrick-ladder whoever_waited_for_memory_goes_on_first"
+        says "it gives way, and no other program runs"];
 }

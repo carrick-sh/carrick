@@ -30,7 +30,7 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
-use carrick_sync::Platform;
+use carrick_sync::{Current, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -50,6 +50,11 @@ pub trait Sys: Platform {
     /// more than a page table has. 1 brings no other, until programs have been measured with more (SLICE3.md, section 4, item 1).
     fn pages_at_once() -> Pages {
         Pages(1)
+    }
+    /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
+    /// the machine boots, and then nobody waits. With it comes its program's space, if that program ends unless there is memory.
+    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
+        None
     }
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).
