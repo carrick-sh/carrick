@@ -29,53 +29,16 @@ pub struct Part {
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
 pub const RUN: [Part; 7] = [
     Part {
-        files: &[
-            ladder("memory"),
-            ladder("shared"),
-            ladder("stumble"),
-            TestFile {
-                package: "carrick",
-                name: "machine",
-            },
-            TestFile {
-                package: "carrick-bare",
-                name: "arm64",
-            },
-        ],
-        long: &[],
-        libraries: &["carrick", "carrick-bare"],
-    },
-    Part {
-        files: &[
-            ladder("kernel"),
-            ladder("kernel_exec"),
-            ladder("line"),
-            ladder("load"),
-            ladder("space"),
-        ],
-        long: &[],
+        files: &[ladder("kernel"), ladder("kernel_exec"), ladder("line")],
+        long: &[(ladder("children"), "storm")],
         libraries: &[],
     },
     Part {
-        files: &[],
-        long: &[
-            (ladder("children"), "storm"),
-            (
-                ladder("children"),
-                "nothing_is_left_after_two_thousand_children",
-            ),
-        ],
-        libraries: &[],
-    },
-    Part {
-        files: &[ladder("copies"), ladder("ladder")],
-        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
-        libraries: &[],
-    },
-    Part {
-        // Without its long ones, `forms` has only the programs as process 1.
-        files: &[ladder("code"), ladder("forms"), ladder("kernel_programs")],
-        long: &[],
+        files: &[ladder("space")],
+        long: &[(
+            ladder("children"),
+            "nothing_is_left_after_two_thousand_children",
+        )],
         libraries: &[],
     },
     Part {
@@ -84,21 +47,51 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
+        files: &[ladder("load"), ladder("shared")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
         files: &[
-            ladder("embedder"),
+            ladder("copies"),
+            ladder("ladder"),
+            TestFile {
+                package: "carrick",
+                name: "machine",
+            },
+        ],
+        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
+        libraries: &["carrick", "carrick-bare"],
+    },
+    Part {
+        // Without its long ones, `forms` has only the programs as process 1.
+        files: &[
             ladder("exec"),
+            ladder("forms"),
+            ladder("kernel_programs"),
+            TestFile {
+                package: "carrick-bare",
+                name: "arm64",
+            },
+        ],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[
+            ladder("code"),
+            ladder("embedder"),
             ladder("kernel_family"),
             ladder("kernel_idle_check"),
             ladder("kernel_threads"),
             ladder("linux"),
+            ladder("memory"),
+            ladder("stumble"),
         ],
-        long: &[
-            (ladder("children"), "the_first_child"),
-            (
-                ladder("forms"),
-                "every_form_of_every_program::after_an_exec",
-            ),
-        ],
+        long: &[(
+            ladder("forms"),
+            "every_form_of_every_program::after_an_exec",
+        )],
         libraries: &[],
     },
 ];

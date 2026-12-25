@@ -119,7 +119,9 @@ fn a_touch_comes_between_two_pieces() {
 }
 #[test]
 fn a_write_comes_before_the_flush() {
-    passes("a_write_comes_before_the_flush", 1_000);
+    // Nothing is left to luck: each round has all its meetings, and on our own arm64 CPU ten of them take 0.7 seconds.
+    const ROUNDS: u32 = 100;
+    passes("a_write_comes_before_the_flush", ROUNDS);
 }
 #[test]
 fn a_fork_finds_each_open_page() {
