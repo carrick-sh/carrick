@@ -62,6 +62,8 @@ pub const RUN_ALREADY: &[&str] = &[
 /// is no mistake.
 pub const CPUS_DIFFER: &[&str] = &[
     "clocks-older",
+    // x86-64 has two flags for mmap(2) that arm64 doesn't, and `MAP_SHARED_VALIDATE` refuses a flag that nobody knows.
+    "mapflags-file",
     "epoll-old",
     "getitimer-alarm",
     "rt_sigaction-traps",

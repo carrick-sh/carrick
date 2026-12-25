@@ -1,5 +1,5 @@
 //! What a program says about its memory: mmap(2), munmap(2), mprotect(2). The program `mappings` asks real Linux.
-use crate::{Cpu, Errno, FromAnyArg, FromArg, Position, call::only_here::OnlyHere};
+use crate::{Cpu, Errno, FromAnyArg, FromArg, Position, X86_64, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
 use core::marker::PhantomData;
@@ -215,9 +215,9 @@ const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const GROWSDOWN: u32 = 0x100;
 const LOCKED: u32 = 0x2000;
-/// What `MAP_SHARED_VALIDATE` lets pass: [`KINDS`], what is above, the flags that mean nothing any more, and the size of
-/// a large page *(asked on Linux 6.12, x86-64, one by one)*.
-const VALID: u32 = 0x7c07_f9ff;
+/// What `MAP_SHARED_VALIDATE` lets pass on both CPUs: [`KINDS`], what is above, the flags that mean nothing any more, and the size of
+/// a large page *(records of `mapflags-file`, one by one)*.
+const VALID: u32 = 0x7c07_f93f;
 const NORESERVE: u32 = 0x4000;
 const HUGETLB: u32 = 0x4_0000;
 const FIXED_NOREPLACE: u32 = 0x10_0000;
@@ -239,7 +239,11 @@ impl<C: Cpu> MapFlags<C> {
     pub fn kind(self) -> Result<MapKind, Errno> {
         let is_large = self.has(HUGETLB) && !wrong!(LargePagesAreNoFile);
         let is_a_file = !self.is_anonymous() || is_large;
-        let is_unknown = self.0 & !VALID != 0 && !wrong!(ValidateTakesAnything);
+        let known_here = match wrong!(Arm64HasX86sMapFlags) {
+            true => X86_64::MAP_FLAGS,
+            false => C::MAP_FLAGS,
+        };
+        let is_unknown = self.0 & !(VALID | known_here) != 0 && !wrong!(ValidateTakesAnything);
         match self.0 & KINDS {
             SHARED => Ok(MapKind::Shared),
             SHARED_VALIDATE if is_a_file && is_unknown => Err(Errno::EOPNOTSUPP),
