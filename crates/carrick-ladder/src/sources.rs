@@ -16,6 +16,8 @@ pub struct Build {
     pub arch: &'static str,
     /// It can make our planted mistakes.
     pub planted: bool,
+    /// It has `debug_assertions`, as every build of the tests has but one with `--release`.
+    pub checked: bool,
 }
 impl Build {
     pub const KVM: Build = Build::ordinary("linux", "x86_64");
@@ -24,8 +26,18 @@ impl Build {
     pub const ARM_LINUX: Build = Build::ordinary("linux", "aarch64");
 
     const fn ordinary(os: &'static str, arch: &'static str) -> Build {
-        let planted = false;
-        Build { os, arch, planted }
+        Build {
+            os,
+            arch,
+            planted: false,
+            checked: true,
+        }
+    }
+    const fn released(self) -> Build {
+        Build {
+            checked: false,
+            ..self
+        }
     }
     const fn with_mistakes(self) -> Build {
         Build {
@@ -53,8 +65,6 @@ pub fn parts(text: &str) -> Vec<&str> {
     });
     parts.map(str::trim).filter(|it| !it.is_empty()).collect()
 }
-/// What none of these builds has.
-const NOT_OURS: [&str; 2] = ["debug_assertions", "miri"];
 /// Does the condition of a `cfg` hold in that build of the tests? One that it doesn't know stops it.
 pub fn holds(what: &str, on: Build) -> bool {
     let within = |name: &str| {
@@ -79,13 +89,14 @@ pub fn holds(what: &str, on: Build) -> bool {
         Some(("target_arch", value)) => value.trim_matches('"') == on.arch,
         // No run of the tests turns one on.
         Some(("feature", _)) => false,
-        _ if NOT_OURS.contains(&what) => false,
-        _ => {
-            let planted = what == "carrick_planted";
-            let known = planted || matches!(what, "unix" | "test");
-            assert!(known, "where does this hold? Add it to `holds`: {what}");
-            !planted || on.planted
-        }
+        _ => match what {
+            "unix" | "test" => true,
+            "carrick_planted" => on.planted,
+            "debug_assertions" => on.checked,
+            // None of these builds is for that.
+            "miri" => false,
+            _ => panic!("where does this hold? Add it to `holds`: {what}"),
+        },
     }
 }
 
@@ -339,20 +350,39 @@ pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String
         .flat_map(|mistake| mistake.tests)
         .map(|witness| witness.test)
         .collect();
-    let steps: BTreeSet<_> = steps
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .flat_map(str::split_whitespace)
-        .collect();
+    let mut each_step = vec![Vec::new()];
+    for line in steps.lines().map(str::trim_start) {
+        if line.starts_with("- ") {
+            each_step.push(Vec::new())
+        }
+        if let Some(step) = each_step.last_mut()
+            && !line.starts_with('#')
+        {
+            step.extend(line.split_whitespace())
+        }
+    }
+    // With a planted build of its package. In any other build the test is ignored, or isn't there.
+    let has_a_step = |test: &Test| {
+        let package = test.name.split(' ').next().unwrap_or_default();
+        each_step.iter().any(|step| {
+            step.contains(&test.path())
+                && (wrong!(AnyStepWillDo)
+                    || step.windows(2).any(|two| two == ["-p", package])
+                        && step
+                            .windows(2)
+                            .any(|two| two == ["--cfg", "carrick_planted"]))
+        })
+    };
     let needs_mistakes = |test: &&Test| {
         [Build::KVM, Build::MAC, Build::ARM_LINUX]
             .into_iter()
+            .flat_map(|on| [on, on.released()])
             .any(|on| test.runs(on.with_mistakes()) && !test.runs(on))
     };
     tests
         .iter()
         .filter(needs_mistakes)
-        .filter(|test| !named.contains(&test.name[..]) && !steps.contains(test.path()))
+        .filter(|test| !named.contains(&test.name[..]) && !has_a_step(test))
         .map(|Test { name, at, .. }| {
             format!("{at}: only a planted build runs `{name}`, and no mistake names it, so no pull request runs it")
         })

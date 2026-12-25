@@ -164,9 +164,11 @@ carrick_wire::mistakes! {
     /// The part with a long test's file runs it too. That costs minutes, and nobody hears of it.
     ALongTestRunsTwice => ["carrick-ladder every_long_test_runs_once" says "runs with its file too"];
     /// No part of a run in parts tries a mistake, and each part is green.
-    APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times, and not once"];
+    APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
+    /// A step of CI counts as one that runs a test, though its build ignores it.
+    AnyStepWillDo => ["carrick-ladder a_test_that_nobody_runs_is_named" says "that step doesn't run it"];
     /// A file of tests says at its top that it's only for Linux, and nobody reads that. So a mistake may need one of them on a Mac.
     AWholeFileIsEverywhere => ["carrick-ladder a_test_that_a_mac_lacks_is_named" says "nobody misses it"];
     /// A test in a module is read as one beside it. So no list names it as we do, and whatever is wrong with it stays unseen.
