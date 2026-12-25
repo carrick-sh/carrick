@@ -36,16 +36,18 @@ use std::{
     array,
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    hint, iter, mem,
+    iter, mem,
     ptr::null_mut,
     rc::Rc,
     sync::{
-        LazyLock, Mutex,
+        Condvar, LazyLock, Mutex,
         atomic::{
             AtomicPtr, AtomicU32,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
+            fence,
         },
     },
+    thread,
     time::Instant,
 };
 
@@ -1333,11 +1335,17 @@ impl Killer {
         let mut kill = self.comes.comes(times);
         for _ in 0..times {
             kill.wait();
-            // SAFETY: a leaked one, stored before the other CPU came there.
-            let who = unsafe { &*self.who.load(Acquire) };
-            who.kill(&mut cx.at);
+            self.kills_who_stays(cx);
             kill.come()
         }
+    }
+    /// Whoever has come as the victim. A [`Meeting`] orders no memory, so this has an order of its own, and it begins in
+    /// [`new_thread`](Victim::new_thread).
+    fn kills_who_stays(&self, cx: &mut Cx) {
+        fence(Acquire);
+        // SAFETY: a leaked one, stored before the other CPU came there.
+        let who = unsafe { &*self.who.load(Relaxed) };
+        who.kill(&mut cx.at)
     }
     fn victim(&'static self, times: u32) -> Victim {
         let stays = Rc::new(RefCell::new(self.comes.stays(times)));
@@ -1356,7 +1364,9 @@ impl Victim {
     /// A new thread on this CPU, and the next one that dies.
     fn new_thread(&self, cx: &mut Cx) {
         let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-        self.killer.who.store(word, Release);
+        self.killer.who.store(word, Relaxed);
+        // For whoever finds this CPU at the meeting.
+        fence(Release);
         // SAFETY: this thread's own. The one before is never used again.
         cx.me = unsafe { Current::new(word) };
         OneEach::runs(&cx.me)
@@ -1380,6 +1390,35 @@ impl Victim {
         self.new_thread(cx);
         (done, all - n)
     }
+}
+/// The killer kills the thread that has come, and not one that was there before. A meeting orders no memory, and only Miri shows
+/// what that means: no x86-64 CPU does.
+#[test]
+fn a_killer_finds_whoever_stays() {
+    static KILLER: Killer = Killer::new("a kill comes while somebody stays");
+    const KILLS: u32 = 8;
+    alone("a_killer_finds_whoever_stays", || {
+        on(2, SMALL, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let mut kill = KILLER.comes.comes(KILLS);
+                for _ in 0..KILLS {
+                    kill.wait();
+                    KILLER.kills_who_stays(cx);
+                    kill.come();
+                    cx.meet()
+                }
+                return;
+            }
+            let victim = KILLER.victim(KILLS);
+            for n in 0..KILLS {
+                victim.new_thread(cx);
+                victim.stays.borrow_mut().stay();
+                cx.meet();
+                let is_killed = cx.me.word().alive().is_err();
+                assert!(is_killed, "another thread was killed, and not number {n}")
+            }
+        })
+    })
 }
 /// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
 /// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more. And the next fork is as good
@@ -1634,9 +1673,7 @@ fn a_kill_ends_the_wait_for_a_new_right() {
     alone("a_kill_ends_the_wait_for_a_new_right", || {
         on(3, 16 << 20, 0, |cx| {
             let done = WAITS.with(cx, |cx, _, _, goes_on| {
-                // SAFETY: a leaked one, stored before the other CPU slept.
-                let who = unsafe { &*WAITS.comes.who.load(Acquire) };
-                who.kill(&mut cx.at);
+                WAITS.comes.kills_who_stays(cx);
                 goes_on()
             });
             let killed = |done: &_| matches!(done, Err(AccessError::Killed(_)));
@@ -2090,6 +2127,44 @@ impl Does {
         has
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Childs,
+    Parents,
+    Over,
+}
+/// Two CPUs that do one thing after the other, thousands of times. Whoever waits sleeps. If it computed instead, a busy host would let
+/// it do so for a whole time slice at each turn, while the other one can't begin.
+struct Turns {
+    now: Mutex<Turn>,
+    changed: Condvar,
+}
+impl Turns {
+    const fn new() -> Turns {
+        Turns {
+            now: Mutex::new(Turn::Childs),
+            changed: Condvar::new(),
+        }
+    }
+    fn goes_to(&self, to: Turn) {
+        *self.now.lock().expect("a panic ends the process") = to;
+        self.changed.notify_one()
+    }
+    fn until(&self, may: impl Fn(Turn) -> bool) -> Turn {
+        let now = self.now.lock().expect("a panic ends the process");
+        let now = self.changed.wait_while(now, |now| !may(*now));
+        *now.expect("a panic ends the process")
+    }
+    /// For the parent's CPU. It waits for its turn, and there may be none any more.
+    fn is_the_parents(&self) -> bool {
+        self.until(|now| now != Turn::Childs) == Turn::Parents
+    }
+    /// For the child's CPU: the parent does all that it was asked, and then this goes on.
+    fn parents(&self) {
+        self.goes_to(Turn::Parents);
+        self.until(|now| now == Turn::Childs);
+    }
+}
 /// A child changes pages of a list that its parent has too. In the middle of it, at each of the kernel's looks at a frame in
 /// turn, the parent does something with the same list on another CPU, from its first step to its last. Neither sees what the
 /// other one did, and nothing stays behind.
@@ -2098,35 +2173,18 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
     use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
     /// What the parent is to do, with its space. It leaves the space here again.
     static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
-    /// Whose turn it is.
-    static TURN: AtomicU32 = AtomicU32::new(CHILDS);
-    const CHILDS: u32 = 0;
-    const PARENTS: u32 = 1;
-    const OVER: u32 = 2;
+    static TURN: Turns = Turns::new();
     fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
         f(&mut ASKED.lock().expect("a panic ends the process"))
-    }
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
-    fn parents_turn() {
-        TURN.store(PARENTS, Release);
-        until(|now| now == CHILDS);
     }
     alone("a_parent_comes_in_at_any_look_of_its_child", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now != CHILDS) != OVER {
+                while TURN.is_the_parents() {
                     let (does, space) = asked(Option::take).expect("it was asked");
                     let left = does.does(cx, space.expect("it hasn't ended"), 2);
                     asked(|asked| *asked = Some((does, left)));
-                    TURN.store(CHILDS, Release)
+                    TURN.goes_to(Turn::Childs)
                 }
                 return;
             }
@@ -2182,14 +2240,14 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                                 let may = !OneEach::has_the_memory();
                                 came.set(Some(may));
                                 if may {
-                                    parents_turn()
+                                    TURN.parents()
                                 }
                             }
                         };
                         let (child, _) = at_look(n, comes, || childs.does(cx, child, 3));
                         match came.get() {
                             Some(true) => met += 1,
-                            Some(false) | None => parents_turn(),
+                            Some(false) | None => TURN.parents(),
                         }
                         let parent = asked(Option::take).and_then(|(_, space)| space);
                         for (who, space, want) in [
@@ -2211,7 +2269,7 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                     }
                 }
             }
-            TURN.store(OVER, Release);
+            TURN.goes_to(Turn::Over);
             println!("the parent came in the middle {met} times");
             assert!(met > 100, "it came only {met} times")
         })
@@ -2906,22 +2964,9 @@ fn a_family_on_several_cpus() {
 fn a_parent_comes_in_while_its_child_finds_no_memory() {
     use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
     static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
-    static TURN: AtomicU32 = AtomicU32::new(0);
+    static TURN: Turns = Turns::new();
     fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
         f(&mut ASKED.lock().expect("a panic ends the process"))
-    }
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
-    fn parents_turn() {
-        TURN.store(1, Release);
-        until(|now| now == 0);
     }
     /// Whether it was done. If not, there was no memory.
     fn tries(
@@ -2971,11 +3016,11 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
     alone("a_parent_comes_in_while_its_child_finds_no_memory", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now != 0) != 2 {
+                while TURN.is_the_parents() {
                     let (does, space) = asked(Option::take).expect("it was asked");
                     let left = does.does(cx, space.expect("it hasn't ended"), 2);
                     asked(|asked| *asked = Some((does, left)));
-                    TURN.store(0, Release)
+                    TURN.goes_to(Turn::Childs)
                 }
                 return;
             }
@@ -3022,7 +3067,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                                         let may = !OneEach::has_the_memory();
                                         came.set(Some(may));
                                         if may {
-                                            parents_turn()
+                                            TURN.parents()
                                         }
                                     }
                                 };
@@ -3043,7 +3088,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                                     "what the child has, done: {done}: {name}"
                                 );
                                 if came.get() != Some(true) {
-                                    parents_turn()
+                                    TURN.parents()
                                 }
                                 let parent = asked(Option::take).and_then(|(_, space)| space);
                                 let its =
@@ -3082,7 +3127,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                 }
                 println!("a child that {childs:?} asks for up to {most} frames")
             }
-            TURN.store(2, Release);
+            TURN.goes_to(Turn::Over);
             println!("met {met}, refused {refused}, refused and done all the same {spared}");
             assert!(
                 met > 100 && refused > 100,
@@ -3363,7 +3408,7 @@ impl Needs {
         cx.meet();
         for _ in 0..tries {
             while self.begins.swap(0, Acquire) == 0 {
-                hint::spin_loop()
+                thread::yield_now()
             }
             let done = space.resolve(&mut cx.at, &cx.me, pages(1, 1).start, Access::Write);
             let answer = match done {
@@ -3383,7 +3428,7 @@ impl Needs {
         self.answer.store(0, Relaxed);
         self.begins.store(1, Release);
         while self.answer.load(Acquire) == 0 && !FakeCpu::sleeps(CpuId(1)) {
-            hint::spin_loop()
+            thread::yield_now()
         }
     }
     /// Once CPU 1 has it.
@@ -3398,7 +3443,7 @@ impl Needs {
                 begin.elapsed().as_secs() < 60,
                 "CPU 1 waits, and nothing is on its way that it could wait for"
             );
-            hint::spin_loop()
+            thread::yield_now()
         }
     }
 }
@@ -3649,7 +3694,7 @@ impl Steps {
             // Later than whoever waits for an answer: that one says more.
             let late = begin.elapsed().as_secs() >= 100;
             assert!(!late, "somebody waits for ever, after {:?}", self.0);
-            hint::spin_loop()
+            thread::yield_now()
         }
     }
 }

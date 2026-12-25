@@ -47,8 +47,18 @@ impl Cx {
     pub fn rounds(&self) -> u32 {
         self.shared.rounds.load(Relaxed)
     }
+    /// The runner wants to hear of one now and then, from each CPU for itself. One that says nothing for a minute is stuck. So a CPU
+    /// that only does the same until another one is done counts too, while the test goes on (#4580).
     pub fn round_done(&self) {
         self.shared.done[self.cpu.0 as usize].fetch_add(1, Release);
+    }
+    /// All rounds are done, and the other CPUs still go on. If one of them hasn't counted them by now, it looks stuck to the runner
+    /// as soon as the test takes long enough. So this doesn't wait for a busy machine to show it.
+    pub fn everybody_has_counted(&self) {
+        for (cpu, has) in (0..self.cpus).zip(&self.shared.done) {
+            let (has, all) = (has.load(Acquire), self.rounds());
+            assert_eq!(has, all, "CPU {cpu} counts its rounds only at the end")
+        }
     }
     /// A number below `n` that looks random, and differs from run to run.
     pub fn below(&mut self, n: usize) -> usize {

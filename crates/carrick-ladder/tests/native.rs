@@ -264,7 +264,7 @@ fn a_child_does_what_process_1_does() {
     }
 }
 /// Runs them all, and compares each with its record. A program that runs as process 1 is refused each of its calls too, unless its
-/// record says already what it does then, or it is on `NOT_ASKED_YET`.
+/// record says already what it does then.
 ///
 /// In a child nobody is refused anything. It's the same program with the same calls. And what comes before it, `in_a_child`, needs
 /// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program. The same is
@@ -272,9 +272,8 @@ fn a_child_does_what_process_1_does() {
 #[cfg(target_os = "linux")]
 fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::programs::Case]) {
     use carrick_ladder::{
-        native::{self, NewRecords, record_from_run, record_of, record_path, refuses_sha256},
+        native::{self, NewRecords, is_asked, record_from_run, record_of, record_path},
         programs::{Case, Form, TargetArch},
-        refused::NOT_ASKED_YET,
         take,
     };
     use std::sync::Mutex;
@@ -282,7 +281,6 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
     let arch = TargetArch::host().expect("supported Linux architecture");
     let kernel = native::linux_kernel_release().expect("read kernel release");
     eprintln!("native linux kernel={kernel} arch={}", arch.name());
-    let refuses = refuses_sha256(arch).expect("it is committed");
     let missing = Mutex::new(Vec::new());
     let says = |case: &Case, record: &NativeRecord| {
         // One line, because other tests write to the same log.
@@ -343,7 +341,7 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
         if !path.exists() {
             let observed = record_from_run(case, arch, kernel.clone(), &run);
             let observed = observed.expect("its programs are committed");
-            if form == Form::First && !NOT_ASKED_YET.contains(&case.name) {
+            if form == Form::First {
                 return new_record(case, observed);
             }
             return says(case, &observed);
@@ -352,10 +350,8 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
             .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
         compare_run(&record, &kernel, &run)
             .unwrap_or_else(|e| panic!("native run diverged for {} as {form:?}: {e:?}", case.name));
-        let refused = record.refused.as_ref();
-        let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
-        let asked = refused.is_some_and(|refused| refused.by_sha256 == refuses);
-        if form == Form::First && !later && !asked {
+        let asked = is_asked(&record, arch).expect("`refuses` is committed");
+        if form == Form::First && !asked {
             new_record(case, record)
         }
     };
@@ -782,7 +778,9 @@ fn a_program_that_hangs_is_stopped() {
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("a container with our programs");
+        // A name of its own, because a container is called after its case. Another test runs `asks` at the same time.
         let hangs = Case {
+            name: "hangs",
             args: match arch {
                 TargetArch::X86_64 => &["call:10f"],
                 TargetArch::Aarch64 => &["call:49"],
@@ -794,11 +792,68 @@ fn a_program_that_hangs_is_stopped() {
             .expect_err("it never ends");
         assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
         assert!(why.to_string().contains("exit"), "{why}");
-        let its = format!("name=^carrick-ladder-{}-[0-9]+-asks$", std::process::id());
+        let its = format!("name=^carrick-ladder-{}-[0-9]+-hangs$", std::process::id());
         let mut left = Command::new("docker");
         left.args(["ps", "--all", "--quiet", "--filter", &its]);
         let left = left.output().expect("docker ps");
         assert!(left.status.success() && left.stdout.is_empty(), "{left:?}");
+    }
+}
+
+/// It asks for 2 GB, and for all of its pages at once. The machine has more, and goes on.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn no_program_takes_all_the_memory() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::{Linux, RecordStatus},
+            programs::{Case, TargetArch},
+        };
+        use std::time::Duration;
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        // mmap(2): it may read and write them, and MAP_PRIVATE, MAP_ANONYMOUS and MAP_POPULATE.
+        let takes = Case {
+            args: match arch {
+                TargetArch::X86_64 => &["call:9,0,80000000,3,8022,ffffffffffffffff,0"],
+                TargetArch::Aarch64 => &["call:de,0,80000000,3,8022,ffffffffffffffff,0"],
+            },
+            ..Case::plain("asks")
+        };
+        let why = match linux.run(&takes, Duration::from_secs(60)) {
+            Ok(run) if run.status == RecordStatus::Exited(0) => panic!("it got them all: {run:?}"),
+            Ok(run) => panic!("it ended in another way: {run:?}"),
+            Err(why) => why.to_string(),
+        };
+        assert!(why.starts_with("asks was killed: "), "{why}");
+    }
+}
+
+/// With the limit for core dumps that our containers have. Nobody can write to a container's files, so this is outside of one. The
+/// kernel is the same, and `core_pattern` belongs to the kernel.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_crash_leaves_nothing() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{crash, folder::Folder};
+        use std::{fs, os::unix::process::ExitStatusExt, process::Command};
+
+        let pattern = fs::read_to_string("/proc/sys/kernel/core_pattern").expect("core(5)");
+        if pattern.starts_with('|') {
+            let stops_it = crash::STOPS_IT;
+            return eprintln!("each crash starts a program here. This ends it: {stops_it}");
+        }
+        let folder = Folder::new("crash").expect("a folder");
+        let mut crashes = Command::new("sh");
+        crashes.args(["-c", "ulimit -S -c 0; kill -s SEGV $$"]);
+        let ended = crashes.current_dir(&*folder).status().expect("a shell");
+        assert_eq!(ended.signal(), Some(11), "{ended}");
+        assert!(!ended.core_dumped(), "{ended}");
+        let left = fs::read_dir(&*folder).expect("the folder").count();
+        assert_eq!(left, 0, "a crash has left a file");
     }
 }
 
@@ -921,4 +976,126 @@ fn x86_limits_table_distinguishes_both_paging_kinds() {
     assert!(five.contains("len_cross47 8192\n"), "{five}");
     let diff = first_diff_line(&four, &five);
     assert!(diff.contains("top47_plus1_zero"), "{diff}");
+}
+
+/// `refuses` leaves nothing behind that a program could see: no child, no open file, no process number used, no other group, and no
+/// signal that waits. These ask for all of that, and say the same whether each of their calls is heard or `refuses` isn't there.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn who_is_heard_says_the_same() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, SURROUNDINGS, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let names = [
+            SURROUNDINGS.name,
+            "descriptors",
+            "groups",
+            "wait4",
+            "regroup",
+        ];
+        for case in names.map(Case::plain) {
+            let name = case.name;
+            let plain = linux
+                .run(&case, std::time::Duration::from_secs(60))
+                .expect("it runs");
+            let (run, heard) = linux.run_heard(&case).expect("somebody hears it");
+            assert_eq!(run.status, plain.status, "{name}");
+            // `/proc` says what a filter is: there is one, of the kind 2, and nobody gets new rights with it: proc(5). Nothing else may
+            // differ.
+            let plain = plain.stdout.expect("it's short");
+            let filtered = plain
+                .replace("\nno new ones 0\n", "\nno new ones 1\n")
+                .replace("\nfiltered calls 0\n", "\nfiltered calls 2\n");
+            assert_eq!(filtered != plain, name == SURROUNDINGS.name, "{name}");
+            assert_eq!(run.stdout, Some(filtered), "{name}");
+            assert!(!heard.late && !heard.calls.is_empty(), "{name}: {heard:?}");
+        }
+    }
+}
+
+/// `refuses` calls `sendmsg` itself, and its filter lets that through. It mustn't do so for the program.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_programs_own_sendmsg_is_refused() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::{Linux, linux_kernel_release, record_from_run},
+            programs::{Case, SENDS, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let kernel = linux_kernel_release().expect("read kernel release");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let case = Case::plain(SENDS.name);
+        let run = linux
+            .run(&case, std::time::Duration::from_secs(60))
+            .expect("it runs");
+        assert_eq!(run.stdout.as_deref(), Some("sendmsg answers -88\n"));
+        let record = record_from_run(&case, arch, kernel, &run).expect("it is committed");
+        let refused = linux
+            .refuse_each(&case, arch, &record)
+            .expect("each run ends");
+        let sendmsg = match arch {
+            TargetArch::X86_64 => 46,
+            TargetArch::Aarch64 => 211,
+        };
+        assert!(refused.noticed.contains(&sendmsg), "{refused:?}");
+    }
+}
+
+/// Whoever listens can refuse one call, and knows whether anybody made it. `sends` calls `sendmsg` and never `wait4`.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn who_listens_can_refuse_a_call() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, SENDS, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let [sendmsg, wait4] = match arch {
+            TargetArch::X86_64 => [46, 61],
+            TargetArch::Aarch64 => [211, 260],
+        };
+        let without = |call| {
+            let most = std::time::Duration::from_secs(60);
+            let case = Case::plain(SENDS.name);
+            let (run, heard) = linux.run_but(&case, Some(call), most).expect("it ends");
+            (run.stdout.expect("it's short"), heard.refused)
+        };
+        let refused = ("sendmsg answers -38\n".to_owned(), true);
+        assert_eq!(without(sendmsg), refused, "it was refused");
+        let never_came = ("sendmsg answers -88\n".to_owned(), false);
+        assert_eq!(without(wait4), never_came);
+    }
+}
+
+/// `edges` tries four numbers that no call has, and `write`. Linux refuses the four itself, so they say nothing about the program.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn numbers_without_a_call_arent_heard() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let (_, heard) = linux
+            .run_heard(&Case::plain("edges"))
+            .expect("somebody hears it");
+        let write = match arch {
+            TargetArch::X86_64 => 1,
+            TargetArch::Aarch64 => 64,
+        };
+        assert_eq!(heard.calls, [write]);
+    }
 }
