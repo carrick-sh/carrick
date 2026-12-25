@@ -2008,6 +2008,9 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
 /// 64 pages and their page tables go in one piece, with one flush. So more go in turns, and fewer go together, whatever
 /// mappings they are of. Here the last three page tables go too, because nothing else is in the space.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
+    let frames_out = || out(Count::FrameOut, Count::FrameBack);
+    // The counters don't know the heap's own pages. To take every frame there is does, but it takes long.
+    let free = (cx.cpu.0 == 0).then(|| free_frames(cx));
     for _ in 0..cx.rounds() {
         // Only one CPU does anything, because the flushes of all are counted.
         if cx.cpu.0 == 0 {
@@ -2025,7 +2028,8 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 map(cx, &space, Some(all.start), 1, WRITE).expect("room");
                 touch(cx, &space, range(all.start, 1));
                 unmap(cx, &space, range(all.start, 1)).expect("a whole one");
-                let free = free_frames(cx);
+                cx.drain();
+                let had = frames_out();
                 for n in 0..mappings {
                     let at = va((1 << 21) + (n * pages * PAGE) as u64);
                     map(cx, &space, Some(at), pages, WRITE).expect("room");
@@ -2036,12 +2040,19 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 let flushes = OneEach::counts()[Count::Flush as usize] - before;
                 assert_eq!(flushes, turns, "{mappings} times {pages} pages");
                 cx.drain();
-                assert_eq!(free_frames(cx), free, "frames, once they are gone");
+                assert_eq!(frames_out(), had, "frames, once they are gone");
                 drop(space);
             }
         }
         cx.drain();
         cx.round_done()
+    }
+    if let Some(free) = free {
+        let kept = free - free_frames(cx);
+        assert!(
+            kept < 10,
+            "{kept} frames are still out, and the heap may have cut some"
+        );
     }
 }
 /// Two spaces have other pages at the same place, and one after the other gets a new space's. On real CPUs all of

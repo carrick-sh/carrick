@@ -3,7 +3,7 @@
 //! If a test doesn't, then it can't fail, or the hook has gone. Either way it's an error, and so is
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
-use carrick_wire::{Planted, Witness};
+use carrick_wire::{Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -1063,6 +1063,18 @@ pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String>
         .filter(|krate| !is_known(krate))
         .map(|krate| format!("nobody tries the mistakes of {krate}"))
         .collect()
+}
+
+/// In how many parts CI plants what everybody tries. One machine needs almost its whole limit for all of it.
+pub const PARTS: usize = 2;
+/// Which part that is, counted from 0, if it's one: `1/2` is the first.
+pub fn part(asked: &str) -> Option<usize> {
+    (0..PARTS).find(|part| asked == format!("{}/{PARTS}", part + 1))
+}
+/// Whether that part tries the mistake at this place of the list. Neighbours take about as long as each other, so they go to
+/// different parts.
+pub fn is_in(part: usize, place: usize) -> bool {
+    place % PARTS == part && !(wrong!(APartLosesOne) && place == PARTS)
 }
 
 /// What `scripts/mistakes.sh` tries only when it's told to, by that name.
