@@ -59,6 +59,10 @@ carrick_wire::mistakes! {
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
     AnUnmapTellsNobody => ["carrick-ladder a_touch_waits_for_the_flush_of_an_unmap"
         says "no memory, and some was on its way back"];
+    /// The same in a long unmap, but only after it has given way for the first time. Its CPU has given all back there, and what it takes
+    /// out from then on is on its way again.
+    OnlyTheFirstPieceTells => ["carrick-ladder whoever_is_in_line_has_a_page_at_the_next_pause"
+        says "no memory at pause 2"];
     /// A CPU has given all back, and still says that it has some.
     ACpuGivesForEver => ["carrick-ladder a_pipeline_waits_for_the_memory_of_an_old_program"
         says "PAGE: a CPU goes on, and memory is still on its way there"];
