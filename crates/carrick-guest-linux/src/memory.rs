@@ -477,13 +477,12 @@ impl<S: Sys> Wanted<S> {
         };
         Ok(Wanted { file, object })
     }
-    /// EOVERFLOW if it can't be so long.
-    fn reaches(&self, offset: MapOffset, pages: Pages) -> Result<(), Errno> {
-        let there = match self.object {
+    /// Whether it can be so long.
+    fn reaches(&self, offset: MapOffset, pages: Pages) -> bool {
+        match self.object {
             Some(_) => offset.has_room_in_a_file(pages),
             None => offset.has_room(pages),
-        };
-        there.then_some(()).ok_or(Errno::EOVERFLOW)
+        }
     }
     /// The object, and what anybody may do with it in a mapping of this kind.
     ///
@@ -540,6 +539,22 @@ fn source_of<S: Sys, C: Cpu>(
         None => Ok(None),
     }
 }
+/// EOVERFLOW if a file can't be so long, or large pages, which are a file to Linux *(asked on 6.12)*.
+fn reaches<S: Sys>(
+    file: Option<&Wanted<S>>,
+    its_pages: Pages,
+    offset: MapOffset,
+    pages: Pages,
+) -> Result<(), Errno> {
+    let has_room = match file {
+        Some(file) => file.reaches(offset, pages),
+        None if its_pages != Pages(1) => {
+            offset.has_room_in_a_file(pages) || wrong!(LargePagesGoOnForEver)
+        }
+        None => true,
+    };
+    has_room.then_some(()).ok_or(Errno::EOVERFLOW)
+}
 /// Memory that programs share: whoever is forked after this, and whoever forked them.
 ///
 /// There has to be enough for all of it at once, whatever its rights are, and what it takes the place of doesn't count *(asked
@@ -582,12 +597,12 @@ impl<E: Into<Early>> From<E> for Denied {
 /// Linux's order *(records of `maps`, `orders` and `mmap`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
 /// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
-/// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file that can't
-/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), whether the process
-/// may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it makes room between these
-/// two, and looks only then whether the offset of a large page is one of theirs (EINVAL). So what was at a fixed place is gone,
-/// although the call fails, unless a limit has stopped it *(record of `mmap-limits`)*. Shared memory takes any offset, and no notice
-/// of it.
+/// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file or large
+/// pages that can't be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]),
+/// whether the process may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it
+/// makes room between these two, and looks only then whether the offset of a large page is one of theirs (EINVAL). So what was at
+/// a fixed place is gone, although the call fails, unless a limit has stopped it *(record of `mmap-limits`)*. Shared memory takes
+/// any offset, and no notice of it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -633,9 +648,7 @@ where
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
-        if let Some(file) = &file {
-            file.reaches(offset, pages)?
-        }
+        reaches(file.as_ref(), its_pages, offset, pages)?;
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
         let nothing_is_promised = Promise::NotYet.into();

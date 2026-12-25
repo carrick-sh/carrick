@@ -52,6 +52,8 @@ carrick_wire::mistakes! {
     /// What is only open for writing can be mapped, and then read.
     AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// Large pages without a file may begin near the end of all numbers, as small ones may.
+    LargePagesGoOnForEver => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(75)"];
     /// A process that has all the addresses that it may have hears of that, although the file is what is wrong.
     TheLimitsComeBeforeTheFile => ["carrick-guest-linux memory::tests::a_limit_comes_after_a_files_mistakes" says "anywhere, and at a place"];
     /// Somebody who may never write to a shared file hears that there is no memory.

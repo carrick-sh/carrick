@@ -44,6 +44,7 @@ fn a_mistake_with_a_file_is_linuxs() {
     const PIPE: u32 = 6;
     const PIPE_TO_WRITE: u32 = 7;
     const MISSING: u32 = 99;
+    const LARGE: u32 = PRIVATE | ANONYMOUS | HUGETLB;
     alone("memory::tests::a_mistake_with_a_file_is_linuxs", || {
         let mut texts = Texts::default();
         let (file, folder) = (texts.at("/numbers"), texts.at("/folder"));
@@ -83,6 +84,11 @@ fn a_mistake_with_a_file_is_linuxs() {
             (0, P, READ, 0, FILE, -2, Errno::EOVERFLOW),
             (0, P, READ, PRIVATE, FOLDER, -1, Errno::EOVERFLOW),
             (0, P, READ, PRIVATE, FOLDER, -2, Errno::ENODEV),
+            // Or large pages. They need no descriptor.
+            (0, P, READ, LARGE, NULL, -1, Errno::EOVERFLOW),
+            (0, P, READ, LARGE & !PRIVATE, NULL, -1, Errno::EOVERFLOW),
+            (FREE, P, READ, LARGE | IF_FREE, NULL, -1, Errno::EEXIST),
+            (FREE, P, READ, LARGE | FIXED, NULL, -512, Errno::EOVERFLOW),
             // The place comes first of all.
             (0, 2 * P, READ, PRIVATE | FIXED, FILE, -1, Errno::EPERM),
             (FREE, P, READ, PRIVATE | IF_FREE, FILE, -1, Errno::EEXIST),
@@ -136,13 +142,15 @@ fn a_mistake_with_a_file_is_linuxs() {
             // Far behind the end.
             (PRIVATE, READ, 0x7fff),
             (PRIVATE | 0x800, READ, 0),
+            // Without a file nobody looks at the offset.
+            (PRIVATE | ANONYMOUS, READ, -1),
         ];
         let calls =
             good.map(|(flags, rights, from)| maps(FREE, P, rights, flags | FIXED, FILE, from));
         let steps = [&opens[..], &calls].concat();
         let payload = program(&steps, &texts.0);
         let (_, answers) = runs_in(&mut host, image(), 9, &payload);
-        assert_eq!(answers[5..], [there; 6], "{good:?}");
+        assert_eq!(answers[5..], [there; 7], "{good:?}");
         stop(host)
     })
 }
