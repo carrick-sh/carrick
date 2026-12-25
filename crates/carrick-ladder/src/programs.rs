@@ -7,6 +7,7 @@
 use crate::{early, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -331,6 +332,8 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("after_echild"),
+    linux("below_the_stack"),
     linux("clocks"),
     linux("dumpable"),
     linux("getppid"),
@@ -339,6 +342,7 @@ pub const MANUALS: &[Spec] = &[
     linux("mprotect"),
     linux("no_new_privs"),
     linux("prlimit64"),
+    linux("reads_input"),
     linux("robust_list"),
     linux("rt_sigaction"),
     linux("rt_sigprocmask"),
@@ -450,7 +454,29 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    pub input: Input,
     pub form: Form,
+}
+/// What a program finds on its descriptor 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Input {
+    /// The null device.
+    #[default]
+    Nothing,
+    /// So many bytes through a pipe, and then the end. Each byte is its place modulo 251, which is a prime. So one that is lost,
+    /// doubled or moved shows, also if a whole page or a whole ring is.
+    Counted(u32),
+}
+impl Input {
+    pub fn bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Input::Nothing => None,
+            Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
+        }
+    }
+    pub(crate) fn is_nothing(&self) -> bool {
+        *self == Input::Nothing
+    }
 }
 impl Case {
     /// Without arguments or an environment.
@@ -461,6 +487,7 @@ impl Case {
             args: &[],
             env: &[],
             brings: &[],
+            input: Input::Nothing,
             form: Form::First,
         }
     }
@@ -475,7 +502,7 @@ impl Case {
     /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few. Whether the
     /// child has become the program makes no difference.
     pub fn recorded_as(&self) -> Case {
-        let how = |case: &Case| (case.program, case.args, case.env);
+        let how = |case: &Case| (case.program, case.args, case.env, case.input);
         let mut own = OTHERWISE_IN_A_CHILD.iter();
         let own = own.find(|own| self.form != Form::First && how(own) == how(self));
         own.copied().unwrap_or(self.as_a(Form::First))
@@ -890,6 +917,8 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case::plain("after_echild"),
+    Case::plain("below_the_stack"),
     Case::plain("clocks"),
     Case {
         name: "clocks-older",
@@ -923,6 +952,10 @@ const SLICE_2: &[Case] = &[
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
+    },
+    Case {
+        input: Input::Counted(200_000),
+        ..Case::plain("reads_input")
     },
     Case::plain("robust_list"),
     Case {
@@ -1100,7 +1133,7 @@ const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere), ("clones", 
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `another`, `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say
+/// its own for that. `after_echild`, `another`, `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say
 /// that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
@@ -1183,6 +1216,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "after_echild-in-a-child",
+        ..Case::plain("after_echild").in_a_child()
     },
     Case {
         name: "wait4-last-signals-in-a-child",

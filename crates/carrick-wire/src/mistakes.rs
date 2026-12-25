@@ -33,6 +33,11 @@ crate::mistakes! {
         "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
         "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
+    /// "At every place" is the same word as "there, and its thread is late". So it happens nowhere.
+    OftenIsLate => ["carrick-ladder every_wait_may_take_a_while" says "nobody has queued for what was there"];
+    /// A kernel says more than there is room for, and its record says that all of it is there.
+    WhatIsLeftOutCounts => ["carrick-machine last_words_are_cut" says "how many bytes are there"];
+
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.
     PushDecidesFirst => [
@@ -126,4 +131,10 @@ crate::mistakes! {
         "carrick-linux whatever_is_damaged_has_an_answer" says "a slash in a name"];
     /// The head says how much text there is, and nobody asks whether that's right.
     AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
+    /// An image is longer than all that a machine keeps for images, and nobody hears of it before it's mapped.
+    AnImageHasNoLimit => ["carrick-wire a_head_says_where_everything_is" says "an image with"];
+    /// A damaged word says that anybody may run a file.
+    ANumberIsAYes => ["carrick-wire a_node_says_what_went_into_it" says "`runnable` is 2"];
+    /// A word that means nothing yet is damaged, and nobody hears of it. Once it means something, old images say anything there.
+    ASpareWordIsAnything => ["carrick-wire a_node_says_what_went_into_it" says "`spare` is 1"];
 }
