@@ -10,7 +10,7 @@ use carrick_elf::*;
 use carrick_guest_linux::{Brought, LinuxRegs, Loader, Start, parse, place};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_linux_abi::{
-    ByteCount, Call, Ends, Fd, Features, File, First, FirstStack, Payload, Program, Told,
+    ByteCount, Call, CpuCan, Ends, Fd, Features, File, First, FirstStack, Payload, Program, Told,
 };
 use carrick_mem::{Array, Counted, Sys, Transfer};
 use carrick_sync::{At, Current, Killed, Top};
@@ -512,8 +512,15 @@ fn run_out(cx: &mut Cx) {
             env: 0,
             bytes: 2,
         };
-        let stack =
-            FirstStack::new(told, PATH, &program, Regs::PLATFORM, None, RANDOM).expect("short");
+        let stack = FirstStack::new(
+            told,
+            PATH,
+            &program,
+            Regs::PLATFORM,
+            CpuCan::default(),
+            RANDOM,
+        )
+        .expect("short");
         place(space, cx, &stack, &mut Brought(b"p\0")).map(drop)
     };
     let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, &[zeros(pages)]);
