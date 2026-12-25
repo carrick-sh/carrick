@@ -10,9 +10,12 @@
 //! mistake, and only what a program looks at afterwards finds it. And if the C library makes a call as well, a program
 //! may fail there, long before it comes to its own.
 
-use crate::programs::{Case, TargetArch, source_path};
+use crate::{
+    facts,
+    programs::{Case, TargetArch, source_path},
+};
 use carrick_wire::wrong;
-use std::{collections::BTreeMap, fs, io};
+use std::{collections::BTreeMap, fs, io, sync::LazyLock};
 
 /// A call, and its number on each CPU that has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +31,7 @@ impl Number {
         }
     }
 }
-const fn both(x86_64: u32, aarch64: u32) -> Number {
+pub const fn both(x86_64: u32, aarch64: u32) -> Number {
     Number {
         x86_64: Some(x86_64),
         aarch64: Some(aarch64),
@@ -42,9 +45,6 @@ pub struct Unheard {
     /// It has to leave this list before this slice begins.
     pub until: u8,
 }
-const fn until_5(case: &'static str) -> Unheard {
-    Unheard { case, until: 5 }
-}
 /// The cases of later slices that get signals on purpose, again and again. **What they answer is recorded and checked as ever. Which
 /// calls they make isn't, and nobody knows whether they would notice a missing one.**
 ///
@@ -53,16 +53,16 @@ const fn until_5(case: &'static str) -> Unheard {
 ///
 /// It isn't for a case of slice 2, or for any that has to pass. Whether a case could leave the list, no test says: it goes wrong only
 /// now and then, so a few good runs prove nothing.
-pub const UNHEARD: &[Unheard] = &[
-    until_5("clock_nanosleep-signals"),
-    until_5("epoll-signals"),
-    until_5("futex-pi-signals"),
-    until_5("rt_sigaction-handler"),
-    until_5("rt_sigtimedwait-sleeps"),
-    until_5("select"),
-    until_5("select-old"),
-    until_5("wait4-signals"),
-];
+pub static UNHEARD: LazyLock<Vec<Unheard>> = LazyLock::new(|| {
+    let unheard = facts::each(|facts| facts.unheard);
+    let unheard = unheard.into_iter();
+    unheard
+        .map(|(case, its)| Unheard {
+            case,
+            until: its.until.0,
+        })
+        .collect()
+});
 /// Whether nobody listens to this case.
 pub fn is_unheard(case: &str) -> bool {
     UNHEARD.iter().any(|unheard| unheard.case == case)
@@ -100,11 +100,13 @@ pub fn say_who_is_unheard() -> String {
 }
 
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
-pub const NEED_NOTHING: &[&str] = &["calls", "fault"];
+pub static NEED_NOTHING: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|facts| facts.needs_nothing.is_some()));
 
 /// The cases that make millions of calls, too many for `refuses` to hear them all. Their source is one loop with one call, so
 /// what it does hear is all there is.
-pub const MILLIONS: &[&str] = &["calls", "lines"];
+pub static MILLIONS: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|facts| facts.makes_millions.is_some()));
 
 /// `write`. Nothing else prints in our programs, and for many it is the last call that they make.
 const WRITE: Number = both(1, 64);
@@ -132,6 +134,13 @@ pub struct Exception {
     pub why: &'static str,
     pub whose: Whose,
 }
+/// The same for a case that names it itself, in its [facts](crate::facts::Facts::may_miss).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Miss {
+    pub name: &'static str,
+    pub call: Number,
+    pub why: &'static str,
+}
 const fn libraries(name: &'static str, call: Number, why: &'static str) -> Exception {
     Exception {
         name,
@@ -140,8 +149,10 @@ const fn libraries(name: &'static str, call: Number, why: &'static str) -> Excep
         whose: Libraries,
     }
 }
-/// Every other call that a program makes is there because the program asks something.
-pub const EXCEPTIONS: &[Exception] = &[
+/// Every other call that a program makes is there because the program asks something. Those of single cases are in their facts.
+pub static EXCEPTIONS: LazyLock<Vec<Exception>> =
+    LazyLock::new(|| [LIBRARIES, &facts::exceptions()].concat());
+const LIBRARIES: &[Exception] = &[
     libraries("set_tid_address", both(218, 96), "before `main`"),
     libraries("sigaltstack", both(131, 132), "before `main` and behind it"),
     libraries(
@@ -161,126 +172,62 @@ pub const EXCEPTIONS: &[Exception] = &[
         both(72, 25),
         "the C library's `open` says once more that a file closes on exec",
     ),
-    Exception {
-        name: "fstat",
-        call: both(5, 80),
-        why: "fstat: the standard library asks how long a file is, only to have enough room",
-        whose: Cases(&["etchostnamefile"]),
-    },
-    Exception {
-        name: "futex",
-        call: both(202, 98),
-        why: "futex: where the C library waits for a lock or for a thread, it then asks again and again",
-        whose: Cases(&[
-            "altstacktid",
-            "clonefsumask",
-            "exitgroupmainthreads",
-            "exitgroupthreads",
-            "forkexecpthread",
-            "forkstackstorm",
-            "manythreads",
-            "mtidlesleep",
-            "procladder_mixed",
-            "schedaffinitysibling",
-            "schedaffinitythreads",
-            "stackgrowmain",
-            "threadbarrier",
-            "threadrecycle",
-            "threadspawn",
-            "tlsswitch",
-            "vforkexecthread",
-        ]),
-    },
-    Exception {
-        name: "gettid",
-        call: both(186, 178),
-        why: "gettid: the standard library wants it for a lock, and is content with any number",
-        whose: Cases(&[
-            "clonefsumask",
-            "exitgroupmainthreads",
-            "exitgroupthreads",
-            "forkfpreclaim",
-            "forkstackstorm",
-            "manythreads",
-            "mtidlesleep",
-            "procladder_mixed",
-            "schedaffinitythreads",
-            "stackgrowmain",
-            "vforkexecthread",
-        ]),
-    },
-    Exception {
-        name: "sched_yield",
-        call: both(24, 124),
-        why: "sched_yield, which only lets others go first",
-        whose: Cases(&[
-            "forkfpreclaim",
-            "forkstackstorm",
-            "pipes",
-            "sharedanonfutexfork",
-            "sleepers",
-            "tlsswitch",
-        ]),
-    },
-    Exception {
-        name: "prlimit64",
-        call: both(302, 261),
-        why: "prlimit64: the C library then asks with the older `getrlimit`",
-        whose: Cases(&[
-            "nofiledefault",
-            "recursionguard",
-            "rlimitnofile",
-            "rlimitroundtrip",
-            "stackgrowmain",
-        ]),
-    },
-    Exception {
-        name: "nanosleep",
-        call: both(35, 101),
-        why: "nanosleep, which only gives others the time to go wrong",
-        whose: Cases(&[
-            "forkcowwaitoutput",
-            "pidnsorphanreap",
-            "threadspawn",
-            "vforkvmshare",
-        ]),
-    },
-    Exception {
-        name: "prctl",
-        call: both(157, 167),
-        why: "prctl: without it the machine may make core dumps, and nobody reads them",
-        whose: Cases(&[
-            "mprotect",
-            "mprotect-file",
-            "mprotect-kinds",
-            "packs",
-            "signals",
-            "strikes",
-            "targets",
-        ]),
-    },
-    Exception {
-        name: "openat",
-        call: both(257, 56),
-        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these off",
-        whose: Cases(&["another", "regroup", "regroup-ignored"]),
-    },
-    Exception {
-        name: "pipe2",
-        call: Number {
-            x86_64: Some(293),
-            aarch64: None,
-        },
-        why: "pipe2: the C library then takes the older `pipe`, which arm64 doesn't have",
-        whose: Cases(&["execpipe"]),
-    },
-    Exception {
-        name: "clock_nanosleep",
-        call: both(230, 115),
-        why: "clock_nanosleep: a thread is asleep when the program ends, or hasn't got that far",
-        whose: Cases(&["exitgroupmainthreads", "exitgroupthreads"]),
-    },
 ];
+// For the facts of cases. One that only a single program needs can be in its file.
+pub const FSTAT: Miss = Miss {
+    name: "fstat",
+    call: both(5, 80),
+    why: "fstat: the standard library asks how long a file is, only to have enough room",
+};
+pub const FUTEX: Miss = Miss {
+    name: "futex",
+    call: both(202, 98),
+    why: "futex: where the C library waits for a lock or for a thread, it then asks again and again",
+};
+pub const GETTID: Miss = Miss {
+    name: "gettid",
+    call: both(186, 178),
+    why: "gettid: the standard library wants it for a lock, and is content with any number",
+};
+pub const SCHED_YIELD: Miss = Miss {
+    name: "sched_yield",
+    call: both(24, 124),
+    why: "sched_yield, which only lets others go first",
+};
+pub const PRLIMIT64: Miss = Miss {
+    name: "prlimit64",
+    call: both(302, 261),
+    why: "prlimit64: the C library then asks with the older `getrlimit`",
+};
+pub const NANOSLEEP: Miss = Miss {
+    name: "nanosleep",
+    call: both(35, 101),
+    why: "nanosleep, which only gives others the time to go wrong",
+};
+pub const PRCTL: Miss = Miss {
+    name: "prctl",
+    call: both(157, 167),
+    why: "prctl: without it the machine may make core dumps, and nobody reads them",
+};
+pub const OPENAT: Miss = Miss {
+    name: "openat",
+    call: both(257, 56),
+    why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these off",
+};
+pub const PIPE2: Miss = Miss {
+    name: "pipe2",
+    call: Number {
+        x86_64: Some(293),
+        aarch64: None,
+    },
+    why: "pipe2: the C library then takes the older `pipe`, which arm64 doesn't have",
+};
+pub const CLOCK_NANOSLEEP: Miss = Miss {
+    name: "clock_nanosleep",
+    call: both(230, 115),
+    why: "clock_nanosleep: a thread is asleep when the program ends, or hasn't got that far",
+};
+
 /// What a call is called, if an exception names it. Otherwise it is its number.
 pub fn name(call: u32, arch: TargetArch) -> String {
     let mut all = EXCEPTIONS.iter();
@@ -289,7 +236,7 @@ pub fn name(call: u32, arch: TargetArch) -> String {
 }
 /// Whether this case may print its record on a Linux without this call.
 pub fn needs_no_notice(case: &Case, call: u32, arch: TargetArch) -> io::Result<bool> {
-    for one in EXCEPTIONS {
+    for one in EXCEPTIONS.iter() {
         if one.call.on(arch) != Some(call) {
             continue;
         }

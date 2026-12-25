@@ -1,0 +1,169 @@
+==== src/programs.rs
+use crate::forms;
+
+/// Linux's calls that do something.
+pub const WRITTEN: &[Call] = &[
+    // process
+    Call::ExitGroup,
+    Call::Kill,
+    Call::Write,
+];
+/// Slice 1's own.
+pub const LINUX: &[Spec] = &[Spec {
+    name: "hello",
+    kind: ProgramKind::Linux,
+}];
+/// Slice 2, children: the programs of our own.
+pub const CHILDREN: &[Spec] = &[linux("again"), linux("kills"), linux("waits")];
+/// Written from the manual pages alone.
+pub const MANUALS: &[Spec] = &[linux("kill")];
+/// The old carrick's.
+pub const STD: &[Spec] = &[with_std("ctrel0")];
+/// No other CPU has what these ask for.
+const ARM64_ONLY: [&str; 1] = ["ctrel0"];
+
+const fn with_std(name: &'static str) -> Spec {
+    in_archive(name, Archive("std"))
+}
+
+const SLICE_2: &[Case] = &[
+    Case::plain("again"),
+    // It kills, and "nobody" minds: a comma, a ] and a // are no end.
+    Case::plain("kills"),
+    Case {
+        name: "kills-abort",
+        args: &["abort", "]"],
+        ..Case::plain("kills")
+    },
+    Case::plain("waits"),
+    // What the manuals promise: `MANUALS`.
+    Case::plain("kill"),
+    // From here on the old carrick's.
+    Case::plain("ctrel0"),
+];
+/// Cases that make a call that nobody has written, and say the same without it.
+const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[
+    // `openat`: they are `ON_ONE` too, and that has the reason.
+    ("kill", Lacks::As(Form::First), 60),
+];
+/// Those that need one CPU.
+pub const ON_ONE: &[&str] = &["kill"];
+const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere)];
+/// Cases of slice 2 that say something else in a child of process 1.
+const OTHERWISE_IN_A_CHILD: &[Case] = &[Case {
+    name: "kills-abort-in-a-child",
+    args: &["abort", "]"],
+    ..Case::plain("kills").in_a_child()
+}];
+==== src/early.rs
+use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
+
+/// Each slice that has records, and hasn't begun.
+pub const SLICES: &[Early] = &[SLICE_3, SLICE_4];
+/// The cases to which Linux says something else on arm64 than on x86-64.
+pub const CPUS_DIFFER: &[&str] = &["select-old"];
+
+/// One of the old carrick's.
+const fn three(name: &'static str) -> Spec {
+    in_archive(name, Archive("std-slice3"))
+}
+const SLICE_3: Early = Early {
+    slice: 3,
+    programs: &[three("accessx"), linux("select")],
+    cases: &[Case::plain("accessx"), Case::plain("select")],
+    not_ready: &[],
+    later: &[],
+};
+const fn four(name: &'static str) -> Spec {
+    in_archive(name, Archive("std-slice4"))
+}
+const fn with_an_owner(case: &'static str) -> Later {
+    Later {
+        case,
+        until: Until::AProgramNeedsIt,
+        why: LOCKS_WITH_AN_OWNER,
+    }
+}
+const SLICE_4: Early = Early {
+    slice: 4,
+    programs: &[four("clockgetres"), linux("futex")],
+    cases: &[
+        Case::plain("clockgetres"),
+        Case::plain("futex"),
+        Case {
+            name: "futex-pi",
+            args: &["pi"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "select-old",
+            args: &["old"],
+            ..Case::plain("select")
+        },
+    ],
+    not_ready: &[],
+    later: &[
+        with_an_owner("futex-pi"),
+        Later {
+            case: "select-old",
+            until: Until::Slice(5),
+            why: "it calls `select`, and that one comes with sockets",
+        },
+    ],
+};
+==== src/refused.rs
+/// A case whose calls nobody can hear yet.
+const fn until_5(case: &'static str) -> Unheard {
+    Unheard { case, until: 5 }
+}
+pub const UNHEARD: &[Unheard] = &[until_5("select")];
+pub const NEED_NOTHING: &[&str] = &["hello"];
+pub const MILLIONS: &[&str] = &["kill"];
+/// Every other call that a program makes is there because the program asks something.
+pub const EXCEPTIONS: &[Exception] = &[
+    libraries("brk", both(12, 214), "the C library's heap then takes `mmap`"),
+    Exception {
+        name: "gettid",
+        call: both(186, 178),
+        why: "gettid: the standard library wants it for a lock",
+        whose: Cases(&["kills", "accessx"]),
+    },
+];
+==== src/soft_arm64.rs
+const TOO_SLOW: [(&str, &str); 1] = [("kill", "it fills 32 MiB")];
+==== tests/stumble.rs
+/// Nobody can lose a page of these.
+const NOT_HERE: [(&str, &str); 1] = [("hello", "it wants nothing")];
+/// They stumble at each of their places.
+const EVERYWHERE: [&str; 1] = [AGAIN];
+/// Only at night.
+const AT_NIGHT: &[&str] = &["ctrel0"];
+/// One of its processes computes for ever.
+const ON_TWO: &[&str] = &["kills"];
+/// They wait for ever.
+const NEVER_END: &[&str] = &["waits"];
+/// They can't run yet.
+const NOT_YET: &[&str] = &["waits"];
+
+/// What this call may do.
+fn without_memory(call: Call) -> &'static [Came] {
+    match call {
+        // write(2) leaves it open what else can go wrong.
+        Call::Write => &[Came::Refused, Came::Part],
+        // These want none.
+        Call::ExitGroup | Call::Kill | Call::Futex => &[],
+        Call::Unknown(_) => &[],
+    }
+}
+/// How they may end.
+const AFTER: [(&str, &[End]); 2] = [
+    // They say what each call has answered, and go on.
+    ("kill", &[exits(0), exits(1)]),
+    ("kills", &[exits(0), faults(11)]),
+];
+==== tests/native.rs
+fn both_cpus_say_the_same() {
+    assert_eq!(differ, ["kill"]);
+}
+==== tests/children.rs
+fn cases_that_run_already() {}
