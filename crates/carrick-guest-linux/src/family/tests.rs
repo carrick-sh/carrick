@@ -677,6 +677,8 @@ fn its_parent_is_another_program() {
             let hear = |at: &mut At<'_, Top>| {
                 [anybody(), clones()].map(|wants| asks(at, first, &wants).map(hears))
             };
+            // From now on SIGCHLD is held back, so it waits here for whoever asks.
+            assert!(!first.signals.has_come(at, Signal::SIGCHLD));
             // Whether SIGCHLD comes when it ends, and whether anything is left of it.
             let ends = |at: &mut At<'_, Top>, child: &Member<Fake>| {
                 child.leaves(&mut at.lend(), end_of(child.pid));
@@ -1187,7 +1189,7 @@ fn what_a_sleeper_hears() {
 /// leaving it others (#4722).
 #[test]
 fn leaving_is_one_step() {
-    const ROUNDS: usize = if cfg!(miri) { 2 } else { 300 };
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 800 };
     alone("family::tests::leaving_is_one_step", || {
         first_process_of_each(ROUNDS, |round, at, first| {
             let mut mixed = Mixed(round as u32);
@@ -1196,11 +1198,14 @@ fn leaving_is_one_step() {
             for _ in 0..3 {
                 let of = parents[mixed.below(parents.len() as u32) as usize];
                 let parent = all.forks(at, of, CHLD);
-                all.ignores(at, parent, mixed.below(4) == 0);
+                all.ignores(at, parent, mixed.below(2) == 0);
                 parents.push(parent);
                 let sizes = [0, 1, 3, AT_ONCE, AT_ONCE + 1, 2 * AT_ONCE + 1];
                 for _ in 0..sizes[mixed.below(sizes.len() as u32) as usize] {
                     let child = all.forks(at, parent, CHLD.filter(|_| mixed.below(3) > 0));
+                    if mixed.below(4) == 0 {
+                        all.execve(at, child)
+                    }
                     if mixed.below(2) > 0 {
                         all.ends(at, child)
                     }
@@ -1225,8 +1230,8 @@ fn leaving_is_one_step() {
                 };
                 let (one, another) = (other(), other());
                 let first_can = !first_leaves_too && all.sleeps.is_none();
-                match (mixed.below(12), one, another) {
-                    (0, Some(one), _) => all.ends(at, one),
+                match (mixed.below(14), one, another) {
+                    (0 | 9 | 10, Some(one), _) => all.ends(at, one),
                     (1, Some(one), Some(another)) => all.setpgid(at, one, one, another),
                     (2, Some(one), _) => all.setpgid(at, one, one, one),
                     (3, Some(one), Some(another)) if first_can => all.setpgid(at, 1, one, another),
@@ -1283,6 +1288,8 @@ fn leaving_is_one_step() {
 /// While parents are leaving process 1 their children, that one can ask for each number and each group, and each of the living for its
 /// parent.
 fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
+    let numbers = all.plain.numbers();
+    assert_eq!(taken(at, all.first), numbers, "whose number is taken");
     let how = WaitidOptions::from_arg(1 << 24 | 4 | 1);
     let WaitidOptions(how) = how.expect("WNOWAIT, WEXITED and WNOHANG");
     let numbers = all.plain.0.iter().map(|one| pid(one.pid));
@@ -1299,8 +1306,6 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
         let got = one.parent(at);
         assert_eq!(got, Pid::new(its), "whose child {:?} is", one.pid)
     }
-    let numbers = all.plain.numbers();
-    assert_eq!(taken(at, all.first), numbers, "whose number is taken")
 }
 /// Whatever anybody can ask is answered as from the plain list.
 fn is_as_plain(at: &mut At<'_, Top>, members: &[Ref<Member<Fake>>], plain: &Plainly) {
