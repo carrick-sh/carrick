@@ -12,5 +12,21 @@
   "stdout": "beside an exit, signal 3\n  rounds 300\nbeside a mask, signal 3\n  rounds 300\nbeside a wait, signal 3\n  rounds 300\nbeside forks, signal 3\n  rounds 300\nnever lost, signal 3\n  rounds 300\neverybody, signal 3\n  rounds 300\neach other, signal 3\n  rounds 300\nbeside an exit, signal 15\n  rounds 300\nbeside a mask, signal 15\n  rounds 300\nbeside a wait, signal 15\n  rounds 300\nbeside forks, signal 15\n  rounds 300\nnever lost, signal 15\n  rounds 300\neverybody, signal 15\n  rounds 300\neach other, signal 15\n  rounds 300\nbeside an exit, signal 9\n  rounds 300\nbeside a mask, signal 9\n  rounds 300\nbeside a wait, signal 9\n  rounds 300\nbeside forks, signal 9\n  rounds 300\nnever lost, signal 9\n  rounds 300\neverybody, signal 9\n  rounds 300\neach other, signal 9\n  rounds 300\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5261c9fb4148668e2072e646808e75975d7ab9e9e266cbeb078dce308f43b1fe",
+    "noticed": [
+      64,
+      95,
+      129,
+      135,
+      172,
+      220,
+      260,
+      278
+    ],
+    "unnoticed": [
+      167
+    ]
+  }
 }

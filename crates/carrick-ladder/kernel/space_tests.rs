@@ -329,6 +329,7 @@ fn change_rights(cx: &mut Cx, away: &[Away], reads: bool) {
         cx.round_done();
     }
     everybody_sees(cx);
+    cx.everybody_has_counted();
     STEP.store(u32::MAX, SeqCst);
 }
 fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) {
@@ -377,12 +378,13 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
         }
         if told != step {
             told = step;
+            if step % 4 == GONE {
+                // Now, and not at the end: the runner looks at each CPU's own count.
+                cx.round_done()
+            }
             SEEN.fetch_add(1, SeqCst);
         }
         cx.shared.out[2].store(u64::from(step / 4), Relaxed);
-    }
-    for _ in 0..cx.rounds() {
-        cx.round_done()
     }
 }
 /// Once `protect` returns, no CPU writes there any more.

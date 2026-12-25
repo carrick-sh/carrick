@@ -5,9 +5,9 @@
   "args": [
     "signals"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -19,25 +19,5 @@
   "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time 0\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nwrong sets\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n  a closed epoll, and a set nowhere -14\nSIGUSR1 has come, and there is an event too\n  for ever 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n  nobody blocks it any more: heard 1\n      10\nSIGUSR1 comes again and again\n  -1 -4\n  -2 -4\n  -2^31 -4\n  1,000 seconds -4\nwith SA_RESTART\n  -1 -4\n  -2 -4\n  -2^31 -4\n  1,000 seconds -4\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": "",
-  "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
-    "noticed": [
-      1,
-      9,
-      13,
-      14,
-      35,
-      39,
-      56,
-      61,
-      62,
-      127,
-      233,
-      281,
-      291,
-      293
-    ],
-    "unnoticed": []
-  }
+  "stderr": ""
 }
