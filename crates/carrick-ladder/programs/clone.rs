@@ -538,7 +538,8 @@ fn parent() {
     }
 }
 
-/// So long that whoever doesn't wait has gone on.
+/// So long that whoever doesn't wait has gone on. A machine that is very busy may need longer for that: then a wrong kernel can pass, but a
+/// right one never fails.
 fn a_while() {
     must(call(NANOSLEEP, [[0u64, 20_000_000].as_ptr() as u64]));
 }
