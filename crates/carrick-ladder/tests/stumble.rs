@@ -311,7 +311,7 @@ impl Stumbles {
         // The kernel tells nobody that it has nothing to do. So this looks, until it hasn't.
         while !self.test().is_quiet_after(self.launches) {
             if since.elapsed() > CLEANS_UP {
-                let has = self.has();
+                let has = (self.has(), "had", self.had);
                 return Err(format!(
                     "after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
                 ));
