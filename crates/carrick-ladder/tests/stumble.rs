@@ -1137,28 +1137,27 @@ fn a_signal_may_come_before_the_end() {
         let mut test = Stumbles::new(2);
         // Process 1 makes six children for each signal, one after another, and the third one makes one of its own.
         for (signal, who) in [("SIGTERM", 4), ("SIGKILL", 11)] {
-            let mut late = 0;
-            let mut place = None;
+            let mut in_vain = Vec::new();
             let came_first = (0..TRIES).any(|_| {
-                if place.is_none() {
-                    let its = test.looks_at(program, Stumble::NoMemory, 0);
-                    let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
-                    place = after_its_fork(who, &its.list.expect("it has few places"))
-                }
+                let its = test.looks_at(program, Stumble::NoMemory, 0);
+                let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+                let place = after_its_fork(who, &its.list.expect("it has few places"));
                 let came = place.map_or(Ok(Came::Missed), |place| {
                     let budget = &mut Budget::of_one_in(1);
                     test.stumble(program, Stumble::NoMemory, Spots::Late(place), budget)
                 });
                 let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
+                in_vain.push(came);
+                // If its parent copies a page first, the child has a fault less before its fork. So the fork itself may have the
+                // name of this place, and it's refused.
                 assert!(
-                    came == Came::EndedBefore || came == Came::Missed,
+                    matches!(came, Came::EndedBefore | Came::Missed | Came::Refused),
                     "{signal} should have come first, and it was {came:?}"
                 );
-                late += u32::from(came == Came::Missed);
-                came == Came::EndedBefore
+                came == Came::EndedBefore && in_vain.pop().is_some()
             });
-            assert!(came_first, "{signal}: the child was late {TRIES} times");
-            println!("{signal} came first, at {place:?}, and the child was late {late} times")
+            assert!(came_first, "{signal} never came first: {in_vain:?}");
+            println!("{signal} came first, and before that {in_vain:?}")
         }
     })
 }
