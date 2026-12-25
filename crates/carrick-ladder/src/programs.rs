@@ -318,6 +318,7 @@ pub const CHILDREN: &[Spec] = &[
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
     linux("after_echild"),
+    linux("below_the_stack"),
     linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
@@ -872,6 +873,7 @@ const SLICE_2: &[Case] = &[
     },
     // What the manuals promise: `MANUALS`.
     Case::plain("after_echild"),
+    Case::plain("below_the_stack"),
     Case {
         brings: &["dumpable"],
         ..Case::plain("dumpable")

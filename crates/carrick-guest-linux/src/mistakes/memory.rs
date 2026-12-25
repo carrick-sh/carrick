@@ -40,6 +40,8 @@ carrick_wire::mistakes! {
     LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// `mprotect` finds what we keep free below a stack, as if the program had mapped that.
+    WhatIsKeptFreeHasRights => ["carrick-ladder programs_from_the_manuals" says "below_the_stack: not as on Linux"];
     /// A program has set a limit on its memory, and gets more all the same.
     MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.

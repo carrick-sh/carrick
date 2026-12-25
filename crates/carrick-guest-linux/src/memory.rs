@@ -668,7 +668,7 @@ where
             NewRights::These(rights) => (range, rights),
             NewRights::GrowsDown(rights) => (and_all_below(all, at, who, range)?, rights),
             NewRights::GrowsUp => {
-                let first = all.first_in(at, who, range);
+                let first = all.first_in(at, who, range).filter(is_its_own);
                 let there = first.is_some_and(|part| part.range.start == range.start);
                 return Err(if there { Errno::EINVAL } else { Errno::ENOMEM }.into());
             }
@@ -676,6 +676,7 @@ where
         };
         let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
         let says = |part: &Part| {
+            is_its_own(part).then_some(())?;
             let mut kept = Kept::of(part);
             if let Some(has) = &mut has
                 && is_data(rights, kept)
@@ -704,24 +705,31 @@ where
         Ok(())
     })
 }
-/// `PROT_GROWSDOWN`: to the end of `range`, but from the beginning of the mapping that has its first page. Only the first stack
-/// takes that.
+/// Whether the program has mapped this. What we keep free below its stack it hasn't, and on Linux nothing is there *(record:
+/// `below_the_stack`)*.
+fn is_its_own(part: &Part) -> bool {
+    !part.is_reserved || wrong!(WhatIsKeptFreeHasRights)
+}
+/// `PROT_GROWSDOWN`: to the end of `range`, but from the beginning of the mapping that has its first page. If nothing is at the beginning
+/// of `range`, that is the next one above, and what is below that stays as it is *(record: `below_the_stack`)*. Only the first stack takes
+/// that.
 fn and_all_below<S: Sys>(
     all: &Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
 ) -> Result<VaRange, Errno> {
-    let first = all.first_in(at, me, range).ok_or(Errno::ENOMEM)?;
+    let its = |part: &Part| part.range.end() > range.start.get() && is_its_own(part);
+    let first = all.find(at, me, its);
+    let first = first.filter(|first| first.range.start.get() < range.end());
+    let first = first.ok_or(Errno::ENOMEM)?;
     if !Kept::of(&first).grows_down {
         return Err(Errno::EINVAL);
     }
     if wrong!(OnlyTheseGrowDown) {
         return Ok(range);
     }
-    let its = |part: &Part| part.range.end() > first.range.start.get();
-    let whole = must(all.find(at, me, its), "it was there just now");
-    Ok(VaRange::up_to(whole.range.start, range.end()))
+    Ok(VaRange::up_to(first.range.start, range.end()))
 }
 
 #[cfg(test)]

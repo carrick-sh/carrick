@@ -551,7 +551,7 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 - **Neighbours that are alike are one mapping,** as on Linux: the same rights, and the same mark, which is Linux's promise. Whatever puts a mapping into the list joins it with its neighbours, `mmap`, `mprotect` and `brk` alike. Otherwise a program that changes a page and changes it back, or whose heap grows a page at a time, would get thousands of them. And a program can tell: the promise is about each mapping by itself.
 - **One page stays free behind the heap.** Bytes in the heap's last page stay, and whole pages come back as zeros.
 - **New mappings come from the top down:** the highest place that is long enough. A hint is taken if all of its place is free.
-- **256 pages below the stack are kept free,** as many as on Linux. Otherwise the first mapping would lie right below it, and a stack that grew too long would go on in there. The loader puts a `Mapped::Reserved` there, so the space needs no rule of its own.
+- **256 pages below the stack are kept free,** as many as on Linux. Otherwise the first mapping would lie right below it, and a stack that grew too long would go on in there. The loader puts a `Mapped::Reserved` there, so the space needs no rule of its own. The program hasn't mapped that, so `mprotect` finds nothing there, whatever rights it brings. With `PROT_GROWSDOWN` a range may begin there: it's as if it began with the stack, which doesn't grow by that *(record: `below_the_stack`)*. *Planted:* `WhatIsKeptFreeHasRights`.
 - **`mprotect` goes from the lowest page on,** and stops at the first hole, or at the first mapping that can't have these rights. What came before has them *(record)*.
 
 **Where it differs from Linux on purpose:**
