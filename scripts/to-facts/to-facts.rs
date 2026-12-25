@@ -23,7 +23,12 @@ macro_rules! wrong {
 #[cfg(carrick_planted)]
 use carrick_wire::wrong;
 
+/// The tables of `docs/linux.md`.
+#[path = "page.rs"]
+mod page;
+
 const LADDER: &str = "crates/carrick-ladder";
+const PAGE: &str = "docs/linux.md";
 
 pub fn main() -> ExitCode {
     let Some(root) = env::args_os().nth(1).map(PathBuf::from) else {
@@ -42,18 +47,33 @@ pub fn main() -> ExitCode {
     }
 }
 
-/// Reads all lists, and writes the files and what the lists become. Gives back what somebody should look at.
+/// Brings over whatever still has the old form: the ladder's lists, and the tables of `docs/linux.md`. Gives back what somebody
+/// should look at.
 pub fn convert(root: &Path) -> Result<Vec<String>> {
+    let page = root.join(PAGE);
+    let text = fs::read_to_string(&page).map_err(|why| format!("{PAGE}: {why}"))?;
+    let new = page::convert(&text)?;
     let ladder = root.join(LADDER);
-    let mut tree = Tree::read(&ladder)?;
+    let notes = match ladder.join("programs/facts").exists() {
+        true => Vec::new(),
+        false => lists(&ladder)?,
+    };
+    if new != text {
+        fs::write(&page, new).map_err(|why| format!("{PAGE}: {why}"))?;
+    }
+    Ok(notes)
+}
+/// Reads all lists, and writes the files and what the lists become.
+fn lists(ladder: &Path) -> Result<Vec<String>> {
+    let mut tree = Tree::read(ladder)?;
     let mut all = All::default();
     all.programs(&mut tree)?;
     all.early(&mut tree)?;
     all.stumble(&mut tree)?;
     all.refused(&mut tree)?;
     all.others(&mut tree)?;
-    all.write(&ladder)?;
-    tree.write(&ladder)?;
+    all.write(ladder)?;
+    tree.write(ladder)?;
     Ok(all.notes)
 }
 

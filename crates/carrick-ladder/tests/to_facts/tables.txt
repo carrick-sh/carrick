@@ -1,0 +1,44 @@
+# What a program finds
+
+## System calls
+
+These work:
+
+| Call | CPU | What works, and with which limits |
+|---|---|---|
+| `read` | both | From a pipe. With `O_NONBLOCK\|O_CLOEXEC`, nothing else |
+| `write` | both | All of it |
+| `pipe` | x86-64 | All of it |
+
+**Every other call answers ENOSYS.** For these there is a place in the kernel, but no
+code yet:
+
+- On both CPUs: `faccessat`, `statx`
+- Only on x86-64: `access`
+
+Which of its calls work is in
+the table above.
+
+| Feature | Needs |
+|---|---|
+| `epoll` |  |
+
+## Different on purpose
+
+| Where | What a program notices | Why |
+|---|---|---|
+| **Few segments** | A program with more doesn't start. Linux takes more | Each is compared with all the others. |
+| **The signal at the end** (`PR_SET_PDEATHSIG`) | It comes later | Nobody waits |
+
+## Different for now
+
+| Where | What a program notices |
+|---|---|
+| **`rseq`** | ENOSYS |
+| **A full disk** | A `write` succeeds. Is that good? |
+
+## Missing
+
+- **Files.** There are none,
+  and no folders.
+- **Threads.**

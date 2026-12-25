@@ -294,6 +294,9 @@ fn programs_that_only_need_children() {
             "subshell",
             "inherits",
             "mappings-child",
+            "moves",
+            "remaps",
+            "remaps-limits",
         ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
@@ -705,13 +708,16 @@ fn an_orphan_goes_a_long_way_up() {
 /// Of a slice that isn't done, some cases have all that they need.
 #[test]
 fn cases_that_run_already() {
+    /// `rlimitasdata` forks with 48 MiB that it may write to, and a fork wants that much memory to be there. Of 64 MiB a kernel with
+    /// all the planted mistakes in it leaves less.
+    const ENOUGH: u64 = 72 << 20;
     alone(|| {
         for name in RUN_ALREADY.iter() {
             let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
             let case = cases.find(|case| case.name == *name);
             let case = case.expect("it's on an early list");
             for cpus in [1, 2] {
-                as_on_linux(cpus, case);
+                as_on_linux_with(cpus, ENOUGH, case);
             }
         }
     })

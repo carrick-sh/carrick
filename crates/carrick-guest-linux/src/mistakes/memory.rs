@@ -36,6 +36,55 @@ carrick_wire::mistakes! {
     ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There is no large page, and what was at that place is still there. On Linux it's gone.
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// `mremap` makes a mapping longer than all memory, and nobody asks whether there is enough.
+    AGrownPartIsFree => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// After `MREMAP_DONTUNMAP` there are two places that somebody may write to, and nobody asks whether there is enough for both.
+    BothPlacesShareAPromise => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// There is no room behind a mapping, and it goes elsewhere, although the program hasn't said that it may.
+    AMappingMovesUnasked => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// A mapping gets shorter, and all of it is still there.
+    WhatIsCutOffStays => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// A mapping gets shorter and goes to where its last pages have been. On Linux that is a mistake.
+    ANewPlaceMeetsWhatIsCutOff => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// `madvise` goes over a hole, and the program doesn't hear of it.
+    AHoleTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// `madvise` stops at a hole, and nothing behind it hears the advice.
+    AHoleStopsTheAdvice => ["carrick-ladder cases_that_run_already" says "advice-stays: not as on Linux"];
+    /// `madvise` goes past the end of a program's addresses, and says nothing.
+    NobodyHearsOfTheEnd => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// A mapping refuses the advice, and a hole before that is what the program hears of.
+    ARefusalIsAHole => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// `MADV_FREE` takes shared memory too. On Linux only private pages without a file may go.
+    AnythingMayBeFreed => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// The pages that nobody gets, right below the stack, take advice like any others.
+    WhatIsKeptFreeTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    /// A child gets what `MADV_DONTFORK` keeps from it.
+    AChildGetsWhatStays => ["carrick-ladder cases_that_run_already" says "advice-stays: not as on Linux"];
+    /// A mapping that no child gets is longer than all memory, and its program can't fork.
+    WhatStaysIsPromisedToo => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// `MREMAP_DONTUNMAP` doesn't look where the program would like to have the pages.
+    ANewPlaceIsNoMatter => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
+    /// `mremap` gives a program with a limit on its memory all that it wants.
+    AMoveHasNoLimit => ["carrick-ladder programs_that_only_need_children"
+        says "moves: not as on Linux"];
+    /// A program has more than it may by now, and can't even move what it has.
+    AMoveOfAsManyIsMore => ["carrick-ladder programs_that_only_need_children"
+        says "remaps-limits: not as on Linux"];
+    /// What `mremap` takes the place of leaves room for data, although nobody could write there. That is so for `mmap` only.
+    AMoveMakesRoomAsMmapDoes => ["carrick-ladder mremap_is_as_on_linux_6_12" says "carrick's answers to"];
+    /// Shared memory gets a second place, however many pages its program may have.
+    ASecondPlaceHasNoLimit => ["carrick-ladder cases_that_run_already" says "remaps-shared: not as on Linux"];
+    /// Pages have left the first stack, and it counts as long as if they were its lowest ones.
+    PagesThatHaveLeftAreTheStack => ["carrick-ladder programs_that_only_need_children"
+        says "remaps-limits: not as on Linux"];
+    /// A program finds the pages that nobody gets, right below its stack.
+    WhatIsKeptFreeMoves => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
     /// There isn't enough memory for shared memory, and `mmap` says nothing.
     SharedMemoryPromisesNothing => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "too much, whatever its rights are",

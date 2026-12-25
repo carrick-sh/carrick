@@ -10,7 +10,7 @@ use super::{
 };
 use crate::*;
 use carrick_linux_abi::{ExitCode, FromArg, Pid, Signal, Status, WaitOptions, WaitidOptions, Whom};
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError};
 use std::{any::Any, cell::RefCell};
@@ -111,7 +111,7 @@ impl<S: Sys> Its<S> {
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let ready = cx
-            .fork(roles.expect("there is memory"), |_| true, |_| ())
+            .fork(roles.expect("there is memory"), |_| Goes::Too, |_| ())
             .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
