@@ -181,6 +181,10 @@ const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
+const SHARED: u32 = 1;
+const PRIVATE: u32 = 2;
+const FIXED: u32 = 0x10;
+const ANONYMOUS: u32 = 0x20;
 const MPROTECT: u64 = 10;
 const MADVISE: u64 = 28;
 const MUNMAP: u64 = 11;
@@ -450,8 +454,7 @@ impl Family {
     }
     /// New pages at this place, and with these flags beside the usual ones.
     fn maps(&mut self, [at, len]: [u32; 2], may: u32, flags: u32, works: bool) {
-        const PRIVATE_FIXED_ANONYMOUS: u32 = 0x32;
-        let len = with_a_fourth(len, PRIVATE_FIXED_ANONYMOUS | flags);
+        let len = with_a_fourth(len, PRIVATE | FIXED | ANONYMOUS | flags);
         let there = UserVa::new(at.into()).expect("a user address").into();
         let answer = if works { there } else { Errno::ENOMEM.into() };
         self.asks([MMAP, with_a_third(at, may), len], answer)
@@ -3650,8 +3653,12 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     ) -> Result<(), StartError> {
         self.0.load(cx, what)
     }
-    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
+    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. Of an `mmap`
+    /// only the last one is the program's own.
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        if cx.regs().call[0] == MMAP {
+            self.shares_without_memory(cx, imm)
+        }
         let before = cx.regs().clone();
         self.0.syscall(cx, imm);
         if before.call[0] == CLONE {
@@ -3670,7 +3677,50 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
         self.0.ending(cx)
     }
 }
+/// So often does shared memory need some: once for its object, and once for the list of mappings.
+const SHARES: u32 = 2;
 impl ShortThread {
+    /// The program asks for shared memory at a fixed place, and has a page of its own there each time. Without memory for the
+    /// object that page is gone, as if there were too little for all that is to be shared. If only the list has no room, it's still
+    /// there, as with new private memory. After a mistake like this one, POSIX lets both be.
+    fn shares_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let asked = cx.regs().clone();
+        let [_, place, len] = asked.call;
+        let answers = |cx: &mut Cx<'_, Real<FakeCpu>>, call| {
+            cx.regs().call = call;
+            self.0.syscall(cx, imm);
+            let answer = cx.regs().call[0];
+            *cx.regs() = asked.clone();
+            answer
+        };
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        let places = each_place(|frames, _, short| {
+            all.leave(&mut cx.at, Free::Apart(ENOUGH), None, None);
+            let own = [MMAP, place, len ^ with_a_fourth(0, SHARED ^ PRIVATE)];
+            let there = place & u64::from(u32::MAX);
+            assert_eq!(answers(cx, own), there, "a page of its own");
+
+            all.leave(&mut cx.at, Free::Apart(frames), None, short);
+            let before = total(Count::PieceOut) + total(Count::FrameOut);
+            let answer = answers(cx, asked.call);
+            let had = total(Count::PieceOut) + total(Count::FrameOut) - before;
+            // Only where something is mapped can the rights change.
+            let is_there = answers(cx, [MPROTECT, place, len & u64::from(u32::MAX)]) == 0;
+            let is_refused = answer == Answer::from(Errno::ENOMEM).register();
+            assert_eq!(
+                (is_refused || answer == there, is_there),
+                (true, !is_refused || had > 0),
+                "what is there after place {had}, and `mmap` said {answer:#x}"
+            );
+            is_refused.then_some(had)
+        });
+        all.give_back(&mut cx.at);
+        assert_eq!(
+            places,
+            (1 << SHARES) - 1,
+            "shared memory finds none at these places: {places:b}"
+        )
+    }
     fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
         let places = each_place(|frames, stacks, short| {
@@ -3752,6 +3802,28 @@ fn a_fork_without_memory_is_refused() {
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+
+/// There is enough memory for all that is to be shared, but none for the kernel to know of it. `mmap` says ENOMEM, and what was at
+/// its place is gone.
+#[test]
+fn shared_memory_without_its_object_is_refused() {
+    let mut all = Family::new();
+    let begins = all.here();
+    let place = with_a_third(OWN as u32, 3);
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    let there = UserVa::new(OWN).expect("a user address");
+    all.asks([MMAP, place, len], there.into());
+    all.finds_at(OWN, 0);
+    all.ends();
+    alone("shared_memory_without_its_object_is_refused", || {
+        let mut host = short::<false>();
+        let mut slow = Slow::new(PAGE);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
     })
 }

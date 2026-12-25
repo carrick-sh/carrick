@@ -93,6 +93,8 @@ carrick_wire::mistakes! {
     SharedMemoryTakesNothingAway => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "what was there is gone",
         "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+    /// The kernel has no memory to know of shared memory, and what was at its place stays.
+    NoObjectTakesNothingAway => ["carrick-ladder shared_memory_without_its_object_is_refused" says "what is there after place 0"];
     /// Whoever asks for more large pages than the machine has memory hears of that, although the offset is what is wrong.
     LargePagesArePromised => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "too much of large pages, from inside one"];
