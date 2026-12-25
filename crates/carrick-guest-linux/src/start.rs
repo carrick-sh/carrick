@@ -26,6 +26,7 @@ pub(crate) struct OfProcess<S: Sys> {
 /// What a process may.
 struct Allowed {
     limits: Limits,
+    /// On Linux it belongs to the memory. Slice 4: so it does here once two processes can share one, with `CLONE_VM`.
     dumpable: Dumpable,
 }
 impl Law for Allowed {
