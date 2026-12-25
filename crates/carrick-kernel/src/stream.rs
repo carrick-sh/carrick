@@ -167,8 +167,10 @@ impl<S: Sys> Stream<S> {
         };
         let Channel { requests, id, .. } = &*self.channel;
         let late = gate.with(at, |flow, _| {
-            while matches!(copied, Err(AccessError::NoMemory)) && wrong!(TheKernelHangs) {
-                spin_loop()
+            if matches!(copied, Err(AccessError::NoMemory)) && wrong!(TheKernelHangs) {
+                loop {
+                    spin_loop()
+                }
             }
             flow.wrote(n);
             if wrong!(CountsOutsideTheLock) {
