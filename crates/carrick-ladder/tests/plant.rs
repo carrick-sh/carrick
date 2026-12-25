@@ -812,6 +812,65 @@ fn a_test_that_nobody_ran_has_noticed_nothing() {
     assert_eq!(errors_of("a::B", &[failed, noticed()]), ["a::B: it passes"]);
 }
 
+/// Whoever names a test wants it to run. libtest says "ok" even if the build ignores it, and cargo passes that on.
+#[test]
+fn a_named_test_that_is_ignored_is_an_error() {
+    let us = env::current_exe().expect("this program");
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/run-test.sh");
+    let end = |mut command: Command, args: &[&str]| {
+        command.args(args).env_remove("CARRICK_PLANTED");
+        let out = command.output().expect("it's there");
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let by_it = |args: &[&str]| {
+        let mut runner = Command::new(&runner);
+        runner.arg(&us);
+        end(runner, args)
+    };
+    let ignored = "stand_in::always_passes";
+    let runs = "a_test_that_nobody_ran_has_noticed_nothing";
+    let didnt = format!("error: {ignored} didn't run, because this build ignores it");
+
+    let (code, said) = end(Command::new(&us), &["--exact", ignored]);
+    assert_eq!(code, Some(0), "libtest says so itself now: {said}");
+    for args in [
+        &["--exact", ignored][..],
+        &[ignored, "--exact"],
+        &["--exact", runs, ignored],
+    ] {
+        let (code, said) = by_it(args);
+        assert_eq!(code, Some(1), "{args:?} passes: {said}");
+        assert!(said.contains(&didnt), "{args:?}: {said}");
+        assert!(
+            said.contains("ignored, a stand-in"),
+            "it doesn't say why: {said}"
+        );
+    }
+    // Somebody who knows that it's ignored, or who doesn't want it.
+    for args in [
+        &["--exact", "--include-ignored", ignored][..],
+        &["--exact", runs],
+        &["--exact", runs, "--skip", ignored],
+        &["--exact", ignored, "--list"],
+    ] {
+        let (code, said) = by_it(args);
+        assert_eq!(code, Some(0), "{args:?} fails: {said}");
+    }
+    // And whatever fails, still fails.
+    let (code, _) = by_it(&["--exact", "--include-ignored", "stand_in::always_fails"]);
+    assert_eq!(code, Some(101));
+
+    let config = include_str!("../../../.cargo/config.toml");
+    for arch in ["x86_64", "aarch64"] {
+        let has_it = format!("[target.{arch}-unknown-linux-gnu]\nrunner = \"scripts/run-test.sh\"");
+        assert!(config.contains(&has_it), "cargo doesn't ask it for {arch}");
+    }
+}
+
 /// Somebody may have set the variable by hand, to try one.
 #[test]
 fn a_healthy_run_has_nothing_planted_from_outside() {
