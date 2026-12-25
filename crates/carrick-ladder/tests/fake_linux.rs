@@ -3322,7 +3322,7 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// stack. With a page at [`FAR`] there would be one more.
 const PLACES: u32 = 28;
 /// `vfork` copies no mapping and no page table.
-const PLACES_OF_A_VFORK: u32 = 17;
+const PLACES_OF_A_VFORK: u32 = 18;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

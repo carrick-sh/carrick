@@ -80,7 +80,8 @@ fn an_execve_gives_the_memory_back() {
 
     let mut all = Family::new();
     let child = all.here();
-    all.asks([EXECVE, FAR + 1, 0], Errno::ENOENT.into());
+    // Its folder is the root, so without the slash the name is still right. One letter less, and nobody has it.
+    all.asks([EXECVE, FAR + 2, 0], Errno::ENOENT.into());
     all.comes_to(FIRST);
     all.0.push(Step::Store(WORD, 1));
     all.asks([EXECVE, FAR, 0], ().into());
