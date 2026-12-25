@@ -354,8 +354,10 @@ impl<S: Sys> Spare<S> {
         &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,
+        last: &crate::Last<S>,
     ) -> Result<(), NoMemory> {
         self.0.reserve(at, n.saturating_sub(self.0.len()))?;
+        last.goes_on(at);
         while self.0.len() < n {
             check(
                 self.0.push(S::memory().frames.take(at)?).is_ok(),

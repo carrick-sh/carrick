@@ -1734,7 +1734,7 @@ impl<S: Sys> Supplies<S> {
             self.list = Some(List::new(list?))
         }
         if !self.tables.covers(needs.tables) {
-            self.tables.fill(at, needs.tables)?
+            self.tables.fill(at, needs.tables, &space.last)?
         }
         Ok(())
     }
