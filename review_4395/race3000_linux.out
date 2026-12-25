@@ -1,0 +1,5 @@
+r_fork_kill_rounds=3000
+r_fork_kill_bad_st=1
+r_fork_kill_escaped=760
+r_fork_exec_exit_rounds=3000
+r_fork_exec_exit_bad=0

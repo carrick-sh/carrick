@@ -1,0 +1,2 @@
+r_sigpipe_big_write_rounds=3000
+r_sigpipe_big_write_bad=0

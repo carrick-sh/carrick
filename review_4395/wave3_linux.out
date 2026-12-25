@@ -1,0 +1,47 @@
+=== w3_clone_stops ===
+clone_stop_noninit_pst=0x137f
+clone_tstp_noninit_pst=0x500
+clone_tstp_blk_pend=0x80000
+clone_tstp_unblk_pst=0x600
+clone_ttin_noninit_pst=0x500
+clone_ttin_blk_pend=0x100000
+clone_ttin_unblk_pst=0x600
+clone_ttou_noninit_pst=0x500
+clone_ttou_blk_pend=0x200000
+clone_ttou_unblk_pst=0x600
+clone_tstp_ign_pst=0x700
+clone_stop_pid1_reaped=1
+clone_stop_pid1_cst=0x200
+=== w3_exec_edges ===
+ex_noarg_4096_at_4086=0
+ex_noarg_4096_at_4087=0
+ex_noarg_4096_at_4088=7
+ex_noarg_0_at_4086=0
+ex_noarg_0_at_4087=0
+ex_noarg_0_at_4088=7
+ex_noarg_4097_at_4087=0
+ex_noarg_4097_at_4088=7
+ex_noarg_8191_at_4087=0
+ex_noarg_8191_at_4088=7
+ex_strlen_131071=0
+ex_strlen_131072=7
+ex_path_empty=-2
+ex_path_4095=-2
+ex_path_4096=-36
+ex_rlim_as_4k_st=0xb
+ex_rlim_data_0_st=0x0
+=== w3_misc ===
+prctl_dump_2=-22
+prctl_dump_m1=-22
+prctl_get_pdeath=-14
+prctl_set_nnp=0
+prctl_bad_op=-22
+umask_old=18
+umask_child=63
+umask_after_exec=23
+setsid_as_pgid_leader=-1
+setsid_nonleader_same_pgid=1
+setsid_leader_after_child_left=-1
+=== w3_dead_orphans_nocldwait ===
+do_alive_after_echild=0
+do_extra_pend_after_echild=0

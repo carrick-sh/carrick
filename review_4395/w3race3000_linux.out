@@ -1,0 +1,7 @@
+strict_fk_rounds=3000
+strict_fk_bad_st=0
+strict_fk_escaped=0
+ec_race_rounds=3000
+ec_race_bad=0
+pipe_resize_rounds=3000
+pipe_resize_bad=0

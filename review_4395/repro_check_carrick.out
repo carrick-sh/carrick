@@ -1,0 +1,17 @@
+wr_low_7ffff000=8192
+rd_low_7ffff000=8192
+wr_low_7ffff001=8192
+rd_low_7ffff001=8192
+wr_low_80000000=8192
+rd_low_80000000=8192
+wr_low_u64max=-14
+rd_low_u64max=-14
+wr_stk_7ffff000=-14
+rd_stk_7ffff000=-14
+wr_stk_80000000=-14
+rd_stk_80000000=-14
+near_mmap_ok=1
+wr_near_8192=8192
+rd_near_8192=8192
+wr_near_12288=-14
+do1000_alive_after_echild=0

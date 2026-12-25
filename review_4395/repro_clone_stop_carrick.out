@@ -1,0 +1,4 @@
+SIGSTOP parent_status=0x500
+SIGTSTP parent_status=0x500
+SIGTTIN parent_status=0x500
+SIGTTOU parent_status=0x500

@@ -1,0 +1,536 @@
+=== sig_ign_blocked ===
+ignblk kill sig=10 act=0 blk=0 k=0 p=0x200
+ignblk tkill sig=10 tk=0 p=0x200
+ignblk kill sig=3 act=0 blk=0 k=0 p=0x4
+ignblk tkill sig=3 tk=0 p=0x4
+ignblk kill sig=17 act=0 blk=0 k=0 p=0x10000
+ignblk tkill sig=17 tk=0 p=0x10000
+ignblk kill sig=18 act=0 blk=0 k=0 p=0x20000
+ignblk tkill sig=18 tk=0 p=0x20000
+ignblk kill sig=20 act=0 blk=0 k=0 p=0x80000
+ignblk tkill sig=20 tk=0 p=0x80000
+ignblk kill sig=21 act=0 blk=0 k=0 p=0x100000
+ignblk tkill sig=21 tk=0 p=0x100000
+ignblk kill sig=22 act=0 blk=0 k=0 p=0x200000
+ignblk tkill sig=22 tk=0 p=0x200000
+ignblk_stop_act=-22
+ignblk_stop_blk=0
+ignblk_stop_wait_ok=1
+ignblk_stop_st=0x137f
+blk_then_ign sig=10 bef=0x200 aft=0x0
+blk_then_ign sig=3 bef=0x4 aft=0x0
+blk_then_ign sig=17 bef=0x10000 aft=0x0
+blk_then_ign sig=18 bef=0x20000 aft=0x0
+blk_then_ign sig=20 bef=0x80000 aft=0x0
+sigchld_pend_before_dfl=0x10000
+sigchld_pend_after_dfl=0x0
+clone_usr1_ign_blk_wait=MATCH:st=0x300
+clone_usr1_ign_blk_pend=0x200
+t_sig_ign_blocked_end=0x10000000a
+init_pend_cont=0x20000
+init_kill_stop=0
+init_pend_after_stop=0x0
+=== sig_actions ===
+sa_unsup_set=0
+sa_unsup_get=0
+sa_unsup_flags=0x0
+sa_all_flags=0xdc000807
+sa_all_mask=0xfffffffffffbfeff
+sa_ord1=-22
+sa_ord2=-14
+sa_ord3=-14
+sa_ord4=-22
+sa_ord5=-22
+sa_ord6=-14
+sa_ord7=-22
+sa_ord8=-14
+sa_after_old_fault=0x1111
+sp_ord1=-22
+sp_ord2=-14
+sp_ord3=-14
+sp_ord4=0
+sp_ord5=-22
+sp_ord6=-14
+sp_after_old_fault=0x10
+sp_high_len=-22
+pend_len9_bad=-22
+pend_len8_bad=-14
+pend_len0_bad=0
+pend_len7_bad=-14
+pend_high_len=-22
+ss_dis_on=-22
+ss_dis_ad=0
+ss_dis_ad_flags=0x80000002
+ss_dis_ad_base=0x0
+ss_dis_ad_len=0x0
+ss_on_short=-12
+ss_on_ok=0
+ss_on_ok_flags=0x0
+ss_zero_base=0
+ss_zero_flags=0x0
+ss_sp_eq_base=0x0
+ss_sp_eq_end=0x1
+ss_change_onstack=-1
+ss_onstack_bad_old=-1
+ss_onstack_bad_new=-14
+ss_ad_set=-1
+ss_ad_in_flags=0x1
+ss_ad_replace=-1
+ss_fork_base_eq=0
+ss_fork_flags=0x1
+ss_fork_len=0x4000
+exec_ss_base=0x0
+exec_ss_flags=0x2
+exec_ss_len=0x0
+exec_sigchld_handler=0x1
+exec_sigchld_flags=0x0
+exec_sigchld_mask=0x0
+exec_sigusr1_handler=0x0
+exec_sigusr1_flags=0x0
+exec_sigusr1_mask=0x0
+exec2_sigchld_handler=0x0
+exec2_sigchld_flags=0x0
+exec2_child_reaped=1
+exec2_child_st=0x500
+=== kill_errors ===
+init_kill_m1_0=-3
+init_kill_m1_999=-3
+init_kill_intmin_0=-3
+init_kill_intmin_999=-3
+init_kill_99999_999=-3
+init_kill_0_0=0
+init_kill_0_999=-22
+init_kill_high_me=0
+init_kill_self_kill=0
+init_kill_self_term=0
+init_kill_self_quit=0
+init_kill_self_stop=0
+init_kill_self_tstp=0
+init_kill_self_ttin=0
+init_kill_self_ttou=0
+init_kill_self_cont=0
+tkill_0_0=-22
+tkill_m1_0=-22
+tkill_99999_999=-3
+tkill_me_999=-22
+tkill_high_me=0
+tkill_m1_999=-22
+tgkill_0_t_0=-22
+tgkill_p_0_0=-22
+tgkill_m1_t_0=-22
+tgkill_p_m1_0=-22
+tgkill_99999_t_999=-3
+tgkill_99999_99999_999=-3
+tgkill_me_me_999=-22
+tgkill_high=0
+child_kill_m1_0=-3
+child_kill_m1_999=-3
+tgkill_wrong_tgid_999=-3
+tgkill_wrong_tgid_0=-3
+zombie_kill_0=0
+zombie_kill_999=-22
+zombie_kill_sigkill=0
+zombie_kill_sigstop=0
+zombie_kill_sigtstp=0
+zombie_kill_pgid_0=0
+zombie_kill_pgid_999=-22
+zombie_tkill_0=0
+zombie_tgkill_0=0
+zombie_reap=MATCH:st=0x700
+reaped_kill_0=-3
+reaped_kill_pgid_0=-3
+kill_child_ign_tstp=0
+child_ign_tstp_reap=MATCH:st=0x0
+kill_child_blk_tstp=0
+child_blk_tstp_pend=0x80000
+child_blk_tstp_reap=MATCH:st=0x0
+kill_child_ign_quit=0
+child_ign_quit_reap=MATCH:st=0xb00
+kill_child_dfl_quit=0
+child_dfl_quit_reap=MATCH:st=0x3
+child_with_3rd_kill_m1_0=0
+child_3rd_reap=MATCH:st=0x0
+=== clone_signals ===
+init_clone_sigkill_wclone=MATCH:st=0x100
+init_clone_sigstop_wclone=MATCH:st=0x200
+noninit_clone_sigkill_ok=1
+noninit_clone_sigkill_st=0x9
+clone_sigtstp_ign_wclone=MATCH:st=0x400
+clone_sigtstp_blk_wclone=MATCH:st=0x500
+clone_sigtstp_blk_pend=0x80000
+clone fl=0x0 spawned=1 plain_wnohang=-10 wall=1 st=0x600
+clone fl=0x41 spawned=1 plain_wnohang=-10 wall=1 st=0x600
+clone fl=0xff spawned=1 plain_wnohang=-10 wall=1 st=0x600
+clone fl=0x100000011 spawned=1 plain_wnohang=0 wall=1 st=0x600
+clone fl=0x10000000a spawned=1 plain_wnohang=-10 wall=1 st=0x600
+clone_high_usr1_pend=0x200
+clone fl=0x8000000000000000 spawned=1 plain_wnohang=-10 wall=1 st=0x600
+clone_usr1_sigchld_ign_wait=MATCH:st=0x700
+exec_parent_clone_usr1_wclone_ok=1
+exec_parent_clone_usr1_st=0x800
+exec_parent_clone_usr1_pend=0x10000
+clone0_exec_child_plain=MATCH:st=0x0
+clone0_exec_child_pend=0x10000
+clone_bad_tids=MATCH:st=0xa00
+clone_thread=-22
+orphan_parent_reap=MATCH:st=0xe00
+orphan_grandchild_plain_ok=1
+orphan_grandchild_st=0xd00
+orphan_grandchild_pend=0x10000
+dead_orphan_nocldwait_wait=-10
+dead_orphan_nocldwait_pend=0x10000
+=== wait_options ===
+w4_wexited=-22
+w4_wnowait=-22
+w4_bad_opt=-22
+w4_high_opt_0=-10
+w4_high_opt_bad=-22
+w4_intmin=-3
+w4_ord_opt_pid=-22
+w4_ord_pid_badst=-3
+w4_ord_nobody_badst=-10
+w4_wall_wclone=-10
+w4_wnohang_live_badst=0
+w4_high_pid_wnohang=0
+w4_zombie_badst=-14
+w4_zombie_after_badst=-10
+w4_clone_live_plain_wnohang=-10
+w4_clone_live_wclone_wnohang=0
+w4_clone_live_wall_wclone=0
+w4_clone_dead_plain=-10
+w4_clone_dead_wall_wclone_ok=1
+w4_clone_dead_wall_wclone_st=0x1600
+w4_fifo_first_is_c1=1
+w4_fifo_s1=0x1f00
+w4_fifo_second_is_c2=1
+w4_fifo_s2=0x2000
+wid_opt0=-22
+wid_wnohang_only=-22
+wid_bad_type=-22
+wid_pid0=-22
+wid_pidm1=-22
+wid_pgidm1=-22
+wid_all_idm1=-10
+wid_pidfd_m1=-22
+wid_pidfd_999=-9
+wid_pidfd_0=-9
+wid_bad_opt_bad_info=-14
+wid_pidfd_999_bad_info=-14
+wid_nobody_bad_info=-14
+wid_nobody_ok=-10
+wid_wstopped_nobody=-10
+wid_wcont_nobody=-10
+wid_wstopped_live_wnohang=0
+wid_wstopped_live_badinfo_wnohang=-14
+wid_wstopped_zombie_only=-10
+wid_wstopped_zombie_wnohang=-10
+wid_wnowait_exited=0
+wid_info_exit sig=17 err=0 code=1 pid_ok=1 uid=0 st=41 untouched_aa=1
+wid_null_reap=0
+wid_nobody_info=-10
+wid_info_nobody sig=0 err=0 code=0 pid_ok=1 uid=0 st=0 untouched_aa=1
+wid_sigkill=0
+wid_info_kill sig=17 err=0 code=2 pid_ok=1 uid=0 st=9 untouched_aa=1
+wid_sigquit=0
+wid_info_quit sig=17 err=0 code=2 pid_ok=1 uid=0 st=3 untouched_aa=1
+wid_nocldwait_wnowait=-10
+w4_wnothread=MATCH:st=0x200
+=== pgid_sid ===
+init_ppid=0
+init_pgid_eq_pid=0
+init_pgrp_eq_pid=0
+init_sid_eq_pid=0
+getpgid_m1=-3
+getsid_m1=-3
+getpgid_99999=-3
+getsid_99999=-3
+getpgid_high_0=0
+getsid_high_0=0
+init_setsid=1
+spg_m1_0=-22
+spg_m1_1=-3
+spg_0_m1=-22
+spg_intmin_0=-22
+spg_intmin_1=-3
+spg_99999_m1=-22
+spg_99999_99999=-3
+spg_leader_0=-1
+spg_leader_self=-1
+c_setpgid_self=0
+c_setsid_own_grp=-1
+c_leave_own_grp=0
+c_setsid_live_grp=-1
+c_setsid_zombie_grp=-1
+c_reap_g=MATCH:st=0x0
+c_setsid_after_reap=1
+setsid_test_reap=MATCH:st=0x0
+b_own_grp=0
+a_reap_b=MATCH:st=0x0
+a_reap=MATCH:st=0x0
+g_sid_eq_sa=1
+g_pgid_eq_gb=1
+g_join_dead_sa_grp=-1
+g_stay_gb=0
+g_reap=CHILD:st=0x0
+spg_execed_nonexist=-13
+spg_execed_m1=-22
+spg_execed_self_high=-13
+spg_zombie_execed=-13
+getpgid_zombie=1
+getsid_zombie=1
+spg_execed_reap=MATCH:st=0x0
+spg_othersess_execed=-1
+spg_self_to_othersess_grp=-1
+spg_othersess_reap=MATCH:st=0x0
+spg_zombie_unexeced=0
+spg_zombie_pgid_eq_z=1
+spg_zombie_unexeced_reap=MATCH:st=0x0
+spg_clone0=0
+spg_clone0_reap=MATCH:st=0x9
+spg_sibling=-3
+spg_s1_reap=MATCH:st=0x0
+spg_s2_reap=MATCH:st=0x0
+exec_pgid_kept=1
+exec_sid_kept=1
+exec_umask_kept=63
+=== pipes_fd ===
+pipe2_bad_flag=-22
+pipe2_bad_flag_bad_ptr=-22
+pipe2_high_cloexec=0
+pipe2_high_cloexec_fd=1
+fcntl_0_getfl=0x8000
+fcntl_0_setfl_async=0
+fcntl_0_getfl_after_async=0x8000
+fcntl_0_setfl_direct=-22
+fcntl_0_setfl_append=0
+fcntl_0_getfl_after_app=0x8c00
+fcntl_r_getfl=0x0
+fcntl_w_getfl=0x1
+fcntl_w_setfl_append=0
+fcntl_w_getfl_after=0x401
+fcntl_r_setfd_ffff=0
+fcntl_r_getfd_after=1
+fcntl_r_setfd_0=0
+fdupfd_m1=-22
+fdupfd_1024=-22
+fdupfd_closed_1024=-9
+fdupfd_high_50=50
+dup2_10=10
+prlim_nofile_5=0
+dup2_10_10_above=10
+dup2_10_5_eq=-9
+fdupfd_10_from_10=-22
+fdupfd_10_from_4=-24
+poll_6_above_lim5=-22
+pipe2_emfile_badptr=-24
+pipesize_0=-9
+setpipesize_0_m1=-9
+pipesize_r=65536
+pipesize_w=65536
+setpipesize 0x0 r=4096
+setpipesize 0x1 r=4096
+setpipesize 0xfff r=4096
+setpipesize 0x1000 r=4096
+setpipesize 0x1001 r=8192
+setpipesize 0x2000 r=8192
+setpipesize 0x10000 r=65536
+setpipesize 0x100000 r=1048576
+setpipesize 0x80000000 r=-1
+setpipesize 0x80000001 r=-22
+setpipesize 0xffffffffffffffff r=-22
+setpipesize 0x100002000 r=8192
+setpipesize_shrink_100b=4096
+setpipesize_shrink_4097b=-16
+dup2_m1_m1=-9
+dup2_0_m1=-9
+dup2_0_1024=-9
+dup2_99_99=-9
+dup2_5_5_keeps_cloexec=5
+dup2_5_5_fd=1
+dup2_5_6_clears_cloexec=6
+dup2_5_6_fd=0
+dup3_0_5_clears_cloexec=5
+dup3_5_fd_after_clear=0
+dup3_0_5_sets_cloexec=5
+dup3_5_fd_after_set=1
+dup3_m1_m1_0=-22
+dup3_m1_m2_0=-9
+dup3_0_0_0=-22
+dup3_0_0_1=-22
+dup3_0_1024_0=-9
+cr_inv_range=-22
+cr_inv_flag=-22
+cr_inv_both=-22
+cr_high_cloexec=0
+cr_unshare_cloexec=0
+poll_null_ret=1
+poll_null_rev=0x5
+poll_r_empty_ret=0
+poll_r_empty_rev=0x0
+poll_r_data_ret=1
+poll_r_data_rev=0x1
+poll_r_data_hup_ret=1
+poll_r_data_hup_rev=0x10
+poll_r_data_hup_in_ret=1
+poll_r_data_hup_in_rev=0x11
+poll_r_hup_empty_ret=1
+poll_r_hup_empty_rev=0x10
+poll_w_broken_empty_ret=1
+poll_w_broken_empty_rev=0xc
+poll_w_broken_full_ret=1
+poll_w_broken_full_rev=0x8
+poll_neg_inv_ret=1
+poll_neg1_rev=0x0
+poll_neg5_rev=0x0
+poll_99_rev=0x20
+poll_0_badptr=-14
+poll_1025_badptr=-22
+poll_0_t0=0
+ppoll_t_neg=-22
+ppoll_t_ns=-22
+ppoll_nullmask_len7=0
+ppoll_badmask_len7=-22
+ppoll_badmask_len8=-14
+ppoll_1025_badfds_badt=-14
+ppoll_1025_badfds_t0=-22
+ppoll_ro_tmo=1
+wr_broken_0_buf=0
+wr_broken_0_null=0
+wr_broken_0_kern=-14
+wr_broken_1_null=-32
+wr_broken_1_init=-32
+wrv_broken_0_len=0
+wrv_broken_0_cnt=0
+wrv_broken_null1=-32
+sigpipe_dfl_ok=1
+sigpipe_dfl_st=0xd
+sigpipe_blk_ret=-32
+sigpipe_blk_pend=0x1000
+sigpipe_nb_ret=-32
+sigpipe_ign_ret=-32
+partial_wr_sigpipe_gt0=1
+partial_wr_sigpipe_pend=0x1000
+partial_wr_reap=MATCH:st=0x0
+wr_nonempty_4097_hole=1
+wr_nonempty_4097_in_pipe=101
+wr_nonempty_nb_5000=904
+wr_nonempty_nb_5000_in_pipe=1004
+rd_empty_nb_null_10=-11
+rd_empty_nb_kern_10=-14
+rd_empty_nb_0_null=0
+rd_empty_nb_0_kern=-14
+rd_stdin_null_10=0
+rd_stdin_kern_10=-14
+rd_nonempty_hole_4096=4096
+rd_left_after_4096=100
+rd_nonempty_hole_100=-14
+rd_left_after_hole_100=200
+wr_empty_hole_100=-14
+wr_empty_hole_4096=904
+rd_after_wr_4096=904
+rd_blk_unmapped_eof=0
+rd_blk_unmapped_eof_reap=MATCH:st=0x0
+wrv_bad_fd_bad_cnt=-9
+wrv_1025_bad_list=-22
+wrv_0_bad_list=0
+wrv_neg_and_badbase=-22
+wrv_0len_kern=-14
+rdv_neg_len=-22
+rdv_0_bad_list=0
+grow_wakes_setpipesize=8192
+grow_wakes_writer_ret=4096
+grow_wakes_reap=MATCH:st=0x0
+rdv_second_unmapped=4096
+rdv_left_after=4
+=== exec_limits_prctl ===
+ex_null_path=-14
+ex_empty_path=-2
+ex_noent_badargv=-2
+ex_path_4095=-2
+ex_path_4096=-36
+exec_empty_arg_argc=1
+ex_null_argv_envp_ok=1
+ex_null_argv_envp_st=0x800
+ex_bad_argstr=-14
+ex_str_131072=-7
+ex_slim 0x0 set=0 er=-7
+ex_slim 0x1000 set=0 er=-7
+ex_slim 0x2000 set=0 er=-7
+ex_slim 0x20000 set=0ex_slim 0xffffffffffffffff set=0prl_badnew_badpid=-14
+prl_badpid_badres=-3
+prl_badres=-22
+prl_soft_gt_hard_and_raise=-22
+prl_soft_gt_hard=-22
+prl_raise_hard=-1
+prl_neg_pid=-3
+prl_new_good_old_bad=-14
+prl_get_after=0
+prl_soft_after=500
+prl_hard_after=5000
+prl_nproc_0=0
+prl_nproc_0_fork_ok=0
+prl_nproc_0_fork_st=0xdeadbe6f
+prl_memlock_0=0
+mmap_locked_0=-1
+prl_data_0=0
+mmap_under_data_0_ok=1
+mmap_under_data_hard_4096=-12
+prl_cpu_big=0
+prl_zombie_set=0
+prl_zombie_old_soft=1024
+prl_zombie_new_soft=123
+prl_zombie_reap=MATCH:st=0x0
+prctl_get_dump=1
+prctl_set_dump_2=-22
+prctl_set_dump_high1=-22
+prctl_set_name=0
+prctl_999=-22
+srl_bad_len=-22
+srl_ok=0
+grl_self=0
+grl_self_head=0x1234
+grl_self_len=24
+grl_m1=-3
+grl_99999=-3
+grl_bad_head=-14
+grl_len_written_on_bad_head=24
+srl_p=0
+prctl_p_dump0=0
+grl_child_self=0
+grl_child_self_head=0x0
+prctl_child_dump=0
+grl_other_dump0=0
+grl_zombie_dump0=-1
+grl_c_reap=MATCH:st=0x0
+exec_dumpable=1
+exec_robust_head=0x0
+grl_zombie_dump1=0
+grl_zombie_dump1_head=0x0
+grl_z_reap=MATCH:st=0x0
+ap_bad_code_bad_addr=-22
+ap_set_fs_bad=-1
+ap_get_fs_bad=-14
+ap_set_fs=0
+ap_set_gs=0
+ap_get_fs=0
+ap_fs_val=0x1234000
+ap_get_gs=0
+ap_gs_val=0x5678000
+ap_child_fs=0x1234000
+ap_child_gs=0x5678000
+exec_fs=0x0
+exec_gs=0x0
+grnd fl=0 r=4
+grnd fl=1 r=4
+grnd fl=2 r=4
+grnd fl=3 r=4
+grnd fl=4 r=4
+grnd fl=5 r=4
+grnd fl=6 r=-22
+grnd fl=7 r=-22
+grnd_high_0=0
+grnd_0_kern=-14
+grnd_len_msb=-14
+grnd_hole_4196=4196
+umask_old=0x12
+umask_now=0x1ff
