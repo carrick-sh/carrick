@@ -14,7 +14,7 @@
 //! };
 //! let running = machine.run(LaunchSpec {
 //!     stdout: Stdio::Captured { most: 1 << 20 },
-//!     ..hello.into()
+//!     ..hello.launch()?
 //! })?;
 //! println!("{:?}", running.wait_with_output()?);
 //! # Ok(())
