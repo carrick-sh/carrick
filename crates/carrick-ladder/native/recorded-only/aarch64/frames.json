@@ -1,0 +1,33 @@
+{
+  "program": "frames",
+  "arch": "aarch64",
+  "program_sha256": "6d2644062418e6b00d581611ad2ad4bef7f38dfdceb2b69e9e43aeda33578400",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1275,
+  "stdout_sha256": "106ac528297ed24ce51b5d44f29668f2b777b4fc960d37b5a14b66014204bd14",
+  "stdout": "AT_MINSIGSTKSZ\n  present 1\n  multiple of 16 1\n  at least 4704 1\n  at most 65536 1\nhandler entry layout and registers\n  x0 is SIGUSR1 1\n  sp mod 16 0\n  x30 is restorer 1\n  siginfo - sp 0\n  ucontext - sp 128\n  x29 - sp 4688\n  frame[0] is pre_x29 1\n  frame[1] is pre_x30 1\n  frame[1] is pre_pc 0\n  ucontext flags 0\n  ucontext link is 0 1\n  ucontext fault is 0 1\n  ucontext mask is SIGUSR2 1\n  fpsimd present 1\n  fpsimd offset in ucontext 464\n  fpsimd +8 is pre_fpsr 1\n  fpsimd +12 is pre_fpcr 1\n  fpsimd saved words wrong 0\nhandler entry flags and vector state\n  entry nzcv >> 28 10\n  entry fpcr 12582912\n  entry fpsr 31\n  entry nonzero vreg words 64\n  entry vreg words equal to pre 64\n  tpidr kept in handler 1\nrestored state after rt_sigreturn\n  tgkill answer 0\n  ucontext pc matches 1\n  ucontext sp matches 1\n  ucontext pstate >> 28 10\n  general registers wrong 0\n  nzcv restored 1\n  tpidr kept after return 1\n  fpcr restored 1\n  fpsr restored 1\n  vreg words wrong 0\nhandler edits ucontext\n  x19 edited 1\n  v3 edited 1\n  fpsr edited 1\n  fpcr edited 1\n  mask edited to SIGCONT 1\nnested handlers\n  in outer before inner\n  in inner\n  in outer after inner\n  blocked after nested 0\nSA_RESETHAND and SA_NODEFER\n  reset to default 1\n  SIGUSR1 not blocked 1\n  blocked after return 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9584e298f08cc1d9855788459eb069c10198597eec198d04a2b21719ac93e9dc",
+    "noticed": [
+      64,
+      129,
+      131,
+      134,
+      135,
+      172,
+      178
+    ],
+    "unnoticed": []
+  }
+}

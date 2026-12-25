@@ -191,8 +191,8 @@ fn frame_build_failures() {
         },
     );
 
-    a_child(b"  overflowing altstack while already on it", || {
-        // Four writable pages; altstack is the upper two pages so memory below alt.at is mapped RW.
+    a_child(b"  overflowing altstack into unmapped page below", || {
+        // Four pages; unmap the lower two so only the altstack itself is mapped.
         const PRIVATE_ANONYMOUS: u64 = 0x22;
         let base = must(call(
             MMAP,
@@ -205,6 +205,7 @@ fn frame_build_failures() {
                 0,
             ],
         ));
+        must(call(MUNMAP, [base, 2 * PAGE as u64]));
         static ALT_BASE: AtomicU64 = AtomicU64::new(0);
         ALT_BASE.store(base + 2 * PAGE as u64, Ordering::SeqCst);
         let alt = Stack {
@@ -472,6 +473,42 @@ mod arch {
 
         legacy_fallback(b"broken magic1 falls back to legacy fxsave", false);
         legacy_fallback(b"broken magic2 falls back to legacy fxsave", true);
+
+        a_child(b"overflowing altstack into writable memory below", || {
+            // Four writable pages; altstack is the upper two pages so memory below alt.at is mapped RW.
+            // x86-64 Linux rejects overflowing the altstack bounds even when pages below ss_sp are writable.
+            const PRIVATE_ANONYMOUS: u64 = 0x22;
+            let base = must(call(
+                MMAP,
+                [
+                    0,
+                    4 * PAGE as u64,
+                    READ | WRITE,
+                    PRIVATE_ANONYMOUS,
+                    u64::MAX,
+                    0,
+                ],
+            ));
+            static ALT_BASE: AtomicU64 = AtomicU64::new(0);
+            ALT_BASE.store(base + 2 * PAGE as u64, Ordering::SeqCst);
+            let alt = Stack {
+                at: base + 2 * PAGE as u64,
+                flags: 0,
+                gap: 0,
+                size: 2 * PAGE as u64,
+            };
+            alt.set();
+            extern "C" fn noop(_: i32, _: &Info, _: &mut Context) {}
+            extern "C" fn trigger_overflow(_: i32, _: &Info, _: &mut Context) {
+                let low = ALT_BASE.load(Ordering::SeqCst) + 256;
+                with_a_stack_at(low, TGKILL, me(SIGUSR2));
+                title(b"      should not have fit");
+                exit(9)
+            }
+            hears(SIGUSR2, noop, SA_ONSTACK, 0);
+            hears(SIGUSR1, trigger_overflow, SA_ONSTACK, 0);
+            send(SIGUSR1);
+        });
 
         a_child(b"handler without SA_RESTORER", || {
             let mut action = Action::heard(0);

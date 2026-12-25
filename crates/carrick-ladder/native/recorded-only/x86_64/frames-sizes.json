@@ -1,0 +1,35 @@
+{
+  "program": "frames",
+  "arch": "x86_64",
+  "program_sha256": "b344ebec71392dacd691ef5c2e3e8ad2b7ebbc4509b988c723bcfe9df744543f",
+  "args": [
+    "sizes"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 285,
+  "stdout_sha256": "7c0ef299f0128e42d8c4171233566855ca17230a9233c92ab69927161e42af94",
+  "stdout": "x86_64 frame sizes\n  AT_MINSIGSTKSZ found 1\n  AT_MINSIGSTKSZ 3376\n  pre_sp - entry_sp 3080\n  ucontext - entry_sp 8\n  siginfo - entry_sp 312\n  fpstate - entry_sp 456\n  pre_sp - fpstate 2624\n  magic1 1179670611\n  extended_size 2436\n  xfeatures 231\n  xstate_size 2432\n  magic2 1179670597\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a6e6958f602dae5ab105f49d8eaae552c355d8979afc5d926da96aff953b7fed",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}
