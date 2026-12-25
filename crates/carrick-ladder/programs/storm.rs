@@ -13,6 +13,10 @@
 //!
 //! Process 1 kills each victim only when it needs its place for the next one. So it never waits for one to begin.
 //!
+//! **A kill falls into a `fork`, and not by luck.** Whoever leaves an orphan waits at a gate of its own, just before its `fork`. When
+//! process 1 has somebody to kill, it opens one of these gates, sleeps until that child says that it forks now, and kills. Children
+//! that still wait when no kill comes go on like that too. If nobody is going to be killed, there are no gates.
+//!
 //! Process 1 collects every end. It knows which child it was by the number that `fork` gave it, and each child ends with a code that
 //! follows from its own number. If the two don't belong together it says so, and ends with 1.
 //!
@@ -207,8 +211,7 @@ const AGAIN: u64 = 10;
 fn sleep() -> ! {
     // Nobody writes here, not even this process, which has the writing end too.
     let never = pipe();
-    let byte = 0u8;
-    call::<READ>(&[never[0], &raw const byte as u64, 1]);
+    read_byte(never[0]);
     exit(1)
 }
 /// A number of up to four digits, as an argument.
@@ -237,16 +240,55 @@ fn again(times: u64) -> ! {
     }
 }
 
-fn child(kind: Kind, number: u64, lines: u64) -> ! {
+/// Two pipes between process 1 and a child that waits just before its `fork`, and the ends of them that one of the two has.
+#[derive(Clone, Copy)]
+struct Gate {
+    /// A byte in this pipe lets the child go on.
+    opens: u64,
+    /// A byte in this one says that it forks now. If it has ended before that, the pipe ends.
+    forks: u64,
+}
+impl Gate {
+    /// Process 1's ends, and the child's.
+    fn both() -> [Gate; 2] {
+        let (opens, forks) = (pipe(), pipe());
+        [(1, 0), (0, 1)].map(|(its_opens, its_forks)| Gate {
+            opens: opens[its_opens],
+            forks: forks[its_forks],
+        })
+    }
+    fn close(self) {
+        close(self.opens);
+        close(self.forks)
+    }
+    /// The child sleeps until it may go on, and says so.
+    fn pass(self) {
+        if read_byte(self.opens) != 1 || write_byte(self.forks) != 1 {
+            exit(1)
+        }
+    }
+}
+fn read_byte(from: u64) -> i64 {
+    let mut byte = 0u8;
+    call::<READ>(&[from, &raw mut byte as u64, 1])
+}
+fn write_byte(to: u64) -> i64 {
+    let byte = 0u8;
+    call::<WRITE>(&[to, &raw const byte as u64, 1])
+}
+
+fn child(kind: Kind, number: u64, lines: u64, gate: Option<Gate>) -> ! {
     match kind {
         Exits => send(lines, b"I'm a child   ", number),
         LeavesAnOrphan => {
             let parent = pipe();
+            if let Some(gate) = gate {
+                gate.pass()
+            }
             if fork() == 0 {
                 // Its parent never writes, so this returns once that has ended.
                 close(parent[1]);
-                let byte = 0u8;
-                if call::<READ>(&[parent[0], &raw const byte as u64, 1]) != 0 {
+                if read_byte(parent[0]) != 0 {
                     exit(1)
                 }
                 send(lines, b"I'm left over ", number);
@@ -277,6 +319,8 @@ struct Own {
     pid: u64,
     kind: Kind,
     number: u64,
+    /// It waits there, or it will soon.
+    gate: Option<Gate>,
 }
 /// One that process 1 is going to kill.
 struct Victim {
@@ -284,6 +328,10 @@ struct Victim {
     number: u64,
     /// A pipe of its own. So if it ends before it has said that it's there, process 1 hears that.
     says: u64,
+}
+fn too_early(pid: u64) -> ! {
+    say(b"it ended too early: ", pid as i64);
+    exit(1)
 }
 /// What process 1 has seen.
 #[derive(Default)]
@@ -330,14 +378,31 @@ impl Seen {
         self.numbers += number;
         Some(number)
     }
-    /// It has said that it's there, or it says so now. Whatever it does then, it ends.
+    /// It has said that it's there, or it says so now. Whatever it does then, it ends. If somebody waits just before its `fork`, that
+    /// one forks now.
     fn strikes(&mut self, victim: Victim) {
         if self.line(victim.says) != Some(victim.number) {
-            say(b"it ended too early: ", victim.pid as i64);
-            exit(1)
+            too_early(victim.pid)
         }
         close(victim.says);
+        let gate = self.somebody_forks();
         must(call::<KILL>(&[victim.pid, SIGKILL]));
+        // Not before the kill, or that comes later.
+        if let Some(gate) = gate {
+            gate.close()
+        }
+    }
+    /// Opens a gate, and returns when the child there is about to fork. `None` if nobody waits at one.
+    fn somebody_forks(&mut self) -> Option<Gate> {
+        let mut all = self.own.iter_mut().flatten();
+        let (pid, gate) = all.find_map(|own| Some((own.pid, own.gate.take()?)))?;
+        if write_byte(gate.opens) != 1 {
+            exit(1)
+        }
+        if read_byte(gate.forks) != 1 {
+            too_early(pid)
+        }
+        Some(gate)
     }
     /// `None` if there are as many as there may be.
     fn room(&mut self) -> Option<&mut Option<Own>> {
@@ -376,6 +441,7 @@ impl Seen {
 
 fn storm(kinds: &[Kind]) -> ! {
     let mut seen = Seen::default();
+    let kills = kinds.iter().any(|kind| kind.is_a_victim());
     let kinds = kinds.iter().flat_map(|kind| [kind; 2]).cycle();
     let mut children = (0..CHILDREN).zip(kinds).peekable();
     while children.peek().is_some() {
@@ -390,15 +456,29 @@ fn storm(kinds: &[Kind]) -> ! {
                 }
             }
             while seen.room().is_none() {
+                // Or all of them could be waiting at their gates.
+                if let Some(gate) = seen.somebody_forks() {
+                    gate.close()
+                }
                 must(seen.end());
             }
             let its = if kind.is_a_victim() { pipe() } else { lines };
+            let gate = (kills && kind == LeavesAnOrphan).then(Gate::both);
             let pid = fork();
             if pid == 0 {
-                child(kind, number, its[1])
+                child(kind, number, its[1], gate.map(|[_, its]| its))
             }
+            let gate = gate.map(|[ours, its]| {
+                its.close();
+                ours
+            });
             if let Some(room) = seen.room() {
-                *room = Some(Own { pid, kind, number })
+                *room = Some(Own {
+                    pid,
+                    kind,
+                    number,
+                    gate,
+                })
             }
             if kind.is_a_victim() {
                 close(its[1]);
@@ -408,6 +488,9 @@ fn storm(kinds: &[Kind]) -> ! {
         }
         for victim in victims.into_iter().flatten() {
             seen.strikes(victim)
+        }
+        while let Some(gate) = seen.somebody_forks() {
+            gate.close()
         }
         close(lines[1]);
         while seen.end() > 0 {}
