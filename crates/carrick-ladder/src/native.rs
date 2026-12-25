@@ -960,10 +960,10 @@ impl Linux {
         record: &NativeRecord,
     ) -> Result<Refused, RecordError> {
         let without = |call: u32| {
-            if case.input.is_nothing() {
+            if !matches!(case.input, Input::Counted(_)) {
                 return self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
             }
-            // Only whoever listens can bring its input: without it the program would always say something else.
+            // Only whoever listens can bring these bytes: without them the program would always say something else.
             let (run, heard) = self.run_but(case, Some(call), REFUSED_TIMEOUT)?;
             if heard.late {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -1053,10 +1053,10 @@ impl Linux {
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
         // `start` puts the null device where the input is. Without it Docker adds strings of its own to the environment, so no
-        // program with an input may ask for that.
+        // program with counted bytes may ask for that. Letters come through number 3, which `keeps_input` has opened.
         let front: &[&str] = match case.input {
-            Input::Nothing => &[START.name],
-            Input::Counted(_) | Input::Letters => &[],
+            Input::Nothing | Input::Letters => &[START.name],
+            Input::Counted(_) => &[],
         };
         self.run_by(front, case, most)
     }
@@ -1081,8 +1081,13 @@ impl Linux {
         let name = container(case);
         // If it has ended by itself, there is nothing to end.
         let end = || _ = docker(Command::new("docker").args(["kill", &name]));
-        // `refuses` puts the null device where Docker would have the input, so it's whoever listens that brings it.
+        // `refuses` puts the null device where Docker would have the input, so it's whoever listens that brings it. Only letters
+        // come through Docker all the same, as number 3.
         let input = case.input.bytes().map(through_a_pipe).transpose()?;
+        let through_docker = match case.input {
+            Input::Letters => Input::Letters,
+            Input::Nothing | Input::Counted(_) => Input::Nothing,
+        };
         let (run, heard) = listen::while_it_runs(most, without, input, end, |socket| {
             let socket = format!(
                 "type=bind,source={},target={}",
@@ -1091,7 +1096,7 @@ impl Linux {
             );
             let more = ["--mount", &socket];
             let first = [REFUSES.name, "calls"];
-            self.run_in(&name, &more, &first, case, Input::Nothing, RUN_TIMEOUT)
+            self.run_in(&name, &more, &first, case, through_docker, RUN_TIMEOUT)
         })?;
         // When the time is over, it is `end` that kills it.
         let run = if heard.late {
@@ -1410,15 +1415,23 @@ fn processes() -> io::Result<Vec<Process>> {
 }
 
 /// What a program says, and somebody who answers it. The letters are `abc…zabc…`, from one answer to the next.
-struct Conversation {
-    says: process::ChildStdout,
+pub struct Conversation<R, W> {
+    says: R,
     /// Nothing once it's closed.
-    hears: Option<process::ChildStdin>,
+    hears: Option<W>,
     /// The line that isn't at its end yet.
     line: Vec<u8>,
     given: usize,
 }
-impl Conversation {
+impl<R, W: Write> Conversation<R, W> {
+    pub fn new(says: R, hears: W) -> Conversation<R, W> {
+        Conversation {
+            says,
+            hears: Some(hears),
+            line: Vec::new(),
+            given: 0,
+        }
+    }
     fn give(&mut self, count: usize) {
         let letters = (b'a'..=b'z').cycle().skip(self.given % 26).take(count);
         self.given += count;
@@ -1439,7 +1452,7 @@ impl Conversation {
         }
     }
 }
-impl io::Read for Conversation {
+impl<R: io::Read, W: Write> io::Read for Conversation<R, W> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let len = self.says.read(buf)?;
         for &byte in &buf[..len] {
@@ -1500,15 +1513,9 @@ fn watch(mut command: Command, input: Input, most: Duration) -> io::Result<RunDi
     let tx_out = tx.clone();
     let hears = child.stdin.take();
     thread::spawn(move || {
-        let talk = Conversation {
-            says: stdout,
-            hears,
-            line: Vec::new(),
-            given: 0,
-        };
-        let read = match input {
-            Input::Nothing | Input::Counted(_) => hash_stream(talk.says),
-            Input::Letters => hash_stream(talk),
+        let read = match hears {
+            Some(hears) => hash_stream(Conversation::new(stdout, hears)),
+            None => hash_stream(stdout),
         };
         let _ = tx_out.send(Done::Stdout(read));
     });

@@ -83,6 +83,7 @@ pub const RUN_ALREADY: &[&str] = &[
     "execvenonutf8",
     "forkserial",
     "forkserial-dirty",
+    "hears_letters",
     "mapfixed",
     "mapfixedfork",
     "mapflags",

@@ -5,10 +5,10 @@
 
 use crate::{
     early::{self, Early},
-    programs::{Case, TargetArch, named},
+    programs::{Case, Input, TargetArch, named},
     yardstick::{self, Entry},
 };
-use carrick::LaunchSpec;
+use carrick::{LaunchSpec, Stdin};
 use carrick_linux::{
     About, Container, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
@@ -67,10 +67,17 @@ impl ForCarrick {
     /// The case as process 1 of a container, as Docker starts it.
     pub fn launch(&self, case: &Case) -> LaunchSpec {
         let env = case.env.iter().map(|one| CString::new(*one));
-        crate::run::with_output(LaunchSpec::from(Container {
+        let container = Container {
             env: env.collect::<Result<_, _>>().expect("no zeros"),
             ..Container::new(self.image.clone()).command(case.started_in(self.ours))
-        }))
+        };
+        crate::run::with_output(LaunchSpec {
+            stdin: match case.input {
+                Input::Letters => Stdin::Piped,
+                input => input.bytes().map_or(Stdin::Null, Stdin::Bytes),
+            },
+            ..container.into()
+        })
     }
 }
 

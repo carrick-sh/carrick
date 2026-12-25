@@ -8,17 +8,18 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Machine, Output, System};
+use carrick::{Counts, Machine, Output, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     early::{Early, Image, RUN_ALREADY, SLICES},
-    native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of},
+    native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
     programs::{Case, Input, TargetArch},
     run::status,
 };
 use carrick_wire::Count;
 use std::{
+    io::Read,
     sync::{LazyLock, mpsc::channel},
     thread,
     time::Duration,
@@ -40,15 +41,31 @@ fn alone_in_a_machine(
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
     let machine = machine.start(HANGS).expect("a machine");
-    let running = machine.run(image.launch(case));
-    let running = running.map_err(|why| format!("it doesn't start: {why:?}"))?;
+    let mut launch = image.launch(case);
+    if case.input == Input::Letters {
+        launch.stdout = Stdio::Piped;
+    }
+    let running = machine.run(launch);
+    let mut running = running.map_err(|why| format!("it doesn't start: {why:?}"))?;
+    // It hears what somebody says who reads what it says itself.
+    let talk = running.take_stdin().map(|hears| {
+        let says = running.take_stdout().expect("a pipe too");
+        let mut talk = Conversation::new(says, hears);
+        thread::spawn(move || {
+            let mut said = Vec::new();
+            talk.read_to_end(&mut said).map(|_| said)
+        })
+    });
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
     let Ok(output) = ended.recv_timeout(HANGS) else {
         return Err(format!("it hasn't ended\n{}", machine.give_up()));
     };
     waits.join().expect("it has told us").expect("we listen");
-    let output = output.expect("it runs");
+    let mut output = output.expect("it runs");
+    if let Some(talk) = talk {
+        output.stdout.bytes = talk.join().expect("it listens").expect("a pipe");
+    }
     let counts = machine.shutdown_counted(Duration::ZERO);
     Ok((output, counts.expect("every CPU halts")))
 }
@@ -85,7 +102,7 @@ fn looks_at(
         (Err(_), _) => Ok(()),
     }
 }
-/// The cases of slice 3 in these images, but for those that wait for a later slice, and for those that want something to read.
+/// The cases of slice 3 in these images, but for those that wait for a later slice.
 fn all_in(which: impl Fn(Image) -> bool + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
@@ -98,8 +115,7 @@ fn all_in(which: impl Fn(Image) -> bool + Send + 'static) {
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
             for case in early.cases(arch) {
                 let waits = early.later.iter().any(|later| later.case == case.name);
-                // Standard input is 3.10's. Whoever brings it gives these cases their letters here.
-                if waits || case.input == Input::Letters {
+                if waits {
                     continue;
                 }
                 let linux = early_record_of(case, arch, &now).expect("its record");
