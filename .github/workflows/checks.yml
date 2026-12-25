@@ -132,6 +132,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-sync --all-targets
+      - run: cargo test --locked -p carrick-sync --doc
+        env:
+          RUSTC_BOOTSTRAP: 1
 
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
