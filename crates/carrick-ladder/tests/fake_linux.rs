@@ -1792,6 +1792,8 @@ fn a_signal_ends_a_long_fork() {
     all.ends();
     let forks = all.here();
     Much::Files.comes(&mut all);
+    // If the host's last answer interrupted it, it would hear of the signal there, and not in its fork.
+    alone_with_its_cpu(&mut all);
     all.forks(first, 3);
     all.forks(second, 4);
     all.ends();
@@ -1801,8 +1803,12 @@ fn a_signal_ends_a_long_fork() {
     all.ends();
     alone("a_signal_ends_a_long_fork", || {
         let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        host.hold(FIRST);
         host.hold(SECOND);
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held(), [], "it went on to the end");
         assert!(slow.news.contains(&(1, EXITED)), "{:?}", slow.news);
