@@ -168,10 +168,10 @@ impl ControlNumber {
 /// How a program is going to read a file: posix_fadvise(2). We take it, and it changes nothing, so nobody can ask what it was.
 /// Any other number is EINVAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Advice(());
-impl OnlyHere for Advice {}
-impl FromArg for Advice {
-    fn from_arg(raw: u64) -> Option<Advice> {
-        (low_half(raw) < 6 || wrong!(AnyAdviceIsGood)).then_some(Advice(()))
+pub struct FileAdvice(());
+impl OnlyHere for FileAdvice {}
+impl FromArg for FileAdvice {
+    fn from_arg(raw: u64) -> Option<FileAdvice> {
+        (low_half(raw) < 6 || wrong!(AnyAdviceIsGood)).then_some(FileAdvice(()))
     }
 }
