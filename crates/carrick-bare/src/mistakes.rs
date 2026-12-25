@@ -8,6 +8,10 @@ carrick_wire::mistakes! {
     AnInstructionLeaves => ["carrick-bare every_instruction_ends_in_the_kernel" says "broken(the guest"];
     /// A program's call reaches the host's bell. The host answers it, and the guest goes on as if nothing had happened.
     AProgramRings => ["carrick-bare every_instruction_ends_in_the_kernel" says "a program rang the host's bell"];
+    /// A reader ends its copies and begins the next while somebody asks about it. What it gets then counts for the old ones, so
+    /// nobody waits until it has noticed that its pages have gone (#4979).
+    AnOldNumberWillDo => ["carrick-bare flush_waits_for_readers"
+        says "a reader has gone on, and its old copies count"];
     /// Our own arm64 CPU has no longer than a real one before a test counts as hanging.
     OurOwnCpuIsAsFast => ["carrick-bare host::tests::only_our_own_arm64_cpu_has_longer" says "how much longer"];
     /// A test that never ends doesn't say how far it got.
