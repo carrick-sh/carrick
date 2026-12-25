@@ -893,7 +893,7 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
-*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
+*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.) *Where they run:* each needs an image to start from, and so 3.6. They come with Debian's programs, right after 3.6. There `tests/slice3.rs` runs each of them beside its record.
 
 ---
 
@@ -1149,14 +1149,15 @@ impl Room {
 
 *Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs`, `users.rs` and `machine.rs` (all new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
 
-**glibc's `fork` comes first,** as a pull request of its own that lands before 3.1. It can begin as soon as #4775 has landed. glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
+**glibc's `fork` comes first,** as a pull request of its own that lands before 3.1 (#4910). glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
 
 - **`CLONE_CHILD_SETTID`:** the child has its own number at that place in *its* memory before its program goes on. The parent's memory doesn't change. A bad place is no error: the child is there, and nobody hears of it. `PlaceInTheChild` in `args.rs` is made for this, and has nobody who writes there yet *(code)*.
-- **How.** The parent puts the place into the child's `start::OfThread`. In the hold in which the family's `commit` makes the child known, it posts the child an alert of its own, `BEGINS`, beside 2.7's `SIGNAL`. A thread looks at its alerts before its program's first instruction (`may_go_on` in `thread.rs`), and `LinuxThread::attention` then takes the place out and writes there. So the child does it itself, on its own page, with its own copy at the first write. The core needs nothing new. `ThreadRole::begins` won't do, because only the first thread of a launch gets it *(code: `role.rs`)*.
+- **How.** The parent puts the place into the child's `process::OfThread`. In the hold in which the family's `commit` makes the child known, it posts the child an alert of its own, `BEGINS`, beside 2.7's `SIGNAL`. A thread looks at its alerts before its program's first instruction (`may_go_on` in `thread.rs`), and `LinuxThread::attention` then takes the place out and writes there. So the child does it itself, on its own page, with its own copy at the first write. The core needs nothing new. `ThreadRole::begins` won't do, because only the first thread of a launch gets it *(code: `role.rs`)*.
 - **`CLONE_CHILD_CLEARTID`:** when the thread ends, the word becomes 0, but only if somebody else has the same memory (set_tid_address(2)). Nobody has that before slice 4. So it's accepted, and nothing is kept, as `set_tid_address` does today *(code: `start.rs`)*.
+- **`CLONE_PARENT_SETTID`:** the same number in the parent's memory, once the copy is made and before the child can run. So a child in the same memory (3.4, `vfork`) finds it at its first look. Real Linux had it there 5,000 times of 5,000, and clone(2) only promises it before the call is back. glibc's `fork` doesn't ask for it, but its yardstick does. A bad place is no error here either.
 - Every other flag stays unwritten. That includes what `posix_spawn` and `vfork` use, which slice 4 brings.
 
-*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; a child that is killed before it writes. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceStopsTheFork`. The row of `clone` in `docs/linux.md` changes.
+*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; `a_child_is_killed_before_it_knows_its_number`; `a_parent_has_the_number_before_there_is_a_child`. What is left in memory that both have is a case of its own, `forks_like_glibc-shared`, and waits for 3.4. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceEndsTheChild`, `ABadPlaceRefusesTheFork`, `TheParentHearsNoNumber`, `TheParentHearsTooLate`. The row of `clone` in `docs/linux.md` changes.
 
 **Then the small calls:**
 

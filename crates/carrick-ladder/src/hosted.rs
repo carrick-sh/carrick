@@ -628,8 +628,16 @@ impl Slow {
     }
     /// The only one that is out, once the kernel has nothing else to do. Without an answer.
     pub fn keep_the_recv(&mut self, host: &mut Host) -> Asked {
-        let mut all = self.keep(host, |_, request| matches!(request, Request::Recv { .. }));
-        assert_eq!(all.len(), 1, "how often it asks for bytes");
+        let asks = |request: &Request| matches!(request, Request::Recv { .. });
+        // If the program has ended meanwhile, that is no reason to answer it here.
+        let mut all = self.keep(host, |_, request| {
+            asks(request) || matches!(request, Request::Close { .. })
+        });
+        let requests: Vec<_> = all.iter().map(|asked| &asked.request).collect();
+        assert!(
+            matches!(requests[..], [only] if asks(only)),
+            "how often it asks for bytes: {requests:?}"
+        );
         all.remove(0)
     }
     pub fn take(&mut self, host: &mut Host, asked: Asked) {

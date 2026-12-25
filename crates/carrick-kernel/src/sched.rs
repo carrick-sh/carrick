@@ -21,7 +21,7 @@ use carrick_wire::{
 };
 use core::{
     cell::{Cell, UnsafeCell},
-    hint::spin_loop,
+    hint::{black_box, spin_loop},
     marker::PhantomData,
     mem::ManuallyDrop,
     ptr::{self, NonNull},
@@ -307,6 +307,17 @@ unsafe impl<A: Arch> Platform for Real<A> {
         let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
         // SAFETY: it's the running thread's, which may sleep now.
         unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }
+    }
+    #[cfg(carrick_planted)]
+    fn stays_until_killed<H: MaySleep>(at: &mut At<'_, H>) -> bool {
+        let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
+        // SAFETY: it's the running thread's, so the thread is there until this returns.
+        let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+        let stays = thread.errand.is_late(Stumble::WaitOnce);
+        while stays && thread.word().alive().is_ok() {
+            Self::others_run(at)
+        }
+        stays
     }
 }
 
@@ -798,16 +809,53 @@ pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
 unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     // SAFETY: the caller's.
     let thread = unsafe { (*seat).thread::<A>().as_ref() };
-    // The kernel itself never uses these registers. So only a program can miss them.
-    let mut extra = None;
-    if !thread.space.load(Relaxed).is_null() {
-        A::save_extra(extra.insert(A::Extra::default()))
+    // The kernel itself never uses the other registers. So only a program can miss them.
+    if thread.space.load(Relaxed).is_null() {
+        // SAFETY: the caller's.
+        unsafe { leave::<A>(seat, left) }
+    } else if wrong!(ALeavingThreadGoesDeeper) {
+        // SAFETY: the caller's.
+        unsafe { leave_from_deeper::<A>(seat, left) }
+    } else {
+        // SAFETY: the caller's.
+        unsafe { leave_a_program::<A>(seat, left) }
     }
+}
+/// For a mistake. The thread has used more than 10 KiB of its stack when it leaves, wherever it comes from.
+///
+/// # Safety
+/// As for [`leave`].
+#[inline(never)]
+unsafe fn leave_from_deeper<A: Arch>(seat: *const Seat, left: Left) {
+    const DEEP: usize = 10 << 10;
+    let room = black_box([0u64; 32]);
+    // SAFETY: the caller's. The thread stands on this stack, so nobody takes it away.
+    let stack = unsafe { (*(*seat).stack.as_ptr()).as_ref() };
+    let lowest = stack.map_or(0, |stack| stack.lowest().addr().get());
+    let used = lowest + KernelStack::LEN - (&raw const room).addr();
+    // SAFETY: the caller's.
+    unsafe {
+        if used < DEEP {
+            leave_from_deeper::<A>(seat, left)
+        } else {
+            leave_a_program::<A>(seat, left)
+        }
+    }
+    black_box(&room);
+}
+
+/// [`leave`], and the vector state is on the thread's stack meanwhile. It's large, and a thread may leave from very deep. So
+/// it's there once only, and is written where it stays: an `Option` around it cost two more copies (STACK).
+///
+/// # Safety
+/// As for [`leave`].
+#[inline(never)]
+unsafe fn leave_a_program<A: Arch>(seat: *const Seat, left: Left) {
+    let mut extra = A::Extra::default();
+    A::save_extra(&mut extra);
     // SAFETY: the caller's.
     unsafe { leave::<A>(seat, left) }
-    if let Some(extra) = extra
-        && !wrong!(ExtraStaysBehind)
-    {
+    if !wrong!(ExtraStaysBehind) {
         A::load_extra(&extra)
     }
 }
@@ -1166,7 +1214,8 @@ impl<A: Arch> Desk<A> {
         if let Some(test) = stumbling()
             && kernel.is_empty(&mut idle.at())
         {
-            test.is_quiet()
+            let deepest = Real::<A>::memory().stacks.deepest(&mut idle.at());
+            test.is_quiet(deepest)
         }
     }
     /// Returns once the thread has left this CPU again.

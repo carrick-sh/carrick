@@ -76,6 +76,9 @@ const HANGS: Duration = Duration::from_secs(30);
 
 /// Each of these takes so long that one is enough.
 const HANGS_ON: &str = "it still ran after";
+/// So many bytes of its stack may a thread use here. The kernel stops at 12 KiB, and how deep a chain of calls goes changes with
+/// everything that somebody adds to it. An interrupt at the deepest place takes some more, and that is luck. So this says it first.
+const DEEP: u64 = 10 << 10;
 
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -296,6 +299,24 @@ impl Stumbles {
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
     }
+    /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
+    fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
+        self.test().begin(Stumble::WaitOnce, Spots::Late(place));
+        let running = program.runs_in(&self.machine).map_err(broken)?;
+        let since = Instant::now();
+        while !self.test().got_there() {
+            if since.elapsed() > HANGS {
+                return Err(format!("it hasn't got there after {HANGS:?}"));
+            }
+            thread::yield_now()
+        }
+        running.kill().map_err(broken)?;
+        let ran = self.ends(Ok(running), false)?;
+        match ran.end {
+            Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
+            end => Err(format!("it was killed there, and its end is {end:?}")),
+        }
+    }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
         let (tell, hear) = channel();
@@ -344,8 +365,10 @@ impl Stumbles {
         while !self.test().is_quiet_after(self.launches) {
             if since.elapsed() > CLEANS_UP {
                 let has = self.has();
+                // If the kernel has stopped the machine, this has its own words. If not, nobody needs this machine any more.
+                let why = broken(self.machine.give_up());
                 return Err(format!(
-                    "after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
+                    "{why}; after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
                 ));
             }
             thread::yield_now()
@@ -398,6 +421,15 @@ impl Stumbles {
         let ran = self.run(program, what, place)?;
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
+        let deepest = self.test().deepest();
+        if deepest == 0 {
+            return Err("the kernel hasn't said how deep its threads went".into());
+        }
+        if deepest > DEEP {
+            return Err(format!(
+                "a thread used {deepest} bytes of its stack, and nobody should use more than {DEEP}"
+            ));
+        }
         let came = match (what, place) {
             (_, Spots::At(place) | Spots::Late(place) | Spots::From(place))
                 if ran.notes.is_empty() =>
@@ -441,6 +473,9 @@ impl Stumbles {
 /// The machine is no good any more.
 fn broken(why: Error) -> String {
     if let Error::Kernel(wreck) = why {
+        if wreck.crashes.is_empty() {
+            return format!("no CPU has stopped: {}", wreck.why);
+        }
         let why = wreck.crashes.iter().map(|crash| crash.why.as_str());
         format!("the kernel gives up: {}", why.collect::<String>())
     } else {
@@ -576,7 +611,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 72] = [
+const AFTER: [(&str, &[End]); 73] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -637,6 +672,7 @@ const AFTER: [(&str, &[End]); 72] = [
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
     // They say how each child has ended, or what a call has answered, and go on.
+    ("forks_like_glibc", &[exits(0), exits(1)]),
     ("clocks", &[exits(0), exits(1)]),
     ("kill", &[exits(0), exits(1)]),
     ("futex_wake", &[exits(0), exits(1)]),
@@ -717,8 +753,9 @@ impl Ran {
             Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
                 Came::NotStarted
             }
-            Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
-            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
+            // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
+            Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Begins | Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
@@ -976,6 +1013,10 @@ struct Together {
     /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
     tried: AtomicU32,
     missed: AtomicU32,
+    /// How deep any thread went on its stack, and in the machine of which program.
+    ///
+    /// Bare: a count of bytes.
+    deepest: Mutex<(u64, String)>,
 }
 impl Together {
     /// So many runs say something.
@@ -988,6 +1029,12 @@ impl Together {
     /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
     /// it's every one (#4759).
     const ONE_IN: u32 = 4;
+    fn went(&self, deepest: u64, who: impl FnOnce() -> String) {
+        let mut most = self.deepest.lock().expect("nobody panics with it");
+        if deepest > most.0 {
+            *most = (deepest, who())
+        }
+    }
     fn has_tried(&self, came: Came) -> Result<(), String> {
         let missed = u32::from(came == Came::Missed);
         let missed = self.missed.fetch_add(missed, Relaxed) + missed;
@@ -1074,6 +1121,8 @@ impl Trial<'_> {
         }
         let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
+        let who = || format!("{} on {} CPUs", self.program.name, self.cpus);
+        self.together.went(test.test().deepest(), who);
         match came {
             Ok(came) => {
                 *self.all.entry(came).or_insert(0) += 1;
@@ -1183,6 +1232,8 @@ fn each_stumbles(what: Stumble, programs: impl FnOnce() -> Vec<Program> + Send +
         });
         let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
         println!("{missed} of {tried} runs never got to their place");
+        let (deepest, who) = &*together.deepest.lock().expect("nobody panics with it");
+        println!("the deepest stack: {deepest} bytes, in {who}");
         let wrong = wrong.concat();
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len())
     })
@@ -1360,6 +1411,46 @@ fn whatever_is_taken_has_a_place() {
 )]
 fn every_wait_may_take_a_while() {
     everywhere(Stumble::WaitOnce)
+}
+/// A program is killed in the middle of an `execve` that would work, once at each place where that could wait. One of them is right
+/// before `narrow`, when the new program is complete and nothing has changed yet. Of that one nothing stays either.
+///
+/// Its thread stays there until the kill has come, so no time decides about that. `a_kill_ends_an_exec_anywhere` tries what lies
+/// between these places, by chance.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_kill_ends_an_exec_at_each_wait() {
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "becomes");
+        let [program] = &all[..] else {
+            panic!("there is one `becomes`")
+        };
+        let mut test = Stumbles::new(2);
+        let its = test.looks_at(program, Stumble::WaitOnce, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        // Two that find no file come before the one that works, and that one has the most places.
+        let execs = its
+            .kinds
+            .iter()
+            .filter(|turns| is_an_execve(turns.kind.doing));
+        let last = execs.max_by_key(|turns| turns.first.step);
+        let Place { who, errand, .. } = last.expect("it has an `execve`").first;
+        let list = its.list.as_ref().expect("it has few places");
+        let places = list
+            .iter()
+            .filter(|place| (place.who, place.errand) == (who, errand));
+        let mut kills = 0;
+        for &place in places {
+            let done = test.kills(program, place);
+            done.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::At(place))));
+            kills += 1
+        }
+        println!("it was killed at {kills} places");
+        assert!(kills > 1, "an `execve` waits for more than its `narrow`")
+    })
 }
 /// Nobody has to think of these tests when a new program runs.
 ///

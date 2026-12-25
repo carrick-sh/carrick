@@ -191,6 +191,15 @@ carrick_wire::mistakes! {
     ALongTestRunsTwice => ["carrick-ladder every_long_test_runs_once" says "runs with its file too"];
     /// No part of a run in parts tries a mistake, and each part is green.
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
+    /// The slowest tests come in one part, and everybody waits for that one.
+    TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// A test fails with nothing planted, and everybody waits until all others have run too.
+    ABrokenTestStopsNobody => ["carrick-ladder a_test_that_is_broken_anyway_ends_the_run" says "nobody runs after it"];
+    /// CI starts fewer parts than there are, and nobody tries what the others have.
+    APartNeedntStart => ["carrick-ladder part::tests::a_job_has_all_its_parts"
+        says "one part is missing"];
+    /// CI runs the tests in parts, and a file of them is in none.
+    AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.
@@ -353,4 +362,6 @@ carrick_wire::mistakes! {
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];
+    /// A program is slow, because the machine has other work, and counts as one that hangs.
+    OnlyTheWholeTimeCounts => ["carrick-ladder run::tests::a_slow_program_gets_on" says "2 pieces are done"];
 }

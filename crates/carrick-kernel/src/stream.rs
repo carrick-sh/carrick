@@ -388,7 +388,8 @@ impl<S: Sys> Stream<S> {
         self.channel.gate.with(at, |flow, _| {
             let inbox = &mut flow.incoming_mut().inbox;
             let found = inbox.found();
-            if found == Found::Nothing || !wrong!(OneByteIsEnoughToCount) {
+            let wants = found == Found::Nothing || !wrong!(OneByteIsEnoughToCount);
+            if wants && !wrong!(ALookAsksForNothing) {
                 inbox.want_more()
             }
             found
@@ -932,9 +933,7 @@ impl<S: Sys> Flow<S> {
         self.host != HostEnd::Asked
     }
     fn may_send(&self) -> bool {
-        // The host takes them too quickly to show that mistake, so they are held back.
-        let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
-        self.is_answered() && self.send.is_some() && bytes
+        self.is_answered() && self.send.is_some() && self.queued() > 0
     }
     fn may_receive(&self) -> bool {
         let is_open = self.host == HostEnd::Open || wrong!(AsksBeforeItIsOpen);
