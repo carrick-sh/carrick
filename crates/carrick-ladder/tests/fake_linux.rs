@@ -2725,6 +2725,16 @@ fn a_promise_is_for_one_mapping() {
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
+    // Reading is enough for that, as on a Linux that uses large pages by itself.
+    all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
+    all.maps(first, READ, 0, true);
+    all.maps(second, READ, 0, true);
+    opens_each(&mut all);
+    all.finds_at(PLACE.into(), 0);
+    all.allows(both, READ, true);
+    has_no_child(&mut all);
+    all.allows(both, WRITE, true);
+    has_no_child(&mut all);
     // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
     all.maps(both, WRITE, 0, true);
     has_no_child(&mut all);
@@ -2843,8 +2853,9 @@ fn a_new_program_has_its_own_heap() {
 /// Linux's rules for what may be promised to a program, as a plain list. Each entry is three eighths of all memory, so two of
 /// them fit and three don't.
 ///
-/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these. In 858,000 calls no answer was another
-/// one. A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
+/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these that only write. In 858,000 calls no
+/// answer was another one. Nor in 364,000 calls of 20,100 programs that also read, as long as Linux may use large pages by itself
+/// (`docs/linux.md`). A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
 #[derive(Default)]
 struct Promises([Option<Promised>; 8]);
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2945,7 +2956,7 @@ impl Promises {
     }
 }
 const MAY_WRITE: u32 = 3;
-/// Programs that map, unmap, protect and touch at random, and fork now and then. Each answer has to be the list's.
+/// Programs that map, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
 #[test]
 fn promises_are_kept_as_a_list_says() {
     const PROGRAMS: u32 = 150;
@@ -2962,7 +2973,7 @@ fn promises_are_kept_as_a_list_says() {
             let n = 1 + dice.below(4.min(8 - first));
             let may = [0, 1, MAY_WRITE][dice.below(3)];
             let here = Promises::place(first, n);
-            match dice.below(16) {
+            match dice.below(18) {
                 0..6 => {
                     let waived = dice.below(4) == 0;
                     let works = list.map(first, n, may, waived);
@@ -2984,7 +2995,12 @@ fn promises_are_kept_as_a_list_says() {
                 12 | 13 if list.0[first].is_some_and(|one| one.may == MAY_WRITE) => {
                     list.touch(first);
                     all.0.push(Step::Store(here[0].into(), 1));
-                    said.push(format!("touch {first}"))
+                    said.push(format!("write {first}"))
+                }
+                16 | 17 if list.0[first].is_some_and(|one| one.may != 0) => {
+                    list.touch(first);
+                    all.0.push(Step::Load(here[0].into()));
+                    said.push(format!("read {first}"))
                 }
                 14 | 15 if list.can_fork() => {
                     number += 1;
