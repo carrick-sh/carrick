@@ -575,6 +575,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Getdents64 | Call::Fadvise64 => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
+        // None of them is a folder.
+        Call::Fchdir => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,

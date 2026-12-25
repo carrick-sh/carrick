@@ -94,6 +94,7 @@ where
         Call::Open
         | Call::Openat
         | Call::Chdir
+        | Call::Fchdir
         | Call::Getcwd
         | Call::Readlink
         | Call::Readlinkat
@@ -169,6 +170,7 @@ where
         Call::Open => passed.to(|args| open::open(cx, me, args)),
         Call::Openat => passed.to(|args| open::openat(cx, me, args)),
         Call::Chdir => passed.to(|args| open::chdir(cx, me, args)),
+        Call::Fchdir => passed.to(|args| open::fchdir(cx, me, args)),
         Call::Getcwd => passed.to(|args| open::getcwd(cx, me, args)),
         Call::Readlink => passed.to(|args| open::readlink(cx, me, args)),
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),

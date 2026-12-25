@@ -7,7 +7,7 @@
 //! way to get at a folder, such as `/proc/self/root` or a mount, has to think of it.
 use crate::{
     Text, attributes,
-    descriptors::What,
+    descriptors::{OpenFile, What},
     exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
@@ -199,15 +199,17 @@ fn begin<S: Sys>(
         RelativeTo::Nothing => return Err(Errno::EBADF),
     };
     let file = me.process.files.open.get(&mut cx.at, fd)?;
-    let folder = match file.what() {
-        What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => return Err(Errno::ENOTDIR),
-        // The walk says ENOTDIR if it's no folder.
-        What::File(node, _) | What::Folder(node, _) | What::Place(node) => node.clone(),
-        What::Null(_) | What::Stream(_) | What::Reading(_) | What::Writing(_) => {
-            return Err(Errno::ENOTDIR);
-        }
-    };
+    // The walk says ENOTDIR if it's no folder.
+    let folder = node_of(&file).ok_or(Errno::ENOTDIR)?;
     Ok(Place { folder, ..place })
+}
+/// What is open there, if that is in a tree. It needn't be a folder.
+pub(crate) fn node_of<S: Sys>(file: &OpenFile<S>) -> Option<Node<S>> {
+    match file.what() {
+        What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
+        What::File(node, _) | What::Folder(node, _) | What::Place(node) => Some(node.clone()),
+        What::Null(_) | What::Stream(_) | What::Reading(_) | What::Writing(_) => None,
+    }
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
 pub(crate) fn early<S: Sys>(
