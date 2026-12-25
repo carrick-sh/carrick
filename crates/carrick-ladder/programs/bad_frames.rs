@@ -191,40 +191,80 @@ fn frame_build_failures() {
         },
     );
 
-    a_child(b"  overflowing altstack into unmapped page below", || {
-        // Four pages; unmap the lower two so only the altstack itself is mapped.
-        const PRIVATE_ANONYMOUS: u64 = 0x22;
-        let base = must(call(
-            MMAP,
-            [
-                0,
-                4 * PAGE as u64,
-                READ | WRITE,
-                PRIVATE_ANONYMOUS,
-                u64::MAX,
-                0,
-            ],
-        ));
-        must(call(MUNMAP, [base, 2 * PAGE as u64]));
-        static ALT_BASE: AtomicU64 = AtomicU64::new(0);
-        ALT_BASE.store(base + 2 * PAGE as u64, Ordering::SeqCst);
-        let alt = Stack {
-            at: base + 2 * PAGE as u64,
-            flags: 0,
-            gap: 0,
-            size: 2 * PAGE as u64,
-        };
-        alt.set();
-        extern "C" fn trigger_overflow(_: i32, _: &Info, _: &mut Context) {
-            let low = ALT_BASE.load(Ordering::SeqCst) + 256;
-            with_a_stack_at(low, TGKILL, me(SIGUSR2));
-            title(b"      should not have fit");
-            exit(9)
-        }
-        hears(SIGUSR2, usr1, SA_ONSTACK, 0);
-        hears(SIGUSR1, trigger_overflow, SA_ONSTACK, 0);
-        send(SIGUSR1);
-    });
+    a_child(
+        b"  second signal on altstack overflows into writable memory below",
+        || {
+            // Four writable pages; altstack is the upper two pages so memory below alt.at is mapped RW.
+            const PRIVATE_ANONYMOUS: u64 = 0x22;
+            let base = must(call(
+                MMAP,
+                [
+                    0,
+                    4 * PAGE as u64,
+                    READ | WRITE,
+                    PRIVATE_ANONYMOUS,
+                    u64::MAX,
+                    0,
+                ],
+            ));
+            static ALT_BASE: AtomicU64 = AtomicU64::new(0);
+            ALT_BASE.store(base + 2 * PAGE as u64, Ordering::SeqCst);
+            let alt = Stack {
+                at: base + 2 * PAGE as u64,
+                flags: 0,
+                gap: 0,
+                size: 2 * PAGE as u64,
+            };
+            alt.set();
+            extern "C" fn trigger_overflow(_: i32, _: &Info, _: &mut Context) {
+                let low = ALT_BASE.load(Ordering::SeqCst) + 256;
+                with_a_stack_at(low, TGKILL, me(SIGUSR2));
+                title(b"      should not have fit");
+                exit(9)
+            }
+            hears(SIGUSR2, usr1, SA_ONSTACK, 0);
+            hears(SIGUSR1, trigger_overflow, SA_ONSTACK, 0);
+            send(SIGUSR1);
+        },
+    );
+
+    a_child(
+        b"  second signal on altstack overflows into unmapped page below",
+        || {
+            // Four pages; unmap the lower two so only the altstack itself is mapped.
+            const PRIVATE_ANONYMOUS: u64 = 0x22;
+            let base = must(call(
+                MMAP,
+                [
+                    0,
+                    4 * PAGE as u64,
+                    READ | WRITE,
+                    PRIVATE_ANONYMOUS,
+                    u64::MAX,
+                    0,
+                ],
+            ));
+            must(call(MUNMAP, [base, 2 * PAGE as u64]));
+            static ALT_BASE: AtomicU64 = AtomicU64::new(0);
+            ALT_BASE.store(base + 2 * PAGE as u64, Ordering::SeqCst);
+            let alt = Stack {
+                at: base + 2 * PAGE as u64,
+                flags: 0,
+                gap: 0,
+                size: 2 * PAGE as u64,
+            };
+            alt.set();
+            extern "C" fn trigger_overflow(_: i32, _: &Info, _: &mut Context) {
+                let low = ALT_BASE.load(Ordering::SeqCst) + 256;
+                with_a_stack_at(low, TGKILL, me(SIGUSR2));
+                title(b"      should not have fit");
+                exit(9)
+            }
+            hears(SIGUSR2, usr1, SA_ONSTACK, 0);
+            hears(SIGUSR1, trigger_overflow, SA_ONSTACK, 0);
+            send(SIGUSR1);
+        },
+    );
 
     title(b"frame setup fails with SIGSEGV blocked, ignored, on same bad stack, or recursive");
     let unmapped = Stack::with(READ);
@@ -474,42 +514,6 @@ mod arch {
         legacy_fallback(b"broken magic1 falls back to legacy fxsave", false);
         legacy_fallback(b"broken magic2 falls back to legacy fxsave", true);
 
-        a_child(b"overflowing altstack into writable memory below", || {
-            // Four writable pages; altstack is the upper two pages so memory below alt.at is mapped RW.
-            // x86-64 Linux rejects overflowing the altstack bounds even when pages below ss_sp are writable.
-            const PRIVATE_ANONYMOUS: u64 = 0x22;
-            let base = must(call(
-                MMAP,
-                [
-                    0,
-                    4 * PAGE as u64,
-                    READ | WRITE,
-                    PRIVATE_ANONYMOUS,
-                    u64::MAX,
-                    0,
-                ],
-            ));
-            static ALT_BASE: AtomicU64 = AtomicU64::new(0);
-            ALT_BASE.store(base + 2 * PAGE as u64, Ordering::SeqCst);
-            let alt = Stack {
-                at: base + 2 * PAGE as u64,
-                flags: 0,
-                gap: 0,
-                size: 2 * PAGE as u64,
-            };
-            alt.set();
-            extern "C" fn noop(_: i32, _: &Info, _: &mut Context) {}
-            extern "C" fn trigger_overflow(_: i32, _: &Info, _: &mut Context) {
-                let low = ALT_BASE.load(Ordering::SeqCst) + 256;
-                with_a_stack_at(low, TGKILL, me(SIGUSR2));
-                title(b"      should not have fit");
-                exit(9)
-            }
-            hears(SIGUSR2, noop, SA_ONSTACK, 0);
-            hears(SIGUSR1, trigger_overflow, SA_ONSTACK, 0);
-            send(SIGUSR1);
-        });
-
         a_child(b"handler without SA_RESTORER", || {
             let mut action = Action::heard(0);
             action.flags &= !SA_RESTORER;
@@ -626,9 +630,74 @@ mod arch {
     }
 }
 
-fn main(_: Start) {
+/// First frame on an alternate stack of size `MINSIGSTKSZ` (`2048` on x86-64, `5120` on arm64), with writable or unmapped memory
+/// directly below `ss_sp`. On an x86-64 host with AVX-512, a frame exceeds 2048 bytes, so this checks whether the very first switch
+/// onto a too-small alternate stack refuses to spill below `ss_sp` even into mapped writable memory.
+fn first_frame_on_small_altstack() {
+    #[cfg(target_arch = "x86_64")]
+    const SMALLEST: u64 = 2048;
+    #[cfg(target_arch = "aarch64")]
+    const SMALLEST: u64 = 5120;
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+
+    static ALT_BASE: AtomicU64 = AtomicU64::new(0);
+    static ALT_END: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn check_sp(_: i32, info: &Info, _: &mut Context) {
+        let sp = &raw const *info as u64;
+        let base = ALT_BASE.load(Ordering::SeqCst);
+        let end = ALT_END.load(Ordering::SeqCst);
+        say(b"      ran below ss_sp ", (sp < base).into());
+        say(
+            b"      ran inside altstack ",
+            (sp >= base && sp < end).into(),
+        );
+    }
+
+    title(b"first frame on a MINSIGSTKSZ altstack");
+    for (words, unmap_below) in [
+        (&b"  writable memory below ss_sp"[..], false),
+        (b"  unmapped memory below ss_sp", true),
+    ] {
+        a_child(words, || {
+            let base = must(call(
+                MMAP,
+                [
+                    0,
+                    4 * PAGE as u64,
+                    READ | WRITE,
+                    PRIVATE_ANONYMOUS,
+                    u64::MAX,
+                    0,
+                ],
+            ));
+            if unmap_below {
+                must(call(MUNMAP, [base, 2 * PAGE as u64]));
+            }
+            let alt_base = base + 2 * PAGE as u64;
+            ALT_BASE.store(alt_base, Ordering::SeqCst);
+            ALT_END.store(alt_base + SMALLEST, Ordering::SeqCst);
+            let alt = Stack {
+                at: alt_base,
+                flags: 0,
+                gap: 0,
+                size: SMALLEST,
+            };
+            alt.set();
+            hears(SIGUSR1, check_sp, SA_ONSTACK, 0);
+            send(SIGUSR1);
+        });
+    }
+}
+
+fn main(start: Start) {
     no_core_dumps();
     block_only(NONE_AT_ALL);
-    frame_build_failures();
-    arch::checks();
+    match start.part {
+        b"" => {
+            frame_build_failures();
+            arch::checks();
+        }
+        b"first" => first_frame_on_small_altstack(),
+        _ => no_such_part(),
+    }
 }

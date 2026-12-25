@@ -483,7 +483,7 @@ pub(crate) fn ioctl<S: Sys>(
         Control::Ready => {
             let ready = match file.what() {
                 What::File(file, next) => read::left(cx, me, file, next)?,
-                What::Reading(_) | What::Writing(_) => pipe::ready(cx, me, &file)?,
+                What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }

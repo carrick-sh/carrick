@@ -628,13 +628,12 @@ pub(crate) fn size<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> Result<Pip
 /// `FIONREAD` in ioctl(2): how many bytes are in it. Both ends say the same.
 pub(crate) fn ready<S: Sys>(
     cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
     file: &OpenFile<S>,
 ) -> Result<ControlNumber, Early> {
     let pipe = pipe_of(file)?;
     let bytes = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.bytes();
     let bytes = pipe.turn.with(&mut cx.at, &cx.me, Until::default(), bytes);
-    let bytes = bytes.map_err(|why| PipeEnd::from(why).early(cx, me))?;
+    let bytes = bytes.map_err(|why| NotYet::from(why).without_a_signal())?;
     // At most 1 MiB.
     Ok(ControlNumber::new(i64::try_from(bytes).unwrap_or(i64::MAX)))
 }

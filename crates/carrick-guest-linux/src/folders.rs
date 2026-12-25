@@ -10,7 +10,7 @@ use crate::{
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     paths::early,
-    signal::{self, until_a_signal},
+    signal::{self, Cut, NotYet, until_a_signal},
 };
 use carrick_files::{FileEnd, Listed, Mark, Node};
 use carrick_kernel::Cx;
@@ -84,7 +84,7 @@ pub(crate) fn getdents64<S: Sys>(
         };
         return match why {
             Early::Refused(_) if done > 0 => Ok(ByteCount::capped(done)),
-            Early::Refused(_) | Early::Unwritten | Early::Dying => Err(why),
+            Early::Refused(_) | Early::Unwritten | Early::Dying | Early::Again => Err(why),
         };
     }
 }
@@ -121,11 +121,15 @@ pub(crate) fn in_turn<S: Sys, R>(
     } else {
         until_a_signal()
     };
-    let done = next.with(&mut cx.at, &cx.me, until, |next, at| {
-        let (me, space) = (&cx.me, &*cx.space);
-        does(next, Turn { at, me, space })
-    });
-    done.map_err(|why| signal::ended(cx, me, why))
+    let mut does = Some(does);
+    signal::waits(cx, me, Cut::Restarts, |cx| {
+        let done = next.with(&mut cx.at, &cx.me, until, |next, at| {
+            let (me, space) = (&cx.me, &*cx.space);
+            let run = does.take().expect("runs once");
+            run(next, Turn { at, me, space })
+        });
+        done.map_err(NotYet::from)
+    })
 }
 /// What somebody has in his turn.
 pub(crate) struct Turn<'a, 'c, S: Sys> {
