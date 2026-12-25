@@ -11,9 +11,9 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        Dice, EXITED, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE, boot_linux,
-        boot_with, code, kill, launch, launch_as, linux_file, linux_files, linux_program,
-        only_one_is_at, refused, stop, with_a_fourth, with_a_third,
+        Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE,
+        boot_linux, boot_with, code, kill, launch, launch_as, linux_file, linux_files,
+        linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -245,7 +245,7 @@ fn a_child_without_memory(call: [u64; 3]) {
         Step::Call([EXIT_GROUP, 0, 0]),
     ];
     let mut slow = Slow::new(PAGE);
-    [FIRST, SECOND, THERE]
+    [FIRST, SECOND, HERE, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
     launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 5));
@@ -253,22 +253,31 @@ fn a_child_without_memory(call: [u64; 3]) {
     // The child has its page.
     only_one_is_at(&host, FIRST);
 
+    // A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
+    // any other job until it goes on: there is one slot for all reports. So it stops here first, and takes the answer after that.
     let thief = [
+        Step::Load(HERE),
         Step::Call([TAKE, 0, 0]),
         Step::Load(THERE),
         Step::Call([GIVE, 0, 0]),
     ];
     launch(&mut host, 2, [0; 3], &code(&thief));
-    // Only one CPU hears of that. If it's the other one, the thief has all the memory after this.
+    // Only one CPU hears of that. If it's the other one, the thief is there after this.
     slow.serve(&mut host, |_, _| ());
     // If it's the child's, it hears of it now, and before the child's next step.
     host.let_go(FIRST);
     slow.serve(&mut host, |_, _| ());
-    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-    places.sort();
-    let want = [THERE, SECOND];
+    let places = |host: &Host| {
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        places
+    };
+    assert_eq!(places(&host), [HERE, SECOND], "both are about to call");
+    host.let_go(HERE);
+    slow.serve(&mut host, |_, _| ());
     assert_eq!(
-        places, want,
+        places(&host),
+        [THERE, SECOND],
         "all the memory is gone, and the child makes its call"
     );
     host.let_go(SECOND);
