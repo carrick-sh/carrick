@@ -3071,6 +3071,9 @@ fn a_promise_is_for_one_mapping() {
     /// Less than all memory. Two are more.
     const BIG: u32 = (RAM / 4 * 3) as u32;
     const PLACE: u32 = 1 << 28;
+    /// Far from there.
+    const FEW: u32 = 1 << 27;
+    const FIXED: u32 = 2;
     /// How each child ends.
     const CHILD: u32 = 7;
     let (first, second) = ([PLACE, BIG], [PLACE + BIG, BIG]);
@@ -3141,6 +3144,24 @@ fn a_promise_is_for_one_mapping() {
     all.moves_it([first, both], stays, Ok(PLACE));
     all.moves_it([both, there(2 * BIG)], leaves_zeros, Err(Errno::ENOMEM));
     all.moves_it([first, there(BIG)], leaves_zeros, Ok(there(BIG)[0]));
+    // Half of a mapping could be written to for a while. If somebody has touched it, it stays a mapping of its own, and `mremap` moves
+    // no two. On Linux a read is no such touch unless it used a large page: docs/linux.md.
+    let (half, few) = (4 * PAGE as u32, 8 * PAGE as u32);
+    let (whole, second, longer) = ([FEW, few], [FEW + half, half], [FEW + few, 2 * few]);
+    let not_in_one = Err(Errno::EFAULT);
+    let reads = Step::Load(second[0].into());
+    let writes = Step::Store(second[0].into(), 1);
+    for (touch, answer) in [
+        (None, Ok(longer[0])),
+        (Some(reads), not_in_one),
+        (Some(writes), not_in_one),
+    ] {
+        all.maps(whole, READ, 0, true);
+        all.allows(second, WRITE, true);
+        all.0.extend(touch);
+        all.allows(second, READ, true);
+        all.moves_it([whole, longer], may | FIXED, answer)
+    }
     all.ends();
     alone("a_promise_is_for_one_mapping", || {
         does(all, begins, "how a program that asks for much memory ended")
