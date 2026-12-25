@@ -3,7 +3,7 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, maps, no, program, runs_in},
+    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, forks, maps, no, program, runs, runs_in},
     read::tests::{numbers, words},
 };
 use carrick_ladder::{
@@ -334,6 +334,147 @@ fn a_files_promise_stays() {
             let (_, answers) = runs_in(&mut host, image(), job as u32 + 1, &payload);
             assert_eq!(answers, want.concat(), "{flags:#x}")
         }
+        stop(host)
+    })
+}
+
+/// What a program does, and what the kernel answers, if it's a call.
+type Asks = (Step, Option<i64>);
+/// What `mmap` answers for memory that programs share, asked on Linux 6.12. It takes no descriptor and no offset. There has to
+/// be memory for all of it at once, whatever its rights are, and what was at its place doesn't count for it. If there isn't
+/// enough, that is gone all the same.
+#[test]
+fn a_mistake_with_shared_memory_is_linuxs() {
+    const NOWHERE: u32 = 99;
+    const NO_RESERVE: u32 = 0x4000;
+    /// More than the machine has.
+    const TOO_MUCH: u32 = 96 << 20;
+    /// Not on its own, but with as much again.
+    const MUCH: u32 = 48 << 20;
+    const BOTH: u32 = READ | WRITE;
+    const FRESH: u32 = SHARED | ANONYMOUS;
+    alone(
+        "memory::tests::a_mistake_with_shared_memory_is_linuxs",
+        || {
+            let mut host = boot_on(1);
+            let (there, too_much) = (i64::from(FREE), no(Errno::ENOMEM));
+            let shows = call(SYS_WRITE, [OUT, FREE, 8]);
+            let own = maps(FREE, P, BOTH, PRIVATE | FIXED | ANONYMOUS, 0, 0);
+            let mark = Step::Store(FREE.into(), 7);
+            let shared = |len, rights, flags| maps(FREE, len, rights, FRESH | flags, NOWHERE, 0);
+            let cases: [(&str, &[Asks]); 6] = [
+                (
+                    "any descriptor and any offset",
+                    &[
+                        (maps(FREE, P, BOTH, FRESH | FIXED, NOWHERE, 5), Some(there)),
+                        (mark, None),
+                        (shows, Some(8)),
+                        (
+                            maps(FREE, P, BOTH, FRESH | IF_FREE, 0, 0),
+                            Some(no(Errno::EEXIST)),
+                        ),
+                        (maps(0, 0, BOTH, FRESH, 0, 0), Some(no(Errno::EINVAL))),
+                    ],
+                ),
+                (
+                    "too much, whatever its rights are",
+                    &[
+                        (shared(TOO_MUCH, 0, 0), Some(too_much)),
+                        (shared(TOO_MUCH, READ, 0), Some(too_much)),
+                        (shared(TOO_MUCH, BOTH, 0), Some(too_much)),
+                        (shared(TOO_MUCH, BOTH, NO_RESERVE | FIXED), Some(there)),
+                        (call(SYS_MPROTECT, [FREE, TOO_MUCH, READ]), Some(0)),
+                        (call(SYS_MPROTECT, [FREE, TOO_MUCH, BOTH]), Some(0)),
+                    ],
+                ),
+                (
+                    "what was there is gone",
+                    &[
+                        (own, Some(there)),
+                        (mark, None),
+                        (shared(TOO_MUCH, BOTH, FIXED), Some(too_much)),
+                        (shows, Some(no(Errno::EFAULT))),
+                    ],
+                ),
+                (
+                    "of its own, what was there stays",
+                    &[
+                        (own, Some(there)),
+                        (mark, None),
+                        (
+                            maps(FREE, TOO_MUCH, BOTH, PRIVATE | FIXED | ANONYMOUS, 0, 0),
+                            Some(too_much),
+                        ),
+                        (shows, Some(8)),
+                    ],
+                ),
+                (
+                    "over what was promised already",
+                    &[
+                        (
+                            maps(FREE, MUCH, BOTH, PRIVATE | FIXED | ANONYMOUS, 0, 0),
+                            Some(there),
+                        ),
+                        (
+                            maps(FREE + MUCH, MUCH, BOTH, PRIVATE | FIXED | ANONYMOUS, 1, 0),
+                            Some(there + i64::from(MUCH)),
+                        ),
+                        (shared(2 * MUCH, BOTH, FIXED), Some(too_much)),
+                    ],
+                ),
+                (
+                    "a fork promises nothing more",
+                    &[
+                        (shared(MUCH, BOTH, FIXED), Some(there)),
+                        (
+                            maps(FREE + MUCH, MUCH, BOTH, FRESH | FIXED, 0, 0),
+                            Some(there + i64::from(MUCH)),
+                        ),
+                        (call(SYS_MPROTECT, [FREE, 2 * MUCH, READ]), Some(0)),
+                        (call(SYS_MPROTECT, [FREE, 2 * MUCH, BOTH]), Some(0)),
+                    ],
+                ),
+            ];
+            for (job, (what, steps)) in cases.into_iter().enumerate() {
+                let (steps, want): (Vec<_>, Vec<_>) = steps.iter().copied().unzip();
+                let payload = program(&steps, &[]);
+                let (_, answers) = runs(&mut host, job as u32 + 1, &payload);
+                let want: Vec<_> = want.into_iter().flatten().collect();
+                assert_eq!(answers, want, "{what}")
+            }
+            stop(host)
+        },
+    )
+}
+/// Nobody has touched some pages of shared memory when a program forks. What the child writes there, its parent sees, and what
+/// it writes into a page that the parent had touched. A private page stays each one's own.
+#[test]
+fn a_childs_write_reaches_its_parent() {
+    const SHARES: u32 = FREE;
+    const OWN: u32 = FREE + 2 * P;
+    const BOTH: u32 = READ | WRITE;
+    alone("memory::tests::a_childs_write_reaches_its_parent", || {
+        let mut host = boot_on(1);
+        let at = |page: u32, word: u32| u64::from(SHARES + page * P + 8 * word);
+        let shows = |page: u32| call(SYS_WRITE, [OUT, SHARES + page * P, 16]);
+        let first = [
+            maps(SHARES, 2 * P, BOTH, SHARED | ANONYMOUS | FIXED, 0, 0),
+            maps(OWN, P, BOTH, PRIVATE | ANONYMOUS | FIXED, 0, 0),
+            Step::Store(at(0, 0), 1),
+            Step::Store(at(2, 0), 1),
+        ];
+        let child = [0, 1, 2].map(|page| Step::Store(at(page, 1), 2));
+        // The parent waits until its child has ended.
+        let waits = call(SYS_WAIT4, [u32::MAX, 0, 0, 0]);
+        let parent = [waits, shows(0), shows(1), shows(2)];
+        let steps = [&first[..], &forks(&child, &parent)].concat();
+        let (out, _) = runs(&mut host, 1, &program(&steps, &[]));
+        let want = [1, 2, 0, 2, 1, 0];
+        assert_eq!(
+            words(&out),
+            want,
+            "the parent's three pages, after its child"
+        );
         stop(host)
     })
 }

@@ -139,6 +139,11 @@ fn refused(why: MapError) -> Early {
     }
 }
 
+/// Everything that a program may do with a page.
+const ALL: Rights = Rights {
+    write: true,
+    execute: true,
+};
 /// What a program may do with its heap.
 const HEAP: Rights = Rights {
     write: true,
@@ -296,10 +301,7 @@ impl<S: Sys> Wanted<S> {
         let writes = rights.is_some_and(|rights| rights.write);
         let most = match kind {
             // Whoever writes gets a page of its own, and the file stays.
-            MapKind::Private => Rights {
-                write: true,
-                execute: true,
-            },
+            MapKind::Private => ALL,
             MapKind::Shared if writes && !access.writes() && !wrong!(AReaderMapsToWrite) => {
                 return Err(Errno::EACCES.into());
             }
@@ -320,6 +322,24 @@ impl<S: Sys> Wanted<S> {
         })
     }
 }
+/// Memory that programs share: whoever is forked after this, and whoever forked them.
+///
+/// There has to be enough for all of it at once, whatever its rights are, and what it takes the place of doesn't count *(asked
+/// on Linux 6.12)*. Later nobody asks again, neither a fork nor `mprotect`, because it never becomes more.
+fn shared<S: Sys>(
+    at: &mut At<'_, ChangeL>,
+    pages: Pages,
+    promise: Promise,
+) -> Result<Source<S>, Errno> {
+    if promise.opens::<S>(pages).is_none() && !wrong!(SharedMemoryPromisesNothing) {
+        return Err(Errno::ENOMEM);
+    }
+    Ok(Source {
+        object: MemObject::zeros(at, pages).map_err(|_| Errno::ENOMEM)?,
+        first: PageNr(0),
+        most: ALL,
+    })
+}
 /// Why it can't be mapped.
 enum Denied {
     Early(Early),
@@ -330,16 +350,17 @@ impl<E: Into<Early>> From<E> for Denied {
         Denied::Early(why.into())
     }
 }
-/// mmap(2), for memory of the program's own and for the files of an image. Shared memory comes next, and a shared mapping of a
-/// file that somebody writes in slice 6.
+/// mmap(2), for memory of the program's own, for memory that it shares with its children, and for the files of an image. A shared
+/// mapping of a file that somebody writes comes in slice 6.
 ///
 /// Linux's order *(records of `maps` and `orders`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
 /// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
 /// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file that can't
 /// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), and last whether
-/// there is memory. For large pages it has made room before that, and looks only then whether the offset is one of theirs
-/// (EINVAL). So what was at a fixed place is gone, although the call fails.
+/// there is memory. For large pages and for shared memory it has made room before that, and looks only then whether the offset is
+/// one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails. Shared memory takes any offset, and no
+/// notice of it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -380,17 +401,7 @@ where
     let most = me.process.start.locked_memory(&mut cx.at);
     let who = &cx.me;
     let done = cx.space.change(&mut cx.at, who, |all, at| {
-        let range = match wanted {
-            Some(range) if place == MapPlace::Fixed => range,
-            Some(range) if all.first_in(at, who, range).is_none() => range,
-            Some(range) if place == MapPlace::FixedIfFree => {
-                if !wrong!(IfFreeGoesOver) {
-                    return Err(Errno::EEXIST.into());
-                }
-                range
-            }
-            Some(_) | None => all.gap(at, who, pages).ok_or(Errno::ENOMEM)?,
-        };
+        let range = goes_to(all, at, who, wanted, (place, pages))?;
         if flags.is_locked() {
             may_lock(pages, most)?
         }
@@ -399,6 +410,11 @@ where
         }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
+        let mut promise = if flags.is_unreserved() {
+            Promise::Waived
+        } else {
+            Promise::NotYet
+        };
         let what = match (file, kind) {
             (Some(_), _) if flags.is_special_for_a_file() => return Err(Early::Unwritten.into()),
             (Some(file), _) => {
@@ -413,6 +429,15 @@ where
                 }
             }
             (None, MapKind::Private) if !flags.is_special() => Mapped::Private(None),
+            (None, MapKind::Shared) if !flags.is_special() => match shared(at, pages, promise) {
+                Ok(source) => Mapped::Shared(source),
+                Err(why) => {
+                    if !wrong!(SharedMemoryTakesNothingAway) {
+                        all.unmap(at, who, range).map_err(refused)?
+                    }
+                    return Err(why.into());
+                }
+            },
             (None, MapKind::Private | MapKind::Shared | MapKind::Droppable) => {
                 return Err(Early::Unwritten.into());
             }
@@ -435,12 +460,10 @@ where
             }
             .into());
         }
-        // Whoever shares a file never needs memory of its own.
-        let mut promise = if flags.is_unreserved() || !is_private {
-            Promise::Waived
-        } else {
-            Promise::NotYet
-        };
+        // Whoever shares a file never needs memory of its own, and shared memory has all that it needs.
+        if !is_private {
+            promise = Promise::Waived
+        }
         if rights.is_some_and(|rights| rights.write) {
             let more = not_yet_promised(all, at, who, range);
             promise = promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
@@ -459,6 +482,23 @@ where
         // It's a file, so it can't be of another kind.
         Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })
+}
+/// Where a new mapping goes. EEXIST if somebody has the place, and the program only wants it if it's free. ENOMEM if there is no gap
+/// for it.
+fn goes_to<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    wanted: Option<VaRange>,
+    (place, pages): (MapPlace, Pages),
+) -> Result<VaRange, Errno> {
+    match wanted {
+        Some(range) if place == MapPlace::Fixed => Ok(range),
+        Some(range) if all.first_in(at, me, range).is_none() => Ok(range),
+        Some(range) if place == MapPlace::FixedIfFree && wrong!(IfFreeGoesOver) => Ok(range),
+        Some(_) if place == MapPlace::FixedIfFree => Err(Errno::EEXIST),
+        Some(_) | None => all.gap(at, me, pages).ok_or(Errno::ENOMEM),
+    }
 }
 /// How much more there has to be for a new mapping here. What it takes the place of has been promised already *(asked on Linux
 /// 6.12)*. Nobody needs to know unless all of it is too much.

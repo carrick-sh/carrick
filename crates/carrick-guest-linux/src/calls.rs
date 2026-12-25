@@ -270,7 +270,7 @@ pub(crate) fn no(why: Errno) -> i64 {
 }
 /// Its standard output is a stream. The host takes nothing before the kernel sleeps, and then as much as there is.
 /// Returns what came out, and all answers.
-fn runs(host: &mut Host, job: u32, what: &LinuxLaunch) -> (Vec<u8>, Vec<i64>) {
+pub(crate) fn runs(host: &mut Host, job: u32, what: &LinuxLaunch) -> (Vec<u8>, Vec<i64>) {
     runs_in(host, Packer::new(), job, what)
 }
 /// The same with an image that has this too.

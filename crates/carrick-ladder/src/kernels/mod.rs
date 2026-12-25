@@ -2,7 +2,7 @@
 //! beside this one.
 use carrick_bare::{CountRule, TestRule, TestSpec};
 
-mod code;
+pub mod code;
 mod exec;
 mod family;
 mod idle_check;

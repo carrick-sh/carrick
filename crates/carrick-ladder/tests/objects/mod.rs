@@ -3,11 +3,12 @@ use super::*;
 use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_mem::{MemObject, PageNr, Source};
 use carrick_sync::Until;
-use shared_tests::{fork, read, write};
-use space_tests::{ALL, get, map_at, put};
-use std::{env, fs, fs::File, os::unix::fs::FileExt, process};
+use shared_tests::{fork, glances, read, write};
+use space_tests::{ALL, get, put};
+use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
+
+mod random;
 
 /// The bytes of a file whose name is one letter. No two of its pages begin alike, and no two files.
 fn text(name: char, len: usize) -> Vec<u8> {
@@ -90,6 +91,30 @@ impl Files {
             what: Mapped::Private(Some(source)),
         };
         map_at(cx, space, Some(to.start), to.pages.0, new).expect("room");
+    }
+}
+impl Files {
+    /// The file's own pages, for all who map them, with at most these rights.
+    fn share(
+        &self,
+        cx: &mut Cx,
+        space: &Space,
+        (name, first): (char, u64),
+        to: VaRange,
+        rights: Rights,
+        most: Rights,
+    ) -> Result<(), MapError> {
+        let source = Source {
+            object: self.object(cx, name),
+            first: PageNr(first),
+            most,
+        };
+        let new = NewMapping {
+            rights: Some(rights),
+            mark: Mark::default(),
+            what: Mapped::Shared(source),
+        };
+        map_at(cx, space, Some(to.start), to.pages.0, new).map(drop)
     }
 }
 /// Frames that somebody has, pages that were copied, and flushes.
@@ -242,8 +267,9 @@ fn a_write_copies_and_the_image_stays() {
     })
 }
 
-/// A fork shares what the parent has written, and of the image's pages there is nothing to share: it copies their places, and
-/// counts none. So the page that nobody has written to is the image's in both, and each gets its own copy when it writes.
+/// After a fork both have one list, with what the parent has written and with the image's pages. Whoever changes it, also by
+/// reading another page of the image, gets a list of its own. That counts what the parent has written once more, and nothing of
+/// the image's. So the page that nobody has written to is the image's in both, and each gets its own copy when it writes.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_child_shares_what_it_should() {
@@ -267,7 +293,7 @@ fn a_child_shares_what_it_should() {
             write(cx, &parent, va(place(WRITTEN)), 0xee).expect("it may be written");
             let mut child = None;
             let cost = costs(cx, |cx| child = Some(fork(cx, &parent)));
-            assert_eq!(cost, [2, 0, 1], "a root, a block and a flush");
+            assert_eq!(cost, [1, 0, 1], "a root and a flush");
             let (parent, child) = (parent.leave(), child.expect("it was made just now"));
             for (space, who) in [(&child, "child"), (&parent, "parent")] {
                 sees(cx, space, [its(0), 0xee, its(2)], who)
@@ -309,7 +335,9 @@ fn a_cut_shows_the_same_bytes() {
     const OF: usize = 230;
     alone_with_files("objects::a_cut_shows_the_same_bytes", |cx| {
         let files = Files::new(&['a', 'b'].map(|name| (name, text(name, OF * PAGE))));
-        for _ in 0..6 {
+        for round in 0..6 {
+            // A page alone, or with its neighbours.
+            Fake::brings(Pages([1, 16][round % 2]));
             let space = Active::own(cx);
             let mut is = [Is::Nothing; PAGES];
             for _ in 0..30 {
@@ -410,6 +438,304 @@ fn strangers_stay_apart() {
     })
 }
 
+/// Files that lie at the same place in two images aren't one file.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn two_images_stay_apart() {
+    alone_with_files("objects::two_images_stay_apart", |cx| {
+        let one = Files::new(&[('a', text('a', 4 * PAGE))]);
+        let other = Files::new(&[('a', text('c', 4 * PAGE))]);
+        let space = Active::own(cx);
+        one.map(cx, &space, ('a', 0), pages(0, 2), READ);
+        other.map(cx, &space, ('a', 2), pages(2, 2), READ);
+        for (n, name) in [(0, 'a'), (1, 'a'), (2, 'c'), (3, 'c')] {
+            let was = read(cx, &space, va(place(n))).expect("it may be read").0;
+            assert_eq!(was, text_at(name, n), "page {n}: a page of another image")
+        }
+        drop(space);
+        cx.drain();
+    })
+}
+/// Two shared mappings of one file, and one may never have as much as the other. Side by side they stay two.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn limits_stay_apart() {
+    alone_with_files("objects::limits_stay_apart", |cx| {
+        let files = Files::new(&[('a', text('a', 4 * PAGE))]);
+        for turned in [false, true] {
+            let space = Active::own(cx);
+            let mut both = [(0, RUN), (2, READ)];
+            if turned {
+                both.reverse()
+            }
+            for (first, most) in both {
+                let to = pages(first, 2);
+                files
+                    .share(cx, &space, ('a', first), to, READ, most)
+                    .expect("room");
+            }
+            let more = protect(cx, &space, pages(2, 2), Some(RUN));
+            assert_eq!(more, Err(MapError::Refused), "it got more than its limit");
+            protect(cx, &space, pages(0, 2), Some(RUN)).expect("this one may")
+        }
+        cx.drain();
+    })
+}
+/// Only the length of the first one of two mappings says where the second one has to go on.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_long_one_goes_on_behind_a_short_one() {
+    alone_with_files("objects::a_long_one_goes_on_behind_a_short_one", |cx| {
+        let files = Files::new(&[('a', text('a', 6 * PAGE))]);
+        for (from, is_one) in [(1, true), (3, false)] {
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, 1), READ);
+            files.map(cx, &space, ('a', from), pages(1, 3), READ);
+            let first = first_in(cx, &space, pages(0, 4)).expect("both are there");
+            assert_eq!(
+                first.range.pages.0 == 4,
+                is_one,
+                "one mapping, from page {from}"
+            );
+            for n in 0..3 {
+                let was = read(cx, &space, va(place(1 + n)))
+                    .expect("it may be read")
+                    .0;
+                assert_eq!(
+                    was,
+                    text_at('a', from as usize + n),
+                    "page {n} from {from} on"
+                )
+            }
+        }
+        cx.drain();
+    })
+}
+/// A copy of an image's page isn't shared. So nobody gets a shared mapping of it to write, neither at first nor later, even if
+/// whoever maps it allows that. Two that may be read show the same.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn nobody_shares_an_image_to_write() {
+    alone_with_files("objects::nobody_shares_an_image_to_write", |cx| {
+        let files = Files::new(&[('a', text('a', 2 * PAGE))]);
+        let space = Active::own(cx);
+        for first in [0, 4] {
+            let to = pages(first, 2);
+            let mut share = |rights| files.share(cx, &space, ('a', 0), to, rights, ALL);
+            assert_eq!(share(WRITE), Err(MapError::Refused), "a new one");
+            share(READ).expect("it may be read");
+            assert_eq!(
+                protect(cx, &space, to, Some(WRITE)),
+                Err(MapError::Refused),
+                "later"
+            );
+            let its = first_in(cx, &space, to).expect("it's there");
+            assert_eq!(
+                (its.rights, its.most),
+                (Some(READ), Some(RUN)),
+                "what it can have"
+            );
+        }
+        for page in [1, 5] {
+            let was = read(cx, &space, va(place(page))).expect("it may be read").0;
+            assert_eq!(was, text_at('a', 1), "page {page}")
+        }
+        drop(space);
+        cx.drain();
+    })
+}
+
+/// Which of the first `N` places have an entry, and what each has at its beginning.
+fn there<const N: usize>() -> [Option<u8>; N] {
+    array::from_fn(|n| glances(va(place(n))))
+}
+/// Whoever reads a page gets those around it for the same price: no frame and no flush, and no fault later. Whoever writes gets only
+/// that page. If somebody writes to a neighbour, it's copied like any other page.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_page_brings_its_neighbours() {
+    const PAGES: usize = 40;
+    const TOUCHED: usize = 11;
+    alone_with_files("objects::a_page_brings_its_neighbours", |cx| {
+        let files = Files::new(&[('a', text('a', PAGES * PAGE))]);
+        for (at_once, first) in [(1, TOUCHED), (8, 8), (32, 0)] {
+            Fake::brings(Pages(at_once));
+            let came = |among: Range<usize>| {
+                array::from_fn(|n| among.contains(&n).then(|| text_at('a', n)))
+            };
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, PAGES), WRITE);
+            let cost = costs(cx, |cx| {
+                let was = read(cx, &space, va(place(TOUCHED))).expect("it may be read");
+                assert_eq!(was, (text_at('a', TOUCHED), 1), "one fault")
+            });
+            assert_eq!(cost, [4, 0, 0], "a block and three tables, with {at_once}");
+            let want: [_; PAGES] = came(first..first + at_once);
+            assert_eq!(there(), want, "what came with a page, {at_once} at once");
+            if at_once > 1 {
+                let cost = costs(cx, |cx| {
+                    let faults = write(cx, &space, va(place(first)), 0xee).expect("it may");
+                    assert_eq!(faults, 1, "a neighbour is still the image's")
+                });
+                assert_eq!(cost, [1, 1, 1], "a copy of a neighbour");
+            }
+
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, PAGES), WRITE);
+            write(cx, &space, va(place(TOUCHED)), 0xee).expect("it may be written");
+            let mut want: [_; PAGES] = came(0..0);
+            want[TOUCHED] = Some(0xee);
+            assert_eq!(there(), want, "what came with a write, {at_once} at once");
+        }
+        cx.drain();
+    })
+}
+/// Beside a mapping there is nothing, or another mapping, or a part of it that has lost its rights. None of these gets a page.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn neighbours_stop_at_the_mapping() {
+    alone_with_files("objects::neighbours_stop_at_the_mapping", |cx| {
+        let files = Files::new(&['a', 'b'].map(|name| (name, text(name, 16 * PAGE))));
+        Fake::brings(Pages(16));
+        for behind in ["nothing", "another file", "no rights"] {
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 4), pages(4, 6), READ);
+            let mut end = 10;
+            match behind {
+                "another file" => files.map(cx, &space, ('b', 10), pages(10, 3), READ),
+                "no rights" => {
+                    protect(cx, &space, pages(8, 2), None).expect("it's mapped");
+                    end = 8
+                }
+                _ => {}
+            }
+            read(cx, &space, va(place(5))).expect("it may be read");
+            let want: [_; 16] = array::from_fn(|n| (4..end).contains(&n).then(|| text_at('a', n)));
+            assert_eq!(
+                there(),
+                want,
+                "what came with page 5, and behind it is {behind}"
+            );
+        }
+        cx.drain();
+    })
+}
+/// Behind the file's last page nothing comes. Nor does the last page itself, if there is something in it that isn't the file's: it's
+/// copied when somebody touches it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn neighbours_stop_at_the_end_of_the_file() {
+    const LAST: usize = 5;
+    const REST: usize = 100;
+    alone_with_files("objects::neighbours_stop_at_the_end_of_the_file", |cx| {
+        let file = text('a', LAST * PAGE + REST);
+        let good = Files::new(&[('a', file.clone())]);
+        let root = good.damaged(&file, 7, 0xbb);
+        let image = good.image.clone();
+        let bad = Files { image, root };
+        Fake::brings(Pages(8));
+        for (files, comes, how) in [(&good, LAST + 1, "whole"), (&bad, LAST, "damaged")] {
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, 8), READ);
+            read(cx, &space, va(place(0))).expect("it may be read");
+            let want: [_; 8] = array::from_fn(|n| (n < comes).then(|| text_at('a', n)));
+            assert_eq!(
+                there(),
+                want,
+                "what came with page 0, and the image is {how}"
+            );
+            let mut last = vec![1; PAGE];
+            get(cx, &space, place(LAST), &mut last).expect("it may be read");
+            assert!(last[..REST] == file[LAST * PAGE..], "the end of the file");
+            assert!(
+                last[REST..].iter().all(|byte| *byte == 0),
+                "behind it: {how}"
+            );
+            let no = read(cx, &space, va(place(LAST + 1)));
+            assert!(
+                matches!(no, Err(TouchError::PastTheEnd)),
+                "behind the last page"
+            )
+        }
+        cx.drain();
+    })
+}
+/// What a program has written stays, whoever reads beside it: the program itself, or a child, which has no entries yet.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn neighbours_stop_at_a_page_of_its_own() {
+    const OWN: usize = 3;
+    alone_with_files("objects::neighbours_stop_at_a_page_of_its_own", |cx| {
+        let files = Files::new(&[('a', text('a', 8 * PAGE))]);
+        Fake::brings(Pages(8));
+        let parent = Active::own(cx);
+        files.map(cx, &parent, ('a', 0), pages(0, 8), WRITE);
+        write(cx, &parent, va(place(OWN)), 0xee).expect("it may be written");
+        let child = fork(cx, &parent);
+        let parent = parent.leave();
+        for (space, who) in [(&child, "child"), (&parent, "parent")] {
+            Active::with(cx, space, |cx, space| {
+                read(cx, space, va(place(OWN + 1))).expect("it may be read");
+                for n in 0..8 {
+                    let was = read(cx, space, va(place(n))).expect("it may be read").0;
+                    let want = if n == OWN { 0xee } else { text_at('a', n) };
+                    assert_eq!(
+                        was, want,
+                        "a page of its own is {OWN}, and page {n} of the {who}"
+                    )
+                }
+            })
+        }
+        drop((parent, child));
+        cx.drain();
+    })
+}
+
+/// A thread reads a page of a file, and has found nothing there. Meanwhile another one of the same program unmaps the page beside
+/// it. The neighbours that come are those that are still mapped.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn neighbours_are_what_is_mapped_by_then() {
+    static UNMAP: Meeting = Meeting::new("an unmap comes in the middle of a touch");
+    const GONE: usize = 3;
+    alone("objects::neighbours_are_what_is_mapped_by_then", || {
+        on(2, 32 << 20, 100, |cx| {
+            let files = Files::new(&[('a', text('a', 8 * PAGE))]);
+            Fake::brings(Pages(8));
+            let mut touches = (cx.cpu.0 == 0).then(|| UNMAP.stays(cx.rounds()));
+            let mut unmaps = (cx.cpu.0 == 1).then(|| UNMAP.comes(cx.rounds()));
+            for _ in 0..cx.rounds() {
+                let space = Active::shared(cx);
+                if cx.cpu.0 == 0 {
+                    files.map(cx, &space, ('a', 0), pages(0, 6), READ)
+                }
+                cx.meet();
+                if let Some(unmap) = &mut touches {
+                    // Its block and its page tables, and it holds nothing while it takes them.
+                    let has_a_frame = Place::Counts(Count::FrameOut);
+                    let was = OneEach::during(has_a_frame, &mut || unmap.stay(), || {
+                        read(cx, &space, va(place(GONE - 1)))
+                    });
+                    assert_eq!(was.expect("it may be read").0, text_at('a', GONE - 1))
+                } else if let Some(touch) = &mut unmaps {
+                    touch.wait();
+                    unmap(cx, &space, pages(GONE as u64, 1)).expect("nobody kills it");
+                    touch.come()
+                }
+                cx.meet();
+                // The others are the first part's, which ends there.
+                let want: [_; 8] = array::from_fn(|n| (n < GONE).then(|| text_at('a', n)));
+                assert_eq!(there(), want, "what came beside an unmap");
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet();
+                cx.round_done()
+            }
+        })
+    })
+}
+
 /// The CPU runs what is in the image, also after the program was forked, and when the page could only be read before.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
@@ -438,6 +764,16 @@ fn an_images_code_runs() {
             }
             panic!("a fault that never ends")
         };
+        // A page that comes with another one is code too.
+        Fake::brings(Pages(4));
+        let space = Active::own(cx);
+        files.map(cx, &space, ('a', 0), pages(0, 3), RUN);
+        assert_eq!(runs(cx, &space, 0), 1, "a fault for a page");
+        for n in 1..3 {
+            assert_eq!(runs(cx, &space, n), 0, "it came with its neighbour")
+        }
+        drop(space);
+        Fake::brings(Pages(1));
         let parent = Active::own(cx);
         files.map(cx, &parent, ('a', 0), pages(0, 2), RUN);
         files.map(cx, &parent, ('a', 2), pages(2, 1), READ);
@@ -464,24 +800,8 @@ fn protect_cant_give_more() {
     alone_with_files("objects::protect_cant_give_more", |cx| {
         let files = Files::new(&[('a', text('a', 2 * PAGE))]);
         let space = Active::own(cx);
-        let object = files.object(cx, 'a');
-        let most = Rights {
-            write: false,
-            execute: true,
-        };
-        let shared = |cx: &mut Cx, rights| {
-            let source = Source {
-                object: object.clone(),
-                first: PageNr(0),
-                most,
-            };
-            let new = NewMapping {
-                rights: Some(rights),
-                mark: Mark::default(),
-                what: Mapped::Shared(source),
-            };
-            map_at(cx, &space, Some(pages(0, 1).start), 2, new).map(drop)
-        };
+        let shared =
+            |cx: &mut Cx, rights| files.share(cx, &space, ('a', 0), pages(0, 2), rights, RUN);
         assert_eq!(shared(cx, WRITE), Err(MapError::Refused), "a new one");
         assert_eq!(first_in(cx, &space, pages(0, 2)), None, "nothing is there");
         shared(cx, READ).expect("it may be read");
@@ -490,12 +810,12 @@ fn protect_cant_give_more() {
         let to = |cx: &mut Cx, rights| protect(cx, &space, pages(0, 2), rights);
         assert_eq!(to(cx, Some(WRITE)), Err(MapError::Refused), "later");
         let its = first_in(cx, &space, pages(0, 2)).expect("it's there");
-        assert_eq!((its.rights, its.most), (Some(READ), Some(most)));
+        assert_eq!((its.rights, its.most), (Some(READ), Some(RUN)));
         assert!(write(cx, &space, va(place(1)), 1).is_err(), "nobody may");
         for rights in [Some(RUN), None, Some(READ)] {
             to(cx, rights).expect("less than it can have")
         }
-        drop((space, object));
+        drop(space);
         cx.drain();
     })
 }
@@ -678,7 +998,8 @@ fn a_right_that_comes_and_goes() {
             );
             step(cx, Forks::OnceItMayNot, WRITE);
             let (parent, child) = (parent.leave(), child.expect("it forked"));
-            for (space, byte) in [(&child, 0xc0), (&parent, 0xa0)] {
+            // Both have one list, so the first one that writes needs a list of its own as well.
+            for (space, byte, lists) in [(&child, 0xc0, 1), (&parent, 0xa0, 0)] {
                 Active::with(cx, space, |cx, space| {
                     protect(cx, space, pages(0, 1), Some(WRITE)).expect("it's mapped");
                     assert_eq!(
@@ -689,7 +1010,8 @@ fn a_right_that_comes_and_goes() {
                     let cost = costs(cx, |cx| {
                         write(cx, space, at, byte).expect("it may be written");
                     });
-                    assert_eq!(cost[..2], [1, 1], "a page of its own, and a copy: {when:?}");
+                    let want = [1 + lists, 1];
+                    assert_eq!(cost[..2], want, "a page of its own, and a copy: {when:?}");
                     protect(cx, space, pages(0, 1), Some(READ)).expect("it's mapped");
                     let end = write(cx, space, at, 1);
                     assert!(
