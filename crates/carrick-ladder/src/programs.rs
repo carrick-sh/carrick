@@ -287,6 +287,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("packs"),
     linux("regroup"),
     linux("clones"),
+    linux("refusedforks"),
     linux("null"),
     linux("descriptors"),
     linux("manyfiles"),
@@ -664,6 +665,7 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("regroup")
     },
     Case::plain("clones"),
+    Case::plain("refusedforks"),
     Case::plain("null"),
     Case::plain("descriptors"),
     Case::plain("manyfiles"),
