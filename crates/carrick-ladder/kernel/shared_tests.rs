@@ -9,7 +9,7 @@ use crate::{
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
 use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{AccessError, MapError, NoFork, Ref};
+use carrick_mem::{AccessError, Allowed, MapError, NoFork, Ref};
 use carrick_wire::Count;
 use core::{
     array, iter,
@@ -54,6 +54,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_fork_in_the_middle_of_a_touch" => a_fork_in_the_middle_of_a_touch(cx),
         "a_touch_waits_for_a_fork" => a_touch_waits_for_a_fork(cx),
         "a_touch_comes_between_two_pieces" => a_touch_comes_between_two_pieces(cx),
+        "a_write_comes_before_the_flush" => a_write_comes_before_the_flush(cx),
         "a_fork_finds_each_open_page" => a_fork_finds_each_open_page(cx),
         "what_goes_in_one_stays_in_the_other" => alone(cx, what_goes_in_one_stays_in_the_other),
         "two_that_leave_one_list_at_once" => two_that_leave_one_list_at_once(cx),
@@ -1446,6 +1447,88 @@ fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
         }
         cx.drain();
         cx.meet();
+        cx.round_done()
+    }
+}
+
+/// Where a thread that changes rights is held up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// It is about to flush, after one piece or after two.
+    BeforeTheFlush(usize),
+    /// In the first of two pieces, and once more in the second.
+    InBothPieces,
+}
+/// One thread gives pages their right to write back. The first page's entry says so already, and no CPU has flushed. At that
+/// moment another thread writes there, on a CPU that remembers the old entry. It's refused once. It isn't refused again and again until
+/// the first thread goes on.
+fn a_write_comes_before_the_flush(cx: &mut Cx) {
+    static HELD: Meeting = Meeting::new("a thread writes before the flush that its right needs");
+    use Held::{BeforeTheFlush, InBothPieces};
+    const ALL: [Held; 3] = [BeforeTheFlush(1), BeforeTheFlush(600), InBothPieces];
+    const TIMES: u32 = 4;
+    let mut changes = (cx.cpu.0 == 0).then(|| HELD.stays(TIMES * cx.rounds()));
+    let mut writes = (cx.cpu.0 == 1).then(|| HELD.comes(TIMES * cx.rounds()));
+    let space = Active::shared(cx);
+    for _ in 0..cx.rounds() {
+        for held in ALL {
+            let (pages, times) = match held {
+                BeforeTheFlush(pages) => (pages, 1),
+                InBothPieces => (600, 2),
+            };
+            let all = range(place(0), pages);
+            if cx.cpu.0 == 0 {
+                map(cx, &space, Some(all.start), pages, WRITE).expect("room");
+                touch(cx, &space, all);
+                // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
+                let first = range(place(0), pages.min(512));
+                protect(cx, &space, first, Some(READ)).expect("it's mapped")
+            }
+            cx.meet();
+            read(cx, &space, all.start).expect("it may be read");
+            cx.meet();
+            if let Some(there) = &mut changes {
+                let done = match held {
+                    BeforeTheFlush(_) => {
+                        let flush = Place::Counts(Count::Flush);
+                        let change = || protect(cx, &space, all, Some(WRITE));
+                        OneEach::during(flush, || there.stay(), change)
+                    }
+                    InBothPieces => space.change(&mut cx.at, &cx.me, |mapped, at| {
+                        mapped.protect(at, &cx.me, all, |part| {
+                            there.stay();
+                            let (rights, mark) = (Some(WRITE), part.mark);
+                            Some(Allowed { rights, mark })
+                        })
+                    }),
+                };
+                done.expect("it's mapped")
+            } else if let Some(there) = &mut writes {
+                there.wait();
+                fence(Acquire);
+                // It comes when it falls asleep, because it has to wait for the other one.
+                let mut came = 0;
+                let mut come = || {
+                    came += 1;
+                    there.come();
+                    came == times
+                };
+                let faults = OneEach::during_if(Place::FallsAsleep, &mut come, || {
+                    write(cx, &space, all.start, 1).expect("it may be written")
+                });
+                while came < times {
+                    came += 1;
+                    there.come()
+                }
+                assert_eq!(faults, 1, "refusals of a write that is allowed: {held:?}")
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                unmap(cx, &space, all).expect("room")
+            }
+            cx.drain();
+            cx.meet()
+        }
         cx.round_done()
     }
 }

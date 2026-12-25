@@ -21,8 +21,8 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory, NewMapping,
-    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
+    About, AccessError, Allowed, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory,
+    NewMapping, NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -165,6 +165,7 @@ mod rows {
         a_fork_in_the_middle_of_a_touch: 100;
         a_touch_waits_for_a_fork: 100;
         a_touch_comes_between_two_pieces: 30;
+        a_write_comes_before_the_flush: 10;
         a_fork_finds_each_open_page: 20;
         what_goes_in_one_stays_in_the_other: 1;
         two_that_leave_one_list_at_once: 200;
@@ -1352,6 +1353,13 @@ struct Victim {
     stays: Rc<RefCell<Stays<'static>>>,
 }
 impl Victim {
+    /// A new thread on this CPU, and the next one that dies.
+    fn new_thread(&self, cx: &mut Cx) {
+        let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+        self.killer.who.store(word, Release);
+        // SAFETY: this thread's own. The one before is never used again.
+        cx.me = unsafe { Current::new(word) }
+    }
     /// Does `f` as a thread that is killed right after `then`, before the kernel's look number `n` at a frame. Says how
     /// often it looked after that.
     fn dies<R>(
@@ -1361,20 +1369,14 @@ impl Victim {
         then: impl FnOnce() + 'static,
         f: impl FnOnce(&mut Cx) -> R,
     ) -> (R, u32) {
-        let new_thread = |cx: &mut Cx| {
-            let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-            self.killer.who.store(word, Release);
-            // SAFETY: this thread's own. The one before is never used again.
-            cx.me = unsafe { Current::new(word) }
-        };
-        new_thread(cx);
+        self.new_thread(cx);
         let stays = self.stays.clone();
         let stay = move || {
             then();
             stays.borrow_mut().stay()
         };
         let (done, all) = at_look(n, stay, || f(cx));
-        new_thread(cx);
+        self.new_thread(cx);
         (done, all - n)
     }
 }
@@ -1533,6 +1535,78 @@ fn a_kill_ends_a_read_within_a_turn() {
                 drop(child);
                 cx.drain()
             }
+        })
+    })
+}
+/// A thread writes to a page while another one gives a long range the right to that. The entry allows it already, but no CPU has
+/// flushed, so the write has to wait until the change is over. A third thread kills it there. It goes at once, and doesn't wait for
+/// the second piece.
+#[test]
+fn a_kill_ends_the_wait_for_a_new_right() {
+    static KILLER: Killer = Killer::new("a kill comes while a write waits for its right");
+    static FIRST: Meeting = Meeting::new("a write comes in the first piece of a change of rights");
+    static SECOND: Meeting =
+        Meeting::new("the change is in its second piece until the kill has come");
+    alone("a_kill_ends_the_wait_for_a_new_right", || {
+        on(3, 16 << 20, 0, |cx| {
+            let all = pages(0, 600);
+            let space = Active::shared(cx);
+            match cx.cpu.0 {
+                0 => {
+                    let (mut first, mut second) = (FIRST.stays(1), SECOND.stays(1));
+                    map(cx, &space, Some(all.start), 600, WRITE).expect("room");
+                    touch(cx, &space, all);
+                    // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
+                    protect(cx, &space, pages(0, 512), Some(READ)).expect("it's mapped");
+                    cx.meet();
+                    let mut pieces = 0;
+                    let done = space.change(&mut cx.at, &cx.me, |mapped, at| {
+                        mapped.protect(at, &cx.me, all, |part| {
+                            pieces += 1;
+                            match pieces {
+                                1 => first.stay(),
+                                _ => second.stay(),
+                            }
+                            let (rights, mark) = (Some(WRITE), part.mark);
+                            Some(Allowed { rights, mark })
+                        })
+                    });
+                    done.expect("it's mapped")
+                }
+                1 => {
+                    let mut first = FIRST.comes(1);
+                    let victim = KILLER.victim(1);
+                    victim.new_thread(cx);
+                    cx.meet();
+                    first.wait();
+                    // First it waits for the list, and is next. Then it waits for the change.
+                    let mut waits = 0;
+                    let falls_asleep = || {
+                        waits += 1;
+                        match waits {
+                            1 => first.come(),
+                            _ => victim.stays.borrow_mut().stay(),
+                        }
+                        waits == 2
+                    };
+                    let done = OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
+                        space.resolve(&mut cx.at, &cx.me, all.start, Access::Write)
+                    });
+                    assert!(
+                        matches!(done, Err(AccessError::Killed(_))),
+                        "a write waited for all of a change, and had been killed: {done:?}"
+                    );
+                    victim.new_thread(cx)
+                }
+                _ => {
+                    let mut second = SECOND.comes(1);
+                    cx.meet();
+                    KILLER.kills(cx, 1);
+                    second.wait();
+                    second.come()
+                }
+            }
+            cx.meet()
         })
     })
 }

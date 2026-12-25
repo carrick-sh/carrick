@@ -437,6 +437,10 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             }
         })
     }
+    /// Whether an entry has changed since the last flush.
+    pub(crate) fn has_changes(&self) -> bool {
+        self.range.is_some()
+    }
     /// Flushes, waits for every CPU, and gives back the pages. After that it's empty, and can be used again.
     /// Nobody waits for a flush while holding a spinlock.
     pub fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {

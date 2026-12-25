@@ -145,6 +145,12 @@ carrick_wire::mistakes! {
     EachPieceJoins => ["carrick-ladder rows::a_long_change_is_one" says "what is new, and nobody has touched"];
     /// Every CPU is interrupted for each piece of a change of rights, and not once for all of it.
     EachPieceFlushes => ["carrick-ladder rows::a_change_costs_one_flush" says "flushes, once the rights are"];
+    /// Somebody changes rights, lets go of the list, and flushes only then. Whoever uses a new right in between is refused again and
+    /// again, by what its CPU remembers.
+    AChangeFlushesLater => ["carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends"];
+    /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
+    NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
+        says "refusals of a write that is allowed"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "PAGE: a new mapping has old pages"];
     /// A block stays when its last mapping has gone, and so does its page table.
