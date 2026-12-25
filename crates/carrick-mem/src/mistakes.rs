@@ -442,7 +442,8 @@ carrick_wire::mistakes! {
     /// each gets a page of its own.
     AForkTakesSharedMemoryApart => ["carrick-ladder rows::one_list_has_both" says "page 0 of 0, in",
         "carrick-ladder rows::a_fork_leaves_shared_memory_open" says "a fork",
-        "carrick-ladder a_parent_comes_in_at_any_look_of_its_child" says "what is shared: Touches at look"];
+        "carrick-ladder a_parent_comes_in_at_any_look_of_its_child" says "what is shared: Touches at look",
+        "carrick-ladder objects::random::random_programs" says " of program "];
     /// A page of shared memory, or of an image, takes no memory of the space's own. So whoever shows it for the first time leaves
     /// the list as it is, though another space has it too.
     OnlyAPageOfItsOwnChangesTheList => ["carrick-ladder rows::one_list_has_both" says "PAGE: a list changes that another space has too",

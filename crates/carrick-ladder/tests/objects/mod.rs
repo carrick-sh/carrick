@@ -1,13 +1,14 @@
 //! Mappings of an image's files. The host maps the image as it does for a real machine, so Miri can't run these.
 use super::*;
-use carrick_arch::{Pages, Rights};
+use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_mem::{MemObject, PageNr, Source};
 use carrick_sync::Until;
 use shared_tests::{fork, glances, read, write};
-use space_tests::{ALL, get, map_at, put};
+use space_tests::{ALL, get, put};
 use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
+
+mod random;
 
 /// The bytes of a file whose name is one letter. No two of its pages begin alike, and no two files.
 fn text(name: char, len: usize) -> Vec<u8> {
