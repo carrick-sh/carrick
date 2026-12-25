@@ -1147,14 +1147,16 @@ fn a_signal_may_come_before_the_end() {
                     test.stumble(program, Stumble::NoMemory, Spots::Late(place), budget)
                 });
                 let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
-                in_vain.push(came);
                 // If its parent copies a page first, the child has a fault less before its fork. So the fork itself may have the
                 // name of this place, and it's refused.
                 assert!(
                     matches!(came, Came::EndedBefore | Came::Missed | Came::Refused),
                     "{signal} should have come first, and it was {came:?}"
                 );
-                came == Came::EndedBefore && in_vain.pop().is_some()
+                if came != Came::EndedBefore {
+                    in_vain.push(came)
+                }
+                came == Came::EndedBefore
             });
             assert!(came_first, "{signal} never came first: {in_vain:?}");
             println!("{signal} came first, and before that {in_vain:?}")
