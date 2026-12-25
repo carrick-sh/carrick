@@ -19,7 +19,7 @@ use core::{
     cell::Cell,
     marker::PhantomData,
     mem::ManuallyDrop,
-    ops::{Range, RangeInclusive},
+    ops::Range,
     ptr::NonNull,
     slice,
     sync::atomic::{
@@ -240,34 +240,27 @@ struct FreeFrames<S: Sys> {
 /// holds, and a kill needn't end it.
 #[derive(Clone, Copy, Debug)]
 struct Lack {
-    /// Runs of at least 2ⁿ frames, and at most.
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
-    least: u8,
-    /// Bare until #4616: how long a run is, as a power of two.
-    most: u8,
+    lengths: Lengths,
     /// So many turns have to be over.
     ///
     /// Bare: a count of turns.
     turns: u64,
 }
-/// A run that is out from now on.
-struct Found {
-    first: Frame,
-    /// Somebody may have had it before.
-    used: bool,
-    /// Bare until #4616: how long a run is, as a power of two.
-    n: u8,
-}
+/// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
+#[derive(Clone, Copy, Debug)]
+struct Lengths([u8; 2]);
+/// It's out from now on. True if somebody may have had it before.
+type Found<S> = (Run<S>, bool);
 impl<S: Sys> State for FreeFrames<S> {
     type Want = Lack;
-    type Got = Option<Found>;
+    type Got = Option<Found<S>>;
     const NAME: &'static str = "memory that is on its way back";
     /// Frames are there, or whoever had any on its list has given them back, and others have them.
     ///
     /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
     fn ready(&self, want: &Lack) -> bool {
-        let mut enough = self.runs.iter().skip(usize::from(want.least));
+        let Lengths([least, _]) = want.lengths;
+        let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
         let mut over = self.turns >= want.turns;
         if wrong!(WaitsUntilNobodyGives) {
@@ -275,8 +268,8 @@ impl<S: Sys> State for FreeFrames<S> {
         }
         is_there || over
     }
-    fn take(&mut self, want: &Lack) -> Option<Found> {
-        self.longest(want.least..=want.most)
+    fn take(&mut self, want: &Lack) -> Option<Found<S>> {
+        self.longest(want.lengths)
     }
 }
 impl<S: Sys> Prompt for FreeFrames<S> {}
@@ -310,17 +303,16 @@ impl<S: Sys> FreeFrames<S> {
         }
     }
     /// The longest of these that there is, which is out from now on.
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
-    fn longest(&mut self, lengths: RangeInclusive<u8>) -> Option<Found> {
+    fn longest(&mut self, Lengths([least, most]): Lengths) -> Option<Found<S>> {
         let frames = &S::memory().frames;
-        let found = lengths.rev().find_map(|n| {
+        let (run, used) = (least..=most).rev().find_map(|n| {
             let (first, used) = frames.find(self, n)?;
-            Some(Found { first, used, n })
+            let from = PhantomData;
+            Some((Run { first, n, from }, used))
         })?;
-        self.out += 1 << found.n;
+        self.out += 1 << run.n;
         self.runs_out += 1;
-        Some(found)
+        Some((run, used))
     }
     /// Bare until #4616: how long a run is, as a power of two.
     fn runs(&mut self, n: u8) -> &mut FreeList {
@@ -394,33 +386,30 @@ impl<S: Sys> Frames<S> {
         at: &mut At<'_, H>,
         n: u8,
     ) -> Result<Run<S>, NoMemory> {
-        self.take_longest(at, n..=n)
+        self.take_longest(at, Lengths([n, n]))
     }
     /// The same, for the greatest of these `n` that there is.
     ///
     /// All memory comes from here, so this is the one place where it runs out. That's only so if none is on its way back either:
     /// if a CPU has some on its list, this waits for it ([`Lack`]).
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
     fn take_longest<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
-        lengths: RangeInclusive<u8>,
+        lengths: Lengths,
     ) -> Result<Run<S>, NoMemory> {
-        if *lengths.end() > LARGEST {
+        if lengths.0[1] > LARGEST {
             return Err(NoMemory);
         }
         let found = self.free.with(at, |free, _| {
             if !S::may_allocate() {
                 return Err(None);
             }
-            let (least, most) = (*lengths.start(), *lengths.end());
             free.longest(lengths).ok_or_else(|| {
                 if wrong!(NobodyWaitsForMemory) {
                     return None;
                 }
                 let turns = free.turns_for(self.gives.load(Relaxed))?;
-                Some(Lack { least, most, turns })
+                Some(Lack { lengths, turns })
             })
         });
         let found = match found {
@@ -428,14 +417,9 @@ impl<S: Sys> Frames<S> {
             Err(None) => None,
             Err(Some(lack)) => S::with_me(|me| self.free.wait_prompt(at, me, lack)).flatten(),
         };
-        let Found { first, used, n } = found.ok_or(NoMemory)?;
-        let run = Run {
-            first,
-            n,
-            from: PhantomData,
-        };
+        let (run, used) = found.ok_or(NoMemory)?;
         if used {
-            let place = S::A::window(first);
+            let place = S::A::window(run.first);
             // SAFETY: it was free, and now it's ours.
             unsafe {
                 check_poison(place, run.bytes());
@@ -681,7 +665,7 @@ impl<S: Sys> Buffer<S> {
     pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
         may_run_out::<S>()?;
-        let run = S::memory().frames.take_longest(at, least..=n)?;
+        let run = S::memory().frames.take_longest(at, Lengths([least, n]))?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))
     }
