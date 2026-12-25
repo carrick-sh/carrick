@@ -35,55 +35,67 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
     }
 }
 
-/// The cases of slice 2 that nobody has refused a call yet. **Whether they would notice a missing one, nobody knows.** All else
-/// about their records is checked.
+/// A case whose calls nobody can hear yet.
+#[derive(Debug)]
+pub struct Unheard {
+    pub case: &'static str,
+    /// It has to leave this list before this slice begins.
+    pub until: u8,
+}
+const fn until_5(case: &'static str) -> Unheard {
+    Unheard { case, until: 5 }
+}
+/// The cases of later slices that get signals on purpose, again and again. **What they answer is recorded and checked as ever. Which
+/// calls they make isn't, and nobody knows whether they would notice a missing one.**
 ///
-/// Slice 2's last pieces land one after another, and each brings programs with records from before. They would all wait for each
-/// other if they had to be recorded again first. So for as long, a name may be here instead. It goes as soon as its records
-/// have the answers, and the whole list goes when slice 2 closes: <https://github.com/carrick-sh/carrick/issues/4823>.
+/// Whoever listens keeps each call waiting for a moment. A signal with a handler ends that wait, and the call says EINTR, which
+/// Linux never says there otherwise. So the case says something else, by chance: <https://github.com/carrick-sh/carrick/issues/4895>.
 ///
-/// `packs`, `strikes` and `targets` can't be asked yet. They send signals to everybody or to their own group, and `refuses calls`
-/// is one of those: it ends, and the program hears ENOSYS from then on.
-///
-/// `reads_input` is another matter. `refuses` puts the null device where its input is. All records name the `refuses` that they
-/// were taken with, so they'd all have to be taken again if it learnt to leave an input alone.
-pub const NOT_ASKED_YET: &[&str] = &[
-    "another",
-    "carries",
-    "mappings",
-    "mappings-child",
-    "packs",
-    "reads_input",
-    "signals",
-    "strikes",
-    "targets",
+/// It isn't for a case of slice 2, or for any that has to pass. Whether a case could leave the list, no test says: it goes wrong only
+/// now and then, so a few good runs prove nothing.
+pub const UNHEARD: &[Unheard] = &[
+    until_5("clock_nanosleep-signals"),
+    until_5("epoll-signals"),
+    until_5("futex-pi-signals"),
+    until_5("rt_sigaction-handler"),
+    until_5("rt_sigtimedwait-sleeps"),
+    until_5("select-old"),
+    until_5("wait4-signals"),
 ];
-
-/// What is wrong with such a list. For each case of slice 2, `lacking` has the CPUs whose record lacks the answers.
-pub fn not_asked_yet(list: &[&str], lacking: &BTreeMap<&str, Vec<&str>>) -> Vec<String> {
+/// Whether nobody listens to this case.
+pub fn is_unheard(case: &str) -> bool {
+    UNHEARD.iter().any(|unheard| unheard.case == case)
+}
+/// What is wrong with such a list. `early` has the cases of each slice that hasn't begun, and whether a record of theirs has a list of
+/// calls.
+pub fn unheard(list: &[Unheard], early: &BTreeMap<&str, (u8, bool)>) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (name, cpus) in lacking {
-        if !cpus.is_empty() && !list.contains(name) && !wrong!(NobodyIsMissedOnTheList) {
-            wrong.push(format!(
-                "nobody has refused {name} its calls on {}. The test `native_linux_agrees_with_the_record` does that on \
-                 GitHub, on both CPUs, and prints the records to commit. If that can't wait, and only \
-                 until slice 2 closes: put it into NOT_ASKED_YET in src/refused.rs",
-                cpus.join(" and ")
-            ))
-        }
-    }
-    for name in list {
-        match lacking.get(name) {
+    for Unheard { case, until } in list {
+        match early.get(case) {
+            None if wrong!(AnybodyMayGoUnheard) => {}
             None => wrong.push(format!(
-                "slice 2 has no case {name}: take it off NOT_ASKED_YET in src/refused.rs"
+                "{case} is no case of a later slice. Whoever has to pass needs a list of its calls. Take it off UNHEARD in \
+                 src/refused.rs (#4895)"
             )),
-            Some(cpus) if cpus.is_empty() && !wrong!(TheListKeepsWhoIsDone) => wrong.push(format!(
-                "the records of {name} have the answers: take it off NOT_ASKED_YET in src/refused.rs"
+            Some((slice, _)) if slice != until => wrong.push(format!(
+                "{case} is of slice {slice}, and has to leave UNHEARD in src/refused.rs before that, not before slice {until}"
+            )),
+            Some((_, true)) => wrong.push(format!(
+                "a record of {case} has a list of its calls: take it off UNHEARD in src/refused.rs, or the list out of the record"
             )),
             Some(_) => {}
         }
     }
     wrong
+}
+/// So that nobody believes they were asked.
+pub fn say_who_is_unheard() -> String {
+    let names: Vec<_> = UNHEARD.iter().map(|unheard| unheard.case).collect();
+    format!(
+        "NOT ASKED: {} cases of later slices have no list of their calls (#4895): {}",
+        names.len(),
+        names.join(" ")
+    )
 }
 
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
@@ -236,7 +248,15 @@ pub const EXCEPTIONS: &[Exception] = &[
         name: "prctl",
         call: both(157, 167),
         why: "prctl: without it the machine may make core dumps, and nobody reads them",
-        whose: Cases(&["mprotect", "mprotect-file", "mprotect-kinds"]),
+        whose: Cases(&[
+            "mprotect",
+            "mprotect-file",
+            "mprotect-kinds",
+            "packs",
+            "signals",
+            "strikes",
+            "targets",
+        ]),
     },
     Exception {
         name: "openat",
@@ -260,6 +280,12 @@ pub const EXCEPTIONS: &[Exception] = &[
         whose: Cases(&["exitgroupmainthreads", "exitgroupthreads"]),
     },
 ];
+/// What a call is called, if an exception names it. Otherwise it is its number.
+pub fn name(call: u32, arch: TargetArch) -> String {
+    let mut all = EXCEPTIONS.iter();
+    let one = all.find(|one| one.call.on(arch) == Some(call));
+    one.map_or_else(|| format!("call {call}"), |one| one.name.to_owned())
+}
 /// Whether this case may print its record on a Linux without this call.
 pub fn needs_no_notice(case: &Case, call: u32, arch: TargetArch) -> io::Result<bool> {
     for one in EXCEPTIONS {
@@ -293,45 +319,19 @@ fn asks_itself(source: &str, call: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// `done` has its answers on both CPUs, `half` on one, and `new` on none.
-    fn wrong_with(list: &[&str]) -> Vec<String> {
-        let lacking = [
-            ("done", vec![]),
-            ("half", vec!["aarch64"]),
-            ("new", vec!["x86_64", "aarch64"]),
-        ];
-        not_asked_yet(list, &BTreeMap::from(lacking))
-    }
+    /// Slice 2's cases aren't early, and neither is one whose slice has begun.
     #[test]
-    fn who_isnt_asked_is_on_the_list() {
-        assert_eq!(wrong_with(&["half", "new"]), [""; 0]);
-        let wrong = wrong_with(&["half"]);
+    fn only_a_later_slice_has_cases_that_nobody_hears() {
+        let early = BTreeMap::from([("signals5", (5, false)), ("heard5", (5, true))]);
+        let wrong = |case, until| unheard(&[Unheard { case, until }], &early).join("\n");
+        assert_eq!(wrong("signals5", 5), "");
+        let of_slice_2 = wrong("wait4", 5);
         assert!(
-            wrong.len() == 1 && wrong[0].starts_with("nobody has refused new its calls"),
-            "nobody misses `new`: {wrong:?}"
+            of_slice_2.contains("Whoever has to pass"),
+            "`wait4` can go unheard"
         );
-        let wrong = wrong_with(&["new"]);
-        assert!(
-            wrong.len() == 1
-                && wrong[0].starts_with("nobody has refused half its calls on aarch64"),
-            "nobody misses `half`: {wrong:?}"
-        );
-    }
-    #[test]
-    fn whoever_has_been_asked_leaves_the_list() {
-        let wrong = wrong_with(&["done", "half", "new"]);
-        assert!(
-            wrong.len() == 1 && wrong[0].starts_with("the records of done have the answers"),
-            "`done` can stay: {wrong:?}"
-        );
-    }
-    #[test]
-    fn the_list_has_no_unknown_name() {
-        let wrong = wrong_with(&["half", "new", "nobody"]);
-        assert!(
-            wrong.len() == 1 && wrong[0].starts_with("slice 2 has no case nobody"),
-            "{wrong:?}"
-        );
+        assert!(wrong("signals5", 6).contains("is of slice 5"));
+        assert!(wrong("heard5", 5).contains("has a list of its calls"));
     }
 
     #[test]
