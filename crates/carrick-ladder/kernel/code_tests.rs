@@ -2,12 +2,15 @@
 use crate::{
     cx::Cx,
     shared_tests::{self, dares, glances},
-    space_tests::{self, Active, RUN, Space, WRITE, map, protect, put, range, touch, unmap, va},
+    space_tests::{
+        self, Active, RUN, Space, WRITE, map, protect, put, range, relocate, touch, unmap, va,
+    },
     start,
 };
 use carrick_arch::{Access, Arch, PAGE, Ticks, Trap, UserRegs, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_mem::Leaves;
 use carrick_wire::{Count, bytes_of};
 use core::sync::atomic::{
     AtomicU64,
@@ -20,6 +23,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "code_runs_once_it_may" => code_runs_once_it_may(cx),
         "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
+        "moved_code_runs" => moved_code_runs(cx),
         "a_big_space_is_written_again" => a_big_space_is_written_again(cx),
         "a_page_mapped_just_now" => a_page_mapped_just_now(cx),
         _ => return false,
@@ -118,6 +122,61 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
             let old = matches!(trap, Trap::Syscall { .. });
             assert!(!old, "a CPU ran old code, and it was another program's");
         }
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+}
+
+/// Three pages of code move, and run at their new place. Then other code is where they were, and that runs there. A CPU may still
+/// know the old code by its address.
+pub fn moved_code_runs(cx: &mut Cx) {
+    const PAGES: usize = 3;
+    /// How many pages from the start of a block, first here and then there: the same place in it, and another one.
+    const PLACES: [[usize; 2]; 2] = [[7, 7], [7, 300]];
+    let page = |at: UserVa, n: usize| va(at.get() + (n * PAGE) as u64);
+    for round in 0..cx.rounds() {
+        let [from, to] = PLACES[round as usize % 2];
+        let old = va((1 << 30) + (from * PAGE) as u64);
+        let new = va((1 << 31) + (to * PAGE) as u64);
+        let space = Active::own(cx);
+        let mut comes = |cx: &mut Cx, first: u16| {
+            map(cx, &space, Some(old), PAGES, WRITE).expect("room");
+            for n in 0..PAGES {
+                let mut code = [0; 8];
+                code.copy_from_slice(bytes_of(&says(first + n as u16)));
+                put(cx, &space, page(old, n).get(), &mut code).expect("it may be written");
+            }
+            protect(cx, &space, range(old, PAGES), Some(RUN)).expect("it's mapped");
+        };
+        let runs = |at: UserVa, first: u16| {
+            for n in 0..PAGES {
+                let says = (Trap::Syscall { imm: 0 }, u64::from(first) + n as u64);
+                assert_eq!(run(page(at, n)), says, "a CPU ran old code");
+            }
+        };
+        let first = (round % 1000) as u16 * 10;
+        comes(cx, first);
+        runs(old, first);
+        relocate(
+            cx,
+            &space,
+            range(old, PAGES),
+            range(new, PAGES),
+            Leaves::Nothing,
+        )
+        .expect("room");
+        runs(new, first);
+        let (trap, _) = run(old);
+        let access = Access::Execute;
+        assert_eq!(
+            trap,
+            Trap::PageFault { va: old, access },
+            "nothing is there"
+        );
+        comes(cx, first + 5);
+        runs(old, first + 5);
+        runs(new, first);
         drop(space);
         cx.drain();
         cx.round_done();
