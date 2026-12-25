@@ -181,7 +181,7 @@ pub fn as_one_by_one(cx: &mut Cx) {
             // Up to 128 bytes up or down. The long one goes any way.
             let (from, to) = match len {
                 0..=300 => (BESIDE + 128 + two, BESIDE + two + n % 256),
-                _ if n % 2 == 0 => (BESIDE + one, BESIDE + far),
+                _ if n.is_multiple_of(2) => (BESIDE + one, BESIDE + far),
                 _ => (BESIDE + far, BESIDE + one),
             };
             let end = from.max(to) + len + BESIDE;
