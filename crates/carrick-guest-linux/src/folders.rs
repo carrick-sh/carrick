@@ -10,13 +10,13 @@ use crate::{
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     paths::early,
-    signal,
+    signal::{self, until_a_signal},
 };
 use carrick_files::{FileEnd, Listed, Mark, Node};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, EntryHead, Errno, Fd, FileKind, Inode, Position};
 use carrick_mem::{AccessError, Space, Sys, Transfer};
-use carrick_sync::{At, Current, Locked, ObjectL, Top, Until};
+use carrick_sync::{At, Current, MayWaitForever, Mutex, PositionL, Until};
 use carrick_wire::{sent, wrong};
 use core::ops::ControlFlow::{self, Break, Continue};
 
@@ -51,7 +51,7 @@ pub(crate) fn getdents64<S: Sys>(
         } else {
             done
         };
-        let stretch = stretch(cx, folder, next, &to, behind, last)?;
+        let stretch = stretch(cx, me, folder, next, &to, behind, last)?;
         let Stretch { bytes, end, behind } = stretch;
         last = Some(behind);
         done = if wrong!(OnlyTheLastStretchCounts) {
@@ -68,7 +68,7 @@ pub(crate) fn getdents64<S: Sys>(
                     signal::breathe(cx, me)?
                 }
                 if wrong!(ASeekInThePauseIsMissed) {
-                    last = Some(next.with(&mut cx.at, |next, _| next.0))
+                    last = Some(in_turn(cx, me, next, |next, _| next.0)?)
                 }
                 continue;
             }
@@ -101,12 +101,38 @@ enum End {
     NoPlace(AccessError),
     File(FileEnd),
 }
+/// Has the folder's place to itself meanwhile. Others wait, and hear a signal that ends their process.
+///
+/// Whoever is in there copies at most [`IN_ONE_STRETCH`] names and waits for nobody else, so a wait is over soon. First come, first
+/// served. So somebody who seeks all the time keeps nobody from a list.
+pub(crate) fn in_turn<S: Sys, R>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    next: &Mutex<Next, PositionL, S>,
+    does: impl FnOnce(&mut Next, Turn<'_, '_, S>) -> R,
+) -> Result<R, Early> {
+    let until = if wrong!(AFolderIsWaitedForDeafly) {
+        Until::default()
+    } else {
+        until_a_signal()
+    };
+    let done = next.with(&mut cx.at, &cx.me, until, |next, at| {
+        let (me, space) = (&cx.me, &*cx.space);
+        does(next, Turn { at, me, space })
+    });
+    done.map_err(|why| signal::ended(cx, me, why))
+}
+/// What somebody has in his turn.
+pub(crate) struct Turn<'a, 'c, S: Sys> {
+    at: &'a mut At<'c, PositionL>,
+    me: &'a Current<'a, S>,
+    space: &'a Space<S>,
+}
 /// The next names, behind the first `done` bytes of `to`.
 ///
-/// They are copied before anybody knows whether they are ours, because only a copy tells how many of them the program has room
-/// for. Then, in one hold: if the folder's place is still where these names begin, it moves behind the last one. Otherwise somebody
-/// else has listed them meanwhile, or has gone elsewhere, and what is there now is written over them. So two processes that share
-/// a descriptor get each name once, and nobody holds anything while he copies.
+/// Only a copy tells how many of them the program has room for. So whoever lists has the folder's place from the look at it until it's
+/// behind the last name that was copied. Then two processes that share a descriptor get each name once, and nobody seeks in the
+/// middle of a copy.
 ///
 /// `last` is where the stretch before this one ended, if the call has had one. If the folder is somewhere else by now, the list ends
 /// there: whatever comes next, one answer of Linux has no name twice, and leaves none out.
@@ -114,51 +140,61 @@ enum End {
 /// Bare: a count of bytes.
 fn stretch<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     folder: &Node<S>,
-    next: &Locked<Next, ObjectL, S>,
+    next: &Mutex<Next, PositionL, S>,
     to: &RoomForNames,
     done: usize,
     last: Option<Position>,
 ) -> Result<Stretch, Early> {
-    loop {
-        let from = next.with(&mut cx.at, |next, _| next.0);
+    if wrong!(TwoGetTheSameNames) {
+        let from = in_turn(cx, me, next, |next, _| next.0)?;
+        let some = copied(&mut cx.at, &cx.me, &cx.space, folder, from, to, done);
+        in_turn(cx, me, next, |next, _| next.0 = some.behind)?;
+        return Ok(some);
+    }
+    in_turn(cx, me, next, |next, Turn { at, me, space }| {
+        let from = next.0;
         if last.is_some_and(|last| last != from) && !wrong!(AListGoesOnElsewhere) {
-            let (bytes, end) = (0, End::NoMore);
-            return Ok(Stretch {
-                bytes,
-                end,
-                behind: from,
-            });
+            let (bytes, end, behind) = (0, End::NoMore, from);
+            return Stretch { bytes, end, behind };
         }
-        let mut copy = Copy {
-            space: &cx.space,
-            to,
-            done,
-            names: 0,
-            behind: from,
-        };
-        let end = entries(&mut cx.at, &cx.me, folder, from, |at, me, one| {
-            copy.one(at, me, one)
-        });
-        let end = match end {
-            Ok(Continue(())) => End::NoMore,
-            Ok(Break(end)) => end,
-            Err(why) => End::File(why),
-        };
-        let (behind, bytes) = (copy.behind, copy.done.saturating_sub(done));
-        let ours = next.with(&mut cx.at, |next, _| {
-            let still_there = next.0 == from || wrong!(TwoGetTheSameNames);
-            if still_there && !wrong!(AListForgetsWhereItWas) {
-                next.0 = behind
-            }
-            still_there
-        });
-        if ours {
-            return Ok(Stretch { bytes, end, behind });
+        let some = copied(at, me, space, folder, from, to, done);
+        if !wrong!(AListForgetsWhereItWas) {
+            next.0 = some.behind
         }
-        if cx.breathe().is_err() {
-            return Err(Early::Dying);
-        }
+        some
+    })
+}
+/// The names from there on, and where the next ones begin.
+///
+/// Bare: a count of bytes.
+fn copied<S: Sys, H: MayWaitForever>(
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    space: &Space<S>,
+    folder: &Node<S>,
+    from: Position,
+    to: &RoomForNames,
+    done: usize,
+) -> Stretch {
+    let mut copy = Copy {
+        space,
+        to,
+        done,
+        names: 0,
+        behind: from,
+    };
+    let end = entries(at, me, folder, from, |at, me, one| copy.one(at, me, one));
+    let end = match end {
+        Ok(Continue(())) => End::NoMore,
+        Ok(Break(end)) => end,
+        Err(why) => End::File(why),
+    };
+    Stretch {
+        bytes: copy.done.saturating_sub(done),
+        end,
+        behind: copy.behind,
     }
 }
 /// A copy of names to a program.
@@ -174,9 +210,9 @@ struct Copy<'a, S: Sys> {
 }
 impl<S: Sys> Copy<'_, S> {
     /// All of an entry, or nothing that counts.
-    fn one(
+    fn one<H: MayWaitForever>(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         Entry { head, name, behind }: Entry<'_>,
     ) -> ControlFlow<End> {
@@ -229,12 +265,12 @@ impl<'a> Entry<'a> {
 /// The names from there on, until `each` breaks off.
 ///
 /// Place 0 is in front of `.`, 1 is in front of `..`, and from 2 on it's a [`Mark`] of `carrick-files` and 2 more.
-fn entries<S: Sys>(
-    at: &mut At<'_, Top>,
+fn entries<S: Sys, H: MayWaitForever>(
+    at: &mut At<'_, H>,
     me: &Current<'_, S>,
     folder: &Node<S>,
     from: Position,
-    mut each: impl FnMut(&mut At<'_, Top>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
+    mut each: impl FnMut(&mut At<'_, H>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
 ) -> Result<ControlFlow<End>, FileEnd> {
     const OWN: u64 = 2;
     if from == Position::START {

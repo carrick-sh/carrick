@@ -165,7 +165,7 @@ fn take<S: Sys>(
             got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
         What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
-        What::Folder(_, next) => Err(read::of_a_folder(cx, next, asked).into()),
+        What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         // Slice 3: standard input. The other two are never open for reading.
         What::Stream(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }

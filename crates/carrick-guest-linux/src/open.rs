@@ -22,7 +22,7 @@ use carrick_linux_abi::{
     OpenFlags, Owner, Position, RelativeTo,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Until};
+use carrick_sync::{Locked, Mutex, Until};
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -133,7 +133,7 @@ fn opened<S: Sys, C: Cpu>(
     let kind = found.there.as_ref().map(|there| there.attr.kind);
     let kind = at_the_end(how, flags, kind, found.wants)?;
     let there = found.there()?;
-    let next = || Locked::new(Next(Position::START));
+    let begin = Next(Position::START);
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.node), Access::Neither),
         How::File { access, .. } => {
@@ -145,8 +145,8 @@ fn opened<S: Sys, C: Cpu>(
             };
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
-                Kind::File => What::File(there.node, next()),
-                Kind::Folder => What::Folder(there.node, next()),
+                Kind::File => What::File(there.node, Locked::new(begin)),
+                Kind::Folder => What::Folder(there.node, Mutex::new(begin)),
                 Kind::Special => special(there, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
             };
