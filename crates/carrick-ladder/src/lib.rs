@@ -8,6 +8,8 @@ pub mod barrier;
 #[cfg(not(target_os = "none"))]
 pub mod cpus;
 #[cfg(not(target_os = "none"))]
+pub mod crash;
+#[cfg(not(target_os = "none"))]
 pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
@@ -21,6 +23,8 @@ pub mod hosted;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(target_os = "linux")]
+pub mod listen;
 #[cfg(not(target_os = "none"))]
 pub mod meetings;
 #[cfg(carrick_planted)]

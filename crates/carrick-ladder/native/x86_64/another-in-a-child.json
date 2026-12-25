@@ -1,8 +1,8 @@
 {
   "program": "another",
   "arch": "x86_64",
-  "program_sha256": "9e519fc4880e99e73994d74940a4a5d5f53b2a469196a4da4cdd9bab3ca75023",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "d3fbce689729c8b99944333c86e46a1620f3e54dd0ff8b567b54aefa15d975a2",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 2

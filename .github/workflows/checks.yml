@@ -100,6 +100,8 @@ jobs:
             if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
           done
       - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
       # The job `sync` has the crate that both parts leave out.
@@ -157,6 +159,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
       - run: scripts/mistakes.sh ${{ matrix.part }}
       # The product doesn't check whether a Shootdown was dropped. It flushes then. The test is ignored in any
       # other build, so look that it ran.
@@ -354,6 +358,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
         env:
           CARRICK_PART: elsewhere
@@ -386,6 +392,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture --exact native_linux_agrees_with_the_record early::the_records_are_what_linux_says
 
   # The ladder on our own arm64 CPU. `src/soft_arm64.rs` in carrick-ladder says which files, in which
