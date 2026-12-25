@@ -116,7 +116,7 @@ where
     }
     *cx.regs() = UserRegs::start(start.pc, start.sp);
     if !wrong!(OldVectorsStay) {
-        cx.extra(|extra| *extra = Default::default())
+        cx.begin_extra()
     }
     if !wrong!(AnExecNeverReopens) {
         cx.reopen(sole)

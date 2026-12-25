@@ -58,12 +58,15 @@ pub(crate) enum Begin<S: Sys> {
 /// [`Thread`] itself every thread would pay for them all its life.
 pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
 impl<S: Sys> Copied<S> {
-    /// Those that this CPU has now. A function of its own, because they are on the stack twice while they move.
+    /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
     #[inline(never)]
     pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
-        let mut extra = Default::default();
-        S::A::save_extra(&mut extra);
-        Ref::new(at, kernel.copies, Copied(extra))
+        Ref::made(
+            at,
+            kernel.copies,
+            || Copied(Default::default()),
+            |copied| S::A::save_extra(&mut copied.0),
+        )
     }
 }
 impl<S: Sys> Pooled for Copied<S> {
@@ -281,8 +284,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
     ///
-    /// Never a part of its caller. The state is large, and the caller would keep the room for it until it's done. `execve` goes
-    /// very deep after this (STACK).
+    /// Never a part of its caller. The state is large, and the caller would keep the room for it until it's done (STACK).
     #[inline(never)]
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
         let mut extra = Default::default();
@@ -291,6 +293,11 @@ impl<'a, S: Sys> Cx<'a, S> {
         if !wrong!(ExtraIsOnlyLookedAt) {
             S::A::load_extra(&extra)
         }
+    }
+    /// The state that a new program finds. Nobody needs the old one any more, so it isn't on the stack beside the new one, as in
+    /// [`extra`](Cx::extra). `execve` goes very deep after this (STACK).
+    pub fn begin_extra(&mut self) {
+        fresh_extra::<S::A>()
     }
     /// Behind everybody who is ready. Returns at once if nobody is. It doesn't look for a kill, because whoever
     /// goes back to its program does. A thread that has been killed goes before all others, so it has its CPU again at
