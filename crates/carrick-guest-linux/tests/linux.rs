@@ -233,6 +233,38 @@ fn linux_reads_a_length_as_we_do() {
         }
     }
 }
+/// If there isn't room for `.`, that is EINVAL. The upper half of the length counts for nothing.
+#[test]
+fn linux_reads_the_room_for_names_as_we_do() {
+    let (folder, room) = (File::open("/").expect("everybody's"), Room::new());
+    let fd = folder.as_raw_fd() as u64;
+    let least = EntryHead::whole(1);
+    let half = 1 << 31;
+    let lengths = [
+        0,
+        least as u64 - 1,
+        least as u64,
+        half - 1,
+        half,
+        half + PAGE as u64,
+        HIGH - 1,
+        HIGH,
+        HIGH | half,
+        HIGH | PAGE as u64,
+        1 << 63 | PAGE as u64,
+        u64::MAX,
+    ];
+    for len in lengths {
+        assert_eq!(linux(host::SYS_LSEEK, [fd, 0, 0]), 0);
+        let has_room = arg(room.0).room_for_names(arg(len)).len() >= least;
+        let says = linux(host::SYS_GETDENTS64, [fd, room.0, len]);
+        if has_room {
+            assert!((24..Room::LEN as u64).contains(&says), "room for {len:#x}");
+        } else {
+            assert_eq!(says, ours(Err(Errno::EINVAL)), "room for {len:#x}");
+        }
+    }
+}
 #[test]
 fn linux_reads_the_pieces_as_we_do() {
     let (null, room) = (null(), Room::new());

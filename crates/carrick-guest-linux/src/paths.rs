@@ -6,7 +6,7 @@
 //! **No program leaves its root.** `..` stays there, and a link that begins with a slash begins there. Whoever adds another
 //! way to get at a folder, such as `/proc/self/root` or a mount, has to think of it.
 use crate::{
-    Text,
+    Text, attributes,
     descriptors::What,
     exec,
     linux::{Early, LinuxThread},
@@ -15,7 +15,8 @@ use crate::{
 };
 use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, Owner, RelativeTo};
+pub(crate) use carrick_linux_abi::Wanted;
+use carrick_linux_abi::{Errno, FileKind, Mode, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
 use carrick_sync::{At, Current, Killed, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{must, stop, wrong};
@@ -172,7 +173,7 @@ fn begin<S: Sys>(
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => return Err(Errno::ENOTDIR),
         // The walk says ENOTDIR if it's no folder.
         What::File(node, _) | What::Folder(node, _) | What::Place(node) => node.clone(),
-        What::Null | What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+        What::Null(_) | What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ENOTDIR);
         }
     };
@@ -451,31 +452,19 @@ fn no_name(why: BadName) -> Errno {
 pub(crate) enum Who {
     Root,
 }
-/// What somebody may do with a file, or wants to. To go through a folder is `run`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Wanted {
-    pub(crate) read: bool,
-    pub(crate) write: bool,
-    pub(crate) run: bool,
-}
-impl Wanted {
-    pub(crate) const RUN: Wanted = Wanted {
-        read: false,
-        write: false,
-        run: true,
-    };
-}
-/// EACCES if not. Whether anything can be written at all, on a read-only root, is another question.
+/// EACCES if not, and EIO if the image is damaged there. Whether anything can be written at all, on a read-only root, is another question.
 ///
 /// Root may do anything, but for one thing: to run a file that nobody may run. capabilities(7), `CAP_DAC_OVERRIDE`.
 pub(crate) fn may(who: Who, file: &Attr, want: Wanted) -> Result<(), Errno> {
+    may_with(who, attributes::mode_of(file)?, want)
+}
+/// The same for something that is in no image, such as a pipe.
+pub(crate) fn may_with(who: Who, file: Mode, want: Wanted) -> Result<(), Errno> {
     let has = match who {
         Who::Root => Wanted {
             read: true,
             write: true,
-            run: file.kind == Kind::Folder
-                || file.owner.read::<Owner>().mode.lets_somebody_run()
-                || wrong!(RootNeedsNoX),
+            run: file.is_a(FileKind::Folder) || file.lets_somebody_run() || wrong!(RootNeedsNoX),
         },
     };
     let all = [

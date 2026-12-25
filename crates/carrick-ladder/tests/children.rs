@@ -656,16 +656,22 @@ fn cases_that_run_already() {
         }
     })
 }
-/// `reads_input`, with another input than its own.
-fn reads(stdin: Stdin) -> LaunchSpec {
+/// This case, with another input than its own.
+fn gets(case: &Case, stdin: Stdin) -> LaunchSpec {
     LaunchSpec {
         stdin,
-        ..launch_case(case("reads_input"))
+        ..launch_case(case)
     }
+}
+fn reads(stdin: Stdin) -> LaunchSpec {
+    gets(case("reads_input"), stdin)
 }
 /// And with a pipe that somebody has to write into.
 fn reads_a_pipe(machine: &Machine) -> (Running, PipeWriter) {
-    let mut running = machine.run(reads(Stdin::Piped)).expect("a launch");
+    gets_a_pipe(machine, case("reads_input"))
+}
+fn gets_a_pipe(machine: &Machine, case: &Case) -> (Running, PipeWriter) {
+    let mut running = machine.run(gets(case, Stdin::Piped)).expect("a launch");
     let writes = running.take_stdin().expect("nobody has it yet");
     (running, writes)
 }
@@ -675,12 +681,20 @@ fn is_our_input(file: &impl AsRawFd) {
     let done = unsafe { libc::dup2(file.as_raw_fd(), 0) };
     assert_eq!(done, 0, "{}", io::Error::last_os_error());
 }
-/// The program does what it does on Linux, also if its bytes come through a pipe, in pieces of any length. That may be a pipe of its
+/// A program does what it does on Linux, also if its bytes come through a pipe, in pieces of any length. That may be a pipe of its
 /// own, or this process's standard input.
 #[test]
 fn an_input_comes_through_a_pipe() {
-    alone(|| {
-        let case = case("reads_input");
+    comes_through_a_pipe("reads_input")
+}
+/// One that only counts them for a while gets all pieces too, up to nearly 64 KiB.
+#[test]
+fn an_input_that_nobody_reads_goes_on() {
+    comes_through_a_pipe("counts_input")
+}
+fn comes_through_a_pipe(name: &'static str) {
+    alone(move || {
+        let case = case(name);
         let all = case.input.bytes().expect("it has some");
         let linux = record_of(case, host()).expect("its record");
         for (cpus, piece, is_ours) in [
@@ -694,9 +708,9 @@ fn an_input_comes_through_a_pipe() {
             let (running, mut writes) = if is_ours {
                 let (reads_it, writes) = io::pipe().expect("a pipe");
                 is_our_input(&reads_it);
-                (machine.run(reads(Stdin::Inherit)), writes)
+                (machine.run(gets(case, Stdin::Inherit)), writes)
             } else {
-                let (running, writes) = reads_a_pipe(&machine);
+                let (running, writes) = gets_a_pipe(&machine, case);
                 (Ok(running), writes)
             };
             let all = all.clone();

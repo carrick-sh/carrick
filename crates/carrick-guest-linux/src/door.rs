@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    clock, exec, files,
+    attributes, clock, exec, files, folders,
     linux::{Early, LinuxThread},
     machine, memory, open, pipe, process, read, signal, start, users, write,
 };
@@ -70,6 +70,7 @@ where
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
+        Call::Vfork => answer(process::vfork(cx, me)),
         Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
         Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
         Call::Waitid => passed.to(|args| process::waitid(cx, me, args)),
@@ -89,7 +90,6 @@ where
         Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
         Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
-        Call::Fstat => passed.to(|args| files::fstat(cx, me, args)),
         Call::Dup => passed.to(|args| files::dup(cx, me, args)),
         Call::Dup2 => passed.to(|args| files::dup2(cx, me, args)),
         Call::Dup3 => passed.to(|args| files::dup3(cx, me, args)),
@@ -109,6 +109,17 @@ where
         | Call::Readlinkat
         | Call::Lseek
         | Call::Pread64 => to_a_file(cx, me, call, passed),
+        Call::Stat
+        | Call::Lstat
+        | Call::Fstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Getdents64
+        | Call::Ioctl
+        | Call::Fadvise64 => about_a_file(cx, me, call, passed),
 
         Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect => to_memory(cx, me, call, passed),
 
@@ -145,18 +156,8 @@ where
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: what a file
-        // is, memory, and the small ones.
-        Call::Access
-        | Call::Faccessat
-        | Call::Faccessat2
-        | Call::Stat
-        | Call::Lstat
-        | Call::Newfstatat
-        | Call::Statx
-        | Call::Getdents64
-        | Call::Fadvise64
-        | Call::Ioctl => Err(Early::Unwritten),
+        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: memory, and the
+        // small ones.
         Call::Mremap | Call::Madvise => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
@@ -213,6 +214,35 @@ where
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),
         Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
         Call::Pread64 => passed.to(|args| read::pread64(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `attributes.rs` and `folders.rs`, and two of `files.rs` that move no bytes either.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn about_a_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
+        Call::Stat => passed.to(|args| attributes::stat(cx, me, args)),
+        Call::Lstat => passed.to(|args| attributes::lstat(cx, me, args)),
+        Call::Fstat => passed.to(|args| attributes::fstat(cx, me, args)),
+        Call::Newfstatat => passed.to(|args| attributes::newfstatat(cx, me, args)),
+        Call::Statx => passed.to(|args| attributes::statx(cx, me, args)),
+        Call::Access => passed.to(|args| attributes::access(cx, me, args)),
+        Call::Faccessat => passed.to(|args| attributes::faccessat(cx, me, args)),
+        Call::Faccessat2 => passed.to(|args| attributes::faccessat2(cx, me, args)),
+        Call::Getdents64 => passed.to(|args| folders::getdents64(cx, me, args)),
+        Call::Ioctl => passed.to(|args| files::ioctl(cx, me, args)),
+        Call::Fadvise64 => passed.to(|args| files::fadvise64(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

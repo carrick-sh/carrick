@@ -28,6 +28,8 @@ carrick_wire::mistakes! {
     TheNewOnesNeedEndsTheOld => [
         "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "how: OutOfMemory",
         "carrick-guest-linux exec::tests::whose_page_it_is_decides" says "and not with fewer"];
+    /// The new program is all there, but for the few bytes that say whether it may leave a core file. The old one ends for them.
+    NoMemoryForItsWordEndsTheOld => ["carrick-ladder memory_may_run_out_anywhere" says "nobody has said that this may come of it"];
     /// A page of the old program has no memory while its strings are copied, and it hears ENOMEM, as if the new one had none.
     TheOldOnesNeedIsRefused => ["carrick-guest-linux exec::tests::an_argument_goes_while_it_is_copied"
         says "its page is there again, and has no memory"];
