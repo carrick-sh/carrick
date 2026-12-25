@@ -1,0 +1,380 @@
+//! Which tests there are, and which build has each of them. A compiler says that for one build, and the sources for all. So a
+//! machine with Linux can say what a Mac will miss.
+//!
+//! This reads text as `rustfmt` leaves it. It doesn't see a test that a macro makes.
+use carrick_wire::{Planted, wrong};
+use std::{
+    collections::BTreeSet,
+    fs, io, mem,
+    path::{Path, PathBuf},
+};
+
+/// A build of our tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    pub os: &'static str,
+    pub arch: &'static str,
+    /// It can make our planted mistakes.
+    pub planted: bool,
+}
+impl Build {
+    pub const KVM: Build = Build::ordinary("linux", "x86_64");
+    pub const MAC: Build = Build::ordinary("macos", "aarch64");
+    /// Where our own arm64 CPU is the only one.
+    pub const ARM_LINUX: Build = Build::ordinary("linux", "aarch64");
+
+    const fn ordinary(os: &'static str, arch: &'static str) -> Build {
+        let planted = false;
+        Build { os, arch, planted }
+    }
+    const fn with_mistakes(self) -> Build {
+        Build {
+            planted: true,
+            ..self
+        }
+    }
+}
+
+/// What stands between this and the parenthesis that belongs to the one before it.
+pub fn inside(text: &str) -> &str {
+    let mut open = 1;
+    let end = text.find(|c| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        open == 0
+    });
+    &text[..end.unwrap_or(text.len())]
+}
+/// Splits at the commas that are in no parenthesis.
+pub fn parts(text: &str) -> Vec<&str> {
+    let mut open = 0;
+    let parts = text.split(|c| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        c == ',' && open == 0
+    });
+    parts.map(str::trim).filter(|it| !it.is_empty()).collect()
+}
+/// Does the condition of a `cfg` hold in that build of the tests? What it doesn't know counts as no.
+pub fn holds(what: &str, on: Build) -> bool {
+    let within = |name: &str| {
+        Some(inside(
+            what.strip_prefix(name)?.trim_start().strip_prefix('(')?,
+        ))
+    };
+    if let Some(all) = within("all") {
+        return parts(all).into_iter().all(|it| holds(it, on));
+    }
+    if let Some(any) = within("any") {
+        return parts(any).into_iter().any(|it| holds(it, on));
+    }
+    if let Some(not) = within("not") {
+        return !holds(not.trim(), on);
+    }
+    match what
+        .split_once('=')
+        .map(|(key, value)| (key.trim(), value.trim()))
+    {
+        Some(("target_os", value)) => value.trim_matches('"') == on.os,
+        Some(("target_arch", value)) => value.trim_matches('"') == on.arch,
+        _ => matches!(what, "unix" | "test") || what == "carrick_planted" && on.planted,
+    }
+}
+
+/// A test, as its source has it.
+#[derive(Debug)]
+pub struct Test {
+    /// As the lists of mistakes say it: `package test::path`.
+    pub name: String,
+    /// Its file and line.
+    pub at: String,
+    /// It's there if all of these hold.
+    there: Vec<String>,
+    /// It's ignored if one of these does.
+    ignored: Vec<String>,
+}
+impl Test {
+    /// Has this build such a test?
+    pub fn is_there(&self, on: Build) -> bool {
+        self.there.iter().all(|it| holds(it, on))
+    }
+    fn runs(&self, on: Build) -> bool {
+        let is_ignored = self.ignored.iter().any(|it| holds(it, on));
+        self.is_there(on) && (!is_ignored || wrong!(AnIgnoredTestRuns))
+    }
+    /// Without its package.
+    fn path(&self) -> &str {
+        self.name.split_once(' ').map_or("", |(_, path)| path)
+    }
+}
+
+/// What stands before an item.
+#[derive(Default)]
+struct Attributes {
+    is_test: bool,
+    there: Vec<String>,
+    ignored: Vec<String>,
+    path: Option<String>,
+}
+impl Attributes {
+    fn take(&mut self, attribute: &str) {
+        let within = |name| Some(inside(attribute.strip_prefix(name)?));
+        if attribute == "test" {
+            self.is_test = true
+        } else if let Some(condition) = within("cfg(") {
+            self.there
+                .push(condition.trim().trim_end_matches(',').into())
+        } else if let Some(condition) = within("cfg_attr(") {
+            if let [condition, then @ ..] = &parts(condition)[..]
+                && then.iter().any(|it| it.starts_with("ignore"))
+            {
+                self.ignored.push((*condition).into())
+            }
+        } else if attribute.starts_with("ignore") {
+            // That always holds.
+            self.ignored.push("all()".into())
+        } else if let Some(path) = attribute.strip_prefix("path = ") {
+            self.path = Some(path.trim_matches('"').into())
+        }
+    }
+}
+/// A module, while it is read.
+struct Module {
+    /// How far its closing brace is from the left, unless it is a whole file.
+    indent: Option<usize>,
+    /// `a::b::`
+    path: String,
+    /// Where the files of its own modules are.
+    folder: PathBuf,
+    /// Its file belongs to somebody else, who says `#[path = ..]` here.
+    is_borrowed: bool,
+    there: Vec<String>,
+}
+
+/// All tests of our packages, below the root of the repository.
+///
+/// # Errors
+/// If a file can't be read, or a module's isn't there.
+pub fn tests_in(root: &Path) -> io::Result<Vec<Test>> {
+    let mut all = Vec::new();
+    for folder in ["crates", "third_party"] {
+        for package in entries(&root.join(folder))? {
+            let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let mut files = vec![package.join("src/lib.rs"), package.join("src/main.rs")];
+            files.append(&mut entries(&package.join("src/bin"))?);
+            for test in entries(&package.join("tests"))? {
+                files.push(test.join("main.rs"));
+                files.push(test)
+            }
+            for file in files {
+                if file.is_file() && file.extension().is_some_and(|it| it == "rs") {
+                    let folder = file.parent().unwrap_or(root).to_owned();
+                    let whole = Module {
+                        indent: None,
+                        path: String::new(),
+                        folder,
+                        is_borrowed: false,
+                        there: Vec::new(),
+                    };
+                    read(root, name, &file, whole, &mut all)?
+                }
+            }
+        }
+    }
+    Ok(all)
+}
+/// What is in this folder, if there is one. Always in the same order.
+fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    if !folder.is_dir() {
+        return Ok(Vec::new());
+    }
+    let all = fs::read_dir(folder)?.map(|entry| Ok(entry?.path()));
+    let mut all = all.collect::<io::Result<Vec<_>>>()?;
+    all.sort();
+    Ok(all)
+}
+/// The tests of this file, which is that module, and of the modules in it.
+fn read(
+    root: &Path,
+    package: &str,
+    file: &Path,
+    whole: Module,
+    all: &mut Vec<Test>,
+) -> io::Result<()> {
+    let text = fs::read_to_string(file)
+        .map_err(|why| io::Error::new(why.kind(), format!("{}: {why}", file.display())))?;
+    let mut lines = text.lines().zip(1..);
+    let (mut now, mut around) = (whole, Vec::new());
+    let mut attributes = Attributes::default();
+    while let Some((line, number)) = lines.next() {
+        let mut code = line.trim().to_owned();
+        let indent = line.len() - line.trim_start().len();
+        if code.is_empty() || code.starts_with("//") {
+            continue;
+        }
+        if code == "}" && now.indent == Some(indent) {
+            now = around.pop().unwrap_or(now);
+            continue;
+        }
+        while code.starts_with("#[") || code.starts_with("#![") {
+            let end = loop {
+                if let Some(end) = end_of_attribute(&code) {
+                    break end;
+                }
+                let Some((more, _)) = lines.next() else {
+                    break code.len();
+                };
+                code += more.trim()
+            };
+            let rest = code.get(end + 1..).unwrap_or("").trim().to_owned();
+            code.truncate(end);
+            if let Some(attribute) = code.strip_prefix("#[") {
+                attributes.take(attribute)
+            } else if let Some(attribute) = code.strip_prefix("#![") {
+                let mut its = Attributes::default();
+                its.take(attribute);
+                if !wrong!(AWholeFileIsEverywhere) {
+                    now.there.append(&mut its.there)
+                }
+            }
+            code = rest
+        }
+        if code.is_empty() || code.starts_with("//") {
+            continue;
+        }
+        let Attributes {
+            is_test,
+            there: mut its,
+            ignored,
+            path,
+        } = mem::take(&mut attributes);
+        let item = match without_visibility(&code) {
+            // It's in `carrick-guest-linux`, and leaves them out where `carrick-kernel` borrows the file.
+            "tests_beside!();" if !now.is_borrowed => "mod tests;",
+            item => item,
+        };
+        if item.starts_with("macro_rules!") {
+            // What is in there is nobody's module.
+            let end = |line: &str| line.trim() == "}" && line.len() == indent + 1;
+            let _ = lines.by_ref().find(|(line, _)| end(line));
+            continue;
+        }
+        let mut there = now.there.clone();
+        there.append(&mut its);
+        if let Some(name) = item.strip_prefix("mod ") {
+            let name = name.trim_end_matches([';', '{', '}', ' ']);
+            let mut module = Module {
+                indent: Some(indent),
+                path: match wrong!(AModuleHasNoName) {
+                    true => now.path.clone(),
+                    false => format!("{}{name}::", now.path),
+                },
+                folder: now.folder.join(name),
+                is_borrowed: now.is_borrowed || path.is_some(),
+                there,
+            };
+            if item.ends_with('{') {
+                around.push(mem::replace(&mut now, module))
+            } else if item.ends_with(';') {
+                module.indent = None;
+                let beside = file.parent().unwrap_or(root);
+                let own = module.folder.join("mod.rs");
+                let file = if let Some(path) = path {
+                    let file = beside.join(path);
+                    module.folder = file.parent().unwrap_or(root).to_owned();
+                    file
+                } else if own.is_file() {
+                    own
+                } else {
+                    module.folder.with_extension("rs")
+                };
+                read(root, package, &file, module, all)?
+            }
+        } else if is_test && let Some((_, name)) = item.split_once("fn ") {
+            let name = name.split(['(', '<']).next().unwrap_or(name);
+            let file = file.strip_prefix(root).unwrap_or(file);
+            all.push(Test {
+                name: format!("{package} {}{name}", now.path),
+                at: format!("{}:{number}", file.display()),
+                there,
+                ignored,
+            })
+        }
+    }
+    Ok(())
+}
+/// Where its last bracket is, if that is there yet.
+fn end_of_attribute(code: &str) -> Option<usize> {
+    let mut open = 0;
+    code.find(|c| {
+        open += i32::from(c == '[') - i32::from(c == ']');
+        c == ']' && open == 0
+    })
+}
+/// `pub(crate) mod a` is `mod a`.
+fn without_visibility(item: &str) -> &str {
+    let Some(rest) = item.strip_prefix("pub") else {
+        return item;
+    };
+    let rest = rest.strip_prefix('(').map_or(rest, |within| {
+        within.split_once(')').map_or(within, |(_, rest)| rest)
+    });
+    rest.trim_start()
+}
+
+/// The tests that only a planted build runs, and that no mistake names, nor a step in `steps`, which is `checks.yml`. The runner
+/// runs only what a mistake names, so no pull request would ever run them.
+pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String> {
+    let named: BTreeSet<_> = (all.iter())
+        .flat_map(|mistake| mistake.tests)
+        .map(|witness| witness.test)
+        .collect();
+    let steps: BTreeSet<_> = steps
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let needs_mistakes = |test: &&Test| {
+        [Build::KVM, Build::MAC, Build::ARM_LINUX]
+            .into_iter()
+            .any(|on| test.runs(on.with_mistakes()) && !test.runs(on))
+    };
+    tests
+        .iter()
+        .filter(needs_mistakes)
+        .filter(|test| !named.contains(&test.name[..]) && !steps.contains(test.path()))
+        .map(|Test { name, at, .. }| {
+            format!("{at}: only a planted build runs `{name}`, and no mistake names it, so no pull request runs it")
+        })
+        .collect()
+}
+/// The mistakes with a test that doesn't run everywhere where the runner tries them. It would say so itself, but only there.
+pub fn missing_somewhere(tests: &[Test], all: &[Planted]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for mistake in all {
+        let tried: &[Build] = match mistake.only_on {
+            None => &[Build::KVM, Build::MAC],
+            Some("x86_64") => &[Build::KVM],
+            Some("aarch64") => &[Build::MAC],
+            Some("aarch64-linux") => &[Build::ARM_LINUX],
+            // Miri, on whatever machine.
+            Some(_) => &[],
+        };
+        for witness in mistake.tests {
+            let its = || tests.iter().filter(|test| test.name == witness.test);
+            // A macro may have made it.
+            let Some(Test { at, .. }) = its().next() else {
+                continue;
+            };
+            for on in tried {
+                if !its().any(|test| test.runs(on.with_mistakes())) {
+                    let (name, test, Build { os, arch, .. }) = (mistake.name, witness.test, on);
+                    missing.push(format!(
+                        "{at}: `{test}` doesn't run on {os} with {arch}, and {name} needs it there"
+                    ))
+                }
+            }
+        }
+    }
+    missing
+}

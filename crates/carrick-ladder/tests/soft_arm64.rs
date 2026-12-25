@@ -3,6 +3,7 @@
 use carrick_ladder::{
     programs::{TargetArch, slice_2},
     soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile, too_slow},
+    sources::{Build, holds, inside, parts},
 };
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -54,66 +55,6 @@ fn whoever_is_too_slow_is_a_case() {
     assert!(gone.is_empty(), "no case has these names: {gone:?}");
 }
 
-#[derive(Clone, Copy)]
-struct Target {
-    os: &'static str,
-    arch: &'static str,
-}
-const OURS: Target = Target {
-    os: "linux",
-    arch: "aarch64",
-};
-const KVM: Target = Target {
-    os: "linux",
-    arch: "x86_64",
-};
-const MAC: Target = Target {
-    os: "macos",
-    arch: "aarch64",
-};
-/// What stands between this and the parenthesis that belongs to the one before it.
-fn inside(text: &str) -> &str {
-    let mut open = 1;
-    let end = text.find(|c| {
-        open += i32::from(c == '(') - i32::from(c == ')');
-        open == 0
-    });
-    &text[..end.unwrap_or(text.len())]
-}
-/// Splits at the commas that are in no parenthesis.
-fn parts(text: &str) -> Vec<&str> {
-    let mut open = 0;
-    let parts = text.split(|c| {
-        open += i32::from(c == '(') - i32::from(c == ')');
-        c == ',' && open == 0
-    });
-    parts.map(str::trim).filter(|it| !it.is_empty()).collect()
-}
-/// Does the condition of a `cfg` hold there? What isn't about the target counts as no.
-fn holds(what: &str, on: Target) -> bool {
-    let within = |name: &str| {
-        Some(inside(
-            what.strip_prefix(name)?.trim_start().strip_prefix('(')?,
-        ))
-    };
-    if let Some(all) = within("all") {
-        return parts(all).into_iter().all(|it| holds(it, on));
-    }
-    if let Some(any) = within("any") {
-        return parts(any).into_iter().any(|it| holds(it, on));
-    }
-    if let Some(not) = within("not") {
-        return !holds(not.trim(), on);
-    }
-    match what
-        .split_once('=')
-        .map(|(key, value)| (key.trim(), value.trim()))
-    {
-        Some(("target_os", value)) => value.trim_matches('"') == on.os,
-        Some(("target_arch", value)) => value.trim_matches('"') == on.arch,
-        _ => what == "unix",
-    }
-}
 /// The conditions that leave something out on our CPU which both others have, or the other way round: in how many ways one can
 /// say so doesn't matter.
 fn only_ours_differs(text: &str) -> Vec<&str> {
@@ -121,7 +62,8 @@ fn only_ours_differs(text: &str) -> Vec<&str> {
     let all = after("cfg(").chain(after("cfg!("));
     let all = all.chain(after("cfg_attr(").filter_map(|it| parts(it).first().copied()));
     all.filter(|it| {
-        let [ours, kvm, mac] = [OURS, KVM, MAC].map(|target| holds(it.trim(), target));
+        let all = [Build::ARM_LINUX, Build::KVM, Build::MAC];
+        let [ours, kvm, mac] = all.map(|on| holds(it.trim(), on));
         kvm == mac && ours != kvm
     })
     .collect()
