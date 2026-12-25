@@ -4,7 +4,7 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::{early, forms, toy::MAX_CODE};
+use crate::{early, facts, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -13,83 +13,13 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 
-/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` and `tests/features.rs` ask a running
-/// kernel for all the others, the second one without a real machine, and `docs/linux.md` has a line for each of these.
-pub const WRITTEN: &[Call] = &[
-    Call::Write,
-    Call::Writev,
-    Call::Read,
-    Call::Readv,
-    Call::Pipe,
-    Call::Pipe2,
-    Call::Close,
-    Call::CloseRange,
-    Call::Fstat,
-    Call::Dup,
-    Call::Dup2,
-    Call::Dup3,
-    Call::Fcntl,
-    Call::Poll,
-    Call::Ppoll,
-    Call::Brk,
-    Call::Mmap,
-    Call::Munmap,
-    Call::Mprotect,
-    Call::Getrandom,
-    Call::ArchPrctl,
-    Call::Prctl,
-    Call::RtSigaction,
-    Call::RtSigprocmask,
-    Call::RtSigpending,
-    Call::Kill,
-    Call::Tkill,
-    Call::Tgkill,
-    Call::Sigaltstack,
-    Call::SetRobustList,
-    Call::GetRobustList,
-    Call::Prlimit64,
-    Call::Umask,
-    Call::Open,
-    Call::Openat,
-    Call::Lseek,
-    Call::Pread64,
-    Call::Chdir,
-    Call::Getcwd,
-    Call::Readlink,
-    Call::Readlinkat,
-    Call::Uname,
-    Call::Getuid,
-    Call::Geteuid,
-    Call::Getgid,
-    Call::Getegid,
-    Call::Setuid,
-    Call::Setgid,
-    Call::SchedGetaffinity,
-    Call::Sysinfo,
-    Call::ClockGettime,
-    Call::ClockGetres,
-    Call::Gettimeofday,
-    Call::Time,
-    Call::Execve,
-    Call::Clone,
-    Call::Fork,
-    Call::Wait4,
-    Call::Waitid,
-    Call::Getpid,
-    Call::Getppid,
-    Call::Gettid,
-    Call::Setpgid,
-    Call::Getpgid,
-    Call::Getpgrp,
-    Call::Setsid,
-    Call::Getsid,
-    Call::SchedYield,
-    Call::SetTidAddress,
-    Call::Exit,
-    Call::ExitGroup,
-];
+/// Linux's calls that do something: each has a file in `calls`. `tests/linux.rs` and `tests/features.rs` ask a running kernel for
+/// all the others, the second one without a real machine, and `docs/linux.md` has a line for each of these.
+pub static WRITTEN: LazyLock<Vec<Call>> =
+    LazyLock::new(|| facts::calls().map(|works| works.call).collect());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
@@ -160,36 +90,8 @@ impl Spec {
     }
 }
 
-pub const LINUX: &[Spec] = &[
-    Spec {
-        name: "hello",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "edges",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "limits",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "fault",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "calls",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "lines",
-        kind: ProgramKind::Linux,
-    },
-    Spec {
-        name: "touches",
-        kind: ProgramKind::Linux,
-    },
-];
+/// Slice 1's own.
+pub static LINUX: LazyLock<Vec<Spec>> = LazyLock::new(|| facts::due(facts::Origin::SliceOne));
 
 pub const TOY: &[Spec] = &[
     Spec {
@@ -279,95 +181,15 @@ const IN_A_CHILD: Spec = Spec {
 pub const NOTHING: Spec = linux("nothing");
 
 /// Slice 2, children: the programs of our own.
-pub const CHILDREN: &[Spec] = &[
-    linux("first_child"),
-    linux("first_program"),
-    linux("second_program"),
-    linux("becomes"),
-    linux("execs"),
-    linux("fresh"),
-    linux("often"),
-    linux("kills"),
-    linux("signals"),
-    linux("targets"),
-    linux("carries"),
-    linux("strikes"),
-    linux("init"),
-    linux("exitfork"),
-    linux("subshell"),
-    linux("inherits"),
-    linux("orphans"),
-    linux("rewrite"),
-    linux("untouched"),
-    linux("pipes"),
-    linux("thousand"),
-    linux("storm"),
-    linux("forks"),
-    linux("pingpong"),
-    linux("maps"),
-    linux("mappings"),
-    linux("orders"),
-    linux("deepstack"),
-    linux("waits"),
-    linux("groups"),
-    linux("packs"),
-    linux("regroup"),
-    linux("another"),
-    linux("clones"),
-    linux("refusedforks"),
-    linux("null"),
-    linux("descriptors"),
-    linux("manyfiles"),
-    linux("pages"),
-    linux("sleepers"),
-    linux("again"),
-    linux("ends"),
-    linux("costs"),
-];
+pub static CHILDREN: LazyLock<Vec<Spec>> = LazyLock::new(|| facts::due(facts::Origin::Ours));
 
 /// Written from the manual pages alone: one for each call or family of calls, and named after it. Each asks its call what the page
 /// promises, and what real Linux says where the page leaves something open. Those for calls of a later slice are in [`early`] until
-/// it begins.
+/// it begins. [`facts`] says how to add one.
 ///
 /// What they say doesn't depend on who runs them as the first process of a container. Elsewhere `getppid` could say something else
 /// in two lines: if its own parent ends meanwhile, or if it runs in a process that asks for orphans.
-///
-/// **To add one:**
-/// 1. Write `programs/NAME.rs`, on top of `programs/shared.rs`. It has a line for each question, with what came back.
-/// 2. Put it here, and each way to run it in `SLICE_2`, or both in [`early`].
-/// 3. Build it for both CPUs, as [`build`] does. The test `the_programs_are_built_from_their_source` says if the committed files are
-///    others.
-/// 4. The test `native_linux_agrees_with_the_record` prints a missing record. On x86-64 it runs here, and for arm64 CI's log has it.
-///    For a later slice that is `early::the_records_are_what_linux_says`.
-/// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
-pub const MANUALS: &[Spec] = &[
-    linux("after_echild"),
-    linux("below_the_stack"),
-    linux("clocks"),
-    linux("dumpable"),
-    linux("forks_like_glibc"),
-    linux("getppid"),
-    linux("getrandom"),
-    linux("heirs"),
-    linux("itself"),
-    linux("kill"),
-    linux("mprotect"),
-    linux("nested"),
-    linux("new_code"),
-    linux("no_new_privs"),
-    linux("openat"),
-    linux("prctl"),
-    linux("prlimit64"),
-    linux("reads_input"),
-    linux("robust_list"),
-    linux("rt_sigaction"),
-    linux("rt_sigprocmask"),
-    linux("sched_getaffinity"),
-    linux("sigaltstack"),
-    linux("sysinfo"),
-    linux("users"),
-    linux("wait4"),
-];
+pub static MANUALS: LazyLock<Vec<Spec>> = LazyLock::new(|| facts::due(facts::Origin::Manual));
 
 pub(crate) const fn linux(name: &'static str) -> Spec {
     Spec {
@@ -377,45 +199,13 @@ pub(crate) const fn linux(name: &'static str) -> Spec {
 }
 
 /// Slice 2's programs from the old carrick: the ones that `docs/design/linux-tests.md` gives it.
-pub const STD: &[Spec] = &[
-    with_std("bigallocfree"),
-    with_std("bigread"),
-    with_std("brkheapgrow"),
-    with_std("budget_two_proc"),
-    with_std("clonestack"),
-    with_std("ctrel0"),
-    with_std("dsrconstantpool"),
-    with_std("dupclosestdin"),
-    with_std("execpermitchurn"),
-    with_std("exitstatus127"),
-    with_std("fcntlstdio"),
-    with_std("forkaltstack"),
-    with_std("forkcow"),
-    with_std("forkfpregs"),
-    with_std("forkheapalloc"),
-    with_std("forkhighva"),
-    with_std("forksnapshot"),
-    with_std("mailboxregs"),
-    with_std("mmapanonreuse"),
-    with_std("mmapcage"),
-    with_std("mmaprecl"),
-    with_std("mmapreuse"),
-    with_std("mmapzerofill"),
-    with_std("nativex18"),
-    with_std("nofiledefault"),
-    with_std("pagetablegrow"),
-    with_std("pidnsroot"),
-    with_std("pipeszcrossend"),
-    with_std("rlimitroundtrip"),
-    with_std("syscallregpreserve"),
-    with_std("waitexitstorm"),
-];
-/// These ask about registers that no other CPU has.
-const ARM64_ONLY: [&str; 4] = ["ctrel0", "mailboxregs", "nativex18", "syscallregpreserve"];
+pub static STD: LazyLock<Vec<Spec>> = LazyLock::new(|| facts::due(facts::Origin::Old));
+/// No other CPU has what these ask for.
+static ARM64_ONLY: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let its = facts::programs().filter(|program| program.only_on_arm64.is_some());
+    its.map(|program| program.spec.name).collect()
+});
 
-const fn with_std(name: &'static str) -> Spec {
-    in_archive(name, Archive("std"))
-}
 pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
     Spec {
         name,
@@ -437,7 +227,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &RUNS_IT,
         &IN_A_CHILD,
     ];
-    let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
+    let linux = LINUX.iter().chain(CHILDREN.iter());
+    let linux = linux.chain(MANUALS.iter()).chain(STD.iter());
     linux.chain(TOY).chain(others)
 }
 
@@ -760,333 +551,13 @@ pub fn asked_of_linux(arch: TargetArch) -> Vec<Case> {
     }
     cases
 }
-const SLICE_2: &[Case] = &[
-    Case::plain("first_child"),
-    Case {
-        name: "first_child-child",
-        args: &["child"],
-        ..Case::plain("first_child")
-    },
-    Case {
-        brings: &["second_program"],
-        ..Case::plain("first_program")
-    },
-    Case {
-        brings: &["second_program"],
-        ..Case::plain("becomes")
-    },
-    Case {
-        brings: &["no_program", "not_executable"],
-        ..Case::plain("execs")
-    },
-    Case {
-        brings: &["fresh"],
-        ..Case::plain("fresh")
-    },
-    Case {
-        args: &["2000"],
-        brings: &["often"],
-        ..Case::plain("often")
-    },
-    Case::plain("kills"),
-    Case {
-        name: "kills-sigpipe",
-        args: &["sigpipe"],
-        ..Case::plain("kills")
-    },
-    Case {
-        name: "kills-abort",
-        args: &["abort"],
-        ..Case::plain("kills")
-    },
-    Case {
-        name: "kills-fault",
-        args: &["fault"],
-        ..Case::plain("kills")
-    },
-    Case::plain("signals"),
-    Case::plain("targets"),
-    Case {
-        brings: &["carries"],
-        ..Case::plain("carries")
-    },
-    Case::plain("strikes"),
-    Case::plain("init"),
-    Case::plain("exitfork"),
-    Case::plain("subshell"),
-    Case::plain("inherits"),
-    Case::plain("orphans"),
-    Case {
-        name: "orphans-crowd",
-        args: &["crowd"],
-        ..Case::plain("orphans")
-    },
-    Case {
-        args: &["6"],
-        ..Case::plain("rewrite")
-    },
-    Case::plain("untouched"),
-    Case::plain("pipes"),
-    Case::plain("thousand"),
-    Case {
-        brings: &["storm"],
-        ..Case::plain("storm")
-    },
-    // Only children that end by themselves. Here these meet each other far more often than in the whole storm.
-    Case {
-        name: "storm-exit-orphan",
-        args: &["exit", "orphan"],
-        ..Case::plain("storm")
-    },
-    // `against-docker` times `forks`, `pingpong` and `rewrite`. There they do far more: `programs::TIMED`.
-    Case {
-        args: &["1000"],
-        ..Case::plain("forks")
-    },
-    Case {
-        name: "forks-written",
-        args: &["100", "1", "written"],
-        ..Case::plain("forks")
-    },
-    Case {
-        name: "forks-written-beside",
-        args: &["100", "1", "written-beside"],
-        ..Case::plain("forks")
-    },
-    Case {
-        name: "forks-read",
-        args: &["20", "1", "read"],
-        ..Case::plain("forks")
-    },
-    Case {
-        args: &["5000"],
-        ..Case::plain("pingpong")
-    },
-    // What the manuals leave open.
-    Case::plain("maps"),
-    Case::plain("mappings"),
-    Case::plain("orders"),
-    Case {
-        name: "mappings-child",
-        args: &["child"],
-        ..Case::plain("mappings")
-    },
-    Case::plain("deepstack"),
-    Case::plain("waits"),
-    Case::plain("groups"),
-    Case::plain("packs"),
-    Case::plain("regroup"),
-    Case {
-        name: "regroup-ignored",
-        args: &["ignored"],
-        ..Case::plain("regroup")
-    },
-    Case {
-        brings: &["another"],
-        ..Case::plain("another")
-    },
-    Case::plain("clones"),
-    Case::plain("refusedforks"),
-    Case::plain("null"),
-    Case::plain("descriptors"),
-    Case::plain("manyfiles"),
-    Case::plain("pages"),
-    Case::plain("sleepers"),
-    // It goes on when there is no memory, for `tests/stumble.rs`.
-    Case::plain("again"),
-    Case {
-        name: "ends-exit",
-        args: &["exit", "2000"],
-        ..Case::plain("ends")
-    },
-    Case {
-        name: "ends-orphan",
-        args: &["orphan", "2000"],
-        ..Case::plain("ends")
-    },
-    Case {
-        name: "ends-exec",
-        args: &["exec", "2000"],
-        brings: &["ends"],
-        ..Case::plain("ends")
-    },
-    Case {
-        name: "ends-kill",
-        args: &["kill", "2000"],
-        ..Case::plain("ends")
-    },
-    // What a round of these costs, `tests/children.rs` counts.
-    Case {
-        name: "costs-fork",
-        args: &["fork", "100", "3", "2", "4", "1"],
-        ..Case::plain("costs")
-    },
-    Case {
-        name: "costs-pipe",
-        args: &["pipe", "100"],
-        ..Case::plain("costs")
-    },
-    Case {
-        name: "costs-yield",
-        args: &["yield", "100"],
-        ..Case::plain("costs")
-    },
-    // What the manuals promise: `MANUALS`.
-    Case::plain("after_echild"),
-    Case::plain("below_the_stack"),
-    Case::plain("clocks"),
-    Case {
-        name: "clocks-older",
-        args: &["older"],
-        ..Case::plain("clocks")
-    },
-    Case {
-        brings: &["dumpable"],
-        ..Case::plain("dumpable")
-    },
-    Case::plain("forks_like_glibc"),
-    Case::plain("getppid"),
-    Case::plain("getrandom"),
-    Case::plain("heirs"),
-    Case {
-        brings: &["itself"],
-        ..Case::plain("itself")
-    },
-    Case::plain("kill"),
-    Case::plain("mprotect"),
-    Case::plain("nested"),
-    Case {
-        brings: &["new_code"],
-        ..Case::plain("new_code")
-    },
-    Case {
-        brings: &["no_new_privs"],
-        ..Case::plain("no_new_privs")
-    },
-    Case::plain("openat"),
-    Case {
-        name: "prctl-capabilities",
-        args: &["capabilities"],
-        ..Case::plain("prctl")
-    },
-    Case {
-        name: "prctl-family",
-        args: &["family"],
-        ..Case::plain("prctl")
-    },
-    Case {
-        name: "prctl-memory",
-        args: &["memory"],
-        ..Case::plain("prctl")
-    },
-    Case::plain("prlimit64"),
-    Case {
-        name: "prlimit64-each",
-        args: &["each"],
-        ..Case::plain("prlimit64")
-    },
-    Case {
-        name: "prlimit64-memory",
-        args: &["memory"],
-        ..Case::plain("prlimit64")
-    },
-    Case {
-        name: "prlimit64-others",
-        args: &["others"],
-        ..Case::plain("prlimit64")
-    },
-    Case {
-        input: Input::Counted(200_000),
-        ..Case::plain("reads_input")
-    },
-    Case::plain("robust_list"),
-    Case {
-        name: "robust_list-others",
-        args: &["others"],
-        ..Case::plain("robust_list")
-    },
-    Case::plain("rt_sigaction"),
-    Case::plain("rt_sigprocmask"),
-    Case::plain("sched_getaffinity"),
-    Case::plain("sigaltstack"),
-    Case::plain("sysinfo"),
-    Case::plain("users"),
-    Case::plain("wait4"),
-    Case {
-        name: "wait4-after-exec",
-        args: &["after-exec"],
-        brings: &["wait4"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-clones",
-        args: &["clones"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-clones-usr1",
-        args: &["clones-usr1"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-groups",
-        args: &["groups"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-ignored",
-        args: &["ignored"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-last-signals",
-        args: &["last-signals"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-options",
-        args: &["options"],
-        ..Case::plain("wait4")
-    },
-    // From here on the old carrick's.
-    Case::plain("bigallocfree"),
-    Case::plain("bigread"),
-    Case::plain("brkheapgrow"),
-    Case::plain("budget_two_proc"),
-    Case::plain("clonestack"),
-    Case::plain("ctrel0"),
-    Case::plain("dsrconstantpool"),
-    Case::plain("dupclosestdin"),
-    Case::plain("execpermitchurn"),
-    // Only so do its children call `execve`.
-    Case {
-        name: "execpermitchurn-execve",
-        env: &["EXECPERMITCHURN_MODE=execve"],
-        ..Case::plain("execpermitchurn")
-    },
-    Case::plain("exitstatus127"),
-    Case::plain("fcntlstdio"),
-    Case::plain("forkaltstack"),
-    Case::plain("forkcow"),
-    Case::plain("forkfpregs"),
-    Case::plain("forkheapalloc"),
-    Case::plain("forkhighva"),
-    Case::plain("forksnapshot"),
-    Case::plain("mailboxregs"),
-    Case::plain("mmapanonreuse"),
-    Case::plain("mmapcage"),
-    Case::plain("mmaprecl"),
-    Case::plain("mmapreuse"),
-    Case::plain("mmapzerofill"),
-    Case::plain("nativex18"),
-    Case::plain("nofiledefault"),
-    Case::plain("pagetablegrow"),
-    Case::plain("pidnsroot"),
-    Case::plain("pipeszcrossend"),
-    Case::plain("rlimitroundtrip"),
-    Case::plain("syscallregpreserve"),
-    Case::plain("waitexitstorm"),
-];
+static SLICE_2: LazyLock<Vec<Case>> = LazyLock::new(|| {
+    let its = facts::programs().filter(|program| program.origin != facts::Origin::SliceOne);
+    let due = its
+        .flat_map(|program| program.cases)
+        .filter(|facts| facts.is_due());
+    due.map(|facts| facts.case).collect()
+});
 
 /// Where a case lacks something. In a child it may stop before it gets there, and a call may have come to one CPU first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1113,7 +584,7 @@ impl Lacks {
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
     let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
     let names = slice_2(arch).map(|case| case.name);
-    names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
+    names.filter(move |name| lacks(&UNFINISHED, name, arch, form) || stays == Some(*name))
 }
 /// What became of a case.
 pub enum Did {
@@ -1148,7 +619,13 @@ pub fn findings(all: &[(&'static str, Did)], listed: &BTreeSet<&str>) -> Vec<Str
 }
 /// Cases that make a call that nobody has written, and say the same without it. And where they do, and how often they make it. Whoever
 /// writes that call takes the case off here.
-const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[];
+static DOES_WITHOUT: LazyLock<Vec<(&str, Lacks, u64)>> = LazyLock::new(|| {
+    let without = facts::each(|facts| facts.does_without);
+    without
+        .into_iter()
+        .map(|(name, its)| (name, its.place, its.calls))
+        .collect()
+});
 /// How many calls that nobody has written this case makes in its form, and still says what it says on Linux.
 pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
     let its =
@@ -1158,14 +635,19 @@ pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
         .find(its)
         .map_or(0, |(.., calls)| *calls)
 }
-/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
-/// one CPU it does as soon as they run, and with two it only nearly always does. So they do without what they would open there.
-pub const ON_ONE: &[&str] = &["another", "regroup", "regroup-ignored"];
+/// Those whose machine may have only one CPU.
+pub static ON_ONE: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.cpus, facts::Cpus::One(_))));
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
 }
-const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere), ("clones", Lacks::Everywhere)];
+static UNFINISHED: LazyLock<Vec<(&str, Lacks)>> =
+    LazyLock::new(|| facts::each(|facts| facts.lacks.map(|its| its.place)));
+/// The cases that must pass and to which real Linux says something else on arm64.
+pub fn cpus_differ() -> Vec<&'static str> {
+    facts::names(|facts| facts.is_due() && facts.otherwise_on_arm64.is_some())
+}
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
@@ -1175,102 +657,15 @@ pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static C
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
 }
-const OTHERWISE_IN_A_CHILD: &[Case] = &[
-    Case {
-        name: "kills-in-a-child",
-        ..Case::plain("kills").in_a_child()
-    },
-    Case {
-        name: "kills-sigpipe-in-a-child",
-        args: &["sigpipe"],
-        ..Case::plain("kills").in_a_child()
-    },
-    Case {
-        name: "kills-abort-in-a-child",
-        args: &["abort"],
-        ..Case::plain("kills").in_a_child()
-    },
-    Case {
-        name: "signals-in-a-child",
-        ..Case::plain("signals").in_a_child()
-    },
-    Case {
-        name: "targets-in-a-child",
-        ..Case::plain("targets").in_a_child()
-    },
-    Case {
-        name: "strikes-in-a-child",
-        ..Case::plain("strikes").in_a_child()
-    },
-    Case {
-        name: "packs-in-a-child",
-        ..Case::plain("packs").in_a_child()
-    },
-    Case {
-        name: "another-in-a-child",
-        ..Case::plain("another").in_a_child()
-    },
-    Case {
-        name: "groups-in-a-child",
-        ..Case::plain("groups").in_a_child()
-    },
-    Case {
-        name: "regroup-in-a-child",
-        ..Case::plain("regroup").in_a_child()
-    },
-    Case {
-        name: "regroup-ignored-in-a-child",
-        args: &["ignored"],
-        ..Case::plain("regroup").in_a_child()
-    },
-    Case {
-        name: "orphans-in-a-child",
-        ..Case::plain("orphans").in_a_child()
-    },
-    Case {
-        name: "subshell-in-a-child",
-        ..Case::plain("subshell").in_a_child()
-    },
-    Case {
-        name: "inherits-in-a-child",
-        ..Case::plain("inherits").in_a_child()
-    },
-    Case {
-        name: "storm-in-a-child",
-        ..Case::plain("storm").in_a_child()
-    },
-    Case {
-        name: "storm-exit-orphan-in-a-child",
-        args: &["exit", "orphan"],
-        ..Case::plain("storm").in_a_child()
-    },
-    Case {
-        name: "ends-orphan-in-a-child",
-        args: &["orphan", "2000"],
-        ..Case::plain("ends").in_a_child()
-    },
-    Case {
-        name: "clones-in-a-child",
-        ..Case::plain("clones").in_a_child()
-    },
-    Case {
-        name: "after_echild-in-a-child",
-        ..Case::plain("after_echild").in_a_child()
-    },
-    Case {
-        name: "wait4-last-signals-in-a-child",
-        args: &["last-signals"],
-        ..Case::plain("wait4").in_a_child()
-    },
-    Case {
-        name: "mailboxregs-in-a-child",
-        ..Case::plain("mailboxregs").in_a_child()
-    },
-    Case {
-        name: "pidnsroot-in-a-child",
-        ..Case::plain("pidnsroot").in_a_child()
-    },
-];
+static OTHERWISE_IN_A_CHILD: LazyLock<Vec<Case>> = LazyLock::new(|| {
+    let its = facts::cases().filter(|facts| facts.otherwise_in_a_child.is_some());
+    let in_a_child = its.map(|facts| Case {
+        name: format!("{}-in-a-child", facts.case.name).leak(),
+        brings: &[],
+        ..facts.case.in_a_child()
+    });
+    in_a_child.collect()
+});
 
 #[derive(Debug)]
 pub enum BuildError {

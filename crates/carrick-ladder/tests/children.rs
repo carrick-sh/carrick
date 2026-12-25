@@ -706,7 +706,7 @@ fn an_orphan_goes_a_long_way_up() {
 #[test]
 fn cases_that_run_already() {
     alone(|| {
-        for name in RUN_ALREADY {
+        for name in RUN_ALREADY.iter() {
             let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
             let case = cases.find(|case| case.name == *name);
             let case = case.expect("it's on an early list");

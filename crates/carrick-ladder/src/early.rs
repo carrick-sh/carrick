@@ -1,17 +1,19 @@
 //! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass, and nothing runs the others on
 //! carrick.** All that we have of those is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
-//! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
-//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
-//! and moves to the entry of the next slice. A case that has waited for that one is then one of its own, and the others stay in
-//! its `later`. Their program is on both lists then, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
+//! Each program says in its [file](crate::facts) for which slice a case is: [`Due`]. When that slice begins, they become `Due::Now`,
+//! and must pass. Their records then move from `native/recorded-only` to the others. What is `Due::Later` stays only recorded, and gets
+//! the number of the next slice. A case that has waited for that one is then one of its own. Its program then has cases of both
+//! kinds, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
 //!
 //! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
-use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
+use crate::facts::{self, Due, Facts, Program};
+use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
+use std::sync::LazyLock;
 
 /// What we have for one slice.
 #[derive(Debug)]
@@ -45,28 +47,33 @@ pub enum Until {
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
-pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
+///
+/// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
+/// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
+pub static SLICES: LazyLock<[Early; 3]> = LazyLock::new(|| [3, 4, 5].map(Early::from_the_facts));
 
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
 /// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
-pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork", "mmap", "mmap-limits"];
+pub static RUN_ALREADY: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
 /// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
 /// is no mistake.
-pub const CPUS_DIFFER: &[&str] = &[
-    "epoll-old",
-    "getitimer-alarm",
-    "rt_sigaction-traps",
-    "rt_sigsuspend-pause",
-    "select-old",
-];
+pub static CPUS_DIFFER: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let of = |slice: &Early| {
+        facts::names(|its| {
+            its.otherwise_on_arm64.is_some() && its.due.slice() == Some(facts::Slice(slice.slice))
+        })
+    };
+    SLICES.iter().flat_map(of).collect()
+});
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     SLICES.iter().enumerate().flat_map(|(at, early)| {
         let before = SLICES[..at].iter().flat_map(|early| early.programs);
-        let others: Vec<_> = before.chain(MANUALS).map(|spec| spec.name).collect();
+        let others: Vec<_> = before.chain(MANUALS.iter()).map(|spec| spec.name).collect();
         early
             .programs
             .iter()
@@ -74,6 +81,33 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
     })
 }
 impl Early {
+    /// What the [facts] say of this slice.
+    pub fn from_the_facts(slice: u8) -> Early {
+        let forgotten = slice == 5 && wrong!(ASliceHasNoList);
+        let is_its = |facts: &&Facts| facts.due.slice() == Some(facts::Slice(slice)) && !forgotten;
+        let has_one = |program: &&Program| program.cases.iter().any(|facts| is_its(&facts));
+        let programs = facts::programs().filter(has_one);
+        let later = |facts: &Facts| match facts.due {
+            Due::Later { until, why, .. } => Some(Later {
+                case: facts.case.name,
+                until,
+                why,
+            }),
+            Due::Now | Due::With(_) | Due::AlreadyIn(_) => None,
+        };
+        let its: Vec<_> = facts::cases().filter(is_its).collect();
+        Early {
+            slice,
+            programs: programs.map(|its| its.spec).collect::<Vec<_>>().leak(),
+            cases: its.iter().map(|its| its.case).collect::<Vec<_>>().leak(),
+            not_ready: &[],
+            later: its
+                .iter()
+                .filter_map(|its| later(its))
+                .collect::<Vec<_>>()
+                .leak(),
+        }
+    }
     /// All its cases on this CPU.
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
@@ -108,503 +142,9 @@ impl Early {
     }
 }
 
-/// One of the old carrick's. The others of slice 3 are written from the manual pages, as those in `programs::MANUALS` are.
-const fn three(name: &'static str) -> Spec {
-    in_archive(name, Archive("std-slice3"))
-}
-const SLICE_3: Early = Early {
-    slice: 3,
-    programs: &[
-        three("accessx"),
-        linux("advice"),
-        linux("clocks"),
-        three("closedstdio"),
-        three("devnullseek"),
-        three("etchostnamefile"),
-        three("execfatalstatus"),
-        three("execvenonutf8"),
-        three("forkserial"),
-        linux("forks_like_glibc"),
-        three("hugepage"),
-        three("mapfixed"),
-        three("mapfixedfork"),
-        three("mmaptrimprotect"),
-        linux("mmap"),
-        three("mmapv8align"),
-        linux("moves"),
-        linux("mprotect"),
-        linux("mremap"),
-        three("mremapgrow"),
-        linux("newfstatat"),
-        three("openempty"),
-        linux("prctl"),
-        linux("prlimit64"),
-        three("recursionguard"),
-        three("rlimitasdata"),
-        three("rlimitnofile"),
-        three("rosharedbus"),
-        three("selfhostnameresolve"),
-        linux("sigaltstack"),
-    ],
-    cases: &[
-        Case::plain("accessx"),
-        Case::plain("advice"),
-        Case {
-            name: "advice-children",
-            args: &["children"],
-            ..Case::plain("advice")
-        },
-        Case {
-            name: "advice-rare",
-            args: &["rare"],
-            ..Case::plain("advice")
-        },
-        Case {
-            name: "clocks-cpu-time",
-            args: &["cpu-time"],
-            ..Case::plain("clocks")
-        },
-        Case::plain("closedstdio"),
-        Case::plain("devnullseek"),
-        Case::plain("etchostnamefile"),
-        Case::plain("execfatalstatus"),
-        Case::plain("execvenonutf8"),
-        Case::plain("forkserial"),
-        // Only so does the parent write between two forks.
-        Case {
-            name: "forkserial-dirty",
-            args: &["dirty"],
-            ..Case::plain("forkserial")
-        },
-        Case {
-            name: "forks_like_glibc-shared",
-            args: &["shared"],
-            ..Case::plain("forks_like_glibc")
-        },
-        Case::plain("hugepage"),
-        Case::plain("mapfixed"),
-        Case::plain("mapfixedfork"),
-        Case::plain("mmaptrimprotect"),
-        Case::plain("mmap"),
-        Case {
-            name: "mmap-limits",
-            args: &["limits"],
-            ..Case::plain("mmap")
-        },
-        Case {
-            name: "mmap-descriptors",
-            args: &["descriptors"],
-            ..Case::plain("mmap")
-        },
-        Case::plain("mmapv8align"),
-        Case::plain("moves"),
-        Case {
-            name: "mprotect-file",
-            args: &["file"],
-            ..Case::plain("mprotect")
-        },
-        Case {
-            name: "mprotect-kinds",
-            args: &["kinds"],
-            ..Case::plain("mprotect")
-        },
-        Case::plain("mremap"),
-        Case::plain("mremapgrow"),
-        Case::plain("newfstatat"),
-        Case::plain("openempty"),
-        Case::plain("prctl"),
-        Case {
-            name: "prlimit64-memory-more",
-            args: &["memory-more"],
-            ..Case::plain("prlimit64")
-        },
-        Case::plain("recursionguard"),
-        Case::plain("rlimitasdata"),
-        Case::plain("rlimitnofile"),
-        Case::plain("rosharedbus"),
-        Case::plain("selfhostnameresolve"),
-        Case {
-            name: "sigaltstack-exec",
-            args: &["exec"],
-            ..Case::plain("sigaltstack")
-        },
-    ],
-    not_ready: &[],
-    later: &[
-        Later {
-            case: "advice-children",
-            until: Until::AProgramNeedsIt,
-            why: "it asks for `DONTFORK` and `WIPEONFORK`",
-        },
-        Later {
-            case: "advice-rare",
-            until: Until::ItsCalls,
-            why: "it calls `mlock`",
-        },
-        Later {
-            case: "clocks-cpu-time",
-            until: Until::Slice(4),
-            why: "it needs a count of what each thread has worked",
-        },
-    ],
-};
-
-const fn four(name: &'static str) -> Spec {
-    in_archive(name, Archive("std-slice4"))
-}
 /// `docs/design/core.md`, "I'd refuse to add before the first proof".
-const LOCKS_WITH_AN_OWNER: &str =
+pub const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
-const fn with_an_owner(case: &'static str) -> Later {
-    Later {
-        case,
-        until: Until::AProgramNeedsIt,
-        why: LOCKS_WITH_AN_OWNER,
-    }
-}
-/// This slice also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit
-/// is refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
-const SLICE_4: Early = Early {
-    slice: 4,
-    programs: &[
-        four("altstacktid"),
-        four("clockgetres"),
-        linux("clock_nanosleep"),
-        linux("clone"),
-        linux("clone3"),
-        four("clonefsumask"),
-        four("execpipe"),
-        four("exitgroupmainthreads"),
-        four("exitgroupthreads"),
-        four("forkcowwaitoutput"),
-        four("forkexecpthread"),
-        four("forkfpreclaim"),
-        four("forkstackstorm"),
-        linux("futex"),
-        four("futexdeadline"),
-        four("futexrealtime"),
-        four("manythreads"),
-        four("mtidlesleep"),
-        four("pidnsinitreap"),
-        four("pidnsorphanreap"),
-        four("procladder_mixed"),
-        four("reparenttoinit"),
-        four("schedaffinitysibling"),
-        four("schedaffinitythreads"),
-        four("sharedanonfutexfork"),
-        four("stackgrowmain"),
-        four("threadbarrier"),
-        four("threadrecycle"),
-        four("threadspawn"),
-        four("tlsswitch"),
-        four("vforkexecthread"),
-        four("vforkvmshare"),
-        four("waitidcputime"),
-        linux("rt_sigprocmask"),
-        linux("wait4"),
-    ],
-    cases: &[
-        Case::plain("altstacktid"),
-        Case::plain("clockgetres"),
-        Case::plain("clock_nanosleep"),
-        Case {
-            name: "clock_nanosleep-threads",
-            args: &["threads"],
-            ..Case::plain("clock_nanosleep")
-        },
-        Case::plain("clone"),
-        Case {
-            name: "clone-parent",
-            args: &["parent"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-shares",
-            args: &["shares"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-threads",
-            args: &["threads"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-vfork",
-            args: &["vfork"],
-            ..Case::plain("clone")
-        },
-        Case::plain("clone3"),
-        Case::plain("clonefsumask"),
-        Case::plain("execpipe"),
-        Case::plain("exitgroupmainthreads"),
-        Case::plain("exitgroupthreads"),
-        Case::plain("forkcowwaitoutput"),
-        Case::plain("forkexecpthread"),
-        Case::plain("forkfpreclaim"),
-        Case::plain("forkstackstorm"),
-        Case::plain("futex"),
-        Case {
-            name: "futex-pi",
-            args: &["pi"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-pi-mistakes",
-            args: &["pi-mistakes"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-pi-processes",
-            args: &["pi-processes"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-processes",
-            args: &["processes"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-robust",
-            args: &["robust"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-threads",
-            args: &["threads"],
-            ..Case::plain("futex")
-        },
-        Case::plain("futexdeadline"),
-        Case::plain("futexrealtime"),
-        Case::plain("manythreads"),
-        Case::plain("mtidlesleep"),
-        Case::plain("pidnsinitreap"),
-        Case::plain("pidnsorphanreap"),
-        Case::plain("procladder_mixed"),
-        Case::plain("reparenttoinit"),
-        Case::plain("schedaffinitysibling"),
-        Case::plain("schedaffinitythreads"),
-        Case::plain("sharedanonfutexfork"),
-        Case::plain("stackgrowmain"),
-        Case::plain("threadbarrier"),
-        Case::plain("threadrecycle"),
-        Case::plain("threadspawn"),
-        Case::plain("tlsswitch"),
-        Case::plain("vforkexecthread"),
-        Case::plain("vforkvmshare"),
-        Case::plain("waitidcputime"),
-        // Written anew from the manual pages.
-        Case {
-            name: "rt_sigprocmask-threads",
-            args: &["threads"],
-            ..Case::plain("rt_sigprocmask")
-        },
-        // Together with `getrusage`.
-        Case {
-            name: "wait4-usage",
-            args: &["usage"],
-            ..Case::plain("wait4")
-        },
-    ],
-    not_ready: &[],
-    later: &[
-        with_an_owner("futex-pi"),
-        with_an_owner("futex-pi-mistakes"),
-        with_an_owner("futex-pi-processes"),
-    ],
-};
-const SLICE_5: Early = Early {
-    slice: 5,
-    programs: &[
-        linux("clock_nanosleep"),
-        linux("clone"),
-        linux("epoll"),
-        linux("futex"),
-        linux("getitimer"),
-        linux("kill"),
-        linux("rt_sigaction"),
-        linux("rt_sigprocmask"),
-        linux("rt_sigqueueinfo"),
-        linux("rt_sigsuspend"),
-        linux("rt_sigtimedwait"),
-        linux("select"),
-        linux("sigaltstack"),
-        linux("signalfd4"),
-        linux("tkill"),
-        linux("wait4"),
-    ],
-    cases: &[
-        Case {
-            name: "clock_nanosleep-signals",
-            args: &["signals"],
-            ..Case::plain("clock_nanosleep")
-        },
-        Case {
-            name: "clone-pidfd",
-            args: &["pidfd"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-signals",
-            args: &["signals"],
-            ..Case::plain("clone")
-        },
-        Case::plain("epoll"),
-        Case {
-            name: "epoll-old",
-            args: &["old"],
-            ..Case::plain("epoll")
-        },
-        Case {
-            name: "epoll-signals",
-            args: &["signals"],
-            ..Case::plain("epoll")
-        },
-        Case {
-            name: "epoll-wait",
-            args: &["wait"],
-            ..Case::plain("epoll")
-        },
-        Case {
-            name: "futex-pi-signals",
-            args: &["pi-signals"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-signals",
-            args: &["signals"],
-            ..Case::plain("futex")
-        },
-        Case::plain("getitimer"),
-        Case {
-            name: "getitimer-alarm",
-            args: &["alarm"],
-            ..Case::plain("getitimer")
-        },
-        Case {
-            name: "getitimer-ends",
-            args: &["ends"],
-            ..Case::plain("getitimer")
-        },
-        Case {
-            name: "getitimer-exec",
-            args: &["exec"],
-            ..Case::plain("getitimer")
-        },
-        Case {
-            name: "kill-default",
-            args: &["default"],
-            ..Case::plain("kill")
-        },
-        Case {
-            name: "kill-groups",
-            args: &["groups"],
-            ..Case::plain("kill")
-        },
-        Case {
-            name: "kill-stopped",
-            args: &["stopped"],
-            ..Case::plain("kill")
-        },
-        Case {
-            name: "rt_sigaction-children",
-            args: &["children"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-exec",
-            args: &["exec"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-fault",
-            args: &["fault"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-handler",
-            args: &["handler"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-traps",
-            args: &["traps"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigprocmask-fork",
-            args: &["fork"],
-            ..Case::plain("rt_sigprocmask")
-        },
-        Case {
-            name: "rt_sigprocmask-waits",
-            args: &["waits"],
-            ..Case::plain("rt_sigprocmask")
-        },
-        Case::plain("rt_sigqueueinfo"),
-        Case {
-            name: "rt_sigqueueinfo-queue",
-            args: &["queue"],
-            ..Case::plain("rt_sigqueueinfo")
-        },
-        Case::plain("rt_sigsuspend"),
-        Case {
-            name: "rt_sigsuspend-pause",
-            args: &["pause"],
-            ..Case::plain("rt_sigsuspend")
-        },
-        Case {
-            name: "rt_sigsuspend-sleeps",
-            args: &["sleeps"],
-            ..Case::plain("rt_sigsuspend")
-        },
-        Case::plain("rt_sigtimedwait"),
-        Case {
-            name: "rt_sigtimedwait-sleeps",
-            args: &["sleeps"],
-            ..Case::plain("rt_sigtimedwait")
-        },
-        Case::plain("select"),
-        Case {
-            name: "select-old",
-            args: &["old"],
-            ..Case::plain("select")
-        },
-        Case {
-            name: "select-signals",
-            args: &["signals"],
-            ..Case::plain("select")
-        },
-        Case {
-            name: "sigaltstack-handler",
-            args: &["handler"],
-            ..Case::plain("sigaltstack")
-        },
-        Case::plain("signalfd4"),
-        Case {
-            name: "signalfd4-others",
-            args: &["others"],
-            ..Case::plain("signalfd4")
-        },
-        Case {
-            name: "signalfd4-read",
-            args: &["read"],
-            ..Case::plain("signalfd4")
-        },
-        Case::plain("tkill"),
-        Case {
-            name: "tkill-threads",
-            args: &["threads"],
-            ..Case::plain("tkill")
-        },
-        Case {
-            name: "wait4-signals",
-            args: &["signals"],
-            ..Case::plain("wait4")
-        },
-    ],
-    not_ready: &[],
-    later: &[with_an_owner("futex-pi-signals")],
-};
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
 /// `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and `/sys`. Nobody can change any of it.
