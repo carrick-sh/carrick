@@ -1,29 +1,33 @@
 {
   "program": "half_there",
   "arch": "x86_64",
-  "program_sha256": "27daa6cc661cfc2a5efd6b02018016a0fa9226495609b263100371b3f74d0603",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "dfac970e83bd5cee3ede1ae77ddf7d25e07d41aecae4a6709d190cc2f47cb17b",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 458,
-  "stdout_sha256": "94c3fa9abbec490805ab309992af8bcf5d3650ea94c20eee91f119f0ea1c4cbb",
-  "stdout": "one number, and nothing (.), some (+) or all (*) of what is there is written\n  wait4, how it ended ... -14\n  clone, for the parent ... 0\n  get_robust_list, where it is ....... -14\n  get_robust_list, how long ....... -14\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\nmore than one number, one after the other\n  gettimeofday .......*+++++++ -14\n  waitid ...*+++*+++*+++++++++++++++ -14\n",
+  "stdout_bytes": 654,
+  "stdout_sha256": "6c79078f89c44f3aa15694523c99c5d7ffde4df91809cda03b589f7a72f7b0da",
+  "stdout": "one number, and nothing (.), some (+) or all (*) of what is there is written\n  wait4, how it ended ... -14\n  clone, for the parent ... 0\n  get_robust_list, where it is ....... -14\n  get_robust_list, how long ....... -14\n  ioctl, how much there is to read ... -14\n  ppoll, what has happened . -14\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\nmore than one number, one after the other\n  gettimeofday .......*+++++++ -14\n  waitid ...*+++*+++*+++++++++++++++ -14\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "22d5906b5a315557a949677ab008360174d56a03d28772585fdbd51eb4c44a31",
+    "by_sha256": "5d6e9dc13e04397acd1f5777c4bbe81b109877c4e3b8e8bcfc225d88fb9709d0",
     "noticed": [
       1,
       9,
+      10,
       11,
+      16,
       56,
       61,
       96,
       247,
-      274
+      271,
+      274,
+      293
     ],
     "unnoticed": []
   }
