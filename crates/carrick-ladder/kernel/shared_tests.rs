@@ -1541,6 +1541,8 @@ fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
 enum Held {
     /// It is about to flush, after one piece or after two.
     BeforeTheFlush(usize),
+    /// The same, after it has met a hole. What is before the hole has its right.
+    AtAHole,
     /// In the first of two pieces, and once more in the second.
     InBothPieces,
 }
@@ -1549,9 +1551,14 @@ enum Held {
 /// again until the first thread goes on.
 fn a_write_comes_before_the_flush(cx: &mut Cx) {
     static HELD: Meeting = Meeting::new("a thread writes before the flush that its right needs");
-    use Held::{BeforeTheFlush, InBothPieces};
-    const ALL: [Held; 3] = [BeforeTheFlush(1), BeforeTheFlush(600), InBothPieces];
-    const TIMES: u32 = 4;
+    use Held::{AtAHole, BeforeTheFlush, InBothPieces};
+    const ALL: [Held; 4] = [
+        BeforeTheFlush(1),
+        BeforeTheFlush(600),
+        AtAHole,
+        InBothPieces,
+    ];
+    const TIMES: u32 = 5;
     let mut changes = (cx.cpu.0 == 0).then(|| HELD.stays(TIMES * cx.rounds()));
     let mut writes = (cx.cpu.0 == 1).then(|| HELD.comes(TIMES * cx.rounds()));
     let space = Active::shared(cx);
@@ -1559,6 +1566,7 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
         for held in ALL {
             let (pages, times) = match held {
                 BeforeTheFlush(pages) => (pages, 1),
+                AtAHole => (1, 1),
                 InBothPieces => (600, 2),
             };
             let all = range(place(0), pages);
@@ -1573,12 +1581,16 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
             read(cx, &space, all.start).expect("it may be read");
             cx.meet();
             if let Some(there) = &mut changes {
+                let mut change = |range| {
+                    let change = || protect(cx, &space, range, Some(WRITE));
+                    OneEach::during(Place::Counts(Count::Flush), || there.stay(), change)
+                };
                 let done = match held {
-                    BeforeTheFlush(_) => {
-                        let flush = Place::Counts(Count::Flush);
-                        let change = || protect(cx, &space, all, Some(WRITE));
-                        OneEach::during(flush, || there.stay(), change)
-                    }
+                    BeforeTheFlush(_) => change(all),
+                    AtAHole => match change(range(all.start, 2)) {
+                        Err(MapError::Refused) => Ok(()),
+                        done => panic!("nothing is mapped at the second page: {done:?}"),
+                    },
                     InBothPieces => space.change(&mut cx.at, &cx.me, |mapped, at| {
                         mapped.protect(at, &cx.me, all, |part| {
                             there.stay();

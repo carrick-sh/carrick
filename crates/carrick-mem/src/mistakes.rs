@@ -148,6 +148,10 @@ carrick_wire::mistakes! {
     /// Somebody changes rights, lets go of the list, and flushes only then. Whoever uses a new right in between is refused again and
     /// again, by what its CPU remembers.
     AChangeFlushesLater => ["carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends"];
+    /// The same, but only if the change ends early: at a hole, or because its thread is killed.
+    AFailedChangeFlushesLater => [
+        "carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends",
+        "carrick-ladder a_killed_change_flushes_first" says "a fault that never ends"];
     /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
     NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
         says "refusals of a write that is allowed"];

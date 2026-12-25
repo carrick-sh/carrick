@@ -229,6 +229,14 @@ fn goes_on<S: Sys>(me: &Current<'_, S>) -> Result<(), Killed> {
     me.word().alive()
 }
 
+/// For the mistakes: whether a change that ends like this lets go of the list before every CPU has flushed.
+fn flushes_later<T>(done: &Result<T, MapError>) -> bool {
+    match done {
+        Ok(_) => wrong!(AChangeFlushesLater),
+        Err(_) => wrong!(AFailedChangeFlushesLater),
+    }
+}
+
 impl<S: Sys> Layout<S> {
     const fn new() -> Layout<S> {
         Layout {
@@ -939,7 +947,7 @@ impl<S: Sys> Space<S> {
         }
         let mut old = Shootdown::new(self);
         let done = self.go_on(at, me, range, &mut to, &mut old);
-        if wrong!(AChangeFlushesLater) {
+        if flushes_later(&done) {
             old.release(at)
         }
         done
@@ -972,7 +980,7 @@ impl<S: Sys> Space<S> {
                 // It ends here, also after a kill. Not before every CPU has flushed: whoever has the list next may be refused by
                 // what its CPU remembers, though the entry allows it now.
                 let stays_quiet = goes_on || wrong!(ShootdownIsDropped);
-                if !stays_quiet && !wrong!(AChangeFlushesLater) {
+                if !stays_quiet && !flushes_later(&left) {
                     old.release(at)
                 }
                 layout.is_ahead = goes_on && old.has_changes();

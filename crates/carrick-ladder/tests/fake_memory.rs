@@ -1669,6 +1669,76 @@ fn whoever_waits_for_a_right_is_next() {
         })
     })
 }
+/// A thread gives a long range the right to write back, and is killed in the first of its two pieces. So it ends with some entries
+/// that allow more already. Another one writes there just before the flush. It has to wait for that, and is refused once.
+#[test]
+fn a_killed_change_flushes_first() {
+    static KILLER: Killer = Killer::new("a kill, and then a write, come in the middle of a change");
+    const ROUNDS: u32 = if cfg!(miri) { 2 } else { 20 };
+    alone("a_killed_change_flushes_first", || {
+        on(2, 16 << 20, 0, |cx| {
+            let all = pages(0, 600);
+            let space = Active::shared(cx);
+            let victim = (cx.cpu.0 == 0).then(|| KILLER.victim(2 * ROUNDS));
+            let mut comes = (cx.cpu.0 == 1).then(|| KILLER.comes.comes(2 * ROUNDS));
+            for _ in 0..ROUNDS {
+                if let Some(victim) = &victim {
+                    victim.new_thread(cx);
+                    map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+                    touch(cx, &space, all);
+                    // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
+                    protect(cx, &space, pages(0, 512), Some(READ)).expect("it's mapped")
+                }
+                cx.meet();
+                shared_tests::read(cx, &space, all.start).expect("it may be read");
+                cx.meet();
+                if let Some(victim) = &victim {
+                    let stay = || victim.stays.borrow_mut().stay();
+                    let mut pieces = 0;
+                    let done = OneEach::during(Place::Counts(Count::Flush), stay, || {
+                        space.change(&mut cx.at, &cx.me, |mapped, at| {
+                            mapped.protect(at, &cx.me, all, |part| {
+                                pieces += 1;
+                                stay();
+                                let (rights, mark) = (Some(WRITE), part.mark);
+                                Some(Allowed { rights, mark })
+                            })
+                        })
+                    });
+                    assert!(matches!(done, Err(MapError::Killed(_))), "{done:?}");
+                    assert_eq!(pieces, 1, "it was killed in the first piece");
+                    victim.new_thread(cx)
+                } else if let Some(comes) = &mut comes {
+                    comes.wait();
+                    // SAFETY: a leaked one, stored before the other CPU came there.
+                    let who = unsafe { &*KILLER.who.load(Acquire) };
+                    who.kill(&mut cx.at);
+                    comes.come();
+                    comes.wait();
+                    // It goes on when this one falls asleep, because it has to wait for it.
+                    let mut has_come = false;
+                    let come = || {
+                        has_come = true;
+                        comes.come()
+                    };
+                    let faults = OneEach::during(Place::FallsAsleep, come, || {
+                        shared_tests::write(cx, &space, all.start, 1).expect("it may be written")
+                    });
+                    if !has_come {
+                        comes.come()
+                    }
+                    assert_eq!(faults, 1, "refusals of a write that is allowed")
+                }
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    unmap(cx, &space, all).expect("room")
+                }
+                cx.drain();
+                cx.meet()
+            }
+        })
+    })
+}
 /// The first page of each 2 MiB is written, so the next fork finds an entry there that allows it.
 fn write_in_each(cx: &mut Cx, space: &Space, blocks: Range<u64>) {
     for block in blocks {
