@@ -214,6 +214,7 @@ dependencies = [
  "carrick-arch",
  "carrick-bare",
  "carrick-cpu-arm64",
+ "carrick-cpu-model",
  "carrick-cpu-x86",
  "carrick-elf",
  "carrick-files",
