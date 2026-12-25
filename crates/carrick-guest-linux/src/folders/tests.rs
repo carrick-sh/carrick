@@ -16,7 +16,7 @@ use carrick_linux::{About, Contents, Device, Image, Packer, Special, TreePath};
 use carrick_linux_abi::{
     EntryHead, Errno, Features, File, Gid, Inode, LINUX, Mode, StatX86, Uid, x86_64::*,
 };
-use carrick_wire::{Cursor, News, WallTime};
+use carrick_wire::{Cursor, News, WallTime, bytes_of};
 use core::{iter, mem};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -521,7 +521,7 @@ fn a_signal_ends_a_long_list() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held(), [], "it goes on and on");
         assert_eq!(slow.news.last(), Some(&(1, ENDED)));
-        assert_eq!(slow.closed[0], SIGQUIT.to_le_bytes(), "its status");
+        assert_eq!(slow.closed[0], bytes_of(&SIGQUIT), "its status");
         stop(host)
     })
 }
