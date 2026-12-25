@@ -16,6 +16,7 @@ use std::{
     io::{ErrorKind, Write},
     mem::{MaybeUninit, zeroed},
     ops::RangeInclusive,
+    panic::resume_unwind,
     ptr::null_mut,
     sync::{
         Arc, Mutex, PoisonError,
@@ -845,7 +846,73 @@ fn a_counter_begins_with_its_machine() {
         );
     }
 }
-/// They take turns, and each reads the counter after the other has.
+/// From now on Linux refuses this thread each `ioctl` with this request, as a KVM does that doesn't know it. A filter is for the thread
+/// that asks for it, and for good: seccomp(2).
+fn is_refused(request: u32) {
+    // `struct seccomp_data` has the call's number at 0, and its second argument at 24. A jump goes over so many.
+    const CALL: u32 = 0;
+    const REQUEST: u32 = 24;
+    let step = |code: u32, over: u8, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: over,
+        k,
+    };
+    let load = |from| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, from);
+    let or_over = |over, is| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, over, is);
+    let ends = |answer| step(libc::BPF_RET | libc::BPF_K, 0, answer);
+    let mut steps = [
+        load(CALL),
+        or_over(3, libc::SYS_ioctl as u32),
+        load(REQUEST),
+        or_over(1, request),
+        ends(libc::SECCOMP_RET_ERRNO | libc::ENXIO as u32),
+        ends(libc::SECCOMP_RET_ALLOW),
+    ];
+    let filter = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // SAFETY: Linux copies the filter during the second call. Neither changes any memory.
+    let done = unsafe {
+        [
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &raw const filter,
+            ),
+        ]
+    };
+    assert_eq!(done, [0; 2], "{}", std::io::Error::last_os_error());
+}
+/// Then its CPUs wouldn't agree about the time. So there is none, and whoever wanted one hears why.
+#[test]
+fn a_host_that_refuses_the_beginning_gets_no_cpu() {
+    /// `KVM_SET_DEVICE_ATTR`.
+    const SETS_AN_ATTRIBUTE: u32 = 0x4018_aee1;
+    let m = Machine::new(2);
+    let (_roster, seats) = Roster::new(m.cpus);
+    let entry = m.entry(at!(read_clock));
+    let refused = || {
+        is_refused(SETS_AN_ATTRIBUTE);
+        for seat in seats {
+            let id = seat.id();
+            let why = m.kvm.bind(seat, &entry).err();
+            let Some(CpuError(why)) = why else {
+                panic!("{id:?}: a CPU whose counter begins anywhere")
+            };
+            let why = why.to_string();
+            assert!(
+                why.contains("KVM can't say when a CPU's counter begins"),
+                "{id:?}: {why}"
+            )
+        }
+    };
+    thread::scope(|scope| scope.spawn(refused).join()).unwrap_or_else(|why| resume_unwind(why))
+}
+/// They take turns, and each reads the counter after the other has. A turn takes longer than a hundred ticks, so a difference as small as
+/// that doesn't show.
 #[test]
 fn two_cpus_never_see_time_go_back() {
     const TURNS: u64 = 10_000;
