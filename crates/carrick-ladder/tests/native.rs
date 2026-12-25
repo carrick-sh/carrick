@@ -200,6 +200,8 @@ fn the_tests_that_ask_linux_are_here() {
     assert_eq!(gone(&list(&["--ignored"])), ASK_LINUX, "one is ignored");
 }
 
+/// Each program as process 1, and each case of slice 2 once more after an `execve`: that one says what a child says that was the
+/// program from its start.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {
@@ -208,7 +210,7 @@ fn native_linux_agrees_with_the_record() {
         use carrick_ladder::{
             native::Linux,
             part::Part,
-            programs::{Case, Form, TargetArch},
+            programs::{Case, Form, TargetArch, slice_2},
         };
 
         let part = Part::of_this_run();
@@ -222,6 +224,7 @@ fn native_linux_agrees_with_the_record() {
         if arch == TargetArch::X86_64 {
             cases.push(Case::plain("limits"))
         }
+        cases.extend(slice_2(arch).map(|case| case.as_a(Form::Execed)));
         agrees(&linux, &part.of(cases))
     }
 }
@@ -270,7 +273,8 @@ fn a_child_does_what_process_1_does() {
 /// record says already what it does then, or it is on `NOT_ASKED_YET`.
 ///
 /// In a child nobody is refused anything. It's the same program with the same calls. And what comes before it, `in_a_child`, needs
-/// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program.
+/// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program. The same is
+/// true for `runs_it`, which starts a program with an `execve`.
 #[cfg(target_os = "linux")]
 fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::programs::Case]) {
     use carrick_ladder::{
@@ -314,12 +318,16 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
         )
     };
     let check = |case: &Case| {
-        let run = linux
-            .run_three_times(case)
-            .unwrap_or_else(|e| panic!("{} failed stability check: {e:?}", case.name));
+        let run = linux.run_three_times(case).unwrap_or_else(|e| {
+            panic!(
+                "{} as {:?} failed stability check: {e:?}",
+                case.name, case.form
+            )
+        });
         eprintln!(
-            "case={} status={:?} stdout_bytes={} stdout_sha256={} stderr_bytes={} stderr_sha256={}",
+            "case={} form={:?} status={:?} stdout_bytes={} stdout_sha256={} stderr_bytes={} stderr_sha256={}",
             case.name,
+            case.form,
             run.status,
             run.stdout_bytes,
             run.stdout_sha256,
@@ -349,7 +357,7 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
         let record = record_of(case, arch)
             .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
         compare_run(&record, &kernel, &run)
-            .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
+            .unwrap_or_else(|e| panic!("native run diverged for {} as {form:?}: {e:?}", case.name));
         let refused = record.refused.as_ref();
         let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
         let asked = refused.is_some_and(|refused| refused.by_sha256 == refuses);

@@ -244,6 +244,8 @@ pub const REFUSES: Spec = linux("refuses");
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
 pub const TIMES: Spec = linux("times");
+/// Starts another one as its child: for [`Form::Execed`].
+const RUNS_IT: Spec = linux("runs_it");
 /// Not a program by itself: [`Form::Child`] puts it in front of one.
 const IN_A_CHILD: Spec = Spec {
     name: "in_a_child",
@@ -390,6 +392,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
+        &RUNS_IT,
         &IN_A_CHILD,
     ];
     let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
@@ -403,6 +406,11 @@ pub enum Form {
     First,
     /// Process 1 has forked, its child is the program, and process 1 ends as that did. [`forms`] has the file for it.
     Child,
+    /// The same, but process 1 is another program, `runs_it`, and its child has become this one. So a shell starts it.
+    Execed,
+}
+impl Form {
+    pub const ALL: [Form; 3] = [Form::First, Form::Child, Form::Execed];
 }
 
 /// One way to run a Linux program. Of each there is a record from real Linux.
@@ -434,34 +442,49 @@ impl Case {
             form: Form::First,
         }
     }
+    /// The same in another form.
+    pub const fn as_a(self, form: Form) -> Case {
+        Case { form, ..self }
+    }
     /// The same in a child of process 1.
     pub const fn in_a_child(self) -> Case {
-        Case {
-            form: Form::Child,
-            ..self
-        }
+        self.as_a(Form::Child)
     }
-    /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few.
+    /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few. Whether the
+    /// child has become the program makes no difference.
     pub fn recorded_as(&self) -> Case {
-        let how = |case: &Case| (case.program, case.args, case.env, case.form);
-        let own = OTHERWISE_IN_A_CHILD
-            .iter()
-            .find(|own| how(own) == how(self));
-        own.copied().unwrap_or(Case {
-            form: Form::First,
-            ..*self
-        })
+        let how = |case: &Case| (case.program, case.args, case.env);
+        let mut own = OTHERWISE_IN_A_CHILD.iter();
+        let own = own.find(|own| self.form != Form::First && how(own) == how(self));
+        own.copied().unwrap_or(self.as_a(Form::First))
     }
-    /// The file that runs.
+    /// The file of the program that process 1 begins as.
     pub fn file(&self, arch: TargetArch) -> io::Result<Vec<u8>> {
-        let program = committed_bytes(self.spec(), arch)?;
         match self.form {
-            Form::First => Ok(program),
+            Form::First => committed_bytes(self.spec(), arch),
             Form::Child => {
+                let program = committed_bytes(self.spec(), arch)?;
                 let front = committed_bytes(&IN_A_CHILD, arch)?;
                 Ok(forms::in_a_child(&program, &front, arch))
             }
+            Form::Execed => committed_bytes(&RUNS_IT, arch),
         }
+    }
+    /// That one's arguments. The first is its path.
+    pub fn started(&self) -> Vec<String> {
+        let runs_it = match self.form {
+            Form::First | Form::Child => None,
+            Form::Execed => Some(RUNS_IT.name),
+        };
+        let paths = runs_it.into_iter().chain([self.program]);
+        let args = self.args.iter().map(|&arg| arg.to_owned());
+        paths.map(|name| format!("/{name}")).chain(args).collect()
+    }
+    /// What else has to be there.
+    pub fn beside_it(&self) -> impl Iterator<Item = &'static str> {
+        let there = self.brings.contains(&self.program);
+        let becomes = (self.form == Form::Execed && !there).then_some(self.program);
+        self.brings.iter().copied().chain(becomes)
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
@@ -1276,22 +1299,18 @@ mod tests {
     #[test]
     fn a_case_may_lack_something_in_one_place() {
         let (x86, arm) = (TargetArch::X86_64, TargetArch::Aarch64);
-        let everywhere = [
-            (x86, Form::First),
-            (x86, Form::Child),
-            (arm, Form::First),
-            (arm, Form::Child),
-        ];
+        let everywhere = [x86, arm].map(|arch| Form::ALL.map(|form| (arch, form)));
+        let everywhere = everywhere.concat();
         let lacking = |place| {
             let lacks = |(arch, form): &(TargetArch, Form)| {
                 lacks(&[("clones", place)], "clones", *arch, *form)
             };
-            everywhere.into_iter().filter(lacks).collect::<Vec<_>>()
+            everywhere.iter().copied().filter(lacks).collect::<Vec<_>>()
         };
         assert_eq!(lacking(Lacks::Everywhere), everywhere);
         let as_process_1 = [(x86, Form::First), (arm, Form::First)];
         assert_eq!(lacking(Lacks::As(Form::First)), as_process_1);
-        let on_arm64 = [(arm, Form::First), (arm, Form::Child)];
+        let on_arm64 = Form::ALL.map(|form| (arm, form));
         assert_eq!(lacking(Lacks::On(arm)), on_arm64);
         let other = [("clones", Lacks::Everywhere)];
         assert!(!lacks(&other, "waits", x86, Form::First))
