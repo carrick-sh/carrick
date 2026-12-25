@@ -503,7 +503,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 54] = [
+const AFTER: [(&str, &[End]); 55] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -551,6 +551,7 @@ const AFTER: [(&str, &[End]); 54] = [
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
     // They say how each child has ended, or what a call has answered, and go on.
+    ("forks_like_glibc", &[exits(0), exits(1)]),
     ("kill", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
     ("onememory", &[exits(0), exits(1)]),
@@ -607,7 +608,8 @@ impl Ran {
             Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
                 Came::NotStarted
             }
-            Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
+            Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
