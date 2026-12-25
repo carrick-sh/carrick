@@ -220,6 +220,25 @@ fn what_is_left() {
     }
     see(b"  there is ", at, 3);
 }
+/// Pages of the first stack that nobody uses, and what is below it.
+fn of_the_stack() {
+    let here = 0u8;
+    let at = (&raw const here as u64 & !(P - 1)) - 64 * P;
+    title(b"the first stack");
+    // It grows as far as somebody has touched it.
+    for page in (0..64).rev() {
+        write(at + page * P, b's')
+    }
+    say(
+        b"  DONTNEED for the second of four pages ",
+        advise(at + P, P, DONTNEED),
+    );
+    see(b"  there is ", at, 4);
+    // Everything up to its limit of 8 MiB is its own, and nobody gets the places right below that.
+    let below = at - (8 << 20) - (512 << 10);
+    say(b"  DONTNEED far below it ", advise(below, P, DONTNEED));
+    say(b"  NORMAL there ", advise(below, P, 0));
+}
 fn a_page_that_has_to_stay() {
     title(b"DONTNEED for a page that has to stay in memory: mlock(2)");
     let at = area(3);
@@ -428,6 +447,7 @@ fn main(start: Start) {
             which_there_is();
             which_mistake_wins();
             what_is_left();
+            of_the_stack();
             with_a_child();
         }
         b"children" => what_a_child_gets(),

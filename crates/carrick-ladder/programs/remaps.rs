@@ -7,7 +7,7 @@
 //! `remaps limits` asks what a process with a limit on its memory may still do.
 //!
 //! `remaps shared` asks what memory does that several may write to. It has an end of its own, and an old length of 0 gives it a second
-//! place.
+//! place, also if there is a limit.
 
 mod shared;
 use shared::*;
@@ -672,6 +672,24 @@ fn shared_memory() {
         error(move_it(next, P, 2 * P, 0, 0)),
     );
     see(b"    there is ", next, 2);
+
+    title(b"it wants two pages more, and may not have so many");
+    apart(|which| {
+        let (at, to) = (shared(2), area(2, b'1'));
+        leaves(which, 1);
+        say_error(b"    one is left ", move_it(at, 0, 2 * P, MAY_MOVE, 0));
+        leaves(which, 2);
+        say_error(b"    two are left ", move_it(at, 0, 2 * P, MAY_MOVE, 0));
+        leaves(which, 0);
+        say_error(
+            b"    none is left, and two are at the new place ",
+            move_it(at, 0, 2 * P, TO, to),
+        );
+        leaves(which, -1);
+        say_error(b"    it has one too many ", move_it(at, 0, 2 * P, 0, 0));
+        say_error(b"    and too low ", move_it(at, 0, P, TO, P));
+        say_error(b"    at its own place ", move_it(at, 0, P, TO, at));
+    });
 }
 
 fn main(start: Start) {
