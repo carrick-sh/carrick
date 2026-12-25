@@ -48,8 +48,8 @@ x86-64:
 
 - **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
   waits for its child, all as on Linux.
-- **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
-  fails with ENOSYS.
+- **C with glibc:** one was run on carrick, with glibc 2.41. It prints, takes 10 MiB of
+  memory, forks, and waits for its child, all as on Linux.
 - **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
   real Linux.
 
@@ -134,7 +134,7 @@ These work:
 | `gettimeofday` | both | All of it. For the time zone it says 0 minutes west and no summer time. On Linux that is a setting of the machine, and usually the same |
 | `time` | x86-64 | All of it |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
-| `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `clone` | both | What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`, which does nothing, because nobody else has the child's memory. ENOSYS for every other flag |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
 | `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
@@ -404,8 +404,7 @@ Nobody has chosen these for good. Don't rely on them.
   can't write any. There is no `/proc` or `/tmp`.
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
-- **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
-  thread.
+- **Threads.** A program can fork, but it has only one thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch
   any.
 - **Time.** A program can ask what time it is, but not how long it has worked, and it can't

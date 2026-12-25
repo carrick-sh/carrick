@@ -4,7 +4,7 @@ use crate::{
     about::About,
     descriptors::{Closing, OpenFile},
     door, exec,
-    family::{Families, Member},
+    family::{BEGINS, Families, Member},
     files,
     load::{Start, Steps, first_stack, parse, place},
     memory, paths,
@@ -67,12 +67,14 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
         &self.process.family.member.signals
     }
-    /// What a child of this process starts with, which `member` will be in its family. Whoever gives a part something that a
-    /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
+    /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
+    /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
+    /// isn't enough.
     pub(crate) fn copy(
         &self,
         cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
+        family: process::OfThread<S>,
     ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -116,7 +118,7 @@ impl<S: Sys> LinuxThread<S> {
         let signal = self.signal.copy(at);
         let thread = |process| LinuxThread {
             process,
-            family: self.family.clone(),
+            family,
             files: self.files.clone(),
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
@@ -242,7 +244,7 @@ impl From<Errno> for Early {
 /// Each family of calls has a part of its own, and `OfThread` in its file says what that is.
 pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) process: Ref<LinuxProcess<S>>,
-    pub(crate) family: process::OfThread,
+    pub(crate) family: process::OfThread<S>,
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
@@ -281,7 +283,10 @@ where
         }
         signal::by_mistake(cx, self, signal(t))
     }
-    fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
+    fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts) {
+        if bits.has(BEGINS) {
+            process::begins(cx, self)
+        }
         signal::look(cx, self)
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
