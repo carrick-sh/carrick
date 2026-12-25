@@ -1460,8 +1460,8 @@ enum Held {
     InBothPieces,
 }
 /// One thread gives pages their right to write back. The first page's entry says so already, and no CPU has flushed. At that
-/// moment another thread writes there, on a CPU that remembers the old entry. It's refused once. It isn't refused again and again until
-/// the first thread goes on.
+/// moment another thread writes there, on a CPU that may remember the old entry. It's refused once at most. It isn't refused again and
+/// again until the first thread goes on.
 fn a_write_comes_before_the_flush(cx: &mut Cx) {
     static HELD: Meeting = Meeting::new("a thread writes before the flush that its right needs");
     use Held::{BeforeTheFlush, InBothPieces};
@@ -1520,7 +1520,12 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
                     came += 1;
                     there.come()
                 }
-                assert_eq!(faults, 1, "refusals of a write that is allowed: {held:?}")
+                // The fake CPU surely remembers the old entry. A real one may have forgotten it.
+                let fewest = if cfg!(target_os = "none") { 0 } else { 1 };
+                assert!(
+                    (fewest..=1).contains(&faults),
+                    "{faults} refusals of a write that is allowed: {held:?}"
+                )
             }
             cx.meet();
             if cx.cpu.0 == 0 {
