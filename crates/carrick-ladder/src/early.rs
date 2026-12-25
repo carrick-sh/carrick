@@ -145,7 +145,6 @@ const SLICE_3: Early = Early {
         three("mmaptrimprotect"),
         linux("mmap"),
         three("mmapv8align"),
-        linux("moves"),
         linux("mprotect"),
         linux("mremap"),
         three("mremapgrow"),
@@ -230,7 +229,6 @@ const SLICE_3: Early = Early {
             ..Case::plain("mmap")
         },
         Case::plain("mmapv8align"),
-        Case::plain("moves"),
         Case {
             name: "mprotect-file",
             args: &["file"],

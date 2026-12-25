@@ -1851,7 +1851,8 @@ impl<S: Sys> Space<S> {
     ///
     /// Once this has said `Ok`, the CPU does what it refused, unless somebody has changed the page again. So if somebody is in the
     /// middle of [a change of rights](Space::go_over), and the entry only allows this because of that, it waits until the change is
-    /// over. A kill ends that wait. Then it has the space's `change` itself, so no second one comes first.
+    /// over. So it does if the page is [on its way to another place](Moves). A kill ends that wait. Then it has the space's
+    /// `change` itself, so no second one comes first.
     pub(crate) fn with_page<H: MayWaitForever, R>(
         &self,
         at: &mut At<'_, H>,
@@ -1877,7 +1878,8 @@ impl<S: Sys> Space<S> {
         let done = self.change(at, me, |_, at| self.touch(at, me, va, access, &mut has, &f))?;
         Ok(must(done, "nobody changes a space that somebody else has"))
     }
-    /// `None` if a change of rights isn't over, and the page's entry is ahead of what this CPU knows.
+    /// `None` if a change of rights isn't over, and the page's entry is ahead of what this CPU knows. Or if the page is on its way
+    /// from one place to another.
     fn touch<H: MaySleep, R>(
         &self,
         at: &mut At<'_, H>,
@@ -2356,7 +2358,7 @@ impl<S: Sys> Supplies<S> {
 enum NotYet {
     /// It can, once this is there.
     Lacks(Needs),
-    /// It can, once that is so.
+    /// It can, once that is so. Whoever changes a right, or moves the page to another place, has `change` until then.
     AChangeIsOver,
     Never(TouchError),
 }

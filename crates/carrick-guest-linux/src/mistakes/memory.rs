@@ -68,6 +68,20 @@ carrick_wire::mistakes! {
         says "how a program that asks for much memory ended"];
     /// `MREMAP_DONTUNMAP` doesn't look where the program would like to have the pages.
     ANewPlaceIsNoMatter => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
+    /// `mremap` gives a program with a limit on its memory all that it wants.
+    AMoveHasNoLimit => ["carrick-ladder programs_that_only_need_children"
+        says "moves: not as on Linux"];
+    /// A program has more than it may by now, and can't even move what it has.
+    AMoveOfAsManyIsMore => ["carrick-ladder programs_that_only_need_children"
+        says "remaps-limits: not as on Linux"];
+    /// What `mremap` takes the place of leaves room for data, although nobody could write there. That is so for `mmap` only.
+    AMoveMakesRoomAsMmapDoes => ["carrick-ladder programs_that_only_need_children"
+        says "remaps-limits: not as on Linux"];
+    /// Shared memory gets a second place, however many pages its program may have.
+    ASecondPlaceHasNoLimit => ["carrick-ladder cases_that_run_already" says "remaps-shared: not as on Linux"];
+    /// Pages have left the first stack, and it counts as long as if they were its lowest ones.
+    PagesThatHaveLeftAreTheStack => ["carrick-ladder programs_that_only_need_children"
+        says "remaps-limits: not as on Linux"];
     /// A program finds the pages that nobody gets, right below its stack.
     WhatIsKeptFreeMoves => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
     /// There isn't enough memory for shared memory, and `mmap` says nothing.

@@ -7,6 +7,7 @@ use crate::{
     CpuOf, LinuxRegs, arguments,
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
+    load::STACK,
     paths,
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
@@ -220,12 +221,19 @@ fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
         && (!kept.grows_down || wrong!(AStackIsData))
         && (!kept.is_shared || wrong!(SharedMemoryIsData))
 }
+/// It has no page.
+const NOWHERE: VaRange = VaRange {
+    start: UserVa::LOWEST,
+    pages: Pages(0),
+};
 /// What a process has, as its limits count it.
 struct Has {
     addresses: Pages,
     data: Pages,
     /// So many of its pages lie in the range that somebody has asked about.
     there: Pages,
+    /// And so many of these are data.
+    data_there: Pages,
 }
 impl Has {
     /// It goes over every mapping. So whoever asks for a process without limits doesn't do it.
@@ -235,11 +243,12 @@ impl Has {
         me: &Current<'_, S>,
         range: VaRange,
     ) -> Has {
-        let stack = begin_of_the_stack(all, at, me);
+        let stack = FirstStack::of(all, at, me);
         let mut has = Has {
             addresses: Pages(0),
             data: Pages(0),
             there: Pages(0),
+            data_there: Pages(0),
         };
         let add = |to: &mut Pages, pages: Pages| to.0 = to.0.saturating_add(pages.0);
         all.find(at, me, |part| {
@@ -248,16 +257,17 @@ impl Has {
                 return false;
             }
             let (kept, mut its) = (Kept::of(part), part.range);
-            if kept.grows_down {
-                its = VaRange::up_to(its.start.max(stack), its.end())
-            }
-            add(&mut has.addresses, its.pages);
-            if is_data(part.rights, kept) {
-                add(&mut has.data, its.pages)
+            if stack.has(part) {
+                its = VaRange::up_to(its.start.max(stack.begins), its.end())
             }
             let start = its.start.max(range.start);
             let there = VaRange::up_to(start, its.end().min(range.end()));
+            add(&mut has.addresses, its.pages);
             add(&mut has.there, there.pages);
+            if is_data(part.rights, kept) {
+                add(&mut has.data, its.pages);
+                add(&mut has.data_there, there.pages)
+            }
             false
         });
         has
@@ -272,27 +282,49 @@ impl Has {
         may || wrong!(OnlyNewDataCounts)
     }
 }
-/// On Linux a stack begins short, and grows down to each page that somebody touches. Ours has all its addresses from the start. So
-/// this says where Linux's would begin by now. If there is no stack, it's anywhere.
-fn begin_of_the_stack<S: Sys>(
-    all: &Mappings<'_, S>,
-    at: &mut At<'_, ChangeL>,
-    me: &Current<'_, S>,
-) -> UserVa {
-    let mut whole: Option<VaRange> = None;
-    all.find(at, me, |part| {
-        if Kept::of(part).grows_down {
-            let start = whole.map_or(part.range.start, |whole| whole.start);
-            whole = Some(VaRange::up_to(start, part.range.end()))
+/// On Linux a stack begins short, and grows down to each page that somebody touches. Ours has all its addresses from the start.
+struct FirstStack {
+    /// None of it is below that.
+    lowest: UserVa,
+    /// Linux's would begin here by now.
+    begins: UserVa,
+}
+impl FirstStack {
+    /// If there is no stack, it's anywhere.
+    fn of<S: Sys>(
+        all: &Mappings<'_, S>,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+    ) -> FirstStack {
+        let mut stack = FirstStack {
+            lowest: UserVa::LOWEST,
+            begins: UserVa::LOWEST,
+        };
+        let at_first = all.notes.map(|[_, _, stack]| stack);
+        if let Some(at_first) = at_first.filter(|_| !wrong!(PagesThatHaveLeftAreTheStack)) {
+            // It can't be longer than that, however much the program has found on it.
+            let lowest = UserVa::new(at_first.get().saturating_sub(STACK as u64));
+            stack.lowest = lowest.unwrap_or(UserVa::LOWEST)
         }
-        false
-    });
-    let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) else {
-        return UserVa::LOWEST;
-    };
-    let touched = all.lowest_page(at, me, whole);
-    let at_first = all.notes.map_or(whole.start, |[_, _, stack]| stack);
-    touched.map_or(at_first, |touched| touched.min(at_first))
+        let mut whole: Option<VaRange> = None;
+        all.find(at, me, |part| {
+            if stack.has(part) {
+                let start = whole.map_or(part.range.start, |whole| whole.start);
+                whole = Some(VaRange::up_to(start, part.range.end()))
+            }
+            false
+        });
+        if let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) {
+            let touched = all.lowest_page(at, me, whole);
+            let at_first = at_first.unwrap_or(whole.start);
+            stack.begins = touched.map_or(at_first, |touched| touched.min(at_first))
+        }
+        stack
+    }
+    /// Pages that `mremap` has taken out of it still grow down, but they are a mapping like any other.
+    fn has(&self, part: &Part) -> bool {
+        Kept::of(part).grows_down && part.range.start >= self.lowest
+    }
 }
 /// Whether the process may have a new mapping there, or it's ENOMEM.
 ///
@@ -319,6 +351,34 @@ fn may_map<S: Sys>(
     is_within(has.addresses, more, most.addresses)
         && (!is_data || is_within(has.data, more, most.data))
 }
+/// Whether the process may have so many pages more that are like `part`, or it's ENOMEM. If there are none, nobody asks, not even if it
+/// has more than it may *(record: `remaps limits`)*.
+///
+/// `goes` is where `mremap` makes room for them. Linux does that first, unlike `mmap`. So of the data only what was some gives way.
+fn may_have_more<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    part: &Part,
+    more: Pages,
+    goes: VaRange,
+) -> bool {
+    let is_as_long = more == Pages(0) && !wrong!(AMoveOfAsManyIsMore);
+    if most.is_anything() || is_as_long || wrong!(AMoveHasNoLimit) {
+        return true;
+    }
+    let has = Has::of(all, at, me, goes);
+    let data_there = if wrong!(AMoveMakesRoomAsMmapDoes) {
+        has.there
+    } else {
+        has.data_there
+    };
+    let left = |has: Pages, goes: Pages| Pages(has.0.saturating_sub(goes.0));
+    let is_data = is_data(part.rights, Kept::of(part));
+    is_within(left(has.addresses, has.there), more, most.addresses)
+        && (!is_data || is_within(left(has.data, data_there), more, most.data))
+}
 
 /// Whether a process may have all of a new program's memory, which nobody runs in yet.
 ///
@@ -334,8 +394,7 @@ pub(crate) fn fits<S: Sys>(
         return Ok(true);
     }
     space.change(at, me, |all, at| {
-        let nowhere = VaRange::up_to(UserVa::LOWEST, UserVa::LOWEST.get());
-        let has = Has::of(all, at, me, nowhere);
+        let has = Has::of(all, at, me, NOWHERE);
         let none = Pages(0);
         Ok(is_within(has.addresses, none, most.addresses) && is_within(has.data, none, most.data))
     })
@@ -946,7 +1005,7 @@ arguments! {
 /// (docs/linux.md).
 pub(crate) fn mremap<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: MremapArgs<CpuOf<S>>,
 ) -> Result<UserVa, Early>
 where
@@ -959,6 +1018,7 @@ where
         return Err(Errno::EINVAL.into());
     }
     let start = from.start().ok_or(Errno::EFAULT)?;
+    let most = Most::for_the_caller(cx, me);
     let me = &cx.me;
     cx.space.change(&mut cx.at, me, |all, at| {
         let page = VaRange {
@@ -977,7 +1037,7 @@ where
             }
         };
         if old.is_none() {
-            return again(all, at, me, first, place, new, flags);
+            return again(all, at, me, most, first, (place, new), flags);
         }
         if new == old && place.is_none() {
             return Ok(start);
@@ -996,9 +1056,9 @@ where
             ..range
         };
         let goes = match place {
-            Some(to) => elsewhere(all, at, me, its, to, flags)?,
+            Some(to) => elsewhere(all, at, me, most, its, to, flags)?,
             None if new < old => start,
-            None => longer(all, at, me, its, pages.ok_or(Errno::ENOMEM), flags)?,
+            None => longer(all, at, me, most, its, pages.ok_or(Errno::ENOMEM), flags)?,
         };
         // Last, because it needs no memory any more: it's in no mapping with what goes.
         let cut_off = UserVa::new(its.end()).map(|start| VaRange::up_to(start, range.end()));
@@ -1010,14 +1070,14 @@ where
     })
 }
 /// An old length of 0: shared memory gets a second place, and stays at the first one. mremap(2) has that under its bugs, and says
-/// that programs use it. `first` is the first page.
+/// that programs use it. `first` is the first page. All pages of the new place count for the limits *(record: `remaps shared`)*.
 fn again<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
+    most: Most,
     first: Part,
-    place: Option<VaRange>,
-    new: Length,
+    (place, new): (Option<VaRange>, Length),
     flags: MoveFlags,
 ) -> Result<UserVa, Early>
 where
@@ -1028,20 +1088,22 @@ where
     if first.shows != Shows::Shared || place.is_some_and(covers) {
         return Err(Errno::EINVAL.into());
     }
+    // It begins where the first one does. Linux has emptied that by then (docs/linux.md).
+    if place.is_some_and(|to| to.start == start) {
+        return Err(Errno::EFAULT.into());
+    }
+    let pages = new.pages().ok_or(Errno::ENOMEM)?;
+    let goes = place.unwrap_or(NOWHERE);
+    if !may_have_more(all, at, me, most, &first, pages, goes) && !wrong!(ASecondPlaceHasNoLimit) {
+        return Err(Errno::ENOMEM.into());
+    }
     let to = match place {
         Some(to) => fixed::<CpuOf<S>>(Some(to.start), to.pages, Pages(1))?,
-        None if flags == MoveFlags::May => {
-            let pages = new.pages().ok_or(Errno::ENOMEM)?;
-            all.gap(at, me, pages).ok_or(Errno::ENOMEM)?
-        }
+        None if flags == MoveFlags::May => all.gap(at, me, pages).ok_or(Errno::ENOMEM)?,
         None => return Err(Errno::ENOMEM.into()),
     };
-    match all.map_again(at, me, start, to) {
-        Ok(()) => Ok(to.start),
-        // It begins where the first one does. Linux has emptied that by then (docs/linux.md).
-        Err(MapError::Refused) => Err(Errno::EFAULT.into()),
-        Err(why) => Err(refused(why)),
-    }
+    all.map_again(at, me, start, to).map_err(refused)?;
+    Ok(to.start)
 }
 /// The new place of what is in `old` now, or a hint at one. It may not even meet what is cut off.
 fn beside(old: Stretch, to: Option<UserVa>, new: Length) -> Option<VaRange> {
@@ -1056,17 +1118,16 @@ fn beside(old: Stretch, to: Option<UserVa>, new: Length) -> Option<VaRange> {
     let is_whole_page = start.get().is_multiple_of(PAGE as u64);
     (is_whole_page && !to.meets(old)).then_some(to)
 }
-/// What there has to be memory for, if all of it is in one mapping. Otherwise it's EFAULT.
+/// The part of a mapping that this is, if all of it is in one. Otherwise it's EFAULT.
 fn in_one<S: Sys>(
     all: &Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
-) -> Result<Promise, Errno> {
+) -> Result<Part, Errno> {
     let part = all.first_in(at, me, range);
     let part = part.filter(|part| part.range == range);
-    part.map(|part| Kept::of(&part).promise)
-        .ok_or(Errno::EFAULT)
+    part.ok_or(Errno::EFAULT)
 }
 /// More pages for the mapping that has `its`: behind them if it ends there and nothing else is in the way, or at a place where all
 /// of them fit.
@@ -1074,14 +1135,21 @@ fn longer<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
+    most: Most,
     its: VaRange,
     new: Result<Pages, Errno>,
     flags: MoveFlags,
 ) -> Result<UserVa, Early> {
-    let promise = in_one(all, at, me, its)?;
+    let part = in_one(all, at, me, its)?;
     let new = new?;
     let more = Pages(new.0.saturating_sub(its.pages.0));
-    promise.grows::<S>(more).ok_or(Errno::ENOMEM)?;
+    if !may_have_more(all, at, me, most, &part, more, NOWHERE) {
+        return Err(Errno::ENOMEM.into());
+    }
+    Kept::of(&part)
+        .promise
+        .grows::<S>(more)
+        .ok_or(Errno::ENOMEM)?;
     if let Some(start) = UserVa::new(its.end()) {
         match all.extend(at, me, VaRange { start, pages: more }) {
             Ok(()) => return Ok(its.start),
@@ -1102,6 +1170,7 @@ fn elsewhere<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
+    most: Most,
     its: VaRange,
     to: VaRange,
     flags: MoveFlags,
@@ -1109,7 +1178,7 @@ fn elsewhere<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let promise = in_one(all, at, me, its)?;
+    let part = in_one(all, at, me, its)?;
     // Both places have memory from then on, so all of it is promised once more.
     let (leaves, had) = match flags {
         MoveFlags::LeavesZeros { .. } if wrong!(BothPlacesShareAPromise) => {
@@ -1118,8 +1187,13 @@ where
         MoveFlags::LeavesZeros { .. } => (Leaves::Zeros, Pages(0)),
         MoveFlags::Stays | MoveFlags::May | MoveFlags::To => (Leaves::Nothing, its.pages),
     };
-    // Unlike mmap(2), it takes no hint that is too low.
     let is_hint = flags == MoveFlags::LeavesZeros { is_fixed: false };
+    let more = Pages(to.pages.0.saturating_sub(had.0));
+    let goes = if is_hint { NOWHERE } else { to };
+    if !may_have_more(all, at, me, most, &part, more, goes) {
+        return Err(Errno::ENOMEM.into());
+    }
+    // Unlike mmap(2), it takes no hint that is too low.
     let named = if is_hint && (to.start.get() == 0 || wrong!(ANewPlaceIsNoMatter)) {
         None
     } else {
@@ -1130,8 +1204,10 @@ where
         Some(to) => to,
         None => all.gap(at, me, to.pages).ok_or(Errno::ENOMEM)?,
     };
-    let more = Pages(to.pages.0.saturating_sub(had.0));
-    promise.grows::<S>(more).ok_or(Errno::ENOMEM)?;
+    Kept::of(&part)
+        .promise
+        .grows::<S>(more)
+        .ok_or(Errno::ENOMEM)?;
     all.relocate(at, me, its, to, leaves).map_err(refused)?;
     Ok(to.start)
 }

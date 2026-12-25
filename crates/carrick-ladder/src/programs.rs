@@ -293,6 +293,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("pingpong"),
     linux("maps"),
     linux("mappings"),
+    linux("moves"),
     linux("remaps"),
     linux("orders"),
     linux("deepstack"),
@@ -815,7 +816,13 @@ const SLICE_2: &[Case] = &[
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("mappings"),
+    Case::plain("moves"),
     Case::plain("remaps"),
+    Case {
+        name: "remaps-limits",
+        args: &["limits"],
+        ..Case::plain("remaps")
+    },
     Case::plain("orders"),
     Case {
         name: "mappings-child",

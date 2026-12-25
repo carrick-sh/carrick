@@ -1,7 +1,7 @@
 {
   "program": "remaps",
   "arch": "x86_64",
-  "program_sha256": "31d3ad7b253d67c5915c05a72753d14452a35cf5666264b01b3b084419eccc97",
+  "program_sha256": "0d55d02ec13a258ad30c4784891430a12554f59d4d74cb1ebd6405ac9c1f91f6",
   "args": [
     "shared"
   ],

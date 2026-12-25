@@ -4,6 +4,8 @@
 //! mremap(2), and what neither its page nor `moves` says: which mistake wins, how much has to be promised, and what moves out of a heap
 //! or a stack. Real Linux has answered that.
 //!
+//! `remaps limits` asks what a process with a limit on its memory may still do.
+//!
 //! `remaps shared` asks what memory does that several may write to. It has an end of its own, and an old length of 0 gives it a second
 //! place.
 
@@ -12,6 +14,7 @@ use shared::*;
 
 const BRK: u64 = number(12, 214);
 const MREMAP: u64 = number(25, 216);
+const PRLIMIT64: u64 = number(302, 261);
 
 const P: u64 = PAGE as u64;
 const NONE: u64 = 0;
@@ -389,6 +392,170 @@ fn beside_a_child() {
     see(b"  the parent has ", to, 2);
 }
 
+/// setrlimit(2) has the names.
+const RLIMIT_DATA: u64 = 2;
+const RLIMIT_AS: u64 = 9;
+const RLIM_INFINITY: u64 = u64::MAX;
+
+/// This process may have so many bytes, by one of the two.
+fn allow(which: u64, most: u64) {
+    let new = [most, RLIM_INFINITY];
+    must(call(PRLIMIT64, [0, which, &raw const new as u64, 0]));
+}
+/// How many pages it has by now, as this limit counts them: one less than the lowest that lets it have one more.
+fn has(which: u64) -> u64 {
+    let (mut low, mut high) = (1, 1 << 34);
+    while low < high {
+        let middle = (low + high) / 2;
+        allow(which, middle * P);
+        let one = call(MMAP, [0, P, READ_WRITE, PRIVATE | ANONYMOUS, u64::MAX, 0]);
+        if one < 0 {
+            low = middle + 1
+        } else {
+            unmap(one as u64, P);
+            high = middle
+        }
+    }
+    allow(which, RLIM_INFINITY);
+    low - 1
+}
+/// It may have so many pages more than it has, or fewer.
+fn leaves(which: u64, more: i64) {
+    let most = has(which).checked_add_signed(more);
+    allow(which, most.expect("it has as many") * P)
+}
+/// In a process of its own, whose limits and memory are nobody else's. It has only this one limit.
+fn apart(what: impl Fn(u64)) {
+    for (words, which) in [
+        (&b"  RLIMIT_AS"[..], RLIMIT_AS),
+        (b"  RLIMIT_DATA", RLIMIT_DATA),
+    ] {
+        title(words);
+        let child = fork();
+        if child == 0 {
+            what(which);
+            exit(0)
+        }
+        ended(child, 0)
+    }
+}
+fn say_error(words: &[u8], answer: i64) {
+    say(words, error(answer))
+}
+/// Three pages with these rights, and a hole on each side.
+fn three(rights: u64) -> u64 {
+    map(room(3), 3, rights, FIXED)
+}
+fn limits() {
+    title(b"no page is left, and three go to a place");
+    apart(|which| {
+        let (at, to) = (three(READ_WRITE), room(4));
+        leaves(which, 0);
+        say_error(b"    as many ", move_it(at, 3 * P, 3 * P, TO, to));
+        say_error(b"    one more ", move_it(to, 3 * P, 4 * P, TO, at));
+        say_error(b"    one less ", move_it(to, 3 * P, 2 * P, TO, at));
+        say_error(
+            b"    and one more again ",
+            move_it(at, 2 * P, 3 * P, TO, to),
+        );
+    });
+    title(b"it has two pages more than it may");
+    apart(|which| {
+        let (at, reads, to) = (three(READ_WRITE), three(READ_ONLY_PAGE), room(4));
+        leaves(which, -2);
+        say_error(
+            b"    as many go to a place ",
+            move_it(at, 3 * P, 3 * P, TO, to),
+        );
+        say_error(b"    as many stay ", move_it(to, 3 * P, 3 * P, 0, 0));
+        say_error(b"    one less ", move_it(to, 3 * P, 2 * P, 0, 0));
+        say_error(b"    one more ", move_it(to, 2 * P, 3 * P, MAY_MOVE, 0));
+        say_error(
+            b"    one more to read ",
+            move_it(reads, 3 * P, 4 * P, MAY_MOVE, 0),
+        );
+    });
+    title(b"three of them stay mapped");
+    apart(|which| {
+        let (writes, reads, none) = (three(READ_WRITE), three(READ_ONLY_PAGE), three(NONE));
+        let copy = |at: u64| move_it(at, 3 * P, 3 * P, DONT_UNMAP, 0);
+        leaves(which, 2);
+        say_error(b"    two are left ", copy(writes));
+        leaves(which, 3);
+        say_error(b"    three are left ", copy(writes));
+        say_error(b"    none is left ", copy(writes));
+        say_error(b"    they can only be read ", copy(reads));
+        say_error(b"    nobody may do anything there ", copy(none));
+    });
+    title(b"no page is left, and something is at the new place");
+    apart(|which| {
+        for (words, rights) in [
+            (&b"    it can be written"[..], READ_WRITE),
+            (b"    it can be read", READ_ONLY_PAGE),
+        ] {
+            title(words);
+            allow(which, RLIM_INFINITY);
+            let (at, more) = (three(READ_WRITE), three(READ_WRITE));
+            let to = map(room(8), 8, rights, FIXED);
+            leaves(which, 0);
+            let stay = DONT_UNMAP | TO;
+            say_error(
+                b"      three stay mapped ",
+                move_it(at, 3 * P, 3 * P, stay, to),
+            );
+            say_error(
+                b"      three become five ",
+                move_it(more, 3 * P, 5 * P, TO, to + 3 * P),
+            )
+        }
+    });
+    title(b"no page is left, and the new place is too low");
+    apart(|which| {
+        let at = three(READ_WRITE);
+        leaves(which, 0);
+        say(b"    as many ", move_it(at, 3 * P, 3 * P, TO, P));
+        say(b"    one more ", move_it(at, 3 * P, 4 * P, TO, P));
+        say(
+            b"    they stay mapped ",
+            move_it(at, 3 * P, 3 * P, DONT_UNMAP, P),
+        );
+        leaves(which, 3);
+        say(
+            b"    and three are left ",
+            move_it(at, 3 * P, 3 * P, DONT_UNMAP, P),
+        );
+    });
+    title(b"no page is left, and two mappings are wanted");
+    apart(|which| {
+        let at = three(READ_WRITE);
+        protect(at + P, 1, READ_ONLY_PAGE);
+        leaves(which, 0);
+        say(b"    one more ", move_it(at, 3 * P, 4 * P, MAY_MOVE, 0));
+    });
+    title(b"two pages leave the first stack");
+    apart(|which| {
+        let here = 0u8;
+        let at = (&raw const here as u64 & !(P - 1)) - 64 * P;
+        // The stack grows as far as somebody has touched it.
+        for page in (0..64).rev() {
+            write(at + page * P, b's')
+        }
+        let before = has(which);
+        let [first, second] = [8, 16].map(|page| {
+            let to = room(4);
+            must(move_it(at + page * P, 2 * P, 2 * P, TO, to));
+            to
+        });
+        let fewer = before as i64 - has(which) as i64;
+        say(b"    so many has it less ", fewer);
+        let grow = |at: u64| move_it(at, 2 * P, 4 * P, 0, 0);
+        leaves(which, 1);
+        say_error(b"    one is left, and two become four ", grow(first));
+        leaves(which, 2);
+        say_error(b"    two are left ", grow(second))
+    });
+}
+
 /// Shared pages, with a hole on each side. Behind the last one the memory ends.
 #[track_caller]
 fn shared(pages: u64) -> u64 {
@@ -520,6 +687,7 @@ fn main(start: Start) {
             heap();
             stack();
         }
+        b"limits" => limits(),
         b"shared" => {
             no_core_dumps();
             shared_memory()
