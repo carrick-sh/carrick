@@ -153,7 +153,31 @@ impl Program {
         let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
         here.filter(|case| may(case.name))
             .map(|case| Program::new(&case))
+            .chain([Program::shared(), Program::placed()])
             .collect()
+    }
+    fn shared() -> Program {
+        use carrick_ladder::{early::SLICES, native::{Linux, early_record_of}};
+        let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
+        let case = cases.find(|case| case.name == "forks_like_glibc-shared").unwrap();
+        let now = Linux::taken(host()).unwrap();
+        Program { name: case.name, has_a_library: false, launch: launch_case(case), linux: early_record_of(case, host(), &now).unwrap() }
+    }
+    fn placed() -> Program {
+        use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+        let text = |s: &str| std::ffi::CString::new(s).unwrap();
+        let about = About { user: Uid(0), group: Gid(0), mode: Mode(0o755), modified: WallTime(0) };
+        let mut packer = Packer::new();
+        packer.file(&TreePath::new("/f").unwrap(), about, Contents::Here(vec![b'x'; 10000])).unwrap();
+        let image = Image::of(packer).unwrap();
+        let like = launch_case(&Case::plain("hello"));
+        let spec: LaunchSpec = carrick_linux::Program { path: text("/start"), file: std::fs::read("/var/tmp/rb63/ask/p").unwrap(), args: vec![text("/start"), text("/f")], ..Default::default() }.into();
+        let launch = LaunchSpec { image: Some(std::sync::Arc::new(image.file().try_clone().unwrap())), stdout: like.stdout, stderr: like.stderr, ..spec };
+        let out = std::fs::read("/var/tmp/rb63/ask/linux1.txt").unwrap();
+        let mut linux = record_of(&Case::plain("hello"), host()).unwrap();
+        let ran = RunDigest::of(carrick_ladder::native::RecordStatus::Exited(0), &out, b"");
+        linux.stdout = ran.stdout.clone(); linux.stderr = ran.stderr.clone(); linux.status = ran.status; linux.stdout_bytes = ran.stdout_bytes; linux.stdout_sha256 = ran.stdout_sha256; linux.stderr_bytes = ran.stderr_bytes; linux.stderr_sha256 = ran.stderr_sha256;
+        Program { name: "placed", has_a_library: true, launch, linux }
     }
     fn runs_in(&self, machine: &Machine) -> Result<Running, Error> {
         machine.run(LaunchSpec {
@@ -559,7 +583,9 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 68] = [
+const AFTER: [(&str, &[End]); 70] = [
+    ("forks_like_glibc-shared", &[exits(0), exits(1)]),
+    ("placed", &[exits(0), exits(1), exits(9), exits(127), faults(11), ABORTS]),
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
