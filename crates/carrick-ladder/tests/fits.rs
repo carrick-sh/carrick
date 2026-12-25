@@ -76,6 +76,7 @@ mod x86 {
         unsafe fn switch(_: *mut SavedSp, _: SavedSp) { todo!() }
         fn prepare_stack(_: &mut KernelStack, _: extern "C" fn(usize) -> !, _: usize) -> SavedSp { todo!() }
         const STACKS: usize = 1 << 16;
+        const STOCK_STEP: Pages = Pages(512);
         unsafe fn map_stack(_: usize, _: [Frame; KernelStack::PAGES], _: Frame) -> (KernelStack, Option<Frame>) { todo!() }
         unsafe fn unmap_stack(_: usize) -> [Frame; KernelStack::PAGES] { todo!() }
         fn flush_stacks(_: &[usize]) -> Flushing { todo!() }

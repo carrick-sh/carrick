@@ -82,3 +82,83 @@ fn collections_keep_what_they_hold() {
 fn an_empty_space_gives_back_its_root() {
     passes("an_empty_space_gives_back_its_root", 20_000);
 }
+#[test]
+fn stock_frames_are_zeros() {
+    passes("stock_frames_are_zeros", 1);
+}
+#[test]
+fn stock_coalesces_and_splits() {
+    passes("stock_coalesces_and_splits", 1);
+}
+#[test]
+fn control_dropped_untouched_stock_batch() {
+    stops(
+        "control_dropped_untouched_stock_batch",
+        "untouched stock batch was dropped without committing",
+    );
+}
+#[test]
+fn control_dropped_touched_stock_batch() {
+    stops(
+        "control_dropped_touched_stock_batch",
+        "touched stock batch was dropped without committing",
+    );
+}
+#[test]
+fn control_written_after_it_was_stocked() {
+    stops(
+        "control_written_after_it_was_stocked",
+        "a stocked frame wasn't zero",
+    );
+}
+/// On KVM, x86-64's 2 MiB stock step writes once to page 0. That faults all 512 host 4 KiB pages
+/// when the host supplies a 2 MiB transparent huge page, and only page 0 when it does not. Either
+/// way page 0 is resident and the rest stays anonymous zero memory.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn kvm_stock_step_maps_host_pages() {
+    use carrick_arch::PAGE;
+    use carrick_wire::Gpa;
+
+    machine::passes_and_look(
+        &KERNEL,
+        "stock_one_batch_for_host_check",
+        1,
+        1,
+        |ram, end| {
+            let gpa = Gpa(end.out[0]);
+            let pages = usize::try_from(end.out[1]).expect("pages fit in usize");
+            assert_eq!(pages, 512, "x86-64 stock step is 2 MiB (512 pages)");
+            let len = pages * PAGE;
+            let offset = usize::try_from(gpa.0 - ram.base().0).expect("batch inside guest RAM");
+            let (host, ram_len) = ram.mapping();
+            assert!(offset + len <= ram_len as usize, "batch within RAM mapping");
+            let mut vec = vec![0u8; pages];
+            // SAFETY: `host + offset..+len` is page-aligned within `ram`'s live mapping.
+            let rc = unsafe {
+                libc::mincore(
+                    host.as_ptr().add(offset).cast(),
+                    len,
+                    vec.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(rc, 0, "mincore failed: {}", std::io::Error::last_os_error());
+            assert_ne!(
+                vec[0] & 1,
+                0,
+                "first page of touched stock batch must be resident"
+            );
+            let resident = vec.iter().filter(|&&b| b & 1 != 0).count();
+            let kind = if resident == pages {
+                "2 MiB huge page"
+            } else {
+                "4 KiB small page(s)"
+            };
+            println!("KVM 2 MiB stock step mapped {resident}/{pages} host pages ({kind})");
+            assert!(
+                resident == pages || resident == 1,
+                "expected either 2 MiB huge page ({pages}) or single 4 KiB page (1), got {resident}"
+            );
+        },
+    );
+}

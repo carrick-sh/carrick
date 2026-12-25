@@ -743,4 +743,52 @@ carrick_wire::mistakes! {
         "carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code",
         "carrick-ladder a_cut_mappings_code_is_published" says "a CPU doesn't run what is in page 1"]
         only_on "aarch64";
+    /// A stocked run leaves its free-list link behind when popped or coalesced, leaking kernel pointers.
+    StockLinkNotCleared => ["carrick-ladder rows::stock_frames_are_zeros"
+        says "PAGE: a stocked frame wasn't zero"];
+    /// Claiming a stock batch never writes to its host page, so the hypervisor never maps it ahead of time.
+    StockTouchSkipped => ["carrick-ladder stock_step_touches_host_memory"
+        says "the host has given nothing yet"];
+    /// Committed stock batches never coalesce with stocked neighbours.
+    StockNeverCoalesces => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "coalesced stocked batches should form a long run"];
+    /// Two stocked halves join, and the second stays marked as a stocked run of its own.
+    StockHalfStaysMarked => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "PAGE: a stocked run has a frame that isn't"];
+    /// A long stocked run is split, and the unused half is forgotten.
+    StockSplitLosesAHalf => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "PAGE: a frame got lost"];
+    /// A committed stock batch is accounted for as no longer in flight, but never linked into stock.
+    StockCommitLosesBatch => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "PAGE: a stock batch is still in flight"];
+    /// Stock target ignores already-touched returned frames in `free.runs`, touching extra host memory after a program exits.
+    StockIgnoresReturnedFrames => ["carrick-ladder stock_target_follows_use_and_returned_frames"
+        says "returned frames should count as ready"];
+    /// Stocking ignores the 1/16 free-memory reserve.
+    StockIgnoresReserve => ["carrick-ladder stock_keeps_free_reserve"
+        says "must keep the reserve untouched"];
+    /// Stocking ignores its target and keeps claiming until memory is gone.
+    StockNeverRests => ["carrick-ladder stock_target_follows_use_and_returned_frames"
+        says "stocking must stop at target"];
+    /// Stopping stocking at shutdown leaves stocking enabled.
+    StopDoesNotEndStocking => ["carrick-ladder stop_stocking_halts_claims"
+        says "stop_stocking must halt further claims"];
+    /// The line refuses a waiter while an idle CPU still has a stock batch in flight.
+    LineRefusesWhileStocking => [
+        "carrick-kernel model::memory::many::stock_waits_for_in_flight_batch"
+            says "no memory, and a stock batch was in flight",
+        "carrick-ladder stock_waits_for_in_flight_batch"
+            says "no memory, and a stock batch was in flight"];
+    /// The line checks only `free.runs` and overlooks freshly committed stock.
+    ReadyIgnoresStock => ["carrick-ladder a_waiter_takes_newly_committed_stock"
+        says "waited for drain even though stock was committed"];
+    /// Allocating below the low-water mark flips to filling without waking sleeping helper CPUs.
+    StockWakesNobody => ["carrick-ladder stock_target_follows_use_and_returned_frames"
+        says "low-water transition must wake helpers"];
+    /// A contiguous run split across `free.runs` and `free.stock` is overlooked, lowering the refusal point.
+    MixedRunNotFound => [
+        "carrick-ladder a_two_mib_run_split_at_top_is_still_found"
+            says "split between free and stock at top was lost",
+        "carrick-ladder a_run_split_between_free_and_stock_is_still_found"
+            says "split between free and stock was refused"];
 }

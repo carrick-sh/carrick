@@ -363,6 +363,10 @@ unsafe impl Arch for X86 {
     type Pte = Pte;
     type Root = Root;
     type Flush = Flushing;
+    /// One 2 MiB transparent huge page on Linux KVM. If the host supplies only 4 KiB pages, a single
+    /// write faults only the first 4 KiB page and the remaining 511 stay anonymous zeros that fault
+    /// lazily on first use, costing only time and never correctness.
+    const STOCK_STEP: Pages = Pages(512);
 
     fn enter_user(regs: &mut Regs) -> Trap {
         // The way back to a program can't fault, so an address that would make it is caught here.

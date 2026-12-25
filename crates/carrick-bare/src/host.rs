@@ -381,6 +381,31 @@ pub fn passes<B: Backend>(
     passes_with::<B>(kernel, own, test, cpus, rounds, |_| {})
 }
 
+/// Like [`passes`], and lets `after` inspect guest RAM once all CPUs have halted, before the VM is dropped.
+pub fn passes_and_look<B: Backend>(
+    kernel: &TestKernel,
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+    after: impl FnOnce(&GuestRam, &End),
+) -> End {
+    let end = run_inner::<B>(
+        kernel,
+        own,
+        test,
+        cpus,
+        rounds,
+        |_| {},
+        Arc::new(|_| {}),
+        STUCK.time(),
+        JOIN_WAIT.time(),
+        after,
+    );
+    assert_passed(kernel.tests, test, cpus, rounds, &end);
+    end
+}
+
 /// Like [`passes`], but runs `before_bind` on each CPU's thread before it binds to the VM.
 pub fn passes_with<B: Backend>(
     kernel: &TestKernel,
@@ -557,6 +582,7 @@ pub fn run_with<B: Backend>(
         Arc::new(before_bind),
         STUCK.time(),
         JOIN_WAIT.time(),
+        |_, _| {},
     )
 }
 
@@ -579,6 +605,7 @@ pub fn run_told<B: Backend>(
         nothing,
         STUCK.time(),
         JOIN_WAIT.time(),
+        |_, _| {},
     )
 }
 
@@ -629,6 +656,7 @@ fn run_inner<B: Backend>(
     before_bind: Arc<dyn Fn(CpuId) + Send + Sync>,
     stuck_after: Duration,
     join_wait: Duration,
+    after: impl FnOnce(&GuestRam, &End),
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
     let (number, spec) = find(kernel.tests, test);
@@ -879,10 +907,14 @@ fn run_inner<B: Backend>(
         };
     }
     match first_err {
-        None => End {
-            halt: HaltCode::DONE,
-            ..end
-        },
+        None => {
+            let end = End {
+                halt: HaltCode::DONE,
+                ..end
+            };
+            after(ram, &end);
+            end
+        }
         Some(Err(why)) => panic!(
             "{test} on {} CPUs: {why}; last state per CPU: [{}]; bind_failure={failed:?}, {details}",
             cpus.get(),
@@ -1173,6 +1205,7 @@ mod tests {
                 Arc::new(|_| {}),
                 stuck_after,
                 Duration::from_millis(150),
+                |_, _| {},
             )
         }));
         told.over.store(true, SeqCst);
@@ -1449,6 +1482,7 @@ mod tests {
             Arc::new(|_| {}),
             limit,
             Duration::from_secs(5),
+            |_, _| {},
         );
         assert_eq!((ended.halt, ended.done), (HaltCode::DONE, vec![1, 1]));
     }

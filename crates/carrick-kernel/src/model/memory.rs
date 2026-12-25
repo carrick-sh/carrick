@@ -17,6 +17,8 @@ scenarios! {
     three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3);
     a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None;
     a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3);
+    stock_waits_for_in_flight_batch = in_flight_stock::<ONE>, Some(3);
+    two_cpus_stock_and_take = stock_and_take::<ONE>, Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -90,4 +92,66 @@ fn beside_a_piece<const ONE: bool>() {
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
     drop(frame);
     over(all)
+}
+/// CPU 1 claims, touches and commits a stock batch while CPU 0 drains all remaining memory and
+/// asks for one more frame. Under every interleaving CPU 0 gets a zeroed frame and is never refused.
+fn in_flight_stock<const ONE: bool>() {
+    start_with::<ONE>(FEW, |_, _| Ok(()));
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let frames = &Loom::<ONE>::memory().frames;
+    // Leave just enough virgin frames (`reserve + step = 8`) so CPU 1 can claim one 4-frame batch
+    // while keeping the loom state space small.
+    let keep = frames.all().0 / 16 + 4;
+    let mut all = Vec::new();
+    while frames.free(&mut top().lend()).0 > keep {
+        all.push(take::<ONE>().expect("initial drain"));
+    }
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        if let Some(batch) = frames.claim_stock(&mut top().lend()) {
+            let touched = batch.touch();
+            frames.commit_stock(&mut top().lend(), touched);
+        }
+    });
+    for _ in 0..keep {
+        let frame = take::<ONE>().expect("no memory, and a stock batch was in flight");
+        all.push(frame);
+    }
+    over(all)
+}
+/// Two CPUs claim, touch and commit stock batches concurrently while a third takes and drops frames.
+/// No frame is lost or handed out twice, and `Memory::check` passes in every interleaving.
+fn stock_and_take<const ONE: bool>() {
+    start_with::<ONE>(FEW, |_, _| Ok(()));
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let frames = &Loom::<ONE>::memory().frames;
+    for cpu in 1..3 {
+        beside::<ONE>(move || {
+            runs(world.me(cpu));
+            if let Some(batch) = frames.claim_stock(&mut top().lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut top().lend(), touched);
+            }
+        });
+    }
+    let mut held = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let frame = take::<ONE>().expect("plenty of memory");
+        assert!(seen.insert(frame.frame()), "frame handed out twice");
+        held.push(frame);
+    }
+    if let Some(back) = held.pop() {
+        seen.remove(&back.frame());
+        drop(back);
+    }
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let again = take::<ONE>().expect("frame came back");
+    assert!(seen.insert(again.frame()), "frame handed out twice");
+    held.push(again);
+    over(held)
 }

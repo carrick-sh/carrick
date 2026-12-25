@@ -30,7 +30,7 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
-use carrick_sync::{At, ChangeL, Current, Platform};
+use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -70,6 +70,9 @@ pub trait Sys: Platform {
     /// Called for each entry of a [`Map`] that somebody looks at. A checked kernel counts them, and so does a test's
     /// machine, to see how long a lock is held.
     fn step() {}
+    /// Wakes sleeping idle CPUs so they can refill the stock of pre-touched frames (#4821).
+    /// Called outside the frame allocator's lock only when the stock transitions from rest to filling.
+    fn wake_helpers(_at: &mut At<'_, Drain>) {}
 }
 /// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. For now all of the kernel's are one lock, so
 /// every other CPU may be waiting meanwhile. On a machine of today it's about 15 us. The most that we know of is 4,885: a

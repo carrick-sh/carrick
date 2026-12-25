@@ -33,6 +33,12 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "control_a_walk_after_a_stranger" => control_a_walk_after_a_stranger(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
+        "stock_frames_are_zeros" => stock_frames_are_zeros(cx),
+        "stock_coalesces_and_splits" => stock_coalesces_and_splits(cx),
+        "stock_one_batch_for_host_check" => stock_one_batch_for_host_check(cx),
+        "control_dropped_untouched_stock_batch" => control_dropped_untouched_stock_batch(cx),
+        "control_dropped_touched_stock_batch" => control_dropped_touched_stock_batch(cx),
+        "control_written_after_it_was_stocked" => control_written_after_it_was_stocked(cx),
         _ => return false,
     }
     true
@@ -831,4 +837,154 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         "a table stayed behind"
     );
     assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
+}
+
+/// Stocked frames (both coalesced 2 MiB runs and split single frames) come back all zeros.
+fn stock_frames_are_zeros(cx: &mut Cx) {
+    if cx.cpu.0 == 0 {
+        while let Some(batch) = memory().frames.claim_stock(&mut cx.at.lend()) {
+            let touched = batch.touch();
+            memory().frames.commit_stock(&mut cx.at.lend(), touched);
+        }
+        let stats = memory().frames.stock_stats(&mut cx.at.lend());
+        assert!(stats.stocked.0 > 0, "stock filled");
+        // SAFETY: all other CPUs wait at the barrier below.
+        assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
+        // Take one whole 2 MiB run from stock if target filled at least 2 MiB, checking all 512 frames.
+        let big =
+            (stats.stocked.0 >= LONGEST).then(|| long(cx, LONGEST).expect("2 MiB from stock"));
+        // Drain the remaining stocked frames one by one and verify every word is zero.
+        let mut taken = Array::<Counted<OneEach>, OneEach>::new();
+        let before_reserve = memory().frames.stock_stats(&mut cx.at.lend()).stocked.0;
+        taken
+            .reserve(&mut cx.at, before_reserve)
+            .expect("room for list");
+        let remaining = memory().frames.stock_stats(&mut cx.at.lend()).stocked.0;
+        for _ in 0..remaining {
+            let mut frame = memory().frames.take(&mut cx.at).expect("stocked frame");
+            assert!(
+                words(&mut frame).iter().all(|&w| w == 0),
+                "PAGE: a stocked frame wasn't zero"
+            );
+            words(&mut frame).fill(u64::MAX);
+            taken.push(frame).ok().expect("fits");
+        }
+        drop((taken, big));
+        cx.drain();
+    }
+    cx.meet();
+    for _ in 0..cx.rounds() {
+        cx.round_done();
+    }
+}
+
+/// Stock batches committed out of order coalesce up to longer runs, split without losing frames,
+/// and pass `Memory::check` throughout.
+fn stock_coalesces_and_splits(cx: &mut Cx) {
+    if cx.cpu.0 == 0 {
+        let mut claimed = [const { None }; 8];
+        let mut count = 0usize;
+        for slot in &mut claimed {
+            let Some(batch) = memory().frames.claim_stock(&mut cx.at.lend()) else {
+                break;
+            };
+            *slot = Some(batch.touch());
+            count += 1;
+        }
+        assert!(count >= 2, "at least two stock batches claimed");
+        // Commit out of order (odd indices, then even in reverse) as multiple idle CPUs would.
+        for idx in [1, 3, 5, 7, 6, 4, 2, 0] {
+            if let Some(touched) = claimed[idx].take() {
+                memory().frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+        }
+        // SAFETY: other CPUs wait at the barrier below.
+        assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
+        let held = if Cpu::STOCK_STEP.0 < LONGEST {
+            let pair = Cpu::STOCK_STEP.0 * 2;
+            let before = memory().frames.stock_stats(&mut cx.at.lend()).stocked.0;
+            let run = long(cx, pair).expect("room for coalesced stock run");
+            let after = memory().frames.stock_stats(&mut cx.at.lend()).stocked.0;
+            assert!(
+                before.saturating_sub(after) >= pair,
+                "coalesced stocked batches should form a long run ({before} -> {after}, wanted {pair})"
+            );
+            Some(run)
+        } else {
+            None
+        };
+        // Split a remaining stocked run down to a single frame while `free.runs` is empty,
+        // and check no half was lost.
+        let one = memory().frames.take(&mut cx.at).expect("one frame");
+        // SAFETY: other CPUs wait at the barrier below.
+        assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
+        drop((one, held));
+        cx.drain();
+    }
+    cx.meet();
+    for _ in 0..cx.rounds() {
+        cx.round_done();
+    }
+}
+
+/// Claims, touches and commits stock batches until a full `Cpu::STOCK_STEP`-sized aligned batch is
+/// touched (skipping any smaller unaligned tail at `end`), then leaves that batch's GPA and page
+/// count in `out[0..2]` without reading pages past page 0, so the host can inspect with `mincore`
+/// whether KVM mapped a 2 MiB huge page or only 4 KiB.
+fn stock_one_batch_for_host_check(cx: &mut Cx) {
+    if cx.cpu.0 == 0 {
+        let (first, pages) = loop {
+            let batch = memory()
+                .frames
+                .claim_stock(&mut cx.at.lend())
+                .expect("a full stock batch");
+            let first = batch.first();
+            let pages = batch.pages();
+            let touched = batch.touch();
+            memory().frames.commit_stock(&mut cx.at.lend(), touched);
+            if pages == Cpu::STOCK_STEP {
+                break (first, pages);
+            }
+        };
+        cx.shared.out[0].store(first.start().0, Relaxed);
+        cx.shared.out[1].store(pages.0 as u64, Relaxed);
+    }
+    cx.meet();
+    for _ in 0..cx.rounds() {
+        cx.round_done();
+    }
+}
+
+/// Dropping an untouched stock batch without committing must stop the kernel.
+fn control_dropped_untouched_stock_batch(cx: &mut Cx) {
+    let batch = memory()
+        .frames
+        .claim_stock(&mut cx.at.lend())
+        .expect("a stock batch");
+    drop(batch);
+}
+
+/// Dropping a touched stock batch without committing must stop the kernel.
+fn control_dropped_touched_stock_batch(cx: &mut Cx) {
+    let batch = memory()
+        .frames
+        .claim_stock(&mut cx.at.lend())
+        .expect("a stock batch");
+    let touched = batch.touch();
+    drop(touched);
+}
+
+/// Writing to a stocked frame past its list link must be caught when it is allocated.
+fn control_written_after_it_was_stocked(cx: &mut Cx) {
+    let batch = memory()
+        .frames
+        .claim_stock(&mut cx.at.lend())
+        .expect("a stock batch");
+    let first = batch.first();
+    let touched = batch.touch();
+    memory().frames.commit_stock(&mut cx.at.lend(), touched);
+    let place = Cpu::window(first).cast::<u64>();
+    // SAFETY: none. That's the mistake: byte 32 is past the 24-byte free-list link.
+    unsafe { place.add(4).write(7) };
+    let _again = memory().frames.take(&mut cx.at);
 }

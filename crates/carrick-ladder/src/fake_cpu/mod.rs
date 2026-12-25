@@ -833,6 +833,9 @@ unsafe impl Arch for FakeCpu {
         threads::prepare_stack(s, entry, arg)
     }
     const STACKS: usize = 1024;
+    /// 256 KiB (64 frames): small enough to exercise multi-step coalescing up to 2 MiB on 16 MiB RAM,
+    /// large enough to keep Miri fast.
+    const STOCK_STEP: Pages = Pages(64);
     /// A stack is beside RAM. But as on a real CPU, nobody else may use its frames meanwhile, and one table for every 64
     /// places is gone for good.
     unsafe fn map_stack(

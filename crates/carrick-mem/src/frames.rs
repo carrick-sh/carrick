@@ -5,7 +5,7 @@
 )]
 use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
-    free_list::{FreeList, check_poison, poison},
+    free_list::{FreeList, check_poison, check_zeros, poison},
     heap::{Heap, Room},
     list::SLOTS,
     live::{Links, Live},
@@ -13,7 +13,7 @@ use crate::{
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, ChangeL, Drain, Errand, Gate, HeapL, Locked, MaySleep, Prompt, State,
+    At, AtomU64, ChangeL, Drain, Errand, Gate, HeapL, Level, Locked, MaySleep, Prompt, State,
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
@@ -151,27 +151,168 @@ impl<S: Sys> Memory<S> {
 
 /// A run is at most 2 MiB.
 const LARGEST: u8 = 9;
+/// Minimum stock of ready (pre-touched or returned) frames when RAM allows (#4821).
+/// Kept as one named constant so 32, 48 and 64 MiB can be measured directly.
+pub const STOCK_FLOOR: Pages = Pages((32 << 20) / PAGE);
+/// Maximum stock of ready frames (#4821).
+pub const STOCK_CEILING: Pages = Pages((128 << 20) / PAGE);
+
+/// A run's length as a power of two (`0..=LARGEST`, i.e. 1 to 512 frames).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Order(u8);
+impl Order {
+    const fn for_step(Pages(step): Pages) -> Order {
+        Order(low_byte(step.ilog2() as u64))
+    }
+    const fn pages(self) -> Pages {
+        Pages(1 << self.0)
+    }
+}
+/// Where a stock batch sits and how long it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StockBatch {
+    first: Frame,
+    order: Order,
+}
+/// How many stock steps have been claimed since boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StockSteps(pub u64);
+/// How many times allocating transitioned the stock from rest to filling and woke helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StockWakes(pub u64);
+/// A snapshot of the frame stock, for tests and measurements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StockStats {
+    pub ready: Pages,
+    pub target: Pages,
+    pub stocked: Pages,
+    pub in_flight: Pages,
+    pub steps: StockSteps,
+    pub wakes: StockWakes,
+    pub filling: bool,
+}
+/// Whether idle CPUs should be filling the stock of pre-touched zero frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filling {
+    /// Target met (or no virgin memory left to stock); idle CPUs sleep.
+    Rest,
+    /// Below target; idle CPUs claim, touch and commit batches.
+    Fill,
+    /// Shutdown has begun; never fill again.
+    Stopped,
+}
+/// What state a newly allocated run was in before leaving the allocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateOf {
+    /// Came from `free.runs` (previously used, poisoned in test builds, must be cleared).
+    Used,
+    /// Came from `free.stock` (already touched and zeroed; link bytes cleared by `pop_clean`).
+    Stocked,
+    /// Came from `[untouched..top)` (never touched before, host gives zeros).
+    Virgin,
+}
+/// Never-touched frames claimed by an idle CPU to fault in outside the allocator lock.
+/// Must be turned into a [`TouchedBatch`] via [`touch`](Self::touch) and handed to [`Frames::commit_stock`].
+#[must_use = "a claimed stock batch must be touched and committed back to Frames"]
+pub struct UntouchedBatch<S: Sys> {
+    batch: Option<StockBatch>,
+    from: PhantomData<fn() -> S>,
+}
+impl<S: Sys> UntouchedBatch<S> {
+    pub fn first(&self) -> Frame {
+        must(self.batch, "stock batch already consumed").first
+    }
+    pub fn pages(&self) -> Pages {
+        must(self.batch, "stock batch already consumed")
+            .order
+            .pages()
+    }
+    /// Faults this batch into the host by writing zero to its first word, outside any spinlock.
+    ///
+    /// On arm64 (`STOCK_STEP = 16 KiB`), one write faults the host granule. On x86-64 under KVM
+    /// (`STOCK_STEP = 2 MiB`), one write faults a 2 MiB transparent huge page when the host supplies
+    /// one, or only the first 4 KiB page when it does not; in the latter case the remaining pages
+    /// stay anonymous zeros and fault lazily on first use, costing only time and never correctness.
+    pub fn touch(mut self) -> TouchedBatch<S> {
+        let batch = must(self.batch.take(), "stock batch already consumed");
+        if !wrong!(StockTouchSkipped) {
+            let place = S::A::window(batch.first);
+            // Write first, never read first (so Linux never maps the shared zero page).
+            // SAFETY: this batch is `Now::Stocking` and belongs exclusively to this `UntouchedBatch`.
+            unsafe { place.cast::<u64>().write_volatile(0) }
+        }
+        TouchedBatch {
+            batch: Some(batch),
+            from: PhantomData,
+        }
+    }
+}
+impl<S: Sys> Drop for UntouchedBatch<S> {
+    fn drop(&mut self) {
+        check(
+            self.batch.is_none(),
+            "PAGE: an untouched stock batch was dropped without committing",
+        )
+    }
+}
+/// A stock batch whose host page(s) have been written and whose bytes are all zeros.
+/// Must be handed to [`Frames::commit_stock`].
+#[must_use = "a touched stock batch must be committed back to Frames"]
+pub struct TouchedBatch<S: Sys> {
+    batch: Option<StockBatch>,
+    from: PhantomData<fn() -> S>,
+}
+impl<S: Sys> TouchedBatch<S> {
+    pub fn first(&self) -> Frame {
+        must(self.batch, "stock batch already consumed").first
+    }
+    pub fn pages(&self) -> Pages {
+        must(self.batch, "stock batch already consumed")
+            .order
+            .pages()
+    }
+    fn into_batch(mut self) -> StockBatch {
+        must(self.batch.take(), "stock batch already consumed")
+    }
+}
+impl<S: Sys> Drop for TouchedBatch<S> {
+    fn drop(&mut self) {
+        check(
+            self.batch.is_none(),
+            "PAGE: a touched stock batch was dropped without committing",
+        )
+    }
+}
+
 /// What the table says about a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Now {
     /// Nobody has had it yet, or it isn't the first frame of its run. The word is 0.
     Nothing,
-    /// A free run of 2ⁿ frames starts here.
+    /// A free run of 2ⁿ previously-used frames starts here.
     Free(
         /// Bare until #4616: how long a run is, as a power of two.
         u8,
     ),
+    /// A stocked run of 2ⁿ pre-touched zero frames starts here.
+    Stock(Order),
+    /// A batch of 2ⁿ frames is currently being touched outside the lock by an idle CPU.
+    Stocking(Order),
     /// Out. How many share it isn't said here, because this look sees nothing of what they have done.
     /// [`is_shared`](Frames::is_shared) does. A run that is out counts as one.
     Out,
 }
 impl Now {
     const FREE: u32 = 1 << 31;
+    const STOCK: u32 = 1 << 30;
+    const STOCKING: u32 = 1 << 29;
     /// Bare: a word of the table, and this makes the type of it.
     const fn read(word: u32) -> Now {
         match word {
             0 => Now::Nothing,
             n if n & Now::FREE != 0 => Now::Free(low_byte(n as u64)),
+            n if n & Now::STOCK != 0 => Now::Stock(Order(low_byte(n as u64))),
+            n if n & Now::STOCKING != 0 => Now::Stocking(Order(low_byte(n as u64))),
             _ => Now::Out,
         }
     }
@@ -180,6 +321,8 @@ impl Now {
         match self {
             Now::Nothing => 0,
             Now::Free(n) => Now::FREE | n as u32,
+            Now::Stock(Order(n)) => Now::STOCK | n as u32,
+            Now::Stocking(Order(n)) => Now::STOCKING | n as u32,
             Now::Out => 1,
         }
     }
@@ -187,21 +330,41 @@ impl Now {
 
 const LOST: &str = "PAGE: a frame got lost";
 const DIFFER: &str = "PAGE: the table and the lists of free frames don't agree";
+/// Counts of runs by order (`0..=LARGEST`).
+struct RunCounts([usize; LARGEST as usize + 1]);
+/// Which set of buddy lists [`Frames::check_lists`] is verifying.
+#[derive(Clone, Copy)]
+enum ListKind {
+    Free,
+    Stock,
+}
 /// All that the table says, added up.
-#[derive(Default)]
 struct Table {
     /// How many free runs there are of each length.
-    ///
-    /// Bare: a count of runs for each length.
-    runs: [usize; LARGEST as usize + 1],
-    /// So many frames are in them.
+    runs: RunCounts,
+    /// How many stocked runs there are of each length.
+    stock_runs: RunCounts,
+    /// So many frames are in free runs.
     ///
     /// Bare: a count of frames.
     spare: u64,
+    /// So many frames are in stocked runs.
+    stock_spare: Pages,
     /// How many runs are out.
     ///
     /// Bare: a count of runs.
     out: u64,
+}
+impl Table {
+    fn empty() -> Table {
+        Table {
+            runs: RunCounts([0; LARGEST as usize + 1]),
+            stock_runs: RunCounts([0; LARGEST as usize + 1]),
+            spare: 0,
+            stock_spare: Pages(0),
+            out: 0,
+        }
+    }
 }
 
 /// Frames side by side, each of which has come back by itself. In one word, because a list that goes needs one for each place at
@@ -280,14 +443,28 @@ pub struct Frames<S: Sys> {
     start: Frame,
 }
 struct FreeFrames<S: Sys> {
-    /// Runs of 2ⁿ neighbours, each aligned to its own size.
+    /// Runs of 2ⁿ previously-used neighbours, each aligned to its own size.
     runs: [FreeList; LARGEST as usize + 1],
-    /// Nobody has had this frame yet, nor any after it up to `end`. So they are still zero.
+    /// Runs of 2ⁿ pre-touched zero neighbours filled by idle CPUs, each aligned to its own size.
+    stock: [FreeList; LARGEST as usize + 1],
+    /// Nobody has had this frame yet, nor any after it up to `top`. So they are still zero.
     ///
     /// Bare until #4616: a frame's number.
     untouched: u64,
+    /// First frame already claimed for stock from the high end of RAM; virgin memory is `[untouched..top)`.
+    top: Frame,
     /// Bare until #4616: a frame's number.
     end: u64,
+    /// How many frames sit in `stock`.
+    stock_frames: Pages,
+    /// How many frames are currently in flight (`Now::Stocking`) outside the lock.
+    stocking: Pages,
+    /// How many stock steps have been claimed since boot.
+    stock_steps: StockSteps,
+    /// How many times allocating flipped `Rest -> Fill` to wake helpers.
+    stock_wakes: StockWakes,
+    /// Whether idle CPUs should keep filling stock.
+    filling: Filling,
     /// How many somebody has, and in how many runs.
     ///
     /// Bare: a count of frames.
@@ -395,8 +572,8 @@ struct Wish {
     /// What it knows of pages that came along, if it can look for them.
     has_looked: Option<CameAlong>,
 }
-/// It's out from now on. True if somebody may have had it before.
-type Found<S> = (Run<S>, bool);
+/// It's out from now on, along with whether it was previously used, stocked, or virgin.
+type Found<S> = (Run<S>, StateOf);
 /// What whoever stood in line hears.
 enum Answer<S: Sys> {
     Has(Found<S>),
@@ -421,13 +598,34 @@ impl<S: Sys> State for FreeFrames<S> {
     /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
     fn ready(&self, wish: &Wish) -> bool {
         let Lengths([least, _]) = wish.lengths;
-        let mut enough = self.runs.iter().skip(usize::from(least));
-        let is_there = enough.any(|runs| !runs.is_empty());
+        let in_runs = self
+            .runs
+            .iter()
+            .skip(usize::from(least))
+            .any(|runs| !runs.is_empty());
+        let in_stock = !wrong!(ReadyIgnoresStock)
+            && self
+                .stock
+                .iter()
+                .skip(usize::from(least))
+                .any(|runs| !runs.is_empty());
+        let frames = &S::memory().frames;
+        let mixed = least > 0
+            && !in_runs
+            && !in_stock
+            && !wrong!(MixedRunNotFound)
+            && frames.find_mixed_base(self, Order(least)).is_some();
+        let is_there = in_runs || in_stock || mixed;
         let mut waits_for = self.line.waits_for;
         if wrong!(WaitsUntilNobodyGives) {
-            waits_for = S::memory().frames.gives.load(Relaxed)
+            waits_for = frames.gives.load(Relaxed)
         }
-        is_there || waits_for == 0 && !self.line.ends
+        let stocking = if wrong!(LineRefusesWhileStocking) {
+            0
+        } else {
+            self.stocking.0
+        };
+        is_there || (waits_for == 0 && !self.line.ends && stocking == 0)
     }
     fn take(&mut self, wish: &Wish) -> Answer<S> {
         let found = self.longest(wish.lengths, wish.owners);
@@ -479,6 +677,68 @@ impl<S: Sys> FreeFrames<S> {
     fn runs(&mut self, n: u8) -> &mut FreeList {
         must(self.runs.get_mut(usize::from(n)), "no run is that long")
     }
+    fn stock(&mut self, Order(n): Order) -> &mut FreeList {
+        must(self.stock.get_mut(usize::from(n)), "no run is that long")
+    }
+    /// All touched frames that are not currently allocated (`free.runs + stock + stocking`).
+    fn ready_frames(&self, Pages(all): Pages) -> Pages {
+        let virgin = self.top.0.saturating_sub(self.untouched);
+        let ready = if wrong!(StockIgnoresReturnedFrames) {
+            self.stock_frames.0 as u64 + self.stocking.0 as u64
+        } else {
+            (all as u64).saturating_sub(virgin).saturating_sub(self.out)
+        };
+        Pages(index(ready))
+    }
+    /// Desired ready stock: half of `out`, clamped to `[STOCK_FLOOR, STOCK_CEILING]` and capped at `all / 4`.
+    fn stock_target(&self, Pages(all): Pages) -> Pages {
+        let want = (self.out / 2).clamp(STOCK_FLOOR.0 as u64, STOCK_CEILING.0 as u64);
+        let cap = (all as u64) / 4;
+        Pages(index(want.min(cap)))
+    }
+    /// Next aligned virgin batch to claim from `top` downward, if stocking should take another step.
+    fn next_stock_batch(&self, all: Pages) -> Option<StockBatch> {
+        let virgin = self.top.0.saturating_sub(self.untouched);
+        if virgin == 0 || self.line.long != 0 {
+            return None;
+        }
+        let step = Order::for_step(S::A::STOCK_STEP);
+        let aligned = self.top.0.trailing_zeros().min(u32::from(step.0));
+        let order = Order(low_byte(u64::from(aligned)));
+        let size = 1u64 << order.0;
+        if virgin < size {
+            return None;
+        }
+        let free = (all.0 as u64).saturating_sub(self.out);
+        let reserve = (all.0 as u64) / 16;
+        if !wrong!(StockIgnoresReserve) && free.saturating_sub(size) < reserve {
+            return None;
+        }
+        let ready = self.ready_frames(all).0 as u64;
+        let target = self.stock_target(all).0 as u64;
+        if !wrong!(StockNeverRests) && target.saturating_sub(ready) < size {
+            return None;
+        }
+        Some(StockBatch {
+            first: Frame(self.top.0 - size),
+            order,
+        })
+    }
+    /// Transitions `Rest -> Fill` once ready frames drop below half the target and a batch is available.
+    /// Returns `true` only on that transition so callers wake sleeping helpers at most once per cycle.
+    fn maybe_start_filling(&mut self, all: Pages) -> bool {
+        if self.filling != Filling::Rest {
+            return false;
+        }
+        let target = self.stock_target(all).0;
+        let ready = self.ready_frames(all).0;
+        if ready < target / 2 && self.next_stock_batch(all).is_some() {
+            self.filling = Filling::Fill;
+            self.stock_wakes.0 += 1;
+            return true;
+        }
+        false
+    }
     /// So many frames, which were so many runs.
     ///
     /// Bare: a count of frames, and one of runs.
@@ -509,6 +769,13 @@ impl<S: Sys> Frames<S> {
         reason = "a table of our own, not bytes that mean something"
     )]
     unsafe fn new(free: Range<Gpa>) -> Frames<S> {
+        const {
+            let Pages(step) = S::A::STOCK_STEP;
+            check(
+                step >= 1 && step <= (1 << LARGEST) && step.is_power_of_two(),
+                "STOCK_STEP must be a power of two between 1 and 512 pages",
+            );
+        }
         const PAGE64: u64 = PAGE as u64;
         let whole = free.start.0.is_multiple_of(PAGE64) && free.end.0.is_multiple_of(PAGE64);
         check(whole, "free memory isn't whole frames");
@@ -525,8 +792,15 @@ impl<S: Sys> Frames<S> {
         Frames {
             free: Gate::new(FreeFrames {
                 runs: array::from_fn(|_| FreeList::new()),
+                stock: array::from_fn(|_| FreeList::new()),
                 untouched: first,
+                top: Frame(end),
                 end,
+                stock_frames: Pages(0),
+                stocking: Pages(0),
+                stock_steps: StockSteps(0),
+                stock_wakes: StockWakes(0),
+                filling: Filling::Fill,
                 out: 0,
                 runs_out: 0,
                 line: Line {
@@ -553,6 +827,89 @@ impl<S: Sys> Frames<S> {
     pub fn free(&self, at: &mut At<'_, Drain>) -> Pages {
         let out = self.free.with(at, |free, _| index(free.out));
         Pages(self.table.len() - out)
+    }
+    /// Claims the next aligned virgin batch for an idle CPU to touch outside the lock, or `None` if
+    /// stock is full, stopped, or memory is short.
+    pub fn claim_stock(&self, at: &mut At<'_, Drain>) -> Option<UntouchedBatch<S>> {
+        let all = self.all();
+        let batch = self.free.with(at, |free, _| {
+            if free.filling != Filling::Fill {
+                return None;
+            }
+            let Some(batch) = free.next_stock_batch(all) else {
+                free.filling = Filling::Rest;
+                return None;
+            };
+            let size = 1u64 << batch.order.0;
+            free.top = batch.first;
+            free.stocking.0 += index(size);
+            free.stock_steps.0 += 1;
+            self.set(batch.first, Now::Stocking(batch.order));
+            if free.next_stock_batch(all).is_none() {
+                free.filling = Filling::Rest;
+            }
+            Some(batch)
+        })?;
+        Some(UntouchedBatch {
+            batch: Some(batch),
+            from: PhantomData,
+        })
+    }
+    /// Commits a touched batch into the zeroed stock lists, coalescing with stocked buddies and waking
+    /// any waiter in line for memory whose request can now proceed.
+    pub fn commit_stock(&self, at: &mut At<'_, Drain>, batch: TouchedBatch<S>) {
+        let StockBatch { first, order } = batch.into_batch();
+        let size = index(1u64 << order.0);
+        self.free.with(at, |free, _| {
+            check(
+                self.now(first) == Some(Now::Stocking(order)),
+                "PAGE: a stock batch came back that wasn't stocking",
+            );
+            free.stocking.0 = must(
+                free.stocking.0.checked_sub(size),
+                "PAGE: more stock came back than was in flight",
+            );
+            if !wrong!(StockCommitLosesBatch) {
+                self.give_stock(free, first, order);
+                free.stock_frames.0 += size;
+            }
+        })
+    }
+    /// Whether an idle CPU should claim another stock step rather than sleeping.
+    /// May be called under `CpuL` (while holding the run queue) or any lower rank; acquires `HeapL`.
+    pub fn wants_stock<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        let all = self.all();
+        self.free.with(at, |free, _| {
+            if free.filling != Filling::Fill {
+                return false;
+            }
+            if free.next_stock_batch(all).is_some() {
+                true
+            } else {
+                free.filling = Filling::Rest;
+                false
+            }
+        })
+    }
+    /// Permanently stops stocking when the machine shuts down.
+    pub fn stop_stocking(&self, at: &mut At<'_, Drain>) {
+        if !wrong!(StopDoesNotEndStocking) {
+            self.free
+                .with(at, |free, _| free.filling = Filling::Stopped)
+        }
+    }
+    /// A snapshot of the stock's current state, for tests and measurements.
+    pub fn stock_stats(&self, at: &mut At<'_, Drain>) -> StockStats {
+        let all = self.all();
+        self.free.with(at, |free, _| StockStats {
+            ready: free.ready_frames(all),
+            target: free.stock_target(all),
+            stocked: free.stock_frames,
+            in_flight: free.stocking,
+            steps: free.stock_steps,
+            wakes: free.stock_wakes,
+            filling: free.filling == Filling::Fill,
+        })
     }
     /// For a test build, wherever this CPU goes on to another thread, to a program, or to sleep: others may wait for all that it
     /// has on its way, so it has nothing there.
@@ -675,7 +1032,8 @@ impl<S: Sys> Frames<S> {
         // Not in the hold: a test may keep this CPU there until another one has done something, and that may want frames.
         let may_allocate = S::may_allocate();
         may_wait &= may_allocate;
-        let tries = |at: &mut At<'_, H>| {
+        let mut wake = false;
+        let mut tries = |at: &mut At<'_, H>| {
             self.free.with(at, |free, _| {
                 if !may_allocate {
                     return None;
@@ -683,9 +1041,13 @@ impl<S: Sys> Frames<S> {
                 if wrong!(NotesBeforeItsInLine) {
                     before.set(gives())
                 }
-                (free.line.long == 0 || wrong!(PassesTheLine))
+                let found = (free.line.long == 0 || wrong!(PassesTheLine))
                     .then(|| free.longest(lengths, owners))
-                    .flatten()
+                    .flatten();
+                if found.is_some() && free.maybe_start_filling(self.all()) {
+                    wake = true;
+                }
+                found
             })
         };
         let (mut instead, mut other) = (Some(instead), None);
@@ -744,32 +1106,44 @@ impl<S: Sys> Frames<S> {
                 Some(Answer::Refused) | None => break,
             }
         }
-        let Some((run, used)) = found else {
+        let Some((run, state)) = found else {
             let other = other.or_else(|| looks(at));
             return other.map(Got::Instead).ok_or(NoMemory);
         };
-        let place = S::A::window(run.first);
-        if !used && run.first.0.is_multiple_of(1 << LARGEST) && !wrong!(NewMemoryIsReadFirst) {
-            // The first of 2 MiB that nobody has touched. If the first look at them is a read, Linux as a host shows all of them as
-            // one page of zeros that everybody shares, and takes that apart at the first write. Then they come in 512 small pages.
-            // SAFETY: it's ours, and a word of it is one that anybody may have.
-            unsafe { place.cast::<u64>().write_volatile(0) }
+        if wake && !wrong!(StockWakesNobody) {
+            S::wake_helpers(&mut at.lend());
         }
-        if used {
-            // SAFETY: it was free, and now it's ours.
-            unsafe {
-                check_poison(S::A::window(run.first), run.bytes());
-                if !wrong!(FrameNotZeroed) {
-                    S::A::clear(run.first, Pages(run.frames()))
+        let place = S::A::window(run.first);
+        match state {
+            StateOf::Virgin => {
+                if run.first.0.is_multiple_of(1 << LARGEST) && !wrong!(NewMemoryIsReadFirst) {
+                    // The first of 2 MiB that nobody has touched. If the first look at them is a read, Linux as a host shows all of them as
+                    // one page of zeros that everybody shares, and takes that apart at the first write. Then they come in 512 small pages.
+                    // SAFETY: it's ours, and a word of it is one that anybody may have.
+                    unsafe { place.cast::<u64>().write_volatile(0) }
+                }
+            }
+            StateOf::Stocked => {
+                // Already zeroed (its free-list link was cleared by `pop_clean`). Verify in test builds.
+                // SAFETY: it was stocked, and now it's ours.
+                unsafe { check_zeros(place, run.bytes()) }
+            }
+            StateOf::Used => {
+                // SAFETY: it was free, and now it's ours.
+                unsafe {
+                    check_poison(place, run.bytes());
+                    if !wrong!(FrameNotZeroed) {
+                        S::A::clear(run.first, Pages(run.frames()))
+                    }
                 }
             }
         }
         Ok(Got::Run(run))
     }
-    /// The run is out from now on. True if somebody may have had it before.
+    /// The run is out from now on, along with where it came from (`Used`, `Stocked`, or `Virgin`).
     ///
     /// Bare until #4616: how long a run is, as a power of two.
-    fn find(&self, free: &mut FreeFrames<S>, n: u8) -> Option<(Frame, bool)> {
+    fn find(&self, free: &mut FreeFrames<S>, n: u8) -> Option<(Frame, StateOf)> {
         let size = 1 << n;
         loop {
             let longer = |m| free.runs(m).pop().map(|run| (run, m));
@@ -782,30 +1156,131 @@ impl<S: Sys> Frames<S> {
                     }
                 }
                 self.set(first, Now::Out);
-                return Some((first, true));
+                return Some((first, StateOf::Used));
+            }
+            let longer_stock = |m| free.stock(Order(m)).pop_clean().map(|run| (run, m));
+            if let Some((run, mut m)) = (n..=LARGEST).find_map(longer_stock) {
+                let first = self.frame_at(run);
+                free.stock_frames.0 = must(
+                    free.stock_frames.0.checked_sub(index(size)),
+                    "PAGE: more stock went out than was there",
+                );
+                while m > n {
+                    m -= 1;
+                    if !wrong!(StockSplitLosesAHalf) {
+                        self.link_stock(free, Frame(first.0 + (1 << m)), Order(m))
+                    }
+                }
+                self.set(first, Now::Out);
+                return Some((first, StateOf::Stocked));
             }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
             let first = free.untouched.next_multiple_of(aligned);
-            let fits = first + size <= free.end;
+            let top = free.top.0;
+            let fits = first + size <= top;
             // Those before it are free. If it doesn't fit, all the rest is, and there may be a run that
             // is partly in the lists already.
-            let until = if fits { first } else { free.end };
-            if !fits && free.untouched == free.end {
-                return None;
+            let until = if fits { first } else { top };
+            if fits || free.untouched < top {
+                while free.untouched < until {
+                    let frame = Frame(free.untouched);
+                    free.untouched += 1;
+                    // SAFETY: nobody has had it.
+                    unsafe { poison(S::A::window(frame), PAGE) };
+                    self.give(free, frame, 0);
+                }
+                if fits {
+                    free.untouched = first + size;
+                    self.set(Frame(first), Now::Out);
+                    return Some((Frame(first), StateOf::Virgin));
+                }
+                continue;
             }
-            while free.untouched < until {
-                let frame = Frame(free.untouched);
-                free.untouched += 1;
-                // SAFETY: nobody has had it.
-                unsafe { poison(S::A::window(frame), PAGE) };
-                self.give(free, frame, 0);
+            if n > 0
+                && !wrong!(MixedRunNotFound)
+                && let Some(base) = self.find_mixed_base(free, Order(n))
+            {
+                return Some((self.claim_mixed(free, base, Order(n)), StateOf::Used));
             }
-            if fits {
-                free.untouched = first + size;
-                self.set(Frame(first), Now::Out);
-                return Some((Frame(first), false));
+            return None;
+        }
+    }
+    /// Finds an aligned run of `2^order` frames (`order > 0`) that is completely free, split
+    /// between `free.runs` and `free.stock`, without touching any unrelated stock.
+    fn find_mixed_base(&self, free: &FreeFrames<S>, order: Order) -> Option<Frame> {
+        if order.0 == 0 || free.stock_frames == Pages(0) {
+            return None;
+        }
+        let mask = !((1u64 << order.0) - 1);
+        for list in free.stock.iter().take(usize::from(order.0)).rev() {
+            let mut found = None;
+            list.find(|piece| {
+                let base = Frame(self.frame_at(piece).0 & mask);
+                if self.is_all_free_or_stock(free, base, order) {
+                    found = Some(base);
+                    true
+                } else {
+                    false
+                }
+            });
+            if found.is_some() {
+                return found;
             }
         }
+        None
+    }
+    fn is_all_free_or_stock(&self, free: &FreeFrames<S>, base: Frame, order: Order) -> bool {
+        let size = 1u64 << order.0;
+        if base.0 < self.first.0 || base.0 + size > free.end {
+            return false;
+        }
+        let mut at = base.0;
+        let end = base.0 + size;
+        while at < end {
+            match self.now(Frame(at)) {
+                Some(Now::Free(k)) if k < order.0 => at += 1 << k,
+                Some(Now::Stock(Order(k))) if k < order.0 => at += 1 << k,
+                _ => return false,
+            }
+        }
+        true
+    }
+    /// Unlinks every `Free` and `Stock` piece inside `[base .. base + 2^order)` and marks `base`
+    /// as `Now::Out`. Call only for a `base` returned by [`find_mixed_base`](Self::find_mixed_base).
+    fn claim_mixed(&self, free: &mut FreeFrames<S>, base: Frame, order: Order) -> Frame {
+        let mut at = base.0;
+        let end = base.0 + (1u64 << order.0);
+        while at < end {
+            let frame = Frame(at);
+            let place = S::A::window(frame);
+            match self.now(frame) {
+                Some(Now::Free(k)) => {
+                    // SAFETY: the table says it's on this free list.
+                    unsafe { free.runs(k).unlink(place) };
+                    self.set(frame, Now::Nothing);
+                    at += 1 << k;
+                }
+                Some(Now::Stock(sub)) => {
+                    let len = 1u64 << sub.0;
+                    // SAFETY: the table says it's on this stock list. In test builds check zeros
+                    // first and poison so `take_or`'s `check_poison` + `clear` sees a uniform run.
+                    unsafe {
+                        free.stock(sub).unlink_clean(place);
+                        check_zeros(place, PAGE << sub.0);
+                        poison(place, PAGE << sub.0);
+                    }
+                    free.stock_frames.0 = must(
+                        free.stock_frames.0.checked_sub(index(len)),
+                        "PAGE: more stock went out than was there",
+                    );
+                    self.set(frame, Now::Nothing);
+                    at += len;
+                }
+                _ => check(false, "PAGE: a mixed run wasn't all free"),
+            }
+        }
+        self.set(base, Now::Out);
+        base
     }
     /// Joins the run to its other half, as long as that is free too. Then it is free.
     ///
@@ -848,35 +1323,110 @@ impl<S: Sys> Frames<S> {
         // SAFETY: a frame has room for a link, and nobody has this one.
         unsafe { free.runs(n).push(S::A::window(first)) }
     }
-    /// Every frame is free or out, and the table and the lists agree on which are free.
+    /// Joins a clean stocked run with any neighbouring `Now::Stock` buddy up to `LARGEST`,
+    /// clearing each unlinked buddy's link back to zeros, then links it on `free.stock`.
+    fn give_stock(&self, free: &mut FreeFrames<S>, mut first: Frame, mut order: Order) {
+        self.set(first, Now::Nothing);
+        while order.0 < LARGEST && !wrong!(StockNeverCoalesces) {
+            let other = Frame(first.0 ^ (1 << order.0));
+            if self.now(other) != Some(Now::Stock(order)) {
+                break;
+            }
+            // SAFETY: the table says `other` is on `free.stock[order]`. `unlink_clean` zeroes its
+            // 24-byte link so the interior of the joined run stays all zeros.
+            unsafe { free.stock(order).unlink_clean(S::A::window(other)) };
+            if !wrong!(StockHalfStaysMarked) {
+                self.set(other, Now::Nothing);
+            }
+            first = first.min(other);
+            order = Order(order.0 + 1);
+        }
+        self.link_stock(free, first, order);
+    }
+    fn link_stock(&self, free: &mut FreeFrames<S>, first: Frame, order: Order) {
+        self.set(first, Now::Stock(order));
+        // SAFETY: a frame has room for a link, and nobody else has this run.
+        unsafe { free.stock(order).push(S::A::window(first)) }
+    }
+    /// Every frame is free, stocked or out, and the table and lists agree on all of them.
     fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         self.free.with(at, |free, _| {
-            let Table { runs, spare, out } = self.look_through(free.untouched)?;
-            for (n, (list, runs)) in (0..).zip(free.runs.iter().zip(runs)) {
-                let listed = list.walk(|run| {
-                    let there = self.now(self.frame_at(run)) == Some(Now::Free(n));
-                    there.then_some(()).ok_or(DIFFER)
-                });
-                if listed? != runs {
-                    return Err(DIFFER);
-                }
+            if free.untouched > free.top.0 || free.top.0 > free.end {
+                return Err(DIFFER);
             }
-            let all = free.untouched - self.first.0;
-            let sums = spare + free.out == all && out == free.runs_out;
+            let mut table = Table::empty();
+            self.look_through(free.untouched, free.top, Frame(free.end), &mut table)?;
+            self.check_lists(&free.runs, &table.runs, ListKind::Free)?;
+            self.check_lists(&free.stock, &table.stock_runs, ListKind::Stock)?;
+            let touched = (free.untouched - self.first.0) + (free.end - free.top.0);
+            let sums = free.stocking == Pages(0)
+                && table.stock_spare == free.stock_frames
+                && table.spare + table.stock_spare.0 as u64 + free.out == touched
+                && table.out == free.runs_out;
             sums.then_some(()).ok_or(LOST)
         })
     }
-    /// What it says about all frames before `untouched`.
+    /// Verifies that every free or stocked list matches the counts recorded in `table`.
+    #[inline(never)]
+    fn check_lists(
+        &self,
+        lists: &[FreeList; LARGEST as usize + 1],
+        counts: &RunCounts,
+        kind: ListKind,
+    ) -> Result<(), &'static str> {
+        for (n, (list, &runs)) in (0..).zip(lists.iter().zip(&counts.0)) {
+            let want = match kind {
+                ListKind::Free => Now::Free(n),
+                ListKind::Stock => Now::Stock(Order(n)),
+            };
+            let listed = list.walk(|run| {
+                let there = self.now(self.frame_at(run)) == Some(want);
+                there.then_some(()).ok_or(DIFFER)
+            });
+            if listed? != runs {
+                return Err(DIFFER);
+            }
+        }
+        Ok(())
+    }
+    /// What the table says about all frames before `untouched` and from `top` to `end`, and that
+    /// `[untouched..top)` is untouched.
     ///
     /// Bare until #4616: a frame's number.
-    fn look_through(&self, untouched: u64) -> Result<Table, &'static str> {
-        let mut table = Table::default();
-        let mut next = self.first.0;
-        while next < untouched {
+    #[inline(never)]
+    fn look_through(
+        &self,
+        untouched: u64,
+        top: Frame,
+        end: Frame,
+        table: &mut Table,
+    ) -> Result<(), &'static str> {
+        if untouched == top.0 {
+            self.look_range(self.first, end, table)?;
+        } else {
+            self.look_range(self.first, Frame(untouched), table)?;
+            for frame in untouched..top.0 {
+                if self.now(Frame(frame)) != Some(Now::Nothing) {
+                    return Err(DIFFER);
+                }
+            }
+            self.look_range(top, end, table)?;
+        }
+        Ok(())
+    }
+    fn look_range(
+        &self,
+        Frame(mut next): Frame,
+        Frame(limit): Frame,
+        table: &mut Table,
+    ) -> Result<(), &'static str> {
+        while next < limit {
             let start = next;
             next += 1;
-            let n = match self.now(Frame(start)).ok_or(DIFFER)? {
-                Now::Free(n) => n,
+            let (n, is_stock) = match self.now(Frame(start)).ok_or(DIFFER)? {
+                Now::Free(n) => (n, false),
+                Now::Stock(Order(n)) => (n, true),
+                Now::Stocking(_) => return Err("PAGE: a stock batch is still in flight"),
                 Now::Out => {
                     table.out += 1;
                     continue;
@@ -884,20 +1434,34 @@ impl<S: Sys> Frames<S> {
                 // It belongs to a run that is out, or it got lost. The sums tell.
                 Now::Nothing => continue,
             };
-            *table.runs.get_mut(usize::from(n)).ok_or(DIFFER)? += 1;
-            table.spare += 1 << n;
-            let end = start + (1 << n);
-            if !start.is_multiple_of(1 << n) || end > untouched {
-                return Err("PAGE: a free run is where none can be");
+            let len = 1u64 << n;
+            if is_stock {
+                *table.stock_runs.0.get_mut(usize::from(n)).ok_or(DIFFER)? += 1;
+                table.stock_spare.0 += index(len);
+            } else {
+                *table.runs.0.get_mut(usize::from(n)).ok_or(DIFFER)? += 1;
+                table.spare += len;
+            }
+            let end = start + len;
+            if !start.is_multiple_of(len) || end > limit {
+                return Err(if is_stock {
+                    "PAGE: a stocked run is where none can be"
+                } else {
+                    "PAGE: a free run is where none can be"
+                });
             }
             while next < end {
                 if self.now(Frame(next)) != Some(Now::Nothing) {
-                    return Err("PAGE: a free run has a frame that isn't");
+                    return Err(if is_stock {
+                        "PAGE: a stocked run has a frame that isn't"
+                    } else {
+                        "PAGE: a free run has a frame that isn't"
+                    });
                 }
                 next += 1
             }
         }
-        Ok(table)
+        Ok(())
     }
     /// All of RAM is in one window, so a place in it says which frame it is.
     pub fn frame_at(&self, place: NonNull<u8>) -> Frame {
@@ -940,7 +1504,7 @@ impl<S: Sys> Frames<S> {
     /// One more has it.
     pub(crate) fn share(&self, frame: Frame) {
         let old = self.count_of(frame).fetch_add(1, Relaxed);
-        let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
+        let fits = Now::read(old) == Now::Out && old < Now::STOCKING - 1;
         check(fits, "PAGE: a frame's count is wrong")
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write

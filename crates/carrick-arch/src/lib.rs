@@ -123,6 +123,14 @@ pub unsafe trait Arch: Sized + 'static {
         // SAFETY: the caller's.
         unsafe { Self::window(first).write_bytes(0, pages * PAGE) }
     }
+    /// How many neighbouring frames an idle CPU faults in at once to build the stock of pre-touched zero
+    /// memory (#4821). Must be a power of two, at most 512 (2 MiB).
+    ///
+    /// One write to the first word of a step brings a host granule on arm64 (16 KiB = 4 frames).
+    /// On x86-64 under KVM it brings a 2 MiB transparent huge page when the host supplies one, and
+    /// only the first 4 KiB page when it does not; in the latter case the rest of the step stays
+    /// anonymous zeros and faults lazily on first use, costing only time and never correctness.
+    const STOCK_STEP: Pages;
 
     /// Copies from the program whose space is active, up to the first byte that the CPU refuses. Returns
     /// how many were *not* copied. It never sleeps and never repairs a page.

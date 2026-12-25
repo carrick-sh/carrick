@@ -51,6 +51,8 @@ pub enum Place {
     Refused,
     /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
     Copies,
+    /// The frame allocator asked idle CPUs to refill its stock of pre-touched frames.
+    WakesHelpers,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -292,6 +294,9 @@ impl Sys for OneEach {
         // Nobody else writes it. An atomic addition would take longer than what it counts.
         let steps = &here().steps;
         steps.store(steps.load(Relaxed) + 1, Relaxed)
+    }
+    fn wake_helpers(_at: &mut At<'_, Drain>) {
+        OneEach::here_is(Place::WakesHelpers)
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
