@@ -5,15 +5,22 @@
 //! its man page.
 use crate::{
     CpuOf, LinuxRegs, arguments,
+    descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
+    load::STACK,
+    paths,
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    NewCode, NewRights, PageSize, Resource, Rlimit, Stretch,
+    MoveFlags, NewCode, NewRights, PageSize, Resource, Rlimit, Stretch,
 };
-use carrick_mem::{Allowed, MapError, Mapped, Mappings, Mark, NewMapping, Part, Space, Sys};
+use carrick_mem::{
+    Allowed, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part, Ref,
+    Shows, Source, Space, Sys,
+};
 use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever, Top};
 use carrick_wire::{must, wrong};
 
@@ -26,10 +33,14 @@ pub(crate) struct OfThread {}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Kept {
     pub promise: Promise,
+    /// Private pages over a file. What was promised for them stays promised *(asked on Linux 6.12)*.
+    pub over_a_file: bool,
     /// The first stack. mprotect(2) takes `PROT_GROWSDOWN` for nothing else.
     pub grows_down: bool,
-    /// `MAP_SHARED`. No mapping is that before 3.4 of slice 3: until then `mmap` leaves it unwritten.
+    /// `MAP_SHARED`. Its pages are others' too, so they never count as this program's data.
     pub is_shared: bool,
+    /// `MADV_DONTFORK`: a child doesn't get it.
+    pub stays_here: bool,
 }
 /// Whether there has to be memory for all of a mapping at once: `overcommit_memory` 0 in proc_sys_vm(5). Linux looks at each
 /// mapping by itself, so together they may want more than there is, and then a program can find none at a touch.
@@ -44,7 +55,11 @@ pub(crate) enum Promise {
 }
 impl Kept {
     const GROWS_DOWN: u8 = 4;
-    const IS_SHARED: u8 = 8;
+    const OVER_A_FILE: u8 = 8;
+    const IS_SHARED: u8 = 16;
+    const STAYS_HERE: u8 = 32;
+    /// The bits that say what was promised.
+    const PROMISES: u8 = 3;
     pub(crate) const fn mark(self) -> Mark {
         let promise = match self.promise {
             Promise::NotYet => 0,
@@ -52,8 +67,14 @@ impl Kept {
             Promise::Waived => 2,
         };
         let grows = if self.grows_down { Kept::GROWS_DOWN } else { 0 };
+        let over = if self.over_a_file {
+            Kept::OVER_A_FILE
+        } else {
+            0
+        };
         let shared = if self.is_shared { Kept::IS_SHARED } else { 0 };
-        Mark(promise | grows | shared)
+        let stays = if self.stays_here { Kept::STAYS_HERE } else { 0 };
+        Mark(promise | grows | over | shared | stays)
     }
     fn of(part: &Part) -> Kept {
         part.mark.into()
@@ -61,15 +82,17 @@ impl Kept {
 }
 impl From<Mark> for Kept {
     fn from(Mark(bits): Mark) -> Kept {
-        let promise = match bits & !(Kept::GROWS_DOWN | Kept::IS_SHARED) {
+        let promise = match bits & Kept::PROMISES {
             1 => Promise::Given,
             2 => Promise::Waived,
             _ => Promise::NotYet,
         };
         Kept {
             promise,
+            over_a_file: bits & Kept::OVER_A_FILE != 0,
             grows_down: bits & Kept::GROWS_DOWN != 0,
             is_shared: bits & Kept::IS_SHARED != 0,
+            stays_here: bits & Kept::STAYS_HERE != 0,
         }
     }
 }
@@ -77,8 +100,10 @@ impl From<Promise> for Kept {
     fn from(promise: Promise) -> Kept {
         Kept {
             promise,
+            over_a_file: false,
             grows_down: false,
             is_shared: false,
+            stays_here: false,
         }
     }
 }
@@ -91,11 +116,22 @@ impl Promise {
             Promise::Given | Promise::Waived => Some(self),
         }
     }
+    /// A mapping gets so many pages more. They count by themselves *(asked on Linux 6.12)*: 60% of all memory may become 120%.
+    /// `None` is ENOMEM.
+    fn grows<S: Sys>(self, by: Pages) -> Option<()> {
+        let refuses = self == Promise::Given && is_too_much::<S>(by) && !wrong!(AGrownPartIsFree);
+        (!refuses).then_some(())
+    }
+}
+impl Kept {
     /// Nobody may write there from now on. If nobody has ever touched it, Linux forgets that it was promised *(record)*.
     fn closes(self, part: &Part) -> Promise {
-        match self {
-            Promise::Given if !part.is_touched && !wrong!(APromiseStays) => Promise::NotYet,
-            Promise::NotYet | Promise::Given | Promise::Waived => self,
+        let stays = self.over_a_file && !wrong!(AFilesPromiseGoes);
+        match self.promise {
+            Promise::Given if !part.is_touched && !stays && !wrong!(APromiseStays) => {
+                Promise::NotYet
+            }
+            Promise::NotYet | Promise::Given | Promise::Waived => self.promise,
         }
     }
 }
@@ -104,13 +140,15 @@ fn is_too_much<S: Sys>(pages: Pages) -> bool {
     pages.0 > S::memory().frames.all().0 && !wrong!(PromisesWhatNeverFits)
 }
 /// A fork promises all of it once more, for each mapping by itself. Two of them may have become one since, and then that one can
-/// be too long. Linux says ENOMEM.
+/// be too long. Linux says ENOMEM. What [stays here](Kept::stays_here) promises nothing for the child.
 ///
 /// Another thread may change something between this and the fork. That does no harm: a child then has what this program had.
 pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Early> {
     let me = &cx.me;
     let too_long = |part: &Part| {
-        Kept::of(part).promise == Promise::Given && is_too_much::<S>(part.range.pages)
+        let kept = Kept::of(part);
+        let goes_too = !kept.stays_here || wrong!(WhatStaysIsPromisedToo);
+        kept.promise == Promise::Given && goes_too && is_too_much::<S>(part.range.pages)
     };
     let refused = cx.space.change(&mut cx.at, me, |all, at| {
         Ok::<_, Early>(all.find(at, me, too_long))
@@ -120,6 +158,10 @@ pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Ea
     }
     Ok(())
 }
+/// Whether a child of `fork` has this mapping too.
+pub(crate) fn a_child_has(part: &Part) -> bool {
+    !Kept::of(part).stays_here || wrong!(AChildGetsWhatStays)
+}
 fn refused(why: MapError) -> Early {
     match why {
         MapError::NoMemory => Errno::ENOMEM.into(),
@@ -128,6 +170,11 @@ fn refused(why: MapError) -> Early {
     }
 }
 
+/// Everything that a program may do with a page.
+const ALL: Rights = Rights {
+    write: true,
+    execute: true,
+};
 /// How much a process may have mapped, and how much of that may be data: `RLIMIT_AS` and `RLIMIT_DATA` in getrlimit(2). What counts
 /// is in the record of `prlimit64-memory`.
 #[derive(Clone, Copy, Debug)]
@@ -212,12 +259,19 @@ fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
         && (!kept.grows_down || wrong!(AStackIsData))
         && (!kept.is_shared || wrong!(SharedMemoryIsData))
 }
+/// It has no page.
+const NOWHERE: VaRange = VaRange {
+    start: UserVa::LOWEST,
+    pages: Pages(0),
+};
 /// What a process has, as its limits count it.
 struct Has {
     addresses: Pages,
     data: Pages,
     /// So many of its pages lie in the range that somebody has asked about.
     there: Pages,
+    /// And so many of these are data.
+    data_there: Pages,
 }
 impl Has {
     /// It goes over every mapping. So whoever asks for a process without limits doesn't do it.
@@ -227,29 +281,31 @@ impl Has {
         me: &Current<'_, S>,
         range: VaRange,
     ) -> Has {
-        let stack = begin_of_the_stack(all, at, me);
+        let stack = FirstStack::of(all, at, me);
         let mut has = Has {
             addresses: Pages(0),
             data: Pages(0),
             there: Pages(0),
+            data_there: Pages(0),
         };
         let add = |to: &mut Pages, pages: Pages| to.0 = to.0.saturating_add(pages.0);
         all.find(at, me, |part| {
             // Only what we keep free below the stack is like that. On Linux no mapping is there.
-            if part.is_reserved && !wrong!(WhatIsKeptFreeCounts) {
+            if part.most.is_none() && !wrong!(WhatIsKeptFreeCounts) {
                 return false;
             }
             let (kept, mut its) = (Kept::of(part), part.range);
-            if kept.grows_down {
-                its = VaRange::up_to(its.start.max(stack), its.end())
-            }
-            add(&mut has.addresses, its.pages);
-            if is_data(part.rights, kept) {
-                add(&mut has.data, its.pages)
+            if stack.has(part) {
+                its = VaRange::up_to(its.start.max(stack.begins), its.end())
             }
             let start = its.start.max(range.start);
             let there = VaRange::up_to(start, its.end().min(range.end()));
+            add(&mut has.addresses, its.pages);
             add(&mut has.there, there.pages);
+            if is_data(part.rights, kept) {
+                add(&mut has.data, its.pages);
+                add(&mut has.data_there, there.pages)
+            }
             false
         });
         has
@@ -264,27 +320,49 @@ impl Has {
         may || wrong!(OnlyNewDataCounts)
     }
 }
-/// On Linux a stack begins short, and grows down to each page that somebody touches. Ours has all its addresses from the start. So
-/// this says where Linux's would begin by now. If there is no stack, it's anywhere.
-fn begin_of_the_stack<S: Sys>(
-    all: &Mappings<'_, S>,
-    at: &mut At<'_, ChangeL>,
-    me: &Current<'_, S>,
-) -> UserVa {
-    let mut whole: Option<VaRange> = None;
-    all.find(at, me, |part| {
-        if Kept::of(part).grows_down {
-            let start = whole.map_or(part.range.start, |whole| whole.start);
-            whole = Some(VaRange::up_to(start, part.range.end()))
+/// On Linux a stack begins short, and grows down to each page that somebody touches. Ours has all its addresses from the start.
+struct FirstStack {
+    /// None of it is below that.
+    lowest: UserVa,
+    /// Linux's would begin here by now.
+    begins: UserVa,
+}
+impl FirstStack {
+    /// If there is no stack, it's anywhere.
+    fn of<S: Sys>(
+        all: &Mappings<'_, S>,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+    ) -> FirstStack {
+        let mut stack = FirstStack {
+            lowest: UserVa::LOWEST,
+            begins: UserVa::LOWEST,
+        };
+        let at_first = all.notes.map(|[_, _, stack]| stack);
+        if let Some(at_first) = at_first.filter(|_| !wrong!(PagesThatHaveLeftAreTheStack)) {
+            // It can't be longer than that, however much the program has found on it.
+            let lowest = UserVa::new(at_first.get().saturating_sub(STACK as u64));
+            stack.lowest = lowest.unwrap_or(UserVa::LOWEST)
         }
-        false
-    });
-    let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) else {
-        return UserVa::LOWEST;
-    };
-    let touched = all.lowest_page(at, me, whole);
-    let at_first = all.notes.map_or(whole.start, |[_, _, stack]| stack);
-    touched.map_or(at_first, |touched| touched.min(at_first))
+        let mut whole: Option<VaRange> = None;
+        all.find(at, me, |part| {
+            if stack.has(part) {
+                let start = whole.map_or(part.range.start, |whole| whole.start);
+                whole = Some(VaRange::up_to(start, part.range.end()))
+            }
+            false
+        });
+        if let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) {
+            let touched = all.lowest_page(at, me, whole);
+            let at_first = at_first.unwrap_or(whole.start);
+            stack.begins = touched.map_or(at_first, |touched| touched.min(at_first))
+        }
+        stack
+    }
+    /// Pages that `mremap` has taken out of it still grow down, but they are a mapping like any other.
+    fn has(&self, part: &Part) -> bool {
+        Kept::of(part).grows_down && part.range.start >= self.lowest
+    }
 }
 /// Whether the process may have a new mapping there, or it's ENOMEM.
 ///
@@ -311,6 +389,34 @@ fn may_map<S: Sys>(
     is_within(has.addresses, more, most.addresses)
         && (!is_data || is_within(has.data, more, most.data))
 }
+/// Whether the process may have so many pages more that are like `part`, or it's ENOMEM. If there are none, nobody asks, not even if it
+/// has more than it may *(record: `remaps limits`)*.
+///
+/// `goes` is where `mremap` makes room for them. Linux does that first, unlike `mmap`. So of the data only what was some gives way.
+fn may_have_more<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    part: &Part,
+    more: Pages,
+    goes: VaRange,
+) -> bool {
+    let is_as_long = more == Pages(0) && !wrong!(AMoveOfAsManyIsMore);
+    if most.is_anything() || is_as_long || wrong!(AMoveHasNoLimit) {
+        return true;
+    }
+    let has = Has::of(all, at, me, goes);
+    let data_there = if wrong!(AMoveMakesRoomAsMmapDoes) {
+        has.there
+    } else {
+        has.data_there
+    };
+    let left = |has: Pages, goes: Pages| Pages(has.0.saturating_sub(goes.0));
+    let is_data = is_data(part.rights, Kept::of(part));
+    is_within(left(has.addresses, has.there), more, most.addresses)
+        && (!is_data || is_within(left(has.data, data_there), more, most.data))
+}
 
 /// Whether a process may have all of a new program's memory, which nobody runs in yet.
 ///
@@ -326,8 +432,7 @@ pub(crate) fn fits<S: Sys>(
         return Ok(true);
     }
     space.change(at, me, |all, at| {
-        let nowhere = VaRange::up_to(UserVa::LOWEST, UserVa::LOWEST.get());
-        let has = Has::of(all, at, me, nowhere);
+        let has = Has::of(all, at, me, NOWHERE);
         let none = Pages(0);
         Ok(is_within(has.addresses, none, most.addresses) && is_within(has.data, none, most.data))
     })
@@ -466,15 +571,156 @@ arguments! {
         offset: MapOffset | EINVAL,
     }
 }
-/// mmap(2), for memory of the program's own. Files and shared memory come in slice 3.
+/// What the program wants to map: the file that it has named, if it has. Its object is made before anything is held, because that
+/// takes memory. Whether it can be had comes late, so the mistake waits in here.
+struct Wanted<S: Sys> {
+    file: Ref<OpenFile<S>>,
+    /// `None` for what has no pages that could be mapped.
+    object: Option<Result<Ref<MemObject<S>>, FileEnd>>,
+}
+impl<S: Sys> Wanted<S> {
+    /// EBADF if nothing is open there, or only a place.
+    fn at(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Wanted<S>, Errno> {
+        let file = me.process.files.open.get(&mut cx.at, fd)?;
+        let object = match file.what() {
+            What::File(node, _) => Some(node.object(&mut cx.at)),
+            What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF),
+            What::Null
+            | What::Stream(_)
+            | What::Reading(_)
+            | What::Writing(_)
+            | What::Folder(..)
+            | What::Place(_) => None,
+        };
+        Ok(Wanted { file, object })
+    }
+    /// EOVERFLOW if it can't be so long.
+    fn reaches(&self, offset: MapOffset, pages: Pages) -> Result<(), Errno> {
+        let there = match self.object {
+            Some(_) => offset.has_room_in_a_file(pages),
+            None => offset.has_room(pages),
+        };
+        there.then_some(()).ok_or(Errno::EOVERFLOW)
+    }
+    /// The object, and what anybody may do with it in a mapping of this kind.
+    ///
+    /// Linux's order *(asked on 6.12)*: `MAP_DROPPABLE`, or no kind (EINVAL), somebody who wants to write to a file that isn't
+    /// open for that (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
+    fn source<C: Cpu>(
+        self,
+        (flags, kind): (MapFlags<C>, MapKind),
+        rights: Option<Rights>,
+        first: PageNr,
+    ) -> Result<Source<S>, Denied> {
+        if flags.is_special_for_a_file() {
+            return Err(Early::Unwritten.into());
+        }
+        let access = self.file.access();
+        let writes = rights.is_some_and(|rights| rights.write);
+        let most = match kind {
+            // Whoever writes gets a page of its own, and the file stays.
+            MapKind::Private => ALL,
+            MapKind::Shared if writes && !access.writes() && !wrong!(AReaderMapsToWrite) => {
+                return Err(Errno::EACCES.into());
+            }
+            MapKind::Shared => Rights {
+                write: access.writes(),
+                execute: true,
+            },
+            MapKind::Droppable => return Err(Errno::EINVAL.into()),
+        };
+        if !access.reads() && !wrong!(AWriterMapsAFile) {
+            return Err(Errno::EACCES.into());
+        }
+        let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
+        if kind == MapKind::Shared && most.write {
+            // No file of an image is open for writing. Slice 6 has others.
+            return Err(Early::Unwritten.into());
+        }
+        Ok(Source {
+            object,
+            first,
+            most,
+        })
+    }
+}
+/// Memory that programs share: whoever is forked after this, and whoever forked them.
 ///
-/// Linux's order *(records of `maps` and `orders`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
-/// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
-/// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
-/// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
-/// code that can be written in a process that gets no new code (EACCES), and last whether the process may have so much, and whether there is memory. For large pages it makes room between these two, and
-/// looks only then whether the offset is one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails, unless a
-/// limit has stopped it.
+/// There has to be enough for all of it at once, whatever its rights are, and what it takes the place of doesn't count *(asked
+/// on Linux 6.12)*. If there isn't, that is gone all the same. Later nobody asks again, neither a fork nor `mprotect`, because it never
+/// becomes more.
+fn shared<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    promise: Promise,
+) -> Result<Source<S>, Early> {
+    let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
+    let made = enough.then(|| MemObject::zeros(at, range.pages));
+    let Some(Ok(object)) = made else {
+        if !wrong!(SharedMemoryTakesNothingAway) {
+            all.unmap(at, me, range).map_err(refused)?
+        }
+        return Err(Errno::ENOMEM.into());
+    };
+    Ok(Source {
+        object,
+        first: PageNr(0),
+        most: ALL,
+    })
+}
+/// The pool of large pages is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping all the
+/// same, and each touch is a SIGBUS. It never asks for memory, so nobody looks whether there is enough for shared ones.
+fn no_large_pages<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    (offset, its_pages): (MapOffset, Pages),
+    (kind, promise): (MapKind, Promise),
+) -> Early {
+    if kind == MapKind::Shared
+        && wrong!(LargePagesArePromised)
+        && let Err(why) = shared(all, at, me, range, promise)
+    {
+        return why;
+    }
+    let is_theirs = offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
+    if is_theirs && promise == Promise::Waived {
+        return Early::Unwritten;
+    }
+    let gone = !wrong!(LargePagesTakeNothingAway);
+    if gone && let Err(why) = all.unmap(at, me, range) {
+        return refused(why);
+    }
+    match is_theirs {
+        true => Errno::ENOMEM.into(),
+        false => Errno::EINVAL.into(),
+    }
+}
+/// Why it can't be mapped.
+enum Denied {
+    Early(Early),
+    File(FileEnd),
+}
+impl<E: Into<Early>> From<E> for Denied {
+    fn from(why: E) -> Denied {
+        Denied::Early(why.into())
+    }
+}
+/// mmap(2), for memory of the program's own, for memory that it shares with its children, and for the files of an image. A shared
+/// mapping of a file that somebody writes comes in slice 6.
+///
+/// Linux's order *(records of `maps`, `orders` and `mmap`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
+/// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
+/// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
+/// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file that can't
+/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), code that
+/// can be written in a process that gets no new code (EACCES), whether the process may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it makes room between these
+/// two, and looks only then whether the offset of a large page is one of theirs (EINVAL). So what was at a fixed place is gone,
+/// although the call fails, unless a limit has stopped it *(record of `mmap-limits`)*. Shared memory takes any offset, and no notice
+/// of it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -483,10 +729,15 @@ pub(crate) fn mmap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let MapOffset(offset) = args.offset.read()?;
+    let offset = args.offset.read()?;
     let flags = args.flags.read();
-    if !flags.is_anonymous() {
-        me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = if flags.is_anonymous() {
+        None
+    } else {
+        Some(Wanted::at(cx, me, args.fd.read()?)?)
+    };
+    if file.is_some() && flags.page_size() != PageSize::Ordinary {
+        return Err(Errno::EINVAL.into());
     }
     let (its_pages, len) = match flags.page_size() {
         PageSize::Ordinary => (Pages(1), args.len.read()),
@@ -511,74 +762,100 @@ where
     let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
-    cx.space.change(&mut cx.at, who, |all, at| {
-        let range = match wanted {
-            Some(range) if place == MapPlace::Fixed => range,
-            Some(range) if all.first_in(at, who, range).is_none() => range,
-            Some(range) if place == MapPlace::FixedIfFree => {
-                if !wrong!(IfFreeGoesOver) {
-                    return Err(Errno::EEXIST.into());
-                }
-                range
-            }
-            Some(_) | None => all.gap(at, who, pages).ok_or(Errno::ENOMEM)?,
-        };
+    let done = cx.space.change(&mut cx.at, who, |all, at| {
+        let range = goes_to(all, at, who, wanted, (place, pages))?;
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
+        if let Some(file) = &file {
+            file.reaches(offset, pages)?
+        }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
+        let is_private = kind == MapKind::Private;
+        let has_a_file = file.is_some();
+        let source = match file {
+            Some(file) => Some(file.source((flags, kind), rights, PageNr(offset.0.0 as u64))?),
+            None => None,
+        };
+        // Linux looks at what a file has against it first *(asked on 6.12)*.
         if no_new_code && !is_old_code(rights, None) {
             return Err(Errno::EACCES.into());
         }
-        match kind {
-            MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
-            MapKind::Private | MapKind::Shared | MapKind::Droppable => {
-                return Err(Early::Unwritten);
-            }
+        if !has_a_file && (flags.is_special() || kind == MapKind::Droppable) {
+            return Err(Early::Unwritten.into());
         }
-        let kept = |promise: Promise| Kept {
-            is_shared: kind == MapKind::Shared,
-            ..promise.into()
-        };
-        let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
-        if !is_too_late && !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
-            return Err(Errno::ENOMEM.into());
-        }
-        if its_pages != Pages(1) {
-            // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
-            // all the same, and each touch is a SIGBUS.
-            let is_theirs =
-                offset.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
-            if is_theirs && flags.is_unreserved() {
-                return Err(Early::Unwritten);
-            }
-            if !wrong!(LargePagesTakeNothingAway) {
-                all.unmap(at, who, range).map_err(refused)?
-            }
-            return Err(if is_theirs {
-                Errno::ENOMEM
-            } else {
-                Errno::EINVAL
-            }
-            .into());
-        }
-        let mut promise = if flags.is_unreserved() {
+        let promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
             Promise::NotYet
         };
-        if rights.is_some_and(|rights| rights.write) {
-            let more = not_yet_promised(all, at, who, range);
-            promise = promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
-        }
-        let new = NewMapping {
-            rights,
-            mark: kept(promise).mark(),
-            what: Mapped::Private(None),
+        let kept = Kept {
+            over_a_file: is_private && source.is_some(),
+            is_shared: !is_private && !wrong!(NobodyKeepsThatItIsShared),
+            ..promise.into()
         };
-        all.map(at, who, range, new).map_err(refused)?;
+        let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
+        if !is_too_late && !may_map(all, at, who, most, range, rights, kept) {
+            if wrong!(ALimitMakesRoomFirst) {
+                all.unmap(at, who, range).map_err(refused)?
+            }
+            return Err(Errno::ENOMEM.into());
+        }
+        if its_pages != Pages(1) {
+            let why = no_large_pages(all, at, who, range, (offset, its_pages), (kind, promise));
+            return Err(why.into());
+        }
+        let what = match source {
+            source if is_private => Mapped::Private(source),
+            Some(source) => Mapped::Shared(source),
+            None => Mapped::Shared(shared(all, at, who, range, promise)?),
+        };
+        put(all, at, who, range, (rights, what), kept)?;
         Ok(range.start)
+    });
+    done.map_err(|why| match why {
+        Denied::Early(why) => why,
+        // It's a file, so it can't be of another kind.
+        Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })
+}
+/// Maps it there, if there is a promise for all that the program may write to.
+fn put<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    (rights, what): (Option<Rights>, Mapped<S>),
+    mut kept: Kept,
+) -> Result<(), Early> {
+    // Whoever shares a file never needs memory of its own, and shared memory has all that it needs.
+    if matches!(what, Mapped::Shared(_)) {
+        kept.promise = Promise::Waived
+    }
+    if rights.is_some_and(|rights| rights.write) {
+        let more = not_yet_promised(all, at, me, range);
+        kept.promise = kept.promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
+    }
+    let mark = kept.mark();
+    all.map(at, me, range, NewMapping { rights, mark, what })
+        .map_err(refused)
+}
+/// Where a new mapping goes. EEXIST if somebody has the place, and the program only wants it if it's free. ENOMEM if there is no gap
+/// for it.
+fn goes_to<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    wanted: Option<VaRange>,
+    (place, pages): (MapPlace, Pages),
+) -> Result<VaRange, Errno> {
+    match wanted {
+        Some(range) if place == MapPlace::Fixed => Ok(range),
+        Some(range) if all.first_in(at, me, range).is_none() => Ok(range),
+        Some(range) if place == MapPlace::FixedIfFree && wrong!(IfFreeGoesOver) => Ok(range),
+        Some(_) if place == MapPlace::FixedIfFree => Err(Errno::EEXIST),
+        Some(_) | None => all.gap(at, me, pages).ok_or(Errno::ENOMEM),
+    }
 }
 /// How much more there has to be for a new mapping here. What it takes the place of has been promised already *(asked on Linux
 /// 6.12)*. Nobody needs to know unless all of it is too much.
@@ -671,9 +948,9 @@ arguments! {
     }
 }
 /// mprotect(2). Linux's order: an address inside a page and rights that contradict each other (EINVAL), nothing to do (0), a
-/// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page. What can stop it is
-/// ENOMEM: a hole, the end of the user half, or more to write to than there is memory or than the process may have. Or it's EACCES,
-/// in a process that gets no new code. What came before that has its new rights.
+/// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page. What can stop it is a
+/// hole, the end of the user half, or more to write to than there is memory or than the process may have (ENOMEM). Or it's EACCES: a
+/// shared file that isn't open for writing, or a process that gets no new code. What came before that has its new rights.
 pub(crate) fn mprotect<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -717,8 +994,9 @@ where
         let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
         let says = |part: &Part| {
             // What is reserved is a hole to a program.
-            is_denied = no_new_code && !part.is_reserved && !is_old_code(rights, Some(part.rights));
-            if is_denied {
+            let is_new_code = no_new_code && !is_old_code(rights, Some(part.rights));
+            is_denied = part.most.is_some() && (is_new_code || !part.can_have(rights));
+            if is_denied && is_new_code {
                 return None;
             }
             let mut kept = Kept::of(part);
@@ -731,7 +1009,7 @@ where
             kept.promise = if rights.is_some_and(|rights| rights.write) {
                 kept.promise.opens::<S>(part.range.pages)?
             } else {
-                kept.promise.closes(part)
+                kept.closes(part)
             };
             Some(Allowed {
                 rights,
@@ -740,7 +1018,9 @@ where
         };
         match all.protect(at, who, range, says) {
             Err(MapError::Killed(why)) => return Err(why.into()),
-            Err(MapError::Refused) if is_denied && !wrong!(NewCodeIsAHole) => {
+            Err(MapError::Refused)
+                if is_denied && !wrong!(NewCodeIsAHole) && !wrong!(ADeniedRightIsAHole) =>
+            {
                 return Err(Errno::EACCES.into());
             }
             Err(MapError::NoMemory | MapError::Refused) => return Err(Errno::ENOMEM.into()),
@@ -771,7 +1051,236 @@ fn and_all_below<S: Sys>(
     let whole = must(all.find(at, me, its), "it was there just now");
     Ok(VaRange::up_to(whole.range.start, range.end()))
 }
+arguments! {
+    pub(crate) struct MremapArgs<C: Cpu> {
+        at: MarkedVa<C>,
+        old: Length,
+        new: Length,
+        flags: MoveFlags | EINVAL,
+        to: Option<UserVa>,
+    }
+}
+/// mremap(2), for a program's own memory: a mapping gets another length, or another place, or both. No page is copied.
+///
+/// Linux's order *(records of `moves` and `remaps`)*: the flags, an address inside a page, and a new length of 0 (EINVAL). Then that
+/// something is there at all (EFAULT). Then a new place that is no whole page of the user half, or that meets the old one, and an old
+/// length of 0 (EINVAL). A length that stays is right, however long it is, and what is cut off may have holes. All that moves or gets
+/// longer has to be in one mapping (EFAULT). Then come a new place that is too low (EPERM), and memory and room (ENOMEM).
+///
+/// Here nothing has changed after any of these. Linux has made room at the new place by then, and cut off what is too long
+/// (docs/linux.md).
+pub(crate) fn mremap<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: MremapArgs<CpuOf<S>>,
+) -> Result<UserVa, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let (flags, from) = (args.flags.read()?, args.at.read());
+    let (old, new) = (args.old.read().or_none(), args.new.read().or_none());
+    let is_other = matches!(flags, MoveFlags::LeavesZeros { .. }) && new != old;
+    if !from.is_whole_page() || new.is_none() || is_other {
+        return Err(Errno::EINVAL.into());
+    }
+    let start = from.start().ok_or(Errno::EFAULT)?;
+    let most = Most::for_the_caller(cx, me);
+    let me = &cx.me;
+    cx.space.change(&mut cx.at, me, |all, at| {
+        let page = VaRange {
+            start,
+            pages: Pages(1),
+        };
+        // What is kept free below a stack is nothing to a program.
+        let is_its = |part: &Part| part.shows != Shows::Nothing || wrong!(WhatIsKeptFreeMoves);
+        let first = all.first_in(at, me, page).filter(is_its);
+        let first = first.ok_or(Errno::EFAULT)?;
+        let stretch = from.stretch(old);
+        let place = match flags {
+            MoveFlags::Stays | MoveFlags::May => None,
+            MoveFlags::To | MoveFlags::LeavesZeros { .. } => {
+                Some(beside(stretch, args.to.read(), new).ok_or(Errno::EINVAL)?)
+            }
+        };
+        if old.is_none() {
+            return again(all, at, me, most, first, (place, new), flags);
+        }
+        if new == old && place.is_none() {
+            return Ok(start);
+        }
+        let Stretch::Whole(range) = stretch else {
+            let why = if new < old {
+                Errno::EINVAL
+            } else {
+                Errno::EFAULT
+            };
+            return Err(why.into());
+        };
+        let pages = new.pages();
+        let its = VaRange {
+            pages: pages.map_or(range.pages, |new| new.min(range.pages)),
+            ..range
+        };
+        let goes = match place {
+            Some(to) => elsewhere(all, at, me, most, its, to, flags)?,
+            None if new < old => start,
+            None => longer(all, at, me, most, its, pages.ok_or(Errno::ENOMEM), flags)?,
+        };
+        // Last, because it needs no memory any more: it's in no mapping with what goes.
+        let cut_off = UserVa::new(its.end()).map(|start| VaRange::up_to(start, range.end()));
+        let cut_off = cut_off.filter(|cut_off| cut_off.pages.0 > 0);
+        if let Some(cut_off) = cut_off.filter(|_| !wrong!(WhatIsCutOffStays)) {
+            all.unmap(at, me, cut_off).map_err(refused)?
+        }
+        Ok(goes)
+    })
+}
+/// An old length of 0: shared memory gets a second place, and stays at the first one. mremap(2) has that under its bugs, and says
+/// that programs use it. `first` is the first page. All pages of the new place count for the limits *(record: `remaps shared`)*.
+fn again<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    first: Part,
+    (place, new): (Option<VaRange>, Length),
+    flags: MoveFlags,
+) -> Result<UserVa, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let start = first.range.start;
+    let covers = |to: VaRange| to.start < start && start.get() < to.end();
+    if first.shows != Shows::Shared || place.is_some_and(covers) {
+        return Err(Errno::EINVAL.into());
+    }
+    // It begins where the first one does. Linux has emptied that by then (docs/linux.md).
+    if place.is_some_and(|to| to.start == start) {
+        return Err(Errno::EFAULT.into());
+    }
+    let pages = new.pages().ok_or(Errno::ENOMEM)?;
+    let goes = place.unwrap_or(NOWHERE);
+    if !may_have_more(all, at, me, most, &first, pages, goes) && !wrong!(ASecondPlaceHasNoLimit) {
+        return Err(Errno::ENOMEM.into());
+    }
+    let to = match place {
+        Some(to) => fixed::<CpuOf<S>>(Some(to.start), to.pages, Pages(1))?,
+        None if flags == MoveFlags::May => all.gap(at, me, pages).ok_or(Errno::ENOMEM)?,
+        None => return Err(Errno::ENOMEM.into()),
+    };
+    all.map_again(at, me, start, to).map_err(refused)?;
+    Ok(to.start)
+}
+/// The new place of what is in `old` now, or a hint at one. It may not even meet what is cut off.
+fn beside(old: Stretch, to: Option<UserVa>, new: Length) -> Option<VaRange> {
+    let (start, pages) = (to?, new.pages()?);
+    let to = Some(VaRange { start, pages }).filter(is_inside)?;
+    let (Stretch::Whole(mut old) | Stretch::CutOff(mut old)) = old else {
+        return None;
+    };
+    if wrong!(ANewPlaceMeetsWhatIsCutOff) {
+        old.pages = old.pages.min(pages)
+    }
+    let is_whole_page = start.get().is_multiple_of(PAGE as u64);
+    (is_whole_page && !to.meets(old)).then_some(to)
+}
+/// The part of a mapping that this is, if all of it is in one. Otherwise it's EFAULT.
+fn in_one<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+) -> Result<Part, Errno> {
+    let part = all.first_in(at, me, range);
+    let part = part.filter(|part| part.range == range);
+    part.ok_or(Errno::EFAULT)
+}
+/// More pages for the mapping that has `its`: behind them if it ends there and nothing else is in the way, or at a place where all
+/// of them fit.
+fn longer<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    its: VaRange,
+    new: Result<Pages, Errno>,
+    flags: MoveFlags,
+) -> Result<UserVa, Early> {
+    let part = in_one(all, at, me, its)?;
+    let new = new?;
+    let more = Pages(new.0.saturating_sub(its.pages.0));
+    if !may_have_more(all, at, me, most, &part, more, NOWHERE) {
+        return Err(Errno::ENOMEM.into());
+    }
+    Kept::of(&part)
+        .promise
+        .grows::<S>(more)
+        .ok_or(Errno::ENOMEM)?;
+    if let Some(start) = UserVa::new(its.end()) {
+        match all.extend(at, me, VaRange { start, pages: more }) {
+            Ok(()) => return Ok(its.start),
+            Err(MapError::Refused) => {}
+            Err(why) => return Err(refused(why)),
+        }
+    }
+    if flags != MoveFlags::May && !wrong!(AMappingMovesUnasked) {
+        return Err(Errno::ENOMEM.into());
+    }
+    let to = all.gap(at, me, new).ok_or(Errno::ENOMEM)?;
+    all.relocate(at, me, its, to, Leaves::Nothing)
+        .map_err(refused)?;
+    Ok(to.start)
+}
+/// `its` go to a place that the program has named. It's a hint, unless it's fixed.
+fn elsewhere<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    its: VaRange,
+    to: VaRange,
+    flags: MoveFlags,
+) -> Result<UserVa, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let part = in_one(all, at, me, its)?;
+    // Both places have memory from then on, so all of it is promised once more.
+    let (leaves, had) = match flags {
+        MoveFlags::LeavesZeros { .. } if wrong!(BothPlacesShareAPromise) => {
+            (Leaves::Zeros, its.pages)
+        }
+        MoveFlags::LeavesZeros { .. } => (Leaves::Zeros, Pages(0)),
+        MoveFlags::Stays | MoveFlags::May | MoveFlags::To => (Leaves::Nothing, its.pages),
+    };
+    let is_hint = flags == MoveFlags::LeavesZeros { is_fixed: false };
+    let more = Pages(to.pages.0.saturating_sub(had.0));
+    let goes = if is_hint { NOWHERE } else { to };
+    if !may_have_more(all, at, me, most, &part, more, goes) {
+        return Err(Errno::ENOMEM.into());
+    }
+    // Unlike mmap(2), it takes no hint that is too low.
+    let named = if is_hint && (to.start.get() == 0 || wrong!(ANewPlaceIsNoMatter)) {
+        None
+    } else {
+        Some(fixed::<CpuOf<S>>(Some(to.start), to.pages, Pages(1))?)
+    };
+    let named = named.filter(|to| !is_hint || all.first_in(at, me, *to).is_none());
+    let to = match named {
+        Some(to) => to,
+        None => all.gap(at, me, to.pages).ok_or(Errno::ENOMEM)?,
+    };
+    Kept::of(&part)
+        .promise
+        .grows::<S>(more)
+        .ok_or(Errno::ENOMEM)?;
+    all.relocate(at, me, its, to, leaves).map_err(refused)?;
+    Ok(to.start)
+}
 
+pub(crate) mod advice;
+#[cfg(test)]
+mod tests;
 #[cfg(test)]
 mod what_is_data {
     use super::{Kept, Promise, is_data};
@@ -788,12 +1297,21 @@ mod what_is_data {
             })
         };
         for promise in [Promise::NotYet, Promise::Given, Promise::Waived] {
-            for (grows_down, is_shared) in [(false, false), (true, false), (false, true)] {
-                let kept = Kept {
+            for (over_a_file, grows_down, is_shared) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let mut kept = Kept {
                     promise,
+                    over_a_file,
                     grows_down,
                     is_shared,
+                    stays_here: true,
                 };
+                assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
+                kept.stays_here = false;
                 assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
                 let counts = !grows_down && !is_shared;
                 assert_eq!(is_data(may(true), kept), counts, "whether this is data");

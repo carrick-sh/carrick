@@ -13,6 +13,9 @@ pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
 /// After a fork both spaces have the same list, and each holds a count on it. **While more than one has it, nobody changes it.**
 /// Whoever wants to gets a list of its own first ([`names`](List::names)). A page belongs to the lists that name it, and not to
 /// the spaces. So others have a page too if they have its list, or if more than one list names it (PAGE).
+///
+/// The pages of shared memory are in there like all others, and are counted like them. An object has lists of the same kind for
+/// its own, and never shares them.
 pub(crate) struct List<S: Sys> {
     frame: Frame,
     from: PhantomData<fn() -> S>,
@@ -51,8 +54,8 @@ impl<S: Sys> List<S> {
         // SAFETY: as above, and nobody else has a count on it. So nobody gets one either, but from this one.
         Some(unsafe { S::A::window(self.frame).cast().as_mut() })
     }
-    /// The same list for one more space. From now on nobody may write to any of its pages, so every CPU has to forget that it
-    /// could before the other space is used (PAGE).
+    /// The same list for one more space. From now on nobody may write to any of its pages but those that are everybody's, so
+    /// every CPU has to forget that it could before the other space is used (PAGE).
     pub(crate) fn share(&self) -> List<S> {
         S::memory().frames.share(self.frame);
         List {
@@ -118,7 +121,9 @@ fn dawdle<S: Sys>(list: &List<S>) {
     (0..2_000).for_each(|_| hint::spin_loop())
 }
 
-/// Whether other spaces have a page too. Nobody can ask for a page alone, because **the list comes first**.
+/// Whether a write to a page would reach another space that mustn't see it. For shared memory that's never so, whoever has it.
+///
+/// Nobody can ask for a page alone, because **the list comes first**.
 ///
 /// A parent and its child have one list, and each page in it has one count. If the child asked for the page first, that count
 /// would say 1. Then the parent could make a list of its own, and let go of the old one. The child would find that it has the
@@ -131,6 +136,10 @@ pub(crate) struct Others<'a, S: Sys> {
 impl<S: Sys> Others<'_, S> {
     /// `page` is in that list.
     pub(crate) fn have(&self, page: &PageSlot<S>) -> bool {
+        // Before the list: parent and child have one list also for their shared memory.
+        if page.is_everybodys() && !wrong!(AForkTakesSharedMemoryApart) {
+            return false;
+        }
         if wrong!(ThePageIsAskedFirst) {
             let page = page.is_shared();
             dawdle(self.list);
@@ -141,10 +150,14 @@ impl<S: Sys> Others<'_, S> {
     }
 }
 
+/// Which [`PageRef`] a [`PageSlot`] has, in its lowest two bits.
+const RAM: u64 = 0;
+const IMAGE: u64 = 1;
+const EVERYBODYS: u64 = 2;
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
-    /// 0, or twice the frame's number, plus 1 for an image's. Frame 0 is never free memory.
+    /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
     word: u64,
     from: PhantomData<fn() -> S>,
 }
@@ -157,10 +170,13 @@ impl<S: Sys> PageSlot<S> {
     }
     pub(crate) fn new(page: PageRef<S>) -> PageSlot<S> {
         const { laid_out(size_of::<PageSlot<S>>() == 8) };
-        let word = match page {
-            PageRef::Ram(page) => page.into_frame().0 << 1,
-            PageRef::Image(frame) => frame.0 << 1 | 1,
+        let (frame, kind) = match page {
+            PageRef::Ram(page) => (page.into_frame(), RAM),
+            PageRef::Everybodys(page) if wrong!(ASharedPageIsCopied) => (page.into_frame(), RAM),
+            PageRef::Everybodys(page) => (page.into_frame(), EVERYBODYS),
+            PageRef::Image(frame) => (frame, IMAGE),
         };
+        let word = frame.0 << 2 | kind;
         check(word != 0, "frame 0 isn't free memory");
         PageSlot {
             word,
@@ -168,19 +184,46 @@ impl<S: Sys> PageSlot<S> {
         }
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
-        (self.word != 0).then_some(Frame(self.word >> 1))
+        (self.word != 0).then_some(Frame(self.word >> 2))
     }
     /// Its frame of RAM, which is counted.
-    fn counted(&self) -> Option<Frame> {
-        self.frame().filter(|_| self.word & 1 == 0)
+    pub(crate) fn counted(&self) -> Option<Frame> {
+        self.frame()
+            .filter(|_| self.word & 3 != IMAGE || wrong!(AnImagePageIsCounted))
     }
-    /// Does more than one list name it? An image's page is everybody's. Only [`Others`] asks, after the list.
+    /// It's shared memory: whoever has it may write there, and nobody ever copies it. So it doesn't matter who else has it, and
+    /// a fork takes no right to it away.
+    pub(crate) fn is_everybodys(&self) -> bool {
+        self.word & 3 == EVERYBODYS
+    }
+    /// Does more than one list name it? An image's page counts as such, because nobody may ever write to it. Only
+    /// [`Others`] asks, after the list, and not for a page that is everybody's.
     fn is_shared(&self) -> bool {
         let shared = |frame| S::memory().frames.is_shared(frame);
-        self.word != 0 && self.counted().is_none_or(shared) && !wrong!(NobodyCounts)
+        let is_images = self.counted().is_none() && !wrong!(AnImagePageIsWritable);
+        self.word != 0 && (is_images || self.counted().is_some_and(shared)) && !wrong!(NobodyCounts)
     }
-    /// The same page for one more list. From now on nobody may write there. So every CPU has already forgotten that it could
-    /// (PAGE): it did when this list was shared.
+    /// A page that is everybody's, for one more. `None` if there is none yet.
+    pub(crate) fn for_one_more(&self) -> Option<Counted<S>> {
+        let frame = self.frame()?;
+        if !wrong!(ASecondHolderIsntCounted) {
+            S::memory().frames.share(frame)
+        }
+        // SAFETY: it was counted for this one just now.
+        Some(unsafe { Counted::from_frame(frame) })
+    }
+    /// This place of an object has the page from now on, and so has whoever gets the answer.
+    pub(crate) fn begins_with(&mut self, page: Counted<S>) -> PageRef<S> {
+        let is_new = self.word == 0 || wrong!(TheSecondBringsItsOwn);
+        check(is_new, "PAGE: an object has two pages for one place");
+        if wrong!(AnObjectKeepsItsPages) {
+            S::memory().frames.share(page.frame())
+        }
+        *self = PageSlot::new(PageRef::Everybodys(page));
+        PageRef::Everybodys(must(self.for_one_more(), "it's there now"))
+    }
+    /// The same page for one more list. If it isn't everybody's, nobody may write there from now on. So every CPU has already
+    /// forgotten that it could (PAGE): it did when this list was shared.
     pub(crate) fn share(&self) -> PageSlot<S> {
         if let Some(frame) = self.counted()
             && !wrong!(ACopiedListCountsNothing)
@@ -208,7 +251,7 @@ pub(crate) struct Turn<'a, S: Sys> {
     pub(crate) range: VaRange,
     pub(crate) slots: &'a [PageSlot<S>],
     pub(crate) others: Others<'a, S>,
-    /// Some entry of this space may allow a write in this block.
+    /// Some entry of this space may allow a write in this block, to a page that isn't everybody's.
     pub(crate) is_open: &'a mut bool,
 }
 impl<S: Sys> Turn<'_, S> {
@@ -220,8 +263,9 @@ impl<S: Sys> Turn<'_, S> {
             ..mapping
         }
     }
-    /// An entry with these rights is written.
-    pub(crate) fn notes(&mut self, rights: Rights) {
-        *self.is_open |= rights.write && !wrong!(AnOpenEntryIsForgotten)
+    /// An entry with these rights is written for this page of it.
+    pub(crate) fn notes(&mut self, page: &PageSlot<S>, rights: Rights) {
+        let is_a_forks = !page.is_everybodys() || wrong!(SharedMemoryOpensItsBlock);
+        *self.is_open |= rights.write && is_a_forks && !wrong!(AnOpenEntryIsForgotten)
     }
 }

@@ -51,6 +51,10 @@ carrick_wire::mistakes! {
     AFlagStaysSet => ["carrick-linux-abi a_flag_is_set_or_not" says "without"];
     /// `O_CLOEXEC` gets lost, and nobody hears of it.
     HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "got lost"];
+    /// `O_NOFOLLOW` changes nothing.
+    NoFollowFollows => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "to_file, set 0b00010000"];
+    /// With `O_CREAT` and `O_EXCL`, a link that leads nowhere is followed, and a new file is where it points to.
+    ALinkToNothingIsNew => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "to_nothing, set 0b00000011"];
     /// `pipe2` makes a pipe although it doesn't know what it was asked for.
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
@@ -165,6 +169,10 @@ carrick_wire::mistakes! {
         "carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// A file is mapped from another place than the program has said.
     AnyOffsetWillDo => ["carrick-linux-abi an_offset_is_a_whole_page" says "offset 0x1"];
+    /// A mapping of a file may begin so far behind its start that no file reaches there.
+    AFileHasRoomForAnything => ["carrick-linux-abi a_file_ends_before_its_last_place" says "Pages(2) from MapOffset(Pages(2251799813685246))"];
+    /// A program asks for flags to be looked at with `MAP_SHARED_VALIDATE`, and nobody does.
+    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
@@ -173,6 +181,12 @@ carrick_wire::mistakes! {
     ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
+    /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
+    APlaceIsLeaveToMove => ["carrick-linux-abi what_the_flags_of_mremap_say" says "0x2"];
+    /// `madvise` looks at all of its advice. Linux looks at the low half.
+    AdviceHasTwoHalves => ["carrick-linux-abi what_the_advice_of_madvise_says" says "advice 0x100000000"];
+    /// Advice that Linux doesn't know is as good as any that does nothing.
+    AnyAdviceWillDo => ["carrick-linux-abi what_the_advice_of_madvise_says" says "advice 0x5"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.

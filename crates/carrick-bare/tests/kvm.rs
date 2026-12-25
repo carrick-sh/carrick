@@ -32,7 +32,11 @@ fn guest() -> TestKernel {
             path.display()
         )
     });
-    TestKernel { file, tests: TESTS }
+    TestKernel {
+        file,
+        tests: TESTS,
+        image: None,
+    }
 }
 
 fn opts() -> KvmOptions {

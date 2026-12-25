@@ -224,9 +224,8 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
         Promise::Waived
     };
     let kept = Kept {
-        promise,
         grows_down: true,
-        is_shared: false,
+        ..Kept::from(promise)
     };
     map(space, by, range, kept)?;
     if !wrong!(NoGuardBelow) {

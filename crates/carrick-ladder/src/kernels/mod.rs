@@ -2,12 +2,13 @@
 //! beside this one.
 use carrick_bare::{CountRule, TestRule, TestSpec};
 
-mod code;
+pub mod code;
 mod exec;
 mod family;
 mod idle_check;
 mod load;
 mod memory;
+mod moves;
 mod programs;
 mod shared;
 mod space;
@@ -24,12 +25,13 @@ const OF_ROWS: &[&[TestSpec]] = &[
     times::ROWS,
     exec::ROWS,
 ];
-/// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,code,load}.rs`.
+/// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,moves,code,load}.rs`.
 pub const MEMORY: &[TestSpec] = &joined::<{ all_of(OF_MEMORY) }>(OF_MEMORY);
 const OF_MEMORY: &[&[TestSpec]] = &[
     memory::ROWS,
     space::ROWS,
     shared::ROWS,
+    moves::ROWS,
     code::ROWS,
     load::ROWS,
 ];

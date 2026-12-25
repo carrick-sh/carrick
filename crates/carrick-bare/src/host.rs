@@ -2,8 +2,8 @@
 use crate::{CountRule, Shared, TRAP_STACK, TestRule, TestSpec};
 use carrick_arch::StackUse;
 use carrick_machine::{
-    Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
-    Start, Stop, VmConfig, crashes, run_cpu, said,
+    Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, ImageFile, KernelFile, Loaded, Next,
+    Roster, Start, Stop, VmConfig, crashes, run_cpu, said,
 };
 use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
@@ -76,6 +76,9 @@ const JOIN_WAIT: HangLimit = HangLimit::secs(10);
 pub struct TestKernel {
     pub file: Vec<u8>,
     pub tests: &'static [TestSpec],
+    /// An image in each of its machines, of whole blocks. It's the only one, so it begins where the boot record says that images
+    /// begin. Nothing else tells the guest of it.
+    pub image: Option<File>,
 }
 /// Its place in the list is what the guest gets.
 fn find<'a>(tests: &'a [TestSpec], test: &str) -> (u32, &'a TestSpec) {
@@ -629,11 +632,17 @@ fn run_inner<B: Backend>(
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
     let (number, spec) = find(kernel.tests, test);
+    let image = kernel.image.as_ref();
     let kernel = KernelFile::parse(&kernel.file, B::MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
     let rings = Arc::new(Rings(AtomicU64::new(0)));
     let (vm, facts) =
         B::create(&VmConfig { cpus, ram: RAM }, own, rings.clone()).expect("a machine");
+    if let Some(file) = image {
+        let image = ImageFile::open(file).expect("a file of whole blocks");
+        let at = vm.map_image(image).expect("room for one image");
+        assert_eq!(at, facts.images_base, "the guest looks there");
+    }
     let vm = Arc::new(vm);
     let ram = vm.ram();
 
@@ -1125,7 +1134,11 @@ mod tests {
             bytes_of(&note),
         ]
         .concat();
-        TestKernel { file, tests: TESTS }
+        TestKernel {
+            file,
+            tests: TESTS,
+            image: None,
+        }
     }
 
     fn wait_for(what: &AtomicBool) {

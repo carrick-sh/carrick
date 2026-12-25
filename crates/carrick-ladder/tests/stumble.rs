@@ -450,11 +450,23 @@ fn without_memory(call: Call) -> &'static [Came] {
         Call::Dup | Call::Dup2 | Call::Dup3 | Call::Fcntl | Call::Pipe | Call::Pipe2 => {
             &[Came::Refused, Came::Nothing]
         }
+        // ENOMEM is in their manuals: open(2), chdir(2), getcwd(3), readlink(2). They want a place for the path first, and for
+        // each link. `open` then wants one for its number and for the file.
+        Call::Open
+        | Call::Openat
+        | Call::Chdir
+        | Call::Getcwd
+        | Call::Readlink
+        | Call::Readlinkat => &[Came::Refused, Came::Nothing],
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
         // mmap(2), munmap(2) and mprotect(2) have it, for a mapping more than there may be.
         Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
+        // mremap(2) too. Once all is ready for a move, only page tables can be missing, and those come with the next touch.
+        Call::Mremap => &[Came::Refused, Came::Nothing],
+        // madvise(2) calls it EAGAIN.
+        Call::Madvise => &[Came::Refused],
         // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
         Call::Brk => &[Came::Part],
         // These want none, or aren't written yet.
@@ -473,6 +485,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::SchedYield
         | Call::Read
         | Call::Readv
+        | Call::Pread64
+        | Call::Lseek
         | Call::Close
         | Call::CloseRange
         | Call::Fstat
@@ -503,8 +517,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Getdents64
         | Call::Fadvise64
         | Call::Ioctl
-        | Call::Mremap
-        | Call::Madvise
         | Call::Getuid
         | Call::Geteuid
         | Call::Getgid
@@ -529,7 +541,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 62] = [
+const AFTER: [(&str, &[End]); 64] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -553,6 +565,9 @@ const AFTER: [(&str, &[End]); 62] = [
     // They also write to what `brk` should have given them.
     ("mappings", &[exits(0), exits(1), faults(11)]),
     ("mappings-child", &[exits(0), exits(1), faults(11)]),
+    ("moves", &[exits(0), exits(1)]),
+    ("remaps", &[exits(0), exits(1), faults(11)]),
+    ("remaps-limits", &[exits(0), exits(1)]),
     ("brkheapgrow", &[exits(0), exits(1), faults(11)]),
     // They have a code of their own for `mmap` and `munmap`.
     ("mmapanonreuse", &[exits(0), exits(43), ABORTS]),

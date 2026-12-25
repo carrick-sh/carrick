@@ -1,0 +1,232 @@
+//! Reading a file of an image, and where in it: read(2) and readv(2) of a file, pread(2) and lseek(2).
+//!
+//! The next read of an open file begins where the last one ended, also if that was a child's. A reader takes its stretch of the
+//! file in one short hold and moves that place behind it, before it copies anything. So two of them never get the same
+//! bytes, nobody waits for a long copy, and each gets as much as it would alone.
+use crate::{
+    ReadOrWriteBuffer,
+    args::not_copied,
+    arguments,
+    descriptors::{Next, What},
+    linux::{Early, LinuxThread},
+    paths,
+    write::{behind, split},
+};
+use carrick_files::{Attr, Node, ReadEnd};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{ByteCount, Errno, Fd, Offset, Position, Whence};
+use carrick_mem::{Sys, Transfer, UserRange};
+use carrick_sync::{Locked, ObjectL, Until};
+use carrick_wire::wrong;
+use core::iter;
+
+/// So much is copied before others get a turn, and a kill is heard.
+const IN_ONE_STRETCH: usize = 1 << 20;
+
+/// A part of a file.
+#[derive(Clone, Copy)]
+struct Stretch {
+    from: Position,
+    /// Bare: a count of bytes, and no more than the file has.
+    len: usize,
+}
+impl Stretch {
+    /// What there is from `from` on, and at most `len` bytes. Nothing behind the end. EINVAL if a file can't be so long
+    /// that the program gets all that it has `asked` for.
+    ///
+    /// Bare: counts of bytes.
+    fn of(file: &Attr, from: Position, asked: usize, len: usize) -> Result<Stretch, Errno> {
+        from.behind(asked as u64).ok_or(Errno::EINVAL)?;
+        let rest = usize::try_from(file.size.saturating_sub(from.get()));
+        let len = rest.unwrap_or(usize::MAX).min(len);
+        Ok(Stretch { from, len })
+    }
+    /// The place behind so many of its bytes.
+    ///
+    /// Bare: a count of bytes.
+    fn after(self, done: usize) -> Position {
+        // It's in the file, and `of` has looked how far that can go.
+        self.from.behind(done as u64).unwrap_or(self.from)
+    }
+}
+fn attr<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<Attr, Early> {
+    let attr = file.attr(&mut cx.at, &cx.me, Until::default());
+    attr.map_err(|why| paths::early(cx, me, why, Errno::EINVAL))
+}
+
+/// Goes on where the last read has ended.
+///
+/// If it can't copy its whole stretch, the next one begins where it stopped. But if somebody has read or gone elsewhere in
+/// the meantime, their place stays, and nobody gets the rest.
+///
+/// Bare: counts of bytes, as [`Stretch::of`] takes them.
+pub(crate) fn on<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Node<S>,
+    next: &Locked<Next, ObjectL, S>,
+    asked: usize,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    let attr = attr(cx, me, file)?;
+    let stretch = next.with(&mut cx.at, |next, _| {
+        let stretch = Stretch::of(&attr, next.0, asked, len)?;
+        let claimed = !wrong!(AReaderCopiesFirst);
+        if claimed && !wrong!(ReadersHaveTheirOwnPosition) {
+            next.0 = stretch.after(stretch.len)
+        }
+        Ok::<_, Errno>(stretch)
+    })?;
+    let (done, end) = copy(cx, me, file, stretch, buffers);
+    if wrong!(AReaderCopiesFirst) {
+        next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
+    }
+    if done < stretch.len && !wrong!(AHoleIsPassedOver) {
+        next.with(&mut cx.at, |next, _| {
+            if next.0 == stretch.after(stretch.len) || wrong!(ThePositionGoesBackAnyway) {
+                next.0 = stretch.after(done)
+            }
+        })
+    }
+    so_far(done, end)
+}
+/// What was copied before the program's memory had a hole counts. If its thread has to end, nobody hears of it.
+///
+/// Bare: a count of bytes.
+fn so_far(done: usize, end: Result<(), Early>) -> Result<ByteCount, Early> {
+    let all = ByteCount::capped(done);
+    match end {
+        Err(Early::Refused(_)) if done > 0 => Ok(all),
+        Ok(()) | Err(_) => end.map(|()| all),
+    }
+}
+/// How many bytes went to the program, and why there weren't more.
+///
+/// Nothing is held meanwhile, so it can breathe. A handler for a signal doesn't end it: signal(7) has files among what is
+/// never interrupted.
+///
+/// Bare: a count of bytes.
+fn copy<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Node<S>,
+    stretch: Stretch,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> (usize, Result<(), Early>) {
+    let mut done = 0;
+    while done < stretch.len {
+        if done > 0 && !wrong!(ALongReadNeverBreathes) && cx.breathe().is_err() {
+            return (done, Err(Early::Dying));
+        }
+        let some = stretch.len.saturating_sub(done).min(IN_ONE_STRETCH);
+        let from = stretch.after(done).get();
+        let mut to = Transfer::of_pieces(&cx.space, behind(buffers.clone(), done), some);
+        let end = file.read(&mut cx.at, &cx.me, from, &mut to, Until::default());
+        done = done.saturating_add(some.saturating_sub(to.left()));
+        match end {
+            Ok(all) if all == some => {}
+            // The file has become shorter. An image doesn't.
+            Ok(_) => break,
+            Err(ReadEnd::Memory(why)) => return (done, Err(not_copied(cx, why).into())),
+            Err(ReadEnd::File(why)) => {
+                return (done, Err(paths::early(cx, me, why, Errno::EISDIR)));
+            }
+        }
+    }
+    (done, Ok(()))
+}
+
+arguments! {
+    pub(crate) struct Pread64Args {
+        fd: Fd | EBADF,
+        to(at, len): ReadOrWriteBuffer,
+        from: Offset,
+    }
+}
+/// pread(2). It neither asks nor changes where the next `read` begins.
+///
+/// Linux's order: a place below 0 (EINVAL), the descriptor (EBADF), whether it has places at all (ESPIPE), whether it's open
+/// for reading (EBADF), and then as in `read`.
+pub(crate) fn pread64<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Pread64Args,
+) -> Result<ByteCount, Early> {
+    let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
+    let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    if let What::Stream(_) | What::Reading(_) | What::Writing(_) = open.what() {
+        return Err(Errno::ESPIPE.into());
+    }
+    if !open.access().reads() {
+        return Err(Errno::EBADF.into());
+    }
+    let whole = args.to.read()?;
+    from.behind(whole.len() as u64).ok_or(Errno::EINVAL)?;
+    let (file, next) = match open.what() {
+        What::File(file, next) => (file, next),
+        What::Null => return Ok(ByteCount::capped(0)),
+        What::Folder(..) => return Err(Errno::EISDIR.into()),
+        // Not one of them gets here.
+        What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+            return Err(Early::Unwritten);
+        }
+    };
+    let (all, _) = split(whole, ByteCount::MAX);
+    let attr = attr(cx, me, file)?;
+    let stretch = Stretch::of(&attr, from, whole.len(), all.len())?;
+    let (done, end) = copy(cx, me, file, stretch, iter::once(all));
+    if wrong!(PreadMovesThePosition) {
+        next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
+    }
+    so_far(done, end)
+}
+
+arguments! {
+    pub(crate) struct LseekArgs {
+        fd: Fd | EBADF,
+        by: Offset,
+        whence: Whence | EINVAL,
+    }
+}
+/// lseek(2). Linux's order: the descriptor (EBADF), what it counts from (EINVAL), and then whether there are any places (ESPIPE).
+///
+/// A file has no holes here, so all of it is data, and the only hole is behind its end. Of a folder nobody knows an end.
+pub(crate) fn lseek<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: LseekArgs,
+) -> Result<Position, Early> {
+    let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    if let What::Place(_) = open.what() {
+        return Err(Errno::EBADF.into());
+    }
+    let (whence, by) = (args.whence.read()?, args.by.read());
+    let (next, size) = match open.what() {
+        What::Null => return Ok(Position::START),
+        What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+            return Err(Errno::ESPIPE.into());
+        }
+        What::File(file, next) => (next, Position::new(attr(cx, me, file)?.size)),
+        What::Folder(_, next) => (next, None),
+    };
+    let end = || size.ok_or(Errno::EINVAL);
+    let to = next.with(&mut cx.at, |next, _| {
+        let to = match whence {
+            Whence::Start => by.as_a_place(),
+            Whence::Here => next.0.moved(by),
+            Whence::End => end()?.moved(by),
+            Whence::Data | Whence::Hole => {
+                let (end, from) = (end()?, by.as_a_place());
+                let from = from.filter(|from| *from < end).ok_or(Errno::ENXIO)?;
+                Some(if whence == Whence::Data { from } else { end })
+            }
+        };
+        next.0 = to.ok_or(Errno::EINVAL)?;
+        Ok::<_, Errno>(next.0)
+    })?;
+    Ok(to)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

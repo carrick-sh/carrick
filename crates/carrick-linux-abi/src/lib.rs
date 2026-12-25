@@ -34,6 +34,7 @@ mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod open;
 mod owner;
 mod payload;
 mod pid;
@@ -57,9 +58,10 @@ pub use fd::{
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
-    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
-    Stretch,
+    Advice, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, MoveFlags,
+    NewRights, PageSize, Stretch,
 };
+pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{File, First, Payload, Told};
 pub use pid::{

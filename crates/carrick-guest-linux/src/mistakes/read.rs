@@ -1,0 +1,18 @@
+//! What can go wrong in `read.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// Two processes that share an open file read the same bytes.
+    ReadersHaveTheirOwnPosition => ["carrick-guest-linux read::tests::the_child_reads_on" says "the child goes on"];
+    /// The same, if one comes while the other one still copies.
+    AReaderCopiesFirst => ["carrick-guest-linux read::tests::two_processes_share_a_position"
+        says "each byte is read once"];
+    /// What didn't fit in the program's memory is gone: its next read begins behind that.
+    AHoleIsPassedOver => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back" says "goes on at the hole"];
+    /// A reader that finds a hole undoes what somebody else has asked for since.
+    ThePositionGoesBackAnyway => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back"
+        says "somebody else has moved it"];
+    /// However long a read is, all of it is copied before anybody else gets a turn or a kill is heard.
+    ALongReadNeverBreathes => ["carrick-guest-linux read::tests::a_long_read_is_killed" says "it goes on and on"];
+    /// `pread` changes where the next `read` begins.
+    PreadMovesThePosition => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes"
+        says "pread leaves it"];
+}

@@ -6,10 +6,11 @@ use crate::{
     pipe::{PipeId, Reading, Writing},
     signal,
 };
+use carrick_files::Node;
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
-    Limit, Links, Mode, PollEvent, PollEvents, Uid,
+    Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
 use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
@@ -23,6 +24,8 @@ pub(crate) struct OpenFile<S: Sys> {
     /// What it was opened for. That never changes.
     access: Access,
     flags: Locked<FileFlags, ObjectL, S>,
+    /// What else it was opened with. That never changes either.
+    kept: Kept,
 }
 pub(crate) enum What<S: Sys> {
     /// null(4)
@@ -31,12 +34,38 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// Something in an image, and where the next read of it begins.
+    File(Node<S>, Locked<Next, ObjectL, S>),
+    Folder(Node<S>, Locked<Next, ObjectL, S>),
+    /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
+    Place(Node<S>),
+}
+/// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
+#[derive(Clone, Copy)]
+pub(crate) struct Next(pub(crate) Position);
+impl Law for Next {
+    /// It may be behind the end, wherever that is now.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// What `F_SETFL` can change: fcntl(2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FileFlags {
     pub(crate) append: bool,
     pub(crate) nonblocking: bool,
+    /// For a file in an image. It changes nothing, because there is no cache that a read could go around.
+    pub(crate) direct: bool,
+    /// The same. No read changes a time.
+    pub(crate) no_atime: bool,
+}
+/// What open(2) was given, and only `F_GETFL` still shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub(crate) folder: bool,
+    pub(crate) no_follow: bool,
+    /// `O_DSYNC`, and `O_SYNC` has both.
+    pub(crate) data_sync: bool,
+    pub(crate) file_sync: bool,
+    pub(crate) signals: bool,
 }
 impl Law for FileFlags {
     /// Any of them go together.
@@ -47,6 +76,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
             What::Null | What::Stream(_) => {}
+            What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
         }
@@ -54,11 +84,21 @@ impl<S: Sys> Pooled for OpenFile<S> {
 }
 impl<S: Sys> OpenFile<S> {
     pub(crate) fn new(what: What<S>, access: Access) -> OpenFile<S> {
-        let flags = Locked::new(FileFlags::default());
+        OpenFile::opened(what, access, FileFlags::default(), Kept::default())
+    }
+    /// By its path.
+    pub(crate) fn opened(
+        what: What<S>,
+        access: Access,
+        flags: FileFlags,
+        kept: Kept,
+    ) -> OpenFile<S> {
+        let flags = Locked::new(flags);
         OpenFile {
             what,
             access,
             flags,
+            kept,
         }
     }
     pub(crate) fn what(&self) -> &What<S> {
@@ -66,6 +106,9 @@ impl<S: Sys> OpenFile<S> {
     }
     pub(crate) fn access(&self) -> Access {
         self.access
+    }
+    pub(crate) fn kept(&self) -> Kept {
+        self.kept
     }
     pub(crate) fn flags<H: Level>(&self, at: &mut At<'_, H>) -> FileFlags {
         self.flags.with(at, |flags, _| *flags)
@@ -91,22 +134,25 @@ impl<S: Sys> OpenFile<S> {
 }
 
 impl<S: Sys> OpenFile<S> {
-    /// For fstat(2).
-    pub(crate) fn info(&self) -> FileInfo {
-        match &self.what {
+    /// For fstat(2). `None` for what is in an image: nobody has written that yet (3.7).
+    pub(crate) fn info(&self) -> Option<FileInfo> {
+        Some(match &self.what {
             What::Null => the_null_device(),
             What::Stream(stream) => an_output(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
-        }
+            What::File(..) | What::Folder(..) | What::Place(_) => return None,
+        })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
-            What::Null => PollEvent::IN
+            // Whoever reads or writes there never waits.
+            What::Null | What::File(..) | What::Folder(..) => PollEvent::IN
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
+            What::Place(_) => PollEvent::NVAL.into(),
             What::Stream(stream) => found_at(stream.look(at)),
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),

@@ -1,0 +1,33 @@
+{
+  "program": "remaps",
+  "arch": "x86_64",
+  "program_sha256": "5228715e4ea8d703d19169b29793fdc053a83affcfaf5929536c256ce8a5e5a4",
+  "args": [
+    "limits"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1725,
+  "stdout_sha256": "55f4620368e6e46c7d4c024172c13b9c41ca25a2d42a3bd465e59495ffe661fa",
+  "stdout": "no page is left, and three go to a place\n  RLIMIT_AS\n    as many 0\n    one more -12\n    one less 0\n    and one more again 0\n  RLIMIT_DATA\n    as many 0\n    one more -12\n    one less 0\n    and one more again 0\nit has two pages more than it may\n  RLIMIT_AS\n    as many go to a place 0\n    as many stay 0\n    one less 0\n    one more -12\n    one more to read -12\n  RLIMIT_DATA\n    as many go to a place 0\n    as many stay 0\n    one less 0\n    one more -12\n    one more to read 0\nthree of them stay mapped\n  RLIMIT_AS\n    two are left -12\n    three are left 0\n    none is left -12\n    they can only be read -12\n    nobody may do anything there -12\n  RLIMIT_DATA\n    two are left -12\n    three are left 0\n    none is left -12\n    they can only be read 0\n    nobody may do anything there 0\nno page is left, and something is at the new place\n  RLIMIT_AS\n    it can be written\n      three stay mapped 0\n      three become five 0\n    it can be read\n      three stay mapped 0\n      three become five 0\n  RLIMIT_DATA\n    it can be written\n      three stay mapped 0\n      three become five 0\n    it can be read\n      three stay mapped -12\n      three become five -12\nno page is left, and the new place is too low\n  RLIMIT_AS\n    as many -1\n    one more -12\n    they stay mapped -12\n    and three are left -1\n  RLIMIT_DATA\n    as many -1\n    one more -12\n    they stay mapped -12\n    and three are left -1\nno page is left, and two mappings are wanted\n  RLIMIT_AS\n    one more -14\n  RLIMIT_DATA\n    one more -14\ntwo pages leave the first stack\n  RLIMIT_AS\n    so many has it less 0\n    one is left, and two become four -12\n    two are left 0\n  RLIMIT_DATA\n    so many has it less 0\n    one is left, and two become four 0\n    two are left 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b6daa27a747f6f2e28b7cc10f09cee1bc308add382725971ceba121cc11e3f73",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      25,
+      56,
+      61,
+      302
+    ],
+    "unnoticed": []
+  }
+}

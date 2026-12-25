@@ -2,15 +2,27 @@
 use crate::{
     cx::Cx,
     shared_tests::{self, dares, glances},
-    space_tests::{self, Active, RUN, Space, WRITE, map, protect, put, range, touch, unmap, va},
+    space_tests::{
+        self, ALL, Active, RUN, Space, WRITE, map, map_at, protect, put, range, relocate, touch,
+        unmap, va,
+    },
     start,
 };
 use carrick_arch::{Access, Arch, PAGE, Ticks, Trap, UserRegs, UserVa};
 use carrick_bare::Meeting;
-use carrick_ladder::one_each::{Cpu, OneEach};
-use carrick_wire::{Count, bytes_of};
+use carrick_files::Node;
+use carrick_ladder::{
+    kernels::code::{PAGES_OF_TEXT, TEXT, says},
+    one_each::{Cpu, OneEach},
+};
+use carrick_mem::{ImageBytes, Leaves, Mapped, Mark, NewMapping, PageNr, Ref, Source};
+use carrick_sync::Until;
+use carrick_wire::{
+    Count, bytes_of,
+    image::{BLOCK, Name},
+};
 use core::sync::atomic::{
-    AtomicU64,
+    AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
     fence,
 };
@@ -20,20 +32,15 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "code_runs_once_it_may" => code_runs_once_it_may(cx),
         "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
+        "moved_code_runs" => moved_code_runs(cx),
         "a_big_space_is_written_again" => a_big_space_is_written_again(cx),
         "a_page_mapped_just_now" => a_page_mapped_just_now(cx),
+        "different_code_at_one_address" => different_code_at_one_address(cx),
         _ => return false,
     }
     true
 }
 
-/// A program that puts `n` in a register and calls the kernel.
-fn says(n: u16) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    return 0xb8 | u64::from(n) << 8 | 0x050f << 40; // mov eax, n; syscall
-    #[cfg(target_arch = "aarch64")]
-    return 0xd280_0000 | u64::from(n) << 5 | 0xd400_0001 << 32; // movz x0, n; svc 0
-}
 /// Runs what is at `at`, and returns what it said.
 fn run(at: UserVa) -> (Trap, u64) {
     let (trap, regs) = space_tests::run(at);
@@ -122,6 +129,137 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
         cx.drain();
         cx.round_done();
     }
+}
+
+/// Three pages of code move, and run at their new place. Then other code is where they were, and that runs there. A CPU may still
+/// know the old code by its address.
+pub fn moved_code_runs(cx: &mut Cx) {
+    const PAGES: usize = 3;
+    /// How many pages from the start of a block, first here and then there: the same place in it, and another one.
+    const PLACES: [[usize; 2]; 2] = [[7, 7], [7, 300]];
+    let page = |at: UserVa, n: usize| va(at.get() + (n * PAGE) as u64);
+    for round in 0..cx.rounds() {
+        let [from, to] = PLACES[round as usize % 2];
+        let old = va((1 << 30) + (from * PAGE) as u64);
+        let new = va((1 << 31) + (to * PAGE) as u64);
+        let space = Active::own(cx);
+        let comes = |cx: &mut Cx, first: u16| {
+            map(cx, &space, Some(old), PAGES, WRITE).expect("room");
+            for n in 0..PAGES {
+                let mut code = [0; 8];
+                code.copy_from_slice(bytes_of(&says(first + n as u16)));
+                put(cx, &space, page(old, n).get(), &mut code).expect("it may be written");
+            }
+            protect(cx, &space, range(old, PAGES), Some(RUN)).expect("it's mapped");
+        };
+        let runs = |at: UserVa, first: u16| {
+            for n in 0..PAGES {
+                let says = (Trap::Syscall { imm: 0 }, u64::from(first) + n as u64);
+                assert_eq!(run(page(at, n)), says, "a CPU ran old code");
+            }
+        };
+        let first = (round % 1000) as u16 * 10;
+        comes(cx, first);
+        runs(old, first);
+        relocate(
+            cx,
+            &space,
+            range(old, PAGES),
+            range(new, PAGES),
+            Leaves::Nothing,
+        )
+        .expect("room");
+        runs(new, first);
+        let (trap, _) = run(old);
+        let access = Access::Execute;
+        assert_eq!(
+            trap,
+            Trap::PageFault { va: old, access },
+            "nothing is there"
+        );
+        comes(cx, first + 5);
+        runs(old, first + 5);
+        runs(new, first);
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+}
+/// Two programs of one CPU have code at the same address, from other pages of an image. They take turns, and each runs its own.
+///
+/// And when one CPU touches such a page for the first time in a space, the other CPU runs it already. So the kernel tells the
+/// caches that it is code while it's in use. The two CPUs change places with each round.
+fn different_code_at_one_address(cx: &mut Cx) {
+    /// The round whose page both have.
+    static BOTH_HAVE_IT: AtomicU32 = AtomicU32::new(0);
+    assert_eq!(cx.cpus, 2, "each has a part of its own");
+    let images = start::record().images();
+    // SAFETY: `tests/code.rs` starts this row, and its machine has an image of one block.
+    let image = unsafe { ImageBytes::new::<OneEach>(images.start, BLOCK) };
+    let root = Node::root_of(image.expect("it's in the area for images")).expect("a good image");
+    let name = Name::new(TEXT.as_bytes()).expect("a name");
+    let text = root.lookup(&mut cx.at, &cx.me, name, Until::default());
+    let text = text.expect("it isn't damaged").expect("it's there");
+    let at = va(1 << 21);
+    for round in 1..=cx.rounds() {
+        let page = |behind: u32| ((round + behind) % u32::from(PAGES_OF_TEXT)) as u16;
+        let pages = [page(0), page(1)];
+        let programs = pages.map(|page| {
+            let source = Source {
+                object: text.object(&mut cx.at).expect("it's a file"),
+                first: PageNr(page.into()),
+                most: ALL,
+            };
+            let new = NewMapping {
+                rights: Some(RUN),
+                mark: Mark::default(),
+                what: Mapped::Private(Some(source)),
+            };
+            let space = Active::own(cx);
+            map_at(cx, &space, Some(at), 1, new).expect("room");
+            space.leave()
+        });
+        let [(first, its), (second, its_other)] = [0, 1].map(|n| (&programs[n], pages[n]));
+        if cx.cpu.0 == round % 2 {
+            assert_eq!(runs(cx, first, at), (its, 1), "a new page");
+            cx.meet();
+            loop {
+                let both = BOTH_HAVE_IT.load(Acquire) == round;
+                assert_eq!(runs(cx, first, at), (its, 0), "another CPU gets this page");
+                if both {
+                    break;
+                }
+            }
+        } else {
+            cx.meet();
+            assert_eq!(runs(cx, first, at), (its, 1), "a page that runs elsewhere");
+            BOTH_HAVE_IT.store(round, Release);
+        }
+        assert_eq!(runs(cx, second, at), (its_other, 1), "the first one's code");
+        for _ in 0..2 {
+            assert_eq!(runs(cx, first, at), (its, 0), "the second one's code");
+            assert_eq!(runs(cx, second, at), (its_other, 0), "the first one's code");
+        }
+        drop(programs);
+        cx.drain();
+        cx.round_done()
+    }
+}
+/// Runs what is at `at` in `space`, and returns what it said and how many faults it had.
+fn runs(cx: &mut Cx, space: &Ref<Space>, at: UserVa) -> (u16, u32) {
+    Active::with(cx, space, |cx, space| {
+        for faults in 0..2 {
+            match run(at) {
+                (Trap::PageFault { va, access }, _) => {
+                    let done = space.resolve(&mut cx.at, &cx.me, va, access);
+                    done.expect("it may be run")
+                }
+                (Trap::Syscall { .. }, said) => return (said as u16, faults),
+                (other, _) => panic!("{other:?}"),
+            }
+        }
+        panic!("a fault that never ends")
+    })
 }
 
 /// A program that writes one byte into each page from one address up to another, and calls the kernel.
