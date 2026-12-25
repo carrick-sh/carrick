@@ -553,6 +553,10 @@ fn whoever_gives_up_hears_how_it_stood() {
         let machine = machine();
         let running = machine.run(program("toy_spins")).expect("a launch");
         running.loaded().expect("it runs");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a CPU that goes to sleep tells nobody, and asking ends the machine"
+        )]
         thread::sleep(time);
         let mut all = Vec::new();
         machine.watched().gives_up(|said| all.push(said));
