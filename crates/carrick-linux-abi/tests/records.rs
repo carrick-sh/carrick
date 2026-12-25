@@ -611,7 +611,7 @@ fn a_process_may_leave_a_core_or_not() {
 /// PR_SET_NO_NEW_PRIVS(2const): only 1, and only with zeros behind it. Of all of them every bit counts. Each child asks for itself,
 /// because nobody can take it back.
 #[test]
-fn a_process_can_only_say_no_to_new_rights() {
+fn linux_lets_a_process_only_say_no_to_new_rights() {
     const EINVAL: Result<u64, i32> = Err(libc::EINVAL);
     let raws = [0, 1, 2, 1 << 32, 1 << 32 | 1, u64::MAX];
     for raw in raws {
@@ -637,7 +637,7 @@ fn a_process_can_only_say_no_to_new_rights() {
 }
 /// setuid(2) and setgid(2): -1 is nobody, in the low half. Whether one may become anybody else is another question.
 #[test]
-fn minus_1_is_nobody() {
+fn minus_1_is_nobody_to_linux() {
     const EINVAL: Result<u64, i32> = Err(libc::EINVAL);
     let high = 1 << 32;
     let nobody = u32::MAX.into();
@@ -652,7 +652,7 @@ fn minus_1_is_nobody() {
 /// sched_getaffinity(2). This machine may have more CPUs than one word has bits, and then it wants more room than ours do. So the
 /// lengths are for as much as it wants.
 #[test]
-fn there_is_room_for_the_cpus_or_not() {
+fn linux_has_room_for_the_cpus_or_not() {
     const WORD: usize = size_of::<CpuMask>();
     let mut words = [0u64; 1024];
     let mut works = |len: u64| {
