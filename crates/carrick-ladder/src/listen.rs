@@ -351,10 +351,16 @@ mod tests {
     /// It has no time at all, so only what comes before it could have used it up. That is how long Docker takes to make a container.
     #[test]
     fn a_programs_time_begins_when_it_comes() {
-        let (heard, ended) = listens(0, |_| true);
+        let ear = Ear::new().expect("a socket");
+        let (filter, _stays) = pipe().expect("a pipe");
+        // It's there before anybody listens.
+        send(ear.path(), &filter);
+        let ended = AtomicU32::new(0);
+        let end = || _ = ended.fetch_add(1, Relaxed);
+        let heard = ear.listen(Duration::ZERO, None, None, end);
         let heard = heard.expect("it had all the time it needed to come");
         assert!(heard.late);
-        assert_eq!(ended, 1);
+        assert_eq!(ended.into_inner(), 1);
     }
     #[test]
     fn a_program_that_has_ended_is_left_alone() {
