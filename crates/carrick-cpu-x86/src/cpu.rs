@@ -130,15 +130,14 @@ global_asm!(
     boot = sym boot,
     on_kernel_trap = sym on_kernel_trap,
 );
-/// A block or page of the kernel's. It stays cached when the space changes, it is never executed
-/// unless it says so, and the CPU has nothing to write back to it.
-const GLOBAL: u64 = 1 << 8;
 const BLOCK: u64 = 1 << 7;
 /// A thread's stack can go away, so its pages aren't global: a CPU forgets them whenever it loads a table. That is how
 /// it answers a flush.
-const STACK: u64 = KERNEL & !GLOBAL;
+const STACK: u64 = KERNEL & !pte::GLOBAL;
+/// A block or page of the kernel's. It stays cached when the space changes, it is never executed
+/// unless it says so, and the CPU has nothing to write back to it.
 const KERNEL: u64 =
-    pte::PRESENT | pte::WRITE | pte::ACCESSED | pte::DIRTY | GLOBAL | pte::NO_EXECUTE;
+    pte::PRESENT | pte::WRITE | pte::ACCESSED | pte::DIRTY | pte::GLOBAL | pte::NO_EXECUTE;
 global_asm!(
     include_str!("cpu/map.s"),
     DIRECT = const DIRECT,

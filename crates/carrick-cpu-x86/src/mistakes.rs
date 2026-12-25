@@ -53,4 +53,7 @@ carrick_wire::mistakes! {
         says "a program read what only the kernel may know"] only_on "x86_64";
     /// The CPU layer finds a boot record that can't be, and stops without saying what is wrong with it.
     LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "x86_64";
+    /// A program's pages are marked as if every program had them. The CPU keeps them when another program runs, and that one
+    /// runs the first one's code.
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "the first one's code"] only_on "x86_64";
 }

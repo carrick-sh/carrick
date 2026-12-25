@@ -14,6 +14,7 @@ pub fn kernel(bin: &str, tests: &'static [TestSpec]) -> TestKernel {
     TestKernel {
         file: build_kernel("carrick-ladder", bin),
         tests,
+        image: None,
     }
 }
 

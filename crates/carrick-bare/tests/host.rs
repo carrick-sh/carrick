@@ -386,7 +386,11 @@ fn fake_kernel() -> TestKernel {
         bytes_of(&note),
     ]
     .concat();
-    TestKernel { file, tests: TESTS }
+    TestKernel {
+        file,
+        tests: TESTS,
+        image: None,
+    }
 }
 
 fn script(action: Action, park: Option<Arc<Barrier>>) -> Arc<Script> {
