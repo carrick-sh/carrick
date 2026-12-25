@@ -1,0 +1,31 @@
+{
+  "program": "forks",
+  "arch": "aarch64",
+  "program_sha256": "e12ed0352a22ebb9f0f6bcc29aac549518bb3583ff9273f5df634635e687ac64",
+  "args": [
+    "100",
+    "1",
+    "written-beside"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 70,
+  "stdout_sha256": "efcf3ad86eb6fde57c6da493a4dc03b08e24f59d3fb2821dc6b343b71d4a9b13",
+  "stdout": "children that came and went: 100\nwrites that its pages have seen: 356\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "390caa0ac19be26bb8110b6f24fcb790e4a4e53854e3dc8e5558cc9a36599f8c",
+    "noticed": [
+      64,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -4,11 +4,12 @@
 //! every one.
 use carrick_bare::{AtLeast, Meeting};
 use carrick_wire::{
-    BadSlot, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS, SlotId,
-    SlotTable, Span, StartError, StreamId, Verb,
+    BadSlot, CpuRings, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS,
+    SlotId, SlotTable, Span, StartError, StreamId, Verb,
 };
 use std::{
     hint::black_box,
+    mem::offset_of,
     sync::{
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
@@ -64,8 +65,10 @@ const SPAN: Span = Span {
     len: 5,
 };
 const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeALength)];
-const START_ERRORS: May = Be(&[1, 2, 3, 4, 5]);
+const START_ERRORS: May = Be(&[1, 2, 3, 4, 5, 6]);
 const HOWS: May = Be(&[1, 2, 3, 4]);
+/// At least one byte, and at most the ring.
+const ROOMS: May = Be(&[1, 2, 3, 4, 5]);
 
 /// Each kind of request, with the pieces that it uses. A piece is 32 bits: the operation, the stream,
 /// two for each of four numbers, and four for each of three spans. All others are spare.
@@ -85,13 +88,25 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
                 stream,
                 offer: Offer(3),
             },
-            vec![(0, Be(&[1])), any, (2, BeAnythingButZero)],
+            vec![(0, Be(&[1, 2])), any, (2, BeAnythingButZero)],
         ),
-        (Request::Close { stream }, vec![(0, Be(&[2])), any]),
-        // This looks like a `Send` from the first byte on, but for the operation.
+        // Its number looks like an offer.
         (
-            Request::Recv { stream, into: SPAN },
-            with_span(Be(&[3, 4]), &[any]),
+            Request::Close { stream, after: 9 },
+            vec![(0, Be(&[1, 2])), any, (2, BeAnything)],
+        ),
+        // Its room is what a `Send` hasn't got, and it's never 0. So neither looks like the other.
+        (
+            Request::Recv {
+                stream,
+                ring: SPAN,
+                first: 3 << 32 | 9,
+                room: 1,
+            },
+            with_span(
+                Be(&[3]),
+                &[any, (2, BeAnything), (3, BeAnything), (4, ROOMS)],
+            ),
         ),
         (
             Request::Send {
@@ -101,10 +116,10 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
             },
             with_span(Be(&[4]), &[any, (2, BeAnything), (3, BeAnything)]),
         ),
-        // And this one looks like either of them, for stream 0.
+        // And this one looks like that one, for stream 0.
         (
             Request::NextCommand { into: SPAN },
-            with_span(Be(&[3, 4, 5]), &[]),
+            with_span(Be(&[4, 5]), &[]),
         ),
         (
             report(News::Loaded),
@@ -155,7 +170,7 @@ fn every_malformed_slot_is_refused() {
     assert_eq!(slot.asked(), Err(BadSlot), "nobody has asked anything yet");
     // An earlier request that used every word.
     pieces.iter().for_each(|piece| piece.store(!0, Relaxed));
-    // `Recv` and `Send` may each have the other's number below, so this says which is whose.
+    // Some may have the number of another below, so this says which is whose.
     let numbers = [1, 2, 3, 4, 5, 6, 6, 6, 6];
     for ((request, uses), number) in requests().into_iter().zip(numbers) {
         let may = |piece| uses.iter().find(|used| used.0 == piece).map(|used| used.1);
@@ -219,7 +234,8 @@ fn a_number_is_one_case_or_none() {
             "2 NoPersonality",
             "3 BadProgram",
             "4 Killed",
-            "5 SharedPage"
+            "5 SharedPage",
+            "6 NotFound"
         ]
     );
     assert_eq!(
@@ -242,7 +258,9 @@ fn a_reply_says_how_much_and_why() {
     let error: &AtomicU32 = racy.view(96).unwrap();
     slot.ask(&Request::Recv {
         stream: StreamId(7),
-        into: SPAN,
+        ring: SPAN,
+        first: 0,
+        room: 1,
     });
     let asked = slot.asked();
     let errors = (1..6).map(|n| Some(HostError::numbered(n).unwrap()));
@@ -386,6 +404,34 @@ fn a_full_ring_loses_nothing_as_its_numbers_wrap() {
     assert_eq!(now, [SLOTS as u32 / 2; 2]);
 }
 
+/// Whoever gives up on a machine shows how many lie in each ring, so that has to be right for both, also while the numbers wrap.
+#[test]
+fn a_ring_says_how_many_nobody_has_taken() {
+    let mut memory = Memory::new();
+    let racy = memory.racy();
+    let rings = &table(&racy).cpus[0];
+    let replies = OUTBOX + offset_of!(CpuRings, replies);
+    for (ring, at) in [(&rings.outbox, OUTBOX), (&rings.replies, replies)] {
+        for before in [0, !0, 1 << 31] {
+            for number in [at, at + 128] {
+                let number: &AtomicU32 = racy.view(number).unwrap();
+                number.store(before, Relaxed);
+            }
+            let mut waiting = vec![ring.waiting()];
+            for slot in [SlotId(5), SlotId(6)] {
+                let _ = ring.push(slot);
+                waiting.push(ring.waiting())
+            }
+            for slot in [SlotId(5), SlotId(6)] {
+                assert_eq!(ring.pop(), Ok(Some(slot)));
+                waiting.push(ring.waiting())
+            }
+            let want = [0, 1, 2, 1, 0];
+            assert_eq!(waiting, want, "nobody has taken them, from {before} on");
+        }
+    }
+}
+
 /// The other side can write what it likes. The worst that comes out is a slot that is there, or a refusal.
 #[test]
 fn a_ring_that_makes_no_sense_is_refused() {
@@ -508,10 +554,12 @@ fn requests_go_round_and_nobody_is_left_asleep() {
     let [requests, replies] = [&table.cpus[1].outbox, &table.cpus[1].replies];
     let request = |round: u32| Request::Recv {
         stream: StreamId(round),
-        into: Span {
+        ring: Span {
             at: Gpa(u64::from(round) << 12),
             len: round | 1,
         },
+        first: u64::from(round) << 20,
+        room: 1,
     };
     for out in OUT {
         let (bell, host_wakes) = mpsc::channel();
@@ -527,7 +575,7 @@ fn requests_go_round_and_nobody_is_left_asleep() {
                         continue;
                     };
                     let slot = &table.slots[id.0 as usize];
-                    let Request::Recv { stream, into } = slot.asked().unwrap() else {
+                    let Request::Recv { stream, ring, .. } = slot.asked().unwrap() else {
                         panic!("nobody asked for that");
                     };
                     assert_eq!(
@@ -536,7 +584,7 @@ fn requests_go_round_and_nobody_is_left_asleep() {
                         "an old request, or part of one"
                     );
                     slot.answer(Reply {
-                        count: into.at.0 + 1,
+                        count: ring.at.0 + 1,
                         error: None,
                     });
                     if replies.push(id) {

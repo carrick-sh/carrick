@@ -1,7 +1,7 @@
 {
   "program": "inherits",
   "arch": "aarch64",
-  "program_sha256": "ca138afa883552205b8c6feaa6d5dd46e4f9f436834d0aeae9a612e61471d834",
+  "program_sha256": "14ba57f4bfbb95220032f362eaae1c585909d2d5c898d4dff80d0497b4072cef",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

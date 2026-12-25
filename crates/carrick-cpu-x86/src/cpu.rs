@@ -193,7 +193,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // instead of faulting recursively while writing the crash record.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
-    carrick_wire::plant(record.planted);
+    let planted = carrick_wire::plant(record.planted);
     fill_own_stacks(CpuId(id));
     let cpu = &CPUS[id as usize];
     if id == 0 {
@@ -228,6 +228,10 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     crash::holds(
         record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots",
+    );
+    crash::holds(
+        planted,
+        "a mistake is planted, and this kernel was built without any",
     );
     spaces::init(record);
     interrupts::init();

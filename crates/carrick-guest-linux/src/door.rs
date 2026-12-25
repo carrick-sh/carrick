@@ -126,6 +126,29 @@ where
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
+        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: what a file
+        // is, memory, and the small ones.
+        Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl => Err(Early::Unwritten),
+        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
+        Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }

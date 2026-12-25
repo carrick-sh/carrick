@@ -1,7 +1,7 @@
 {
   "program": "prlimit64",
   "arch": "x86_64",
-  "program_sha256": "80b518c522d1790a84cdc1f181f4f8d45980c2ac7ccade376b08a166f5801d34",
+  "program_sha256": "dcfc8d5eeba55de1b2aec7fcf59f5b554a1ac6e4d77786d6a5108bb2a97486fe",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "ce53d21ee553da0cab5218fdf0e1f2a4ace1382efe739bac635480881e1eb9ab",
     "noticed": [
       1,
       3,

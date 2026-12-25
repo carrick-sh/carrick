@@ -115,19 +115,19 @@ These work:
 | `tgkill` | both | The same |
 | `sigaltstack` | both | It remembers the stack, and gives it back. No handler runs on it yet |
 | `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
-| `get_robust_list` | both | About the caller only. ENOSYS for any other process |
-| `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
+| `get_robust_list` | both | All of it, for every process in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended |
+| `prlimit64` | both | It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. Nobody can make a file yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
-| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
-| `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
+| `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
 | `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
-| `setpgid` | both | All of it but for one error: once a child has done an `execve`, its parent can't move it any more on Linux (EACCES), and here it still can |
+| `setpgid` | both | All of it |
 | `getpgid` | both | All of it |
 | `getpgrp` | x86-64 | All of it |
 | `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |
@@ -140,7 +140,8 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `rseq`
+- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
 
@@ -153,21 +154,50 @@ Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, own
 sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
 will show a difference.
 
-| A layer with | Docker 26.1.5 with overlay2 | carrick | Why |
+Docker itself has several ways to unpack a layer, and they don't agree. The table is about
+**containerd's store, which new installations use by default:** since Docker Engine 29.0.0
+(but not with `userns-remap`), and since Docker Desktop 4.34.0. Its answers are from Docker
+28.0.4 with that store switched on.
+
+| A layer with | Docker with containerd's store | carrick | Why |
 |---|---|---|---|
 | **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
 | **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
 | **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
-| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755 | The folder stays as the lower layers have it | The layer says nothing about it |
-| **folders that no layer names** | They were changed when Docker unpacked them | They were changed on 1 January 1970 | The same image always has the same files |
+| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
 | **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
-| **one name twice** | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
 | **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
-| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
 | **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
 | **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
 | **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
 | **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+
+**A file behind a link of a lower layer** is where Docker's ways differ most. Say `lib` is a link
+to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:
+
+| | What becomes of `lib` | Whose it is |
+|---|---|---|
+| **carrick** | A real folder with only `x`. `usr/lib` stays as it is | Its owner and mode are those of `usr/lib` |
+| Docker with containerd's store | The same | The same |
+| Docker with overlay2 that unpacks each layer alone | The same | Root's, with mode 755 |
+| Docker with overlay2 that unpacks over the older layers, as on GitHub's Ubuntu | It stays a link, and `x` is in `usr/lib` | |
+
+The specification says nothing about it. Carrick does what most authors of images see: an image
+that breaks this way breaks on a new Docker too. The owner and the mode are containerd's, so
+that a private folder's own mode isn't lost. Only the folder at the end of the link counts: if
+that one is open to everybody and is in a private one, the new folder is open to everybody.
+If the link led to no folder, the new one is root's, with mode 755.
+
+Docker gave the same answers for our small images, but by containerd's code the owner and the
+mode can differ if the link and its folder are in different layers, if the layer also empties the
+folder that the link is in, or after more than 40 links. The same code says that a link to a
+*private* file gives a folder of root's there too. Nobody has asked Docker about these four.
+
+The same happens if a link of the layer's own leads there. Say the layer brings `m`, a link to
+`lib`, and the file `m/x`. Then `lib` becomes a real folder too, and what was in `usr/lib` can't
+be reached through `lib` or `m` any more. Docker with containerd's store does the same.
 
 What else is refused, with an error that names the layer:
 
@@ -261,6 +291,9 @@ any time.
 | **Few segments** | A program with more than the limit doesn't start. Linux 6.12 has the same limit, and newer ones take more | Each part is compared with all the others, so a file with very many could keep the kernel busy |
 | **Zeros around the parts of a program** | A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there | A part is mapped as if it were alone. The specification leaves this open |
 | **`execve` looks at the whole file first** | If something in it is wrong, `execve` answers ENOEXEC and the old program goes on. For some mistakes Linux notices only when the old program is gone. Then it ends the process with SIGSEGV | Whoever asked hears what is wrong |
+| **`execve` of a program that is too large for its limits** | If the process may not have so many addresses or so much data, `execve` answers ENOMEM and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process | This is kinder than Linux on purpose. Whoever asked hears of it, and can do something else |
+| **The stack goes past the limit for addresses** | `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV | The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has |
+| **The heap and the data in the program's file** | `RLIMIT_DATA` also says how long the heap may be. Linux adds the data that the program's file has to that, so if the two together are over the limit, `brk` does nothing there, even if the heap would shrink or only grow within its last page. Here only the heap counts for this, and only as long as it will be, so it can still do both if it's within the limit then. It can't get a page past the limit on either: all data counts for that | A program that gives memory back can do no harm |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
@@ -269,9 +302,10 @@ any time.
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
-| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
+| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. An `mprotect` with `PROT_GROWSDOWN` that begins below the stack answers EINVAL here, and 0 on Linux, which lets the stack grow down to there | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -280,16 +314,19 @@ Nobody has chosen these for good. Don't rely on them.
 
 | Where | What a program notices |
 |---|---|
+| **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
 | **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
-| **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing |
+| **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops |
+| **SIGCHLD for children that nobody waits for** | If process 1 has said `SA_NOCLDWAIT` for SIGCHLD, and one of its children ends with more than 16 ended children of its own, SIGCHLD may come to process 1 again when `wait4` has already answered ECHILD. On Linux it has come by then |
 | **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
 | **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
 | **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
+| **How much CPU time a process may use** | A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |

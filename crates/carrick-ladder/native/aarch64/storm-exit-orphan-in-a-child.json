@@ -1,7 +1,7 @@
 {
   "program": "storm",
   "arch": "aarch64",
-  "program_sha256": "7a54b284c66c51341c5f18419c95fa6c76110df1716d48ebffabd18bd1d78b4d",
+  "program_sha256": "7644bc1d3a53cc8365d41c9075e852dbc7d666c2efc42bd906a2b525f727e107",
   "args": [
     "exit",
     "orphan"
@@ -11,9 +11,9 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 314,
-  "stdout_sha256": "031511d7a4d8dab95b99c6986a9016b51d4ba0a033c0e8b973942dba1f245d42",
-  "stdout": "lines of children: 1000\nlines of children that leave one: 1000\nlines of those that are left over: 1000\nlines of those that wait: 0\nlines of new programs: 0\nother lines: 0\nall their numbers together: 2999000\nended by themselves: 2000\nall their codes together: 99000\ninherited: 0\nkilled: 0\nthe last wait answers -10\n",
+  "stdout_bytes": 343,
+  "stdout_sha256": "92b247b06a1e8b08ecc53090e8f2827d1c14fbbf6b602a6d553759d88fff0a1d",
+  "stdout": "lines of children: 1000\nlines of children that leave one: 1000\nlines of those that are left over: 1000\nlines of those that wait: 0\nlines of new programs: 0\nlines of those that go on: 0\nother lines: 0\nall their numbers together: 2999500\nended by themselves: 2000\nall their codes together: 99000\ninherited: 0\nkilled: 0\nthe last wait answers -10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""

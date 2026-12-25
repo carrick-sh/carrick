@@ -1,7 +1,7 @@
 {
   "program": "robust_list",
   "arch": "x86_64",
-  "program_sha256": "c558c2cc6306bbac8a9c91a321ff184ed1eb065932545ed5e5c2392023c1eadc",
+  "program_sha256": "0a2948143bd94d63d39d3bbb90e85ac4298bd550406f7e52fac32f86ebbf3df0",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "922faca0fda9eeb061f053518ffb9db2fc8b91424c99963e4e05a724d9c6e578",
     "noticed": [
       1,
       56,

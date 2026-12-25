@@ -1,7 +1,7 @@
 {
   "program": "forks",
   "arch": "aarch64",
-  "program_sha256": "c6f5af8ab9334d34f5b5c82768b574513b2cae8dd509ae4b38f541c400f3b87c",
+  "program_sha256": "e12ed0352a22ebb9f0f6bcc29aac549518bb3583ff9273f5df634635e687ac64",
   "args": [
     "1000"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "by_sha256": "4cfaa47d62b66bc6ed2dce2df7769b5343c927535f491be829c9a606e4bd6ae8",
     "noticed": [
       64,
       220,

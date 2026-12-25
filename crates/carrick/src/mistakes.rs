@@ -38,6 +38,16 @@ carrick_wire::mistakes! {
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"] only_waits 0;
     /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
+    /// A stream is closed while a request about it is still on its way, and the host forgets it all the same.
+    ClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
+        says "1 have come, and it says 2"];
+    /// The kernel closes a stream and has forgotten a request about it, and nobody tells it.
+    ACloseMayForgetSome => [
+        "carrick jobs::tests::a_close_says_how_many_came_before_it" says "2 have come, and it says 1",
+        "carrick a_malformed_slot_stops_the_machine" says "closing after more than it says: the machine went on"];
+    /// The host forgets to count a `Recv`. Then it stops a kernel that has counted right.
+    ARecvDoesntCount => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
+        says "after an `Open` and a `Recv`"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
     KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.
@@ -75,6 +85,13 @@ carrick_wire::mistakes! {
     /// small enough may even go, behind a gap.
     TriesAllThatIsRefused => ["carrick reactor::tests::once_let_go_one_try_is_enough"
         says "copies for a pipe that is full"];
+    /// Somebody gives up on a machine, and nobody knows what everybody waited for.
+    NobodySaysHowItStood => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says"];
+    /// Whoever gives up hears how much older each note is than the last one. If all CPUs have slept for half a minute, that looks
+    /// like a machine that was busy just now.
+    AgesCountFromTheLastNote => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "the last note is as old as that"];
+    /// A test that may hang watches its machine, and the machine lives for as long as the test.
+    AWatchKeepsTheMachine => ["carrick shutdown_joins_every_thread" says "after the last clone went"];
     /// The machine ends just when somebody has made room in a pipe, and the host doesn't look again.
     TheEndTrustsTheLastTry => ["carrick reactor::tests::the_end_tries_once_more" says "there was room, and it's lost"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.

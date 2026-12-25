@@ -30,6 +30,7 @@ use {
     carrick_wire::wrong,
 };
 
+mod about;
 mod args;
 #[cfg(test)]
 mod calls;
@@ -54,6 +55,7 @@ mod signal;
 mod start;
 mod write;
 
+pub use about::first_limit;
 pub use args::{
     Always, Arg, Argument, Arguments, Dup3Fds, Fits, GetrandomBuffer, LengthOf, NotCopied,
     PieceList, Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer,
@@ -64,7 +66,6 @@ pub use args::{
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{Brought, Loader, STACK, Start, Strings, parse, place};
-pub use memory::{begin_heap, move_heap};
+pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{Base, Heard, LinuxRegs};
-pub use start::first_limit;

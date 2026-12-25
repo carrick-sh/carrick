@@ -20,7 +20,7 @@ use std::{
     fs::File,
     io::{self, PipeReader},
     mem::take,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -135,13 +135,22 @@ impl Machine {
         self.shutdown_counted(grace).map(drop)
     }
     /// Ends a machine that no longer answers, without asking its kernel. Whoever waits for something in it, on
-    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing.
+    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing, and what everybody waited for ([`Wreck::stood`]).
     ///
     /// Nothing here does this by itself, however long it takes. If there should be a limit, call it from a
     /// thread of your own when the time is up. A thread that hangs in a write to what this process has lent goes
     /// once somebody takes it, as with [`ShutdownError::Stuck`].
     pub fn give_up(&self) -> Error {
         self.0.end_now("the embedder has given up on it".into())
+    }
+    /// For a test that may hang. It doesn't keep the machine.
+    #[doc(hidden)]
+    pub fn watched(&self) -> Watched {
+        if wrong!(AWatchKeepsTheMachine) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            std::mem::forget(self.0.clone());
+        }
+        Watched(Arc::downgrade(&self.0))
     }
     /// For exact tests.
     #[doc(hidden)]
@@ -159,10 +168,37 @@ impl Machine {
         })
     }
 }
+/// A machine, for as long as somebody else has it.
+#[doc(hidden)]
+pub struct Watched(Weak<Up>);
+impl Watched {
+    /// What everybody waits for, without asking anybody to do anything. Then as [`Machine::give_up`], which may hang too, if a CPU
+    /// doesn't leave.
+    pub fn gives_up(&self, mut says: impl FnMut(String)) {
+        let Some(up) = self.0.upgrade() else {
+            return says("the machine has gone".into());
+        };
+        says(up.link.stands().join("\n"));
+        let why = Machine(up).give_up();
+        let Error::Kernel(wreck) = &why else {
+            return says(why.to_string());
+        };
+        // How it stood has been said.
+        let mut wreck = Wreck::clone(wreck);
+        wreck.stood.clear();
+        says(wreck.to_string())
+    }
+}
 impl Up {
     /// Without asking the kernel. This is why, unless there is a better reason.
     fn end_now(&self, why: String) -> Error {
-        self.board.note_late(why);
+        // Before anybody is kicked, or answers.
+        let stood = if wrong!(NobodySaysHowItStood) {
+            Vec::new()
+        } else {
+            self.link.stands()
+        };
+        self.board.note_late(why, stood);
         if !wrong!(GivingUpWaitsForTheKernel) {
             self.link.kick_all();
         }
@@ -390,15 +426,15 @@ impl Running {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
-    /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
-    /// still write.
+    /// or where this process's own goes. So this waits for whoever reads that. What it has started is over
+    /// by then too: the program is process 1 of its container, and the rest ends with it, as in Docker.
     ///
     /// There is no limit. [`Machine::give_up`] on another thread ends the wait, and the machine with it. To end only the
     /// program, there is [`kill`](Running::kill).
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
-    /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
+    /// Ends the program, wherever it is, and all that it has started. If it's over already, nothing happens.
     ///
     /// Returns once the kernel has done it. [`wait`](Running::wait) says what became of the program: it was killed, or
     /// it had ended by itself before that, whichever was first.
@@ -431,8 +467,7 @@ impl Running {
     /// taken the pipe. This reads both pipes meanwhile, however much that is, and keeps all of it in this process's memory.
     /// For a program that may print without a limit, take [`Stdio::Captured`], which has one.
     ///
-    /// It returns once the program is over, or the machine. If something that the program has started still has its
-    /// output, nobody waits for that, and what it writes from then on is refused.
+    /// It returns once the program is over, and all that it has started, or the machine.
     ///
     /// For pipes this needs two descriptors of its own. If the host has none, that's [`Error::Host`], and the output is
     /// lost: this has gone then, as if you had dropped it. Whoever may run out of them takes the pipes and reads them.
@@ -1152,7 +1187,7 @@ mod tests {
                 board.report(job, News::Loaded).expect("it was launched");
                 board.report(job, over).expect("it was loaded");
                 assert_eq!(board.sizes(), [0, 0, 1]);
-                board.close(StreamId(9)).expect("it is open");
+                board.close(StreamId(9), 1).expect("it is open");
                 assert_eq!(board.sizes(), [0, 0, 0]);
             }
             machine.shutdown(Duration::ZERO).expect("it stops");
