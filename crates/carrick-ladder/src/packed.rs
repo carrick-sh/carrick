@@ -16,7 +16,6 @@ use std::{
     ffi::CString,
     fs,
     io::{self, Read},
-    iter,
 };
 use tar::Archive;
 
@@ -67,15 +66,10 @@ impl ForCarrick {
     }
     /// The case as process 1 of a container, as Docker starts it.
     pub fn launch(&self, case: &Case) -> LaunchSpec {
-        let program = match case.is_ours {
-            true => format!("{}{}", self.ours, case.program),
-            false => format!("/{}", case.program),
-        };
-        let args = iter::once(program).chain(case.args.iter().map(|arg| arg.to_string()));
         let env = case.env.iter().map(|one| CString::new(*one));
         crate::run::with_output(LaunchSpec::from(Container {
             env: env.collect::<Result<_, _>>().expect("no zeros"),
-            ..Container::new(self.image.clone()).command(args)
+            ..Container::new(self.image.clone()).command(case.started_in(self.ours))
         }))
     }
 }

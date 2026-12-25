@@ -15,7 +15,9 @@
 //! - One with a part below 64 KiB. For Linux, that is a setting of the machine.
 //! - A part that goes on behind the end of the file.
 //! - One without any part, and one that starts outside the user half. Linux starts them, and SIGSEGV ends them before
-//!   their first instruction.
+//!   their first instruction. If the second kind has an interpreter, that one runs there.
+//! - An interpreter that can go anywhere, and starts so far behind its beginning that this is outside the user half once
+//!   it's in its place. Linux starts it, and SIGSEGV ends it.
 //!
 //! A program may start where there is no code. As on Linux, it gets SIGSEGV then, or nobody ever comes there: with an
 //! interpreter, that one starts instead, and decides what to do with the address.

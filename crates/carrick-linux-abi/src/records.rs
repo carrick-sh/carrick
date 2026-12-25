@@ -186,6 +186,30 @@ impl FromAnyArg for Prctl {
         }
     }
 }
+/// What futex(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FutexOperation {
+    /// `FUTEX_WAKE`, for whoever has the memory.
+    Wake,
+    /// The same with `FUTEX_PRIVATE_FLAG`: only threads of this process.
+    WakeOwn,
+    /// Nobody has written it, or Linux doesn't know it either.
+    Another,
+}
+impl OnlyHere for FutexOperation {}
+impl FromAnyArg for FutexOperation {
+    fn from_any_arg(raw: u64) -> FutexOperation {
+        match low_half(raw) {
+            1 => FutexOperation::Wake,
+            129 => FutexOperation::WakeOwn,
+            _ => FutexOperation::Another,
+        }
+    }
+}
+record! {
+    /// What futex(2) is about: a number in a program's memory, at a multiple of its own size.
+    pub struct FutexNumber(pub u32);
+}
 /// Whether a process may leave a core file: PR_SET_DUMPABLE(2const). Anything but 0 and 1 is EINVAL, and here the upper half counts.
 /// 2 is for Linux itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

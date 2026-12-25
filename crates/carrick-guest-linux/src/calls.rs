@@ -290,6 +290,24 @@ pub(crate) fn answers_of(
     job: u32,
     starts: impl FnOnce(&mut Host),
 ) -> (Vec<u8>, Vec<i64>) {
+    let (said, answers, end) = ends_with(host, job, starts);
+    assert_eq!(end, ENDED);
+    (said, answers)
+}
+/// The same for one that may end in any way. The last is how.
+pub(crate) fn ends_with(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
+) -> (Vec<u8>, Vec<i64>, News) {
+    ends(host, job, starts).unwrap_or_else(|answers| panic!("it waits, after {answers:?}"))
+}
+/// The same for one that may wait for ever. The error is what it has been told until then.
+pub(crate) fn ends(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
+) -> Result<(Vec<u8>, Vec<i64>, News), Vec<i64>> {
     let mut slow = Slow::new(ROOM);
     starts(host);
     // The host hasn't opened it yet, so it gets no bytes.
@@ -297,9 +315,15 @@ pub(crate) fn answers_of(
     slow.serve(host, |_, _| ());
     slow.take(host, open);
     slow.serve(host, |_, _| ());
-    assert_eq!(slow.news.last(), Some(&(job, ENDED)));
     let answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
-    (slow.closed.remove(0), answers)
+    if slow.closed.is_empty() {
+        return Err(answers);
+    }
+    let Some((its, end)) = slow.news.pop() else {
+        panic!("nobody has said how it ended")
+    };
+    assert_eq!(its, job, "who has ended");
+    Ok((slow.closed.remove(0), answers, end))
 }
 
 pub(crate) const F_SETFL: u32 = 4;

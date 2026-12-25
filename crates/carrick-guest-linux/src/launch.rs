@@ -49,7 +49,7 @@ where
     };
     let chain = Chain::of(by, from, file, path.text(), &mut given).map_err(not_run)?;
     if !wrong!(TheFirstProgramHasNoName) {
-        me.start.is_called(&mut by.cx.at, chain.name)
+        me.about().is_called(&mut by.cx.at, chain.name)
     }
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());

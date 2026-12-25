@@ -165,7 +165,7 @@ fn take<S: Sys>(
             got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
         What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
-        What::Folder(_, next) => Err(read::of_a_folder(cx, next, asked).into()),
+        What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         // Slice 3: standard input. The other two are never open for reading.
         What::Stream(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }
@@ -280,13 +280,13 @@ fn dup_over<S: Sys>(
     new: Fd,
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
-    let below = me.process.start.open_files(&mut cx.at).soft;
+    let below = me.about().open_files(&mut cx.at).soft;
     let open = &me.process.files.open;
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
 pub(crate) fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
-    let below = me.process.start.open_files(&mut cx.at).soft;
+    let below = me.about().open_files(&mut cx.at).soft;
     Numbers { from, below }
 }
 arguments! {
@@ -441,7 +441,12 @@ pub(crate) fn ioctl<S: Sys>(
         Control::CloseOnExec(closes) => open.set_closes_on_exec(&mut cx.at, fd, closes)?,
         Control::Nonblocking => {
             let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
-            file.change_flags(&mut cx.at, |flags| flags.nonblocking = on)
+            file.change_flags(&mut cx.at, |flags| {
+                if wrong!(FionbioForgetsTheRest) {
+                    *flags = FileFlags::default()
+                }
+                flags.nonblocking = on
+            })
         }
         Control::Ready => {
             let ready = match file.what() {
@@ -546,7 +551,7 @@ fn look<S: Sys>(
     asked: PollList,
     patience: Patience,
 ) -> Result<ReadyCount, Early> {
-    let range = asked.within(me.process.start.open_files(&mut cx.at))?;
+    let range = asked.within(me.about().open_files(&mut cx.at))?;
     let mut all = LongList::<PollFd, S>::copy(cx, range)?;
     let mut ready = 0u32;
     all.each_page(cx, |cx, page, _| {

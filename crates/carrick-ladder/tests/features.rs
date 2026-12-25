@@ -102,8 +102,15 @@ fn a_call_that_works_is_no_gap() {
             } else {
                 u32::MAX.into()
             };
-            // Nobody has written it for less than a whole set of signals.
-            let second = 8 * u64::from(*call == Call::RtSigpending);
+            let second = if *call == Call::RtSigpending {
+                // Nobody has written it for less than a whole set of signals.
+                8
+            } else if *call == Call::Futex {
+                // `FUTEX_WAKE`, the only one that somebody has written.
+                1
+            } else {
+                0
+            };
             let steps = [Step::Call([(*n).into(), first, second]), end];
             let gaps = missing(&mut host, job, Features::default(), &steps);
             assert_eq!(gaps, 0, "nobody has written {call:?}");

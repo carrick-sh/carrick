@@ -225,7 +225,7 @@ mod on_carrick {
     use carrick_bare::{HangLimit, alone, build_kernel};
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
-        run::{launch_file, parsed},
+        run::{launch_file, parsed, watched},
     };
     use carrick_wire::{Count, How};
     use std::time::Duration;
@@ -247,7 +247,7 @@ mod on_carrick {
             let life = |len: usize| {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
-                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
+                let machine = watched(machine.start(LIMIT.time() / 2).expect("a machine"));
                 // As long in both, so that the program's stack is the same.
                 let call = format!("call:{write:x},1,{from:x},{len:04x}");
                 let running = machine.run(launch_file(file.clone(), "asks", &[&call]));

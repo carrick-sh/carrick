@@ -92,6 +92,7 @@ mod libcs {
             SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,
             SYS_SETPGID SYS_setpgid, SYS_GETPGID SYS_getpgid, SYS_SETSID SYS_setsid, SYS_GETSID SYS_getsid,
             SYS_TKILL SYS_tkill, SYS_TGKILL SYS_tgkill, SYS_RT_SIGPENDING SYS_rt_sigpending, SYS_SET_TID_ADDRESS SYS_set_tid_address,
+            SYS_FUTEX SYS_futex,
             SYS_EXIT_GROUP SYS_exit_group, SYS_WAITID SYS_waitid, SYS_PPOLL SYS_ppoll,
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
             SYS_DUP3 SYS_dup3, SYS_PIPE2 SYS_pipe2, SYS_PRLIMIT64 SYS_prlimit64,

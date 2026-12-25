@@ -8,6 +8,7 @@ use crate::{
     args::not_copied,
     arguments,
     descriptors::{Next, What},
+    folders::in_turn,
     linux::{Early, LinuxThread},
     paths, signal,
     write::{behind, split},
@@ -16,7 +17,7 @@ use carrick_files::{Attr, Node, ReadEnd};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, Fd, Offset, Position, Whence};
 use carrick_mem::{Sys, Transfer, UserRange};
-use carrick_sync::{Locked, ObjectL, Until};
+use carrick_sync::{Locked, Mutex, ObjectL, PositionL, Until};
 use carrick_wire::wrong;
 use core::iter;
 
@@ -96,14 +97,16 @@ pub(crate) fn on<S: Sys>(
 /// Bare: a count of bytes, what the program has asked for.
 pub(crate) fn of_a_folder<S: Sys>(
     cx: &mut Cx<'_, S>,
-    next: &Locked<Next, ObjectL, S>,
+    me: &LinuxThread<S>,
+    next: &Mutex<Next, PositionL, S>,
     asked: usize,
-) -> Errno {
-    let from = next.with(&mut cx.at, |next, _| next.0);
-    if from.behind(asked as u64).is_none() && !wrong!(AFolderHasNoFarPlaces) {
-        Errno::EINVAL
-    } else {
-        Errno::EISDIR
+) -> Early {
+    match in_turn(cx, me, next, |next, _| next.0) {
+        Ok(from) if from.behind(asked as u64).is_none() && !wrong!(AFolderHasNoFarPlaces) => {
+            Errno::EINVAL.into()
+        }
+        Ok(_) => Errno::EISDIR.into(),
+        Err(why) => why,
     }
 }
 /// What was copied before the program's memory had a hole counts. If its thread has to end, nobody hears of it.
@@ -241,30 +244,42 @@ pub(crate) fn lseek<S: Sys>(
         return Err(Errno::EBADF.into());
     }
     let (whence, by) = (args.whence.read()?, args.by.read());
-    let (next, size) = match open.what() {
-        What::Null(_) => return Ok(Position::START),
+    match open.what() {
+        What::Null(_) => Ok(Position::START),
         What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
-            return Err(Errno::ESPIPE.into());
+            Err(Errno::ESPIPE.into())
         }
-        What::File(file, next) => (next, Position::new(attr(cx, me, file)?.size)),
-        What::Folder(_, next) => (next, None),
-    };
-    let end = || size.ok_or(Errno::EINVAL);
-    let to = next.with(&mut cx.at, |next, _| {
+        What::File(file, next) => {
+            let end = Position::new(attr(cx, me, file)?.size);
+            Ok(next.with(&mut cx.at, |next, _| next.moves(whence, by, end))?)
+        }
+        What::Folder(_, next) => Ok(in_turn(cx, me, next, |next, _| {
+            next.moves(whence, by, None)
+        })??),
+    }
+}
+impl Next {
+    /// `end` is the file's, if anybody knows one.
+    fn moves(
+        &mut self,
+        whence: Whence,
+        by: Offset,
+        end: Option<Position>,
+    ) -> Result<Position, Errno> {
+        let end = end.ok_or(Errno::EINVAL);
         let to = match whence {
             Whence::Start => by.as_a_place(),
-            Whence::Here => next.0.moved(by),
-            Whence::End => end()?.moved(by),
+            Whence::Here => self.0.moved(by),
+            Whence::End => end?.moved(by),
             Whence::Data | Whence::Hole => {
-                let (end, from) = (end()?, by.as_a_place());
+                let (end, from) = (end?, by.as_a_place());
                 let from = from.filter(|from| *from < end).ok_or(Errno::ENXIO)?;
                 Some(if whence == Whence::Data { from } else { end })
             }
         };
-        next.0 = to.ok_or(Errno::EINVAL)?;
-        Ok::<_, Errno>(next.0)
-    })?;
-    Ok(to)
+        self.0 = to.ok_or(Errno::EINVAL)?;
+        Ok(self.0)
+    }
 }
 
 #[cfg(test)]

@@ -3,8 +3,8 @@
 extern crate std;
 
 use crate::calls::{
-    CODE, DATA, PAGE, Texts, answers_of, boot_on, call, far, file, file_as, maps, names, no,
-    runs_in, segment,
+    CODE, DATA, PAGE, Texts, answers_of, boot_on, call, ends_with, far, file, file_as, maps, names,
+    no, runs_in, segment,
 };
 use crate::load::tests::refused;
 use carrick_arch::UserVa;
@@ -18,8 +18,8 @@ use carrick_ladder::{
     },
 };
 use carrick_linux::{About, Contents, Gid, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_linux_abi::{AuxKey, Errno, Features, First, LINUX, ThreadName, x86_64::*};
-use carrick_wire::{Cursor, StartError, bytes_of};
+use carrick_linux_abi::{AuxKey, Errno, Features, First, LINUX, Signal, ThreadName, x86_64::*};
+use carrick_wire::{Cursor, End, How, News, StartError, bytes_of};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString},
@@ -52,6 +52,10 @@ fn shows(steps: &[Step]) -> Vec<u8> {
 }
 /// An interpreter: its own head, and a page of code. `at` is where its file says that it goes.
 fn interpreter(kind: FileKind, at: u32, align: usize, code: &[u8]) -> Vec<u8> {
+    starts_at(PAGE as u32, kind, at, align, code)
+}
+/// The same, and its first step is this far behind its beginning.
+fn starts_at(entry: u32, kind: FileKind, at: u32, align: usize, code: &[u8]) -> Vec<u8> {
     let aligned = |segment| Segment {
         align: align as u64,
         ..segment
@@ -60,7 +64,7 @@ fn interpreter(kind: FileKind, at: u32, align: usize, code: &[u8]) -> Vec<u8> {
         aligned(segment(at, R, 0, PAGE, PAGE)),
         aligned(segment(at + PAGE as u32, RX, PAGE, code.len(), PAGE)),
     ];
-    file_as(kind, at + PAGE as u32, &parts, code)
+    file_as(kind, at + entry, &parts, code)
 }
 /// A program that wants whatever has this path. If it runs by itself, it says so.
 fn wants(path: &[u8]) -> Vec<u8> {
@@ -275,19 +279,26 @@ fn a_new_program_has_a_name_of_its_own() {
             call(SYS_WRITE, [1, at, ThreadName::LONGEST as u32 + 1]),
         ]
     };
-    let own = b"called by itself\0/nothing\0/names\0";
+    let mut texts = Texts::default();
+    let own = texts.at("called by itself");
+    // Nobody gets far with the first. Of the second it's known what it would be called, and then its interpreter lies on it.
+    let [nothing, in_the_way, next] =
+        ["/nothing", "/in_the_way", "/names"].map(|path| texts.at(path));
     let renamed = file(
         &[
             &[
-                call(SYS_PRCTL, [15, DATA]),
-                call(SYS_EXECVE, [DATA + 17, 0, 0]),
+                call(SYS_PRCTL, [15, own]),
+                call(SYS_EXECVE, [nothing, 0, 0]),
+                call(SYS_EXECVE, [in_the_way, 0, 0]),
             ][..],
             &says(DATA + 100),
-            &[call(SYS_EXECVE, [DATA + 26, 0, 0])],
+            &[call(SYS_EXECVE, [next, 0, 0])],
         ]
         .concat(),
-        own,
+        &texts.0,
     );
+    let in_the_way = wants(b"/on_it\0");
+    let on_it = interpreter(FileKind::FIXED, CODE, PAGE, &[]);
     let tells = file(&says(DATA), &[]);
     // It writes to the last page of its stack, because it has none of its own.
     let loads = [
@@ -301,6 +312,8 @@ fn a_new_program_has_a_name_of_its_own() {
         let image = || {
             let mut image = tree(&[
                 ("/names", RUNS, &tells),
+                ("/in_the_way", RUNS, &in_the_way),
+                ("/on_it", RUNS, &on_it),
                 ("/more than sixteen letters", RUNS, &tells),
                 ("/deep/names", RUNS, &tells),
                 ("/loads", RUNS, &loads),
@@ -359,10 +372,12 @@ fn a_mistake_on_the_way_leaves_the_old_program() {
         ("/wants_a_long_script", b"/long_script\0"),
         ("/wants_other_cpu", b"/other_cpu\0"),
         ("/wants_one_there", b"/on_the_program\0"),
+        ("/wants_one_far_off", b"/far_off\0"),
     ]
     .map(|(name, path)| (name, wants(path)));
     let nobody_wants = wants(b"/there_is/nothing\0");
     let on_the_program = interpreter(FileKind::FIXED, CODE, PAGE, &shows(&[]));
+    let far_off = starts_at(1 << 30, FileKind::MOVABLE, 0, PAGE, &shows(&[]));
     // Each runs the one before it. The first of these runs a program, and the first of the others wants one that isn't there.
     let nested: Vec<_> = [("", "/good"), ("lost_", "/there_is/nothing")]
         .into_iter()
@@ -379,6 +394,7 @@ fn a_mistake_on_the_way_leaves_the_old_program() {
     let mut files: Vec<(&str, About, &[u8])> = vec![
         ("/good", RUNS, &good),
         ("/on_the_program", RUNS, &on_the_program),
+        ("/far_off", RUNS, &far_off),
         ("/nobodys", NOBODY, &good),
         ("/empty", RUNS, b""),
         ("/63_bytes", RUNS, &good[..63]),
@@ -422,8 +438,9 @@ fn a_mistake_on_the_way_leaves_the_old_program() {
         ("/wants_a_script", Errno::EIO),
         ("/wants_a_long_script", Errno::ELIBBAD),
         ("/wants_other_cpu", Errno::ELIBBAD),
-        // Linux runs this one: `docs/linux.md`.
+        // Linux runs both: `docs/linux.md`. The second one dies there at its first step.
         ("/wants_one_there", Errno::ENOEXEC),
+        ("/wants_one_far_off", Errno::ENOEXEC),
         ("/to_nothing", Errno::ENOENT),
         ("/carriage_return", Errno::ENOENT),
         ("/to_a_folder", Errno::EACCES),
@@ -585,6 +602,55 @@ fn an_interpreter_gets_its_base() {
     })
 }
 
+/// It dies at its first step, and until then all is well: a launch succeeds, and so does an `execve`.
+///
+/// Linux says the same: `what_an_interpreter_may_be` in `carrick-linux-abi`.
+#[test]
+fn an_interpreter_may_start_where_it_has_no_code() {
+    alone(
+        "chain::tests::an_interpreter_may_start_where_it_has_no_code",
+        || {
+            const BEHIND: u32 = 2 * PAGE as u32;
+            const ITS_PLACE: u32 = 0x70_0000;
+            let program = wants(b"/ld\0");
+            let mut host = boot_on(1);
+            let mut job = 0;
+            for (name, entry, kind, its_place) in [
+                ("at its head", 0, FileKind::MOVABLE, 0),
+                ("at its head, with a place", 0, FileKind::FIXED, ITS_PLACE),
+                ("behind its code", BEHIND, FileKind::MOVABLE, 0),
+                (
+                    "behind its code, with a place",
+                    BEHIND,
+                    FileKind::FIXED,
+                    ITS_PLACE,
+                ),
+            ] {
+                let ld = starts_at(entry, kind, its_place, PAGE, &shows(&[]));
+                let image = || tree(&[("/ld", RUNS, &ld), ("/wants", RUNS, &program)]);
+                // The first of them makes no call at all, and the second one an `execve`.
+                let ways = both_ways("/wants", &["zero"], &[]);
+                for (what, calls) in ways.iter().zip([&[][..], &[0]]) {
+                    job += 1;
+                    let (said, answers, end) = ends_with(&mut host, job, |host| {
+                        launch_linux_in(host, image(), job, [0, 1, 0], what)
+                    });
+                    let dies = News::Ended(End {
+                        how: How::Faulted,
+                        code: Signal::SIGSEGV.get().into(),
+                    });
+                    assert_eq!(
+                        (&said[..], &answers[..], end),
+                        (&b""[..], calls, dies),
+                        "{name}"
+                    )
+                }
+            }
+            stop(host)
+        },
+    )
+}
+
 /// A script's own strings count against the limit that its caller has set, just as the caller's do. What the first argument took
 /// is free again. Nobody looks for the interpreter before that.
 ///
@@ -663,6 +729,12 @@ fn a_container_begins_where_it_says() {
             ("/three/both", RUNS, &here),
             ("/one/nobodys", NOBODY, &here),
             ("/two/bad", RUNS, &vec![b'x'; 100]),
+            (
+                "/two/far_off",
+                RUNS,
+                &starts_at(1 << 30, FileKind::MOVABLE, 0, PAGE, &shows(&[])),
+            ),
+            ("/two/wants_far_off", RUNS, &wants(b"/two/far_off\0")),
         ] {
             let file = packer.file(&at(path), about, Contents::Here(bytes.clone()));
             file.expect("it's new")
@@ -725,6 +797,8 @@ fn a_container_begins_where_it_says() {
                 (c"/two/both", c"/deep/show", &[], StartError::NotFound),
                 (c"/two/both", c"two", &[], StartError::BadProgram),
                 (c"/one/nobodys", c"/", &[], StartError::BadProgram),
+                // There is memory enough. The file is wrong.
+                (c"/two/wants_far_off", c"/", &[], StartError::BadProgram),
                 // It's there, and may be run. That it is no program is the end of the search.
                 (c"bad", c"/", &[all], StartError::BadProgram),
                 (c"", c"/", &[all], StartError::BadProgram),

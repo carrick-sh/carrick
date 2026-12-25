@@ -672,9 +672,46 @@ mod linux {
             to.put(&named).unwrap();
             file
         };
+        // Its head, which nobody may execute, and then a page of code. Its first step is `entry` behind its beginning.
+        let starts = |kind, at: u64, entry: u64| {
+            let parts = [
+                load(SegmentFlags::READ, 0, at, P, P),
+                load(RX, P, at + P, P, P),
+            ];
+            let header = FileHeader {
+                kind,
+                ..header(at + entry, parts.len())
+            };
+            nameless(&file(&header, &parts, &good[PAGE..]))
+        };
+        let (fixed, movable) = (FileKind::FIXED, FileKind::MOVABLE);
+        const DIES: Result<i32, i32> = Ok(-libc::SIGSEGV);
         let mut wrong = Vec::new();
         for (name, interpreter, linux) in [
             ("a good one", nameless(&good), Ok(9)),
+            ("one in two parts", starts(fixed, 0x60_0000, P), Ok(9)),
+            ("one that goes anywhere", starts(movable, 0, P), Ok(9)),
+            (
+                "one that starts at its head",
+                starts(fixed, 0x60_0000, 0),
+                DIES,
+            ),
+            (
+                "the same, and it goes anywhere",
+                starts(movable, 0, 0),
+                DIES,
+            ),
+            (
+                "one that starts behind its code",
+                starts(fixed, 0x60_0000, 2 * P),
+                DIES,
+            ),
+            // Carrick doesn't start this one: `docs/linux.md`.
+            (
+                "one that starts far outside itself",
+                starts(movable, 0, 1 << 30),
+                DIES,
+            ),
             ("one that wants another", nameless(&dynamic), Ok(9)),
             ("one that nobody may run", nobodys(&good), Err(libc::EACCES)),
             (
@@ -702,7 +739,8 @@ mod linux {
             ),
         ] {
             let real = run(&of(&interpreter), &[c"p"], &[]);
-            let real = real.map(|(ended, _)| ended.code().unwrap_or(-1));
+            let real = real.map(|(ended, _)| ended.code().or(ended.signal().map(|its| -its)));
+            let real = real.map(|end| end.expect("it has ended"));
             let real = real.map_err(|why| why.raw_os_error().unwrap());
             if real != linux {
                 wrong.push(format!("{name}: {real:?}"))

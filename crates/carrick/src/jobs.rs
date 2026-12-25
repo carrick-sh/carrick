@@ -61,13 +61,19 @@ struct Now {
     /// What went wrong first.
     fault: Option<String>,
     /// The embedder waits no longer for the kernel. Any other reason is a better one.
-    late: Option<String>,
+    late: Option<Late>,
     registers: Vec<(CpuId, RegisterFile)>,
     /// How many CPUs' threads are still there.
     here: u32,
     over: Option<Over>,
 
     doorbells: u64,
+}
+#[derive(Clone)]
+struct Late {
+    why: String,
+    /// What everybody waited for then.
+    stood: Vec<String>,
 }
 /// Why there is no machine any more.
 enum Over {
@@ -472,7 +478,6 @@ impl Board {
         }
         let ended = question.stop();
         if !wrong!(NobodyHurries) {
-            // What a program has started may go on after it, and still write.
             self.now().let_go(&ended);
         }
         let goes_on = |now: &mut Now| now.over.is_none();
@@ -824,8 +829,50 @@ impl Board {
         now.leaving || now.has_failed()
     }
     /// The embedder waits no longer. Whoever calls it kicks the CPUs after that.
-    pub fn note_late(&self, why: String) {
-        self.now().late = Some(why);
+    pub fn note_late(&self, why: String, stood: Vec<String>) {
+        self.now().late = Some(Late { why, stood });
+    }
+    /// What everybody waits for, for people. It takes nobody's word but the kernel's requests and our own answers.
+    pub fn stands(&self) -> Vec<String> {
+        let now = self.now();
+        let mut all = Vec::new();
+        for (id, job) in &now.jobs {
+            all.push(format!("program {id}: {:?}", job.state));
+        }
+        let to = |to: &To| match to {
+            To::Memory(_) => "memory",
+            To::Thread(Way::Pipe(..)) => "a pipe",
+            To::Thread(Way::Lent(..)) => "a file of this process",
+        };
+        for (id, sink) in &now.offers {
+            let (job, to) = (sink.job.0, to(&sink.to));
+            all.push(format!(
+                "output {id} of program {job}, to {to}: the kernel hasn't opened it"
+            ))
+        }
+        for (id, sink) in &now.streams {
+            let (job, to, sending) = (sink.job.0, to(&sink.to), sink.sending);
+            let closing = if sink.closing {
+                ", and the kernel wants to close it"
+            } else {
+                ""
+            };
+            all.push(format!(
+                "stream {id} of program {job}, to {to}: open, and {sending} pieces are being written{closing}"
+            ))
+        }
+        let asks = if now.asking.is_some() {
+            "asks"
+        } else {
+            "doesn't ask"
+        };
+        let stopping = if now.stopping {
+            ", and it's to stop"
+        } else {
+            ""
+        };
+        all.push(format!("the kernel {asks} for the next command{stopping}"));
+        all
     }
     /// The first one counts, and the others follow from it.
     pub fn note_fault(&self, why: String) {
@@ -882,15 +929,20 @@ impl Board {
 
         let mut now = self.now();
         let registers = take(&mut now.registers);
+        let late = now.late.clone();
+        let (late, stood) = late
+            .map(|late| (Some(late.why), late.stood))
+            .unwrap_or_default();
         let wreck = |why| {
             Over::Wreck(Arc::new(Wreck {
                 why,
                 crashes,
                 registers,
+                stood,
             }))
         };
         // They stay, in case we panic and come again. The thread for the pipes may have panicked just now.
-        let over = match (now.fault.clone(), no_cpu, now.late.clone()) {
+        let over = match (now.fault.clone(), no_cpu, late) {
             (Some(why), _, _) => wreck(why),
             (None, Some((cpu, CpuError(why))), _) => Over::NoCpu(cpu, why),
             (None, None, Some(late)) => wreck(late),
@@ -1311,7 +1363,7 @@ mod tests {
     fn a_kernel_that_is_late_may_have_a_reason() {
         let ends = |fault: Option<&str>, no_cpu: Option<&'static str>| {
             let board = board();
-            board.note_late("too late".into());
+            board.note_late("too late".into(), Vec::new());
             if let Some(why) = fault {
                 board.note_fault(why.into());
             }

@@ -934,11 +934,7 @@ impl Linux {
             .arg(format!("{}{}", self.ours, first[0]))
             .args(&first[1..])
             .args(case.env)
-            .arg(match case.is_ours {
-                true => format!("{}{}", self.ours, case.program),
-                false => format!("/{}", case.program),
-            })
-            .args(case.args);
+            .args(case.started_in(self.ours));
         // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
         // nothing to stop.
         docker(&mut create)?;
@@ -1014,7 +1010,8 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// itself with 125 or more. Somebody else's may: a loader ends with 127 and dash with 255. Then Docker has no complaint of its own, and
 /// whoever calls this has asked it.
 ///
-/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended.
+/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended, and so does the program that starts
+/// the one of [`Form::Execed`](programs::Form::Execed).
 pub fn status(said: RecordStatus, is_ours: bool) -> Result<RecordStatus, String> {
     match said {
         RecordStatus::Exited(0..125) => Ok(said),

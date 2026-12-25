@@ -84,6 +84,8 @@ pub const RUN_ALREADY: &[&str] = &[
     "mapfixed",
     "mapfixedfork",
     "mmap",
+    "mmap-limits",
+    "mmap-descriptors",
     "mprotect-file",
     "newfstatat",
     "openempty",
@@ -229,6 +231,7 @@ const SLICE_3: Early = Early {
         linux("newfstatat"),
         three("openempty"),
         linux("prctl"),
+        linux("prlimit64"),
         three("recursionguard"),
         three("rlimitasdata"),
         three("rlimitnofile"),
@@ -320,6 +323,11 @@ const SLICE_3: Early = Early {
             name: "prctl-memory",
             args: &["memory"],
             ..Case::plain("prctl")
+        },
+        Case {
+            name: "prlimit64-memory-more",
+            args: &["memory-more"],
+            ..Case::plain("prlimit64")
         },
         Case::plain("recursionguard"),
         Case::plain("rlimitasdata"),
@@ -580,6 +588,8 @@ const fn with_an_owner(case: &'static str) -> Later {
         why: LOCKS_WITH_AN_OWNER,
     }
 }
+/// This slice also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit
+/// is refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
 const SLICE_4: Early = Early {
     slice: 4,
     image: Image::Small,

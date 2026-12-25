@@ -343,7 +343,12 @@ impl<S: Sys> Ring<S> {
     ///
     /// Bare: a count of bytes.
     fn bytes(&self) -> usize {
-        let all = self.slots.iter().flatten();
+        let counted = if wrong!(OnlyTheFirstPageIsReady) {
+            1
+        } else {
+            self.slots.len()
+        };
+        let all = self.slots.iter().flatten().take(counted);
         all.map(|page| page.bytes.len()).sum()
     }
     fn pop(&mut self) -> Option<Page<S>> {

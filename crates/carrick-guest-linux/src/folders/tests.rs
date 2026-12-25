@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::Step,
+    fake_cpu::{Host, Step},
     hosted::{
         self, File, LinuxLaunch, ROOM, Slow, launch_linux_in, linux_files, only_one_is_at, stop,
     },
@@ -259,8 +259,8 @@ fn an_entry_says_what_the_file_is() {
     })
 }
 
-/// Both have copied the same names before either claims them: they are held where their buffers begin. Every list is full, so
-/// there are just as many as the names need.
+/// Both want the first names at once. One of them is held where his buffer begins, and the other one waits for his turn meanwhile.
+/// Every list is full, so there are just as many as the names need.
 #[test]
 fn two_processes_list_one_folder() {
     const TIMES: usize = 20;
@@ -303,7 +303,7 @@ fn two_processes_list_one_folder() {
         let mut slow = Slow::new(ROOM);
         launch_linux_in(&mut host, packer, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
-        both_are_at(&host, [to, to]);
+        only_one_is_at(&host, to.into());
         host.let_go(to.into());
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, ENDED)));
@@ -367,12 +367,14 @@ fn a_long_list_is_one_answer() {
     })
 }
 
-/// A child seeks back to the beginning while its parent has 256 names and copies the next ones.
+/// A child seeks back to the beginning while its parent has 256 names and copies the next ones. It waits until they are copied, as it
+/// does on Linux until the whole list is done.
 #[test]
-fn a_seek_in_the_middle_ends_a_list() {
-    alone("folders::tests::a_seek_in_the_middle_ends_a_list", || {
-        a_child_seeks_back(When::InTheCopy)
-    })
+fn a_seek_in_the_middle_waits_for_the_copy() {
+    alone(
+        "folders::tests::a_seek_in_the_middle_waits_for_the_copy",
+        || a_child_seeks_back(When::InTheCopy),
+    )
 }
 /// The same while the parent copies nothing. There is one CPU, and the child waits for a byte from its parent, which lists right
 /// after that. No time passes, and the host has nothing to say. So the child's turn comes when the parent gives way, and not before.
@@ -399,6 +401,8 @@ fn a_child_seeks_back(when: When) {
     let to = DATA + PAGE as u32;
     // The pipe's ends are the next descriptors.
     let (reading, writing, ends, byte) = (FOLDER + 1, FOLDER + 2, gate + 8, gate + 16);
+    // The child comes here once it has gone back.
+    let behind = gate + 24;
     let stop_here = Step::Load(gate.into());
     let (childs, parents) = match when {
         When::InTheCopy => (vec![stop_here], vec![]),
@@ -407,7 +411,8 @@ fn a_child_seeks_back(when: When) {
             vec![stop_here, call(SYS_WRITE, [writing, byte, 1])],
         ),
     };
-    let child = [childs, vec![call(SYS_LSEEK, [FOLDER, 0, SET])]].concat();
+    let back = [call(SYS_LSEEK, [FOLDER, 0, SET]), Step::Load(behind.into())];
+    let child = [childs, back.to_vec()].concat();
     let lists = [
         call(SYS_GETDENTS64, [FOLDER, to, ROOM]),
         call(SYS_WRITE, [1, to, ROOM]),
@@ -430,8 +435,11 @@ fn a_child_seeks_back(when: When) {
     match when {
         When::InTheCopy => {
             both_are_at(&host, [gate, second]);
+            host.hold(behind.into());
             host.let_go(gate.into());
             slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, second.into());
+            host.let_go(behind.into());
             host.let_go(second.into())
         }
         When::InThePause => {
@@ -450,9 +458,93 @@ fn a_child_seeks_back(when: When) {
     let list = entries(&list[..first]);
     let once: BTreeSet<_> = names(&list).into_iter().collect();
     assert_eq!(once.len(), list.len(), "a name twice in one answer");
-    assert_eq!(list.len(), 256, "what it had before the seek");
+    let before = match when {
+        When::InTheCopy => 512,
+        When::InThePause => 256,
+    };
+    assert_eq!(list.len(), before, "what it had before the seek");
     assert_eq!(names(&entries(next)), ["."]);
     stop(host)
+}
+
+/// A child lists a folder and is held in the middle of the copy. Another one wants that folder too, and waits. Its parent sends it a
+/// signal, and it's gone while the first one is still held.
+///
+/// This was a list that lost its place to somebody who seeks all the time, tried again and again, and didn't hear SIGQUIT.
+#[test]
+fn whoever_waits_for_a_folder_hears_a_signal() {
+    const LISTS: u32 = 2;
+    const WAITS: u32 = 3;
+    const SIGQUIT: u32 = 3;
+    const SIGKILL: u32 = 9;
+    const LEN: u32 = 1000;
+    alone(
+        "folders::tests::whoever_waits_for_a_folder_hears_a_signal",
+        || {
+            let mut host = boot_on(3);
+            let to = DATA + PAGE as u32;
+            // The other one has a buffer where nobody is held.
+            let other = to + 2048;
+            let (waits, kills, gone, status) = (DATA + 1024, DATA + 1032, DATA + 1040, DATA + 1048);
+            let list = |to| call(SYS_GETDENTS64, [FOLDER, to, LEN]);
+            let rows = [
+                ("a list", list(other), SIGQUIT),
+                ("a list", list(other), SIGKILL),
+                ("a seek", call(SYS_LSEEK, [FOLDER, 0, SET]), SIGQUIT),
+                ("a read", call(SYS_READ, [FOLDER, other, LEN]), SIGQUIT),
+            ];
+            for (job, (what, step, signal)) in (1..).zip(rows) {
+                let mut texts = Texts::default();
+                let path = texts.at("/all");
+                let parent = [
+                    Step::Load(kills.into()),
+                    call(SYS_KILL, [WAITS, signal]),
+                    call(SYS_WAIT4, [WAITS, status, 0, 0]),
+                    call(SYS_WRITE, [1, status, 4]),
+                    Step::Load(gone.into()),
+                    call(SYS_WAIT4, [LISTS, status, 0, 0]),
+                    call(SYS_WRITE, [1, status, 4]),
+                ];
+                let both = forks(&[Step::Load(waits.into()), step], &parent);
+                let steps = [&[call(SYS_OPEN, [path, 0])], &forks(&[list(to)], &both)[..]].concat();
+                let program = file_with(&steps, &texts.0, 2 * PAGE);
+                let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+                for place in [waits, kills, gone, to] {
+                    host.hold(place.into())
+                }
+                let mut slow = Slow::new(ROOM);
+                let image = tree((0..10).map(|n| format!("{n}")));
+                launch_linux_in(&mut host, image, job, [0, 1, 0], &program);
+                slow.serve(&mut host, |_, _| ());
+                let at = |host: &Host| {
+                    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                    held.sort();
+                    held
+                };
+                assert_eq!(at(&host), [waits, kills, to].map(u64::from));
+                host.let_go(waits.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(at(&host), [kills, to].map(u64::from), "{what} waits");
+                host.let_go(kills.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(
+                    at(&host),
+                    [gone, to].map(u64::from),
+                    "{what} waits for its turn, and gets signal {signal}: it hears nothing"
+                );
+                host.let_go(gone.into());
+                host.let_go(to.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job, ENDED)));
+                assert_eq!(
+                    slow.closed[0],
+                    bytes_of(&[signal, 0]),
+                    "{what}: how both ended"
+                );
+            }
+            stop(host)
+        },
+    )
 }
 
 /// There is one CPU, so nobody hears of the kill unless the list gives way.

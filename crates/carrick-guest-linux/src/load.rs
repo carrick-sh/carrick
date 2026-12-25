@@ -166,7 +166,7 @@ where
     if !wrong!(ANewProgramHasNoHeap) {
         let highest = its.filter(|_| wrong!(TheHeapIsBehindTheInterpreter));
         let heap = behind(highest.as_ref().unwrap_or(program));
-        by.with(|at, me| begin_heap(space, at, me, heap))
+        by.with(|at, me| begin_heap(space, at, me, heap, begins_at(range, stack)))
             .or(Err(StartError::Killed))?
     }
     Ok(start)
@@ -189,7 +189,14 @@ fn put_somewhere<'a, S: Sys>(
                 all.gap(at, me, room).ok_or(MapError::NoMemory)
             })
         })?;
-        its = its.moved_to(gap.start).ok_or(StartError::NoMemory)?
+        // There is room for all of its parts. So it's the file's own mistake: it starts too far behind them.
+        its = its
+            .moved_to(gap.start)
+            .ok_or(if wrong!(AnOddFileIsNoMemory) {
+                StartError::NoMemory
+            } else {
+                StartError::BadProgram
+            })?
     }
     put_parts(space, by, file, &its)?;
     Ok(its)
@@ -515,6 +522,19 @@ fn fill_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     }
     allow(space, by, range, Some(rights))?;
     Ok(sp)
+}
+/// On Linux a program's first stack has a page for each that its strings are in, and 32 below them. That is so whatever else it
+/// finds there *(record: `prlimit64-memory`)*.
+fn begins_at(range: VaRange, stack: &FirstStack<'_>) -> UserVa {
+    const BELOW: usize = 32;
+    let strings = if wrong!(LongStringsAreOnePage) {
+        1
+    } else {
+        stack.strings().div_ceil(PAGE)
+    };
+    let pages = Pages(strings.saturating_add(BELOW));
+    let begins = UserVa::new(range.end().saturating_sub(pages.bytes()));
+    begins.map_or(range.start, |begins| begins.max(range.start))
 }
 /// From wherever the strings are into the new space.
 struct Moves<'a, S: Sys, L, F> {

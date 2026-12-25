@@ -11,7 +11,7 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{launch, launch_file, on_carrick, on_linux},
+    run::{launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
@@ -48,7 +48,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
@@ -593,6 +593,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
+        | Call::Futex
         | Call::Rseq
         | Call::Prlimit64
         | Call::Getrandom

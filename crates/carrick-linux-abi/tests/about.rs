@@ -104,6 +104,13 @@ fn what_ioctl_is_asked() {
         (HIGH | 0x5421, Some(Control::Nonblocking)),
         (0x541b, Some(Control::Ready)),
         (0x5452, Some(Control::Another)),
+        // FS_IOC_GETFSUUID, and five that keep blocks for a file or clear some.
+        (0x8011_1500, Some(Control::Another)),
+        (0x4030_5828, Some(Control::Another)),
+        (0x4030_5829, Some(Control::Another)),
+        (0x4030_582a, Some(Control::Another)),
+        (0x4030_582b, Some(Control::Another)),
+        (0x4030_5839, Some(Control::Another)),
         // TCGETS and TIOCGWINSZ: whoever asks whether this is a terminal.
         (0x5401, None),
         (0x5413, None),

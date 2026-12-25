@@ -4,6 +4,10 @@ carrick_wire::mistakes! {
     SmallWritesSplit => ["carrick-guest-linux pipe::tests::a_short_write_goes_in_whole_or_not_at_all" says "and a write of 6"];
     /// A write takes one page more than it needs, and gives it back.
     AWriteTakesASpare => ["carrick-ladder a_pipe_costs_exactly_this" says "100 rounds of pipe on 1 CPUs"];
+    /// With more than one CPU, whoever writes to a pipe is queued four times for nothing. A byte there and back takes at most six turns
+    /// there, and maybe none, so seven more always show. It has two writes, so this makes eight.
+    AByteTakesFourMore => ["carrick-ladder a_pipe_costs_exactly_this"
+        says "in the machine's whole life, and 1207 are the most"];
     /// A short write waits for a free page, although it fits into the last one.
     NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
     /// Whoever comes to the front of the line sleeps, and doesn't look whether it can go.
@@ -46,4 +50,6 @@ carrick_wire::mistakes! {
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
     /// The last reader goes, and no writer hears of it.
     HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
+    /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
+    OnlyTheFirstPageIsReady => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read"];
 }
