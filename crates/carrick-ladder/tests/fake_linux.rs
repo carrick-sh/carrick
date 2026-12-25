@@ -348,7 +348,7 @@ fn without_memory_from(last: u64, program: &[u8]) {
     slow.serve(&mut host, |_, _| ());
     assert!(
         slow.news.contains(&(1, EXITED)),
-        "whoever has no memory is killed, and the first one hears so: {:?}",
+        "a child without memory is killed, and the first one hears so: {:?}",
         slow.news
     );
     host.let_go(THERE);
