@@ -1505,8 +1505,10 @@ impl<S: Sys> Space<S> {
         if let Some(done) = self.touch(at, me, va, access, has, &f)? {
             return Ok(done);
         }
-        // It may have to sleep now, and whoever makes that change may need a page.
-        has.give_back(at);
+        // It sleeps now, and somebody else may need a page.
+        if !wrong!(ASleeperKeepsItsFrames) {
+            has.give_back(at)
+        }
         if wrong!(AWaitForARightIsTwo) {
             self.change(at, me, |_, _| Ok::<_, Killed>(()))?
         }

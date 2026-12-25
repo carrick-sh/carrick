@@ -221,6 +221,8 @@ carrick_wire::mistakes! {
         says "10 pages of another mapping lie before it"];
     /// Pages that came for nothing are free only after the next drain point.
     UnusedPagesTakeTheirTime => ["carrick-ladder what_a_wish_took_is_there_for_others" says "free at once"];
+    /// Whoever sleeps until a change of rights is over keeps the frames that it took before, and needs none of them.
+    ASleeperKeepsItsFrames => ["carrick-ladder whoever_waits_for_a_right_has_no_frames" says "it sleeps, and still has frames"];
     /// Pages that came together are counted as one that is out, and each comes back by itself.
     ARunIsCountedOnce => ["carrick-ladder rows::new_pages_in_order_come_together"
         says "PAGE: more frames came back than were out"];

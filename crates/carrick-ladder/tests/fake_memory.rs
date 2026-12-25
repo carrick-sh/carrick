@@ -2892,6 +2892,78 @@ fn what_a_wish_took_is_there_for_others() {
         })
     })
 }
+/// A thread has taken 8 frames for one page that it needs and 7 that it would like. Then another one brings that page, and begins a
+/// change of rights in two pieces. So the first thread sleeps until that is over, and gives back all 8 before it does.
+#[test]
+fn whoever_waits_for_a_right_has_no_frames() {
+    static BRINGS: Meeting = Meeting::new("a page comes while somebody has frames for it");
+    static CHANGES: Meeting =
+        Meeting::new("a touch comes in the first piece of a change of rights");
+    alone("whoever_waits_for_a_right_has_no_frames", || {
+        on(2, 16 << 20, 0, |cx| {
+            let long = pages(512, 600);
+            let first = (cx.cpu.0 == 0).then(|| {
+                let space = begun(cx, 8);
+                map(cx, &space, Some(long.start), long.pages.0, WRITE).expect("room");
+                touch(cx, &space, long);
+                protect(cx, &space, pages(512, 512), Some(READ)).expect("it's mapped");
+                space.leave()
+            });
+            let space = Active::new(space_tests::from_the_first(cx, first));
+            let at = pages(8, 1).start;
+            if cx.cpu.0 == 0 {
+                let (mut brings, mut changes) = (BRINGS.comes(1), CHANGES.stays(1));
+                brings.wait();
+                write(cx, &space, at, 1).expect("it may be written");
+                let mut pieces = 0;
+                let done = space.change(&mut cx.at, &cx.me, |mapped, at| {
+                    mapped.protect(at, &cx.me, long, |part| {
+                        pieces += 1;
+                        if pieces == 1 {
+                            brings.come();
+                            changes.stay()
+                        }
+                        let (rights, mark) = (Some(WRITE), part.mark);
+                        Some(Allowed { rights, mark })
+                    })
+                });
+                done.expect("it's mapped")
+            } else {
+                let (mut brings, mut changes) = (BRINGS.stays(1), CHANGES.comes(1));
+                // First it waits for the list, and is next. Then it waits for the change.
+                let mut out = Vec::new();
+                let falls_asleep = || {
+                    out.push(left()[0]);
+                    if out.len() == 1 {
+                        changes.wait();
+                        changes.come()
+                    }
+                    out.len() == 2
+                };
+                let has_frames = Place::Counts(Count::FrameOut);
+                let done = OneEach::during(
+                    has_frames,
+                    || brings.stay(),
+                    || {
+                        OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
+                            write(cx, &space, at, 2)
+                        })
+                    },
+                );
+                done.expect("the other one has brought it");
+                assert_eq!(out[0] - out[1], 8, "it sleeps, and still has frames")
+            }
+            cx.meet();
+            drop(space);
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "all that")
+            }
+            cx.meet()
+        })
+    })
+}
 /// Programs ran code in frames that are free again. One of them is now a page that nobody has written to, and that may be run
 /// from the start. Whoever runs that finds zeros.
 ///
