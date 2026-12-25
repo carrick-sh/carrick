@@ -140,7 +140,7 @@ pub fn moved_code_runs(cx: &mut Cx) {
         let old = va((1 << 30) + (from * PAGE) as u64);
         let new = va((1 << 31) + (to * PAGE) as u64);
         let space = Active::own(cx);
-        let mut comes = |cx: &mut Cx, first: u16| {
+        let comes = |cx: &mut Cx, first: u16| {
             map(cx, &space, Some(old), PAGES, WRITE).expect("room");
             for n in 0..PAGES {
                 let mut code = [0; 8];
