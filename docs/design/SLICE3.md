@@ -627,7 +627,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed` and `mapfixedfork` pass. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed` and `mapfixedfork` pass. The last two need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, so they wait for a container with an image in the ladder. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 

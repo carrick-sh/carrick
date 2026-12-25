@@ -1,5 +1,5 @@
-//! Programs of slices that haven't begun. **None of them is known to pass, and nothing here runs them on carrick.** All
-//! that we have is what real Linux says to each, so that a slice finds its yardstick ready.
+//! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass, and nothing runs the others on
+//! carrick.** All that we have of those is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
 //! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
 //! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
@@ -46,6 +46,10 @@ pub enum Until {
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
 pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
+
+/// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
+/// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
+pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork"];
 
 /// The cases to which Linux says something else on arm64 than on x86-64. Five ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
