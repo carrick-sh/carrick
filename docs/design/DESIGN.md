@@ -430,7 +430,7 @@ impl<S: Sys> Space<S> {
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
     /// The personality looks and changes, and nobody else changes anything meanwhile. Only a kill ends the wait for it.
     pub fn change<H: MayWaitForever, R, E: From<Killed>>(&self, at: &mut At<H>, me: &Current<S>, f: impl FnOnce(&mut Mappings<S>, &mut At<ChangeL>) -> Result<R, E>) -> Result<R, E>;
-    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
+    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>, goes: impl Fn(&Part) -> bool) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. It has the mappings that `goes` says. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
 /// What `change` lends. Which rules a call has is the personality's business: whether a place may be replaced, how much it may promise.
@@ -500,7 +500,7 @@ impl<A: Arch> Container<A> {
 impl<A: Arch> Cx<'_, A> {
     pub fn end_process(&mut self, end: End);  // only a process sets its own code
     pub fn thread(&self) -> &Ref<Thread<A>>;  // for a personality that wants to `post` to it later
-    pub fn fork(&mut self, child: Roles<A>, change: impl FnOnce(&mut A::Regs)) -> Result<ForkReady<A>, NoFork>;  // nobody can see it yet. To give it up, drop it
+    pub fn fork(&mut self, child: Roles<A>, goes: impl Fn(&Part) -> bool, change: impl FnOnce(&mut A::Regs)) -> Result<ForkReady<A>, NoFork>;  // nobody can see it yet. To give it up, drop it
     pub fn narrow(&mut self) -> Result<Sole, Killed>;  // exec, like the next two
     pub fn commit_space(&mut self, s: &Sole, new: Ref<Space<A>>) -> OldSpace<A>;
     pub fn reopen(&mut self, s: Sole);
