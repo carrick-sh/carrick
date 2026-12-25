@@ -629,7 +629,7 @@ const SLICE_2: &[Case] = &[
         brings: &["storm"],
         ..Case::plain("storm")
     },
-    // Without what still needs `kill` or `execve`.
+    // Only children that end by themselves. Here these meet each other far more often than in the whole storm.
     Case {
         name: "storm-exit-orphan",
         args: &["exit", "orphan"],
@@ -674,6 +674,22 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "ends-exit",
         args: &["exit", "2000"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-orphan",
+        args: &["orphan", "2000"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-exec",
+        args: &["exec", "2000"],
+        brings: &["ends"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-kill",
+        args: &["kill", "2000"],
         ..Case::plain("ends")
     },
     // What a round of these costs, `tests/children.rs` counts.
@@ -917,6 +933,11 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         name: "storm-exit-orphan-in-a-child",
         args: &["exit", "orphan"],
         ..Case::plain("storm").in_a_child()
+    },
+    Case {
+        name: "ends-orphan-in-a-child",
+        args: &["orphan", "2000"],
+        ..Case::plain("ends").in_a_child()
     },
     Case {
         name: "clones-in-a-child",

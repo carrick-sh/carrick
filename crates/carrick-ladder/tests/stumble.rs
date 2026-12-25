@@ -534,7 +534,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 53] = [
+const AFTER: [(&str, &[End]); 56] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -571,8 +571,11 @@ const AFTER: [(&str, &[End]); 53] = [
     ("wait4-groups", &[exits(0), exits(1)]),
     ("wait4-ignored", &[exits(0), exits(1)]),
     ("wait4-options", &[exits(0), exits(1)]),
-    // It counts the children that have ended as they should.
+    // It counts those that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
+    ("ends-orphan", &[exits(0), exits(1)]),
+    ("ends-exec", &[exits(0), exits(1)]),
+    ("ends-kill", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
@@ -1135,39 +1138,56 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
 }
-/// There is no memory for a page of a child, and before the child can end for that, its parent's signal has ended it. The parent
-/// can't tell. `carries` kills its last 400 children one after another at some moment, so that happens to them by chance too.
+/// There is no memory for a page of a child, and before the child can end for that, a signal has ended it. Its parent can't tell.
+/// In `carries` that happens by chance too (#4908).
 ///
-/// Each of these children has a while before its signal comes, but a slow one may never get to its place.
+/// In `kills`, "a child that waits" forks, and its own child tells process 1 that all is ready. Only then does the signal come. If
+/// the first child lacks a page right after its fork, it waits there for the signal, so no time decides about that. Only if it's
+/// slower on its way there than its child, process 1 and the signal together, the run says nothing, and there's another one.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_signal_may_come_before_the_end() {
+    const TRIES: u32 = 40;
+    /// The first thing that this thread wants after its fork. No page takes as many steps as a fork.
+    fn after_its_fork(who: u32, list: &[Place]) -> Option<Place> {
+        let its = || list.iter().filter(|place| place.who == who);
+        let fork = its().max_by_key(|place| place.step)?.errand;
+        its().find(|place| place.errand > fork).copied()
+    }
     carrick_bare::alone(LIMIT, || {
-        let all = Program::all(|name| name == "carries");
+        let all = Program::all(|name| name == "kills");
         let [program] = &all[..] else {
-            panic!("there is one `carries`")
+            panic!("there is one `kills`")
         };
         let mut test = Stumbles::new(2);
-        let mut came_of_it = BTreeMap::new();
-        // SIGTERM ends the even ones, and SIGKILL the odd ones. The first thing that any of them does is a write to its stack.
-        for who in (300..=409).step_by(9) {
-            let place = Spots::Late(Place {
-                who,
-                errand: 1,
-                step: 0,
+        // Process 1 makes six children for each signal, one after another, and the third one makes one of its own.
+        for (signal, who) in [("SIGTERM", 4), ("SIGKILL", 11)] {
+            let mut in_vain = Vec::new();
+            let came_first = (0..TRIES).any(|_| {
+                let its = test.looks_at(program, Stumble::NoMemory, 0);
+                let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+                let place = after_its_fork(who, &its.list.expect("it has few places"));
+                let came = place.map_or(Ok(Came::Missed), |place| {
+                    let budget = &mut Budget::of_one_in(1);
+                    test.stumble(program, Stumble::NoMemory, Spots::Late(place), budget)
+                });
+                let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
+                // If its parent copies a page first, the child has a fault less before its fork. So the fork itself may have the
+                // name of this place, and it's refused.
+                assert!(
+                    matches!(came, Came::EndedBefore | Came::Missed | Came::Refused),
+                    "{signal} should have come first, and it was {came:?}"
+                );
+                if came != Came::EndedBefore {
+                    in_vain.push(came)
+                }
+                came == Came::EndedBefore
             });
-            let budget = &mut Budget::of_one_in(1);
-            let came = test.stumble(program, Stumble::NoMemory, place, budget);
-            let came = came.unwrap_or_else(|why| panic!("thread {who}: {why}"));
-            *came_of_it.entry((came, who % 2)).or_insert(0) += 1
-        }
-        println!("{came_of_it:?}");
-        for (signal, odd) in [("SIGTERM", 0), ("SIGKILL", 1)] {
-            let has_come = came_of_it.contains_key(&(Came::EndedBefore, odd));
-            assert!(has_come, "{signal} never came first: {came_of_it:?}")
+            assert!(came_first, "{signal} never came first: {in_vain:?}");
+            println!("{signal} came first, and before that {in_vain:?}")
         }
     })
 }

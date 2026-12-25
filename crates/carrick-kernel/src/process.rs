@@ -398,7 +398,9 @@ impl<S: Sys> Members<S> {
             } else {
                 Noted::EndedBefore
             };
-            thread.errand.note(noted)
+            if first || !wrong!(NobodySaysItCameSecond) {
+                thread.errand.note(noted)
+            }
         }
         if first && !wrong!(KillTellsNobody) {
             thread.kill(at)
