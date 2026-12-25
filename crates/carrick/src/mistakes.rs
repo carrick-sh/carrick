@@ -45,6 +45,9 @@ carrick_wire::mistakes! {
     ACloseMayForgetSome => [
         "carrick jobs::tests::a_close_says_how_many_came_before_it" says "2 have come, and it says 1",
         "carrick a_malformed_slot_stops_the_machine" says "closing after more than it says: the machine went on"];
+    /// The host counts the `Close` among the requests that came before it, and refuses a kernel that has counted right. Whoever waits
+    /// for that close has to hear of it.
+    ACloseCountsItself => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "nobody told it"];
     /// The host forgets to count a `Recv`. Then it stops a kernel that has counted right.
     ARecvDoesntCount => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
         says "after an `Open` and a `Recv`"];

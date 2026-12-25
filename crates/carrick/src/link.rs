@@ -384,7 +384,7 @@ impl Wire {
         let now = SystemTime::now();
         let hz = NonZeroU64::new(self.record.counter_hz).unwrap_or(NonZeroU64::MIN);
         let age = |time| {
-            let zero = wall_at_zero(now, Ticks(time), hz);
+            let zero = wall_at_zero(hz, || Ticks(time), || now);
             zero.0.saturating_sub(self.record.wall.0) / 1_000
         };
         let latest = notes.iter().flatten().map(|note| note.time).max();

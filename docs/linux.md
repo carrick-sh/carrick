@@ -143,6 +143,10 @@ These work:
 | `setuid` | both | Only to 0, and that changes nothing. ENOSYS for any other user. The number 2^32 - 1 is no user, and EINVAL |
 | `setgid` | both | The same for the group |
 | `sched_getaffinity` | both | All of it. Every thread may use each CPU that the machine has, and that is at most 64. So the answer is always 8 bytes |
+| `clock_gettime` | both | Every clock but those that say how long a process or a thread has worked: ENOSYS. The clocks for a device are EINVAL, because there is none |
+| `clock_getres` | both | The same |
+| `gettimeofday` | both | All of it. For the time zone it says 0 minutes west and no summer time. On Linux that is a setting of the machine, and usually the same |
+| `time` | x86-64 | All of it |
 | `execve` | both | It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. |
 | `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
@@ -164,7 +168,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `rseq`, `sysinfo`
+- On both CPUs: `rseq`, `sysinfo`
 
 ## Container images
 
@@ -321,6 +325,9 @@ any time.
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
+| **The wall clock is as right as it was at the start** | It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices | Reading the time stays inside of the machine, and time never goes back. A page that corrects it is planned |
+| **Coarse clocks are as fine as the others** | `clock_getres` says 4 ms for them, as on Debian, and they show each nanosecond that the counter can tell. On Linux they are behind by up to such a step | Nothing here ticks every 4 ms |
+| **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's** | On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead | Nobody here can correct a clock. A Linux where nobody has says the same |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **How many names a folder has** | 2, and 1 for each folder in it, as on most file systems. In Docker, a folder that comes from more than one layer has 1 | Here nobody can tell how many layers there were |
@@ -397,7 +404,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **What a program can ask about its start** | The auxiliary vector has no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2` |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
 | **A wake where nobody can write** | `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG` answers 0 in a page of the program's own memory that it can only read. Linux 6.12 says EFAULT. Nobody can have a lock there |
-| **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
+| **An answer that is half in a bad address** | `wait4` with its status, `time`, `gettimeofday` with its seconds, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **All files are on one file system** | `stat` says the same device for each of them, and nothing can be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only |
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
@@ -420,7 +427,7 @@ Nobody has chosen these for good. Don't rely on them.
   thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch
   any.
-- **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be
-  read.
+- **Time.** A program can ask what time it is, but not how long it has worked, and it can't
+  sleep.
 - **The network, and terminals.**
 - **Shared libraries.**

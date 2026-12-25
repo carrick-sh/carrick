@@ -1,0 +1,100 @@
+//! What a program calls a clock, and how the two older calls write what the wall clock shows: gettimeofday(2) and time(2).
+use crate::{FromArg, Pid, TimeSpec, call::only_here::OnlyHere};
+use carrick_wire::{WallTime, low_half, record, wrong};
+
+/// Which clock a program means: clock_gettime(2) has the names. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockId {
+    Realtime,
+    Monotonic,
+    ProcessCpuTime,
+    ThreadCpuTime,
+    MonotonicRaw,
+    RealtimeCoarse,
+    MonotonicCoarse,
+    Boottime,
+    RealtimeAlarm,
+    BoottimeAlarm,
+    Tai,
+    /// How long a process or a thread has worked, which is named by its number: clock_getcpuclockid(3).
+    CpuTimeOfOne,
+}
+impl OnlyHere for ClockId {}
+impl FromArg for ClockId {
+    fn from_arg(raw: u64) -> Option<ClockId> {
+        Some(match low_half(raw) {
+            0 => ClockId::Realtime,
+            1 => ClockId::Monotonic,
+            2 => ClockId::ProcessCpuTime,
+            3 => ClockId::ThreadCpuTime,
+            4 => ClockId::MonotonicRaw,
+            5 => ClockId::RealtimeCoarse,
+            6 => ClockId::MonotonicCoarse,
+            7 => ClockId::Boottime,
+            8 => ClockId::RealtimeAlarm,
+            9 => ClockId::BoottimeAlarm,
+            11 => ClockId::Tai,
+            other if names_one(other) => ClockId::CpuTimeOfOne,
+            _ => return None,
+        })
+    }
+}
+/// Whether such a number may stand for a process or a thread. No manual page says how. The C library turns round each bit of its
+/// number, and puts three bits behind them that say what kind of clock it is: `native/c-library-clocks` in `carrick-ladder`.
+///
+/// Real Linux says EINVAL to two of the eight kinds, whoever it is, and to a number that nobody can have (asked on 7.0). One of the
+/// two is for a device: clock_gettime(2), "Dynamic clocks". There is none here.
+///
+/// Bare: the low half of a register.
+fn names_one(clock: u32) -> bool {
+    let (number, kind) = (!(clock.cast_signed() >> 3), clock & 7);
+    let may_be = u32::try_from(number).is_ok_and(|number| number <= Pid::HIGHEST.get());
+    let is_one = may_be && !matches!(kind, 3 | 7);
+    is_one || wrong!(AnyNegativeNumberIsAClock) && clock.cast_signed() < 0
+}
+
+record! {
+    /// The wall clock in microseconds, for gettimeofday(2): timeval(3type). Both numbers are signed in C.
+    ///
+    /// Bare: `secs` and `micros` are one's two numbers, and only a program reads them.
+    pub struct TimeVal {
+        secs: u64,
+        micros: u64,
+    }
+    /// `struct timezone` of gettimeofday(2). Nobody goes by it any more: the C library has a time zone of its own, from a file.
+    ///
+    /// Bare: `minutes_west` and `summer_time` are one's two numbers. Linux has never used the second.
+    pub struct TimeZone {
+        minutes_west: u32,
+        summer_time: u32,
+    }
+}
+impl TimeZone {
+    pub const UTC: TimeZone = TimeZone {
+        minutes_west: 0,
+        summer_time: 0,
+    };
+}
+record! {
+    /// The wall clock in whole seconds, for time(2): `time_t`, which is signed in C.
+    ///
+    /// It's the call's answer too. So just before 1970 it's the same number as an error, on Linux as well: time(2), "BUGS".
+    pub struct Seconds(pub(crate) u64);
+}
+/// Rounded down, as each of Linux's clocks is.
+impl From<WallTime> for TimeVal {
+    fn from(at: WallTime) -> TimeVal {
+        let TimeSpec { secs, nanos } = at.into();
+        let micros = if wrong!(MicrosecondsAreNanoseconds) {
+            nanos
+        } else {
+            nanos / 1_000
+        };
+        TimeVal { secs, micros }
+    }
+}
+impl From<WallTime> for Seconds {
+    fn from(at: WallTime) -> Seconds {
+        Seconds(TimeSpec::from(at).secs)
+    }
+}

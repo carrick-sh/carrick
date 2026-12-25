@@ -7,12 +7,13 @@ use super::{
     platform::{Loom, Seat, cpu, join, top},
 };
 use crate::{
-    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, trace::count,
+    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, time::Times,
+    trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Ref, Sys};
 use carrick_sync::{At, Keep, MembersL, SpinLock};
-use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
+use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing, WallTime};
 use loom::{
     sync::atomic::AtomicU32,
     thread::{JoinHandle, current, park, spawn},
@@ -22,6 +23,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell, UnsafeCell},
     collections::VecDeque,
     mem::{ManuallyDrop, MaybeUninit},
+    num::NonZeroU64,
     ptr::{self, NonNull, null},
     sync::atomic::{
         AtomicUsize,
@@ -158,7 +160,12 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
             checks: None,
         }
     };
-    let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all());
+    // Nobody here asks what time it is.
+    let times = Times {
+        hz: NonZeroU64::MIN,
+        wall_at_zero: WallTime(0),
+    };
+    let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all(), times);
     let home = home::<Loom<ONE>>();
     let twice = home
         .kernel

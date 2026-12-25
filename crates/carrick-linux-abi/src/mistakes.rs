@@ -37,6 +37,10 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
+    AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
+    /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
+    MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];

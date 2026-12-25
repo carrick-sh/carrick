@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, exec, files, folders, futex,
+    attributes, clock, exec, files, folders, futex,
     linux::{Early, LinuxThread},
     machine, memory, open, pipe, process, read, signal, start, users, write,
 };
@@ -134,6 +134,12 @@ where
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname => before_main(cx, me, call, passed),
+
+        Call::ClockGettime => passed.to(|args| clock::clock_gettime(cx, me, args)),
+        Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
+        Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
+        Call::Time => passed.to(|args| clock::time(cx, me, args)),
+
         Call::Getuid
         | Call::Geteuid
         | Call::Getgid
@@ -145,7 +151,7 @@ where
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
         // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which.
-        Call::ClockGettime | Call::ClockGetres | Call::Sysinfo => Err(Early::Unwritten),
+        Call::Sysinfo => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
