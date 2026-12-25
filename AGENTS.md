@@ -39,6 +39,13 @@ commit messages and the dated documents in `docs/design` still say it that way.
   Linux becomes a test with a record from real Linux. A difference on purpose goes
   into [docs/linux.md](docs/linux.md) in the same change, with its reason. An issue
   is no place for either to stay.
+- **Real Linux makes the records, never a person.** Commit and push the program,
+  with `main` merged in. `scripts/ask-linux.sh NAME...` then asks GitHub's
+  machines about it on both CPUs, and puts the new records into your tree. If
+  somebody else started the run for you, `scripts/ask-linux.sh --run NUMBER`
+  takes them, as long as you have committed nothing since. Read what they say
+  before you commit them. If Linux says something else than a record that is
+  here, find out why, and delete that record only if you mean the change.
 - **No speed-up without a measurement that asks for it.**
 - **Be honest about status.** This is an experiment. Never call it complete or
   production-ready.
