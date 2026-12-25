@@ -2950,8 +2950,12 @@ fn a_signal_ends_a_wait_for_a_child() {
 }
 /// A child's own child has ended, and that has ended its wait. It has no CPU yet, because on the only free one another process
 /// computes, and then SIGQUIT comes to it. The wait has an answer, and whoever gives that may not swallow the signal.
+///
+/// The host's answer to the news of the launch interrupts the CPU that has sent it, and a program that is interrupted gives way. So
+/// the first process waits for that alone. Otherwise the grandchild could have that CPU, and give way where it has to end.
 #[test]
 fn a_signal_comes_just_after_a_wait() {
+    const LAUNCHED: u64 = SECOND + 24;
     const BEFORE: u64 = SECOND;
     const AFTER: u64 = SECOND + 8;
     const OTHERS: u64 = SECOND + 16;
@@ -2967,6 +2971,7 @@ fn a_signal_comes_just_after_a_wait() {
     all.comes_to(OTHERS);
     all.ends();
     let begins = all.here();
+    all.comes_to(LAUNCHED);
     all.forks(child, 2);
     all.comes_to(BEFORE);
     all.forks(other, 4);
@@ -2977,8 +2982,8 @@ fn a_signal_comes_just_after_a_wait() {
     all.waits_for_nobody();
     all.ends();
     alone("a_signal_comes_just_after_a_wait", || {
-        let (news, _) =
-            goes_through_on(boot_linux(2), all, begins, &[BEFORE, FIRST, AFTER, OTHERS]);
+        let places = [LAUNCHED, BEFORE, FIRST, AFTER, OTHERS];
+        let (news, _) = goes_through_on(boot_linux(2), all, begins, &places);
         assert!(
             news.contains(&(1, EXITED)),
             "how the parent ended: {news:?}"
