@@ -249,6 +249,8 @@ pub const TAKES: Spec = linux("takes");
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
 pub const REFUSES: Spec = linux("refuses");
+/// Makes the one call that `refuses` needs too. A test looks whether it's still refused and heard, and carrick never runs it.
+pub const SENDS: Spec = linux("sends");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
@@ -330,6 +332,7 @@ pub const MANUALS: &[Spec] = &[
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
+    linux("openat"),
     linux("prlimit64"),
     linux("robust_list"),
     linux("rt_sigaction"),
@@ -399,6 +402,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &TAKES,
         &START,
         &REFUSES,
+        &SENDS,
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
@@ -902,6 +906,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case::plain("openat"),
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",

@@ -101,7 +101,7 @@ pub(crate) fn maps(at: u32, len: u32, rights: u32, flags: u32, fd: u32, from: i1
     call(SYS_MMAP, [at, len, rights | fd << 8 | from << 16, flags])
 }
 /// The same as [`call`] with two numbers of up to 47 bits. All addresses are such.
-fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
+pub(crate) fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
     let Step::Call([number, first, second]) = call(n, [one as u32, two as u32, args[0], args[1]])
     else {
         unreachable!("a call is one")

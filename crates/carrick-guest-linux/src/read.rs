@@ -9,7 +9,7 @@ use crate::{
     arguments,
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
-    paths,
+    paths, signal,
     write::{behind, split},
 };
 use carrick_files::{Attr, Node, ReadEnd};
@@ -91,6 +91,21 @@ pub(crate) fn on<S: Sys>(
     }
     so_far(done, end)
 }
+/// Why nobody reads a folder. As with a file, the first question is whether a file can be so long.
+///
+/// Bare: a count of bytes, what the program has asked for.
+pub(crate) fn of_a_folder<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    next: &Locked<Next, ObjectL, S>,
+    asked: usize,
+) -> Errno {
+    let from = next.with(&mut cx.at, |next, _| next.0);
+    if from.behind(asked as u64).is_none() && !wrong!(AFolderHasNoFarPlaces) {
+        Errno::EINVAL
+    } else {
+        Errno::EISDIR
+    }
+}
 /// What was copied before the program's memory had a hole counts. If its thread has to end, nobody hears of it.
 ///
 /// Bare: a count of bytes.
@@ -103,8 +118,8 @@ fn so_far(done: usize, end: Result<(), Early>) -> Result<ByteCount, Early> {
 }
 /// How many bytes went to the program, and why there weren't more.
 ///
-/// Nothing is held meanwhile, so it can breathe. A handler for a signal doesn't end it: signal(7) has files among what is
-/// never interrupted.
+/// Nothing is held meanwhile, so it can breathe. A signal ends it only if it ends the process. A handler doesn't: signal(7) has
+/// files among what is never interrupted.
 ///
 /// Bare: a count of bytes.
 fn copy<S: Sys>(
@@ -116,14 +131,24 @@ fn copy<S: Sys>(
 ) -> (usize, Result<(), Early>) {
     let mut done = 0;
     while done < stretch.len {
-        if done > 0 && !wrong!(ALongReadNeverBreathes) && cx.breathe().is_err() {
-            return (done, Err(Early::Dying));
+        if done > 0 && !wrong!(ALongReadNeverBreathes) {
+            let goes_on = if wrong!(ALongReadIsDeafToSignals) {
+                cx.breathe().map_err(Early::from)
+            } else {
+                signal::breathe(cx, me)
+            };
+            if goes_on.is_err() {
+                return (done, goes_on);
+            }
         }
         let some = stretch.len.saturating_sub(done).min(IN_ONE_STRETCH);
         let from = stretch.after(done).get();
         let mut to = Transfer::of_pieces(&cx.space, behind(buffers.clone(), done), some);
         let end = file.read(&mut cx.at, &cx.me, from, &mut to, Until::default());
-        done = done.saturating_add(some.saturating_sub(to.left()));
+        let copied = some.saturating_sub(to.left());
+        if done == 0 || copied == some || !wrong!(ALaterHoleTakesItsStretch) {
+            done = done.saturating_add(copied)
+        }
         match end {
             Ok(all) if all == some => {}
             // The file has become shorter. An image doesn't.

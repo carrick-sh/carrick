@@ -345,6 +345,12 @@ impl AtomU64 for Scripted {
         );
         ours.get()
     }
+    fn set_bits(&self, bits: u64, o: Ordering) {
+        self.0.fetch_or(bits, o);
+    }
+    fn clear_bits(&self, bits: u64, o: Ordering) {
+        self.0.fetch_and(!bits, o);
+    }
 }
 
 /// One attempt is before the first look. After `PATIENCE` more, whoever is too late again gets in line. The other CPU
