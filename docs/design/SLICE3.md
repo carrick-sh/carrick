@@ -260,7 +260,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 ### 3.1 The signatures that several pieces share (C)
 
-**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls.
+**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls (#4862).
 
 *Files:* the new crate `carrick-files`; in `carrick-mem` the types of 3.4; `carrick-wire/src/{boot,command,slot,record,end}.rs`; `carrick-kernel/src/{control,role}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `signal.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,payload}.rs`; the ladder's `tests/interface/`, `tests/stumble.rs`; and the lines elsewhere that name `Recv` or `Close` and wouldn't build otherwise (`stream.rs`, `jobs.rs`, the tests' hosts).
 
@@ -429,8 +429,8 @@ pub struct First<'a> {
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
 
 1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise.
-2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. *If the thin version of handlers has landed by then,* those two places are gone, and so is this item.
-3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen as many. Until 3.10 it always has.
+2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
+3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen exactly as many. Until 3.10 it always has, and a kernel that says fewer or more is broken.
 4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
 
 *Tests:* `images.rs` and `line.rs` in the ladder take a launch with an image all the way to a program. 3.3 has a toy that opens a flat name, and 3.4 to 3.6 have the others: a Linux walk, and an `mmap` of a node.
@@ -1020,7 +1020,7 @@ CPU 0: puts it into its outbox, and rings a moment later         the host has se
 `slot.rs` warns of this ("If something is still in another CPU's outbox"), and an output can't get there, because its `Close` waits until the `Send` is back. An input's can't wait for that: the answer may never come. So the host has to know that something is still to come.
 
 - **A yes or no isn't enough.** The kernel only knows that the slot is away. Perhaps the host hasn't seen that `Recv` yet, and perhaps it has answered it, and the answer is still on its way. In the second case it would wait for ever for one that never comes.
-- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense.
+- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too.
 - **Slice 8 needs no more than this** for a `Connect` or a `Send` beside a `Close`.
 - **It mustn't block CPU 1's thread for that,** as `Board::close` does for a short copy *(code: `jobs.rs`)*. CPU 0 may be waiting for CPU 1 at that moment, for a flush, and would never get to its doorbell.
 

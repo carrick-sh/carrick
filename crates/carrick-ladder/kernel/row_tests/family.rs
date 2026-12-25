@@ -371,32 +371,6 @@ impl Personality<Machine> for Kin {
             },
         )?)
     }
-    /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        match Kins::read(&what.payload).0 {
-            Kins::KeepsItsCpu => {
-                KEPT.store(true, Release);
-                spin_until(|| !KEEPS.load(Relaxed))
-            }
-            Kins::First => self.takes_turns(cx, 1),
-            Kins::Second => self.takes_turns(cx, 2),
-            Kins::Third => self.takes_turns(cx, 3),
-            Kins::Loops => self.loops(cx),
-            Kins::Keeps
-            | Kins::Changes
-            | Kins::Forks
-            | Kins::IsKilledAsItForks
-            | Kins::KillsItsChild
-            | Kins::GivesUp
-            | Kins::HasNoMemory
-            | Kins::LeavesAChild
-            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
-            Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
-                unreachable!("they are children, and nobody launches one")
-            }
-        }
-        Err(StartError::BadProgram)
-    }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         Ok(())
     }
@@ -670,6 +644,32 @@ impl Pooled for KinThread {
     }
 }
 impl ThreadRole<Machine> for KinThread {
+    /// A program that has done all it does here says that it never loaded.
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+        match self.does {
+            Kins::KeepsItsCpu => {
+                KEPT.store(true, Release);
+                spin_until(|| !KEEPS.load(Relaxed))
+            }
+            Kins::First => self.kin.takes_turns(cx, 1),
+            Kins::Second => self.kin.takes_turns(cx, 2),
+            Kins::Third => self.kin.takes_turns(cx, 3),
+            Kins::Loops => self.kin.loops(cx),
+            Kins::Keeps
+            | Kins::Changes
+            | Kins::Forks
+            | Kins::IsKilledAsItForks
+            | Kins::KillsItsChild
+            | Kins::GivesUp
+            | Kins::HasNoMemory
+            | Kins::LeavesAChild
+            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
+            Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
+                unreachable!("they are children, and nobody launches one")
+            }
+        }
+        Err(StartError::BadProgram)
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         match cx.regs().call() {
             [PASS, ..] => match self.does {

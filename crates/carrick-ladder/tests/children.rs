@@ -291,9 +291,7 @@ fn random_signals_do_what_linux_says() {
 /// They answer as on real Linux, and whoever they have reached ends so too.
 #[test]
 fn a_signal_reaches_whom_it_means() {
-    alone(|| {
-        as_on_linux(2, case("targets"));
-    })
+    alone(|| has_all_its_calls(&as_on_linux(2, case("targets"))))
 }
 /// Signals come at any moment: as the one that they mean ends, forks, waits or lets them through. Nobody misses one, and nobody
 /// is left. The program itself sees to it that the two meet.
@@ -477,8 +475,11 @@ fn thousand() {
     })
 }
 fn has_all_its_calls(counts: &Counts) {
-    let unknown = counts.kernel[Count::UnknownCall as usize];
-    assert_eq!(unknown, 0, "it makes a call that nobody has written")
+    assert_eq!(gaps(counts), [0, 0], "it asks for what nobody has written")
+}
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(counts: &Counts) -> [u64; 2] {
+    [Count::UnknownCall, Count::HandlerMissed].map(|what| counts.kernel[what as usize])
 }
 
 /// Where the program has its calls. It says so itself.
@@ -563,13 +564,8 @@ fn programs_from_the_manuals() {
         for case in programs::slice_2(host()).filter(ours) {
             for cpus in [1, 2] {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
-                let unknown = counts.kernel[Count::UnknownCall as usize];
-                let name = case.name;
-                assert_eq!(
-                    unknown,
-                    programs::does_without(case),
-                    "what {name} does without"
-                )
+                let (name, without) = (case.name, programs::does_without(case));
+                assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
             }
         }
     })
@@ -798,8 +794,9 @@ impl Rounds {
 /// How often a CPU calls the host is exactly 0 on one CPU only. As a program starts and ends, two requests may go together, and on
 /// two CPUs that depends on who is faster. There [`tells_nobody_twice`] has the limit: a call needs a request, and no round makes
 /// one.
-const NEVER: [(Count, i64); 4] = [
+const NEVER: [(Count, i64); 5] = [
     (Count::UnknownCall, 0),
+    (Count::HandlerMissed, 0),
     (Count::FrameUnused, 0),
     (Count::Request, 0),
     (Count::Reply, 0),

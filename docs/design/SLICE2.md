@@ -382,7 +382,7 @@ enum Got { Child(Pid, WaitStatus), NotYet, Nobody }        // `Nobody` is ECHILD
 
 - **All memory is taken before the commit:** the child's three places with its parent, by number, in the row of all and in that of its group, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
 - **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
-- **The first process is known from `admit` on,** as soon as its object is there. `load` can't do it, because it can't reach its process's role. A launch can still fail after that, and then the family forgets the process as its object goes.
+- **The first process is known from `admit` on,** as soon as its object is there. So a launch can still fail after that, and then the family forgets the process as its object goes.
 - **2.7 needs more of a `Person`:** the process for a kill, and the thread for a signal. Neither is in there yet. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
 - **A number is taken before the fork,** so that nothing can fail after it. If the fork fails, the number is free again.
 - **A wait takes the child that came to this parent first,** and not the one that ended first (#4694). `row` has them in that order, with those that have ended before the others. So nobody looks at every child under the kernel's lock.

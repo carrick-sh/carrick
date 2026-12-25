@@ -500,6 +500,28 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl
+        | Call::Mremap
+        | Call::Madvise
+        | Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo
         | Call::Unknown(_) => &[],
     }
 }

@@ -27,6 +27,8 @@ struct Stream {
     state: End,
     /// The host has bytes of it, and hasn't said yet how many it takes.
     sending: bool,
+    /// How many requests about it have come.
+    asked: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum End {
@@ -61,6 +63,7 @@ impl Book {
                     job: job.unwrap_or_else(|| panic!("it opens {offer:?}, which nobody offers")),
                     state: End::Asked,
                     sending: false,
+                    asked: 1,
                 };
                 let again = self.streams.insert(stream.0, new).is_some();
                 assert!(!again, "{stream:?} is open already")
@@ -72,13 +75,17 @@ impl Book {
                     "the host takes no more, and gets more"
                 );
                 assert!(!its.sending, "it sends twice at once for {stream:?}");
-                its.sending = true
+                its.sending = true;
+                its.asked += 1
             }
-            Request::Recv { stream, .. } => {
-                self.stream(stream);
-            }
-            Request::Close { stream } => {
+            Request::Recv { stream, .. } => self.stream(stream).asked += 1,
+            Request::Close { stream, after } => {
                 let its = self.stream(stream);
+                let come = its.asked;
+                assert!(
+                    after == come,
+                    "{come} requests about it have come before its `Close`, which says {after}"
+                );
                 assert!(
                     !its.sending,
                     "it closes {stream:?} while the host takes its bytes"
@@ -137,7 +144,7 @@ impl Book {
                     its.state = End::Closed
                 }
             }
-            Request::Close { stream } => {
+            Request::Close { stream, .. } => {
                 self.streams.remove(&stream.0);
             }
             Request::NextCommand { .. } => self.asking = false,
@@ -163,7 +170,10 @@ mod tests {
     const STREAM: StreamId = StreamId(7);
     const SOME: Span = Span { at: Gpa(0), len: 1 };
     const QUESTION: Request = Request::NextCommand { into: SOME };
-    const CLOSE: Request = Request::Close { stream: STREAM };
+    const CLOSE: Request = Request::Close {
+        stream: STREAM,
+        after: 1,
+    };
 
     /// One stream is open.
     fn book() -> Book {

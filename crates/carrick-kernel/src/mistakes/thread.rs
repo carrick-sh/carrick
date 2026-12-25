@@ -21,6 +21,9 @@ carrick_wire::mistakes! {
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
         says "left: End { how: Exited, code: 3 }"];
+    /// A program loads, which may take long, and only then its role hears that there is one.
+    LoadsBeforeItBegins => ["carrick-ladder a_program_that_loads_can_be_found"
+        says "nobody knows of a program that loads"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;

@@ -286,6 +286,7 @@ fn never_ran(why: StartError) -> End {
         StartError::NoMemory => How::OutOfMemory,
         StartError::NoPersonality
         | StartError::BadProgram
+        | StartError::NotFound
         | StartError::SharedPage
         | StartError::Killed => How::Killed,
     };
@@ -313,7 +314,7 @@ impl<S: Sys> Kernel<S> {
         };
         let place = Vacant::new(at)?;
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
-        let thread = self.new_thread(at, id, Some(program), Begin::Load(kind, what))?;
+        let thread = self.new_thread(at, id, Some(program), Begin::Load(what))?;
         container.begin(at, place, &thread)?;
         Ok(process)
     }

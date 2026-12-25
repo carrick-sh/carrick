@@ -16,17 +16,17 @@ use crate::{Hint, Immediate16, Instruction, OperandRegister, SystemDirection, Sy
 use carrick_machine::{
     Backend, BackendFault, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HaltCode,
     HostFacts, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, RegisterFile, Sealed, Seat,
-    Seated, Stop, VmConfig, most_ram,
+    Seated, Stop, Ticks, VmConfig, WallTime, most_ram, wall_at_zero,
 };
 use carrick_soft::{LeafAccess, budget::TranslationBudget};
-use carrick_wire::{REACH, arm64};
+use carrick_wire::{REACH, arm64, wrong};
 use core::{arch::asm, num::NonZeroU64};
 use std::io;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// A machine whose CPUs are threads of this process, and nothing else.
 pub struct Soft {
@@ -62,6 +62,11 @@ impl Backend for Soft {
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let facts = HostFacts {
             counter_hz: clock,
+            wall: if wrong!(TheWallClockIsLeftOut) {
+                WallTime(0)
+            } else {
+                wall_at_zero(SystemTime::now(), Ticks(ticks()), clock)
+            },
             max_ram: most_ram(PHYSICAL_REACH),
             images_base: images.base(),
             images_len: images.room(),
