@@ -593,6 +593,35 @@ fn shared<S: Sys>(
         most: ALL,
     })
 }
+/// The pool of large pages is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping all the
+/// same, and each touch is a SIGBUS. It never asks for memory, so nobody looks whether there is enough for shared ones.
+fn no_large_pages<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    (offset, its_pages): (MapOffset, Pages),
+    (kind, promise): (MapKind, Promise),
+) -> Early {
+    if kind == MapKind::Shared
+        && wrong!(LargePagesArePromised)
+        && let Err(why) = shared(all, at, me, range, promise)
+    {
+        return why;
+    }
+    let is_theirs = offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
+    if is_theirs && promise == Promise::Waived {
+        return Early::Unwritten;
+    }
+    let gone = !wrong!(LargePagesTakeNothingAway);
+    if gone && let Err(why) = all.unmap(at, me, range) {
+        return refused(why);
+    }
+    match is_theirs {
+        true => Errno::ENOMEM.into(),
+        false => Errno::EINVAL.into(),
+    }
+}
 /// Why it can't be mapped.
 enum Denied {
     Early(Early),
@@ -689,25 +718,8 @@ where
             return Err(Errno::ENOMEM.into());
         }
         if its_pages != Pages(1) {
-            // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
-            // all the same, and each touch is a SIGBUS. It never asks for a promise, so this comes before `shared`.
-            if !is_private && wrong!(LargePagesArePromised) {
-                shared(all, at, who, range, promise)?;
-            }
-            let is_theirs =
-                offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
-            if is_theirs && flags.is_unreserved() {
-                return Err(Early::Unwritten.into());
-            }
-            if !wrong!(LargePagesTakeNothingAway) {
-                all.unmap(at, who, range).map_err(refused)?
-            }
-            return Err(if is_theirs {
-                Errno::ENOMEM
-            } else {
-                Errno::EINVAL
-            }
-            .into());
+            let why = no_large_pages(all, at, who, range, (offset, its_pages), (kind, promise));
+            return Err(why.into());
         }
         let what = match source {
             source if is_private => Mapped::Private(source),
