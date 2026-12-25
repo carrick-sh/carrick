@@ -283,6 +283,10 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
+    ///
+    /// Its copy takes more than 1 KiB of the stack. In the frame of its caller that would lie there for as long as the caller runs,
+    /// and `execve` goes deeper than anybody else (#5006).
+    #[inline(never)]
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
         let mut extra = Default::default();
         S::A::save_extra(&mut extra);
