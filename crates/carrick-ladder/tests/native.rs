@@ -512,7 +512,7 @@ fn times_says_what_a_program_did() {
         use carrick_ladder::{
             cpus::{CpuNumber, Known, TwoCpus},
             programs::{self, TIMES, TargetArch, committed_path},
-            times::Run,
+            times::InDocker,
         };
         use std::{
             io::{Read as _, Write as _},
@@ -536,7 +536,8 @@ fn times_says_what_a_program_did() {
         let read = |ran: Output| {
             assert!(ran.status.success(), "{ran:?}");
             let words = String::from_utf8(ran.stdout).expect("text");
-            Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"))
+            let run = InDocker::read(&words, &two);
+            run.unwrap_or_else(|| panic!("it says {words:?}")).run
         };
         // `forks` wants a number, and says it. Without one it ends with 2, and with a word that it doesn't know.
         let said = "children that came and went: 3\n".len() as u64;
@@ -580,7 +581,8 @@ fn times_says_what_a_program_did() {
         let mut words = String::new();
         let output = cat.stdout.as_mut().expect("its output");
         output.read_to_string(&mut words).expect("text");
-        let run = Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"));
+        let run = InDocker::read(&words, &two);
+        let run = run.unwrap_or_else(|| panic!("it says {words:?}")).run;
         let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));
@@ -596,8 +598,8 @@ fn times_says_what_a_program_did() {
     }
 }
 
-/// Each program that `against-docker` times with memory in use really writes to all of that, forks as often as it is told, and writes
-/// to a page after each fork if it should. It counts that itself. Here it does so on real Linux, with fewer rounds.
+/// Each program that `against-docker` times with memory in use really writes to all of that, forks as often as it is told, and does
+/// what it should with that memory in each round. It counts that itself. Here it does so on real Linux, with fewer rounds.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn each_timed_fork_has_its_memory() {
@@ -630,7 +632,7 @@ fn each_timed_fork_has_its_memory() {
             }
             ran += 1
         }
-        assert_eq!(ran, 4, "the timed programs with memory in use");
+        assert_eq!(ran, 6, "the timed programs with memory in use");
     }
 }
 

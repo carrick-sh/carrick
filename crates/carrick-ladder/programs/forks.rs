@@ -5,10 +5,11 @@
 //! test takes.
 //!
 //! - `forks ROUNDS MIB`: before that it writes to each page of so many MiB, and has them in use all the time.
-//! - `forks ROUNDS MIB written`: after each fork the parent also writes to one of these pages, each time to another one. The child
-//!   ends meanwhile, and usually still has the page.
+//! - `forks ROUNDS MIB written`: once a child has gone, the parent writes to one of these pages, each time to another one.
+//! - `forks ROUNDS MIB written-beside`: it does so right after the fork, while the child usually still has the page.
+//! - `forks ROUNDS MIB read`: each child reads one byte of every page before it ends.
 //!
-//! In the end it counts what it has written. So whoever has done less says something else.
+//! In the end it says what it has written, and what its children have read. So whoever has done less says something else.
 
 use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
@@ -141,7 +142,11 @@ impl Pages {
     /// Writes to each of them once, and reads none before.
     fn new(mib: usize) -> Pages {
         let count = (mib << 20) / PAGE;
-        let first = map(count * PAGE);
+        let first = if count == 0 {
+            core::ptr::null_mut()
+        } else {
+            map(count * PAGE)
+        };
         let pages = Pages { first, count };
         for n in 0..count {
             // SAFETY: it is inside of that memory, and this program has one thread.
@@ -156,6 +161,12 @@ impl Pages {
         let at = self.at(round * FURTHER % self.count);
         // SAFETY: as above.
         unsafe { at.write_volatile(at.read_volatile() + 1) }
+    }
+    /// One byte of each. Before anybody writes again, all of them are 1.
+    fn read(&self) -> usize {
+        // SAFETY: as above.
+        let byte = |n| unsafe { self.at(n).cast::<u8>().read_volatile() };
+        (0..self.count).map(|n| usize::from(byte(n))).sum()
     }
     fn writes(&self) -> u64 {
         // SAFETY: as above.
@@ -185,30 +196,50 @@ fn number_in(text: &str) -> usize {
     text.parse().unwrap_or_else(|_| wrong())
 }
 
+/// What happens to the memory in each round.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Nothing,
+    Written,
+    WrittenBeside,
+    Read,
+}
+
 extern "C" fn main(stack: *const u64) -> ! {
     let [rounds, mib, then] = args(stack);
     let rounds = rounds.map_or(0, number_in);
-    let pages = mib.map(|mib| Pages::new(number_in(mib)));
-    let written = match then {
-        None => None,
-        Some("written") => pages.as_ref(),
+    let then = match then {
+        None => Then::Nothing,
+        Some("written") => Then::Written,
+        Some("written-beside") => Then::WrittenBeside,
+        Some("read") => Then::Read,
         Some(_) => wrong(),
     };
+    let pages = Pages::new(mib.map_or(0, number_in));
     for round in 0..rounds {
         let child = fork();
         if child == 0 {
-            exit(7)
+            let all = then != Then::Read || pages.read() == pages.count;
+            exit(if all { 7 } else { 8 })
         }
-        if let Some(pages) = written {
+        if then == Then::WrittenBeside {
             pages.write_again(round)
         }
         if end_of(child) != 7 << 8 {
             exit(1)
         }
+        if then == Then::Written {
+            pages.write_again(round)
+        }
     }
     say(b"children that came and went: ", rounds as i64);
-    if let Some(pages) = pages {
+    if mib.is_some() {
         say(b"writes that its pages have seen: ", pages.writes() as i64)
+    }
+    if then == Then::Read {
+        // Each child has ended with 7, so it has read them all.
+        let read = rounds * pages.count;
+        say(b"pages that its children have read: ", read as i64)
     }
     exit(0)
 }

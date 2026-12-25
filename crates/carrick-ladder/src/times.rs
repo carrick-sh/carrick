@@ -2,7 +2,7 @@
 use crate::{
     cpus::{Taken, TwoCpus, counted},
     native::RecordStatus,
-    programs::{NOT_TIMED_YET, Rounds, TIMED, Timed},
+    programs::{Memory, NOT_TIMED_YET, Rounds, TIMED, Timed},
 };
 use carrick_wire::wrong;
 use std::{
@@ -76,10 +76,84 @@ pub struct Run {
     /// What it could have had of its two CPUs meanwhile, and didn't get. Nobody knows that for carrick on a Mac.
     pub taken: Option<Taken>,
 }
-impl Run {
+/// What Docker's Linux does with huge pages. A program there that has touched much memory forks many times as fast with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HugePages {
+    pub setting: Setting,
+    /// How many it has handed out during a run. Others may have got some of them.
+    pub given: u64,
+}
+/// Who gets them, by `/sys/kernel/mm/transparent_hugepage/enabled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Always,
+    /// Only a program that asks for them, and `forks` doesn't.
+    WhoeverAsks,
+    Never,
+}
+impl Setting {
+    /// The word in brackets is the one that holds. A Linux without huge pages has no such file, and nobody gets any there either.
+    fn read(line: &str) -> Option<Setting> {
+        let word = line.split_ascii_whitespace();
+        let mut word = word.filter_map(|word| {
+            if wrong!(TheFirstWordIsTheSetting) {
+                return Some(word);
+            }
+            word.strip_prefix('[')?.strip_suffix(']')
+        });
+        match (word.next(), line) {
+            (Some("always"), _) => Some(Setting::Always),
+            (Some("madvise"), _) => Some(Setting::WhoeverAsks),
+            (Some("never"), _) | (None, "") => Some(Setting::Never),
+            _ => None,
+        }
+    }
+}
+/// From so many MiB on they decide how long a fork takes in Docker.
+const HUGE_FROM: u32 = 64;
+/// Why Docker's side is slower than it could be with this setting. Nothing, if the program has little memory in use.
+pub fn has_small_pages(memory: Option<Memory>, setting: Setting) -> Option<String> {
+    memory.filter(|memory| memory.mib >= HUGE_FROM)?;
+    let who = match setting {
+        Setting::Always => return None,
+        _ if wrong!(SmallPagesAreFastEnough) => return None,
+        Setting::WhoeverAsks => "only to a program that asks for them",
+        Setting::Never => "to nobody",
+    };
+    Some(format!(
+        "Docker's Linux gives huge pages {who}, and without them its forks take many times as long. So carrick may look good beside \
+         them. That Linux has to say [always] in /sys/kernel/mm/transparent_hugepage/enabled"
+    ))
+}
+/// The same for all of its runs. With the right setting there may still be no huge page left. If its Linux gave it enough of them
+/// in one run at least, all is well: good has to hold against the fastest.
+fn had_small_pages(memory: Option<Memory>, runs: &[HugePages; TURNS]) -> Option<String> {
+    if let Some(why) = runs
+        .iter()
+        .find_map(|run| has_small_pages(memory, run.setting))
+    {
+        return Some(why);
+    }
+    // Each has 2 MiB. Where they don't fit exactly, some of the memory has small ones.
+    let all = memory.filter(|memory| memory.mib >= HUGE_FROM)?.mib / 2;
+    let most = runs.iter().map(|run| run.given).max()?;
+    (most < u64::from(all / 2) && !wrong!(NobodyCountsTheHugePages)).then(|| {
+        format!(
+            "Docker's Linux handed out {most} huge pages at most in a turn, and this memory would fill {all}"
+        )
+    })
+}
+/// A run in Docker, as `times` says it. Its own type, so that nobody takes one side for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InDocker {
+    pub run: Run,
+    pub huge: HugePages,
+}
+impl InDocker {
     /// From what `programs/times.rs` says, on these two CPUs.
-    pub fn read(words: &str, two: &TwoCpus) -> Option<Run> {
-        let (words, looks) = words.split_once('\n')?;
+    pub fn read(words: &str, two: &TwoCpus) -> Option<InDocker> {
+        let (words, rest) = words.split_once('\n')?;
+        let (setting, looks) = rest.split_once('\n')?;
         // Both looks begin with the line for all CPUs together.
         let (before, after) = looks.split_at(looks.rfind("cpu  ")?);
         let mut words = words.split(' ');
@@ -87,6 +161,10 @@ impl Run {
         let cpu = Duration::from_nanos(words.next()?.parse().ok()?);
         let status = ExitStatus::from_raw(words.next()?.parse().ok()?);
         let bytes = words.next()?.parse().ok()?;
+        let huge = HugePages {
+            given: words.next()?.parse().ok()?,
+            setting: Setting::read(setting)?,
+        };
         let status = match (status.code(), status.signal()) {
             (Some(code), None) => RecordStatus::Exited(code.try_into().ok()?),
             (None, Some(signal)) => RecordStatus::Signalled(signal),
@@ -99,13 +177,9 @@ impl Run {
             bytes,
             taken: Some(two.taken(&counted(before)?, &counted(after)?, cpu)?),
         };
-        words.next().is_none().then_some(run)
+        words.next().is_none().then_some(InDocker { run, huge })
     }
 }
-
-/// A run in Docker, as `times` says it. Its own type, so that nobody takes one side for the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InDocker(pub Run);
 /// A run on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnCarrick {
@@ -122,7 +196,9 @@ pub struct Turn {
 impl fmt::Display for Turn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let OnCarrick { run, refused } = self.carrick;
-        write!(f, "Docker {}, carrick {}", Took(self.docker.0), Took(run))?;
+        let InDocker { run: docker, huge } = self.docker;
+        write!(f, "Docker {}, {} huge pages, ", Took(docker), huge.given)?;
+        write!(f, "carrick {}", Took(run))?;
         if refused > 0 {
             write!(f, ". The host refused to run a CPU {refused} times")?
         }
@@ -197,7 +273,7 @@ impl Right {
         ))
     }
     /// The same in Docker, whose Linux isn't in doubt. `times` has only counted the bytes there.
-    pub fn is_as_long(&self, InDocker(run): &InDocker) -> Result<(), String> {
+    pub fn is_as_long(&self, InDocker { run, .. }: &InDocker) -> Result<(), String> {
         ends_well(run.status)?;
         let right = self.0.len() as u64;
         let why = || format!("it writes {} bytes, and wrote {right} before", run.bytes);
@@ -330,9 +406,21 @@ pub struct FirstTouch {
     rounds: [Duration; 2],
 }
 impl Judged {
+    /// Nobody calls carrick good if Docker's side was slower than it could be. Too slow is too slow all the same.
+    #[must_use]
+    pub fn beside_huge_pages(self, memory: Option<Memory>, turns: &[Turn; TURNS]) -> Judged {
+        match had_small_pages(memory, &turns.map(|turn| turn.docker.huge)) {
+            Some(why) if self.answer == Answer::Good => Judged {
+                answer: Answer::NoMeasure,
+                why,
+                ..self
+            },
+            _ => self,
+        }
+    }
     /// These are the turns of [`Timed::first_touch`].
     pub fn first_touch(&self, turns: &[Turn; TURNS]) -> FirstTouch {
-        let docker = Times::new(turns.map(|turn| turn.docker.0.took));
+        let docker = Times::new(turns.map(|turn| turn.docker.run.took));
         let carrick = Times::new(turns.map(|turn| turn.carrick.run.took));
         let sides = [(&self.docker, &docker), (&self.carrick, &carrick)];
         let rounds = sides.map(|(whole, touch)| {
@@ -387,7 +475,7 @@ impl fmt::Display for FirstTouch {
 /// So the noise may be as large as it likes if carrick is far from the limit, and has to be small if it is near. A limit for the
 /// noise alone refuses the first, and believes a wrong median in the second.
 pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
-    let docker = Side::new(turns.map(|turn| turn.docker.0));
+    let docker = Side::new(turns.map(|turn| turn.docker.run));
     let carrick = Side::new(turns.map(|turn| turn.carrick.run));
     let (docker, carrick) = if wrong!(TheSidesAreSwapped) {
         (carrick, docker)
@@ -540,7 +628,7 @@ pub fn commit_of(root: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{alone::alone, folder::Folder};
+    use crate::{alone::alone, folder::Folder, programs::Then};
     use std::collections::BTreeSet;
 
     fn times(millis: [u64; TURNS]) -> Times {
@@ -559,6 +647,15 @@ mod tests {
             status: RecordStatus::Exited(0),
             bytes: 7,
             taken: Some(Taken::default()),
+        }
+    }
+    fn in_docker(run: Run) -> InDocker {
+        InDocker {
+            run,
+            huge: HugePages {
+                setting: Setting::Always,
+                given: 32,
+            },
         }
     }
     /// Others had so much of that.
@@ -660,13 +757,14 @@ mod tests {
     #[test]
     fn a_turn_says_what_was_taken() {
         let turn = Turn {
-            docker: InDocker(disturbed(1500, 250)),
+            docker: in_docker(disturbed(1500, 250)),
             carrick: on_carrick(Run {
                 taken: None,
                 ..run(2000)
             }),
         };
-        let says = "Docker 1.500s (others had 250.00ms, stolen 0.00ns), carrick 2.000s";
+        let says =
+            "Docker 1.500s (others had 250.00ms, stolen 0.00ns), 32 huge pages, carrick 2.000s";
         assert_eq!(turn.to_string(), says);
         let refused = OnCarrick {
             refused: 3,
@@ -689,7 +787,7 @@ mod tests {
     fn each_side_is_who_it_is() {
         let ends = |docker, carrick| {
             let mut order = Vec::new();
-            let (docker, carrick) = (|| InDocker(run(docker)), || on_carrick(run(carrick)));
+            let (docker, carrick) = (|| in_docker(run(docker)), || on_carrick(run(carrick)));
             let turns = by_turns(docker, carrick, |turn| order.push(turn.to_string()));
             assert_eq!(order.len(), TURNS);
             let judged = judge(&turns, None);
@@ -716,12 +814,57 @@ mod tests {
             "\n  GOOD: no turn took more than 0.33 times as long as one in Docker alone"
         ));
     }
+    #[test]
+    fn a_setting_is_the_word_in_brackets() {
+        let is = |line, setting| assert_eq!(Setting::read(line), setting, "{line:?}");
+        is("[always] madvise never", Some(Setting::Always));
+        is("always [madvise] never", Some(Setting::WhoeverAsks));
+        is("always madvise [never]", Some(Setting::Never));
+        // A Linux that was built without them.
+        is("", Some(Setting::Never));
+        is("always madvise never", None);
+    }
+    /// The review of #4925: Linux without huge pages needs 20 times as long for a fork with 64 MiB, and then even the fork that #4800
+    /// is about would be good.
+    #[test]
+    fn without_huge_pages_nobody_is_good() {
+        let says = |mib, setting, given: [u64; 2], carrick| {
+            let mut turns = [Turn {
+                docker: in_docker(run(1000)),
+                carrick: on_carrick(run(carrick)),
+            }; TURNS];
+            for (turn, given) in turns.iter_mut().zip(given.into_iter().cycle()) {
+                turn.docker.huge = HugePages { setting, given };
+            }
+            let memory = Memory {
+                mib,
+                then: Then::Nothing,
+            };
+            let judged = judge(&turns, None).beside_huge_pages(Some(memory), &turns);
+            (judged.answer, judged.why)
+        };
+        let answer = |mib, setting, given, carrick| says(mib, setting, given, carrick).0;
+        use Setting::*;
+        assert_eq!(answer(64, Always, [32, 32], 500), Answer::Good);
+        // Nobody aligns the memory, so one of them may be missing.
+        assert_eq!(answer(64, Always, [31, 0], 500), Answer::Good);
+        let (few, why) = says(64, Always, [3, 0], 500);
+        assert_eq!(few, Answer::NoMeasure, "hardly any were left");
+        assert!(why.contains(" 3 huge pages at most"), "{why}");
+        for setting in [WhoeverAsks, Never] {
+            // Somebody else has got these.
+            let small = answer(64, setting, [32, 32], 500);
+            assert_eq!(small, Answer::NoMeasure, "{setting:?}");
+            assert_eq!(answer(512, setting, [0, 0], 2001), Answer::TooSlow);
+            assert_eq!(answer(1, setting, [0, 0], 500), Answer::Good);
+        }
+    }
     /// 10,000 forks with 512 MiB, as they might go in a virtual machine.
     #[test]
     fn the_first_touch_is_said_by_itself() {
         let turns = |docker, carrick| {
             [Turn {
-                docker: InDocker(run(docker)),
+                docker: in_docker(run(docker)),
                 carrick: on_carrick(run(carrick)),
             }; TURNS]
         };
@@ -743,7 +886,7 @@ mod tests {
     #[test]
     fn each_goes_first_as_often() {
         let order = std::cell::RefCell::new(String::new());
-        let (docker, carrick) = (InDocker(run(1000)), on_carrick(run(1000)));
+        let (docker, carrick) = (in_docker(run(1000)), on_carrick(run(1000)));
         let side = |name| order.borrow_mut().push(name);
         by_turns(
             || {
@@ -844,7 +987,7 @@ mod tests {
     fn docker_does_the_same_each_time() {
         let right = Right::new(b"seven\n\n".into());
         let is = |status, bytes| {
-            right.is_as_long(&InDocker(Run {
+            right.is_as_long(&in_docker(Run {
                 status,
                 bytes,
                 ..run(0)
@@ -905,14 +1048,14 @@ mod tests {
         assert_eq!(names.len(), TIMED.len());
     }
     #[test]
-    fn a_run_says_five_things() {
+    fn a_run_says_seven_things() {
         let two = TwoCpus::of_a_virtual_machine();
         // 6.5 seconds of the two CPUs are gone.
         let looks = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\ncpu1 0 0 0 0 0 0 0 0 0 0
 cpu  650 0 0 0 0 0 0 7 0 0\ncpu0 500 0 0 0 0 0 0 7 0 0\ncpu1 150 0 0 0 0 0 0 0 0 0\n";
-        let read = |words: &str| Run::read(&format!("{words}{looks}"), &two);
+        let read = |words: &str| InDocker::read(&format!("{words}{looks}"), &two);
         let run = |status, bytes| {
-            Some(Run {
+            Some(in_docker(Run {
                 took: Duration::from_nanos(5_118_344_875),
                 cpu: Duration::from_nanos(6_000_000_001),
                 status,
@@ -921,34 +1064,38 @@ cpu  650 0 0 0 0 0 0 7 0 0\ncpu0 500 0 0 0 0 0 0 7 0 0\ncpu1 150 0 0 0 0 0 0 0 0
                     others: Duration::from_nanos(569_999_999),
                     stolen: Duration::from_millis(70),
                 }),
-            })
+            }))
         };
         assert_eq!(
-            Run::read("1 1 0 0\n", &two),
+            InDocker::read("1 1 0 0 32\n[always] never\n", &two),
             None,
             "Linux has counted nothing"
         );
         assert_eq!(
-            read("5118344875 6000000001 0 92000000\n"),
+            read("5118344875 6000000001 0 92000000 32\n[always] madvise never\n"),
             run(RecordStatus::Exited(0), 92_000_000)
         );
         assert_eq!(
-            read("5118344875 6000000001 1792 19\n"),
+            read("5118344875 6000000001 1792 19 32\n[always] madvise never\n"),
             run(RecordStatus::Exited(7), 19)
         );
         assert_eq!(
-            read("5118344875 6000000001 11 0\n"),
+            read("5118344875 6000000001 11 0 32\n[always] madvise never\n"),
             run(RecordStatus::Signalled(11), 0)
         );
         for wrong in [
             "",
             "\n",
-            "1 1 0\n",
-            "1 1 0 0",
+            "\n\n",
+            "1 1 0 0\n[always]\n",
+            "1 1 0 0 0",
             "1 1 0 0 0\n",
-            "x 1 0 0\n",
-            "1 x 0 0\n",
-            "-1 1 0 0\n",
+            "1 1 0 0 0\nalways\n",
+            "1 1 0 0 0\n[inherit]\n",
+            "1 1 0 0 0 0\n[always]\n",
+            "x 1 0 0 0\n[always]\n",
+            "1 x 0 0 0\n[always]\n",
+            "-1 1 0 0 0\n[always]\n",
         ] {
             assert_eq!(read(wrong), None, "{wrong:?}");
         }

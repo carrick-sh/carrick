@@ -257,7 +257,9 @@ fn programs_that_only_need_children() {
     alone(|| {
         for name in [
             "forks",
-            "forks-memory",
+            "forks-written",
+            "forks-written-beside",
+            "forks-read",
             "kills-fault",
             "subshell",
             "inherits",
@@ -270,7 +272,7 @@ fn programs_that_only_need_children() {
     })
 }
 /// What `against-docker` times with memory in use fits into the machine that it has there, 512 MiB too. All of that is written to
-/// on carrick, and the parent sees each of its own writes. Here it forks only a few times.
+/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Here it forks only a few times.
 #[test]
 fn each_timed_fork_fits() {
     alone(|| {

@@ -10,6 +10,10 @@
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is said by
 //! itself. It is in the program's time too.
 //!
+//! From 64 MiB on, Docker's Linux has to give huge pages to every program, or its forks take many times as long and carrick looks good
+//! beside them. Its `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]`. If it doesn't, these programs have no measure
+//! and don't run. With `--without-huge-pages` they run all the same, for whoever wants to look. That is never good.
+//!
 //! It needs Docker, and nothing from the internet. Nothing else may run beside it.
 //!
 //! | It ends with | which means |
@@ -26,8 +30,8 @@ use carrick_ladder::{
     programs::{self, Rounds, Spec, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir},
     run::{launch, status},
     times::{
-        Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, TURNS, by_turns, commit_of,
-        judge,
+        Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, Setting, TURNS, by_turns,
+        commit_of, has_small_pages, judge,
     },
 };
 use std::{
@@ -43,8 +47,9 @@ use std::{
 
 /// On each side.
 const CPUS: u32 = 2;
-/// Whoever hasn't come back by then hangs. Far longer than any step takes.
-const LIMIT: Duration = Duration::from_secs(600);
+/// Whoever hasn't come back by then hangs. Far longer than any step takes. In one turn of `forks-64-mib-read`, 131 million pages are
+/// read for the first time, and if carrick needs 3 us for each, that's over six minutes.
+const LIMIT: Duration = Duration::from_secs(1_800);
 
 fn main() -> ExitCode {
     let answer = times_them().unwrap_or_else(|why| {
@@ -58,7 +63,9 @@ fn times_them() -> Result<Answer, String> {
     if cfg!(debug_assertions) {
         return Err("carrick's own threads are slow without `--release`".into());
     }
-    let asked: Result<Vec<Timed>, String> = env::args().skip(1).map(|word| timed(&word)).collect();
+    let (looks, words): (Vec<_>, Vec<_>) =
+        (env::args().skip(1)).partition(|word| word == "--without-huge-pages");
+    let asked: Result<Vec<Timed>, String> = words.iter().map(|word| timed(word)).collect();
     let asked = Asked::new(asked?);
     let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
     let others = docker(&["ps", "--quiet"]);
@@ -107,7 +114,6 @@ fn times_them() -> Result<Answer, String> {
 a slow carrick GOOD, and the second a good one TOO SLOW. So note the load yourself, before and after."
         )
     }
-    println!("{}", huge_pages(two.known));
     println!(
         "Docker runs its containers as it does for everybody: {}.
 Where that has `seccomp`, and not `unconfined`, Linux looks at each of their calls first.",
@@ -121,6 +127,8 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
     let image = Image::new(two);
+    let setting = image.setting();
+    println!("Docker's Linux gives huge pages: {setting:?}.");
     let time = |timed: &Timed| {
         let right = image.right(timed);
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
@@ -132,7 +140,16 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     };
     let mut answers = Vec::new();
     for timed in asked.programs() {
-        let judged = judge(&time(&timed), timed.rounds);
+        if let Some(why) = has_small_pages(timed.memory, setting)
+            && looks.is_empty()
+        {
+            let answer = Answer::NoMeasure;
+            println!("\n{}:\n  {answer}: {why}", said_as(&timed));
+            answers.push(answer);
+            continue;
+        }
+        let turns = time(&timed);
+        let judged = judge(&turns, timed.rounds).beside_huge_pages(timed.memory, &turns);
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
@@ -315,16 +332,22 @@ impl Image {
         let words: Vec<_> = [program.as_str()].into_iter().chain(args).collect();
         Right::new(self.says(&words).into_bytes())
     }
-    /// `times` starts it and reads what it writes, all inside the container.
-    fn run(&self, timed: &Timed, right: &Right) -> InDocker {
-        let (times, program) = (file(&TIMES), file(programs::named(timed.program)));
-        let (times, program) = (format!("/{times}"), format!("/{program}"));
-        let args = timed.args();
+    /// What the Linux says that runs our containers. On a Mac that is another one than anybody can ask from outside.
+    fn setting(&self) -> Setting {
+        // Any program will do.
+        let run = self.time(programs::named("forks"), &["1".to_owned()]);
+        run.huge.setting
+    }
+    /// `times` starts this program and reads what it writes, all inside the container.
+    fn time(&self, program: &Spec, args: &[String]) -> InDocker {
+        let (times, program) = (format!("/{}", file(&TIMES)), format!("/{}", file(program)));
         let args = args.iter().map(String::as_str);
         let words = [times.as_str(), &program].into_iter().chain(args);
         let words = self.says(&words.collect::<Vec<_>>());
-        let run = Run::read(&words, &self.cpus).unwrap_or_else(|| panic!("`times` said {words:?}"));
-        let run = InDocker(run);
+        InDocker::read(&words, &self.cpus).unwrap_or_else(|| panic!("`times` said {words:?}"))
+    }
+    fn run(&self, timed: &Timed, right: &Right) -> InDocker {
+        let run = self.time(programs::named(timed.program), &timed.args());
         if let Err(why) = right.is_as_long(&run) {
             panic!("{} in Docker: {why}", said_as(timed))
         }
@@ -374,19 +397,6 @@ fn said(command: &mut Command) -> String {
     let ran = ran.unwrap_or_else(|why| panic!("{command:?}: {why}"));
     assert!(ran.status.success(), "{command:?}: {}", ran.status);
     String::from_utf8(ran.stdout).expect("text")
-}
-/// Whether Docker's Linux gives a program 2 MiB at once. With much memory in use, that decides how long a fork takes there.
-fn huge_pages(known: Known) -> String {
-    let says = match known {
-        Known::Virtual => "nobody asks the Linux in its virtual machine".to_owned(),
-        Known::ShareACache | Known::ShareNothing => {
-            let says = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled");
-            says.map_or("it has none".to_owned(), |says| says.trim().to_owned())
-        }
-    };
-    format!(
-        "Docker's huge pages: {says}. With them a program with much memory forks far faster there."
-    )
 }
 /// Its name, as its maker gave it.
 fn cpu() -> String {
