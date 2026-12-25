@@ -1,7 +1,7 @@
 {
   "program": "vforks",
   "arch": "x86_64",
-  "program_sha256": "8a6245a301c6b9579913249a5fd7140f872352fd3d94450c25973ac27bdf723b",
+  "program_sha256": "34e38dc6ef5397b723096f4459653eeb5f586e70811b80702c7dd933f2ca8a57",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d6f32f1c0c93556c380161628ad4f545c032b77a6eff5e8eae91310a053cdde3",
+    "by_sha256": "8ad777ca3912d9d4236a2a5d570cc672e45bc50c30f3d71956dae4e19a7f02c3",
     "noticed": [
       0,
       1,
@@ -32,14 +32,13 @@
       61,
       62,
       72,
+      95,
       109,
       121,
       157,
       293,
       302
     ],
-    "unnoticed": [
-      95
-    ]
+    "unnoticed": []
   }
 }

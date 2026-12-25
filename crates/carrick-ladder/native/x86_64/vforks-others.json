@@ -1,7 +1,7 @@
 {
   "program": "vforks",
   "arch": "x86_64",
-  "program_sha256": "8a6245a301c6b9579913249a5fd7140f872352fd3d94450c25973ac27bdf723b",
+  "program_sha256": "34e38dc6ef5397b723096f4459653eeb5f586e70811b80702c7dd933f2ca8a57",
   "args": [
     "others"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1f92abf68a7ee0549c6194d2b1a0d415aa038603fed69932a532a5225dad5a6f",
+    "by_sha256": "b5439075bf40695f58f388d19677ea100964889314e3120c289728e022b2ff3f",
     "noticed": [
       0,
       1,

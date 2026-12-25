@@ -112,7 +112,7 @@ extern "C" fn changes_all(pipe: u64) {
     Action::plain(IGNORE).set(SIGTERM);
     block_only(only(SIGUSR1));
     must(call(CLOSE, [pipe]));
-    call(UMASK, [0o77]);
+    must(call(UMASK, [0o77]));
     limit(RLIMIT_NOFILE, 9);
     must(call(SETPGID, [0, 0]));
     must(call(PRCTL, [SET_DUMPABLE, 0]));
@@ -154,7 +154,7 @@ fn what_is_whose() {
     let mut stat = [0u8; 256];
     let answer = call(FSTAT, [reader.descriptor(), stat.as_mut_ptr() as u64]);
     say(b"  closes a pipe ", i64::from(answer != 0));
-    let mask = call(UMASK, [0o22]);
+    let mask = must(call(UMASK, [0o22]));
     say(
         b"  changes the mask for new files ",
         i64::from(mask == 0o77),

@@ -67,6 +67,25 @@ fn touches(round: u64) {
 extern "C" fn touches_once(_: u64) {
     touches(0)
 }
+/// Each of the calls works as long as nobody else is in the memory. Later nobody asks, so whoever doesn't know one of them stops here.
+fn each_works() {
+    maps();
+    for rights in [NONE, READS, WRITES] {
+        must(call(MPROTECT, [HERE, SO_LONG, rights]));
+    }
+    let bytes = must(call(GETRANDOM, [HERE, SO_LONG, 0]));
+    if bytes != SO_LONG {
+        stop(b"  so many random bytes ", bytes as i64)
+    }
+    let end = must(call(BRK, [0]));
+    let longer = end + 3 * PAGE as u64;
+    let is_now = must(call(BRK, [longer]));
+    if is_now != longer {
+        stop(b"  the heap hasn't grown but ends at ", is_now as i64)
+    }
+    must(call(BRK, [end]));
+    must(call(MUNMAP, [HERE, SO_LONG]));
+}
 impl Does {
     fn once(self, round: u64) {
         match self {
@@ -171,6 +190,7 @@ fn meet(one: Does, other: usize) {
 
 fn main(_: Start) {
     limit(RLIMIT_CORE, 0);
+    each_works();
     for (words, one) in ALL {
         title(words);
         for (other, (words, _)) in ALL.iter().enumerate() {
