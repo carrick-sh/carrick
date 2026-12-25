@@ -311,13 +311,24 @@ impl Stumbles {
         // The kernel tells nobody that it has nothing to do. So this looks, until it hasn't.
         while !self.test().is_quiet_after(self.launches) {
             if since.elapsed() > CLEANS_UP {
-                let has = self.has();
+                let two = [0, 1].map(|_| { let t = self.machine.trace(); thread::sleep(Duration::from_millis(50)); t });
+                for (n, t) in two.iter().enumerate() { for (cpu, notes) in t.iter().enumerate() {
+                    println!("TRACE {n} cpu {cpu} of {}", notes.len());
+                    for note in notes.iter().rev().take(if n == 0 { 900 } else { 5 }).rev() { println!("  T {note:?}") }
+                } }
+                println!("COUNTS {:?}", self.machine.counts());
+                let gave = self.machine.give_up();
+                println!("GAVE {gave}\nGAVE2 {gave:?}");
+                let has = (self.has(), "had", self.had, format!("why {:#x} launches {} quiet {}", self.test().why_not(), self.launches, (0..=self.launches).rev().find(|n| self.test().is_quiet_after(*n)).unwrap_or(0)));
                 return Err(format!(
                     "after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
                 ));
             }
             thread::yield_now()
         }
+        static MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let deep = self.test().why_not();
+        if MOST.fetch_max(deep, Relaxed) < deep { println!("DEEP {deep}") }
         let test = self.test();
         Ok(Ran {
             end,
