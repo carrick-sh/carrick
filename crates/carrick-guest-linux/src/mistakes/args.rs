@@ -18,6 +18,9 @@ carrick_wire::mistakes! {
     /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
     GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
         says "getrandom, 0x7ffff001 bytes"];
+    /// `getdents64` takes a length of 2^31 or more for that much room. `linux_reads_the_room_for_names_as_we_do` notices it too, but only
+    /// Linux has that test.
+    RoomForLessThanNothing => ["carrick-guest-linux folders::tests::linux_said_it_of_each_mistake" says "room for 2^31"];
     /// `writev` answers EFAULT to a negative length.
     ANegativePieceIsAFault => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
         says "a negative length"];

@@ -32,13 +32,22 @@ pub struct Inbox {
     came: Position,
     /// The first one that nobody has read.
     read: Position,
-    /// Somebody has found nothing, and nobody has asked the host since.
-    wanted: bool,
+    /// What somebody has wanted, and nobody has asked the host for since.
+    wanted: Wanted,
     /// So many bytes may come with the next answer. 0 if there is nothing out.
     ///
     /// Bare: a count of bytes.
     asked: u32,
     end: Option<End>,
+}
+/// Whoever wants the most counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Wanted {
+    Nothing,
+    /// Any bytes. There were none.
+    Some,
+    /// More than there are, however many that is.
+    More,
 }
 /// There will be no more bytes. The first of these stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +87,7 @@ impl Inbox {
             size,
             came: Position(0),
             read: Position(0),
-            wanted: false,
+            wanted: Wanted::Nothing,
             asked: 0,
             end: None,
         }
@@ -100,23 +109,34 @@ impl Inbox {
     /// Somebody wants bytes, and there are none. Nobody asks the host before that. If something is out already, whoever wants
     /// some gets those.
     pub fn want(&mut self) {
+        self.wants(Wanted::Some)
+    }
+    /// Somebody counts what is there, and may do so until there is enough. So they want more also if there is something. Whoever only
+    /// waits for any bytes says [`want`](Inbox::want).
+    pub fn want_more(&mut self) {
+        self.wants(Wanted::More)
+    }
+    fn wants(&mut self, what: Wanted) {
         if self.asked == 0 || wrong!(WantsMoreThanItsAnswer) {
-            self.wanted = true
+            self.wanted = self.wanted.max(what)
         }
     }
     /// What to ask for now, if anything. Whoever acts on it has the stream's slot in its hand: that is the proof that nothing is
     /// out.
     ///
     /// Nobody asks while more than half of the ring is full. Otherwise a program that reads a byte at a time could make the host
-    /// send as few each time.
+    /// send as few each time. Whoever counts may never read before there is more than that, so for them a sixteenth is room enough.
     pub fn may_ask(&self) -> Option<Fetch> {
         let room = self.size - self.queued();
+        let counts = self.wanted == Wanted::More && !wrong!(TheCountEndsAtHalf);
         let least = if wrong!(AsksForAByteOfRoom) {
             1
+        } else if counts {
+            self.size.div_ceil(16)
         } else {
             self.size.div_ceil(2)
         };
-        let wanted = self.wanted || wrong!(AsksBeforeAnybodyReads);
+        let wanted = self.wanted > Wanted::Nothing || wrong!(AsksBeforeAnybodyReads);
         (wanted && self.end.is_none() && room >= least).then_some(Fetch {
             first: self.came,
             room,
@@ -125,7 +145,7 @@ impl Inbox {
     /// The same, and it has been done.
     pub fn ask(&mut self) -> Option<Fetch> {
         let ask = self.may_ask()?;
-        self.wanted = false;
+        self.wanted = Wanted::Nothing;
         self.asked = ask.room;
         Some(ask)
     }
@@ -287,6 +307,46 @@ mod tests {
         inbox.took(1);
         let first = Position(8);
         assert_eq!(inbox.ask(), Some(Fetch { first, room: 4 }));
+    }
+    /// Whoever counts never reads before there is enough, so there is always more until the ring is nearly full. That is so whoever else
+    /// wants something meanwhile.
+    #[test]
+    fn whoever_counts_gets_more() {
+        for (others_before, others_after) in [(false, false), (true, false), (false, true)] {
+            let mut inbox = Inbox::new(32);
+            for (there, room) in [(0, 32), (3, 29), (16, 16), (17, 15), (30, 2)] {
+                inbox.hear_up_to(there);
+                if others_before {
+                    inbox.want()
+                }
+                inbox.want_more();
+                if others_after {
+                    inbox.want()
+                }
+                let first = Position(there.into());
+                assert_eq!(
+                    inbox.ask(),
+                    Some(Fetch { first, room }),
+                    "{there} are there"
+                );
+                inbox.want_more();
+                assert_eq!(inbox.ask(), None, "it has asked already")
+            }
+            inbox.hear_up_to(31);
+            inbox.want_more();
+            assert_eq!(inbox.ask(), None, "less than a sixteenth is free");
+            inbox.took(1);
+            assert!(inbox.ask().is_some(), "and now there is room")
+        }
+    }
+    impl Inbox {
+        /// An answer, after which so many have come. None if there are as many already.
+        fn hear_up_to(&mut self, there: u32) {
+            let more = there - low_half(self.came.0);
+            if more > 0 {
+                self.hear(bytes(more))
+            }
+        }
     }
     #[test]
     fn the_bytes_come_before_the_end() {
