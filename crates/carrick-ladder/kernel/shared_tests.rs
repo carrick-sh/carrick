@@ -1831,7 +1831,8 @@ fn three_generations_in_any_order(cx: &mut Cx) {
     }
 }
 /// Up to four spaces of one family, each beside a plain list of what it should have. Again and again one of them does something:
-/// it writes, forks, ends, or takes away, maps or closes any part of three times 2 MiB. In the end nothing is left.
+/// it writes, also to many pages in order, forks, ends, or takes away, maps or closes any part of three times 2 MiB. In the end
+/// nothing is left.
 pub fn a_family_does_anything(cx: &mut Cx) {
     family(cx, |cx, f| {
         f(cx).expect("room");
@@ -1869,7 +1870,7 @@ pub fn family(
                 (from, to)
             };
             let here = range(place(LOOKS[from]), LOOKS[to] + 1 - LOOKS[from]);
-            let what = cx.below(12);
+            let what = cx.below(14);
             let made = Active::with(cx, &space, |cx, space| {
                 match what {
                     0..=2 => {
@@ -1900,6 +1901,22 @@ pub fn family(
                             // It has changed the first ones. What that is, `the_heap_grows_and_shrinks` asks.
                             unmap(cx, space, range(place(0), 1536)).expect("room");
                             has.fill(None)
+                        }
+                    }
+                    // One after the other, so that new pages come along. Only those that it looks at are compared.
+                    12 | 13 => {
+                        let first = LOOKS[from];
+                        let many = 1 + cx.below(if cfg!(miri) { 8 } else { 100 });
+                        for page in first..(first + many).min(1536) {
+                            let wrote = write(cx, space, place(page), step).is_ok();
+                            let Some(n) = LOOKS.iter().position(|&look| look == page) else {
+                                continue;
+                            };
+                            let may = has[n].is_some_and(|(may, _)| may);
+                            assert_eq!(wrote, may, "page {page} in order, step {step} of {round}");
+                            if let Some((true, byte)) = &mut has[n] {
+                                *byte = step
+                            }
                         }
                     }
                     _ => {

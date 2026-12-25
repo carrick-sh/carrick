@@ -618,6 +618,8 @@ impl Timed {
         let then = then.map(str::to_owned);
         rounds.into_iter().chain(mib).chain(then).collect()
     }
+    /// `forks` without a round and without memory: it starts and ends.
+    pub const START: Timed = Timed::plain("forks", Some(Rounds(0)));
     /// The same without a round, if it has memory: it starts, writes to all of that for the first time, and ends.
     pub fn first_touch(&self) -> Option<Timed> {
         let none = Rounds(if wrong!(TheFirstTouchForksToo) { 1 } else { 0 });

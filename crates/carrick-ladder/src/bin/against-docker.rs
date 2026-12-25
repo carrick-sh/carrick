@@ -7,13 +7,16 @@
 //! cargo run --locked --release -p carrick-ladder --bin against-docker forks=90000   # with so many rounds
 //! ```
 //!
-//! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is said by
-//! itself. It is in the program's time too.
+//! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
+//! itself. It is in the program's time too. It ends too soon for a second, so it has to last ten times as long as the program's start.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
 //! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
 //! it doesn't, these programs have no measure and don't run. With `--without-huge-pages` they run all the same, for whoever wants to
 //! look. That is never good.
+//!
+//! Each of carrick's machines is new, so the host hands out its memory while the program runs. With `--used-memory` another program
+//! has had 512 MiB before and has ended. Then the host has nothing to do any more, and carrick has to clear what the next one gets.
 //!
 //! It needs Docker, and nothing from the internet. Nothing else may run beside it.
 //!
@@ -28,6 +31,7 @@ use carrick::{Builder, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     cpus::{self, Counted, Known, TwoCpus},
+    native::RecordStatus,
     programs::{self, Rounds, Spec, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir},
     run::{launch, status},
     times::{
@@ -69,6 +73,13 @@ fn times_them() -> Result<Answer, String> {
     }
     let (looks, words): (Vec<_>, Vec<_>) =
         (env::args().skip(1)).partition(|word| word == "--without-huge-pages");
+    let (used, words): (Vec<_>, Vec<_>) =
+        (words.into_iter()).partition(|word| word == "--used-memory");
+    let has_been = if used.is_empty() {
+        HasBeen::New
+    } else {
+        HasBeen::Used
+    };
     let asked: Result<Vec<Timed>, String> = words.iter().map(|word| timed(word)).collect();
     let asked = Asked::new(asked?);
     let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
@@ -107,6 +118,9 @@ fn times_them() -> Result<Answer, String> {
             "carrick runs on the same two, with all threads of its own. So what else runs there slows both down."
         }
     );
+    if let HasBeen::Used = has_been {
+        println!("Each of carrick's machines has had 512 MiB in use before the time begins.")
+    }
     println!(
         "carrick's machine has {} MiB of memory. A container may take all that Docker's Linux has, which is {} MiB.",
         MEMORY >> 20,
@@ -141,11 +155,13 @@ got some of them, the timed one had fewer, and nobody can tell."
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
         by_turns(
             || image.run(timed, &right),
-            || on_carrick(&kernel, timed, &right, two),
+            || on_carrick(&kernel, timed, &right, two, has_been),
             |turn| println!("  {turn}"),
         )
     };
     let mut answers = Vec::new();
+    // Only a program with memory needs it, and then once is enough.
+    let mut start = None;
     for timed in asked.programs() {
         if let Some(why) = has_small_pages(&timed, setting)
             && looks.is_empty()
@@ -160,7 +176,10 @@ got some of them, the timed one had fewer, and nobody can tell."
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
-            println!("{}", judged.first_touch(&time(&touch)))
+            let start = start.get_or_insert_with(|| time(&Timed::START));
+            let touch = judged.first_touch(&timed, &time(&touch), start);
+            println!("{touch}");
+            answers.extend(touch.answer)
         }
     }
     for (name, why) in asked.missing() {
@@ -219,6 +238,9 @@ fn two_cpus() -> Result<TwoCpus, String> {
 /// The same for people.
 fn said_as(timed: &Timed) -> String {
     match timed.rounds {
+        Some(Rounds(0)) if timed.memory.is_none() => {
+            format!("the start of {}, no round", timed.name)
+        }
         Some(Rounds(0)) => format!("the first touch of the memory of {}, no round", timed.name),
         Some(Rounds(rounds)) => format!("{} with {rounds} rounds", timed.name),
         None => timed.name.to_owned(),
@@ -228,9 +250,36 @@ fn said_as(timed: &Timed) -> String {
 fn machine(kernel: &System) -> Builder {
     Machine::builder(kernel.clone()).cpus(CPUS).memory(MEMORY)
 }
+/// What a machine's memory was before a program is timed there.
+#[derive(Clone, Copy)]
+enum HasBeen {
+    New,
+    /// [`uses_much`] ran there.
+    Used,
+}
+/// `forks` writes to 512 MiB, and ends without a fork.
+fn uses_much(machine: &Machine) {
+    let uses = LaunchSpec {
+        stdout: Stdio::Piped,
+        ..launch(programs::named("forks"), &["0", "512"])
+    };
+    let output = machine.run(uses).and_then(Running::wait_with_output);
+    let end = status(output.expect("it runs").end);
+    assert_eq!(
+        end,
+        RecordStatus::Exited(0),
+        "how it ends that has 512 MiB in use"
+    );
+}
 /// On a machine of its own, so that nothing of ours runs while it is Docker's turn. Starting and stopping that
 /// isn't in the time, as starting a container isn't.
-fn on_carrick(kernel: &System, timed: &Timed, right: &Right, two: TwoCpus) -> OnCarrick {
+fn on_carrick(
+    kernel: &System,
+    timed: &Timed,
+    right: &Right,
+    two: TwoCpus,
+    has_been: HasBeen,
+) -> OnCarrick {
     let name = said_as(timed);
     within(&format!("carrick, with `{name}`,"), || {
         let machine = machine(kernel).start(LIMIT).expect("a machine");
@@ -242,6 +291,9 @@ fn on_carrick(kernel: &System, timed: &Timed, right: &Right, two: TwoCpus) -> On
                 two.have(&ours),
                 "a thread of carrick's isn't tied: {ours:?}"
             );
+        }
+        if let HasBeen::Used = has_been {
+            uses_much(&machine)
         }
         let look = || on_our_cpus.then(counted);
         let args = timed.args();
