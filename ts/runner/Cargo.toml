@@ -1,0 +1,12 @@
+[package]
+name = "oom-runner"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+carrick = { path = "../../crates/carrick" }
+carrick-linux = { path = "../../crates/carrick-linux" }
+carrick-wire = { path = "../../crates/carrick-wire" }
+carrick-linux-abi = { path = "../../crates/carrick-linux-abi" }
+
+[workspace]
