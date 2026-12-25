@@ -1,7 +1,7 @@
 {
   "program": "remaps",
   "arch": "x86_64",
-  "program_sha256": "9bd88b4258ea3ef0a7a12170aca6cb18d192c4e7404e536ed645fab79ab13a9c",
+  "program_sha256": "31d3ad7b253d67c5915c05a72753d14452a35cf5666264b01b3b084419eccc97",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

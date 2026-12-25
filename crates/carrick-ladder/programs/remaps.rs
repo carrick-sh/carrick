@@ -3,6 +3,9 @@
 
 //! mremap(2), and what neither its page nor `moves` says: which mistake wins, how much has to be promised, and what moves out of a heap
 //! or a stack. Real Linux has answered that.
+//!
+//! `remaps shared` asks what memory does that several may write to. It has an end of its own, and an old length of 0 gives it a second
+//! place.
 
 mod shared;
 use shared::*;
@@ -386,14 +389,141 @@ fn beside_a_child() {
     see(b"  the parent has ", to, 2);
 }
 
-fn main(_: Start) {
-    which_mistake_wins();
-    over_the_end();
-    a_hint();
-    what_is_cut_off();
-    up_to_the_next();
-    too_much();
-    beside_a_child();
-    heap();
-    stack();
+/// Shared pages, with a hole on each side. Behind the last one the memory ends.
+#[track_caller]
+fn shared(pages: u64) -> u64 {
+    const SHARED: u64 = 0x1;
+    let flags = SHARED | ANONYMOUS | FIXED;
+    let args = [room(pages), pages * P, READ_WRITE, flags, u64::MAX, 0];
+    let at = must(call(MMAP, args));
+    fill(at, pages, b'a');
+    at
+}
+/// So many pages from `at` on get a second place, wherever that is.
+fn again(words: &[u8], at: u64, pages: u64) -> u64 {
+    let to = move_it(at, 0, pages * P, MAY_MOVE, 0);
+    say(words, error(to));
+    let to = must(to);
+    see(b"    there is ", to, pages);
+    to
+}
+/// A child looks there. 0 if it could, and otherwise the signal that has ended it.
+fn say_read(words: &[u8], at: u64) {
+    let child = fork();
+    if child == 0 {
+        // SAFETY: if that isn't allowed, this child ends, and that's what is asked.
+        unsafe { (at as *const u8).read_volatile() };
+        exit(0)
+    }
+    // Not whether it left a core: that depends on the machine.
+    say(words, (end_of(child) & 0x7f).into());
+}
+/// The same, and it writes.
+fn say_write(words: &[u8], at: u64) {
+    let child = fork();
+    if child == 0 {
+        write(at, b'!');
+        exit(0)
+    }
+    say(words, (end_of(child) & 0x7f).into());
+}
+fn shared_memory() {
+    title(b"a second place for three shared pages");
+    let at = shared(3);
+    let first = again(b"  two of them ", at, 2);
+    again(b"  from the second one on ", at + P, 2);
+    let to = again(b"  and longer than there is ", at + P, 4);
+    say_read(b"    behind the end ", to + 2 * P);
+    write(at, b'x');
+    write(first + P, b'y');
+    see(b"  one is written here and one there: ", at, 3);
+    see(b"    there is ", first, 2);
+    unmap(at, 3 * P);
+    see(b"  the first place goes, and there is ", first, 2);
+
+    title(b"to a place");
+    let at = shared(3);
+    let to = room(3);
+    say(
+        b"  nothing is there ",
+        is(move_it(at, 0, 2 * P, TO, to), to),
+    );
+    see(b"    there is ", to, 3);
+    let to = area(3, b'1');
+    let answer = move_it(at + P, 0, P, TO, to + P);
+    say(b"  something is there ", is(answer, to + P));
+    see(b"    there is ", to, 3);
+    say(
+        b"  its own second page ",
+        is(move_it(at, 0, P, TO, at + P), at + P),
+    );
+    see(b"    there is ", at, 3);
+    say(
+        b"  from the second page to the first two ",
+        move_it(at + P, 0, 2 * P, TO, at),
+    );
+    say(b"  too low ", move_it(at, 0, P, TO, P));
+    say(b"  inside a page ", move_it(at, 0, P, TO, to + 1));
+
+    title(b"it can't get one");
+    let at = shared(3);
+    for (words, answer) in [
+        (&b"  it may not move "[..], move_it(at, 0, 2 * P, 0, 0)),
+        (b"  and is only a page ", move_it(at + 2 * P, 0, P, 0, 0)),
+        (b"  it isn't unmapped ", move_it(at, 0, P, DONT_UNMAP, 0)),
+        (b"  inside a page ", move_it(at + 1, 0, P, MAY_MOVE, 0)),
+        (b"  a new length of 0 ", move_it(at, 0, 0, MAY_MOVE, 0)),
+        (b"  1 EiB ", move_it(at, 0, 1 << 60, MAY_MOVE, 0)),
+        (b"  nothing is there ", move_it(room(1), 0, P, MAY_MOVE, 0)),
+    ] {
+        say(words, answer)
+    }
+    see(b"  all is as it was ", at, 3);
+
+    title(b"what goes along");
+    let at = shared(2);
+    protect(at, 1, READ_ONLY_PAGE);
+    let to = again(b"  the first page can only be read ", at, 2);
+    say_write(b"    so nobody may write to the second one there ", to + P);
+    say_write(b"    but one may at the old place ", at + P);
+
+    title(b"it gets longer");
+    let at = shared(1);
+    let to = must(move_it(at, P, 3 * P, MAY_MOVE, 0));
+    say_read(b"  the first page ", to);
+    say_read(b"  the second one ", to + P);
+    let at = shared(3);
+    unmap(at + P, 2 * P);
+    let to = must(move_it(at, P, 3 * P, MAY_MOVE, 0));
+    see(b"  it was longer before, and there is ", to, 3);
+    let next = room(2);
+    let answer = move_it(to + P, P, P, TO, next);
+    say(b"  the second page moves ", is(answer, next));
+    see(b"    there is ", next, 2);
+    say(
+        b"    and gets longer ",
+        error(move_it(next, P, 2 * P, 0, 0)),
+    );
+    see(b"    there is ", next, 2);
+}
+
+fn main(start: Start) {
+    match start.part {
+        b"" => {
+            which_mistake_wins();
+            over_the_end();
+            a_hint();
+            what_is_cut_off();
+            up_to_the_next();
+            too_much();
+            beside_a_child();
+            heap();
+            stack();
+        }
+        b"shared" => {
+            no_core_dumps();
+            shared_memory()
+        }
+        _ => no_such_part(),
+    }
 }

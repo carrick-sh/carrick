@@ -135,6 +135,7 @@ const SLICE_3: Early = Early {
         three("openempty"),
         linux("prctl"),
         three("recursionguard"),
+        linux("remaps"),
         three("rlimitasdata"),
         three("rlimitnofile"),
         three("rosharedbus"),
@@ -231,6 +232,11 @@ const SLICE_3: Early = Early {
             ..Case::plain("prctl")
         },
         Case::plain("recursionguard"),
+        Case {
+            name: "remaps-shared",
+            args: &["shared"],
+            ..Case::plain("remaps")
+        },
         Case::plain("rlimitasdata"),
         Case::plain("rlimitnofile"),
         Case::plain("rosharedbus"),

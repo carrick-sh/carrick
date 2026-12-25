@@ -942,7 +942,7 @@ In this order. Nothing has changed after any of these answers. On Linux somethin
 | An unknown flag; `MREMAP_FIXED` or `MREMAP_DONTUNMAP` without `MREMAP_MAYMOVE`; `MREMAP_DONTUNMAP` with another length; an address inside a page; a new length of 0, also because the last page is more than an address can say | EINVAL |
 | Nothing is at the old address. What we keep free below the stack is nothing too: `is_reserved` | EFAULT, also if the new place is wrong *(version)* |
 | With one of these two flags: the new place is inside a page, reaches outside, or meets the old one, and be it only what is cut off | EINVAL |
-| An old length of 0 | EINVAL for private memory. Shared memory gets a second place, with 3.4 |
+| An old length of 0 | EINVAL for private memory. Shared memory gets a second place, with 3.4: ENOMEM without `MREMAP_MAYMOVE`. EFAULT if that place begins where the first one does, and Linux has emptied it by then |
 | As long as before, and no flag names a place | The old address, whatever lies behind the first page, and however long that is |
 | Shorter, and no flag names a place | `unmap` of the end, which may have holes. EINVAL if it goes on behind the user half |
 | What moves or gets longer isn't all in one mapping | EFAULT *(version: 7.0 and 7.3 move several with `MREMAP_FIXED` and the same length)* |
@@ -954,6 +954,7 @@ In this order. Nothing has changed after any of these answers. On Linux somethin
 - **How much is promised:** only the pages that are new count, and only by themselves. 60% of all memory can become 120%. With `MREMAP_DONTUNMAP` all of it counts once more. The list in `promises_are_kept_as_a_list_says` has that, and a copy of it in C has gone beside Linux: 40,000 programs with 195,000 calls of `mremap`, and no answer was another one unless Linux had kept alike neighbours apart.
 - **The mark goes along,** also that of the first stack. #4890 counts the stack from its lowest mark to its highest. Whoever lands second has to look at a page that has moved out of it.
 - **The limits:** `may_map` of #4890 has to be asked before anything changes, for the pages that are new, and for all with `MREMAP_DONTUNMAP`. The record of `prlimit64-memory-more` has the answers.
+- **With 3.4** a mapping also knows which object it shows, and from which page on. So a part that moves, and what a mapping gets behind it, have to go on in the object where they are, or a program sees other pages of its file, and nothing says so. `remaps shared` asks that, and what a second place for shared memory is like. Whoever lands second brings it. *I have tried the two together:* the random test for cuts in files then moves and extends them too, and notices the mistake.
 - **The heap** knows its two ends as numbers. So a page may move out of it, or a mapping may grow behind it, and `brk` answers as on Linux without a line of code. `remaps` asks that.
 
 #### `madvise`
@@ -1011,11 +1012,11 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 2. **A move that has begun goes on to its end,** also after a kill. A child of `vfork` has its parent's memory (#4923), and half a move would help neither. It lets go of its locks between two blocks. `munmap` in such a child has the same question, and #4923's builder knows. `forget` will be like `munmap`.
 3. **The piece is split,** with `mremap` first and `madvise` after 3.4 and 3.5.
 4. **`MADV_DONTNEED` without memory for a list is EAGAIN,** and nothing has changed.
-5. **`WIPEONFORK` stays unwritten,** ENOSYS and counted. This was also decided for `DONTFORK`, but `mmapv8align` and `mmaptrimprotect` pass only if the answer is 0, and 3.4 leaves both to 3.9. They do what a trace of `node` showed, when it takes memory at its start. 0 without doing it would be a wrong answer, and doing it is a small thing. So this plan has it now. *(Proposed, and not decided yet.)* `advice stays` asks for `DONTFORK` alone. `advice children` asks for both, and stays on the list of unfinished cases.
+5. **`WIPEONFORK` stays unwritten,** ENOSYS and counted. This was also decided for `DONTFORK`, but `mmapv8align` and `mmaptrimprotect` pass only if the answer is 0, and 3.4 leaves both to 3.9. They do what a trace of `node` showed, when it takes memory at its start. 0 without doing it would be a wrong answer, and doing it is a small thing. So it gets built, with `DOFORK`. `advice stays` asks for `DONTFORK` alone. `advice children` asks for both, and stays on the list of unfinished cases.
 
 #### Tests
 
-*Real Linux:* `remaps` has to pass, and does. `mremapgrow` says the same as its record, and joins the list of what must pass once 3.4 has brought `RUN_ALREADY`. `moves` agrees up to its questions about `RLIMIT_AS`, which are #4890's, and `mremap` up to shared memory, which is 3.4's. With 3.4 and 3.5 come `advice` with `stays` and `data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and with #4890 `rlimitasdata` and `recursionguard`.
+*Real Linux:* `remaps` has to pass, and does. `mremapgrow` says the same as its record, and joins the list of what must pass once 3.4 has brought `RUN_ALREADY`. `moves` agrees up to its questions about `RLIMIT_AS`, which are #4890's, and `mremap` up to shared memory, which is 3.4's, as is `remaps shared`. With 3.4 and 3.5 come `advice` with `stays` and `data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and with #4890 `rlimitasdata` and `recursionguard`.
 
 | What must hold | Test | Planted |
 |---|---|---|
@@ -1043,7 +1044,7 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages, the limits (#4890).
 
-*Done when* `remaps` and `mremapgrow` pass for the first part, and `moves` with #4890. For the second: `mremap`, `advice`, `advice stays`, `advice data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and then `rlimitasdata` and `recursionguard` with #4890.
+*Done when* `remaps` and `mremapgrow` pass for the first part, `mremap` and `remaps shared` with 3.4, and `moves` with #4890. For the second: `advice`, `advice stays`, `advice data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and then `rlimitasdata` and `recursionguard` with #4890.
 
 ---
 
