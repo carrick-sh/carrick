@@ -8,7 +8,7 @@ use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
 use carrick_linux::{Features, File, Program};
 use carrick_linux_abi::Status;
 use carrick_wire::wrong;
-use std::{ffi::CString, iter};
+use std::ffi::CString;
 
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -33,7 +33,6 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
 }
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
 pub fn launch_case(case: &Case) -> LaunchSpec {
-    let mut runs = *case;
     if wrong!(OneNeverEnds) {
         match case.name {
             "first_child" => return launch(named("toy_spins"), &[]),
@@ -41,33 +40,40 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
+    with_output(LaunchSpec::from(started(case)))
+}
+/// What process 1 is then, and what lies beside it.
+fn started(case: &Case) -> Program {
+    let mut runs = *case;
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
     }
+    if runs.form == Form::Execed && wrong!(NobodyBecomesAProgram) {
+        runs.form = Form::Child;
+    }
     let text = |text: String| CString::new(text).expect("no zeros");
-    let path = |name: &str| text(format!("/{name}"));
-    let more = case.args.iter().map(|arg| text(arg.to_string()));
+    let args: Vec<_> = runs.started().into_iter().map(text).collect();
     let env = case.env.iter().map(|one| text(one.to_string()));
-    let brings = case.brings.iter().map(|name| {
+    let brings = runs.beside_it().map(|name| {
         let (runs, bytes) = brought(name, host()).expect("its file is committed");
-        let path = path(name);
+        let path = text(format!("/{name}"));
         File { path, runs, bytes }
     });
-    with_output(LaunchSpec::from(Program {
-        path: path(case.program),
+    Program {
+        path: args[0].clone(),
         file: runs.file(host()).expect("its files are committed"),
-        args: iter::once(path(case.program)).chain(more).collect(),
         env: env.collect(),
         features: Features::default(),
         brings: brings.collect(),
-    }))
+        args,
+    }
 }
 /// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
 pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
     let ended = status(output.end);
     let ended = match case.form {
         Form::First => ended,
-        Form::Child => native::status(ended)?,
+        Form::Child | Form::Execed => native::status(ended)?,
     };
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     Ok(RunDigest::of(ended, out, err))
@@ -111,4 +117,30 @@ pub fn status(end: End) -> RecordStatus {
 /// What it does on real Linux. `tests/native.rs` asks Linux again, whenever it runs on one.
 pub fn on_linux(spec: &Spec) -> NativeRecord {
     record_of(&Case::plain(spec.name), host()).expect("its record")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::programs::slice_2;
+
+    /// In a child and after an `execve` a case says the same. So only this notices if there is no `execve`.
+    #[test]
+    fn a_program_after_an_exec_is_another_ones_child() {
+        let runs_it = file(named("runs_it"));
+        for case in slice_2(host()) {
+            let begins = started(&case.as_a(Form::Execed));
+            let text = |text: &CString| text.to_str().expect("our own names").to_owned();
+            let args: Vec<_> = begins.args.iter().map(text).collect();
+            let program = format!("/{}", case.program);
+            assert!(begins.file == runs_it, "{} begins as itself", case.name);
+            assert_eq!(text(&begins.path), "/runs_it");
+            assert_eq!(args[..2], ["/runs_it", &program]);
+            assert_eq!(args[2..], *case.args);
+            let mut there = begins.brings.iter();
+            let its_own = there.find(|file| text(&file.path) == program);
+            let its_own = its_own.expect("the program lies beside it");
+            assert!(its_own.runs && its_own.bytes == file(case.spec()))
+        }
+    }
 }

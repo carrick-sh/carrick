@@ -255,6 +255,18 @@ impl Row<'_, '_, '_> {
         let end = process.closed(self.at, self.me, Until::default());
         end.expect("nobody kills the first thread")
     }
+    /// Somebody keeps a CPU from soon on, until [`Self::let_go`] or until a program runs.
+    fn keep_a_cpu(&mut self) -> Ref<Process<Machine>> {
+        BEGAN_ON.store(NOWHERE, Relaxed);
+        RUNS_ON.store(NOWHERE, Relaxed);
+        IS_KEPT.store(false, Relaxed);
+        KEEPS.store(true, Relaxed);
+        self.launch(Does::KeepsACpu)
+    }
+    /// We go on where we are.
+    fn let_go(&mut self) {
+        KEEPS.store(false, Release)
+    }
     /// For a program that computes. It would keep its CPU, so the idle check never sees that it's forgotten.
     fn end_in_time(&mut self, process: &Process<Machine>) -> End {
         let until = Until {
@@ -433,6 +445,9 @@ enum Does {
     SleepsAsLong(u32),
     /// Keeps its CPU until the other one has rung a bell, and sleeps again.
     OutlastsTheBell,
+    /// Keeps its CPU until [`KEEPS`] says no, or a program is heard of in [`RUNS_ON`]. So everybody else has to share
+    /// the others.
+    KeepsACpu,
     /// Measures how long a copy takes.
     TimesCopies,
 }
@@ -456,6 +471,7 @@ impl Does {
             Does::TellsNobody => [13, 0, 0],
             Does::SleepsAsLong(times) => [14, times, 0],
             Does::OutlastsTheBell => [16, 0, 0],
+            Does::KeepsACpu => [18, 0, 0],
             Does::TimesCopies => [17, 0, 0],
         }
     }
@@ -485,6 +501,7 @@ impl Does {
             Some([13, ..]) => Does::TellsNobody,
             Some([14, times, _]) => Does::SleepsAsLong(times),
             Some([16, ..]) => Does::OutlastsTheBell,
+            Some([18, ..]) => Does::KeepsACpu,
             Some([17, ..]) => Does::TimesCopies,
             what => panic!("no row launches {what:?}"),
         }
@@ -597,7 +614,12 @@ static MET_ON: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
+/// Where a program made its first call since [`Row::keep_a_cpu`]. By now it may be somewhere else.
+static BEGAN_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
+/// For [`Does::KeepsACpu`]: whether it's to go on with that, and whether it has begun.
+static KEEPS: AtomicBool = AtomicBool::new(false);
+static IS_KEPT: AtomicBool = AtomicBool::new(false);
 /// For [`Does::KeepsALockBusy`], and how many do that.
 static BUSY: AtomicPtr<SpinLock<Machine>> = AtomicPtr::new(null_mut());
 static BUSY_CPUS: AtomicU32 = AtomicU32::new(0);
@@ -893,7 +915,13 @@ impl ThreadRole<Machine> for Role {
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
+            Does::KeepsACpu => {
+                IS_KEPT.store(true, Release);
+                spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
+            }
             Does::SleepAndCompute => {
+                // Whoever we wake can only go on where we sleep then.
+                spin_until(|| IS_KEPT.load(Acquire));
                 self.sleep_once(cx)?;
                 load_code(cx, toy!("toy_spins"))?;
                 RUNS_ON.store(Cpu::cpu().id.0, Release);
@@ -964,7 +992,10 @@ impl ThreadRole<Machine> for Role {
             Cpu::now().0 < CALLS_UNTIL.load(Relaxed),
             "a program makes calls, and whoever is to end it still sleeps"
         );
-        if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
+        let here = Cpu::cpu().id.0;
+        // First, because whoever keeps the other CPU leaves it at the second, and then we may go there.
+        let _ = BEGAN_ON.compare_exchange(NOWHERE, here, Relaxed, Relaxed);
+        if RUNS_ON.swap(here, Release) == NOWHERE {
             Cpu::alarm(Some(Cpu::now()))
         }
         if turn().try_now(&mut cx.at, &0).is_some() {

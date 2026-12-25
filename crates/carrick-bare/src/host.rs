@@ -161,6 +161,7 @@ pub fn zeros(len: u64) -> [File; 2] {
 pub fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
     static ONE: Mutex<Passed> = Mutex::new(Passed {
         tests: 0,
+        hangs: false,
         longest: Duration::ZERO,
     });
     let mut passed = ONE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -176,7 +177,9 @@ pub fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
     });
     if let Err(RecvTimeoutError::Timeout) = news.recv_timeout(limit.time()) {
         let (limit, steps) = (limit.time(), *steps());
-        panic!("after {limit:?} it is still waiting for the kernel. {steps}. {passed}")
+        let said = format!("{steps}. {passed}");
+        passed.hangs = true;
+        panic!("after {limit:?} it is still waiting for the kernel. {said}")
     }
     if let Err(panic) = test.join() {
         resume_unwind(panic)
@@ -219,11 +222,16 @@ impl fmt::Display for Steps {
 /// The tests of this process that have passed.
 struct Passed {
     tests: u32,
+    /// One has never ended. Its threads still run, and may tell of steps while another test counts its own.
+    hangs: bool,
     longest: Duration,
 }
 impl fmt::Display for Passed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Passed { tests, longest } = self;
+        if self.hangs {
+            write!(f, "Some may be of an earlier test that hangs. ")?;
+        }
+        let Passed { tests, longest, .. } = self;
         write!(
             f,
             "Tests that passed before it: {tests}, in at most {longest:.1?} each"
@@ -1171,6 +1179,12 @@ mod tests {
         assert!(
             said.contains("Tests that passed before it: 1, in at most "),
             "{said}"
+        );
+        // Now one has hung, and it might still tell of steps.
+        let next = says(Duration::from_millis(1));
+        assert!(
+            next.contains("Some may be of an earlier test that hangs."),
+            "{next}"
         );
     }
 

@@ -14,6 +14,7 @@ use carrick_ladder::{
     },
     programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, launch_case, status},
+    times::MEMORY,
     toy::InUse,
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -283,6 +284,9 @@ fn programs_that_only_need_children() {
     alone(|| {
         for name in [
             "forks",
+            "forks-written",
+            "forks-written-beside",
+            "forks-read",
             "kills-fault",
             "subshell",
             "inherits",
@@ -291,6 +295,31 @@ fn programs_that_only_need_children() {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }
+        }
+    })
+}
+/// What `against-docker` times with memory in use fits into the machine that it has there, 512 MiB too. All of that is written to
+/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Here it forks only a few times.
+#[test]
+fn each_timed_fork_fits() {
+    alone(|| {
+        for timed in programs::TIMED {
+            let Some(memory) = timed.memory else {
+                continue;
+            };
+            let few = programs::Timed {
+                rounds: Some(programs::Rounds(5)),
+                ..*timed
+            };
+            let args = few.args();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let machine = machine(2, MEMORY);
+            let running = machine.run(launch(programs::named(few.program), &args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(says, programs::forks_says(5, memory), "{}", few.name);
+            stop(machine);
         }
     })
 }
