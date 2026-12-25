@@ -82,6 +82,13 @@ crate::mistakes! {
     /// The kernel claims to have written more than its ring holds, or less than the host has taken.
     MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
 
+    // Time.
+    /// Somebody works out how long a tick is, rounds that, and multiplies by it. At 24 MHz the clock loses 23 minutes in a day, and on
+    /// a counter that is faster than 1 GHz it stands still.
+    ATickIsWholeNanoseconds => ["carrick-wire a_year_is_right_to_the_nanosecond" says "ticks at"];
+    /// Behind the last time that a number can say comes the first.
+    AWallClockGoesRound => ["carrick-wire a_wall_clock_ends_and_doesnt_begin_again" says "it has gone round"];
+
     // What an arm64 CPU says of itself.
     /// A CPU without floating point says so with all ones, and that is more than enough.
     AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];

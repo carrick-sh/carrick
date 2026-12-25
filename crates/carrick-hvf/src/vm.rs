@@ -7,6 +7,7 @@ use carrick_machine::{
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{
+    arch::asm,
     io,
     num::NonZeroU64,
     ptr::NonNull,
@@ -58,7 +59,7 @@ impl Backend for Hvf {
         let hz = counter_hz();
         let facts = HostFacts {
             counter_hz: hz,
-            wall: wall_at_zero(SystemTime::now(), ticks(), hz),
+            wall: wall_at_zero(hz, ticks, SystemTime::now),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -305,6 +306,9 @@ fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, Creat
 /// What the guest's counter says. Each of its CPUs has an offset of 0.
 #[expect(deprecated, reason = "the replacement is one more crate, for one call")]
 fn ticks() -> Ticks {
+    // Apple doesn't say whether the read may move before earlier work. ISB keeps it from that.
+    // SAFETY: it changes no register and no memory.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
     // SAFETY: always allowed.
     Ticks(unsafe { libc::mach_absolute_time() })
 }

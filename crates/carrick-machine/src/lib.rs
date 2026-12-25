@@ -25,7 +25,7 @@ use carrick_wire::wrong;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue, Ticks, WallTime};
 use std::{
     io,
-    num::{NonZeroU64, NonZeroU128},
+    num::NonZeroU64,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -114,25 +114,58 @@ pub struct HostFacts {
     pub platform: [u64; 4],
 }
 
-/// What the wall clock said when the counter was 0, if it says `now` at `ticks`. Perhaps nobody had a wall clock then. It's
-/// only what a guest adds to its own counter.
-pub fn wall_at_zero(now: SystemTime, ticks: Ticks, hz: NonZeroU64) -> WallTime {
-    const SECOND: u128 = Duration::from_secs(1).as_nanos();
-    let since = |later: Duration| i128::try_from(later.as_nanos()).unwrap_or(i128::MAX);
-    let now = match now.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(after) => since(after),
-        Err(before) => since(before.duration()).saturating_neg(),
+/// So often [`wall_at_zero`] looks at both clocks.
+///
+/// Bare: a count of looks.
+pub const LOOKS: usize = 8;
+/// What the wall clock said when the counter was 0. Perhaps nobody had a wall clock then. It's only what a guest adds to its
+/// own counter.
+///
+/// `counter` reads the one that the guest has, and `wall` is `SystemTime::now`. Nobody can read both at once, and between two
+/// reads the host may let something else run. So this reads the counter before and after the wall clock, [`LOOKS`] times, and
+/// goes by the look whose two counts are closest together. The wall clock was read somewhere between those, so half their
+/// distance is the most that a guest's clock can be off by.
+///
+/// It's always as many looks. Whoever went on until one is good enough would have to say how good that is, and on a busy host
+/// it might never come.
+pub fn wall_at_zero(
+    hz: NonZeroU64,
+    mut counter: impl FnMut() -> Ticks,
+    mut wall: impl FnMut() -> SystemTime,
+) -> WallTime {
+    let mut look = || {
+        let (Ticks(before), wall, Ticks(after)) = (counter(), wall(), counter());
+        Look {
+            // If the counter has gone back meanwhile, that is the longest of all.
+            took: after.wrapping_sub(before),
+            middle: Ticks(before.midpoint(after)),
+            wall,
+        }
     };
-    // Less than 2⁶⁴ times 2³⁰, so it fits.
-    let runs = u128::from(ticks.0).saturating_mul(SECOND) / NonZeroU128::from(hz);
-    let runs = i128::try_from(runs).unwrap_or(i128::MAX);
-    let then = if wrong!(TheCounterBeganNow) {
-        now
-    } else {
-        now.saturating_sub(runs)
+    let mut best = look();
+    for _ in 1..LOOKS {
+        let next = look();
+        if next.took < best.took && !wrong!(TheFirstLookCounts) {
+            best = next
+        }
+    }
+    let mut runs = best.middle.since_zero(hz);
+    if wrong!(TheCounterBeganNow) {
+        runs = Duration::ZERO
+    }
+    let in_1970 = WallTime(0);
+    let now = match best.wall.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => in_1970.saturating_add(after),
+        Err(before) => in_1970.saturating_sub(before.duration()),
     };
-    let end = if then < 0 { i64::MIN } else { i64::MAX };
-    WallTime(i64::try_from(then).unwrap_or(end))
+    now.saturating_sub(runs)
+}
+/// At both clocks, one between two looks at the other.
+struct Look {
+    /// Bare: a count of ticks, and no point in time.
+    took: u64,
+    middle: Ticks,
+    wall: SystemTime,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -65,7 +65,7 @@ impl Backend for Soft {
             wall: if wrong!(TheWallClockIsLeftOut) {
                 WallTime(0)
             } else {
-                wall_at_zero(SystemTime::now(), Ticks(ticks()), clock)
+                wall_at_zero(clock, || Ticks(ticks()), SystemTime::now)
             },
             max_ram: most_ram(PHYSICAL_REACH),
             images_base: images.base(),
@@ -427,12 +427,7 @@ fn clock_hz() -> u64 {
 }
 /// Never more than a day, so that nothing overflows. Whoever sleeps looks again.
 fn time_of(ticks: u64, clock: NonZeroU64) -> Duration {
-    const DAY: u64 = 24 * 60 * 60;
-    let whole = ticks / clock;
-    if whole >= DAY {
-        return Duration::from_secs(DAY);
-    }
-    let rest = u128::from(ticks % clock) * 1_000_000_000 / u128::from(clock.get());
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
     // Rounded up, or the CPU would wake just before the time and go back to sleep for nothing.
-    Duration::new(whole, 0) + Duration::from_nanos(rest as u64 + 1)
+    Ticks(ticks).since_zero(clock).min(DAY) + Duration::from_nanos(1)
 }

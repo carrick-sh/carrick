@@ -17,7 +17,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, VmFd};
 use std::{
-    arch::x86_64::_rdtsc,
+    arch::x86_64::{_mm_lfence, _rdtsc},
     io,
     num::{NonZeroU32, NonZeroU64},
     ptr::{NonNull, null},
@@ -139,8 +139,7 @@ impl Backend for Kvm {
         let hz = NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).expect("not zero"));
         let facts = HostFacts {
             counter_hz: hz,
-            // SAFETY: every x86-64 has it. Each CPU of the guest reads the host's own, because `KvmCpu` sets no offset.
-            wall: wall_at_zero(SystemTime::now(), Ticks(unsafe { _rdtsc() }), hz),
+            wall: wall_at_zero(hz, ticks, SystemTime::now),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -285,6 +284,14 @@ impl Kvm {
     }
 }
 
+/// What the guest's counter says. Each of its CPUs reads the host's own, because `KvmCpu` sets no offset.
+fn ticks() -> Ticks {
+    // SAFETY: every x86-64 has both. LFENCE keeps the read from moving before earlier work.
+    Ticks(unsafe {
+        _mm_lfence();
+        _rdtsc()
+    })
+}
 /// How fast every CPU's counter runs. Uses the VM ioctl when `KVM_CAP_VM_TSC_CONTROL` is present,
 /// and otherwise asks a scratch vCPU so no vCPU id is consumed on `vm`.
 fn tsc_khz(kvm: &kvm_ioctls::Kvm, vm: &VmFd) -> Result<NonZeroU32, CreateError> {
