@@ -5,8 +5,10 @@ carrick_wire::mistakes! {
     /// The same, if one comes while the other one still copies.
     AReaderCopiesFirst => ["carrick-guest-linux read::tests::two_processes_share_a_position"
         says "each byte is read once"];
-    /// What didn't fit in the program's memory is gone: its next read begins behind that.
-    AHoleIsPassedOver => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back" says "goes on at the hole"];
+    /// What didn't fit in the program's memory is gone: its next read begins behind that. So it is if a signal has ended the read.
+    AHoleIsPassedOver => [
+        "carrick-guest-linux read::tests::a_hole_sets_the_position_back" says "goes on at the hole",
+        "carrick-guest-linux read::tests::a_signal_ends_a_long_read" says "begins where it stopped"];
     /// The bytes before a hole count only if it's in the first stretch.
     ALaterHoleTakesItsStretch => ["carrick-guest-linux read::tests::a_hole_behind_the_first_stretch"
         says "what fitted into both stretches"];

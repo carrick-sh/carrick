@@ -266,6 +266,7 @@ fn a_signal_ends_a_long_read() {
             Step::Load(parent.into()),
             call(SYS_KILL, [CHILD, SIGQUIT]),
             call(SYS_WAIT4, [CHILD, status, 0, 0]),
+            call(SYS_LSEEK, [FILE, 0, CUR]),
             call(SYS_WRITE, [1, status, 8]),
         ];
         let both = forks(&[call(SYS_READ, [FILE, to, LEN])], &kills);
@@ -290,6 +291,11 @@ fn a_signal_ends_a_long_read() {
         assert_eq!(host.held(), [], "it goes on and on");
         assert_eq!(slow.news.last(), Some(&(1, ENDED)));
         assert_eq!(words(&slow.closed[0]), [u64::from(SIGQUIT)], "its status");
+        let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+        assert!(
+            answers.ends_with(&[CHILD.into(), 1 << 20, 8]),
+            "the next one begins where it stopped: {answers:?}"
+        );
         stop(host)
     })
 }
