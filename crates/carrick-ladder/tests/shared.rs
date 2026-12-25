@@ -118,6 +118,10 @@ fn a_touch_comes_between_two_pieces() {
     passes("a_touch_comes_between_two_pieces", 300);
 }
 #[test]
+fn a_child_sees_one_moment() {
+    passes("a_child_sees_one_moment", 1_000);
+}
+#[test]
 fn a_write_comes_before_the_flush() {
     // Nothing is left to luck: each round has all its meetings, and on our own arm64 CPU ten of them take 0.7 seconds.
     const ROUNDS: u32 = 100;

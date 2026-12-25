@@ -61,7 +61,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
-| `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
+| `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack: its files have the types of `carrick-linux` | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
@@ -84,7 +84,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: there's no wake function that safe code can call. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
 | **NOT-YET** | "Not ready" is never a value. An operation starts again only after a wait that finished, and each restart is counted | Type: `Ended` doesn't convert to an error code. Test: say "not yet" at the *n*th place, for every *n*, including `try_now` and every allocation |
 | **LEAVE** | A thread is a member of its process until its last act. The end status travels with the event | Type: `Members`, `Sole`, `Closed(End)`. Test: exec beside a sibling at each stage of leaving |
-| **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed | Type: `Tables` is private. Check: a dropped `Shootdown`. Test: freed frames are poisoned |
+| **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed. Nobody lets go of the list of mappings before that, unless the list says that a longer change isn't over | Type: `Tables` is private. Check: a dropped `Shootdown`, and `LayoutLock` each time that somebody lets go of the list. Test: freed frames are poisoned |
 | **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build, and nor does a spinlock at a level that may sleep. Check: a forgotten release |
 | **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
@@ -197,7 +197,7 @@ pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted(StartEr
 
 // stop.rs and num.rs, slice 1
 pub const fn stop(law: &'static str) -> !;  pub const fn check(ok: bool, law: &'static str);  pub const fn laid_out(ok: bool);  pub fn must<T>(there: Option<T>, law: &'static str) -> T;
-pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its own `Instant` for the same thing
+pub struct Ticks(pub u64);  // the machine's one counter, which is 0 when it begins. `carrick-sync` had its own `Instant` for the same thing
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```
 
@@ -376,7 +376,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too. So one that nobody shows is missed silently only if another one is shown twice.
 
-**Drain points:** before user mode, before every switch away, when idle, in `breathe()`, and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
+**Drain points:** before user mode, before every switch away, when idle, in `breathe()` and in long changes of memory (`Sys::pauses`), and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
 **What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order that the copy tries. A scenario with too many has a limit on forced switches beside it, from 2 to 5, and every mistake is caught within the limit. What the copy leaves out is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
@@ -630,7 +630,7 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 
 ```rust
 let machine = Machine::new(linux(), Duration::from_secs(10))?;  // KVM or HVF, else the soft CPU
-let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo", "hello"]))?.wait_with_output()?;
+let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo", "hello"]).launch()?)?.wait_with_output()?;
 
 impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock, entropy
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities

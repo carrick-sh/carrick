@@ -3,7 +3,7 @@
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
-use crate::{Errno, Fd, FileInfo, Group, Pid, Position, Session, StatArm, StatX86, Tid};
+use crate::{Errno, Fd, FileInfo, Group, Pid, Position, Seconds, Session, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
 use core::fmt::{self, Debug, Formatter};
@@ -133,6 +133,9 @@ calls! {
     Setgid,
     ClockGettime,
     ClockGetres,
+    Gettimeofday,
+    /// Only x86-64 has it.
+    Time,
     SchedGetaffinity,
     Sysinfo,
 }
@@ -198,6 +201,7 @@ pub mod x86_64 {
         SYS_CHDIR = 80 => Chdir,
         SYS_READLINK = 89 => Readlink,
         SYS_UMASK = 95 => Umask,
+        SYS_GETTIMEOFDAY = 96 => Gettimeofday,
         SYS_SYSINFO = 99 => Sysinfo,
         SYS_GETUID = 102 => Getuid,
         SYS_GETGID = 104 => Getgid,
@@ -217,6 +221,7 @@ pub mod x86_64 {
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
         SYS_TKILL = 200 => Tkill,
+        SYS_TIME = 201 => Time,
         SYS_SCHED_GETAFFINITY = 204 => SchedGetaffinity,
         SYS_GETDENTS64 = 217 => Getdents64,
         SYS_SET_TID_ADDRESS = 218 => SetTidAddress,
@@ -321,6 +326,7 @@ pub mod aarch64 {
         SYS_UNAME = 160 => Uname,
         SYS_UMASK = 166 => Umask,
         SYS_PRCTL = 167 => Prctl,
+        SYS_GETTIMEOFDAY = 169 => Gettimeofday,
         SYS_GETPID = 172 => Getpid,
         SYS_GETPPID = 173 => Getppid,
         SYS_GETUID = 174 => Getuid,
@@ -550,7 +556,7 @@ impl ByteCount {
 /// ```
 ///
 /// The only minus sign in this crate is where an [`Errno`] becomes one (NUMBER). So it is a very large number, and
-/// nothing else that becomes an answer is nearly as large.
+/// nothing else that becomes an answer is nearly as large. Only the [`Seconds`] of a clock that shows a time just before 1970 are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer(u64);
 
@@ -625,5 +631,10 @@ impl From<UserVa> for Answer {
 impl From<Position> for Answer {
     fn from(at: Position) -> Self {
         Answer(at.get())
+    }
+}
+impl From<Seconds> for Answer {
+    fn from(Seconds(at): Seconds) -> Self {
+        Answer(at)
     }
 }

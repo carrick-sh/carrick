@@ -67,6 +67,11 @@ pub const WRITTEN: &[Call] = &[
     Call::Setuid,
     Call::Setgid,
     Call::SchedGetaffinity,
+    Call::Sysinfo,
+    Call::ClockGettime,
+    Call::ClockGetres,
+    Call::Gettimeofday,
+    Call::Time,
     Call::Execve,
     Call::Clone,
     Call::Fork,
@@ -309,6 +314,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("regroup"),
     linux("another"),
     linux("clones"),
+    linux("refusedforks"),
     linux("null"),
     linux("descriptors"),
     linux("manyfiles"),
@@ -337,6 +343,7 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("after_echild"),
     linux("below_the_stack"),
+    linux("clocks"),
     linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
@@ -351,6 +358,7 @@ pub const MANUALS: &[Spec] = &[
     linux("rt_sigprocmask"),
     linux("sched_getaffinity"),
     linux("sigaltstack"),
+    linux("sysinfo"),
     linux("users"),
     linux("wait4"),
 ];
@@ -690,8 +698,6 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
 /// `times::has_small_pages`.
-///
-/// The last one may take carrick minutes for each turn. So it comes when all others have their answer.
 pub const TIMED: &[Timed] = &[
     Timed::plain("calls", None),
     Timed::plain("lines", None),
@@ -874,6 +880,7 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("another")
     },
     Case::plain("clones"),
+    Case::plain("refusedforks"),
     Case::plain("null"),
     Case::plain("descriptors"),
     Case::plain("manyfiles"),
@@ -921,6 +928,12 @@ const SLICE_2: &[Case] = &[
     // What the manuals promise: `MANUALS`.
     Case::plain("after_echild"),
     Case::plain("below_the_stack"),
+    Case::plain("clocks"),
+    Case {
+        name: "clocks-older",
+        args: &["older"],
+        ..Case::plain("clocks")
+    },
     Case {
         brings: &["dumpable"],
         ..Case::plain("dumpable")
@@ -964,6 +977,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("rt_sigprocmask"),
     Case::plain("sched_getaffinity"),
     Case::plain("sigaltstack"),
+    Case::plain("sysinfo"),
     Case::plain("users"),
     Case::plain("wait4"),
     Case {
