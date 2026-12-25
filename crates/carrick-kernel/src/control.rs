@@ -169,7 +169,7 @@ fn launch<S: Sys>(
             );
         }
     }
-    Job::follow(&job, at, &stdio, started)
+    Job::follow(&job, at, stdio, started)
 }
 /// What it has opened, it leaves in `stdio`.
 fn try_to_launch<S: Sys>(

@@ -12,7 +12,7 @@ use carrick_ladder::{
         right, sorted, stop, took, write, writers, writers_to,
     },
     toy::{
-        AGAIN, HAS_ROOM, IS_BROKEN, LOOK, Refusal, START_BESIDE, WRITE_AGAIN, WRITE_ERROR,
+        AGAIN, HAS_ROOM, IS_BROKEN, LOOK, Refusal, START_BESIDE, TOY, WRITE_AGAIN, WRITE_ERROR,
         WRITE_LINE, WRITE_NOW,
     },
 };
@@ -99,6 +99,30 @@ fn a_launch_that_fails_beside_a_slow_host() {
             slow.serve(&mut host, |_, _| ())
         }
         assert_eq!(slow.news, [(1, NEVER_RAN)]);
+        stop(host)
+    })
+}
+/// It has an input, and no output. So the job waits for nothing that the program has written, but the host still has to know the
+/// input before it hears that the job is over. Once nobody has this personality, and once the program's own thread finds that it
+/// is too long.
+#[test]
+fn a_launch_that_fails_beside_a_slow_input() {
+    alone("a_launch_that_fails_beside_a_slow_input", || {
+        let mut host = boot(2);
+        let too_long = vec![0; PAGE + 1];
+        for (job, whose, code, why) in [
+            (1, NOBODY, &code(&[LEAVE]), StartError::NoPersonality),
+            (2, TOY, &too_long, StartError::BadProgram),
+        ] {
+            let mut slow = Slow::new(PAGE);
+            launch_as(&mut host, whose, job, [job, 0, 0], code);
+            let open = slow.keep_the_open(&mut host);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news, [], "its input isn't open yet");
+            slow.take(&mut host, open);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news, [(job, News::NotStarted(why))]);
+        }
         stop(host)
     })
 }
@@ -997,7 +1021,7 @@ struct Out {
     closed: bool,
 }
 /// Many programs side by side, on four CPUs. They write to one output, to both, or to both with one stream for
-/// them, and some never start. The host answers in any order, takes nothing, a part or all but one byte, refuses
+/// them. Some have an input too, which they don't read, and some never start. The host answers in any order, takes nothing, a part or all but one byte, refuses
 /// streams and closes them. What it does take is right, and it is there before it hears that the program is over.
 ///
 /// A real host answers a report at once, and there is one slot for them. So while this one keeps a report back,
@@ -1028,8 +1052,13 @@ fn in_any_order(mut host: Host) {
             let times = 1 + dice.below(LINES) as u64;
             let child = (dice.below(3) * LINES / 3) as u64;
             let calls = [(); 2].map(|()| [WRITE_LINE, WRITE_ERROR][dice.below(2)]);
-            let stdout = 2 * next;
-            let stdio = [0, stdout, [0, stdout, stdout + 1][dice.below(3)]];
+            let stdin = 3 * next;
+            let stdout = stdin + 1;
+            let stdio = [
+                [0, stdin][dice.below(2)],
+                stdout,
+                [0, stdout, stdout + 1][dice.below(3)],
+            ];
             let code = writers_to(calls, times, child);
             let known = if dice.below(8) > 0 {
                 launch(&mut host, next, stdio, &code);
@@ -1095,7 +1124,7 @@ fn in_any_order(mut host: Host) {
                     reply = refused(HostError::Denied)
                 } else {
                     let new = Out {
-                        job: offer.0 / 2,
+                        job: offer.0 / 3,
                         offer,
                         bytes: Vec::new(),
                         closed: false,

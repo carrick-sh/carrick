@@ -119,7 +119,7 @@ carrick_wire::mistakes! {
     AKilledReaderKeepsItsTurn => ["carrick-ladder a_reader_is_killed_and_the_next_gets_its_bytes"
         says "it never got its turn"];
     /// It is killed while it copies, and nobody else ever reads.
-    AKilledCopyKeepsTheTurn => ["carrick-ladder only_one_copies_at_a_time" says "it"];
+    AKilledCopyKeepsTheTurn => ["carrick-ladder only_one_copies_at_a_time" says "the second one never got its turn"];
     /// Two readers copy the same bytes.
     NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "more was read than there is"];
     /// A program's buffer is bad, and the bytes are gone.
@@ -135,6 +135,10 @@ carrick_wire::mistakes! {
     /// The host hears that a program is over, and still has its `Recv`. What somebody types then is lost.
     TheEndLeavesARecvOut => ["carrick-ladder an_end_leaves_no_recv_out"
         says "it ends, and its `Recv` is still out"];
+    /// A launch fails, and the host hears of that before it hears of the program's input. `FailsBeforeTheOpens` is the same for
+    /// all streams.
+    FailsBeforeTheInputIsOpen => ["carrick-ladder a_launch_that_fails_beside_a_slow_input"
+        says "is over, and an `Open` of it isn't answered"];
     /// Nobody closes an input before the host has brought bytes, which may be never.
     ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
     /// `poll` finds nothing in an input, and nobody asks the host for some. So it never finds anything.

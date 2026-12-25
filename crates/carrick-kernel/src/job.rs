@@ -87,14 +87,16 @@ impl<S: Sys> Job<S> {
         Ref::new(at, kernel.jobs, job)
     }
     /// From here on it tells the host what becomes of the program, or why there is none. Nobody waits for that.
+    ///
+    /// The launch's own hold on the streams ends here, before the job waits for anything. While it lasts, an input looks as if some
+    /// other program still had it, and the job wouldn't wait for its `Close`.
     pub(crate) fn follow(
         this: &Ref<Self>,
         at: &mut At<'_, Top>,
-        stdio: &Stdio<S>,
+        stdio: Stdio<S>,
         started: Result<Ref<Process<S>>, StartError>,
     ) {
-        let channel = |end: &Option<Ref<Stream<S>>>| end.as_ref().map(|end| end.channel().clone());
-        let streams = stdio.each_ref().map(channel);
+        let streams = stdio.map(|end| end.map(|end| end.channel().clone()));
         let process = started.as_ref().ok().cloned();
         this.now.with(at, |now, _| {
             now.streams = streams;

@@ -172,7 +172,8 @@ fn only_one_copies_at_a_time() {
             only_one_is_at(&host, HELD);
             host.let_go(HELD);
             slow.serve(&mut host, |_, _| ());
-            assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
+            let news = [(job, News::Loaded), (job, EXITED)];
+            assert_eq!(slow.news, news, "the second one never got its turn");
             let mut all = slow.closed.concat();
             all.sort_unstable();
             let mut wanted = b"1firstsecond".to_vec();

@@ -796,7 +796,8 @@ pub(crate) enum FlowWant {
     ToAsk,
     Out(OutWant),
     In(InWant),
-    /// A job: the host has let go of it, too. If some program still has the stream, there is nothing to wait for.
+    /// A job: the host has said whether it opens the stream, and has let go of it, too. If some program still has it, there is
+    /// nothing more to wait for.
     LetGo,
 }
 pub(crate) enum FlowGot {
@@ -889,8 +890,12 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::ToAsk => self.may_send() || self.may_receive() || self.may_close(),
             FlowWant::Out(want) => self.ready_out(want),
             FlowWant::In(want) => self.ready_in(want),
-            // It answers all that it had for the stream before it answers the `Close`.
-            FlowWant::LetGo => !self.hung_up || self.over && self.control.is_some(),
+            FlowWant::LetGo => {
+                // The host forgets the offers of a job that is over.
+                let is_answered = self.is_answered() || wrong!(FailsBeforeTheInputIsOpen);
+                // It answers all that it had for the stream before it answers the `Close`.
+                is_answered && (!self.hung_up || self.over && self.control.is_some())
+            }
         }
     }
     fn take(&mut self, want: &FlowWant) -> FlowGot {
