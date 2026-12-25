@@ -1550,7 +1550,7 @@ mod tests {
         let why = all("wait4", &run(&text), heard(&calls, true));
         let why = why.expect_err("it went on");
         assert!(matches!(why, RecordError::TooManyCalls), "{why:?}");
-        for name in refused::MILLIONS {
+        for name in refused::MILLIONS.iter() {
             let some = all(name, &run(""), heard(&calls, true));
             assert_eq!(some.expect("it may go on"), calls);
         }
