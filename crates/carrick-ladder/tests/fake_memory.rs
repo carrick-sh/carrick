@@ -25,15 +25,16 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, MemObject, Memory,
-    NewMapping, NoFork, NoMemory, Pool, Pooled, Ref, Sys, TouchError, Transfer, Vacant,
+    NewMapping, NoFork, NoMemory, PageNr, Pool, Pooled, Ref, Source, Sys, TouchError, Transfer,
+    Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
 use space_tests::{
-    Active, READ, RUN, Space, WRITE, end_of_heap, first_in, map, protect, range, reserve, touch,
-    unmap, va,
+    Active, READ, RUN, Space, WRITE, end_of_heap, first_in, map, map_at, protect, range, reserve,
+    touch, unmap, va,
 };
 use std::{
     array,
@@ -2313,6 +2314,115 @@ fn shared_memory_that_doesnt_come() {
                 [[6, 1], [4, 1]],
                 "frames and pieces that were refused"
             );
+        })
+    })
+}
+/// A thread touches a new page of shared memory, and has a frame for it. Before it comes back with that, another one maps something
+/// over the only page near it. So the list and the page tables there are gone, and there is no memory for others. Then the frame
+/// goes back, and doesn't stay with the shared memory, where nobody has it mapped.
+#[test]
+fn shared_memory_comes_only_where_it_has_a_place() {
+    static GONE: Meeting = Meeting::new("a list goes in the middle of a touch");
+    alone("shared_memory_comes_only_where_it_has_a_place", || {
+        on(2, 16 << 20, 0, |cx| {
+            let [near, new, other] = [0, 1, 2].map(|n| pages(n, 1).start);
+            let mut touches = (cx.cpu.0 == 0).then(|| GONE.stays(1));
+            let mut covers = (cx.cpu.0 == 1).then(|| GONE.comes(1));
+            let left = [false, true].map(|is_touched| {
+                let space = Active::shared(cx).leave();
+                let child = (cx.cpu.0 == 0).then(|| {
+                    let child = Active::with(cx, &space, |cx, space| {
+                        map(cx, space, Some(near), 1, WRITE).expect("room");
+                        object_tests::share(cx, space, pages(1, 2), WRITE);
+                        shared_tests::fork(cx, space)
+                    });
+                    // So the shared memory has a list, and the thread needs nothing but the page.
+                    for (space, at) in [(&child, other), (&space, near)] {
+                        Active::with(cx, space, |cx, space| {
+                            shared_tests::write(cx, space, at, 1).expect("it may be written")
+                        });
+                    }
+                    child
+                });
+                cx.drain();
+                cx.meet();
+                if let Some(gone) = touches.as_mut().filter(|_| is_touched) {
+                    let (done, no) = Active::with(cx, &space, |cx, space| {
+                        let has_a_frame = Place::Counts(Count::FrameOut);
+                        OneEach::during(has_a_frame, &mut || gone.stay(), || {
+                            Refuse::From(1).during(|| shared_tests::write(cx, space, new, 2))
+                        })
+                    });
+                    let no_memory = matches!(done, Err(TouchError::NoMemory));
+                    assert!(no && no_memory, "it needs more: {done:?}")
+                } else if let Some(touch) = &mut covers {
+                    if is_touched {
+                        touch.wait()
+                    }
+                    Active::with(cx, &space, |cx, space| {
+                        map(cx, space, Some(near), 1, WRITE).expect("room")
+                    });
+                    if is_touched {
+                        touch.come()
+                    }
+                }
+                cx.drain();
+                cx.meet();
+                let left = out(Count::FrameOut, Count::FrameBack);
+                cx.meet();
+                if let Some(child) = &child {
+                    for (space, byte) in [(&space, 3), (child, 4)] {
+                        let was = Active::with(cx, space, |cx, space| {
+                            let was =
+                                shared_tests::read(cx, space, new).expect("now there is memory");
+                            shared_tests::write(cx, space, new, byte).expect("it may be written");
+                            was.0
+                        });
+                        assert_eq!(was, if byte == 3 { 0 } else { 3 }, "one page for both")
+                    }
+                }
+                drop((space, child));
+                cx.drain();
+                cx.meet();
+                left
+            });
+            assert_eq!(left[1], left[0], "frames after a touch without memory");
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "all that")
+            }
+        })
+    })
+}
+/// A private mapping of shared memory would need a copy at the first write. Nobody can ask for one yet, so nobody gets one, and what
+/// was there stays.
+#[test]
+fn nobody_gets_a_copy_of_shared_memory() {
+    alone("nobody_gets_a_copy_of_shared_memory", || {
+        once(16 << 20, |cx| {
+            let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room");
+            let space = Active::own(cx);
+            let [shared, private] = [0, 1].map(|n| pages(n, 1));
+            object_tests::show(cx, &space, shared, WRITE, object.clone());
+            map(cx, &space, Some(private.start), 1, WRITE).expect("room");
+            shared_tests::write(cx, &space, private.start, 5).expect("it may be written");
+            for rights in [None, Some(READ), Some(WRITE)] {
+                let source = Source {
+                    object: object.clone(),
+                    first: PageNr(0),
+                    most: WRITE,
+                };
+                let new = NewMapping {
+                    rights,
+                    mark: Mark::default(),
+                    what: Mapped::Private(Some(source)),
+                };
+                let was = map_at(cx, &space, Some(private.start), 1, new).map(drop);
+                assert_eq!(was, Err(MapError::Refused), "a private mapping of it");
+            }
+            assert_eq!(byte(cx, &space, 1), Some(5), "what was there");
+            drop((space, object));
+            cx.drain();
+            nothing_is_out(cx, "all that")
         })
     })
 }

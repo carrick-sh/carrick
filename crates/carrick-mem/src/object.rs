@@ -143,7 +143,10 @@ impl<S: Sys> Source<S> {
 pub enum Mapped<S: Sys> {
     /// Takes up addresses, and nothing else.
     Reserved,
-    /// Private pages over an object, or over zeros. Whoever writes to one gets a page of its own.
+    /// Private pages over an image, or over zeros. Whoever writes to one gets a page of its own.
+    ///
+    /// Over shared memory [`map`](crate::Mappings::map) refuses it. A write there would need a copy of a page that others go on
+    /// writing to, and no program can ask for that yet: it takes a file in memory (`memfd_create`, `/dev/shm`).
     Private(Option<Source<S>>),
     /// The object's own pages, for all who map them.
     Shared(Source<S>),
@@ -238,6 +241,13 @@ impl<S: Sys> Everybodys<'_, S> {
     }
 }
 impl<S: Sys> Mapped<S> {
+    /// What nobody can have yet.
+    pub(crate) fn is_private_over_shared(&self) -> bool {
+        match self {
+            Mapped::Private(Some(source)) => matches!(source.object.back, Back::Zeros { .. }),
+            Mapped::Private(None) | Mapped::Reserved | Mapped::Shared(_) => false,
+        }
+    }
     fn source(&self) -> Option<&Source<S>> {
         match self {
             Mapped::Reserved | Mapped::Private(None) => None,

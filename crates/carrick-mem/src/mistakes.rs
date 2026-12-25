@@ -454,6 +454,11 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a fault afterwards"];
     /// Somebody writes to shared memory, and the next fork looks at all of those 2 MiB, though it leaves everything there as it is.
     SharedMemoryOpensItsBlock => ["carrick-ladder a_fork_looks_only_where_somebody_wrote" says "blocks and flushes for shared memory"];
+    /// Somebody gets a private mapping of shared memory, and what they write there everybody sees.
+    APrivateWriteIsEverybodys => ["carrick-ladder nobody_gets_a_copy_of_shared_memory" says "a private mapping of it"];
+    /// Whoever touches a new page of shared memory brings it before they know that there is memory for its place too. If there
+    /// isn't, it stays, and nobody has it mapped.
+    ItComesWithoutAPlace => ["carrick-ladder shared_memory_comes_only_where_it_has_a_place" says "frames"];
     /// Another process maps shared memory, and nobody counts that it has the page too.
     ASecondHolderIsntCounted => ["carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a frame came back that wasn't out",
         "carrick-ladder cases_that_run_already" says "a frame came back that wasn't out"];

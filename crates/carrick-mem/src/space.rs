@@ -100,8 +100,11 @@ impl<S: Sys> Mapping<S> {
             Below::Damaged(its) => Does::Fill(Some(its)),
             Below::Nothing if wrong!(PastTheEndIsZeros) => Does::Fill(None),
             Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
-            // Everything else has to be there before, so that nobody brings a page and then can't have it.
-            Below::Everybodys(_) if !has.enough(needs) => return Err(NotYet::Lacks(*needs)),
+            // Everything else has to be there before. A page that comes to the object stays, also if whoever brought it finds no memory
+            // for its place then.
+            Below::Everybodys(_) if !has.enough(needs) && !wrong!(ItComesWithoutAPlace) => {
+                return Err(NotYet::Lacks(*needs));
+            }
             Below::Everybodys(its) => {
                 let page = its.get(at, has.for_everybody()).map_err(|lacks| {
                     NotYet::Lacks(Needs {
@@ -1978,7 +1981,8 @@ impl<S: Sys> Mappings<'_, S> {
     ) -> Result<(), MapError> {
         let most = new.what.most();
         let rights = new.rights.filter(|_| most.is_some());
-        if !within(rights, most) {
+        let cant_be = new.what.is_private_over_shared() && !wrong!(APrivateWriteIsEverybodys);
+        if cant_be || !within(rights, most) {
             return Err(MapError::Refused);
         }
         let new = Mapping {
