@@ -15,7 +15,7 @@ use carrick_linux_abi::{
     Answer, ArchPrctl, ByteCount, Dumpable, Errno, GetrandomFlags, HOST_NAME, Limit, Limits, Prctl,
     Resource, Rlimit, RobustList, Tid, UtsText, Utsname, Word,
 };
-use carrick_mem::{AccessError, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Mark, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{Count, Racy, must, wrong};
 use core::ffi::CStr;
@@ -23,11 +23,8 @@ use core::ffi::CStr;
 pub(crate) struct OfProcess<S: Sys> {
     allowed: Locked<Allowed, ObjectL, S>,
 }
-/// What a process may.
-struct Allowed {
-    limits: Limits,
-    dumpable: Dumpable,
-}
+/// How much a process may have.
+struct Allowed(Limits);
 impl Law for Allowed {
     /// Each limit has a law of its own, and [`Rlimit::may_become`] is that.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -45,51 +42,48 @@ impl<S: Sys> OfProcess<S> {
         limit
     }
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
-        self.allowed.with(at, |may, _| may.limits.of(of))
+        self.allowed.with(at, |Allowed(limits), _| limits.of(of))
     }
     /// How much of its memory the program may lock.
     pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
         self.limit(at, Resource::LockedMemory).soft
     }
-    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
-    pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
-        self.allowed.with(at, |may, _| {
-            let wants = may.dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
-            wants && may.limits.of(Resource::Core).soft != Limit(0)
-        })
-    }
-    /// For the next program. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on Linux if it has
-    /// rights that the old one hadn't, and here no program has any of its own.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
-        if !wrong!(ANewProgramLeavesNoCore) {
-            self.allowed.with(at, |may, _| may.dumpable = Dumpable::Yes)
-        }
-    }
-    /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too.
+    /// For a child: getrlimit(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
-        let (mut limits, mut dumpable) = self.allowed.with(at, |may, _| (may.limits, may.dumpable));
+        let mut limits = self.allowed.with(at, |Allowed(limits), _| *limits);
         if wrong!(AChildHasTheFirstLimits) {
             limits = Limits::new(first_limit)
-        }
-        if wrong!(EveryChildMayLeaveACore) {
-            dumpable = Dumpable::Yes
         }
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let allowed = Locked::new(Allowed { limits, dumpable });
+        let allowed = Locked::new(Allowed(limits));
         OfProcess { allowed }
     }
 }
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {
-        let allowed = Locked::new(Allowed {
-            limits: Limits::new(first_limit),
-            dumpable: Dumpable::Yes,
-        });
+        let allowed = Locked::new(Allowed(Limits::new(first_limit)));
         OfProcess { allowed }
     }
 }
+/// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
+pub(crate) fn may_leave_a_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
+    let wants = dumpable(&cx.space) == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
+    wants && me.process.start.limit(&mut cx.at, Resource::Core).soft != Limit(0)
+}
+/// On Linux the value belongs to the memory, though PR_SET_DUMPABLE(2const) says that of the process. So a child of `vfork` changes
+/// its parent's too, a child of `fork` has a copy, and after `execve` it's 1 again. Here it's the space's mark.
+///
+/// After `execve` that isn't so on Linux if the program has rights that the old one hadn't, and here no program has any of its own.
+fn dumpable<S: Sys>(space: &Space<S>) -> Dumpable {
+    if space.mark() == NO_CORE {
+        Dumpable::No
+    } else {
+        Dumpable::Yes
+    }
+}
+const NO_CORE: Mark = Mark(1);
 /// The limits that a program begins with: what the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
 pub fn first_limit(of: Resource) -> Rlimit {
     let both = |of| Rlimit {
@@ -214,15 +208,17 @@ arguments! {
 /// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
 pub(crate) fn prctl<S: Sys>(
     cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    _: &LinuxThread<S>,
     args: PrctlArgs,
 ) -> Result<Answer, Early> {
-    let allowed = &me.process.start.allowed;
     match args.operation.read() {
-        Prctl::Dumpable => Ok(allowed.with(&mut cx.at, |may, _| may.dumpable).into()),
+        Prctl::Dumpable => Ok(dumpable(&cx.space).into()),
         Prctl::SetDumpable => {
-            let to = args.value.read().read(Errno::EINVAL)?;
-            allowed.with(&mut cx.at, |may, _| may.dumpable = to);
+            let mark = match args.value.read().read(Errno::EINVAL)? {
+                Dumpable::No => NO_CORE,
+                Dumpable::Yes => Mark::default(),
+            };
+            cx.space.set_mark(mark);
             Ok(().into())
         }
         Prctl::Another => {
@@ -331,17 +327,21 @@ pub(crate) fn prlimit64<S: Sys>(
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
     is_the_caller(me, args.who.read()?)?;
     let what = args.what.read()?;
-    let old = me.process.start.allowed.with(&mut cx.at, |may, _| {
-        let old = may.limits.of(what);
-        if let Some(new) = new {
-            old.may_become(new)?;
-            if new != old && nobody_holds_it(what) {
-                return Err(Early::Unwritten);
+    let old = me
+        .process
+        .start
+        .allowed
+        .with(&mut cx.at, |Allowed(limits), _| {
+            let old = limits.of(what);
+            if let Some(new) = new {
+                old.may_become(new)?;
+                if new != old && nobody_holds_it(what) {
+                    return Err(Early::Unwritten);
+                }
+                limits.set(what, new)
             }
-            may.limits.set(what, new)
-        }
-        Ok(old)
-    })?;
+            Ok(old)
+        })?;
     if let Some(to) = args.old.read() {
         to.put(cx, old)?
     }

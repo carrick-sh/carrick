@@ -22,9 +22,7 @@ carrick_wire::mistakes! {
     AChildHasItsParentsRobustList => [
         "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "robust_list: not as on Linux"];
-    /// A process that may not leave a core file has a child that may.
-    EveryChildMayLeaveACore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
-    /// It becomes another program, and that one may not either.
+    /// A process that may not leave a core file becomes another program, and that one may not either.
     ANewProgramLeavesNoCore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
     /// A program has said that it leaves no core file, and one is counted that nobody writes.
     ACoreThatNobodyWants => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];

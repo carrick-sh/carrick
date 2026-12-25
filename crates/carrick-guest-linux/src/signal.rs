@@ -8,7 +8,7 @@ use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
     family::{Found, Remains, process_of},
     linux::{Early, LinuxThread},
-    tests_beside,
+    start, tests_beside,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Process, Thread};
@@ -38,7 +38,7 @@ pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
 /// `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
 fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    let may = me.process.start.may_leave_a_core(&mut cx.at);
+    let may = start::may_leave_a_core(cx, me);
     if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
         S::count(Count::UnknownCall)
     }

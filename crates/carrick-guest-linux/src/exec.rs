@@ -108,6 +108,9 @@ where
         Early::Dying
     })?;
     // Nothing has changed so far, and from here on nothing fails.
+    if wrong!(ANewProgramLeavesNoCore) {
+        space.set_mark(cx.space.mark())
+    }
     let old = cx.commit_space(&sole, space);
     me.begin_again(&mut cx.at);
     if wrong!(AnExecForgetsItsAlert) {

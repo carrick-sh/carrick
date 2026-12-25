@@ -21,6 +21,8 @@ const UMASK: u64 = number(95, 166);
 const READ_WRITE: u64 = 3;
 const PRIVATE_ANONYMOUS: u64 = 0x22;
 const WNOHANG: u64 = 1;
+const GET_DUMPABLE: u64 = 3;
+const SET_DUMPABLE: u64 = 4;
 const RLIMIT_CORE: u64 = 4;
 const GETPGID: u64 = number(121, 155);
 /// `dup2`, and `dup3` without flags.
@@ -110,7 +112,11 @@ extern "C" fn changes_all(pipe: u64) {
     call(UMASK, [0o77]);
     limit(RLIMIT_NOFILE, 9);
     must(call(SETPGID, [0, 0]));
+    must(call(PRCTL, [SET_DUMPABLE, 0]));
     exit(0)
+}
+fn may_leave_a_core_is(value: i64) -> i64 {
+    i64::from(call(PRCTL, [GET_DUMPABLE]) == value)
 }
 fn what_is_whose() {
     title(b"what the parent has of it if its child");
@@ -157,6 +163,9 @@ fn what_is_whose() {
         b"  moves to a group of its own ",
         i64::from(must(call(GETPGID, [0])) != group),
     );
+    // PR_SET_DUMPABLE(2const) says it of the process, and on real Linux it goes with the memory.
+    say(b"  says that there may be no core file ", may_leave_a_core_is(0));
+    must(call(PRCTL, [SET_DUMPABLE, 1]));
 }
 
 /// Two pipes, for a child whose parent sleeps, and somebody else.
@@ -296,6 +305,7 @@ extern "C" fn becomes_another(pipe: u64) {
     let list = nothing.as_ptr() as u64;
     let answer = call(EXECVE, [c"/nobody/is/here".as_ptr() as u64, list, list]);
     WORD.store(answer.unsigned_abs(), SeqCst);
+    must(call(PRCTL, [SET_DUMPABLE, 0]));
     // The next program reads there until nobody can write any more.
     must(call(DUP_TO, [pipe, FOR_LATER, 0]));
     // SAFETY: it's the program's own, which nobody changes.
@@ -312,8 +322,11 @@ fn an_execve(path: &CStr) {
     let one = child(How::Clone, becomes_another, reader.descriptor());
     say(b"  the parent goes on, and finds ", word());
     say(b"  its child hasn't ended ", call(WAIT4, [one, 0, WNOHANG]));
+    // The next program has a memory of its own, and there it's 1 again.
+    say(b"  there may still be no core file ", may_leave_a_core_is(0));
     writer.close();
-    ended(one, 0)
+    ended(one, 0);
+    must(call(PRCTL, [SET_DUMPABLE, 1]));
 }
 extern "C" fn touches_nothing(_: u64) {
     // SAFETY: nobody has that page, and the process is to end of it.
@@ -354,6 +367,7 @@ fn main(start: Start) {
         b"later" => {
             let mut nothing = 0u64;
             must(call(READ, [FOR_LATER, &raw mut nothing as u64, 8]));
+            say(b"  the next program may leave a core file ", may_leave_a_core_is(1));
         }
         _ => no_such_part(),
     }

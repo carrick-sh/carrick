@@ -1091,7 +1091,7 @@ impl Room {
 **`vfork` comes second,** as a pull request of its own, on top of the first. Without it no shell of Debian's runs `cat file`: dash asks for `vfork` for each simple command in the foreground *(traced)*. It was slice 4's.
 
 - **Which calls.** `vfork` (58) on x86-64, and `clone` with `CLONE_VM`, `CLONE_VFORK` and a last signal on both CPUs, with a stack or without. arm64 has only the second. glibc's `posix_spawn`, `system` and `popen` ask for `clone3` first, and at ENOSYS for the same flags with a stack *(traced)*.
-- **The form.** The child gets a count on the same `Space`. Nothing is copied, so each sees what the other writes, maps and does to the heap. Descriptors, what is said about signals, the umask and the limits are copies, as with `fork`. The child's process keeps a `Loan` beside its space. There are two ways to let go of a space, `execve`'s commit and the last thread's end, and both give the loan back afterwards.
+- **The form.** The child gets a count on the same `Space`. Nothing is copied, so each sees what the other writes, maps and does to the heap. Descriptors, what is said about signals, the umask and the limits are copies, as with `fork`. Whether there may be a core file (`PR_SET_DUMPABLE`) belongs to the memory on Linux, so the space keeps it, and the two have it together *(record)*. The child's process keeps a `Loan` beside its space. There are two ways to let go of a space, `execve`'s commit and the last thread's end, and both give the loan back afterwards.
 - **Who sleeps.** The thread that made the call, at a gate of its own, and no process. So slice 4 keeps all of this: one thread sleeps and its siblings run, and each may lend the space to a child of its own.
 - **What ends the sleep.** The child is through, or the parent is killed. A signal that would end the parent is such a kill. One that the parent would take itself waits until the child is through, as on Linux *(asked)*.
 - **Nothing can fail once the child is known.** The loan is made in the hold that puts the child into its container, after the look for a kill. Before that a failure leaves no child, and the space as it was.
@@ -1111,7 +1111,7 @@ impl Room {
 | `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
 | `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
+| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.

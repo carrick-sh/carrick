@@ -142,10 +142,10 @@ impl<S: Sys> LinuxThread<S> {
             files: _,
             pipe: _,
             memory: _,
-            start,
+            // The limits stay: getrlimit(2).
+            start: _,
         } = &**process;
         member.signals.begin_again(at);
-        start.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)
     }
