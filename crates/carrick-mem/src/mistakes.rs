@@ -27,6 +27,58 @@ carrick_wire::mistakes! {
         says "Data race detected"] only_on "miri";
     TheLastOnAFrameLooksAtNothing => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
+    /// There is no frame, and some CPU has a few on its list. Whoever wants one doesn't wait for those, and a program is killed.
+    NobodyWaitsForMemory => [
+        "carrick-ladder a_touch_waits_for_an_unmap" says "no memory, and some was on its way back",
+        "carrick-ladder a_touch_waits_for_the_pages_of_a_space"
+            says "no memory, and some was on its way back",
+        "carrick-ladder a_touch_waits_for_its_own_cpu" says "no memory, and some was on its own list",
+        "carrick-ladder a_pipeline_waits_for_the_memory_of_an_old_program"
+            says "the second program is killed"];
+    /// An object that has frames is on a list, such as a space. Nobody hears of them before it has ended.
+    OnlyFramesAreOnTheirWay => ["carrick-ladder a_touch_waits_for_a_space_that_ends"
+        says "no memory, and some was on its way back"];
+    /// Whoever waits for a new page of the heap waits for all that is on the way back, and then forgets that it may be a piece.
+    NobodyLooksForAPieceAgain => ["carrick-ladder a_piece_waits_for_its_own_cpu"
+        says "no memory, and a piece was on its own list"];
+    /// Two CPUs have something on their lists, and whoever waits goes on after the first one.
+    TheFirstToGiveWillDo => ["carrick-ladder a_touch_waits_for_each_cpu"
+        says "a second CPU still had some",
+        "carrick-kernel model::memory::many::a_frame_beside_a_piece"
+            says "no memory, and it had heard of a frame"];
+    /// Whoever finds no frame notes who has something on the way, lets go of the lock, and then gets in line with that.
+    NotesBeforeItsInLine => ["carrick-ladder whoever_gets_in_line_looks_again"
+        says "no memory, and a frame was on its way"];
+    /// Whoever becomes the first in line is refused with the last one, though somebody has had something on the way since.
+    TheNextOneIsRefusedToo => ["carrick-ladder the_next_in_line_is_not_refused_too"
+        says "the next in line was refused as well",
+        "carrick-kernel model::memory::many::two_cpus_and_a_frame_for_each"
+            says "no memory, and nobody had more than one frame"];
+    /// Whoever comes takes a free frame, though others stand in line.
+    PassesTheLine => ["carrick-ladder a_long_run_holds_nobody_up" says "somebody passed the line"];
+    /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
+    AnUnmapTellsNobody => ["carrick-ladder a_touch_waits_for_the_flush_of_an_unmap"
+        says "no memory, and some was on its way back"];
+    /// A CPU has given all back, and still says that it has some.
+    ACpuGivesForEver => ["carrick-ladder a_pipeline_waits_for_the_memory_of_an_old_program"
+        says "PAGE: a CPU goes on, and memory is still on its way there"];
+    /// Whoever waits for memory goes on once no CPU has any on its list. On a busy machine that may never be.
+    WaitsUntilNobodyGives => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
+        says "nothing is on its way that it could wait for"];
+    /// A CPU has given all back, and there was no frame. Whoever waits for one doesn't hear of that.
+    NobodySaysThatAllIsBack => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
+        says "nothing is on its way that it could wait for"];
+    /// A program is refused a page, and ends of it. Before it has a CPU again, the next one in line is refused too, and one of the two
+    /// would have been enough.
+    NobodyWaitsForItsEnd => ["carrick-ladder one_program_ends_where_one_is_enough"
+        says "left: Some((2, Ended(End { how: OutOfMemory"];
+    /// A program that was refused a page has gone, with all its memory, and nobody says so. Whoever comes after it waits for ever.
+    NobodySaysThatItsGone => ["carrick-ladder one_ends_after_the_other" says "left: Some((2, Loaded))"];
+    /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
+    WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
+        says "PAGE: a program that ends for want of memory asks for more",
+        "carrick-ladder a_refused_child_finds_a_piece"
+            says "PAGE: a program that ends for want of memory asks for more"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.
@@ -35,11 +87,19 @@ carrick_wire::mistakes! {
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
     /// Some numbers count as taken, although one between them is free. So nobody gets that one.
-    ARowHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
-        says "the lowest from"];
+    ARowHidesAGap => [
+        "carrick-guest-linux descriptors::tests::each_number_is_the_lowest" says "the lowest from",
+        "carrick-guest-linux family::tests::each_number_is_the_next_that_is_free"
+            says "the next one after"];
+    /// Two rows of taken numbers become one, although there is a gap between them. So nobody gets the numbers in there.
+    TwoRowsHideAGap => [
+        "carrick-guest-linux descriptors::tests::each_number_is_the_lowest" says "the lowest from",
+        "carrick-guest-linux family::tests::each_number_is_the_next_that_is_free"
+            says "the next one after"];
     /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
     EachNumberIsLookedAt => [
         "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-guest-linux family::tests::many_numbers_hold_nobody_up" says "too many steps",
         "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
     /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];

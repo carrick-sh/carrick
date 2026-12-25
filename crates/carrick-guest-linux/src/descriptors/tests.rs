@@ -17,7 +17,7 @@ use std::{
     println,
     sync::{
         LazyLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
     thread::yield_now,
     time::Instant,
@@ -145,14 +145,30 @@ fn in_the_middle<R>(
     body: impl FnOnce(&mut At<'_, Top>) -> R,
     other: impl FnOnce(&mut At<'_, Top>),
 ) -> Option<R> {
+    in_the_middle_after(0, cpu, meeting, at, body, other)
+}
+/// The same, but CPU 0 gets so many pieces before the one at which they meet.
+fn in_the_middle_after<R>(
+    mut pieces: u64,
+    cpu: u32,
+    meeting: &Barrier,
+    at: &mut At<'_, Top>,
+    body: impl FnOnce(&mut At<'_, Top>) -> R,
+    other: impl FnOnce(&mut At<'_, Top>),
+) -> Option<R> {
     if cpu == 0 {
         let mut met = false;
         let meet = || {
+            if let Some(left) = pieces.checked_sub(1) {
+                pieces = left;
+                return false;
+            }
             come(meeting);
             come(meeting);
-            met = true
+            met = true;
+            true
         };
-        let done = Fake::during(Place::Counts(Count::PieceOut), meet, || body(at));
+        let done = Fake::during_if(Place::Counts(Count::PieceOut), meet, || body(at));
         assert!(met, "nobody met");
         Some(done)
     } else {
@@ -711,17 +727,18 @@ fn two_copies_beside_any_change() {
         })
     })
 }
-/// One CPU moves a file to and fro between the lowest and the highest number. It always has one of the two, so every child
-/// has it. A right copy can't fail here, however the CPUs meet.
+/// While one CPU copies the table, the other one moves a file from the lowest number to the highest, or back. The file always has
+/// one of the two, so every child has it. They are never copied in the same hold.
+///
+/// A copy needs memory before each of its holds: one piece before it begins, then some for the first half, and some for the
+/// second. The move comes at the first piece of all, at the one after it, and at the last. So it's between any two holds.
 #[test]
 fn a_file_on_the_move_is_in_every_copy() {
-    const ROUNDS: u32 = if cfg!(miri) { 20 } else { 2_000 };
     alone(
         "descriptors::tests::a_file_on_the_move_is_in_every_copy",
         || {
             let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
-            let over = AtomicBool::new(false);
-            // They are never copied in the same hold.
+            let last_piece = AtomicU64::new(0);
             let (low, high, below) = (fd(0), fd(AT_ONCE as u32 + 15), Limit(100));
             on(2, |cpu, at| {
                 if cpu == 0 {
@@ -732,25 +749,29 @@ fn a_file_on_the_move_is_in_every_copy() {
                     }
                     let file = null(at);
                     assert_eq!(shared.open(at, file, from(0), KEEPS), Ok(low));
+                    let out = || Fake::counts()[Count::PieceOut as usize];
+                    let before = out();
+                    drop(shared.copy_for_a_child(at).expect("memory"));
+                    last_piece.store(out() - before - 1, Relaxed);
+                    drain(at)
                 }
                 come(&meeting);
-                if cpu == 1 {
-                    while !over.load(Relaxed) {
-                        for (old, new) in [(low, high), (high, low)] {
+                for piece in [0, 1, last_piece.load(Relaxed)] {
+                    for (old, new) in [(low, high), (high, low)] {
+                        let copies = |at: &mut At<'_, Top>| shared.copy_for_a_child(at);
+                        let moves = |at: &mut At<'_, Top>| {
                             assert_eq!(shared.dup_over(at, old, new, below, KEEPS), Ok(new));
-                            assert_eq!(shared.close(at, old), Ok(()));
+                            assert_eq!(shared.close(at, old), Ok(()))
+                        };
+                        let child = in_the_middle_after(piece, cpu, &meeting, at, copies, moves);
+                        if let Some(child) = child {
+                            let child = child.expect("memory");
+                            let there = [low, high].map(|fd| child.get(at, fd).is_ok());
+                            assert_ne!(there, [false; 2], "a child has lost a file, piece {piece}");
+                            drop(child);
+                            drain(at)
                         }
-                        drain(at)
                     }
-                } else {
-                    for round in 0..ROUNDS {
-                        let child = shared.copy_for_a_child(at).expect("memory");
-                        let there = [low, high].map(|fd| child.get(at, fd).is_ok());
-                        assert_ne!(there, [false; 2], "a child has lost a file, round {round}");
-                        drop(child);
-                        drain(at)
-                    }
-                    over.store(true, Relaxed)
                 }
                 come(&meeting);
                 if cpu == 0 {

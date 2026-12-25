@@ -796,11 +796,10 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         // SAFETY: into our own byte. The CPU refuses, because nothing is mapped.
         unsafe { Cpu::read_user(&raw mut byte, at, 1) == 0 }
     };
-    // There are never more than a few at once.
-    let new = |cx: &mut Cx| {
-        let space = Space::<OneEach>::new(&mut cx.at);
-        space.expect("the tables of old spaces came back")
-    };
+    // There are never more than a few at once. If their tables stay out, there is no memory left some day, for a new space or
+    // for the page below: whoever comes first.
+    const BACK: &str = "the tables of old spaces came back";
+    let new = |cx: &mut Cx| Space::<OneEach>::new(&mut cx.at).expect(BACK);
     let mut spaces = [new(cx), new(cx)];
     for round in 0..cx.rounds() {
         // SAFETY: `spaces` keeps it until the next one is active.
@@ -816,7 +815,7 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         spaces[1] = new(cx);
         cx.drain();
         // If a CPU still used the old table, it would now find this in it.
-        let mut frame = memory().frames.take(&mut cx.at).expect("a frame");
+        let mut frame = memory().frames.take(&mut cx.at).expect(BACK);
         words(&mut frame).fill(u64::MAX);
         assert!(!reads(cx.below(1 << 20)), "an old table is still in use");
         spaces.swap(0, 1);

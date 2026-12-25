@@ -212,7 +212,9 @@ impl<K: InARow, V> About<K, V> for Row<K> {
         let first = below.map_or(*key, |below| below.first);
         match right {
             None => Row { first, last: *key },
-            Some(right) if key.after() == Some(right.first) => Row { first, ..*right },
+            Some(right) if key.after() == Some(right.first) || wrong!(TwoRowsHideAGap) => {
+                Row { first, ..*right }
+            }
             Some(right) => *right,
         }
     }

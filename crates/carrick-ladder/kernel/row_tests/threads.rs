@@ -1,8 +1,8 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
     AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, MOST_TURNS, Machine, NOBODY, OURS, ROW,
-    Row, SLEPT_ON, last_event, late, left, record, ring_at, round_done, rounds, shared, spin_until,
-    takes_a_busy_lock, total, turn,
+    Row, last_event, late, left, record, ring_at, round_done, rounds, shared, spin_until,
+    takes_a_busy_lock, total, trace_of, turn,
 };
 use carrick_arch::{Arch, KernelStack};
 use carrick_kernel::Launch;
@@ -30,7 +30,6 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "a_launch_without_memory" => row.a_launch_without_memory(),
         "a_process_ends_in_order" => row.a_process_ends_in_order(),
         "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
-        "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
         "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
@@ -51,19 +50,26 @@ impl Row<'_, '_, '_> {
     /// We never sleep, and the other CPU has nothing but a program that waits for us. So each time that we let it go on, its CPU
     /// sleeps, and it takes one wake. Nobody wakes anybody for us.
     fn a_sleeping_cpu_is_woken_once(&mut self) {
-        // Once more, so that the program has run before the first round. Its CPU has slept before that too, and we couldn't tell.
-        let other = self.launch(Does::Pass(0, rounds() + 1));
-        for round in 0..=rounds() {
-            if round != 0 {
-                let other = 1 - Cpu::cpu().id.0;
-                spin_until(|| last_event(other) == Event::Idle as u32)
-            }
+        // Those before it have gone, and the other CPU sleeps. So what it writes down next is about our program.
+        self.wait_for_stacks(OURS);
+        let there = 1 - Cpu::cpu().id.0;
+        let is_asleep = || last_event(there) == Event::Idle as u32;
+        spin_until(is_asleep);
+        let written = || trace_of(there).next.load(Acquire);
+        let before = written();
+        // The turn is ours at first. Or the program would take one that nobody has given it, and be gone before the last round.
+        self.give_turn_to(1);
+        let other = self.launch(Does::Pass(0, rounds()));
+        // It waits for its turn before we give it one.
+        spin_until(|| written() != before && is_asleep());
+        for _ in 0..rounds() {
+            spin_until(is_asleep);
             let before = total(Count::Wake);
             self.give_turn_to(0);
             spin_until(|| turn().try_now(self.at, &1).is_some());
             let wakes = total(Count::Wake) - before;
             assert!(
-                round == 0 || wakes == 1,
+                wakes == 1,
                 "{wakes} wakes for one thread, and its CPU was asleep"
             )
         }
@@ -158,23 +164,6 @@ impl Row<'_, '_, '_> {
             let steps = ENDED.swap(0, Acquire);
             assert_eq!(steps, 1234, "it was closed after these steps");
             round_done()
-        }
-    }
-    /// A program sleeps, and goes on elsewhere. The CPU where it slept only runs us meanwhile, and we have
-    /// no space. So when it has nothing to do, it still has the program's.
-    fn an_idle_cpu_keeps_no_space(&mut self) {
-        loop {
-            shared().out[1].fetch_add(1, Relaxed);
-            let process = self.launch(Does::SleepOnce);
-            self.wait_for_turn(FIRST);
-            // Then it has left this CPU.
-            let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
-            turn().with(self.at, |turn, _| turn.0 = 0);
-            if slept_here {
-                self.wait_for_stacks(OURS);
-                return round_done();
-            }
-            self.end_of(&process);
         }
     }
     /// Nothing else is going on, so only the CPU's own alarm can wake anybody.

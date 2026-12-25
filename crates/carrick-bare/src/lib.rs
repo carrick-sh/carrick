@@ -73,6 +73,10 @@ pub fn odd_memory(ram: Frame) -> Frame {
 pub fn rings_for_a_program() -> bool {
     wrong!(AProgramRings)
 }
+/// Whoever asks which copies a reader is at looks again afterwards, because the reader goes on meanwhile.
+pub fn an_old_number_will_do() -> bool {
+    wrong!(AnOldNumberWillDo)
+}
 
 /// How `passes` verifies completed rounds for a test that expects `HaltCode::DONE`.
 /// Every CPU must also report `done[cpu] > 0`, with no exceptions.
@@ -115,6 +119,14 @@ pub const TESTS: &[TestSpec] = &[
     },
     TestSpec {
         name: "copy_stops_at_a_hole",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "bytes_go_as_one_by_one",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "cleared_frames_are_zeros",
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
