@@ -91,7 +91,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | **3.6** | `execve` from the image: interpreter, scripts, and the cost budget | 3.3, 3.4, the walk of 3.5, and F5 |
 | **3.7** | What a file is: the stat family, `access`, `readlink`, `getdents64`, `/dev/null` | 3.5 |
 | **3.8** | Layers: from a pulled image to a packed file, and from its settings to a program | the reading of layers: nothing. The rest: 3.2 |
-| **3.9** | `mremap` and `madvise`. The limits on memory are #4890's | `mremap`: nothing. `madvise`: 3.4, 3.5 |
+| **3.9** | `mremap` and `madvise` | `mremap`: nothing. `madvise`: 3.4, 3.5 |
 | **3.10** | Standard input, and the receiving half of every stream | 3.1, 2.7, #4769 |
 | **3.11** | Clocks, users, and the small calls | 3.1 |
 | **3.12** | "Not yet" and "no memory" at each place of this slice | 3.5, 3.6, 3.7, 2.8 |
@@ -894,7 +894,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 *Files:* `carrick-mem/src/{space,list}.rs`, `carrick-guest-linux/src/memory.rs`, `carrick-linux-abi`'s flags and advice.
 
-*This plan is from 25 December 2026. The first part, `mremap`, is written, and this text says what was built. Of `madvise` nothing is there yet.* The limits on memory aren't in it: #4890 has them. Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. Those questions are the programs `remaps` and `advice`, with records.
+*This plan is from 25 December 2026. The first part, `mremap`, is written, and this text says what was built. Of `madvise` nothing is there yet.* Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. Those questions are the programs `remaps` and `advice`, with records.
 
 **Who calls them** *(traced on Debian 13)*. `mremap` comes from glibc's `realloc`, always with `MREMAP_MAYMOVE` alone: 98 times in `bash -c 'x=$(seq 100000)'`, two or three times in dash, 57 times in a small Python program. Of all advice I saw only `MADV_DONTNEED` and `MADV_FREE`: in `sort` with a large file, `curl`, Python and `rustc`. `gcc`, `git`, `tar`, `xz` and `openssl` gave none.
 
@@ -946,14 +946,15 @@ In this order. Nothing has changed after any of these answers. On Linux somethin
 | As long as before, and no flag names a place | The old address, whatever lies behind the first page, and however long that is |
 | Shorter, and no flag names a place | `unmap` of the end, which may have holes. EINVAL if it goes on behind the user half |
 | What moves or gets longer isn't all in one mapping | EFAULT *(version: 7.0 and 7.3 move several with `MREMAP_FIXED` and the same length)* |
+| More pages than `RLIMIT_AS` or `RLIMIT_DATA` lets it have | ENOMEM |
 | A new place that is too low | EPERM. With `MREMAP_DONTUNMAP` alone the place is a hint: 0 is none, any other that is too low is EPERM too, and where something is, it goes elsewhere |
 | More is promised than there is | ENOMEM *(version: the numbers)* |
 | Longer, it's the end of the mapping, and there is room behind it | `extend` |
 | Longer, and there isn't | `relocate` with `MREMAP_MAYMOVE`, and ENOMEM without it |
 
 - **How much is promised:** only the pages that are new count, and only by themselves. 60% of all memory can become 120%. With `MREMAP_DONTUNMAP` all of it counts once more. The list in `promises_are_kept_as_a_list_says` has that, and a copy of it in C has gone beside Linux: 40,000 programs with 195,000 calls of `mremap`, and no answer was another one unless Linux had kept alike neighbours apart.
-- **The mark goes along,** also that of the first stack. #4890 counts the stack from its lowest mark to its highest. Whoever lands second has to look at a page that has moved out of it.
-- **The limits:** `may_map` of #4890 has to be asked before anything changes, for the pages that are new, and for all with `MREMAP_DONTUNMAP`. The record of `prlimit64-memory-more` has the answers.
+- **The mark goes along,** also that of the first stack. Of the stack the limits count only what Linux's would have by now (`SLICE2.md`, 2.2). A page that has moved out of it counts like one in any other mapping, but never as data: it still grows down. `FirstStack` tells them apart by where they are, because no stack here is longer than 8 MiB. *One error is left:* if a program puts such a page by name right below its stack, where we keep 1 MiB free, or has so many strings that this isn't enough room, all of the stack may count. Then it hears ENOMEM up to 8 MiB too early.
+- **`RLIMIT_AS` and `RLIMIT_DATA`** *(record: `remaps limits`)*. `may_have_more` asks before anything changes, for the pages that are new, and with `MREMAP_DONTUNMAP` for all of them. If none is new, nobody asks. So a program that has more than it may can still move and cut what it has. Unlike `mmap`, Linux makes room at a named place first. So what was there makes room for data only if it was data. A new place that is too low is EPERM only after that.
 - **With 3.4** a mapping also knows which object it shows, and from which page on. So a part that moves, and what a mapping gets behind it, have to go on in the object where they are, or a program sees other pages of its file, and nothing says so. `remaps shared` asks that, and what a second place for shared memory is like. Whoever lands second brings it. *I have tried the two together:* the random test for cuts in files then moves and extends them too, and notices the mistake.
 - **The heap** knows its two ends as numbers. So a page may move out of it, or a mapping may grow behind it, and `brk` answers as on Linux without a line of code. `remaps` asks that.
 
@@ -1016,7 +1017,7 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 
 #### Tests
 
-*Real Linux:* `remaps` has to pass, and does. `mremapgrow` says the same as its record, and joins the list of what must pass once 3.4 has brought `RUN_ALREADY`. `moves` agrees up to its questions about `RLIMIT_AS`, which are #4890's, and `mremap` up to shared memory, which is 3.4's, as is `remaps shared`. With 3.4 and 3.5 come `advice` with `stays` and `data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and with #4890 `rlimitasdata` and `recursionguard`.
+*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. `mremapgrow` and `recursionguard` say the same as their records, and join the list of what must pass once 3.4 has brought `RUN_ALREADY`. `mremap` and `rlimitasdata` agree up to shared memory, which is 3.4's, as is `remaps shared`. With 3.4 and 3.5 come `advice` with `stays` and `data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`.
 
 | What must hold | Test | Planted |
 |---|---|---|
@@ -1029,6 +1030,7 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 | A kill leaves all or nothing, and is heard before the first page moves | `a_kill_leaves_no_half_moved_mapping` | `AKillHalvesAMove`, `AMoveIsDeaf` |
 | A move takes no frame for pages, no copy, and one flush for each 2 MiB. After it nobody faults | `a_move_costs_exactly_this` | `AnEvenMoveGoesPageByPage`, `AMoveDropsTheEntries` |
 | The new place is right beside the old one, in the same block | `a_move_to_the_next_pages` | `ABlockGoesBeforeItsPagesCome`, `ABlockGoesWithTheOldMapping` |
+| A program with a limit gets no page too many, and still moves what it has | `programs_that_only_need_children` with `remaps limits` and `moves` | `AMoveHasNoLimit`, `AMoveOfAsManyIsMore`, `AMoveMakesRoomAsMmapDoes`, `PagesThatHaveLeftAreTheStack` |
 | Code runs at its new place, and other code at the old one | `moved_code_runs` | none: `publish_code` goes by the frame |
 | What is promised | `a_promise_is_for_one_mapping`, `promises_are_kept_as_a_list_says` | `AGrownPartIsFree`, `BothPlacesShareAPromise` and three more |
 | **`madvise`, only planned:** any `forget` in between leaves what the table says, for parent and child | `random_moves_keep_every_byte` | `ForgetChangesTheChild` |
@@ -1042,9 +1044,9 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 
 *On KVM:* one row for a `realloc` that grows to 256 MiB, beside Docker, at the end of the slice.
 
-*Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages, the limits (#4890).
+*Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages.
 
-*Done when* `remaps` and `mremapgrow` pass for the first part, `mremap` and `remaps shared` with 3.4, and `moves` with #4890. For the second: `advice`, `advice stays`, `advice data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and then `rlimitasdata` and `recursionguard` with #4890.
+*Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `advice data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`.
 
 ---
 
