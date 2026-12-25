@@ -33,7 +33,8 @@ pub struct Space<S: Sys> {
 )]
 pub(crate) struct LayoutLock<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
-    /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them.
+    /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them. The kernel that ships has
+    /// the field too, and never uses it.
     unheard: atomic::AtomicUsize,
 }
 impl<S: Sys> LayoutLock<S> {

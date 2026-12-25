@@ -45,6 +45,7 @@ use std::{
         atomic::{
             AtomicPtr, AtomicU32,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
+            fence,
         },
     },
     time::Instant,
@@ -1337,11 +1338,17 @@ impl Killer {
         let mut kill = self.comes.comes(times);
         for _ in 0..times {
             kill.wait();
-            // SAFETY: a leaked one, stored before the other CPU came there.
-            let who = unsafe { &*self.who.load(Acquire) };
-            who.kill(&mut cx.at);
+            self.kills_who_stays(cx);
             kill.come()
         }
+    }
+    /// Whoever has come as the victim. A [`Meeting`] orders no memory, so this has an order of its own, and it begins in
+    /// [`new_thread`](Victim::new_thread).
+    fn kills_who_stays(&self, cx: &mut Cx) {
+        fence(Acquire);
+        // SAFETY: a leaked one, stored before the other CPU came there.
+        let who = unsafe { &*self.who.load(Relaxed) };
+        who.kill(&mut cx.at)
     }
     fn victim(&'static self, times: u32) -> Victim {
         let stays = Rc::new(RefCell::new(self.comes.stays(times)));
@@ -1360,7 +1367,9 @@ impl Victim {
     /// A new thread on this CPU, and the next one that dies.
     fn new_thread(&self, cx: &mut Cx) {
         let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-        self.killer.who.store(word, Release);
+        self.killer.who.store(word, Relaxed);
+        // For whoever finds this CPU at the meeting.
+        fence(Release);
         // SAFETY: this thread's own. The one before is never used again.
         cx.me = unsafe { Current::new(word) }
     }
@@ -1383,6 +1392,35 @@ impl Victim {
         self.new_thread(cx);
         (done, all - n)
     }
+}
+/// The killer kills the thread that has come, and not one that was there before. A meeting orders no memory, and only Miri shows
+/// what that means: no x86-64 CPU does.
+#[test]
+fn a_killer_finds_whoever_stays() {
+    static KILLER: Killer = Killer::new("a kill comes while somebody stays");
+    const KILLS: u32 = 8;
+    alone("a_killer_finds_whoever_stays", || {
+        on(2, SMALL, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let mut kill = KILLER.comes.comes(KILLS);
+                for _ in 0..KILLS {
+                    kill.wait();
+                    KILLER.kills_who_stays(cx);
+                    kill.come();
+                    cx.meet()
+                }
+                return;
+            }
+            let victim = KILLER.victim(KILLS);
+            for n in 0..KILLS {
+                victim.new_thread(cx);
+                victim.stays.borrow_mut().stay();
+                cx.meet();
+                let is_killed = cx.me.word().alive().is_err();
+                assert!(is_killed, "another thread was killed, and not number {n}")
+            }
+        })
+    })
 }
 /// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
 /// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more. And the next fork is as good
@@ -1723,9 +1761,7 @@ impl WaitsForAChange {
     /// What the third CPU does to kill the writer. That goes at once, and doesn't wait for the rest of the change.
     fn kills(&'static self) -> impl FnOnce(&mut Cx, &Space, &mut dyn FnMut()) {
         |cx, _, has_come| {
-            // SAFETY: a leaked one, stored before the other CPU slept.
-            let who = unsafe { &*self.comes.who.load(Acquire) };
-            who.kill(&mut cx.at);
+            self.comes.kills_who_stays(cx);
             has_come()
         }
     }
@@ -1842,9 +1878,7 @@ fn a_killed_change_flushes_first() {
                     victim.new_thread(cx)
                 } else if let Some(comes) = &mut comes {
                     comes.wait();
-                    // SAFETY: a leaked one, stored before the other CPU came there.
-                    let who = unsafe { &*KILLER.who.load(Acquire) };
-                    who.kill(&mut cx.at);
+                    KILLER.kills_who_stays(cx);
                     comes.come();
                     comes.wait();
                     // It goes on when this one falls asleep, because it has to wait for it.
@@ -1980,11 +2014,7 @@ fn a_page_comes_as_a_fork_is_killed() {
                 [&MOMENT.comes, &NEXT],
                 &KILLS.map(|(_, block)| block),
                 fails,
-                |cx| {
-                    // SAFETY: a leaked one, stored before the other CPU came there.
-                    let who = unsafe { &*MOMENT.who.load(Acquire) };
-                    who.kill(&mut cx.at)
-                },
+                |cx| MOMENT.kills_who_stays(cx),
             );
             // As many go in one hold as a piece of the fork has steps, or everybody else would wait for all of them.
             for (slept, (lists, _)) in slept.into_iter().zip(KILLS) {

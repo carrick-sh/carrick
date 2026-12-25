@@ -532,8 +532,8 @@ struct AHold<S: Sys> {
     gone: (Option<Person<S>>, Option<Leaving<S>>),
 }
 impl<S: Sys> Known<S> {
-    /// `who` has ended, and leaves its family. It takes one hold of the lock after the other for this, until it is done. Between two
-    /// of them it does what others want of its CPU.
+    /// One step for `who`, which has ended and leaves its family. It says whether that was the last one. Each step is a hold of the
+    /// lock, and between two of them the caller does what others want of its CPU.
     ///
     /// Only one process at a time leaves the first one its children ([`Leaving`]). Whoever has some while another one is at it does
     /// the next step for that one, and the next, until it's its own turn. All of that needs the family's lock anyway, so it costs

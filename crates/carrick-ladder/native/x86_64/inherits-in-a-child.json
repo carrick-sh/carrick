@@ -1,8 +1,8 @@
 {
   "program": "inherits",
   "arch": "x86_64",
-  "program_sha256": "2501eb549264b849bf507515c1e12073b57e0193f1c78173defbfa49956ccb06",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "b7ebaa65b8d36f4b795076768740d9a2d93e405bf7b017bdbb56761b7c82bef5",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0

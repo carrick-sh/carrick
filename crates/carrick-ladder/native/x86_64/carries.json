@@ -15,5 +15,21 @@
   "stdout": "nothing waits: 0\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 0\n  its status: 1792\none waits for the process: 1\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 15\none waits for the thread: 2\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 15\nthe higher one for the thread: 3\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16896\n  its status: 15\nthe lower one for the thread: 4\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 18432\n  its status: 12\na handler for the one that waits: 5\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 15\nit's ignored, and waits: 6\n  it's ignored: 1\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 1792\nit's ignored, and comes later: 7\n  it's ignored: 1\n  it has a handler: 0\n  held back: 0\n  waits: 0\n  its status: 1792\nkilled as they became another program: 400\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4f4b1a467bbbb40ec65ec5ff4db624ec192d5f17ec2910b7c515552d179f1045",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      59,
+      61,
+      62,
+      127,
+      200
+    ],
+    "unnoticed": []
+  }
 }
