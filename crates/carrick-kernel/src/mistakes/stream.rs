@@ -102,6 +102,12 @@ carrick_wire::mistakes! {
     /// A program reads a byte at a time, and the host brings as few each time.
     AsksForAByteOfRoom => ["carrick-kernel stream::inbox::tests::half_the_ring_is_free_or_nobody_asks"
         says "there is room for 3 of 8"];
+    /// A program counts its input until there is enough, and never reads. Half a ring is there, and nobody asks for more.
+    TheCountEndsAtHalf => ["carrick-kernel stream::inbox::tests::whoever_counts_gets_more" says "17 are there"];
+    /// The same program, and nobody asks for more as soon as there is one byte.
+    OneByteIsEnoughToCount => ["carrick-ladder the_count_goes_on_without_a_read" says "how often it asks for bytes"];
+    /// A `poll` finds a byte, and the host is asked for more, though maybe nobody wants any.
+    ALookAsksForMore => ["carrick-ladder the_count_goes_on_without_a_read" says "a `poll` that found a byte asks for more"];
     /// The program can't tell a broken input from one that is over, and takes half a file for all of it.
     AnErrorLooksLikeTheEnd => ["carrick-kernel stream::inbox::tests::an_error_never_looks_like_the_end"
         says "left: Over"];
