@@ -798,16 +798,28 @@ pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
 unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     // SAFETY: the caller's.
     let thread = unsafe { (*seat).thread::<A>().as_ref() };
-    // The kernel itself never uses these registers. So only a program can miss them.
-    let mut extra = None;
-    if !thread.space.load(Relaxed).is_null() {
-        A::save_extra(extra.insert(A::Extra::default()))
+    // The kernel itself never uses the other registers. So only a program can miss them.
+    if thread.space.load(Relaxed).is_null() {
+        // SAFETY: the caller's.
+        unsafe { leave::<A>(seat, left) }
+    } else {
+        // SAFETY: the caller's.
+        unsafe { leave_a_program::<A>(seat, left) }
     }
+}
+
+/// [`leave`], and the vector state is on the thread's stack meanwhile. It's large, and a thread may leave from very deep. So
+/// it's there once only, and is written where it stays: an `Option` around it cost two more copies (STACK).
+///
+/// # Safety
+/// As for [`leave`].
+#[inline(never)]
+unsafe fn leave_a_program<A: Arch>(seat: *const Seat, left: Left) {
+    let mut extra = A::Extra::default();
+    A::save_extra(&mut extra);
     // SAFETY: the caller's.
     unsafe { leave::<A>(seat, left) }
-    if let Some(extra) = extra
-        && !wrong!(ExtraStaysBehind)
-    {
+    if !wrong!(ExtraStaysBehind) {
         A::load_extra(&extra)
     }
 }
