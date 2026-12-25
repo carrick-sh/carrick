@@ -139,14 +139,14 @@ impl<S: Sys> LinuxThread<S> {
             features: _,
             exec: _,
             family: process::OfProcess { member },
-            files,
+            // There may be very many, so `execve` closes them once a kill may come in between.
+            files: _,
             pipe: _,
             // Nor does the folder that it's in: execve(2).
             paths: _,
             memory: _,
             start,
         } = &**process;
-        files.open.close_for_exec(at);
         member.signals.begin_again(at);
         start.begin_again(at);
         its_signals.begin_again(at);
