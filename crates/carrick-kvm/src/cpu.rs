@@ -256,6 +256,10 @@ impl Cpu for KvmCpu {
                     // Another signal, or a debugger. It has had its turn.
                     continue;
                 }
+                // The host's own page is gone, and only KVM hears of it: no signal comes to this process.
+                Err(why) if why.errno() == libc::EFAULT && !wrong!(NobodySaysWhatIsGone) => {
+                    format!("KVM_RUN: {why}. Perhaps an image was cut short while it was mapped")
+                }
                 Err(why) => format!("KVM_RUN: {why}"),
             };
             return Stop::Broken(BackendFault(why));

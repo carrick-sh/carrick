@@ -125,6 +125,18 @@ fn what_a_new_program_finds() {
         }
     })
 }
+/// What a process holds back and what waits for it is still there in the new program, for the process or for its thread, and what it
+/// ignores is still ignored. No handler is. And a signal ends a process at every moment of an `execve`, 400 times.
+#[test]
+fn a_new_program_has_the_signals_that_wait() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            let machine = machine(cpus);
+            as_on_linux(&machine, case("carries"));
+            stop(machine);
+        }
+    })
+}
 /// The smallest machine that has room for a program, as in `tests/ladder.rs`. Less than 4 MiB are free, and that is 2 KiB for
 /// each of 2,000 programs.
 const SMALL: u64 = 20 << 20;

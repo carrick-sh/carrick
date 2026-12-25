@@ -1,0 +1,36 @@
+{
+  "program": "getitimer",
+  "arch": "aarch64",
+  "program_sha256": "ca6b11b7b08e0239bf48b39e47787b3f2ff57b74b2aa76d4d249fa49334942ec",
+  "args": [
+    "exec"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 244,
+  "stdout_sha256": "86a9794f433732f0865519c82b10a2ef2fbd5895a772a6ac9da8ba3262d9f1bd",
+  "stdout": "a child has none of its parent's\n  ITIMER_REAL 0\n  ITIMER_VIRTUAL 0\n  ITIMER_PROF 0\nits parent has them still\n  ITIMER_REAL 1\n  ITIMER_VIRTUAL 1\n  ITIMER_PROF 1\na new program has the old one's\n  ITIMER_REAL 1\n  ITIMER_VIRTUAL 1\n  ITIMER_PROF 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      102,
+      103,
+      135,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}

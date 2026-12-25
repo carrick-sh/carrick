@@ -4,9 +4,6 @@ carrick_wire::mistakes! {
     TheSetGetsLost => [
         "carrick-ladder a_call_that_is_off_is_no_gap" says "all of them off",
         "carrick-ladder on_carrick::a_program_without_a_feature" says "gaps without everything"];
-    /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
-    AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
-        says "handlers were counted"];
     /// A fork gives its child every feature, also those that the parent hasn't got.
     AChildGetsEverything => ["carrick-ladder a_child_has_its_parents_features"
         says "a child's gaps"];
@@ -24,5 +21,11 @@ carrick_wire::mistakes! {
         says "is still open for the host"];
     /// Its files are closed, but what that leaves behind waits until its parent has heard.
     ClosesAfterTheStatus => ["carrick-ladder a_childs_output_closes_beside_its_parent"
+        says "is still open for the host"];
+    /// A process ends with very many open files, and its CPU hears nothing until all are closed.
+    AnEndNeverPauses => ["carrick-ladder an_end_with_many_files_looks_at_the_clock"
+        says "the parent goes on before the sleeper"];
+    /// It closes some of them, and its parent hears of the end while the others are still open.
+    AnEndStopsAtItsFirstPause => ["carrick-ladder the_last_of_many_closes_beside_the_parent"
         says "is still open for the host"];
 }

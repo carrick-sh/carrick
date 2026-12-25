@@ -24,7 +24,7 @@ A program starts if its file is
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
-others in there are killed. Its stack doesn't grow.
+others in there are killed. Its stack can grow to 8 MiB.
 
 It can run other programs with `execve`. There are no images yet, so you bring their files
 with the launch, each with a path (`Program::brings`). They come under the same rules.
@@ -41,24 +41,27 @@ it.
 
 Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
 
-How far a program with a C library gets depends on the library, because `mmap` and
-`brk` aren't written yet:
+How far a program with a C library gets depends on the library. All of this was seen on
+x86-64:
 
-- **C with musl:** nobody has run one on carrick. On real Linux, with only 15 of
-  the calls below allowed, one that calls `printf` runs to its end.
-- **C with glibc:** nobody has run one on carrick. On real Linux, with the same 15 calls,
-  it gives up before `main`.
-- **Rust's standard library with musl:** five were run on carrick on x86-64, and each
-  ended with SIGSEGV.
+- **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
+  waits for its child, all as on Linux.
+- **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
+  fails with ENOSYS.
+- **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
+  real Linux.
 
-An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
+An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
+arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
+the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
+is missing.
 
 ## Limits
 
 | What | How much |
 |---|---|
 | All files of a launch, its arguments and its environment together, less a few bytes | 1 MiB |
-| Stack, beside what is on it at the start | 128 KiB |
+| Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |
@@ -89,10 +92,19 @@ These work:
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
+| `brk` | both | All of it |
+| `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
+| `munmap` | both | All of it |
+| `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
-| `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. No handler runs yet. For SIGCHLD only the default is taken: ENOSYS for a handler, for ignoring it, and for `SA_NOCLDWAIT` |
-| `rt_sigprocmask` | both | It remembers the mask, and gives it back. No signal is sent yet that it could hold back |
+| `prctl` | both | Only `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
+| `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
+| `rt_sigprocmask` | both | All of it |
+| `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
+| `kill` | both | To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root |
+| `tkill` | both | The same, for one thread. A process has only one |
+| `tgkill` | both | The same |
 | `sigaltstack` | both | It remembers the stack, and gives it back. No handler runs on it yet |
 | `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
 | `get_robust_list` | both | About the caller only. ENOSYS for any other process |
@@ -103,7 +115,7 @@ These work:
 | `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
-| `waitid` | both | The same |
+| `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
@@ -120,7 +132,73 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `tkill`
+- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- Only on x86-64: `access`, `lstat`, `stat`
+
+## Container images
+
+`carrick-oci` pulls an image from a registry, keeps it, and says which files are in it. **Carrick
+can't start a program from an image yet.**
+
+The files follow the
+[specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
+Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, owners, times,
+sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
+will show a difference.
+
+Docker itself has several ways to unpack a layer, and they don't agree. The table is about
+**containerd's store, which new installations use by default:** since Docker Engine 29.0.0
+(but not with `userns-remap`), and since Docker Desktop 4.34.0. Its answers are from Docker
+28.0.4 with that store switched on.
+
+| A layer with | Docker with containerd's store | carrick | Why |
+|---|---|---|---|
+| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
+| **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
+| **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
+| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
+| **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
+| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
+| **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
+| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
+| **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
+| **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
+| **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
+| **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+
+**A file behind a link of a lower layer** is where Docker's ways differ most. Say `lib` is a link
+to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:
+
+| | What becomes of `lib` | Whose it is |
+|---|---|---|
+| **carrick** | A real folder with only `x`. `usr/lib` stays as it is | Its owner and mode are those of `usr/lib` |
+| Docker with containerd's store | The same | The same |
+| Docker with overlay2 that unpacks each layer alone | The same | Root's, with mode 755 |
+| Docker with overlay2 that unpacks over the older layers, as on GitHub's Ubuntu | It stays a link, and `x` is in `usr/lib` | |
+
+The specification says nothing about it. Carrick does what most authors of images see: an image
+that breaks this way breaks on a new Docker too. The owner and the mode are containerd's, so
+that a private folder's own mode isn't lost. Only the folder at the end of the link counts: if
+that one is open to everybody and is in a private one, the new folder is open to everybody.
+If the link led to no folder, the new one is root's, with mode 755.
+
+Docker gave the same answers for our small images, but by containerd's code the owner and the
+mode can differ if the link and its folder are in different layers, if the layer also empties the
+folder that the link is in, or after more than 40 links. The same code says that a link to a
+*private* file gives a folder of root's there too. Nobody has asked Docker about these four.
+
+The same happens if a link of the layer's own leads there. Say the layer brings `m`, a link to
+`lib`, and the file `m/x`. Then `lib` becomes a real folder too, and what was in `usr/lib` can't
+be reached through `lib` or `m` any more. Docker with containerd's store does the same.
+
+What else is refused, with an error that names the layer:
+
+- **Layers packed with zstd.** Most images have gzip. This will come
+  ([#4817](https://github.com/carrick-sh/carrick/issues/4817)).
+- **Sparse files,** which leave out their holes. Docker refuses them too.
+- **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
+  than 1 GiB, is refused, unless you say otherwise in `TreeLimits`. The work with the names
+  counts there, and not only their memory.
 
 ## Features that you can switch off
 
@@ -179,7 +257,16 @@ image meant to have there, and nobody says so.
 If you pack a folder of the host with `Image::pack`, everything in it belongs to root, and files lose the
 bits that run them as their owner or its group. Pipes, sockets and devices in the folder are an error.
 
-A packed image may have 16 GiB, and all images of a machine together have no more than that.
+A packed image may have 16 GiB, and all images of a machine together have no more than that. A machine keeps
+each one until it ends, also if no program uses it any more, and one that is launched twice counts once.
+
+**Nobody may change a packed file while a machine uses it, or make it shorter.** Programs can't: for everything in
+the machine it can only be read. But whoever may write to the file on the host could. If its bytes change, every
+program of that image may find the new ones, at any moment. If it gets shorter, the machine may break when somebody
+reads what is gone, or the process that runs the machine may end with SIGBUS, with all its other machines. A Mac may
+also go on with the old bytes, so that nobody notices at first. `Image::pack` and `Image::of` write a file that has no
+name, so nobody else can open it. For one that you keep, see to it that only you can write to it. You may delete it at
+any time.
 
 ## Different on purpose
 
@@ -187,6 +274,10 @@ A packed image may have 16 GiB, and all images of a machine together have no mor
 |---|---|---|
 | **Addresses end at 47 bits, on every CPU** | Linux has 48 on arm64, and more on x86-64 too if the CPU has five levels of page tables. Here a program that is linked for a higher address doesn't start. A call with such an address answers EFAULT, and `arch_prctl` refuses it as a base with EPERM. The last page below 2^47 is refused too | Programs have the same addresses on both CPUs. And no code may run right beside the end of the lower half, where some CPUs make mistakes |
 | **The x86-64 CPU is always the same one** | `CPUID` describes an Intel CPU of the level x86-64-v3, on any host. AES, PCLMULQDQ, UMIP and a steady clock show if the host has them. Newer things are hidden, such as AVX-512 | Programs choose their code by it. So they choose the same on every host. And the kernel doesn't save the registers of AVX-512 |
+| **The arm64 CPU is always the same one** | `AT_HWCAP` and the ID registers say that it has floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and the atomic instructions of LSE, on any host, and no more. `AT_HWCAP2` is 0. The registers for who made the CPU (`MIDR_EL1`) and for which one of them this is (`MPIDR_EL1`) say nothing. Linux tells of nearly all that the host's CPU has, and who made it. So `ID_AA64MMFR0_EL1` has FEAT_ECV on some machines there, more registers for the clock, and never here | Programs choose their code by it. So they choose the same on every host. And the kernel doesn't keep what some of the other features need, such as the registers of SVE and the keys of pointer authentication |
+| **Three numbers of the arm64 CPU come from the host** | `CTR_EL0` says how the caches are built, `DCZID_EL0` how much one `dc zva` clears, and `CNTFRQ_EL0` how fast the clock counts. They may differ from host to host, as they do on Linux. On a soft CPU the first two are always the same | A program reads them from the CPU, and the kernel isn't asked. They have to be true: whoever writes new code cleans the caches by the first, and clears memory by the second |
+| **What the arm64 CPU doesn't tell of may work** | The host's own CPU also runs instructions that it hasn't told of, if they need nothing from the kernel. A program that just tries one may get its answer on one host, and SIGILL on another | A host's CPU can't be told to refuse them one by one |
+| **An atomic instruction on an odd address may work** | One such as `ldadd` or `cas` whose address isn't a multiple of its size, but that stays within 16 aligned bytes, works on a host's CPU that has FEAT_LSE2. It ends the program with SIGBUS on any other, and always on a soft CPU. So does Linux, from CPU to CPU. Linux tells a program whether it works (`HWCAP_USCAT`), and here a program isn't told of it | It's as with the row above |
 | **Addresses are the same in each run** | A program always finds its stack at the same address. One that can go anywhere is always 2^46 above the addresses in its file. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)) | A run that fails can be repeated exactly, and that is worth more while carrick is an experiment |
 | **Nothing at the lowest addresses** | A program with a part there doesn't start. On Linux the limit is a setting. Debian has the same number, and root may go below it | A null pointer must find nothing |
 | **Few segments** | A program with more than the limit doesn't start. Linux 6.12 has the same limit, and newer ones take more | Each part is compared with all the others, so a file with very many could keep the kernel busy |
@@ -200,6 +291,10 @@ A packed image may have 16 GiB, and all images of a machine together have no mor
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
+| **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
+| **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
+| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -208,14 +303,17 @@ Nobody has chosen these for good. Don't rely on them.
 
 | Where | What a program notices |
 |---|---|
-| **No SIGPIPE** | If nobody reads its output or its pipe any more, `write` and `writev` answer EPIPE, and the program goes on. Linux also sends a signal, which ends most programs. Each one that is missing is counted, like a call without code |
+| **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
-| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. Linux gives each of them a turn |
+| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
-| **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
-| **A child that ends** | Its parent gets no SIGCHLD |
+| **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
+| **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing |
+| **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
-| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above. Another limit changes only how many arguments `execve` takes |
+| **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
+| **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
+| **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
@@ -223,25 +321,27 @@ Nobody has chosen these for good. Don't rely on them.
 | **Code that may only be executed** | A program can read it. On Linux that is a fault, if the CPU can tell the two apart |
 | **Old ways into the kernel on x86-64** | `int 0x80`, a jump to 32-bit code, and a call into the vsyscall page each end the program with SIGSEGV. Linux takes all three |
 | **More that `CPUID` hides** | RDRAND, RDTSCP, the CPU's name and the sizes of its caches, on every host ([#4715](https://github.com/carrick-sh/carrick/issues/4715)) |
-| **The CPU's ID registers on arm64** | A program that reads one with `mrs` gets SIGILL, and Linux answers. This is read from the code, and nobody has seen it ([#4711](https://github.com/carrick-sh/carrick/issues/4711)) |
 | **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64** | If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers |
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
-| **What a program can ask about its start** | The auxiliary vector has no `AT_HWCAP` on arm64, and on both CPUs no `AT_HWCAP2`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, and no vDSO |
+| **What a program can ask about its start** | The auxiliary vector has no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2` |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
 | **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
+| **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
+| **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
+| **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
 - **Input and files.** A program's input is empty, and it can't open anything. There is no
   `/proc`, `/dev` or `/tmp`.
-- **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
-  for.
+- **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
+  and a child gets a copy of that.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
   thread.
-- **Signals.** A program can say what it wants done with them, but it can't catch or send
-  any. A fault ends it, with the signal that Linux would use.
+- **Signals.** A program can send them, hold them back and ignore them, but it can't catch
+  any.
 - **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be
   read.
 - **The network, and terminals.**

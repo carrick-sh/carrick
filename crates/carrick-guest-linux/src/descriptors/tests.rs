@@ -94,6 +94,20 @@ fn rows(at: &mut At<'_, Top>, files: &Files<Fake>) -> Vec<(Fd, *const OpenFile<F
         .table
         .with(at, |table, _| table.each().map(row).collect())
 }
+/// The whole range, one stretch after the other. A real call gives way in between.
+fn close_range(at: &mut At<'_, Top>, files: &Files<Fake>, which: FdRange, flags: CloseRangeFlags) {
+    let mut left = Some(which);
+    while let Some(which) = left {
+        left = files.close_range(at, which, flags)
+    }
+}
+/// The same for `execve`.
+fn close_for_exec(at: &mut At<'_, Top>, files: &Files<Fake>) {
+    let mut next = Some(Fd::STDIN);
+    while let Some(first) = next {
+        next = files.close_for_exec(at, first)
+    }
+}
 /// One hold of a fork's copy, in which it gets so many descriptors at most.
 fn piece(at: &mut At<'_, Top>, copying: &mut Copying<'_, Fake>, n: usize) -> Option<Files<Fake>> {
     copying.missing = n;
@@ -245,7 +259,7 @@ fn the_lowest_free_number() {
             // A number that isn't open comes before none that is free.
             let missing = files.dup(at, fd(16), from(0), KEEPS);
             assert_eq!(missing, Err(Errno::EBADF));
-            files.close_all(at);
+            drop(files.close_all(at));
             assert_eq!(files.get(at, fd(0)).err(), Some(Errno::EBADF));
         })
     })
@@ -298,7 +312,7 @@ fn each_number_is_the_lowest() {
                     }
                     11 => {
                         open.retain(|n| files.closes_on_exec(at, fd(*n)) == Ok(KEEPS));
-                        files.close_for_exec(at);
+                        close_for_exec(at, &files);
                     }
                     12 => reserved.extend(files.reserve(at, from(n))),
                     13 => {
@@ -343,7 +357,7 @@ fn a_copy_of_very_many() {
             };
             let at_least = (MANY as usize).div_ceil(AT_ONCE);
             assert_eq!(holds, at_least, "too many are copied in one hold");
-            files.close_all(at);
+            drop(files.close_all(at));
             let want: Vec<_> = (0..MANY).map(|n| (n, 0)).collect();
             for child in [child, same] {
                 assert_eq!(names(at, &child, &all), want);
@@ -436,7 +450,7 @@ fn an_exec_closes_only_what_asked() {
             for n in [0, 3, 4, 5, 11] {
                 assert_eq!(files.set_closes_on_exec(at, fd(n), CLOSES), Ok(()));
             }
-            files.close_for_exec(at);
+            close_for_exec(at, &files);
             let left = [1, 2, 6, 7, 8, 9, 10].map(|n| (n, n as usize));
             assert_eq!(names(at, &files, &all), left, "open after an exec");
             drop(all);
@@ -461,7 +475,7 @@ fn two_never_get_one_number() {
             });
             if let Some(ours) = ours {
                 assert_eq!(ours, Ok(fd(2)), "both got one number");
-                shared.close_all(at)
+                drop(shared.close_all(at))
             }
         })
     })
@@ -507,7 +521,7 @@ fn two_that_dup_crosswise() {
             let both = in_the_middle(cpu, &meeting, at, |at| over(at, 0, 1), |at| over(at, 1, 0));
             if both.is_some() {
                 assert_eq!(names(at, &shared, &all), [(0, 1), (1, 1)], "one file twice");
-                shared.close_all(at)
+                drop(shared.close_all(at))
             }
         })
     })
@@ -573,7 +587,7 @@ fn each_fork_has_its_own_number() {
             for copying in [&mut stays, &mut next, &mut last] {
                 assert!(piece(at, copying, 16).is_some())
             }
-            files.close_all(at);
+            drop(files.close_all(at));
             drain(at)
         })
     })
@@ -658,9 +672,9 @@ fn two_copies_beside_any_change() {
                         let marks = CloseRangeFlags {
                             only_on_exec: marks,
                         };
-                        files.close_range(at, range, marks)
+                        close_range(at, &files, range, marks)
                     }
-                    13 => files.close_for_exec(at),
+                    13 => close_for_exec(at, &files),
                     _ => {
                         let mine = &mut copies[any(2) as usize];
                         if mine.is_none() {
@@ -740,7 +754,7 @@ fn a_file_on_the_move_is_in_every_copy() {
                 }
                 come(&meeting);
                 if cpu == 0 {
-                    shared.close_all(at)
+                    drop(shared.close_all(at))
                 }
             })
         },
@@ -776,7 +790,7 @@ fn two_cpus_with_one_table() {
             if cpu == 0 {
                 let first = shared.get(at, fd(0)).expect("open");
                 assert_eq!(names(at, &shared, &[first]), [(0, 0)]);
-                shared.close_all(at)
+                drop(shared.close_all(at))
             }
         })
     })
@@ -863,9 +877,9 @@ fn no_memory_for_a_descriptor() {
             // It needs none to close.
             with_rooms(at, 0, |at| {
                 assert_eq!(files.set_closes_on_exec(at, fd(0), CLOSES), Ok(()));
-                files.close_for_exec(at);
+                close_for_exec(at, &files);
                 assert_eq!(files.close(at, fd(1)), Ok(()));
-                files.close_all(at);
+                drop(files.close_all(at));
             });
         })
     })
@@ -882,17 +896,17 @@ fn a_range_is_closed_or_marked() {
                 FdRange { first, last }
             };
             let marks = |only_on_exec| CloseRangeFlags { only_on_exec };
-            files.close_range(at, range(1, 2), marks(true));
+            close_range(at, &files, range(1, 2), marks(true));
             let marked = (0..6).map(|n| files.closes_on_exec(at, fd(n)));
             let marked: Vec<_> = marked.collect();
             let want = [KEEPS, CLOSES, CLOSES, KEEPS, KEEPS, KEEPS].map(Ok);
             assert_eq!(marked, want, "on exec");
             files.close(at, fd(3)).unwrap();
-            files.close_range(at, range(2, 4), marks(false));
+            close_range(at, &files, range(2, 4), marks(false));
             let left = [(0, 0), (1, 1), (5, 5)];
             assert_eq!(names(at, &files, &all), left, "from 2 to 4");
-            files.close_range(at, range(1000, i32::MAX as u32), marks(false));
-            files.close_range(at, range(0, i32::MAX as u32), marks(false));
+            close_range(at, &files, range(1000, i32::MAX as u32), marks(false));
+            close_range(at, &files, range(0, i32::MAX as u32), marks(false));
             assert_eq!(names(at, &files, &all), []);
             drop((files, all));
             drain(at)
@@ -931,8 +945,9 @@ fn a_reserved_number_is_nobodys() {
             // Whoever closes everything leaves it alone, and whoever marks everything marks it too.
             for only_on_exec in [true, false] {
                 let (first, last) = (fd(1), fd(9));
-                files.close_range(
+                close_range(
                     at,
+                    &files,
                     FdRange { first, last },
                     CloseRangeFlags { only_on_exec },
                 );
@@ -940,7 +955,7 @@ fn a_reserved_number_is_nobodys() {
                 let want = only_on_exec.then_some(CLOSES);
                 assert_eq!(next, want, "what is behind a reserved one");
             }
-            files.close_for_exec(at);
+            close_for_exec(at, &files);
             let file = files.get(at, fd(0)).expect("it's open");
             fill(at, &files, one, file, KEEPS);
             assert_eq!(names(at, &files, &all), [(0, 0), (2, 0)]);
@@ -1005,7 +1020,7 @@ fn an_undone_call_closes_no_strangers_file() {
                     assert_eq!(undone, Err(Errno::EFAULT));
                     assert!(shared.get(at, fd(2)).is_ok(), "the stranger's file");
                     assert_eq!(shared.dup(at, fd(2), from(0), KEEPS), Ok(fd(0)));
-                    shared.close_all(at)
+                    drop(shared.close_all(at))
                 } else {
                     come(&meeting);
                     for n in [0, 1] {
@@ -1120,7 +1135,7 @@ fn a_child_gets_both_files_or_none() {
                     });
                     assert_eq!(done, Ok::<_, Errno>(()));
                     assert!(met.get(), "nobody met");
-                    shared.close_all(at)
+                    drop(shared.close_all(at))
                 } else {
                     come(&meeting);
                     let child = shared.copy_for_a_child(at).expect("memory");
@@ -1224,20 +1239,26 @@ fn no_hold_is_long() {
                 },
             );
             assert_eq!(undone, Err(Errno::EIO));
-            short(at, "an exec", |at| child.close_for_exec(at));
+            short(at, "an exec", |at| close_for_exec(at, &child));
             assert!(child.get(at, fd(MANY / 2)).is_err() && files.get(at, fd(MANY / 2)).is_ok());
             short(at, "close_range", |at| {
                 let (first, last) = (fd(0), fd(MANY / 2));
                 let only_on_exec = false;
-                files.close_range(
+                close_range(
                     at,
+                    &files,
                     FdRange { first, last },
                     CloseRangeFlags { only_on_exec },
                 )
             });
+            // All of the range is closed, and nothing else, however many stretches it took.
+            let half = MANY / 2;
+            let open = |at: &mut At<'_, Top>, n| files.get(at, fd(n)).is_ok();
+            assert_eq!((0..=half).find(|&n| open(at, n)), None, "still open");
+            assert!((half + 1..=MANY).all(|n| open(at, n)), "closed too much");
             short(at, "an end", |at| {
-                files.close_all(at);
-                child.close_all(at)
+                drop(files.close_all(at));
+                drop(child.close_all(at))
             });
         });
     })
@@ -1322,7 +1343,7 @@ fn how_long_the_lock_is_held() {
                 (0..OFTEN).for_each(|_| dup_and_close(at, 0, 1));
                 start.elapsed() / OFTEN
             });
-            files.close_all(at);
+            drop(files.close_all(at));
             drain(at)
         }
     });

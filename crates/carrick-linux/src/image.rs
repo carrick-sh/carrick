@@ -3,7 +3,7 @@ use crate::{About, Contents, PackError, Packer, TreePath};
 use carrick_linux_abi::{Gid, Mode, Uid};
 use carrick_wire::{
     Cursor, WallTime,
-    image::{PackedHead, Piece},
+    image::{BadImage, PackedHead, Piece},
     wrong,
 };
 use std::{
@@ -33,8 +33,9 @@ impl Image {
     /// Everything belongs to root in the image. So a file that ran as its owner, whoever started it, no longer does. A link
     /// stays a link, and nobody follows it. A pipe, a socket or a device is an [error](PackError::Unfit).
     ///
-    /// Nobody may change the folder in the meantime. The image could have some of it from before and some from after, and if
-    /// a folder becomes a link, also files from where that leads.
+    /// Nobody may change the folder in the meantime. The image could have some of it from before and some from after. If a
+    /// folder or a file becomes a link, it could also have what that leads to. And if a file becomes a named pipe, this may
+    /// wait for ever.
     pub fn pack(folder: impl AsRef<Path>) -> Result<Image, PackError> {
         let folder = folder.as_ref();
         let mut packer = Packer::new();
@@ -102,16 +103,21 @@ impl Image {
             let done = file.read_exact_at(&mut head, Piece::HEAD.at());
             done.map_err(PackError::Write)?;
         }
-        if let Some(head) = Cursor::new(&head).take::<PackedHead>()
+        let head = Cursor::new(&head).take::<PackedHead>();
+        let tables = head.ok_or(BadImage("the length"));
+        if let Err(why) = tables.and_then(|head| head.tables(len))
             && !wrong!(NobodyLooksAtTheHead)
         {
-            head.tables(len).map_err(PackError::BadImage)?;
+            return Err(PackError::BadImage(why));
         }
         Ok(Image { file: file.into() })
     }
     /// The packed file. A copy of it can be [opened](Image::open) another time.
     pub fn file(&self) -> &File {
         &self.file
+    }
+    pub(crate) fn shared(&self) -> Arc<File> {
+        self.file.clone()
     }
 }
 fn read<T>(path: &Path, how: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, PackError> {

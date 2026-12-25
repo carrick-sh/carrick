@@ -3,7 +3,7 @@ use crate::{HvfCpu, check};
 use applevisor_sys::*;
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Kick, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+    Images, Kick, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{
@@ -18,6 +18,7 @@ use std::{
             fence,
         },
     },
+    time::SystemTime,
 };
 
 pub struct Hvf {
@@ -49,12 +50,15 @@ impl Backend for Hvf {
             return Err(CreateError::Lacks("room for that many CPUs"));
         }
         check_gic(cfg.cpus.get())?;
+        check_features()?;
         let reach = 1u64.checked_shl(bits);
         let reach = reach.ok_or(CreateError::Lacks("a size of guest addresses that we know"))?;
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
+        let hz = counter_hz();
         let facts = HostFacts {
-            counter_hz: counter_hz(),
+            counter_hz: hz,
+            wall: wall_at_zero(SystemTime::now(), ticks(), hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -210,6 +214,31 @@ fn create_error(answer: hv_return_t) -> Result<(), CreateError> {
         other => check(other).map_err(CreateError::Host),
     }
 }
+/// Every CPU of a guest must have what a program is told of, and what the kernel needs to answer it.
+fn check_features() -> Result<(), CreateError> {
+    // SAFETY: a new object, which we give back.
+    let config = unsafe { hv_vcpu_config_create() };
+    let read = |register| {
+        let mut value = 0;
+        // SAFETY: it writes one number.
+        create_error(unsafe { hv_vcpu_config_get_feature_reg(config, register, &mut value) })?;
+        Ok(value)
+    };
+    let features = read(hv_feature_reg_t::ID_AA64PFR0_EL1);
+    let instructions = read(hv_feature_reg_t::ID_AA64ISAR0_EL1);
+    let memory = read(hv_feature_reg_t::ID_AA64MMFR2_EL1);
+    // SAFETY: nobody uses it any more.
+    unsafe { os_release(config) };
+    let (features, instructions, memory) = (features?, instructions?, memory?);
+    let read = |register| match register {
+        arm64::ID_AA64PFR0_EL1 => features,
+        arm64::ID_AA64ISAR0_EL1 => instructions,
+        arm64::ID_AA64MMFR2_EL1 => memory,
+        other => unreachable!("nobody has asked the hypervisor for {other:#x}"),
+    };
+    let needed = arm64::SHOWN.iter().chain([&arm64::SAYS_WHICH]);
+    arm64::lacks(needed, read).map_or(Ok(()), |what| Err(CreateError::Lacks(what)))
+}
 fn check_gic(cpus: u32) -> Result<(), CreateError> {
     let (mut spi_base, mut spi_count) = (0u32, 0u32);
     // SAFETY: writes two `u32`s.
@@ -272,6 +301,12 @@ fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, Creat
     // SAFETY: it writes one number.
     create_error(unsafe { what(&mut answer) })?;
     Ok(answer)
+}
+/// What the guest's counter says. Each of its CPUs has an offset of 0.
+#[expect(deprecated, reason = "the replacement is one more crate, for one call")]
+fn ticks() -> Ticks {
+    // SAFETY: always allowed.
+    Ticks(unsafe { libc::mach_absolute_time() })
 }
 /// The guest reads the same counter as this process, which macOS calls Mach time.
 #[expect(deprecated, reason = "the replacement is one more crate, for one call")]

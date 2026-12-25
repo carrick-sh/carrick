@@ -99,22 +99,76 @@ where
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
+        Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
+        Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 
+        Call::ArchPrctl
+        | Call::Prctl
+        | Call::SetTidAddress
+        | Call::SetRobustList
+        | Call::GetRobustList
+        | Call::Rseq
+        | Call::Prlimit64
+        | Call::Getrandom
+        | Call::Uname => before_main(cx, me, call, passed),
+
+        Call::Write => passed.to(|args| write::write(cx, me, args)),
+        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
+        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: what a file
+        // is, memory, and the small ones.
+        Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl => Err(Early::Unwritten),
+        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
+        Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => Err(Early::Unwritten),
+        Call::Unknown(_) => Err(Early::Unwritten),
+    }
+}
+/// The calls of `start.rs`. They aren't in [`go`], because one more arm there was too much for its stack. If one is missing here,
+/// `a_call_that_works_is_no_gap` says so.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` sends only these here, and has every call by name"
+)]
+fn before_main<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
         Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
         Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
         Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
+        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
         Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
         Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
         Call::Uname => passed.to(|args| start::uname(cx, me, args)),
-
-        Call::Write => passed.to(|args| write::write(cx, me, args)),
-        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        Call::Unknown(_) => Err(Early::Unwritten),
+        _ => Err(Early::Unwritten),
     }
 }
 /// The program hears why. A test wants to know whether that was for want of memory.

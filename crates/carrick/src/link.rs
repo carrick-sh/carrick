@@ -12,8 +12,8 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Noted,
-    Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -22,6 +22,7 @@ use carrick_wire::{
 use std::{
     collections::TryReserveError,
     hint, io,
+    ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -157,6 +158,14 @@ impl Link {
         let wire = self.wire.get();
         wire.map_or(Vec::new(), |wire| trace(&wire.ram, &wire.record))
     }
+    /// When it returns, every CPU sees the image. `None` once they have all left.
+    pub fn map_image(&self, image: ImageFile) -> Option<Result<Gpa, MapError>> {
+        self.wire.get()?.with_vm(|vm| vm.map_image(image))
+    }
+    /// Where all images go. `None` before the kernel is there.
+    pub fn image_area(&self) -> Option<Range<Gpa>> {
+        Some(self.wire.get()?.record.images())
+    }
     /// All of the guest's RAM, as it is now.
     pub fn memory(&self) -> Option<Vec<u8>> {
         let ram = &self.wire.get()?.ram;
@@ -182,7 +191,7 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Open { stream, offer } => board.open(stream, offer),
-            Request::Close { stream } => match board.close(stream) {
+            Request::Close { stream, after } => match board.close(stream, after) {
                 Ok(Some(way)) => {
                     way.close(reply);
                     return Ok(());
@@ -190,7 +199,7 @@ impl Link {
                 Ok(None) => Ok(TAKEN),
                 Err(why) => Err(why),
             },
-            Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
+            Request::Recv { stream, ring, .. } => wire.bytes(ring).and_then(|_| board.recv(stream)),
             Request::Send {
                 stream,
                 ring,
@@ -391,9 +400,10 @@ impl Wire {
         all
     }
     /// Nothing, once every CPU has left.
-    fn with_vm(&self, f: impl FnOnce(&Vm)) {
-        if let Hypervisor::Here(vm) = &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
-            f(vm);
+    fn with_vm<R>(&self, f: impl FnOnce(&Vm) -> R) -> Option<R> {
+        match &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
+            Hypervisor::Here(vm) => Some(f(vm)),
+            Hypervisor::Gone(_) => None,
         }
     }
     fn entries(&self) -> Entries {
@@ -627,7 +637,7 @@ impl GuestBuf {
 pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use carrick_wire::{Command, Cursor};
+    use carrick_wire::{Command, Cursor, WallTime};
     use std::thread;
 
     /// Behind the slot table.
@@ -653,6 +663,7 @@ pub(crate) mod fake {
             platform: [0; 4],
             seed: 0,
             stumbling: 0,
+            wall: WallTime(0),
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone(Entries::default())),

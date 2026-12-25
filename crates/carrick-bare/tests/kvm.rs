@@ -1,8 +1,8 @@
 //! The bare guest on x86-64 KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_bare::{
-    End, GUEST_PROFILE, TESTS, TestKernel, assert_passed, guest_file, passes, passes_with, run,
-    run_with,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, assert_passed, guest_file, passes,
+    passes_with, run, run_with,
     switch_cost::{self, SwitchCost},
 };
 use carrick_kvm::{Kvm, KvmOptions};
@@ -361,6 +361,17 @@ fn a_program_cant_read_the_tables_places() {
     }
 }
 
+/// Not every one that there is, but a list: those that a hypervisor could want to hear of, and some that few CPUs have.
+#[test]
+fn every_instruction_ends_in_the_kernel() {
+    let kernel = guest();
+    for cpus in [1, 4] {
+        let test = "every_instruction_ends_in_the_kernel";
+        let end = passes::<Kvm>(&kernel, opts(), test, cpus, 20 * ODD_PARTS);
+        assert_eq!(end.rings, 0, "a program rang the host's bell: {end}");
+    }
+}
+
 #[test]
 fn x86_step_over_syscall() {
     passes::<Kvm>(&guest(), opts(), "x86_step_over_syscall", 1, 1000);
@@ -400,12 +411,21 @@ fn x86_a_flush_reaches_every_cpu() {
     passes::<Kvm>(&guest(), opts(), test, 64, 50);
 }
 
-/// The record says which interrupt it was, and what it interrupted.
 #[test]
 fn x86_stacks_arent_global() {
     passes::<Kvm>(&guest(), opts(), "x86_stacks_arent_global", 1, 100);
 }
 
+#[test]
+fn x86_every_cpu_starts_with_a_table() {
+    let kernel = guest();
+    for cpus in [1, 4, 64] {
+        let test = "x86_every_cpu_starts_with_a_table";
+        passes::<Kvm>(&kernel, opts(), test, cpus, 1);
+    }
+}
+
+/// The record says which interrupt it was, and what it interrupted.
 #[test]
 fn x86_unknown_interrupt() {
     let elf = guest();

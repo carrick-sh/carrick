@@ -2,12 +2,11 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use carrick::{LaunchSpec, Machine, Stdio, System};
-//! use carrick_linux::Program;
+//! use carrick::{LaunchSpec, Machine, Stdio};
+//! use carrick_linux::{Program, linux};
 //! use std::time::Duration;
 //!
-//! let system = System::from_kernel_file(std::fs::read("carrick-kernel-linux")?);
-//! let machine = Machine::new(system, Duration::from_secs(10))?;
+//! let machine = Machine::new(linux(), Duration::from_secs(10))?;
 //! let hello = Program {
 //!     path: c"/bin/hello".into(),
 //!     file: std::fs::read("hello")?,
@@ -27,15 +26,19 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
 #![deny(missing_docs)]
+mod container;
 mod image;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod pack;
 
 use carrick::LaunchSpec;
-use carrick_linux_abi::{self as abi, LINUX, Payload};
+#[cfg(not(miri))]
+use carrick::System;
+use carrick_linux_abi::{self as abi, First, LINUX, Payload};
 pub use carrick_linux_abi::{Device, Feature, Features, Gid, MissingNeed, Mode, Uid};
 pub use carrick_wire::WallTime;
+pub use container::Container;
 pub use image::Image;
 pub use pack::{About, Contents, PackError, Packer, Special, TreePath, WritesIt};
 use std::{
@@ -43,6 +46,18 @@ use std::{
     ffi::{CStr, CString},
     fmt, iter,
 };
+
+/// The kernel for Linux programs. It comes with this crate, for the CPU that you build for, so you need no other file.
+///
+/// Building it needs Rust's target `x86_64-unknown-none` or `aarch64-unknown-none-softfloat`. If that isn't there, the
+/// build says which command installs it. It needs nothing from the internet, and no flag, profile or Cargo config file of
+/// yours changes the kernel. Only on a nightly Rust, `[unstable]` in such a file still counts. And with `RUSTC_BOOTSTRAP` under
+/// `[env]` there, the kernel's symbols get other names, but its instructions stay the same.
+#[cfg(not(miri))]
+pub fn linux() -> System {
+    let file: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-kernel-linux"));
+    System::from_kernel_file(file)
+}
 
 /// A Linux program, and what it finds when it starts.
 #[derive(Clone, Debug, Default)]
@@ -117,14 +132,10 @@ impl fmt::Display for BadFeatures {
 impl Error for BadFeatures {}
 impl From<Program> for LaunchSpec {
     fn from(program: Program) -> LaunchSpec {
-        LaunchSpec::new(LINUX, payload(&program).unwrap_or_default())
+        LaunchSpec::new(LINUX, brought(&program).unwrap_or_default())
     }
 }
-/// `None` if there are 2³² arguments or more, or as many strings in the environment. What the kernel gets then is
-/// no payload, so it refuses that.
-fn payload(program: &Program) -> Option<Vec<u8>> {
-    let args: Vec<&CStr> = program.args.iter().map(CString::as_c_str).collect();
-    let env: Vec<&CStr> = program.env.iter().map(CString::as_c_str).collect();
+fn brought(program: &Program) -> Option<Vec<u8>> {
     let own = abi::File {
         path: &program.path,
         ..abi::File::unnamed(&program.file)
@@ -135,8 +146,21 @@ fn payload(program: &Program) -> Option<Vec<u8>> {
         bytes: &file.bytes,
     });
     let files: Vec<_> = iter::once(own).chain(others).collect();
-    let mut payload = vec![0; Payload::len(&args, &env, &files)?];
-    Payload::write(program.features, &args, &env, &files, &mut payload)?;
+    let first = First::brought(program.features);
+    payload(&first, &program.args, &program.env, &files)
+}
+/// `None` if there are 2³² arguments or more, or as many strings in the environment. What the kernel gets then is
+/// no payload, so it refuses that.
+fn payload(
+    first: &First<'_>,
+    args: &[CString],
+    env: &[CString],
+    files: &[abi::File<'_>],
+) -> Option<Vec<u8>> {
+    let args: Vec<&CStr> = args.iter().map(CString::as_c_str).collect();
+    let env: Vec<&CStr> = env.iter().map(CString::as_c_str).collect();
+    let mut payload = vec![0; Payload::len(first, &args, &env, files)?];
+    Payload::write(first, &args, &env, files, &mut payload)?;
     Some(payload)
 }
 
@@ -171,7 +195,11 @@ mod tests {
             };
             let launch = LaunchSpec::from(program.clone());
             let payload = Payload::read(&launch.payload).expect("a payload");
-            assert_eq!(payload.features, program.features, "without {off:?}");
+            assert_eq!(
+                payload.first().features,
+                program.features,
+                "without {off:?}"
+            );
         }
     }
     #[test]

@@ -7,6 +7,8 @@ use carrick_ladder::native::{
 use carrick_ladder::programs::recorded;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "native/c_library_clocks.rs"]
+mod c_library_clocks;
 #[path = "native/early.rs"]
 mod early;
 
@@ -145,8 +147,9 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Linux says the same on both CPUs, but for these three. `O_LARGEFILE` has another number on each, only arm64 looks away
-/// from an address's top byte, and only x86-64 has `dup2` and `poll`.
+/// Linux says the same on both CPUs, but for these four. `O_LARGEFILE` has another number on each, only arm64 looks away
+/// from an address's top byte, and only x86-64 has `dup2` and `poll`. The lowest address that a program may map is 65536 on
+/// x86-64 and 32768 on arm64: `mmap_min_addr` in proc_sys_vm(5), as Debian and Ubuntu build it.
 #[test]
 fn both_cpus_say_the_same() {
     use carrick_ladder::{native::record_of, programs::TargetArch};
@@ -160,7 +163,7 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, ["maps", "null", "descriptors"]);
+    assert_eq!(differ, ["maps", "mappings", "null", "descriptors"]);
 }
 
 /// The old carrick's programs that `docs/design/linux-tests.md` gives a slice.
@@ -182,6 +185,21 @@ fn the_list_is_the_query() {
     assert_eq!(ours, on_the_page(2), "ours, and the page's");
 }
 
+/// GitHub's job `records` asks for two tests by name, and is green if they aren't there or are ignored.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn the_tests_that_ask_linux_are_here() {
+    use carrick_ladder::part::{ASK_LINUX, gone};
+    let list = |more: &[&str]| {
+        let exe = std::env::current_exe().expect("this program");
+        let mut listed = std::process::Command::new(exe);
+        let listed = listed.arg("--list").args(more).output();
+        String::from_utf8(listed.expect("it lists its tests").stdout).expect("names")
+    };
+    assert_eq!(gone(&list(&[])), [""; 0], "no test has this name");
+    assert_eq!(gone(&list(&["--ignored"])), ASK_LINUX, "one is ignored");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {
@@ -189,9 +207,14 @@ fn native_linux_agrees_with_the_record() {
     {
         use carrick_ladder::{
             native::Linux,
+            part::Part,
             programs::{Case, Form, TargetArch},
         };
 
+        let part = Part::of_this_run();
+        if part == Part::Elsewhere {
+            return eprintln!("another job asks Linux about these");
+        }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("a container with our programs");
         let first = |case: &Case| case.form == Form::First;
@@ -199,7 +222,7 @@ fn native_linux_agrees_with_the_record() {
         if arch == TargetArch::X86_64 {
             cases.push(Case::plain("limits"))
         }
-        agrees(&linux, &cases)
+        agrees(&linux, &part.of(cases))
     }
 }
 /// The same for each case of slice 2 in a child of process 1. Most say what they say in process 1, and for those there is only

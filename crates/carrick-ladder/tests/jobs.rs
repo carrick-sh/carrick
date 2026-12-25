@@ -3,21 +3,22 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
-use carrick_arch::{Arch, KernelStack, Ticks};
-use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Roles, run};
+use carrick_arch::{Arch, KernelStack};
+use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Real, Roles, ThreadRole, run};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole,
-        boot, boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
-        only_one_is_at, page, refused, short, sorted, stop, stop_beside, took, write, writers,
+        CODE, DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, Loads, PAGE, ROOM, SLEEPER, Sleeper,
+        Slow, THERE, Thread, WAIT, are_whole, boot, boot_with, code, fill, in_pieces, kill,
+        kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short, sorted,
+        stop, stop_beside, took, write, writers,
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
-use carrick_mem::{Bytes, Ref, Space, Sys};
-use carrick_sync::{At, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
+use carrick_mem::{Bytes, Pool, Ref, Space, Sys};
+use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
     Verb, bytes_of,
@@ -566,7 +567,7 @@ fn a_time_comes_before_its_alarm() {
     alone("a_time_comes_before_its_alarm", || {
         let mut host = boot_with(1, 64 << 20, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                kinds.add(at, Sleeper(Toy::new(|| ()), Gate::new(Never)))?;
+                kinds.add(at, Sleeper::default())?;
                 kinds.add(at, Toy::new(|| ()))
             })
         });
@@ -591,47 +592,6 @@ fn a_time_comes_before_its_alarm() {
         serve(&mut host, &mut slow);
         host.wait_for_the_end()
     })
-}
-/// A personality whose programs sleep for an hour, and then are the toy's.
-struct Sleeper<S: Sys>(Toy<S>, Gate<Never, ObjectL, S>);
-const SLEEPER: PersonalityName = PersonalityName::of(b"sleeper");
-const HOUR: Ticks = Ticks(3600 * FakeCpu::HZ);
-struct Never;
-impl State for Never {
-    type Want = ();
-    type Got = ();
-    const NAME: &'static str = "what never comes";
-    fn ready(&self, (): &()) -> bool {
-        false
-    }
-    fn take(&mut self, (): &()) {}
-}
-impl<S: Sys> Personality<S> for Sleeper<S>
-where
-    <S::A as Arch>::Regs: ToyRegs,
-{
-    fn name(&self) -> PersonalityName {
-        SLEEPER
-    }
-    fn admit(
-        &'static self,
-        at: &mut At<'_, Top>,
-        what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
-        self.0.admit(at, what)
-    }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let until = Until {
-            deadline: Some(Ticks(S::A::now().0 + HOUR.0)),
-            ..Until::default()
-        };
-        let slept = self.1.wait(&mut cx.at, &cx.me, (), until);
-        assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
-        self.0.load(cx, what)
-    }
-    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        self.0.audit(idle)
-    }
 }
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
 /// goes to look for another one.
@@ -1117,7 +1077,7 @@ impl Crowd {
                 }
                 reply = took(taken)
             }
-            Request::Close { stream } => {
+            Request::Close { stream, .. } => {
                 let (job, all) = self.open.remove(&stream.0).expect("a stream that is open");
                 let known = &self.jobs[job as usize - 1];
                 // Also those of a program that was killed.
@@ -1198,26 +1158,21 @@ fn kills_at_any_time() {
 }
 
 /// A personality whose programs take all the memory there is, and then their load is stuck.
-struct Hoarder<S: Sys>(Toy<S>);
+struct Hoarder<S: Sys>(Toy<S>, Pool<Thread<S>>);
 const HOARDER: PersonalityName = PersonalityName::of(b"hoarder");
 /// Enough for the kernel, and not much for the hoarder to take each time.
 const LITTLE: u64 = 18 << 20;
-impl<S: Sys> Personality<S> for Hoarder<S>
+impl<S: Sys> Loads<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        HOARDER
-    }
-    fn admit(
-        &'static self,
-        at: &mut At<'_, Top>,
-        what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
-        self.0.admit(at, what)
-    }
     /// Its payload says what it leaves to others.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn loads(
+        &self,
+        cx: &mut Cx<'_, S>,
+        what: &Launch<S>,
+        toy: &dyn ThreadRole<S>,
+    ) -> Result<(), StartError> {
         let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
         let numbers = numbers.expect("four numbers");
         let [apart, side_by_side, size, few] = numbers.map(|n| n as usize);
@@ -1230,10 +1185,27 @@ where
             personality: TOY,
             payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
             stdio: [None, None, None],
+            image: None,
         };
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
         all.leave(&mut cx.at, frames, None, Some((size, few)));
-        self.0.load(cx, &stuck)
+        toy.load(cx, &stuck)
+    }
+}
+impl<S: Sys> Personality<S> for Hoarder<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn name(&self) -> PersonalityName {
+        HOARDER
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        let roles = self.0.admit(at, what)?;
+        Thread::of(at, &self.1, roles, self)
     }
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         self.0.audit(idle)
@@ -1252,7 +1224,7 @@ impl Tight {
     fn boot() -> Tight {
         let mut host = boot_with(1, LITTLE, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                kinds.add(at, Hoarder(Toy::new(|| ())))?;
+                kinds.add(at, Hoarder(Toy::new(|| ()), Pool::new::<Real<FakeCpu>>()))?;
                 kinds.add(at, Toy::new(|| ()))
             })
         });
@@ -1385,13 +1357,37 @@ fn the_streams_of_a_launch_take_theirs_first() {
 
 /// A personality whose programs share all their pages with a space that nobody runs in. A program without code takes
 /// that space and all the memory, and is stuck.
-struct Sharer<S: Sys>(Toy<S>, Locked<Shared<S>, ObjectL, S>);
+struct Sharer<S: Sys>(Toy<S>, Pool<Thread<S>>, Locked<Shared<S>, ObjectL, S>);
 struct Shared<S: Sys>(Option<Ref<Space<S>>>);
 impl<S: Sys> Law for Shared<S> {
     /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 const SHARER: PersonalityName = PersonalityName::of(b"sharer");
+impl<S: Sys> Loads<S> for Sharer<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn loads(
+        &self,
+        cx: &mut Cx<'_, S>,
+        what: &Launch<S>,
+        toy: &dyn ThreadRole<S>,
+    ) -> Result<(), StartError> {
+        if what.payload.is_empty() {
+            let _shared = self.2.with(&mut cx.at, |shared, _| shared.0.take());
+            let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
+            all.leave(&mut cx.at, Free::Apart(0), None, None);
+            return toy.load(cx, what);
+        }
+        toy.load(cx, what)?;
+        let shared = cx.space.duplicate(&mut cx.at, &cx.me);
+        let shared = shared.or(Err(StartError::NoMemory))?;
+        let old = self.2.with(&mut cx.at, |known, _| known.0.replace(shared));
+        assert!(old.is_none(), "one program shares its pages at a time");
+        Ok(())
+    }
+}
 impl<S: Sys> Personality<S> for Sharer<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
@@ -1404,21 +1400,8 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        self.0.admit(at, what)
-    }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        if what.payload.is_empty() {
-            let _shared = self.1.with(&mut cx.at, |shared, _| shared.0.take());
-            let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
-            all.leave(&mut cx.at, Free::Apart(0), None, None);
-            return self.0.load(cx, what);
-        }
-        self.0.load(cx, what)?;
-        let shared = cx.space.duplicate(&mut cx.at, &cx.me);
-        let shared = shared.or(Err(StartError::NoMemory))?;
-        let old = self.1.with(&mut cx.at, |known, _| known.0.replace(shared));
-        assert!(old.is_none(), "one program shares its pages at a time");
-        Ok(())
+        let roles = self.0.admit(at, what)?;
+        Thread::of(at, &self.1, roles, self)
     }
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         self.0.audit(idle)
@@ -1434,7 +1417,14 @@ fn no_memory_for_a_page_ends_the_program() {
     alone("no_memory_for_a_page_ends_the_program", || {
         let mut host = boot_with(1, LITTLE, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                kinds.add(at, Sharer(Toy::new(|| ()), Locked::new(Shared(None))))
+                kinds.add(
+                    at,
+                    Sharer(
+                        Toy::new(|| ()),
+                        Pool::new::<Real<FakeCpu>>(),
+                        Locked::new(Shared(None)),
+                    ),
+                )
             })
         });
         let mut slow = Slow::new(PAGE);

@@ -21,8 +21,14 @@ pub use roster::*;
 pub use wreck::*;
 
 pub use carrick_elf::Machine;
-pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue};
-use std::{io, num::NonZeroU64, sync::Arc};
+use carrick_wire::wrong;
+pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue, Ticks, WallTime};
+use std::{
+    io,
+    num::{NonZeroU64, NonZeroU128},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 /// One virtual machine. Any thread may call any method.
 pub trait Backend: Sized + Send + Sync + 'static {
@@ -97,6 +103,8 @@ pub trait Bell: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct HostFacts {
     pub counter_hz: NonZeroU64,
+    /// [`wall_at_zero`], from the counter that the guest reads.
+    pub wall: WallTime,
     /// As much as the guest's physical addresses can reach.
     pub max_ram: u64,
     /// Where [`Images`] go, for the boot record.
@@ -104,6 +112,27 @@ pub struct HostFacts {
     pub images_len: u64,
     /// For the CPU leaf, through [`BootRecord::platform`](carrick_wire::BootRecord::platform).
     pub platform: [u64; 4],
+}
+
+/// What the wall clock said when the counter was 0, if it says `now` at `ticks`. Perhaps nobody had a wall clock then. It's
+/// only what a guest adds to its own counter.
+pub fn wall_at_zero(now: SystemTime, ticks: Ticks, hz: NonZeroU64) -> WallTime {
+    const SECOND: u128 = Duration::from_secs(1).as_nanos();
+    let since = |later: Duration| i128::try_from(later.as_nanos()).unwrap_or(i128::MAX);
+    let now = match now.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => since(after),
+        Err(before) => since(before.duration()).saturating_neg(),
+    };
+    // Less than 2⁶⁴ times 2³⁰, so it fits.
+    let runs = u128::from(ticks.0).saturating_mul(SECOND) / NonZeroU128::from(hz);
+    let runs = i128::try_from(runs).unwrap_or(i128::MAX);
+    let then = if wrong!(TheCounterBeganNow) {
+        now
+    } else {
+        now.saturating_sub(runs)
+    };
+    let end = if then < 0 { i64::MIN } else { i64::MAX };
+    WallTime(i64::try_from(then).unwrap_or(end))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,8 +178,13 @@ pub enum CreateError {
 }
 #[derive(Debug)]
 pub enum MapError {
+    /// The file isn't whole blocks of 2 MiB, or it's empty.
+    NotWhole,
     /// The space kept for images is full.
-    NoRoom,
+    NoRoom {
+        /// How many bytes they can have together.
+        most: u64,
+    },
     Host(io::Error),
 }
 #[derive(Debug)]
