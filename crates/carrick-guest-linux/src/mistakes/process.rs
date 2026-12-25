@@ -39,6 +39,9 @@ carrick_wire::mistakes! {
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// It tells the parent only once the child may run. Whoever shares the parent's memory then finds no number there.
+    TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_there_is_a_child"
+        says "the child is there before its number"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
         "carrick-ladder storm" says "not how this one ended: 1",

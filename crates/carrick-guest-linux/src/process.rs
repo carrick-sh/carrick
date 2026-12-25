@@ -111,23 +111,30 @@ where
     } else {
         at_its_end
     };
-    let number_goes = flags.tells_the_child().then(|| args.child_tid.read());
+    let mut told = Told {
+        to_its_parent: (flags.tells_the_parent()).then(|| args.parent_tid.read()),
+        to_itself: (flags.tells_the_child()).then(|| args.child_tid.read()),
+    };
+    if wrong!(TheParentHearsNoNumber) {
+        told.to_its_parent = None
+    }
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
-        let child = new_process(cx, me, regs, at_its_end, None)?;
-        if let Some(place) = number_goes {
+        let its_own = told.to_itself.take();
+        let child = new_process(cx, me, regs, at_its_end, told)?;
+        if let Some(place) = its_own {
             let _forgotten = place.put_as_the_child(cx, Tid::first_of(child).into());
         }
         return Ok(Tid::first_of(child));
     }
-    let child = new_process(cx, me, regs, at_its_end, number_goes).map(Tid::first_of)?;
-    if flags.tells_the_parent() && !wrong!(TheParentHearsNoNumber) {
-        let put = args.parent_tid.read().put(cx, child.into());
-        if wrong!(ABadPlaceRefusesTheFork) {
-            put?
-        }
-    }
-    Ok(child)
+    new_process(cx, me, regs, at_its_end, told).map(Tid::first_of)
+}
+/// Where a child's number goes, beside the answer to its parent. A bad place is no error.
+struct Told {
+    /// Into its parent's memory: `CLONE_PARENT_SETTID`.
+    to_its_parent: Option<Place<ParentTid>>,
+    /// Into its own: `CLONE_CHILD_SETTID`.
+    to_itself: Option<PlaceInTheChild<ChildTid>>,
 }
 /// The first thing that a child does, before its program's first instruction, if somebody wants it to find its own number. It has a
 /// copy of its parent's memory by now, and only it writes there.
@@ -150,16 +157,19 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, Some(Signal::SIGCHLD), None)
+    let nowhere = Told {
+        to_its_parent: None,
+        to_itself: None,
+    };
+    new_process(cx, me, regs, Some(Signal::SIGCHLD), nowhere)
 }
-/// A copy of this one, which goes on with `regs`, and to which the call answers 0. It finds its own number
-/// where `number_goes` says.
+/// A copy of this one, which goes on with `regs`, and to which the call answers 0.
 fn new_process<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
     at_its_end: Option<Signal>,
-    number_goes: Option<PlaceInTheChild<ChildTid>>,
+    told: Told,
 ) -> Result<Pid, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -169,10 +179,10 @@ where
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
-    if number_goes.is_some() {
+    if told.to_itself.is_some() {
         child.begins_with_an_alert()
     }
-    let roles = me.copy(&mut cx.at, child.member(), OfThread::new(number_goes));
+    let roles = me.copy(&mut cx.at, child.member(), OfThread::new(told.to_itself));
     let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
         Ok(Ok(ready)) => ready,
         failed => {
@@ -191,11 +201,29 @@ where
             }));
         }
     };
+    // The child's memory is what it was before this. And nobody runs in there yet: if somebody else has the parent's memory, as a child
+    // with `CLONE_VM` has, it finds the number at its first look, as on Linux. clone(2) only promises it before the call is back.
+    let number = Tid::first_of(child.member().pid());
+    let mut place = told.to_its_parent;
+    let mut put = Ok(());
+    if !wrong!(TheParentHearsTooLate) {
+        put = place
+            .take()
+            .map_or(put, |place| place.put(cx, number.into()))
+    }
     let done = member.commit(&mut cx.at, ready, child);
-    done.map_err(|why| match why {
+    let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::ends_it(cx, me),
-    })
+    })?;
+    #[cfg(carrick_planted)]
+    if let Some(place) = place {
+        put = place.put(cx, number.into())
+    }
+    if wrong!(ABadPlaceRefusesTheFork) {
+        put?
+    }
+    Ok(child)
 }
 arguments! {
     pub(crate) struct Wait4Args {
