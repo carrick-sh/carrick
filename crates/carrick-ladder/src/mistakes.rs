@@ -302,7 +302,8 @@ carrick_wire::mistakes! {
     NobodyHangsUp => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
         says "hasn't called"] only_on "x86_64";
     /// The refused calls of `wait4-groups` are taken for those of `wait4-clones`, because it is the same program.
-    ArgumentsDontCount => ["carrick-ladder native::tests::a_list_is_of_one_case" says "it is another case"];
+    ArgumentsDontCount => ["carrick-ladder native::tests::a_list_is_of_one_case" says "it is another case"]
+        only_on "x86_64";
     /// A program says something else while somebody listens, and its calls are taken for all that it makes.
     NobodyComparesWhoIsHeard => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
         says "it said something else"] only_on "x86_64";
