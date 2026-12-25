@@ -1787,6 +1787,7 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 | What | Issue | When |
 |---|---|---|
 | **New memory is slow.** The first touch of 64 MiB or more takes 4 to 9 times as long as in Docker. That's over our limit of twice, and whoever fills much memory notices it | #4821 | step 2, beside slice 3 |
+| When memory is completely full, whoever asks next dies, and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4967 | slice 5 chooses who dies |
 | The search for a free process number is one long hold of a lock when very many in a row are taken. It takes about four million forks to get there | #4962 | not decided |
 | A signal to a group or to everybody visits every process in one hold of a lock. That hold is what makes it complete beside a fork | #4763 | when a container can limit its processes, or the lock is split |
 | A long change of memory keeps its CPU until it's over. With one CPU, not even a kill comes in between | #4965 | beginning of slice 3 |
@@ -1794,4 +1795,4 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 
 **Two cases are unfinished:** `waits` needs the CPU time that a child has used, and `clones` needs flags of `clone` that a fork doesn't use. Both come with slice 4.
 
-**What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4, and handlers for signals with slice 5.
+**What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4. Handlers for signals are built beside slice 3 (#4825).
