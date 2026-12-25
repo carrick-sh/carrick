@@ -1491,33 +1491,14 @@ fn linux_ends_the_highest_number_first() {
         }
     })
 }
-/// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. One of the lowest is a pipe's, and
-/// its parent waits for that. The end closes them in several stretches, the highest first, and it looks at the clock after each. So the sleeper is
-/// ready first, and its program loads before the parent goes on. If the end looked only once all are closed, the parent would come
-/// first.
-#[test]
-fn an_end_with_many_files_looks_at_the_clock() {
-    const ENDS: u64 = SECOND + 8;
-    let [reads, writes] = [3, 4];
-    let mut all = Family::new();
-    let child = all.here();
-    // Both places are in one page, and with the first one it has that. So from the second one to its end nothing takes it into the
-    // kernel, where it might look at the clock too.
-    all.comes_to(FIRST);
-    all.comes_to(ENDS);
-    all.ends();
-    let begins = all.here();
-    all.pipes(OWN + 16, 0, [reads, writes]);
-    all.fills(5, 304);
-    // If it were interrupted before it sleeps at the pipe, it would stand in the queue before the sleeper.
-    alone_with_its_cpu(&mut all);
-    all.forks(child, 2);
-    all.asks([CLOSE, writes.into(), 0], ().into());
-    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
-    all.comes_to(SECOND);
-    all.waits_for_a_good_one(2);
-    all.ends();
-    alone("an_end_with_many_files_looks_at_the_clock", || {
+/// Where a process is about to end, which has something in the page there. So nothing takes it into the kernel in between, where it
+/// might look at the clock too.
+const ENDS: u64 = SECOND + 8;
+/// One CPU, and no alarm rings. A sleeper's time has come when process 2 comes to [`ENDS`] and ends. That takes a while, and the end
+/// looks at the clock in the middle of it. So the sleeper is ready first, and its program loads before that one's parent comes to
+/// [`SECOND`]. If the end looked only once it's over, the parent would come first.
+fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
+    alone(name, || {
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Linux::default())?;
@@ -1551,6 +1532,54 @@ fn an_end_with_many_files_looks_at_the_clock() {
         }
         stop(host)
     })
+}
+/// The child has 304 descriptors. One of the lowest is a pipe's, and its parent waits for that. The end closes them in several
+/// stretches, the highest first.
+#[test]
+fn an_end_with_many_files_looks_at_the_clock() {
+    let [reads, writes] = [3, 4];
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.comes_to(ENDS);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN + 16, 0, [reads, writes]);
+    all.fills(5, 304);
+    // If it were interrupted before it sleeps at the pipe, it would stand in the queue before the sleeper.
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
+    all.comes_to(SECOND);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    a_sleeper_comes_before_the_parent("an_end_with_many_files_looks_at_the_clock", &all, begins)
+}
+/// The child has children of its own, more than change their parent in one hold. All of them have ended. Its parent waits for its end,
+/// and hears of that in the last hold.
+#[test]
+fn an_end_with_many_children_looks_at_the_clock() {
+    let [reads, writes] = [3, 4];
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
+    let child = all.here();
+    all.pipes(OWN + 16, 0, [reads, writes]);
+    (3..3 + 20).for_each(|number| all.forks(grandchild, number));
+    // The pipe ends with the last of them.
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
+    all.comes_to(FIRST);
+    all.comes_to(ENDS);
+    all.ends();
+    let begins = all.here();
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.comes_to(SECOND);
+    all.ends();
+    a_sleeper_comes_before_the_parent("an_end_with_many_children_looks_at_the_clock", &all, begins)
 }
 /// A child becomes another program while its parent sleeps in a wait for it. It stays the same process: it has its number, its
 /// parent and its own child, which the new program waits for. So its parent goes on sleeping until the new program ends:

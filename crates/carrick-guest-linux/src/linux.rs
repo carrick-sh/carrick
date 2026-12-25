@@ -319,8 +319,16 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         if !wrong!(TheDeadKeepTheirList) {
             member.about.has_no_list(&mut last.at())
         }
+        // It may have had very many children, and they go a few at a time.
+        let leaves = |last: &mut LastOut<'_, S>| {
+            while !member.leaves(&mut last.at(), how) {
+                if !wrong!(AParentsEndNeverPauses) {
+                    last.pauses()
+                }
+            }
+        };
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut last.at(), how)
+            leaves(last)
         }
         // It may have half a million, and meanwhile an alarm rings, or somebody waits for a file that is closed already.
         let files = &self.files.open;
@@ -330,14 +338,13 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
                 last.pauses()
             }
         }
-        let mut at = last.at();
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
-            drain_here::<S>(&mut at)
+            drain_here::<S>(&mut last.at())
         }
         if !wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how)
+            leaves(last)
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]

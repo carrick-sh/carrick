@@ -532,7 +532,8 @@ struct AHold<S: Sys> {
     gone: (Option<Person<S>>, Option<Leaving<S>>),
 }
 impl<S: Sys> Known<S> {
-    /// `who` has ended, and leaves its family. It takes one hold of the lock after the other for this, until it is done.
+    /// `who` has ended, and leaves its family. It takes one hold of the lock after the other for this, until it is done. Between two
+    /// of them it does what others want of its CPU.
     ///
     /// Only one process at a time leaves the first one its children ([`Leaving`]). Whoever has some while another one is at it does
     /// the next step for that one, and the next, until it's its own turn. All of that needs the family's lock anyway, so it costs
@@ -1039,13 +1040,14 @@ impl<S: Sys> Member<S> {
         done.map(|_| pid)
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.
-    pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) {
-        loop {
-            let hold = (self.family.known).with(at, |known, at| known.leaves(at, self, how));
-            if hold.is_done {
-                break;
-            }
-        }
+    ///
+    /// This is one hold of the family's lock, which moves only so many children. Returns whether it has left. If not, the caller
+    /// has to [pause](carrick_kernel::LastOut::pauses) before the next one.
+    #[must_use = "until this says so, it hasn't left"]
+    pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) -> bool {
+        let known = &self.family.known;
+        let hold = known.with(at, |known, at| known.leaves(at, self, how));
+        hold.is_done
     }
     /// Waits for a child, as `wants` has it. If one has ended, it is gone after this, unless somebody only looks.
     ///
