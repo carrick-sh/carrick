@@ -32,7 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
-use std::{io::Read as _, os::fd::AsRawFd as _};
+use std::{
+    io::{Read as _, Write as _},
+    os::fd::AsRawFd as _,
+};
 
 /// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
 struct Thief<S: Sys> {
@@ -1219,6 +1222,7 @@ fn linux_ends_the_highest_number_first() {
             let (first, second) = rounds[round % 2];
             let [(hears_first, first_end), (mut hears_second, second_end)] =
                 [(); 2].map(|()| std::io::pipe().expect("a pipe"));
+            let (hears_go, mut go) = std::io::pipe().expect("a pipe");
             let ends = [
                 (first_end.as_raw_fd(), first),
                 (second_end.as_raw_fd(), second),
@@ -1236,12 +1240,17 @@ fn linux_ends_the_highest_number_first() {
                         libc::dup2(null, to) == to && libc::close(null) == 0
                     });
                     let gone = ends.iter().all(|(end, _)| libc::close(*end) == 0);
-                    libc::_exit((!made || !gone).into())
+                    // Its parent has let go of both by then. If it did that while we end, it could be the last one that has the
+                    // second, and close it before we come to the first.
+                    let mut word = 0_u8;
+                    let goes = libc::read(hears_go.as_raw_fd(), (&raw mut word).cast(), 1) == 1;
+                    libc::_exit((!made || !gone || !goes).into())
                 }
                 child
             };
             assert!(child > 0, "a child");
             drop((first_end, second_end));
+            go.write_all(b"x").expect("the child waits for it");
             let mut all = Vec::new();
             hears_second.read_to_end(&mut all).expect("its end");
             let mut there = libc::pollfd {
