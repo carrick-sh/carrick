@@ -34,7 +34,7 @@ const LINK: usize = KernelStack::LEN - FreeList::LINK;
 const MOST: usize = 12 << 10;
 /// So many stay when nobody has them.
 const STAY: usize = 8;
-/// So many go at once, because each time costs a flush on every CPU.
+/// So many go at once, because each time costs a flush on every CPU. DESIGN.md 3 (CLEAN) says how much that is.
 const AT_ONCE: usize = 8;
 
 /// Where stacks are: a bit for each place. The lowest free one is taken first, so the page tables that stacks need stay

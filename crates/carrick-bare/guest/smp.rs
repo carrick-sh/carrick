@@ -289,6 +289,9 @@ static STACK_SEEN: AtomicU32 = AtomicU32::new(0);
 
 /// A kernel stack goes away, and another one takes its place. No CPU may still see the old one, not even one that has never
 /// had a program. Each round every CPU reads it, so that it has the translation, and then waits without touching it.
+///
+/// It looks at what comes of a flush that misses a CPU, and a host may hide that. Our own arm64 CPU doesn't, so there a planted
+/// mistake shows that this can fail. On x86-64 `x86_stacks_arent_global` and `x86_every_cpu_starts_with_a_table` are exact.
 pub fn a_stack_takes_anothers_place(cx: &mut Cx) {
     // Nobody else has this one.
     let place = A::STACKS - 1;
