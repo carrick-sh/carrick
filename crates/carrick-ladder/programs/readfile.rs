@@ -75,12 +75,7 @@ fn seeks() {
     );
     must(call(CLOSE, [file]));
     say(b"  no such file, and no such whence ", seek(file, 0, 5));
-    title(b"a folder");
-    let folder = opened(c"/same");
-    say(b"  from the end ", seek(folder, 0, 2));
-    say(b"  data ", seek(folder, 0, 3));
-    say(b"  a hole ", seek(folder, 0, 4));
-    must(call(CLOSE, [folder]));
+    // Where a folder ends, and what is a hole in it, depends on the file system that Docker has: ZFS knows both. So nobody asks that.
     title(b"an empty file");
     let empty = opened(c"/empty");
     say(b"  data ", seek(empty, 0, 3));
@@ -135,11 +130,13 @@ fn reads() {
     // Three pages, and the middle one goes.
     let room = must(call(MMAP, [0, 3 * page, 3, 0x22, -1i64 as u64, 0]));
     must(call(MUNMAP, [room + page, page]));
+    // SAFETY: this page is there, and nobody keeps it while the kernel writes to it.
+    let bytes = || unsafe { core::slice::from_raw_parts_mut(room as *mut u8, PAGE) };
     title(b"read");
-    say(b"  more than there is ", {
-        must(seek(file, 3 * page as i64, 0));
-        call(READ, [file, room, page])
-    });
+    bytes().fill(OLD);
+    must(seek(file, 3 * page as i64, 0));
+    say(b"  more than there is ", call(READ, [file, room, page]));
+    say(b"  bytes that it has written ", changed(bytes()));
     say(b"  at the end ", call(READ, [file, room, page]));
     say(
         b"  at the end, to where nothing is ",
@@ -206,14 +203,13 @@ fn reads() {
     title(b"pread64");
     must(seek(file, 5, 0));
     let at = |place: u64, len: u64| {
+        bytes().fill(OLD);
         let answer = call(PREAD64, [file, room, len, place]);
         say(b"    it says ", answer);
         if answer > 0 {
-            // SAFETY: the kernel has just written there, and this page is this program's.
-            say(b"    the first is ", unsafe {
-                (room as *const u8).read_volatile().into()
-            });
+            say(b"    the first is ", bytes()[0].into());
         }
+        say(b"    bytes that it has written ", changed(bytes()));
     };
     title(b"  in the second page");
     at(page, 10);
@@ -231,7 +227,7 @@ fn reads() {
 
     title(b"readv");
     must(seek(file, page as i64 - 2, 0));
-    let mut parts = [[0u8; 4]; 2];
+    let mut parts = [[OLD; 4]; 2];
     let [one, two] = parts.each_mut().map(|part| part.as_mut_ptr() as u64);
     let list = [[one, 3], [0, 0], [two, 3]];
     say(
@@ -240,6 +236,7 @@ fn reads() {
     );
     for part in parts {
         title(&part[..3]);
+        say(b"    bytes that it has written ", changed(&part));
     }
     let list = [[one, 3], [room + page, 3], [two, 3]];
     say(
