@@ -1,8 +1,8 @@
 //! Reading a kernel file and putting it into RAM. The files are made here, from typed headers.
 use carrick_elf::*;
 use carrick_machine::{
-    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LoadError, Loaded, Start, WallTime,
-    most_ram, wall_at_zero,
+    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LoadError, Loaded, Start, Ticks,
+    WallTime, most_ram, wall_at_zero,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
@@ -217,7 +217,7 @@ fn the_wall_clock_when_the_counter_was_0() {
         (is_1970, 3_000_000_000 * 100, hz(3_000_000_000)),
         (is_1970 - years(1), 1 << 40, hz(1_000_000_000)),
     ] {
-        let then = wall_at_zero(now, ticks, hz);
+        let then = wall_at_zero(now, Ticks(ticks), hz);
         let runs = i128::from(ticks) * NANOS / i128::from(hz.get());
         let says = i128::from(then.0) + runs;
         let is = match now.duration_since(is_1970) {
@@ -227,7 +227,7 @@ fn the_wall_clock_when_the_counter_was_0() {
         assert_eq!(says, is, "a guest that adds its counter is wrong");
     }
     // A counter that makes no sense is no reason to stop.
-    let long_ago = wall_at_zero(is_1970, u64::MAX, hz(1));
+    let long_ago = wall_at_zero(is_1970, Ticks(u64::MAX), hz(1));
     assert_eq!(long_ago, WallTime(i64::MIN));
 }
 

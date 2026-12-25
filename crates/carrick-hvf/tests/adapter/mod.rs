@@ -690,7 +690,7 @@ fn guest_and_host_read_one_clock() {
     let late = wall - (i128::from(m.facts.wall.0) + runs);
     assert!(
         (-1_000_000_000..60_000_000_000).contains(&late),
-        "{late} ns"
+        "the guest's clock is late by {late} ns"
     );
 
     let (start, ticks) = (Instant::now(), now());
