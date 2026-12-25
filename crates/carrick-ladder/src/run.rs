@@ -285,11 +285,11 @@ mod tests {
             let text = |text: &CString| text.to_str().expect("our own names").to_owned();
             let args: Vec<_> = begins.args.iter().map(text).collect();
             let program = format!("/{}", case.program);
-            assert_eq!(args[..2], ["/runs_it", &program]);
-            assert_eq!(args[2..], *case.args);
+            let want = [&["/runs_it", &program], case.args].concat();
+            assert_eq!(args, want, "{} begins as itself", case.name);
             let there = files(&case);
             assert_eq!(there[0].name, "runs_it");
-            assert!(there[0].bytes == runs_it, "{} begins as itself", case.name);
+            assert!(there[0].bytes == runs_it, "what runs {}", case.name);
             let its_own = there.iter().find(|file| file.name == case.program);
             let its_own = its_own.expect("the program lies beside it");
             assert!(its_own.runs && its_own.bytes == file(case.spec()))

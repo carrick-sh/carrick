@@ -2,7 +2,7 @@
 //! time here, and with what real Linux does with the same file.
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{BadProgram, Errno};
+use carrick_linux_abi::{BadProgram, Errno, Script};
 use std::ops::Range;
 
 mod build;
@@ -393,6 +393,36 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 }
 
 /// What real Linux does with the same files. Each is a whole program that ends with 7.
+/// Linux says the same: `an_interpreter_is_named_as_on_linux` in `tests/stack.rs`.
+#[test]
+fn the_first_interpreter_counts() {
+    let named = |offset, len| Segment {
+        kind: SegmentKind::INTERPRETER,
+        ..load(SegmentFlags::READ, offset, 0, len, len)
+    };
+    let segments = [load(RX, P, AT + P, P, P), named(P, 9), named(P + 16, 5)];
+    let file = program(AT + P, &segments, 1);
+    let program = parse(&file, OURS).ok().expect("a good one");
+    let there = program.interpreter().expect("no mistake");
+    let there = there.map(|there| (there.from().0, there.len()));
+    assert_eq!(there, Some((P, 9)), "where the name is");
+}
+/// Linux says the same: `a_first_line_is_read_as_on_linux` in `tests/stack.rs`. It looks at 256 bytes, and the last one can only end a
+/// name.
+#[test]
+fn a_name_that_was_cut_off_runs_nothing() {
+    let line = |letters: usize, end: &[u8]| [b"#!", &vec![b'x'; letters][..], end].concat();
+    for (letters, runs) in [(252, true), (253, true), (254, false), (300, false)] {
+        let file = line(letters, b" and more, up to the end of the line\n");
+        let name = Script::read(&file).map(|script| script.map(|script| script.interpreter.len()));
+        let want = if runs {
+            Ok(Some(letters))
+        } else {
+            Err(Errno::ENOEXEC)
+        };
+        assert_eq!(name, want, "{letters} letters");
+    }
+}
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

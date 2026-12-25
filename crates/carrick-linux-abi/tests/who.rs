@@ -1,4 +1,4 @@
-//! Whom a number means, and which signals are in a set.
+//! Whom a number means, which signals are in a set, and what a thread can be called.
 use carrick_linux_abi::*;
 use carrick_wire::{Cursor, bytes_of};
 
@@ -253,6 +253,18 @@ fn whom_setpgid_means() {
     }
 }
 
+/// PR_SET_NAME(2const). `a_name_is_cut_as_on_linux` asks Linux about more of them.
+#[test]
+fn a_name_has_15_letters_at_most() {
+    for (text, name) in [
+        (&b"fifteen letters\0"[..], b"fifteen letters\0"),
+        (b"sixteen letters!\0", b"sixteen letters\0"),
+        (b"x\0..............", b"x\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+    ] {
+        let shown = text.escape_ascii();
+        assert_eq!(bytes_of(&ThreadName::new(text)), name, "{shown}");
+    }
+}
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
