@@ -57,7 +57,7 @@ pub const ALL: &[Facts] = &[
         Debian,
         theirs("debian-grep", "usr/bin/grep", &["root", "/etc/passwd"]),
     ),
-    not_yet(Debian, theirs("debian-id", "usr/bin/id", &[])),
+    as_on_linux(Debian, theirs("debian-id", "usr/bin/id", &[])),
     // A script of Debian's own.
     as_on_linux(
         Debian,
@@ -73,7 +73,7 @@ pub const ALL: &[Facts] = &[
     ),
     // It wants to know what time it is before it looks for anything, and ends itself if nobody says so. On x86-64 it asks `time`, because
     // carrick has no vDSO.
-    not_yet(
+    as_on_linux(
         Debian,
         theirs(
             "debian-find",
@@ -82,7 +82,7 @@ pub const ALL: &[Facts] = &[
         ),
     ),
     // It goes back to where it was with `fchdir` before it starts somebody. Without that it prints a mistake and finds nothing.
-    not_yet(
+    as_on_linux(
         Debian,
         theirs(
             "debian-find_exec",
@@ -109,7 +109,10 @@ pub const ALL: &[Facts] = &[
         theirs("debian-bash", "bin/bash", &["-c", "echo $((6 * 7))"]),
     ),
     not_yet(Debian, shell("debian-one_by_one", ONE_BY_ONE)),
-    not_yet(Debian, shell("debian-demonstration", DEMONSTRATION)),
+    Facts {
+        after: PIPELINE,
+        ..as_on_linux(Debian, shell("debian-demonstration", DEMONSTRATION))
+    },
     needs_a_handler(Debian, shell("debian-waits_behind", WAITS_BEHIND)),
     needs_a_handler(Debian, shell("debian-waits_for_it", WAITS_FOR_IT)),
     needs_a_handler(Debian, shell("debian-traps", TRAPS)),
@@ -123,17 +126,7 @@ pub const ALL: &[Facts] = &[
     },
     not_yet(Alpine, shell("alpine-one_by_one", ONE_BY_ONE)),
     Facts {
-        after: After::ends(
-            &[
-                exits(0),
-                exits(1),
-                exits(2),
-                exits(126),
-                exits(127),
-                exits(137),
-            ],
-            "the shell says 2 if it can't fork or has no pipe, 126 if it can't start `head`, 137 if `head` got no page and was ended, and otherwise what `head` said. `strace` has refused one call after another on real Linux",
-        ),
+        after: PIPELINE,
         ..as_on_linux(Alpine, shell("alpine-demonstration", DEMONSTRATION))
     },
     needs_a_handler(Alpine, shell("alpine-waits_behind", WAITS_BEHIND)),
@@ -147,6 +140,18 @@ const _: () = assert!(
 );
 
 const LOADER: &str = "a loader looks for a library elsewhere, or gives up with 127. `strace` has refused one call after another on real Linux";
+/// How a shell says what has become of three programs that write to each other.
+const PIPELINE: Option<After> = After::ends(
+    &[
+        exits(0),
+        exits(1),
+        exits(2),
+        exits(126),
+        exits(127),
+        exits(137),
+    ],
+    "the shell says 2 if it can't fork or has no pipe, 126 if it can't start `head`, 137 if `head` got no page and was ended, and otherwise what `head` said. `strace` has refused one call after another on real Linux",
+);
 /// What slice 3 has to show at its end.
 const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
 /// One program after another, and the shell goes on when each has ended. Both shells ask for `vfork` for that, and for `fork` in a

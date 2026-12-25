@@ -109,8 +109,13 @@ static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
 /// Two of slice 3's programs. `paths` makes every mistake that a path can have.
 const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
-/// Programs of Debian and Alpine. The last one is a shell that starts three others, and they write to each other.
-const SOMEBODY_ELSES: [&str; 3] = ["debian-true", "alpine-true", "alpine-demonstration"];
+/// Programs of Debian and Alpine. The last two are shells that each start three others, and those write to each other.
+const SOMEBODY_ELSES: [&str; 4] = [
+    "debian-true",
+    "alpine-true",
+    "debian-demonstration",
+    "alpine-demonstration",
+];
 /// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`].
 static AT_NIGHT: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::AtNight(_))));
@@ -1045,8 +1050,7 @@ fn a_program_of_an_official_image_stumbles() {
         each_stumbles(what, || Program::in_their_images(&SOMEBODY_ELSES))
     }
 }
-/// The shell of Debian can't start anything yet, for want of glibc's `fork` (3.11). As soon as it can, its demonstration runs, and
-/// then it has to stumble like Alpine's.
+/// The test above only runs if somebody asks for it. So this one says if a demonstration is missing there.
 #[test]
 fn whichever_demonstration_runs_stumbles_too() {
     let of = |all: &[&'static str]| -> Vec<_> {
