@@ -1,0 +1,3 @@
+#!/bin/sh
+# Instead of cargo, for a test that asks what a script wants of it: each word on a line of its own.
+printf '%s\n' "$@"
