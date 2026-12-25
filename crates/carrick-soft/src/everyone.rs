@@ -27,13 +27,15 @@ use carrick_wire::wrong;
 
 /// One bit for each CPU, so there can't be more.
 pub const MOST_CPUS: usize = 64;
+/// Who is alone, if it's no CPU but a thread of the host's.
+const OUTSIDE: usize = MOST_CPUS + 1;
 
 /// See the top of this file.
 #[derive(Debug, Default)]
 pub struct Everyone {
     /// The CPUs that are in.
     inside: AtomicU64,
-    /// The CPU that is alone, plus one. 0 is nobody.
+    /// The CPU that is alone, plus one. 0 is nobody, and [`OUTSIDE`] a thread of the host's.
     alone: AtomicUsize,
     /// How many sleep.
     asleep: AtomicUsize,
@@ -42,13 +44,15 @@ pub struct Everyone {
 }
 
 /// Every other CPU has left translated code, and stays out while this exists. It is for a locked access that
-/// crosses a page or a cache line: the host can't lock two pages that lie apart, and shouldn't lock two lines.
+/// crosses a page or a cache line: the host can't lock two pages that lie apart, and shouldn't lock two lines. And the
+/// host needs it when it has written over code.
 ///
 /// Take this first and a [`Changing`](crate::code::Changing) after it. Spend it with [`Everyone::go`].
 #[must_use = "nobody else runs until it is given back"]
 #[derive(Debug)]
 pub struct Alone {
-    cpu: usize,
+    /// As in [`Everyone::alone`].
+    who: usize,
     spent: bool,
 }
 impl Drop for Alone {
@@ -88,21 +92,31 @@ impl Everyone {
     /// Waits until every other CPU is out, and keeps them there. The CPU itself must be out. If two want this
     /// at once, one comes after the other.
     pub fn stop(&self, cpu: usize) -> Alone {
-        while (self.alone.compare_exchange(0, cpu + 1, Acquire, Relaxed)).is_err() {
+        self.stop_all_but(1 << cpu, cpu + 1)
+    }
+    /// The same for a thread of the host's, which is none of the CPUs. So it waits for all of them, and there may be several
+    /// such threads at once.
+    ///
+    /// If the thread runs a CPU as well, that one must be out.
+    pub fn stop_from_outside(&self) -> Alone {
+        self.stop_all_but(0, OUTSIDE)
+    }
+    fn stop_all_but(&self, its: u64, who: usize) -> Alone {
+        while (self.alone.compare_exchange(0, who, Acquire, Relaxed)).is_err() {
             self.wait_until(|| self.alone.load(Relaxed) == 0);
         }
         if !wrong!(StopWithoutFence) {
             fence(SeqCst);
         }
         if !wrong!(LockStopsNobody) {
-            self.wait_until(|| self.inside.load(Acquire) & !(1 << cpu) == 0);
+            self.wait_until(|| self.inside.load(Acquire) & !its == 0);
         }
-        Alone { cpu, spent: false }
+        Alone { who, spent: false }
     }
     /// Lets the others in again.
     pub fn go(&self, mut alone: Alone) {
         let was = self.alone.swap(0, Release);
-        debug_assert_eq!(was, alone.cpu + 1, "somebody else is alone");
+        debug_assert_eq!(was, alone.who, "somebody else is alone");
         alone.spent = true;
         self.wake();
     }

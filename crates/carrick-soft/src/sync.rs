@@ -1,6 +1,6 @@
-//! What `everyone.rs` is made of. `model.rs` has loom's in their place.
+//! What `everyone.rs` and `code.rs` are made of. `model.rs` has loom's in their place.
 pub use std::sync::{
-    Condvar, Mutex,
+    Condvar, Mutex, MutexGuard,
     atomic::{AtomicU64, AtomicUsize, Ordering, fence},
 };
 

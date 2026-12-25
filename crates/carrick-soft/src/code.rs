@@ -10,17 +10,23 @@
 //! Every translation remembers the frame's version. A store makes a new one, *before* its bytes can be seen: so
 //! whoever sees a new byte and serializes finds the old translation gone. That is Intel's sequence for code
 //! that another CPU changes (Software Developer's Manual, volume 3A, "Handling Self- and Cross-Modifying Code").
-use crate::{domains::AuthenticatedGpa, everyone::Everyone};
-use alloc::collections::BTreeMap;
-use carrick_wire::wrong;
-use std::sync::{
-    Mutex, MutexGuard,
-    atomic::{
-        AtomicU64,
+//!
+//! **The host writes the other way round:** its bytes come first, and then [`Code::host_wrote`]. A CPU may translate old
+//! bytes until the version changes, or some of both, but nobody uses that translation after it. That is enough, because
+//! nobody tells the guest of the new bytes before `host_wrote` is back.
+//!
+//! `model.rs` runs this file under loom.
+use super::{
+    everyone::Everyone,
+    sync::{
+        AtomicU64, Mutex, MutexGuard,
         Ordering::{Acquire, Relaxed, Release},
         fence,
     },
 };
+use crate::domains::AuthenticatedGpa;
+use alloc::collections::BTreeMap;
+use carrick_wire::wrong;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
@@ -190,6 +196,32 @@ impl Code {
         everyone.wake();
     }
 
+    /// The host has written into `frames`, and the bytes are there. When this returns, no CPU finds what it has translated from
+    /// them before, and none is still running it. The CPUs stop for that once, if there was any code at all.
+    ///
+    /// Whoever calls it holds no [`Changing`], and nothing that a CPU's thread may want: this waits for the CPUs.
+    pub fn host_wrote(&self, frames: core::ops::Range<u64>, everyone: &Everyone) {
+        let stop = || everyone.go(everyone.stop_from_outside());
+        let early = wrong!(CpusGoBeforeTheVersion);
+        if early {
+            stop();
+        }
+        let mut any = false;
+        for it in self.frames().range_mut(frames).map(|(_, it)| it) {
+            // While somebody makes it into code, others may have translated what was there.
+            if it.state != State::Data {
+                it.version = next(it.version);
+                any = true;
+            }
+        }
+        if any {
+            self.count();
+            if !early {
+                stop();
+            }
+        }
+    }
+
     /// These frames aren't the guest's any more, or belong to somebody else.
     ///
     /// The table has let go of them already, but a CPU may have found one just before, and open it only after this. That
@@ -207,7 +239,7 @@ impl Code {
             self.count();
         }
     }
-    fn count(&self) {
+    pub(crate) fn count(&self) {
         let up = |n: u64| {
             Some(if n == 0 {
                 0
@@ -222,98 +254,4 @@ impl Code {
 
 fn next(version: u64) -> u64 {
     version.checked_add(1).expect("nobody stores 2^64 times")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame(raw: u64) -> AuthenticatedGpa {
-        AuthenticatedGpa::from_authenticated_raw(raw)
-    }
-
-    /// The first one makes a page into code. The second finds that it isn't finished, and has to wait as well.
-    #[test]
-    fn whoever_finds_a_page_half_way_waits_too() {
-        let code = Code::new(1);
-        let page = frame(0x5000);
-        assert!(!code.is_code(page));
-        assert_eq!(code.open(page), Open::Becoming(1));
-        assert_eq!(
-            code.open(page),
-            Open::HalfWay(1),
-            "only the first one waits"
-        );
-        assert!(code.is_code(page), "a store has to come here from now on");
-        assert!(!code.is_still(page, 1), "nobody may run it yet");
-        code.became(page, 1);
-        assert_eq!(code.open(page), Open::Code(1));
-        assert!(code.is_still(page, 1));
-    }
-
-    #[test]
-    fn an_old_translation_is_gone_before_the_store() {
-        let (code, everyone) = (Code::new(1), Everyone::default());
-        let (page, other) = (frame(0x5000), frame(0x6000));
-        for page in [page, other] {
-            assert_eq!(code.open(page), Open::Becoming(1));
-            code.became(page, 1);
-        }
-        let epoch = code.epoch();
-        let changing = code.change([Some(page), None]);
-        assert!(!code.is_still(page, 1) && code.is_still(other, 1));
-        assert_eq!(code.epoch(), epoch + 1);
-        assert_eq!(code.open(page), Open::Changing);
-        code.changed(changing, &everyone);
-        assert_eq!(code.open(page), Open::Code(2));
-        assert!(code.is_still(page, 2));
-    }
-
-    /// Two store to one page at once, and it is code again only when both have done it.
-    #[test]
-    fn a_page_waits_for_every_store() {
-        let (code, everyone) = (Code::new(1), Everyone::default());
-        let page = frame(0x5000);
-        assert_eq!(code.open(page), Open::Becoming(1));
-        let (one, two) = (
-            code.change([Some(page), None]),
-            code.change([None, Some(page)]),
-        );
-        code.changed(one, &everyone);
-        assert!(code.is_changing(page));
-        code.changed(two, &everyone);
-        // The stores went on while somebody waited to make it into code. That doesn't have to begin again.
-        assert_eq!(code.open(page), Open::HalfWay(1));
-        code.became(page, 1);
-        assert_eq!(code.open(page), Open::Code(3));
-    }
-
-    #[test]
-    fn a_page_that_is_gone_comes_back_as_another() {
-        let code = Code::new(1);
-        let page = frame(0x5000);
-        assert_eq!(code.open(page), Open::Becoming(1));
-        code.became(page, 1);
-        let epoch = code.epoch();
-        code.forget(0..0x5000);
-        assert_eq!(code.epoch(), epoch, "it wasn't among them");
-        code.forget(0x5000..0x6000);
-        assert!(!code.is_code(page) && !code.is_still(page, 1));
-        assert_eq!(code.epoch(), epoch + 1);
-        assert_eq!(code.open(page), Open::Becoming(2));
-        // Whoever began before it went has waited for the wrong thing.
-        code.became(page, 1);
-        assert_eq!(code.open(page), Open::HalfWay(2));
-    }
-
-    /// 0 means that nobody can rely on the count, so it must stay there.
-    #[test]
-    fn a_count_that_runs_out_matches_nothing() {
-        let code = Code::new(u64::MAX - 1);
-        let count = || {
-            code.count();
-            code.epoch()
-        };
-        assert_eq!([count(), count(), count()], [u64::MAX, 0, 0]);
-    }
 }

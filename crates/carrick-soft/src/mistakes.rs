@@ -74,10 +74,23 @@ carrick_wire::mistakes! {
     // Code that changes.
     /// A CPU that finds a page half way to code doesn't wait (bug 2).
     OnlyTheFirstWaits => [
-        "carrick-soft code::tests::whoever_finds_a_page_half_way_waits_too" says "only the first one waits",
+        "carrick-soft code_tests::whoever_finds_a_page_half_way_waits_too" says "only the first one waits",
         "carrick-soft-x86 second_run" says "it ran a page that somebody could still write"] only_on "x86_64";
     /// A store to a page of code can be seen while its old translation still runs (bug 3).
     StoreSeenFirst => ["carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones"] only_on "x86_64";
+    /// The host has written over code. It lets the CPUs go on, and only then says that the old translations are gone.
+    CpusGoBeforeTheVersion => [
+        "carrick-soft model::holds::the_host_writes_as_a_cpu_runs" says "Causality violation",
+        "carrick-soft model::holds::the_host_writes_as_a_page_becomes_code" says "Causality violation",
+        "carrick-soft model::holds::two_hosts_write_at_once" says "Causality violation",
+        "carrick-soft model::holds::the_host_writes_as_a_cpu_stops_the_others" says "Causality violation"] only_on "x86_64";
+    /// It says so and stops them, and only then writes its bytes. So a CPU translates the old ones once more. The
+    /// host's bytes are written in the model itself, so this one is planted there.
+    CpusStopBeforeTheBytes => [
+        "carrick-soft model::holds::the_host_writes_as_a_cpu_runs" says "Causality violation",
+        "carrick-soft model::holds::the_host_writes_as_a_page_becomes_code" says "Causality violation",
+        "carrick-soft model::holds::two_hosts_write_at_once" says "Causality violation",
+        "carrick-soft model::holds::the_host_writes_as_a_cpu_stops_the_others" says "Causality violation"] only_on "x86_64";
     /// The engine doesn't know that the page holds code.
     BlindCode => [
         "carrick-soft-x86 smc_flag" says "it ran the old code",
