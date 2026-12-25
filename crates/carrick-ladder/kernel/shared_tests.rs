@@ -66,7 +66,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     true
 }
 /// Only the first CPU does `test`, once in each round. So whatever is counted meanwhile is of its doing.
-fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
+pub fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
             test(cx)

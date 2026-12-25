@@ -12,8 +12,8 @@ use carrick_ladder::{
     toy::allow,
 };
 use carrick_mem::{
-    AccessError, Allowed, MapError, Mapped, Mark, NewMapping, Part, Ref, Space as AnySpace, Sys,
-    Transfer, UserRange,
+    AccessError, Allowed, Leaves, MapError, Mapped, Mark, NewMapping, Part, Ref, Space as AnySpace,
+    Sys, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy, bytes_of, index};
 use core::{
@@ -47,6 +47,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "bytes_that_nobody_may_change" => bytes_that_nobody_may_change(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
+        "a_moved_page_is_gone_everywhere" => a_moved_page_is_gone_everywhere(cx),
         "the_heap_grows_and_shrinks" => the_heap_grows_and_shrinks(cx),
         "a_heap_that_meets_a_mapping" => a_heap_that_meets_a_mapping(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
@@ -256,6 +257,8 @@ enum Away {
     /// It has only these rights left.
     Rights(Option<Rights>),
     Unmapped,
+    /// It's somewhere else, and comes back.
+    Moved,
 }
 /// The first CPU takes a right away and gives it back, in one mapping and then in the other. The other
 /// CPUs use the pages all the time. Whatever `protect` or `unmap` has said is so on every CPU.
@@ -275,6 +278,12 @@ fn change_rights(cx: &mut Cx, away: &[Away], reads: bool) {
     if cx.cpu.0 != 0 {
         return use_until_the_end(cx, &space, places, reads);
     }
+    let elsewhere = |here: VaRange| {
+        range(
+            va(here.start.get() + (1 << 21) + 5 * PAGE as u64),
+            here.pages.0,
+        )
+    };
     let mut step = 0;
     let mut next = || {
         step += 1;
@@ -297,6 +306,7 @@ fn change_rights(cx: &mut Cx, away: &[Away], reads: bool) {
         match to {
             Away::Rights(to) => protect(cx, &space, range, to),
             Away::Unmapped => unmap(cx, &space, range),
+            Away::Moved => relocate(cx, &space, range, elsewhere(range), Leaves::Nothing),
         }
         .expect("it's mapped");
         next();
@@ -306,6 +316,7 @@ fn change_rights(cx: &mut Cx, away: &[Away], reads: bool) {
         match to {
             Away::Rights(_) => protect(cx, &space, range, Some(WRITE)),
             Away::Unmapped => map(cx, &space, Some(range.start), range.pages.0, WRITE).map(drop),
+            Away::Moved => relocate(cx, &space, elsewhere(range), range, Leaves::Nothing),
         }
         .expect("it's mapped again");
         next();
@@ -1070,9 +1081,29 @@ pub fn unmap(cx: &mut Cx, space: &Space, range: VaRange) -> Result<(), MapError>
     let me = &cx.me;
     space.change(&mut cx.at, me, |all, at| all.unmap(at, me, range))
 }
+pub fn relocate(
+    cx: &mut Cx,
+    space: &Space,
+    from: VaRange,
+    to: VaRange,
+    leaves: Leaves,
+) -> Result<(), MapError> {
+    let me = &cx.me;
+    space.change(&mut cx.at, me, |all, at| {
+        all.relocate(at, me, from, to, leaves)
+    })
+}
+pub fn extend(cx: &mut Cx, space: &Space, behind: VaRange) -> Result<(), MapError> {
+    let me = &cx.me;
+    space.change(&mut cx.at, me, |all, at| all.extend(at, me, behind))
+}
 /// Once `unmap` returns, no CPU writes there any more. Then other pages come to the same place.
 pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
     change_rights(cx, &[Away::Unmapped], false)
+}
+/// The same once a move returns.
+pub fn a_moved_page_is_gone_everywhere(cx: &mut Cx) {
+    change_rights(cx, &[Away::Moved], false)
 }
 /// Three pages with a letter each, and the middle one goes. The last still has its own letter, and may get other rights.
 fn a_hole_in_the_middle(cx: &mut Cx) {

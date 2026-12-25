@@ -425,4 +425,42 @@ carrick_wire::mistakes! {
         "carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code",
         "carrick-ladder a_cut_mappings_code_is_published" says "a CPU doesn't run what is in page 1"]
         only_on "aarch64";
+    /// A mapping goes to another place, a block at a time, and a thread that touches a page meanwhile doesn't wait for it.
+    ATouchMeetsAMove => [
+        "carrick-ladder rows::a_touch_beside_a_move" says "it met a move",
+        "carrick-ladder moves::a_touch_at_any_look_of_a_move" says "it met a move"];
+    /// It keeps the list from its first page to its last, so a touch of any other page waits for all of that.
+    AMoveKeepsTheList => ["carrick-ladder rows::a_touch_beside_a_move"
+        says "steps that a touch has to wait for"];
+    /// A mapping has moved, and a CPU still writes at the old place.
+    AMoveForgetsTheFlush => ["carrick-ladder rows::a_moved_page_is_gone_everywhere"
+        says "a right was still there"];
+    /// The last page of a step stays where it was.
+    AMoveLosesTheLastPage => [
+        "carrick-ladder rows::a_child_keeps_what_its_parent_moves" says "what a move has left",
+        "carrick-ladder moves::random_moves_keep_every_byte" says "after step"];
+    /// No page has an entry at its new place, so the program takes a fault for each.
+    AMoveDropsTheEntries => ["carrick-ladder rows::a_move_costs_exactly_this"
+        says "what move 0 costs"];
+    /// Whole blocks could go as they are, and each of their pages goes by itself.
+    AnEvenMoveGoesPageByPage => ["carrick-ladder rows::a_move_costs_exactly_this"
+        says "what move 0 costs"];
+    /// The first pages go to their new place, and then there is no memory for the rest.
+    AMoveBeginsTooEarly => ["carrick-ladder moves::a_move_without_memory" says "of a move is another one"];
+    /// Whoever moves a mapping is killed in the middle of it, and stops there. Its parent may have the same memory.
+    AKillHalvesAMove => ["carrick-ladder moves::a_kill_leaves_no_half_moved_mapping"
+        says "PAGE: a page table goes, and something is in it"];
+    /// It's killed before the first page has moved, and moves them all the same.
+    AMoveIsDeaf => ["carrick-ladder moves::a_kill_leaves_no_half_moved_mapping"
+        says "no kill came in time"];
+    /// The first block that a mapping leaves is the last that it comes to, and goes when it's empty in between.
+    ABlockGoesBeforeItsPagesCome => ["carrick-ladder rows::a_move_to_the_next_pages"
+        says "PAGE: nobody has touched this block"];
+    /// The old mapping has gone, and nobody knows yet that the new one is in the same block.
+    ABlockGoesWithTheOldMapping => ["carrick-ladder rows::a_move_to_the_next_pages"
+        says "PAGE: a page table goes, and something is in it"];
+    /// There was no memory to take an old page out of a list that a child has too. A mapping that comes there, or gets longer up
+    /// to there, shows it again.
+    AMoveMeetsWhatWasThere => ["carrick-ladder moves::nothing_old_is_seen_again" says "after a move"];
+    AGrownPartIsOld => ["carrick-ladder moves::nothing_old_is_seen_again" says "in a mapping that got longer"];
 }

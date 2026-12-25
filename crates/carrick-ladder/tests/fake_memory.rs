@@ -4,6 +4,10 @@
 mod cx;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "../kernel/move_tests.rs"]
+mod move_tests;
+#[path = "fake_memory/moves.rs"]
+mod moves;
 #[path = "../kernel/shared_tests.rs"]
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
@@ -94,7 +98,12 @@ mod rows {
 
     const RAM: u64 = 64 << 20;
     fn row(cx: &mut Cx, name: &str) {
-        let rows = [memory_tests::row, space_tests::row, shared_tests::row];
+        let rows = [
+            memory_tests::row,
+            space_tests::row,
+            shared_tests::row,
+            move_tests::row,
+        ];
         let known = rows.iter().any(|row| row(cx, name));
         assert!(known, "{name} isn't in these files");
         memory_tests::check(cx)
@@ -130,6 +139,12 @@ mod rows {
         bytes_that_nobody_may_change: 100;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
+        a_moved_page_is_gone_everywhere: 1_000;
+        a_move_costs_exactly_this: 5;
+        a_child_keeps_what_its_parent_moves: 5;
+        a_move_to_the_next_pages: 5;
+        a_longer_mapping_is_one: 5;
+        a_touch_beside_a_move: 100;
         the_heap_grows_and_shrinks: 40;
         a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;

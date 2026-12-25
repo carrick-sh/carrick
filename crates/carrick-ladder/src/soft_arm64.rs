@@ -18,7 +18,7 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 15] = [
+pub const RUN: [TestFile; 16] = [
     ladder("linux"),
     ladder("embedder"),
     ladder("exec"),
@@ -31,6 +31,7 @@ pub const RUN: [TestFile; 15] = [
     ladder("line"),
     ladder("load"),
     ladder("memory"),
+    ladder("moves"),
     ladder("stumble"),
     TestFile {
         package: "carrick",
