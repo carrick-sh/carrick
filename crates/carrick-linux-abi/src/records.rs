@@ -781,12 +781,15 @@ record! {
 }
 impl EntryHead {
     const LEN: usize = 8 + 8 + 2 + 1;
-    /// How long the whole entry is, for a name of so many bytes.
+    /// How long the whole entry is, for a name of so many bytes. The greatest number stands for all that is longer.
     ///
     /// Bare: two counts of bytes.
     pub const fn whole(name: usize) -> usize {
         let least = Self::LEN.saturating_add(name).saturating_add(1);
-        least.next_multiple_of(8)
+        match least.checked_next_multiple_of(8) {
+            Some(whole) => whole,
+            None => usize::MAX,
+        }
     }
     /// `None` if the name is longer than any. `next` is where a list goes on behind this name.
     ///
