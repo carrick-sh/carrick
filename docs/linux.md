@@ -122,7 +122,7 @@ These work:
 | `madvise` | both | `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13 |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
-| `prctl` | both | `PR_SET_NAME` and `PR_GET_NAME`: what the thread is called, at most 15 bytes. A new program has the last part of the path that somebody has run, and a script has its own, not its interpreter's. A child has its parent's. `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
+| `prctl` | both | `PR_SET_NAME` and `PR_GET_NAME`: what the thread is called, at most 15 bytes. A new program has the last part of the path that somebody has run, and a script has its own, not its interpreter's. A child has its parent's. `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: once a process has said that no program gives it more rights, it can't take that back, and its children and all later programs have it too. It changes nothing yet, because no program gets rights from its file here. Every other operation is EINVAL and is counted, also those that Linux knows |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
 | `rt_sigprocmask` | both | All of it |
 | `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
@@ -136,6 +136,13 @@ These work:
 | `prlimit64` | both | It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. Nobody can make a file yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
+| `getuid` | both | All of it: 0, because every program is root. See "Different for now" |
+| `geteuid` | both | The same |
+| `getgid` | both | The same |
+| `getegid` | both | The same |
+| `setuid` | both | Only to 0, and that changes nothing. ENOSYS for any other user. The number 2^32 - 1 is no user, and EINVAL |
+| `setgid` | both | The same for the group |
+| `sched_getaffinity` | both | All of it. Every thread may use each CPU that the machine has, and that is at most 64. So the answer is always 8 bytes |
 | `execve` | both | It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. |
 | `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
@@ -157,7 +164,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `getegid`, `geteuid`, `getgid`, `getuid`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `sysinfo`
+- On both CPUs: `clock_getres`, `clock_gettime`, `rseq`, `sysinfo`
 
 ## Container images
 
@@ -229,7 +236,7 @@ What else is refused, with an error that names the layer:
 You can start a program without some of Linux. It then sees a Linux that was built
 without that part: its calls answer ENOSYS, and nothing can switch it on again. Without
 `file-locks`, the lock commands of `fcntl` answer EINVAL, as Linux does for any command
-that it doesn't know. Everything is on unless you say otherwise:
+that it doesn't know. Everything but `rseq` is on unless you say otherwise:
 
 ```rust
 let program = Program {
@@ -375,6 +382,8 @@ Nobody has chosen these for good. Don't rely on them.
 | **`mremap` over several mappings** | With `MREMAP_FIXED` and the same length it answers EFAULT, as Linux 6.12 does. Linux 7.0 moves them all |
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How much CPU time a process may use** | A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up |
+| **Every program is root, and stays root** | `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user |
+| **`rseq`** | A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part. The same goes for an interpreter that can't go anywhere else, and lies on the program |
 | **Where an interpreter goes** | One that can go anywhere is put close below the stack, at an address that all of its parts are content with. Linux doesn't always keep an alignment above 4 KiB. And if the lowest address in its file isn't 0, Linux 6.12 leaves it there |

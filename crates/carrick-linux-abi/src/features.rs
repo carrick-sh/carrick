@@ -294,8 +294,9 @@ impl Feature {
 /// ```compile_fail,E0423
 /// let _ = carrick_linux_abi::Features(0);
 /// ```
-/// The default is everything.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The default is everything but [`Feature::Rseq`]. Nobody has written that yet, and a C library asks for it at each start. So a program
+/// finds a Linux that was built without it, which is nothing new to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features(
     /// Those that are off.
     u64,
@@ -316,11 +317,23 @@ impl fmt::Display for MissingNeed {
 }
 impl Error for MissingNeed {}
 
+impl Default for Features {
+    fn default() -> Features {
+        if wrong!(RseqIsOnAtFirst) {
+            return Features::EVERYTHING;
+        }
+        Features(Feature::Rseq.bit())
+    }
+}
 impl Features {
-    /// Everything but these. What only they need stays on. But if something that is still on needs one of them, that is an
+    /// What nobody has written yet is on too. If a program asks for that, carrick counts it as missing.
+    pub const EVERYTHING: Features = Features(0);
+
+    /// The default, but these are off too. What only they need stays on. But if something that is still on needs one of them, that is an
     /// error, so nothing goes off that nobody has named.
     pub fn without(off: impl IntoIterator<Item = Feature>) -> Result<Features, MissingNeed> {
-        let off = off.into_iter().fold(0, |all, one| all | one.bit());
+        let Features(first) = Features::default();
+        let off = off.into_iter().fold(first, |all, one| all | one.bit());
         Features(off).whole()
     }
     /// Whether it is on. That doesn't say that carrick has any of it yet: `docs/linux.md` does.

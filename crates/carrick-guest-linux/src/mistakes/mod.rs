@@ -13,6 +13,7 @@ mod futex;
 mod launch;
 mod linux;
 mod load;
+mod machine;
 mod memory;
 mod open;
 mod paths;
@@ -22,6 +23,7 @@ mod read;
 mod regs;
 mod signal;
 mod start;
+mod users;
 mod write;
 carrick_wire::mistakes_of!(
     about,
@@ -38,6 +40,7 @@ carrick_wire::mistakes_of!(
     launch,
     linux,
     load,
+    machine,
     memory,
     open,
     paths,
@@ -47,5 +50,6 @@ carrick_wire::mistakes_of!(
     regs,
     signal,
     start,
+    users,
     write
 );

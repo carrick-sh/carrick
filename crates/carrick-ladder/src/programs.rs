@@ -73,6 +73,13 @@ pub const WRITTEN: &[Call] = &[
     Call::Ioctl,
     Call::Fadvise64,
     Call::Uname,
+    Call::Getuid,
+    Call::Geteuid,
+    Call::Getgid,
+    Call::Getegid,
+    Call::Setuid,
+    Call::Setgid,
+    Call::SchedGetaffinity,
     Call::Execve,
     Call::Clone,
     Call::Fork,
@@ -353,12 +360,15 @@ pub const MANUALS: &[Spec] = &[
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
+    linux("no_new_privs"),
     linux("openat"),
     linux("prlimit64"),
     linux("robust_list"),
     linux("rt_sigaction"),
     linux("rt_sigprocmask"),
+    linux("sched_getaffinity"),
     linux("sigaltstack"),
+    linux("users"),
     linux("wait4"),
 ];
 
@@ -940,6 +950,10 @@ const SLICE_2: &[Case] = &[
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case {
+        brings: &["no_new_privs"],
+        ..Case::plain("no_new_privs")
+    },
     Case::plain("openat"),
     Case::plain("prlimit64"),
     Case {
@@ -965,7 +979,9 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("rt_sigaction"),
     Case::plain("rt_sigprocmask"),
+    Case::plain("sched_getaffinity"),
     Case::plain("sigaltstack"),
+    Case::plain("users"),
     Case::plain("wait4"),
     Case {
         name: "wait4-after-exec",
