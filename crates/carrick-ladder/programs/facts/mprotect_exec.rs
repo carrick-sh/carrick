@@ -5,7 +5,9 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(5)),
-            otherwise_on_arm64: Some("it says where an instruction is, and those of the two CPUs aren't equally long"),
+            otherwise_on_arm64: Some(
+                "it says where an instruction is, and those of the two CPUs aren't equally long",
+            ),
             ..Facts::of(Case::plain("mprotect_exec"))
         },
         Facts {

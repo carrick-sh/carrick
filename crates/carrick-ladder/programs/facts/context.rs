@@ -5,6 +5,9 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(5)),
+            otherwise_on_arm64: Some(
+                "a handler on the stack for handlers puts another one into its context: on arm64 that holds, and on x86-64 the old one stays",
+            ),
             ..Facts::of(Case::plain("context"))
         },
         Facts {
