@@ -575,6 +575,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Nobody has written these.
         Call::Umask
         | Call::ArchPrctl
+        | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq

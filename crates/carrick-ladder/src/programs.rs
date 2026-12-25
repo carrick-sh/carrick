@@ -37,6 +37,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Mprotect,
     Call::Getrandom,
     Call::ArchPrctl,
+    Call::Prctl,
     Call::RtSigaction,
     Call::RtSigprocmask,
     Call::RtSigpending,
@@ -320,6 +321,7 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
     linux("kill"),
@@ -699,6 +701,10 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case {
+        brings: &["dumpable"],
+        ..Case::plain("dumpable")
+    },
     Case::plain("getppid"),
     Case::plain("getrandom"),
     Case::plain("kill"),
@@ -832,13 +838,6 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     list.iter().any(its)
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
-    // They ask `prctl` that no core file be written, and go on without an answer. That call comes next, still in slice 2. Until
-    // then `tests/children.rs` compares them with Linux.
-    ("signals", Lacks::Everywhere),
-    // In a child they say that they have to be process 1, and end.
-    ("packs", Lacks::As(Form::First)),
-    ("strikes", Lacks::As(Form::First)),
-    ("targets", Lacks::As(Form::First)),
     ("waits", Lacks::Everywhere),
     ("clones", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),

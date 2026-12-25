@@ -144,11 +144,11 @@ impl<S: Sys> LinuxThread<S> {
             // Nor does the folder that it's in: execve(2).
             paths: _,
             memory: _,
-            // Its limits stay: getrlimit(2).
-            start: _,
+            start,
         } = &**process;
         files.open.close_for_exec(at);
         member.signals.begin_again(at);
+        start.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)
     }
