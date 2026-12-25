@@ -1,0 +1,40 @@
+{
+  "program": "context",
+  "arch": "x86_64",
+  "program_sha256": "e6c0d2f7f93cfae34b859eed98a9ae7704fa742e9c2cc7d85dd3dac23d07afcb",
+  "args": [
+    "rights"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2258,
+  "stdout_sha256": "59c63a7c7215b53efa64c9772c7b01bd5fb5ae46f4c6998aa8f4e14cc9858fb3",
+  "stdout": "the flags, and CF and SF are set\n  in the context 643\n  after that 643\na handler sets one, and it's there after that\n  bit 0\n    1\n  bit 1\n    1\n  bit 2\n    1\n  bit 3\n    0\n  bit 4\n    1\n  bit 5\n    0\n  bit 6\n    1\n  bit 7\n    1\n  bit 9\n    1\n  bit 10\n    1\n  bit 11\n    1\n  bit 12\n    0\n  bit 13\n    0\n  bit 14\n    0\n  bit 15\n    0\n  bit 16\n    0\n  bit 17\n    0\n  bit 18\n    1\n  bit 19\n    0\n  bit 20\n    0\n  bit 21\n    0\n  one of the others 0\na handler clears one, and it's there after that\n  the one for interrupts 1\n  the one that is always there 1\na handler sets the trap flag, and the next one clears it\n  signal 5\n    code 2\n    the flag is in the context 1\n  it goes on\nthe segments\n  flags of the context 6\n  CS 51\n  GS 0\n  FS 0\n  SS 43\na handler sets CS 0\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets CS 8\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets CS 16\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets CS 24\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets SS 0\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets SS 8\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets SS 16\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler sets SS 24\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\na handler puts the program counter where the CPU has no address\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\nthe stack pointer\n    signal 7\n      code 128\n      address 0\n    it ends with 1280\nfloating point. A handler changes each register in the context\n  halves of registers with another value 0\n  after that, halves that have something else 0\na handler says that there are none\n  after that, halves that aren't 0 0\nthey are nowhere\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\nthey are in the kernel\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\ntheir address is one too high\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\nMXCSR has bits that there aren't\n    signal 11\n      code 128\n      address 0\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ae2777384d96442823945ad0c298385c5b8ce10f060e28b1c725bb5789a96c0d",
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      39,
+      56,
+      61,
+      131,
+      157,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}

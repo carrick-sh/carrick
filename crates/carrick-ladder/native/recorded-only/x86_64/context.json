@@ -1,0 +1,38 @@
+{
+  "program": "context",
+  "arch": "x86_64",
+  "program_sha256": "e6c0d2f7f93cfae34b859eed98a9ae7704fa742e9c2cc7d85dd3dac23d07afcb",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2290,
+  "stdout_sha256": "fd18022c41bf31ef49b371ce3dadfe005e5134768abf738c5449d93057ba9de8",
+  "stdout": "a fault. Each register has another value\n  the handler hears signal 4\n    the program counter is there 1\n    registers with another value 0\n  the handler has changed all of them, and gone on behind the fault\n    registers that have something else 0\nthe same with floating point\n  the program counter is there 1\n  the handler has used them for itself\n    halves of registers that have something else 0\nSIGUSR2 is blocked. SIGUSR1's handler blocks SIGCHLD too\n it leaves the set as it is\n  the set in the context 1\n      12\n    blocked 3\n      10\n      12\n      17\n  another context after this 0\n  after that, blocked 1\n      12\n it puts others there, and SIGKILL and SIGSTOP\n  the set in the context 1\n      12\n    blocked 3\n      10\n      12\n      17\n  another context after this 0\n  after that, blocked 2\n      17\n      18\n it puts none there, and SIGUSR2 has come\n  the set in the context 1\n      12\n    blocked 3\n      10\n      12\n      17\n  another context after this 0\n  a handler for the signal 12\n    the set in the context 0\n  after that, blocked 0\nthe stack for handlers\n none is set. A handler puts one there\n  in the context\n    it is the first one 1\n    the other one 0\n    flags 2\n    size 0\n  after that\n    it is the first one 0\n    the other one 1\n    flags 0\n    size 65536\n one is set. A handler puts another one there\n  in the context\n    it is the first one 1\n    the other one 0\n    flags 0\n    size 65536\n  after that\n    it is the first one 0\n    the other one 1\n    flags 0\n    size 65536\n the same, and the handler is on the first one\n  in the context\n    it is the first one 1\n    the other one 0\n    flags 0\n    size 65536\n  after that\n    it is the first one 1\n    the other one 0\n    flags 0\n    size 65536\n a handler puts one there that is too small\n  in the context\n    it is the first one 1\n    the other one 0\n    flags 0\n    size 65536\n  after that\n    it is the first one 1\n    the other one 0\n    flags 0\n    size 65536\na handler makes the program go on somewhere else, on another stack\n  it is there, and has the number 1234\n    on the other stack 1\na handler puts the program counter where nothing is\n    signal 11\n      code 1\n      address 8\n    it ends with 1280\nin the kernel\n    signal 11\n      code 1\n      address -1048576\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a8c3d7042b254fa90f20dded23ec43b5368cb5770ea939e44c43f226b11f520b",
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      131,
+      157,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}

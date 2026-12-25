@@ -1,0 +1,40 @@
+{
+  "program": "clone3",
+  "arch": "x86_64",
+  "program_sha256": "55120f3d7cfbd786f55d2bdd3bd959a7b2b9cfcb0a9da4a901d7afc9ce7307a6",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2966,
+  "stdout_sha256": "c9d53ec2c28d523ab55d7f54d38856bfbabf545041a3fa75bb19d15b686a3318",
+  "stdout": "the length of the structure\n  0 -22\n    and nowhere -22\n  1 -22\n    and nowhere -22\n  63 -22\n    and nowhere -22\n  64, the first there was 1\n    and nowhere -14\n  65 1\n    and nowhere -14\n  80, the second 1\n    and nowhere -14\n  87 1\n    and nowhere -14\n  88 1\n    and nowhere -14\n  4096 1\n    and nowhere -14\n  4097 -7\n    and nowhere -7\n  2^64 - 1 -7\n    and nowhere -7\nthere is something behind it\n  behind the 4096 bytes 1\n  in the last of them -7\n  one gives one byte less 1\nwhat is behind the length doesn't count\n  a wrong number at 72, and the length is 64 1\n    80 -22\na structure that ends where a page ends\n  nobody may use the next one 1\n    and the length is 8 more -14\n  one may only read it 1\nin the kernel -14\nflags\n  none 1\n  1, which is where `clone` has a signal -22\n  SIGCHLD -22\n  CLONE_DETACHED -22\n  2^63 -22\n  CLONE_SIGHAND without CLONE_VM -22\n  CLONE_THREAD alone -22\n  CLONE_CLEAR_SIGHAND 1\n    and CLONE_SIGHAND, and CLONE_VM -22\nthe signal at the end\n  0 1\n  SIGURG 1\n  64, the last 1\n  65 -22\n  255 -22\n  256 -22\n  2^32 more than SIGCHLD -22\n  2^64 - 1 -22\n  SIGCHLD from a thread -22\n  SIGCHLD from a sibling -22\nthe stack\n  a length, and no stack -22\n  a stack without a length -22\n  in the kernel -22\n  its end is behind the last address -22\nnumbers of one's own choice: `set_tid`\n  a list, and no length -22\n  a length, and no list -22\n  1000 of them -22\nanother cgroup: CLONE_INTO_CGROUP\n  a descriptor that is closed -9\n    and the length is 80, so there is no room for it -22\n  one that is no cgroup -9\n    and the length is 80, so there is no room for it -22\n  -1 -22\n    and the length is 80, so there is no room for it -22\n  2^31 -22\n    and the length is 80, so there is no room for it -22\na wait for any child: none is left\n  -10\nall three numbers at once\n  the child sees its number for its parent 0\n    its own 1\n    the descriptor 0\n  its parent sees its own 1\n    the child's 0\n    the descriptor 1\nthere is no place for them\n  nowhere\n    CLONE_PARENT_SETTID 1\n    CLONE_CHILD_SETTID 1\n    CLONE_PIDFD -14\n  in the kernel\n    CLONE_PARENT_SETTID 1\n    CLONE_CHILD_SETTID 1\n    CLONE_PIDFD -14\nCLONE_VM\n  what the child has written 1\na thread\n  what it has written 2\n  a wait for it -10\na thread, and CLONE_SETTLS. A C library begins each one like this\n  its thread register is what one asks for 1\n    and this one's is still the old one 1\nCLONE_VM and CLONE_VFORK. A C library begins another program like this\n  what the child has written before its parent goes on 3\nCLONE_CLEAR_SIGHAND\n  with it\n    a signal with a handler has its default in the child 1\n      the flags are still there 0\n      the mask is still there 0\n    a signal that is ignored is ignored 1\n    its parent has its handler still 1\n  without\n    a signal with a handler has its default in the child 0\n      the flags are still there 1\n      the mask is still there 1\n    a signal that is ignored is ignored 1\n    its parent has its handler still 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "54eac6d1f9266596111251bb5bd7ed24ec12e87d020de5738e5e7cb466fd3c98",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      13,
+      14,
+      24,
+      32,
+      35,
+      39,
+      56,
+      61,
+      158,
+      435
+    ],
+    "unnoticed": []
+  }
+}

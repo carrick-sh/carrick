@@ -1,0 +1,46 @@
+{
+  "program": "getitimer",
+  "arch": "x86_64",
+  "program_sha256": "498eb823ef56a14212d3c1d94ad3c1e084b557357d723214ebd35188a7b7e5a9",
+  "args": [
+    "ends"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1060,
+  "stdout_sha256": "eeed3264f55edc977aa2ec7937ed4ecb71a1c1c6193dce65a941873ba0a00bb9",
+  "stdout": "ITIMER_REAL, 2 milliseconds, once\n  a long time after that, this is left 0\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  once more, and nobody asks before it comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n    so much time has passed 1\nand then every 2 milliseconds\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  every so many microseconds 2000\n  what is left of it 0\nITIMER_VIRTUAL, 2 milliseconds that this program works\n  comes 26\n    errno 0\n    code 128\n    the rest is 0 1\n  what is left 0\nITIMER_PROF\n  comes 27\n    errno 0\n    code 128\n    the rest is 0 1\n  what is left 0\nanother thread works, and this one sleeps\n  ITIMER_VIRTUAL 26\n    errno 0\n    code 128\n    the rest is 0 1\n  ITIMER_PROF 27\n    errno 0\n    code 128\n    the rest is 0 1\n100 seconds of work, and this program sleeps for 50 milliseconds\n  ITIMER_REAL 1\n  ITIMER_VIRTUAL 0\n  ITIMER_PROF 0\na child has no handler, and sleeps\n  it ends with 14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b3900faa8e86178dcd38301ca6deaf438deba5290ec8bb716de40b8decd4c6d5",
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      35,
+      36,
+      38,
+      56,
+      61,
+      127,
+      128,
+      202,
+      228
+    ],
+    "unnoticed": [],
+    "sometimes": [
+      0,
+      293
+    ]
+  }
+}
