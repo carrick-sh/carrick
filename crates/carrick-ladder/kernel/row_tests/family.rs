@@ -6,7 +6,7 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
 };
-use carrick_mem::NoFork;
+use carrick_mem::{Goes, NoFork};
 use carrick_sync::{FamilyL, Killed};
 use core::mem;
 
@@ -469,7 +469,7 @@ impl KinThread {
             calls,
         };
         let child = self.kin.roles(&mut cx.at, child)?;
-        cx.fork(child, |_| true, change)
+        cx.fork(child, |_| Goes::Too, change)
     }
     fn commit(
         &self,

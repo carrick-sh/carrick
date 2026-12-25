@@ -42,6 +42,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("one_list_has_both"),
     each_cpu("the_last_one_frees_it"),
     each_cpu("what_is_left_shows_the_same_pages"),
+    each_cpu("shared_memory_goes_elsewhere"),
     each_cpu("two_bring_one_page_at_once"),
     each_cpu("a_writer_of_shared_memory_goes_on"),
     each_cpu("a_read_brings_what_is_there"),
