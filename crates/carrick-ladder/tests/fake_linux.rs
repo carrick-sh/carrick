@@ -3698,8 +3698,9 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// Nobody has touched [`OWN`] yet: with that page there would be one more.
 const PLACES: u32 = 28;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
-/// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too.
-const HAS_ITS_OWN: u64 = 0b11 << 13 | 0b11 << 22;
+/// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
+/// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
+const HAS_ITS_OWN: u64 = 1 << 14 | 0b11 << 22;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
