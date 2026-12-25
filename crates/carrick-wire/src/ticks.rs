@@ -15,13 +15,18 @@ impl Ticks {
     /// What is rounded off is less than a nanosecond, however long that was. A tick is no whole number of nanoseconds, so
     /// whoever multiplies by a rounded one is further off with each day that the counter runs.
     pub fn since_zero(self, hz: NonZeroU64) -> Duration {
-        const SECOND: u64 = Duration::from_secs(1).as_nanos() as u64;
+        const SECOND: u64 = 1_000_000_000;
         if wrong!(ATickIsWholeNanoseconds) {
             return Duration::from_nanos(self.0.wrapping_mul(SECOND / hz));
         }
-        // Less than 2⁶⁴ times 2³⁰, so it fits. And it's less than a second, so the last number fits too.
+        // Less than 2⁶⁴ times 2³⁰, so it fits.
         let part = u128::from(self.0 % hz).saturating_mul(SECOND.into()) / NonZeroU128::from(hz);
-        Duration::new(self.0 / hz, part as u32)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "it's less than a second, which is 30 bits"
+        )]
+        let part = part as u32;
+        Duration::new(self.0 / hz, part)
     }
 }
 
