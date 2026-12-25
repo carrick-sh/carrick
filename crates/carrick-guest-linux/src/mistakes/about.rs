@@ -27,6 +27,16 @@ carrick_wire::mistakes! {
     ItsNumberIsAnother => ["carrick-ladder programs_from_the_manuals" says "robust_list-others: not as on Linux"];
     /// A process that may not leave a core file has a child that may.
     EveryChildMayLeaveACore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
+    /// A process lends its memory, and the child still speaks only for itself about core files.
+    ALentMemoryHasItsOwnWord => ["carrick-ladder programs_from_the_manuals" says "vforks: not as on Linux"];
+    /// A child with a copy of the memory speaks for its parent too.
+    ACopyHasItsParentsWord => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
+    /// A child leaves a memory that it had from its parent, and what is said of that changes too.
+    AnExecveSpeaksForTheOldMemory => ["carrick-ladder programs_from_the_manuals" says "vforks: not as on Linux"];
+    /// A child has ended in its parent's memory. What that says later still changes whether others may look at the dead one.
+    TheDeadFollowTheirMemory => ["carrick-ladder programs_from_the_manuals" says "vforks-others: not as on Linux"];
+    /// A child has ended, and its parent still hears where its robust list was.
+    TheDeadKeepTheirList => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
     /// It becomes another program, and that one may not either.
     ANewProgramLeavesNoCore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
     /// A program has said that it leaves no core file, and one is counted that nobody writes.

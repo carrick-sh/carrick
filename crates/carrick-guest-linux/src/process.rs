@@ -4,7 +4,7 @@
 //! order of its man page.
 use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
-    about::EVERYBODY,
+    about::{EVERYBODY, Memory},
     arguments,
     family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
@@ -166,15 +166,6 @@ where
     let last = Some(Signal::SIGCHLD);
     new_process(cx, me, regs, Memory::Lent, last, None)
 }
-/// What memory a child has.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Memory {
-    /// A copy of its parent's.
-    Copied,
-    /// Its parent's own. The parent sleeps until the child has become another program, or has ended: vfork(2). Only what kills the
-    /// parent ends that sleep. A signal that it would take itself waits until then.
-    Lent,
-}
 /// A copy of this one, with a `memory` of its own or the same. It goes on with `regs`, and the call answers 0 to it. It finds its own
 /// number where `number_goes` says.
 fn new_process<S: Sys>(
@@ -190,7 +181,7 @@ where
 {
     regs.answer(().into());
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end);
+    let child = member.expects(&mut cx.at, at_its_end, memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
     if number_goes.is_some() {
         child.begins_with_an_alert()

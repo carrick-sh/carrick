@@ -3,7 +3,10 @@
 //! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the loom model `families`
 //! in `carrick-kernel` can run this very file, by its path. Whatever this takes from its own crate comes through the first `use`,
 //! and the model has something there that goes by the same name.
-use super::{about::About, fewer_in_the_model, signal, tests_beside, wrong};
+use super::{
+    about::{About, Memory, OfTheMemory},
+    fewer_in_the_model, signal, tests_beside, wrong,
+};
 use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{
     Group, Pid, Sees, Session, Signal, SignalSet, Status, Tid, ToGroup, WaitOptions, Whom,
@@ -21,6 +24,7 @@ pub(crate) struct Families<S: Sys> {
     families: Pool<Family<S>>,
     members: Pool<Member<S>>,
     abouts: Pool<About<S>>,
+    memories: Pool<OfTheMemory<S>>,
 }
 impl<S: Sys> Families<S> {
     pub(crate) fn new() -> Self {
@@ -28,6 +32,7 @@ impl<S: Sys> Families<S> {
             families: Pool::new::<S>(),
             members: Pool::new::<S>(),
             abouts: Pool::new::<S>(),
+            memories: Pool::new::<S>(),
         }
     }
     /// A family of its own, for the first process of a container. Nobody finds that in there before it
@@ -43,7 +48,8 @@ impl<S: Sys> Families<S> {
         });
         let family = Ref::new(at, &self.families, Family { known })?;
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
-        let about = Ref::new(at, &self.abouts, About::first())?;
+        let memory = OfTheMemory::new(at, &self.memories)?;
+        let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
     fn member(
@@ -765,6 +771,10 @@ impl<S: Sys> Member<S> {
     pub(crate) fn pid(&self) -> Pid {
         self.pid
     }
+    /// For the next program of this process.
+    pub(crate) fn new_memory(&self, at: &mut At<'_, Top>) -> Result<Ref<OfTheMemory<S>>, NoMemory> {
+        OfTheMemory::new(at, &self.all.memories)
+    }
     /// `None` if that is outside the container, or has gone with it.
     pub(crate) fn parent<H: Level>(&self, at: &mut At<'_, H>) -> Option<Pid> {
         (self.family.known).with(at, |known, at| {
@@ -974,9 +984,10 @@ impl<S: Sys> Member<S> {
         &self,
         at: &mut At<'_, Top>,
         at_its_end: Option<Signal>,
+        memory: Memory,
     ) -> Result<Unborn<S>, NoChild> {
         let (signals, sent_to_many) = self.signals.copy(at)?.ok_or(NoChild::Signal)?;
-        let about = self.about.for_a_child(at);
+        let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
         let about = Ref::new(at, &self.all.abouts, about)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
