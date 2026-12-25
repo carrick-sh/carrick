@@ -600,7 +600,7 @@ fn storm() {
 }
 
 /// Each asks one call, or a family of them, what its manual page promises. Those that still lack something are on the list that
-/// `no_unwritten_case` in `tests/forms.rs` looks after, so here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
+/// `every_form_of_every_program` looks after, so here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {
@@ -611,7 +611,7 @@ fn programs_from_the_manuals() {
         for case in programs::slice_2(host()).filter(ours) {
             for cpus in [1, 2] {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
-                let (name, without) = (case.name, programs::does_without(case));
+                let (name, without) = (case.name, programs::does_without(case, host()));
                 assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
             }
         }
@@ -781,8 +781,16 @@ fn kernel_memory_comes_back() {
 }
 /// So many rounds of `costs`.
 const ROUNDS: u64 = 100;
-/// What a machine has done for twice [`ROUNDS`], less what one has done for so many. So what it does once isn't in here.
-struct Rounds([i64; Count::ALL]);
+/// What [`ROUNDS`] rounds cost.
+struct Rounds {
+    /// What a machine has done for twice as many, less what one has done for so many. So what it does once isn't in here.
+    more: [i64; Count::ALL],
+    /// All that the one with twice as many has done, from its boot to its end.
+    whole: Counts,
+}
+/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's own thread, which begins, hears
+/// `Launch`, and hears `Stop`, and once for the program, which begins. There are no other threads and no other commands.
+const TURNS_OF_A_LAUNCH: i64 = 4;
 impl Rounds {
     /// `copied` says how many pages and lists so many rounds have to copy, and at how many pages two writers may meet: see [`Work`].
     fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> ([u64; 2], u64)) -> Rounds {
@@ -802,39 +810,51 @@ impl Rounds {
             let (copied, both_write) = copied(rounds);
             without_who_was_first(&stop(machine), cpus, copied, both_write)
         });
-        Rounds(array::from_fn(|n| {
-            twice.kernel[n] as i64 - some.kernel[n] as i64
-        }))
+        Rounds {
+            more: array::from_fn(|n| twice.kernel[n] as i64 - some.kernel[n] as i64),
+            whole: twice,
+        }
     }
     /// Each round has cost this. If not, this says so for every number that isn't right.
     #[track_caller]
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
-        self.compare(name, want, "", |did, want| did == want)
-    }
-    /// That, or less. On two CPUs these depend on who is faster.
-    #[track_caller]
-    fn each_cost_at_most(&self, name: &str, want: &[(Count, i64)]) {
-        self.compare(name, want, "at most ", |did, most| did <= most)
-    }
-    #[track_caller]
-    fn compare(
-        &self,
-        name: &str,
-        want: &[(Count, i64)],
-        at_most: &str,
-        is_right: impl Fn(i64, i64) -> bool,
-    ) {
-        let rounds = ROUNDS as i64;
         let wrong = want.iter().filter_map(|&(what, want)| {
-            let did = self.0[what as usize];
-            let each = did as f64 / rounds as f64;
-            (!is_right(did, want * rounds))
-                .then(|| format!("\n{what:?}: {each} in each round, and not {at_most}{want}"))
+            let did = self.more[what as usize];
+            let each = did as f64 / ROUNDS as f64;
+            (did != want * ROUNDS as i64)
+                .then(|| format!("\n{what:?}: {each} in each round, and not {want}"))
         });
-        let wrong: String = wrong.collect();
+        Self::nothing_is(wrong.collect(), &format!("{ROUNDS} rounds of {name}"))
+    }
+    /// So many turns are enough for each round, and so many more for all that `costs` does only once. It's for more than one CPU,
+    /// where the number depends on who is faster.
+    ///
+    /// One machine has to keep to this, over its whole life. Two can't be compared here: if one needs the most for each round,
+    /// and the shorter one the least, they are further apart than the most for so many rounds, and neither did too much (#4950).
+    ///
+    /// **What this can't notice:** a fork takes at most 5 turns. It may take only 1, if its byte is there before the child looks, and the
+    /// child has ended before its parent waits. So up to 4 turns too many for each fork may look like somebody who was faster, and
+    /// only the fifth always shows. A byte there and back takes 6 at most, and none if each side always comes a little later than
+    /// the other. So there it's the seventh. Usually both take about 2. On one CPU the number is exact, and there a single turn too
+    /// many shows, for both.
+    #[track_caller]
+    fn cost_at_most(&self, name: &str, once: i64, most: i64) {
+        let rounds = 2 * ROUNDS as i64;
+        let most_of_all = rounds * most + TURNS_OF_A_LAUNCH + once;
+        let wrong = [Count::Switch, Count::Wake].into_iter().filter_map(|what| {
+            let did = self.whole.kernel[what as usize] as i64;
+            eprintln!("{rounds} rounds of {name}: {did} times {what:?}, and at most {most_of_all}");
+            (did > most_of_all).then(|| {
+                format!("\n{what:?}: {did} in the machine's whole life, and {most_of_all} are the most: {most} in each round")
+            })
+        });
+        Self::nothing_is(wrong.collect(), &format!("{rounds} rounds of {name}"))
+    }
+    #[track_caller]
+    fn nothing_is(wrong: String, rounds: &str) {
         assert!(
             wrong.is_empty(),
-            "{ROUNDS} rounds of {name} don't cost what is written down, here and in SLICE2.md, 2.10:{wrong}"
+            "{rounds} don't cost what is written down, here and in SLICE2.md, 2.10:{wrong}"
         )
     }
     /// Whether they are exact depends on how many CPUs there are.
@@ -844,13 +864,17 @@ impl Rounds {
     /// thread, while it calls the host (`Link::ring`), and a round never does. Whoever moves those answers to another thread makes
     /// these numbers depend on who is faster.
     #[track_caller]
-    fn on(&self, cpus: u32, name: &str, turns: &[(Count, i64)]) {
+    fn on(&self, cpus: u32, name: &str, turns: Turns) {
         self.each_cost(name, &NEVER);
         if cpus == 1 {
-            self.each_cost(name, &[(Count::Doorbell, 0)]);
-            self.each_cost(name, turns)
+            let alone = [
+                (Count::Doorbell, 0),
+                (Count::Switch, turns.alone),
+                (Count::Wake, 0),
+            ];
+            self.each_cost(name, &alone)
         } else {
-            self.each_cost_at_most(name, turns)
+            self.cost_at_most(name, turns.once, turns.most)
         }
     }
 }
@@ -871,6 +895,15 @@ const NEVER: [(Count, i64); 5] = [
 /// of the three happens depends on who is faster. On GitHub's machines 100 rounds there and back have taken 225 wakes, and
 /// elsewhere 200.
 const SLEEPS_FOR_A_BYTE: i64 = 3;
+/// How often a CPU is given to one of the processes.
+struct Turns {
+    /// In each round, if there is one CPU. Nobody has to wake it.
+    alone: i64,
+    /// At most in each round, if there are two. As many times at most is one of them woken for that.
+    most: i64,
+    /// At most outside of the rounds, beside those of every launch.
+    once: i64,
+}
 /// How many page tables are on the way to a page, below the first one.
 const TABLES: i64 = 3;
 
@@ -897,8 +930,9 @@ fn a_fork_costs_exactly_this() {
         let frames = space + lists + tables + byte + copies;
         // The parent's stack, and each page that it writes to: no entry of its own lets it write there any more.
         let parents = 1 + parent + after;
-        // The child has no entry at all: its code, its stack, and each page that it touches.
-        let childs = 1 + 1 + child + read;
+        // The child has no entry at all: its code, its stack, and each page that it writes to. The first one that it only reads
+        // brings all others of its memory that are there.
+        let childs = 1 + 1 + child + read.min(1);
         [
             // `clone`, the parent's `write` and `wait4`, the child's `read` and `exit_group`.
             (Count::Call, 5),
@@ -919,12 +953,10 @@ fn a_fork_costs_exactly_this() {
     };
     // On one CPU the parent sleeps until its child has ended, and the child finds its byte there already. On two, a CPU switches to
     // a thread that is new or has slept, and at most one is woken for that: for the child, for one byte, and for the child's end.
-    let turns = |cpus| match cpus {
-        1 => [(Count::Switch, 2), (Count::Wake, 0)],
-        _ => [
-            (Count::Switch, 2 + SLEEPS_FOR_A_BYTE),
-            (Count::Wake, 2 + SLEEPS_FOR_A_BYTE),
-        ],
+    const TURNS: Turns = Turns {
+        alone: 2,
+        most: 2 + SLEEPS_FOR_A_BYTE,
+        once: 0,
     };
     alone(move || {
         for cpus in [1, 2] {
@@ -943,7 +975,7 @@ fn a_fork_costs_exactly_this() {
                     ([rounds * (1 + parent + child), rounds * lists], rounds)
                 });
                 rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
-                rounds.on(cpus, &name, &turns(cpus))
+                rounds.on(cpus, &name, TURNS)
             }
         }
     })
@@ -967,12 +999,11 @@ fn a_pipe_costs_exactly_this() {
         (Count::StackBack, 0),
     ];
     // On one CPU whoever has sent the byte sleeps until it is back, and nobody has to wake the CPU.
-    let turns = |cpus| match cpus {
-        1 => [(Count::Switch, 2), (Count::Wake, 0)],
-        _ => [
-            (Count::Switch, 2 * SLEEPS_FOR_A_BYTE),
-            (Count::Wake, 2 * SLEEPS_FOR_A_BYTE),
-        ],
+    const TURNS: Turns = Turns {
+        alone: 2,
+        most: 2 * SLEEPS_FOR_A_BYTE,
+        // The child begins, reads once more after the last byte and sleeps until the pipe is closed, and its parent waits for its end.
+        once: 3,
     };
     alone(move || {
         for cpus in [1, 2] {
@@ -980,7 +1011,7 @@ fn a_pipe_costs_exactly_this() {
             let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 1], 1));
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, &turns(cpus))
+            rounds.on(cpus, &name, TURNS)
         }
     })
 }

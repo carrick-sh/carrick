@@ -210,7 +210,7 @@ fn native_linux_agrees_with_the_record() {
         use carrick_ladder::{
             native::Linux,
             part::Part,
-            programs::{Case, Form, TargetArch, slice_2},
+            programs::{TargetArch, asked_of_linux},
         };
 
         let part = Part::of_this_run();
@@ -219,13 +219,7 @@ fn native_linux_agrees_with_the_record() {
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("a container with our programs");
-        let first = |case: &Case| case.form == Form::First;
-        let mut cases: Vec<_> = recorded(arch).filter(first).collect();
-        if arch == TargetArch::X86_64 {
-            cases.push(Case::plain("limits"))
-        }
-        cases.extend(slice_2(arch).map(|case| case.as_a(Form::Execed)));
-        agrees(&linux, &part.of(cases))
+        agrees(&linux, &part.of(asked_of_linux(arch)))
     }
 }
 /// The same for each case of slice 2 in a child of process 1. Most say what they say in process 1, and for those there is only
