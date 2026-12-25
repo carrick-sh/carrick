@@ -533,7 +533,7 @@ impl RunQueue {
         } else if self.asleep != 0 {
             CpuId(self.asleep.trailing_zeros())
         } else {
-            return None;
+            return wrong!(WakesABusyCpu).then_some(best);
         };
         self.awake(cpu);
         Some(cpu)
