@@ -409,3 +409,74 @@ fn whoever_has_looked_looks_again() {
         })
     })
 }
+/// Somebody looks through one space, and has to wait for the next one's list. The first one's program ends meanwhile, and its memory comes
+/// back at once. If that program was refused a page, everybody in line for memory waits for it. And a fork in line has a list, maybe the
+/// one that is waited for here.
+#[test]
+fn a_look_has_one_space_at_a_time() {
+    /// 1 once the second space's list is held, 2 once somebody waits for it, and 3 when the first space has gone.
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    /// Of the first space.
+    const PAGES: u64 = 16;
+    fn comes_to(step: u32) {
+        while STEP.load(Acquire) < step {
+            thread::yield_now()
+        }
+    }
+    alone("unused::a_look_has_one_space_at_a_time", || {
+        on(3, SMALL, 0, |cx| {
+            // Its program has used all that came along. Whoever looks finds that out.
+            let first = (cx.cpu.0 == 0).then(|| begun(cx, PAGES).leave());
+            let first = space_tests::from_the_first(cx, first);
+            match cx.cpu.0 {
+                0 => {
+                    drop(first);
+                    let second = begun(cx, BEGUN);
+                    let others = all_frames(cx);
+                    cx.meet();
+                    let is_held = || {
+                        STEP.store(1, Release);
+                        comes_to(3)
+                    };
+                    let entry_is_out = Place::Counts(Count::Flush);
+                    OneEach::during(entry_is_out, is_held, || unmap(cx, &second, pages(0, 1)))
+                        .expect("it's mapped");
+                    cx.meet();
+                    drop((others, second));
+                    nothing_is_out(cx, "a look through two spaces")
+                }
+                1 => {
+                    drop(first);
+                    cx.drain();
+                    cx.meet();
+                    comes_to(1);
+                    let waits = || STEP.store(2, Release);
+                    let one = OneEach::during(Place::HasToWait, waits, || {
+                        memory().frames.take(&mut cx.at)
+                    });
+                    drop(one.expect("some came along in the second"));
+                    cx.drain();
+                    cx.meet()
+                }
+                _ => {
+                    cx.meet();
+                    comes_to(2);
+                    while !FakeCpu::sleeps(CpuId(1)) {
+                        thread::yield_now()
+                    }
+                    let [frames, ..] = left();
+                    drop(first);
+                    cx.drain();
+                    let [stay, ..] = left();
+                    assert!(
+                        stay + PAGES <= frames,
+                        "a space that somebody has looked through keeps {stay} of {frames} frames"
+                    );
+                    STEP.store(3, Release);
+                    cx.meet()
+                }
+            }
+            cx.meet()
+        })
+    })
+}

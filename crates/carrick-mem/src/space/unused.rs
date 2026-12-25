@@ -89,6 +89,11 @@ impl<S: Sys> Memory<S> {
             let Some(space) = S::memory().spaces.after(&mut at.lend(), last.as_ref()) else {
                 break Looked::AllAreUsed(seen);
             };
+            // It has one space at a time. The one before may be a refused program's, and then all in line for memory wait until it has
+            // gone. One of them may be a fork, which has the next one's list all the while.
+            if !wrong!(ALookKeepsTheSpaceBefore) {
+                drop(last.take())
+            }
             let went = space.gives_back_unused(at, me, &mut finds);
             if went.is_err() {
                 break Looked::IsKilled;

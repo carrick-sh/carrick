@@ -328,10 +328,11 @@ struct FreeFrames<S: Sys> {
 /// **Why such an end always comes.** From the refusal on, the thread takes no memory and waits for nobody. It lets go of its own
 /// space's locks. The roles of its program get a token that can neither sleep nor take a frame: `Exiting` and `LastOut` in the kernel
 /// lend nothing else. A test build stops if the thread asks for memory all the same, or goes back to its program. It goes to the front
-/// of the run queue, and whoever waits here has left a CPU for it. If nobody else has its space, only its process and a CPU can still
-/// have a count on it, and a CPU lets go before it sleeps or runs anybody else. If another program has it too, nobody waits for the
-/// space. So at most one program at a time is noted. If its memory isn't enough for the next one, that one is refused then, and is the
-/// next to be noted.
+/// of the run queue, and whoever waits here has left a CPU for it. If nobody else has its space, only its process, a CPU, and whoever
+/// looks for unused pages can still have a count on it. A CPU lets go before it sleeps or runs anybody else. Whoever looks has one space
+/// at a time, waits for nothing but that one's list, and lets go before it stands in line. If another program has the space too, nobody
+/// waits for it. So at most one program at a time is noted. If its memory isn't enough for the next one, that one is refused then, and
+/// is the next to be noted.
 ///
 /// This goes for a program with one thread. A second one could stand in line itself, behind the note of the first, and that would wait
 /// for its own program's end. Whoever brings threads (slice 4) has to change that (#4985).

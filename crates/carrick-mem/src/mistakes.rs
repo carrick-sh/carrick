@@ -338,6 +338,9 @@ carrick_wire::mistakes! {
         says "pages with others, and alone"];
     /// Somebody looks for such pages in one space, and the others keep theirs.
     OnlyTheFirstSpaceGivesBack => ["carrick-ladder unused::every_program_gives_them_back" says "pages that came back"];
+    /// Whoever looks for unused pages waits for a space's list, and still has the space before it. Everybody in line for memory may wait for
+    /// that one, and one of them may have the list.
+    ALookKeepsTheSpaceBefore => ["carrick-ladder unused::a_look_has_one_space_at_a_time" says "a space that somebody has looked through keeps"];
     /// A page that a child has too can't go yet, and nobody looks at it ever again.
     AHeldPageIsForgotten => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// The same goes for one that a child has got with its list.
