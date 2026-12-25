@@ -110,8 +110,11 @@ carrick_wire::mistakes! {
     /// A program of slice 2 isn't on our list, so nobody ever runs it.
     ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
     /// Whoever asks for a program in a child gets it as process 1, and most of them say the same there.
-    EverybodyIsProcess1 => ["carrick-ladder every_form_of_every_program::as_a_child"
-        says "grandchildren that process 1 inherited"];
+    EverybodyIsProcess1 => [
+        "carrick-ladder every_form_of_every_program::as_a_child" says "grandchildren that process 1 inherited",
+        "carrick-ladder every_form_of_every_program::after_an_exec" says "grandchildren that process 1 inherited"];
+    /// A program that another one should become is that one's child from its start. It says the same, without any `execve`.
+    NobodyBecomesAProgram => ["carrick-ladder run::tests::a_program_after_an_exec_is_another_ones_child" says "begins as itself"];
     /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
     AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
     /// A name on that list has no case. No test could ever take it off, so the slice would never close.
@@ -156,6 +159,16 @@ carrick_wire::mistakes! {
         says "`done` can stay"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
+    /// The part with its file leaves a test out, and no other part has it.
+    ALongTestIsLost => ["carrick-ladder every_long_test_runs_once" says "left out, and in no part"];
+    /// No part of a run in parts tries a mistake, and each part is green.
+    APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times, and not once"];
+    /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
+    AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
+    /// A file of tests says at its top that it's only for Linux, and nobody reads that. So a mistake may need one of them on a Mac.
+    AWholeFileIsEverywhere => ["carrick-ladder a_test_that_a_mac_lacks_is_named" says "nobody misses it"];
+    /// A test in a module is read as one beside it. So no list names it as we do, and whatever is wrong with it stays unseen.
+    AModuleHasNoName => ["carrick-ladder whoever_reads_finds_what_the_compiler_finds" says "the compiler has other tests"];
     /// A test's folder is still there when the test is over.
     AFolderStays => ["carrick-ladder folder::tests::nothing_is_left_of_a_folder" says "stays behind"];
     /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.
@@ -215,6 +228,26 @@ carrick_wire::mistakes! {
         says "assertion `left == right` failed"];
     /// Nobody names a program, one of the slice isn't timed yet, and the slice could close.
     NobodyMissesAProgram => ["carrick-ladder times::tests::only_all_of_them_close_a_slice"
+        says "assertion `left == right` failed"];
+    /// `against-docker` should time a fork with 64 MiB in use, and tells the program nothing of that. It does so on both sides, so
+    /// they agree.
+    NobodyAsksForTheMemory => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
+    /// The time without a round has one. So a fork is taken for a part of the memory's first touch.
+    TheFirstTouchForksToo => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
+    /// What the first touch took is still in what is said to be the rounds alone.
+    TheFirstTouchStaysIn => ["carrick-ladder times::tests::the_first_touch_is_said_by_itself"
+        says "assertion `left == right` failed"];
+    /// Docker's Linux has no huge pages for `forks`, so its forks take 20 times as long, and carrick is good beside them.
+    SmallPagesAreFastEnough => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
+        says "assertion `left == right` failed: WhoeverAsks"];
+    /// The setting is right, and too few huge pages were left. Nobody notices.
+    NobodyCountsTheHugePages => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
+        says "30 of 32"];
+    /// Nobody tells `rewrite` how much memory to take, so it counts as a small one, and runs without huge pages.
+    NobodyKnowsWhatItTakes => ["carrick-ladder times::tests::whoever_has_much_in_use_needs_huge_pages"
+        says "who needs huge pages"];
+    /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
+    TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];
     /// Carrick has all that a program asks for, and nobody hears that it should be timed now.
     AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
