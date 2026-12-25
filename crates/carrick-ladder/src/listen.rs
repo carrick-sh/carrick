@@ -24,6 +24,8 @@ use std::{
 
 /// Where the container has the socket. `programs/refuses.rs` knows it too.
 pub const IN_THE_CONTAINER: &str = "/listener";
+/// So long somebody waits for `refuses` to come. Docker makes the container in that time, which can take seconds on a busy machine.
+const COMES: Duration = Duration::from_secs(120);
 /// So long somebody listens to a program that comes to an end. `pingpong` takes longest: each of its 480,000 calls wakes the listener,
 /// and on one of GitHub's machines 40 s weren't enough. Docker's own limit for a run is a little longer, so the listener says what was
 /// wrong.
@@ -39,6 +41,8 @@ const CALLS: u32 = 1024;
 pub struct Ear {
     folder: Folder,
     socket: UnixListener,
+    /// So long it waits for somebody to come.
+    comes: Duration,
 }
 /// The numbers of the calls that somebody made, of those that Linux may have.
 #[derive(Debug)]
@@ -50,16 +54,17 @@ pub struct Heard {
     pub refused: bool,
 }
 
-/// Listens for so long to what `run` starts, which gets the path of the socket. Linux answers ENOSYS to the call `without`. `run` comes back once nobody of the container is there
-/// any more. The program finds `input` on its descriptor 0, or the null device. `end` has to end the container, as in [`Ear::listen`].
+/// `ear` listens for so long to what `run` starts, which gets the path of the socket. The time begins when the program does. Linux answers
+/// ENOSYS to the call `without`. `run` comes back once nobody of the container is there any more. The program finds `input` on its
+/// descriptor 0, or the null device. `end` has to end the container, as in [`Ear::listen`].
 pub fn while_it_runs<T>(
+    ear: Ear,
     most: Duration,
     without: Option<u32>,
     input: Option<OwnedFd>,
     end: impl Fn() + Send,
     run: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<(T, Heard)> {
-    let ear = Ear::new()?;
     let socket = ear.path();
     thread::scope(|scope| {
         let hears = scope.spawn(|| ear.listen(most, without, input, end));
@@ -83,13 +88,17 @@ impl Ear {
     pub fn new() -> io::Result<Ear> {
         let folder = Folder::new("ear")?;
         let socket = UnixListener::bind(folder.join("socket"))?;
-        Ok(Ear { folder, socket })
+        Ok(Ear {
+            folder,
+            socket,
+            comes: COMES,
+        })
     }
     pub fn path(&self) -> PathBuf {
         self.folder.join("socket")
     }
-    /// Listens until all processes of the container have ended. If that doesn't come, or something goes wrong, `end` has to end
-    /// them. Until it has, they wait, and none hears an answer.
+    /// Listens until all processes of the container have ended. If that takes longer than `most` from the moment when it came, or
+    /// something goes wrong, `end` has to end them. Until it has, they wait, and none hears an answer.
     pub fn listen(
         self,
         most: Duration,
@@ -97,9 +106,19 @@ impl Ear {
         input: Option<OwnedFd>,
         end: impl Fn(),
     ) -> io::Result<Heard> {
-        let until = Instant::now() + most;
-        let filter = self.filter(until).inspect_err(|_| end())?;
-        let heard = hear(&filter, until, without, input);
+        let begins = Instant::now();
+        let comes = if wrong!(DockersTimeCountsToo) {
+            most
+        } else {
+            self.comes
+        };
+        let filter = self.filter(begins + comes).inspect_err(|_| end())?;
+        let begins = if wrong!(DockersTimeCountsToo) {
+            begins
+        } else {
+            Instant::now()
+        };
+        let heard = hear(&filter, begins + most, without, input);
         if !matches!(&heard, Ok(heard) if !heard.late) {
             // Without it the program would hear ENOSYS.
             let still = Some(filter).filter(|_| !wrong!(TheListenerLetsGoFirst));
@@ -329,6 +348,14 @@ mod tests {
         heard.expect_err("this isn't a call");
         assert_eq!(ended, 1);
     }
+    /// It has no time at all, so only what comes before it could have used it up. That is how long Docker takes to make a container.
+    #[test]
+    fn a_programs_time_begins_when_it_comes() {
+        let (heard, ended) = listens(0, |_| true);
+        let heard = heard.expect("it had all the time it needed to come");
+        assert!(heard.late);
+        assert_eq!(ended, 1);
+    }
     #[test]
     fn a_program_that_has_ended_is_left_alone() {
         let (heard, ended) = listens(60_000, |_| false);
@@ -340,7 +367,9 @@ mod tests {
     #[test]
     fn a_container_that_never_comes_says_why() {
         let why = |run: fn() -> io::Result<()>| {
-            while_it_runs(Duration::from_secs(20), None, None, || {}, |_| run())
+            let mut ear = Ear::new().expect("a socket");
+            ear.comes = Duration::from_secs(20);
+            while_it_runs(ear, COMES, None, None, || {}, |_| run())
                 .expect_err("nobody has called")
                 .to_string()
         };
@@ -357,10 +386,11 @@ mod tests {
     /// The program never came, or something else ended first.
     #[test]
     fn without_a_filter_the_run_is_broken() {
-        let ear = Ear::new().expect("a socket");
+        let mut ear = Ear::new().expect("a socket");
+        ear.comes = Duration::from_millis(50);
         let ended = AtomicU32::new(0);
         let end = || _ = ended.fetch_add(1, Relaxed);
-        ear.listen(Duration::from_millis(50), None, None, end)
+        ear.listen(Duration::from_secs(60), None, None, end)
             .expect_err("nobody has called");
         let ear = Ear::new().expect("a socket");
         drop(UnixStream::connect(ear.path()).expect("somebody is there"));

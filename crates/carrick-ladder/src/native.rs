@@ -8,7 +8,7 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use crate::{
-    listen::{self, Heard},
+    listen::{self, Ear, Heard},
     refused,
 };
 use carrick_wire::wrong;
@@ -885,16 +885,17 @@ impl Linux {
         let end = || _ = docker(Command::new("docker").args(["kill", &name]));
         // `refuses` puts the null device where Docker would have the input, so it's whoever listens that brings it.
         let input = case.input.bytes().map(through_a_pipe).transpose()?;
-        let (run, heard) = listen::while_it_runs(most, without, input, end, |socket| {
-            let socket = format!(
-                "type=bind,source={},target={}",
-                socket.display(),
-                listen::IN_THE_CONTAINER
-            );
-            let more = ["--mount", &socket];
-            let first = [REFUSES.name, "calls"];
-            self.run_in(&name, &more, &first, case, None, RUN_TIMEOUT)
-        })?;
+        let (run, heard) =
+            listen::while_it_runs(Ear::new()?, most, without, input, end, |socket| {
+                let socket = format!(
+                    "type=bind,source={},target={}",
+                    socket.display(),
+                    listen::IN_THE_CONTAINER
+                );
+                let more = ["--mount", &socket];
+                let first = [REFUSES.name, "calls"];
+                self.run_in(&name, &more, &first, case, None, RUN_TIMEOUT)
+            })?;
         // When the time is over, it is `end` that kills it.
         let run = if heard.late {
             run
@@ -1195,6 +1196,9 @@ fn write_beside(mut to: impl Write + Send + 'static, input: Vec<u8>) {
     thread::spawn(move || _ = to.write_all(&input));
 }
 /// The end of a pipe that these bytes come out of, and then nothing more.
+///
+/// It belongs to whoever runs the tests. Docker's belongs to root, and so does carrick's (docs/linux.md). So a program that prints
+/// whose its input is would say something else as soon as somebody listens, and no record of it could be taken.
 #[cfg(target_os = "linux")]
 fn through_a_pipe(input: Vec<u8>) -> io::Result<OwnedFd> {
     let (from, to) = io::pipe()?;
