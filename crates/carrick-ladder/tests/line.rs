@@ -15,7 +15,7 @@ use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    run::watched,
+    run::{until, watched},
     toy::{AGAIN, TOY},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
@@ -725,9 +725,10 @@ fn a_kill_ends_the_grace() {
         let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100));
         // The kernel never sees this one, but the machine says when it takes no more.
         let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
-        while !matches!(other.run(too_long()), Err(Error::Stopped)) {
-            thread::yield_now()
-        }
+        until(&other, LIMIT.time() / 2, || {
+            matches!(other.run(too_long()), Err(Error::Stopped))
+        })
+        .expect("it takes no more");
         running.kill().expect("it can still be killed");
         let counts = stops.join().expect("no panic").expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);

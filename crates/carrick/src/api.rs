@@ -1031,6 +1031,15 @@ mod tests {
             Theirs::Nothing | Theirs::Pipe(..) => panic!("nobody keeps it"),
         }
     }
+    /// Until a CPU's thread is about to copy the program's output, and waits for us to let go of it.
+    fn somebody_copies(machine: &Machine, program: &Running) {
+        while Arc::strong_count(memory(program)) == 1 {
+            if let Some(why) = machine.over_by_now() {
+                panic!("the machine has stopped: {why}")
+            }
+            thread::yield_now();
+        }
+    }
     /// While a CPU's thread copies, the others and the embedder go on.
     #[test]
     fn a_long_copy_holds_up_nobody() {
@@ -1039,9 +1048,7 @@ mod tests {
             let program = machine.run(flood(1)).expect("it was launched");
             let copying = lock(&memory(&program).kept);
             let _next = machine.run(nothing()).expect("it was launched");
-            while Arc::strong_count(memory(&program)) == 1 {
-                thread::yield_now();
-            }
+            somebody_copies(&machine, &program);
             assert!(!machine.0.board.is_stopping());
             drop(copying);
         });
@@ -1057,9 +1064,7 @@ mod tests {
                 let program = machine.run(flood(200)).expect("it was launched");
                 let copying = lock(&memory(&program).kept);
                 let _next = machine.run(nothing()).expect("it was launched");
-                while Arc::strong_count(memory(&program)) == 1 {
-                    thread::yield_now();
-                }
+                somebody_copies(&machine, &program);
                 // A drop waits for the CPUs, and one of them waits for us.
                 let gone = thread::spawn(move || {
                     if breaks {
