@@ -224,7 +224,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 | `forks_like_glibc` | `clone` with glibc's flags: the child finds its number in its own memory, and the parent doesn't | 3.11 |
 | `starts` | starts one program from the image again and again. The timed row | 3.6, 3.13 |
 
-**Two lines for a shell** need handlers, and they are recorded now all the same: `waits_behind`, which is `seq 3 & wait`, and `traps`, which is `trap 'echo hi' INT; kill -INT $$`. They wait behind the switch of 3.13 until the thin version of handlers has landed.
+**Three lines for a shell** need handlers, and they are recorded now all the same: `waits_behind`, which is `seq 3 & wait`, `waits_for_it`, which is `false & wait $!; echo $?`, and `traps`, which is `trap 'echo hi' INT; kill -INT $$`. They wait behind the switch of 3.13 until the thin version of handlers has landed.
 
 **Each record has a part `refused`:** what the program says if one of its calls, each in turn, answers ENOSYS. #4735 wants that of every program of the ladder, from the day that it lands. For the pipelines from an image it's enough to do that once, for the whole line.
 
@@ -264,7 +264,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 - **`getcwd` decides whether dash's line is *clean*.** Without it the three lines are right, and dash complains on its error output. It asks because nobody has told it `PWD`.
 - **Debian's line does without all the others at once** *(asked on arm64)*, also without `uname`, `rseq`, `sched_getaffinity`, `sysinfo`, `fadvise64`, `set_robust_list`, `prlimit64` and `getrandom`. Alpine's does without each of them, but not without all: then `sh` dies of SIGSEGV on arm64. Nobody knows yet which two it is.
-- **`waits_behind` also needs `rt_sigaction` and `rt_sigsuspend`,** and `traps` needs `rt_sigaction`, `kill` and `getpid`, in both images.
+- **`waits_behind` and `waits_for_it` also need `rt_sigaction` and `rt_sigsuspend`,** and `traps` needs `rt_sigaction`, `kill` and `getpid`, in both images.
 
 *Tests:* those of slice 2's 2.0, for more programs. *Planted:* `ARecordFromTheWrongCpu`.
 
@@ -1184,6 +1184,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 - **The demonstration,** in the Debian and the Alpine image, on KVM and on a Mac, with two CPUs, 1,000 times, and on a busy machine. Each time the right three lines and status 0. It's `sh -c 'seq 1000 | sort -rn | head -3'`, with each image's own `sh`.
 - **The lines with one pipeline of row 25,** and row 8 without its threads (`DESIGN.md`, section 7, slice 3, "Must pass").
+- **What a shell session needs beside pipelines,** in Debian's image: `id`, `find`, `find -exec`, and one program after another. They are cases already: `debian-id`, `debian-find`, `debian-find_exec` and `debian-one_by_one`, and `alpine-one_by_one`. They need 3.11's clocks, users, `vfork` and glibc's `fork`, and `find -exec` also needs `fchdir`. In a trial with all of these branches each of them did what its record says *(tried on x86-64, #4941)*.
 - **Standard input:** `sort` from the image, with a megabyte from the embedder.
 - **Two containers on one image:** one is killed while the other runs. The other's output is the same, and the image's bytes too.
 - **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. 3.4 has it as a test of the memory alone. Here they are Linux programs.
@@ -1203,7 +1204,7 @@ pub const HANDLERS_RUN: bool = false;
 | The demonstration, and every other line of this slice | right, with status 0 | the same |
 | `UnknownCall` | 0 for every program | 0 for every program |
 | `HandlerMissed` | Any number for a program with a shell in it. In the pipeline it's 1 to 3 *(inferred)*, because several SIGCHLD that wait are merged into one. So the test has no number there. 0 for every other program of this slice | 0 for every program |
-| `waits_behind` and `traps` (3.0) | They have records and don't run. The list names the reason | They say what their records say |
+| `waits_behind`, `waits_for_it` and `traps` (3.0) | They have records and don't run. The list names the reason | They say what their records say |
 | `docs/linux.md`, what doesn't work | "A signal with a handler": in dash and busybox `command & wait` never ends (in bash it does), and `trap '…' INT` and `trap '…' TERM` do nothing | the row goes |
 
 - **Why it isn't wrong without them:** with `rt_sigaction` swallowed on real Linux, pipelines, `$(...)`, loops, `(exit 3)` and `trap … EXIT` came out right in dash and in bash, and pipelines and `$(...)` in Alpine's shell *(asked)*. SIGCHLD does nothing if nobody catches it.
@@ -1324,4 +1325,4 @@ It closes when
 - `DESIGN.md` has what this plan changes there,
 - and `docs/linux.md` says what an image can do, what differs from Docker (links of folders, times, order of names), and the limits: 16 GiB for all images of a machine, read-only, root, and no handlers if they aren't there yet.
 
-**What it leaves for the next ones:** slice 4 gets threads in dynamically linked programs, `rseq`, CPU time and the page with the clock. The thin version of handlers gets `waits_behind` and `traps`, with their records, if it lands after this slice. Slice 6 gets `Node`'s second kind, files for each container, and extended attributes. Slices 7 and 8 get the receiving half of a stream (the table at the end of 3.10). Slice 7 also gets users, and must add `/proc/self/root` and `/proc/self/fd` to `escape`. Slice 9 gets the places where a wait fits, tried since 3.12.
+**What it leaves for the next ones:** slice 4 gets threads in dynamically linked programs, `rseq`, CPU time and the page with the clock. The thin version of handlers gets `waits_behind`, `waits_for_it` and `traps`, with their records, if it lands after this slice. Slice 6 gets `Node`'s second kind, files for each container, and extended attributes. Slices 7 and 8 get the receiving half of a stream (the table at the end of 3.10). Slice 7 also gets users, and must add `/proc/self/root` and `/proc/self/fd` to `escape`. Slice 9 gets the places where a wait fits, tried since 3.12.

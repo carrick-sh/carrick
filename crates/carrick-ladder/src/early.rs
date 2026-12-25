@@ -498,6 +498,7 @@ const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
 const ONE_BY_ONE: &[&str; 2] = &["-c", "expr 6 \\* 7; expr 1 - 1 > /dev/null; echo $?"];
 /// These need a handler for a signal.
 const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
+const WAITS_FOR_IT: &[&str; 2] = &["-c", "false & wait $!; echo $?"];
 const TRAPS: &[&str; 2] = &["-c", "trap 'echo hi' INT; kill -INT $$"];
 /// Slice 5 brings handlers. Their thin version may land before it: then these have to pass with it, and whoever builds it moves them.
 /// `rt_sigaction` is here already and runs no handler, so to wait for the calls alone would be too short.
@@ -569,12 +570,14 @@ const SLICE_3_DEBIAN: Early = Early {
         shell("debian-one_by_one", ONE_BY_ONE),
         shell("debian-demonstration", DEMONSTRATION),
         shell("debian-waits_behind", WAITS_BEHIND),
+        shell("debian-waits_for_it", WAITS_FOR_IT),
         shell("debian-traps", TRAPS),
         part("debian-lists", "lists", &[]),
     ],
     not_ready: &[],
     later: &[
         with_a_handler("debian-waits_behind"),
+        with_a_handler("debian-waits_for_it"),
         with_a_handler("debian-traps"),
     ],
 };
@@ -587,12 +590,14 @@ const SLICE_3_ALPINE: Early = Early {
         shell("alpine-one_by_one", ONE_BY_ONE),
         shell("alpine-demonstration", DEMONSTRATION),
         shell("alpine-waits_behind", WAITS_BEHIND),
+        shell("alpine-waits_for_it", WAITS_FOR_IT),
         shell("alpine-traps", TRAPS),
         part("alpine-lists", "lists", &[]),
     ],
     not_ready: &[],
     later: &[
         with_a_handler("alpine-waits_behind"),
+        with_a_handler("alpine-waits_for_it"),
         with_a_handler("alpine-traps"),
     ],
 };
