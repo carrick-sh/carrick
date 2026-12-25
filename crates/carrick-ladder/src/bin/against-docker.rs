@@ -7,6 +7,9 @@
 //! cargo run --locked --release -p carrick-ladder --bin against-docker forks=90000   # with so many rounds
 //! ```
 //!
+//! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is said by
+//! itself. It is in the program's time too.
+//!
 //! It needs Docker, and nothing from the internet. Nothing else may run beside it.
 //!
 //! | It ends with | which means |
@@ -23,10 +26,12 @@ use carrick_ladder::{
     programs::{self, Rounds, Spec, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir},
     run::{launch, status},
     times::{
-        Alone, Answer, Asked, InDocker, OnCarrick, Right, Run, TURNS, by_turns, commit_of, judge,
+        Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, TURNS, by_turns, commit_of,
+        judge,
     },
 };
 use std::{
+    collections::BTreeSet,
     env,
     num::NonZeroU32,
     path::Path,
@@ -38,8 +43,6 @@ use std::{
 
 /// On each side.
 const CPUS: u32 = 2;
-/// Of carrick's machine.
-const MEMORY: u64 = 1 << 30;
 /// Whoever hasn't come back by then hangs. Far longer than any step takes.
 const LIMIT: Duration = Duration::from_secs(600);
 
@@ -104,6 +107,7 @@ fn times_them() -> Result<Answer, String> {
 a slow carrick GOOD, and the second a good one TOO SLOW. So note the load yourself, before and after."
         )
     }
+    println!("{}", huge_pages(two.known));
     println!(
         "Docker runs its containers as it does for everybody: {}.
 Where that has `seccomp`, and not `unconfined`, Linux looks at each of their calls first.",
@@ -117,18 +121,23 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
     let image = Image::new(two);
+    let time = |timed: &Timed| {
+        let right = image.right(timed);
+        println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
+        by_turns(
+            || image.run(timed, &right),
+            || on_carrick(&kernel, timed, &right, two),
+            |turn| println!("  {turn}"),
+        )
+    };
     let mut answers = Vec::new();
     for timed in asked.programs() {
-        let right = image.right(&timed);
-        println!("\n{}, {TURNS} times each, by turns:", said_as(&timed));
-        let turns = by_turns(
-            || image.run(&timed, &right),
-            || on_carrick(&kernel, &timed, &right, two),
-            |turn| println!("  {turn}"),
-        );
-        let judged = judge(&turns, timed.rounds);
+        let judged = judge(&time(&timed), timed.rounds);
         println!("{judged}");
-        answers.push(judged.answer)
+        answers.push(judged.answer);
+        if let Some(touch) = timed.first_touch() {
+            println!("{}", judged.first_touch(&time(&touch)))
+        }
     }
     for (name, why) in asked.missing() {
         println!("\n{name} isn't timed yet, because {why}. So no slice can close with this.");
@@ -147,8 +156,8 @@ fn timed(word: &str) -> Result<Timed, String> {
         Some((name, rounds)) => (name, Some(rounds)),
         None => (word, None),
     };
-    let Some(&timed) = TIMED.iter().find(|timed| timed.program == name) else {
-        let all: Vec<_> = TIMED.iter().map(|timed| timed.program).collect();
+    let Some(&timed) = TIMED.iter().find(|timed| timed.name == name) else {
+        let all: Vec<_> = TIMED.iter().map(|timed| timed.name).collect();
         return Err(format!("{name} isn't one of the timed programs: {all:?}"));
     };
     let Some(rounds) = rounds else {
@@ -186,14 +195,10 @@ fn two_cpus() -> Result<TwoCpus, String> {
 /// The same for people.
 fn said_as(timed: &Timed) -> String {
     match timed.rounds {
-        Some(Rounds(rounds)) => format!("{} with {rounds} rounds", timed.program),
-        None => timed.program.to_owned(),
+        Some(Rounds(0)) => format!("the first touch of the memory of {}, no round", timed.name),
+        Some(Rounds(rounds)) => format!("{} with {rounds} rounds", timed.name),
+        None => timed.name.to_owned(),
     }
-}
-/// Its arguments, in Docker and on carrick.
-fn args(timed: &Timed) -> Vec<String> {
-    let rounds = timed.rounds.map(|Rounds(rounds)| rounds.to_string());
-    rounds.into_iter().collect()
 }
 
 fn machine(kernel: &System) -> Builder {
@@ -215,7 +220,7 @@ fn on_carrick(kernel: &System, timed: &Timed, right: &Right, two: TwoCpus) -> On
             );
         }
         let look = || on_our_cpus.then(counted);
-        let args = args(timed);
+        let args = timed.args();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let launch = LaunchSpec {
             // As in Docker, where `times` reads a pipe.
@@ -275,13 +280,14 @@ struct Image {
 impl Image {
     fn new(cpus: TwoCpus) -> Image {
         let timed = TIMED.iter().map(|timed| programs::named(timed.program));
-        let programs = [&TIMES].into_iter().chain(timed);
+        // Each file once: `tar` makes the second one a link to itself.
+        let files: BTreeSet<_> = [&TIMES].into_iter().chain(timed).map(file).collect();
         let mut tar = Command::new("tar")
             // Or a Mac puts files of its own beside ours.
             .env("COPYFILE_DISABLE", "1")
             .current_dir(programs_dir())
             .arg("-c")
-            .args(programs.map(file))
+            .args(files)
             .stdout(Pipe::piped())
             .spawn()
             .expect("tar");
@@ -304,7 +310,7 @@ impl Image {
     /// The program alone, without `times`. Nobody times it, so all that it writes can come out here.
     fn right(&self, timed: &Timed) -> Right {
         let program = format!("/{}", file(programs::named(timed.program)));
-        let args = args(timed);
+        let args = timed.args();
         let args = args.iter().map(String::as_str);
         let words: Vec<_> = [program.as_str()].into_iter().chain(args).collect();
         Right::new(self.says(&words).into_bytes())
@@ -313,7 +319,7 @@ impl Image {
     fn run(&self, timed: &Timed, right: &Right) -> InDocker {
         let (times, program) = (file(&TIMES), file(programs::named(timed.program)));
         let (times, program) = (format!("/{times}"), format!("/{program}"));
-        let args = args(timed);
+        let args = timed.args();
         let args = args.iter().map(String::as_str);
         let words = [times.as_str(), &program].into_iter().chain(args);
         let words = self.says(&words.collect::<Vec<_>>());
@@ -368,6 +374,19 @@ fn said(command: &mut Command) -> String {
     let ran = ran.unwrap_or_else(|why| panic!("{command:?}: {why}"));
     assert!(ran.status.success(), "{command:?}: {}", ran.status);
     String::from_utf8(ran.stdout).expect("text")
+}
+/// Whether Docker's Linux gives a program 2 MiB at once. With much memory in use, that decides how long a fork takes there.
+fn huge_pages(known: Known) -> String {
+    let says = match known {
+        Known::Virtual => "nobody asks the Linux in its virtual machine".to_owned(),
+        Known::ShareACache | Known::ShareNothing => {
+            let says = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled");
+            says.map_or("it has none".to_owned(), |says| says.trim().to_owned())
+        }
+    };
+    format!(
+        "Docker's huge pages: {says}. With them a program with much memory forks far faster there."
+    )
 }
 /// Its name, as its maker gave it.
 fn cpu() -> String {

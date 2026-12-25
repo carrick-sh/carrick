@@ -55,6 +55,8 @@ pub fn not_timed_yet() -> impl Iterator<Item = (&'static str, &'static str)> {
     NOT_TIMED_YET.iter().copied().chain(finished)
 }
 
+/// Of carrick's machine. The largest of [`TIMED`] has 512 MiB in use.
+pub const MEMORY: u64 = 1 << 30;
 /// How often each program runs on each side.
 pub const TURNS: usize = 10;
 /// A program that ends sooner in Docker says more about how it starts than about what it does.
@@ -316,6 +318,59 @@ pub struct Judged {
     /// For people.
     why: String,
 }
+/// What the first touch of a program's memory took on both sides, and what is left for its rounds.
+///
+/// It is in the program's time, and that is what gets an answer: whoever runs the program waits for all of it. But the more
+/// rounds, the less of it shows there, and it takes carrick far longer than Docker (#4821). So it is said by itself. It gets no
+/// answer, because it ends too soon for one.
+pub struct FirstTouch {
+    docker: Times,
+    carrick: Times,
+    /// What the medians of the whole program have more: Docker's, and carrick's.
+    rounds: [Duration; 2],
+}
+impl Judged {
+    /// These are the turns of [`Timed::first_touch`].
+    pub fn first_touch(&self, turns: &[Turn; TURNS]) -> FirstTouch {
+        let docker = Times::new(turns.map(|turn| turn.docker.0.took));
+        let carrick = Times::new(turns.map(|turn| turn.carrick.run.took));
+        let sides = [(&self.docker, &docker), (&self.carrick, &carrick)];
+        let rounds = sides.map(|(whole, touch)| {
+            let touch = if wrong!(TheFirstTouchStaysIn) {
+                Duration::ZERO
+            } else {
+                touch.median()
+            };
+            whole.took.median().saturating_sub(touch)
+        });
+        FirstTouch {
+            docker,
+            carrick,
+            rounds,
+        }
+    }
+}
+impl fmt::Display for FirstTouch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let times = |carrick: Duration, docker: Duration| {
+            if docker.is_zero() {
+                return "nobody knows how many".to_owned();
+            }
+            format!("{:.2}", carrick.as_secs_f64() / docker.as_secs_f64())
+        };
+        let touch = times(self.carrick.median(), self.docker.median());
+        let [docker, carrick] = self.rounds;
+        writeln!(f, "  Docker:  {}", self.docker)?;
+        writeln!(f, "  carrick: {}", self.carrick)?;
+        writeln!(f, "  {touch} times Docker's median. No answer: #4821")?;
+        write!(
+            f,
+            "  The rounds alone, by the medians: {docker:.3?} in Docker and {carrick:.3?} on carrick, {} times",
+            times(carrick, docker)
+        )
+    }
+}
+
 /// D7 wants the median ratio to be 2 at most. But if the turns differ much, a median may say something else the next time. So the
 /// turns themselves have to settle it:
 ///
@@ -486,6 +541,7 @@ pub fn commit_of(root: &Path) -> io::Result<String> {
 mod tests {
     use super::*;
     use crate::{alone::alone, folder::Folder};
+    use std::collections::BTreeSet;
 
     fn times(millis: [u64; TURNS]) -> Times {
         Times::new(millis.map(Duration::from_millis))
@@ -660,6 +716,30 @@ mod tests {
             "\n  GOOD: no turn took more than 0.33 times as long as one in Docker alone"
         ));
     }
+    /// 10,000 forks with 512 MiB, as they might go in a virtual machine.
+    #[test]
+    fn the_first_touch_is_said_by_itself() {
+        let turns = |docker, carrick| {
+            [Turn {
+                docker: InDocker(run(docker)),
+                carrick: on_carrick(run(carrick)),
+            }; TURNS]
+        };
+        let judged = judge(&turns(4650, 2470), Some(Rounds(10_000)));
+        assert_eq!(judged.answer, Answer::Good);
+        assert_eq!(
+            judged.first_touch(&turns(50, 370)).to_string(),
+            "  Docker:  50.000ms, from 50.000ms to 50.000ms
+  carrick: 370.000ms, from 370.000ms to 370.000ms
+  7.40 times Docker's median. No answer: #4821
+  The rounds alone, by the medians: 4.600s in Docker and 2.100s on carrick, 0.46 times"
+        );
+        // With so few rounds the noise is larger than they are.
+        let says = judged.first_touch(&turns(4700, 2500)).to_string();
+        assert!(
+            says.ends_with("0.000ns in Docker and 0.000ns on carrick, nobody knows how many times")
+        );
+    }
     #[test]
     fn each_goes_first_as_often() {
         let order = std::cell::RefCell::new(String::new());
@@ -817,6 +897,12 @@ mod tests {
         assert!(one.missing_of(later.into_iter()).is_empty());
         let is_timed = |name: &str| TIMED.iter().any(|timed| timed.program == name);
         assert!(!NOT_TIMED_YET.iter().any(|(name, _)| is_timed(name)));
+    }
+    /// Or nobody could ask for the second one.
+    #[test]
+    fn each_timed_one_has_its_own_name() {
+        let names: BTreeSet<_> = TIMED.iter().map(|timed| timed.name).collect();
+        assert_eq!(names.len(), TIMED.len());
     }
     #[test]
     fn a_run_says_five_things() {
