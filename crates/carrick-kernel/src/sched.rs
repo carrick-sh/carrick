@@ -21,7 +21,7 @@ use carrick_wire::{
 };
 use core::{
     cell::{Cell, UnsafeCell},
-    hint::spin_loop,
+    hint::{black_box, spin_loop},
     marker::PhantomData,
     mem::ManuallyDrop,
     ptr::{self, NonNull},
@@ -802,10 +802,35 @@ unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     if thread.space.load(Relaxed).is_null() {
         // SAFETY: the caller's.
         unsafe { leave::<A>(seat, left) }
+    } else if wrong!(ALeavingThreadGoesDeeper) {
+        // SAFETY: the caller's.
+        unsafe { leave_from_deeper::<A>(seat, left) }
     } else {
         // SAFETY: the caller's.
         unsafe { leave_a_program::<A>(seat, left) }
     }
+}
+/// For a mistake. The thread has used more than 10 KiB of its stack when it leaves, wherever it comes from.
+///
+/// # Safety
+/// As for [`leave`].
+#[inline(never)]
+unsafe fn leave_from_deeper<A: Arch>(seat: *const Seat, left: Left) {
+    const DEEP: usize = 10 << 10;
+    let room = black_box([0u64; 32]);
+    // SAFETY: the caller's. The thread stands on this stack, so nobody takes it away.
+    let stack = unsafe { (*(*seat).stack.as_ptr()).as_ref() };
+    let lowest = stack.map_or(0, |stack| stack.lowest().addr().get());
+    let used = lowest + KernelStack::LEN - (&raw const room).addr();
+    // SAFETY: the caller's.
+    unsafe {
+        if used < DEEP {
+            leave_from_deeper::<A>(seat, left)
+        } else {
+            leave_a_program::<A>(seat, left)
+        }
+    }
+    black_box(&room);
 }
 
 /// [`leave`], and the vector state is on the thread's stack meanwhile. It's large, and a thread may leave from very deep. So
@@ -1178,7 +1203,8 @@ impl<A: Arch> Desk<A> {
         if let Some(test) = stumbling()
             && kernel.is_empty(&mut idle.at())
         {
-            test.is_quiet()
+            let deepest = Real::<A>::memory().stacks.deepest(&mut idle.at());
+            test.is_quiet(deepest)
         }
     }
     /// Returns once the thread has left this CPU again.
