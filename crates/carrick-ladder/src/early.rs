@@ -144,6 +144,8 @@ pub const RUN_ALREADY: &[&str] = &[
 pub const CPUS_DIFFER: &[&str] = &[
     // It asks for calls that only x86-64 has.
     "clocks-older",
+    // x86-64 has two flags for mmap(2) that arm64 doesn't, and `MAP_SHARED_VALIDATE` refuses a flag that nobody knows.
+    "mapflags-file",
     // One program begins at an address that isn't a multiple of 4. arm64 has no instruction there, and says SIGBUS. For x86-64 any address
     // will do, but nobody may run what is in this one: SIGSEGV.
     "scripts-programs",

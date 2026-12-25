@@ -116,6 +116,8 @@ carrick_wire::mistakes! {
     ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9",
         "carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(95)",
         "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+    /// `MAP_SHARED_VALIDATE` lets pass on arm64 what is a flag on x86-64 alone.
+    Arm64HasX86sMapFlags => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 6 and 0x0 on arm64"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.

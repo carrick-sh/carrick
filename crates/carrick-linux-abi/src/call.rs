@@ -407,6 +407,9 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     const MARK: u64;
     /// `MAP_32BIT` in mmap(2), or nothing.
     const MAP_32BIT: u32;
+    /// The flags of mmap(2) that only this CPU has, as far as `MAP_SHARED_VALIDATE` lets them pass. x86-64 has [`Cpu::MAP_32BIT`] and
+    /// one more, which means nothing here.
+    const MAP_FLAGS: u32;
     /// The sizes of large pages, as powers of two, and first the one that a program gets if it names none: mmap(2) and Linux's
     /// `hugetlbpage.rst`.
     const LARGE_PAGES: &'static [u32];
@@ -432,6 +435,7 @@ impl Cpu for X86_64 {
     const LOWEST: UserVa = lowest(0x1_0000);
     const MARK: u64 = 0;
     const MAP_32BIT: u32 = 0x40;
+    const MAP_FLAGS: u32 = Self::MAP_32BIT | 0x80;
     const LARGE_PAGES: &'static [u32] = &[21, 30];
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,6 +450,7 @@ impl Cpu for Aarch64 {
     const LOWEST: UserVa = lowest(0x8000);
     const MARK: u64 = 0xff << 56;
     const MAP_32BIT: u32 = 0;
+    const MAP_FLAGS: u32 = 0;
     const LARGE_PAGES: &'static [u32] = &[21, 16, 25, 30];
 }
 
