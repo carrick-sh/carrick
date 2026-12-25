@@ -1,7 +1,7 @@
 {
   "program": "hears_letters",
   "arch": "aarch64",
-  "program_sha256": "b023184c3b0a9ce93f031bad8be5def5bd94d8b187d56171dadbd851f586d024",
+  "program_sha256": "c544220e1b79c2832386ea4ac7ff8894416f75327ec603879ff9ebcc863e3ea0",
   "input": "Letters",
   "kernel": "7.0.0-1020-azure",
   "taken": {
@@ -12,14 +12,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 660,
-  "stdout_sha256": "0e1ab075c4e3c5e745070acf75dde5e49b6cb1ab98e93391d8a3f3fa016978fd",
-  "stdout": "what it is\n  its kind 1\n  lseek -29\n  FIONREAD 0\n    so many 0\nmore 1\n  a letter, with room for more 97\nmore 3\n  a letter 98\n  a letter 99\n  a letter 100\nnothing is there\n  a read without room 0\n  one that doesn't want to wait -11\na child reads, and then its parent\nmore 2\n  the child 101\n  its parent 102\na child waits, and is killed\n  the signal that has ended it 9\nmore 1\n  the next letter 103\ntwo children wait, and each gets one of two letters\nmore 2\n  the first in the alphabet 104\n  and the other 105\na lot, however it comes\nmore 200000\n  bytes 200000\n  of them wrong 0\nthe end\n  nobody gives any more 0\n  and it stays so 0\n  without room 0\n  a child 0\n",
+  "stdout_bytes": 797,
+  "stdout_sha256": "d4b91f204886a919fc86312f13281ceee3f965eadfa3c6ec6510116acebbe7e5",
+  "stdout": "what it is\n  its kind 1\n  lseek -29\n  FIONREAD 0\n    so many 0\nmore 1\n  a letter, with room for more 97\nmore 3\n  a letter 98\n  a letter 99\n  a letter 100\nnothing is there\n  a read without room 0\n  one that doesn't want to wait -11\nit counts, and reads nothing before all are there\nmore 1\n  so many 1\nmore 1\n  so many 2\nmore 4\n  so many 6\n  a read with room for more 6\na child reads, and then its parent\nmore 2\n  the child 107\n  its parent 108\na child waits, and is killed\n  the signal that has ended it 9\nmore 1\n  the next letter 109\ntwo children wait, and each gets one of two letters\nmore 2\n  the first in the alphabet 110\n  and the other 111\na lot, however it comes\nmore 200000\n  bytes 200000\n  of them wrong 0\nthe end\n  nobody gives any more 0\n  and it stays so 0\n  without room 0\n  a child 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "034ed416216ca5598e50f5f05c7d222cdf2b8a9f9444dd6ef47f7880fbaba1cf",
+    "by_sha256": "8f69b962054d0afe22bd96c0ded3fb9e129983281df11e81456dfd28df46c61e",
     "noticed": [
       24,
       25,
