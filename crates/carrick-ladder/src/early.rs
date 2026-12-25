@@ -147,7 +147,8 @@ pub const CPUS_DIFFER: &[&str] = &[
     // One program begins at an address that isn't a multiple of 4. arm64 has no instruction there, and says SIGBUS. For x86-64 any address
     // will do, but nobody may run what is in this one: SIGSEGV.
     "scripts-programs",
-    // An image has other programs for each CPU.
+    // An image has other files for each CPU. `/usr/lib64` is only there on x86-64.
+    "debian-ls",
     "debian-lists",
     "alpine-lists",
     // As the first one.
