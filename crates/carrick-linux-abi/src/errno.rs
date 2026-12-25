@@ -58,7 +58,6 @@ errors! {
     EPIPE = 32,
     ENAMETOOLONG = 36,
     ENOSYS = 38,
-    EOVERFLOW = 75,
     EAFNOSUPPORT = 97,
 }
 /// What a call answers to an argument that means nothing. The types in [`or`] are the only ones.

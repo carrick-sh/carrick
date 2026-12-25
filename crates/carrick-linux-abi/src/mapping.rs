@@ -105,14 +105,6 @@ impl FromAnyArg for Length {
 /// Where in a file a mapping begins. That has to be a whole page, or it's EINVAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapOffset(pub Pages);
-impl MapOffset {
-    /// Whether so many pages from here on would go past the end of any file: none has more than 2^63 - 1 bytes. That is EOVERFLOW
-    /// *(record: `far_offsets`)*.
-    pub fn is_too_far(self, pages: Pages) -> bool {
-        const ALL: usize = 1 << 63 >> PAGE.trailing_zeros();
-        self.0.0.saturating_add(pages.0) >= ALL && !wrong!(AFileNeverEnds)
-    }
-}
 impl OnlyHere for MapOffset {}
 impl FromArg for MapOffset {
     fn from_arg(raw: u64) -> Option<MapOffset> {
