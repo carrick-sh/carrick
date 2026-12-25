@@ -2983,7 +2983,7 @@ mod linux {
         const WORK: &str = "| Call | CPU | What works, and with which limits |\n|---|---|---|\n";
         let rows = page.split_once(WORK).map_or("", |(_, rows)| rows);
         let mut rows: Vec<_> = rows.lines().take_while(|row| !row.is_empty()).collect();
-        for call in WRITTEN {
+        for call in WRITTEN.iter() {
             let cpu = if on_arm(call) { "both" } else { "x86-64" };
             let start = format!("| `{}` | {cpu} | ", name(call));
             let says = |row: &&str| row.strip_prefix(&start).is_some_and(|it| it.len() > 2);

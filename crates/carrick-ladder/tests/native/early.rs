@@ -102,8 +102,12 @@ fn every_program_of_ours_has_a_case() {
         )
     };
     for arch in TargetArch::ALL {
-        look(2, MANUALS, slice_2(arch).map(|case| case.program).collect());
-        for early in SLICES {
+        look(
+            2,
+            &MANUALS,
+            slice_2(arch).map(|case| case.program).collect(),
+        );
+        for early in SLICES.iter() {
             let run = early.cases(arch).map(|case| case.program).collect();
             look(early.slice, early.programs, run)
         }
@@ -178,7 +182,7 @@ fn both_cpus_say_the_same_early() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, early::CPUS_DIFFER);
+    assert_eq!(differ, early::CPUS_DIFFER[..]);
 }
 
 /// For both CPUs, but only on x86-64. Cargo's hashes depend on the kind of machine that builds, and with other hashes
@@ -230,7 +234,7 @@ fn a_program_without_its_calls_says_so() {
             .into_iter()
             .map(|(case, now)| (case.name, now))
             .collect();
-        for early in SLICES {
+        for early in SLICES.iter() {
             for case in early.cases(arch) {
                 let record = early_record_of(case, arch, &taken[case.name]).expect("its record");
                 let one: &mut (u8, bool) = heard.entry(case.name).or_insert((early.slice, false));
@@ -281,7 +285,7 @@ fn a_program_without_its_calls_says_so() {
             }
         }
     }
-    wrong.extend(unheard(UNHEARD, &heard));
+    wrong.extend(unheard(&UNHEARD, &heard));
     eprintln!("{}", say_who_is_unheard());
     assert!(wrong.is_empty(), "{wrong:#?}");
     // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
@@ -351,7 +355,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             .into_iter()
             .map(|(case, now)| (case.name, now))
             .collect();
-        let have_to = have_to_pass_now(SLICES, TRIED, arch, &ours, |case| {
+        let have_to = have_to_pass_now(&SLICES[..], TRIED, arch, &ours, |case| {
             let record = early_record_of(case, arch, &taken[case.name]).expect("its record");
             // Of a case that nobody hears no one knows the calls. The others of its slice decide then.
             let refused = record.refused;
@@ -450,7 +454,7 @@ fn a_case_for_later_keeps_no_slice_early() {
     let want = ["hugepage", "openempty"];
     assert_eq!(four, want, "`openempty` waited for slice 4");
 
-    for early in SLICES {
+    for early in SLICES.iter() {
         for Later { case, until, why } in early.later {
             let its = |arch| early.cases(arch).any(|one| one.name == *case);
             let its = TargetArch::ALL.into_iter().any(its);
@@ -507,7 +511,7 @@ fn the_official_images_say_what_their_records_say() {
 #[ignore = "it may ask a registry on the internet"]
 fn an_archive_of_an_official_image_is_the_whole_image() {
     let arch = TargetArch::host().expect("supported Linux architecture");
-    for early in SLICES {
+    for early in SLICES.iter() {
         let Image::Official(which) = early.image else {
             continue;
         };

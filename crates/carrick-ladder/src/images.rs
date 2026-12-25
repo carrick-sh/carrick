@@ -4,6 +4,8 @@
 //! contain programs whose licences ask for more than a copy. Each machine that tests keeps them in a store of its own, so somebody
 //! else's server is asked once and not in each run. If an image can't be had, nobody can say whether carrick is right.
 
+pub mod theirs;
+
 use crate::{
     native::{Linux, sha256_hex},
     programs::TargetArch,

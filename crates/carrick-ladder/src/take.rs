@@ -378,7 +378,7 @@ mod tests {
     fn a_record_belongs_to_its_image() {
         let folder = Folder::new("take").expect("a folder");
         let taken = |image| Linux::taken(ARCH, image).expect("the runner's files are committed");
-        for early in SLICES {
+        for early in SLICES.iter() {
             let mut committed = early.cases(ARCH).filter_map(|case| {
                 let there = early_record_path(case.name, ARCH).exists();
                 there.then(|| {

@@ -1,20 +1,20 @@
 //! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass.** Of the others we have what real Linux says to
 //! each, so that a slice finds its yardstick ready. `tests/slice3.rs` runs those of slice 3 on carrick, and wants that they still differ.
 //!
-//! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
-//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
-//! and moves to the entry of the next slice. A case that has waited for that one is then one of its own, and the others stay in
-//! its `later`. Their program is on both lists then, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
+//! Each program says in its [file](crate::facts) for which slice a case is: [`Due`]. When that slice begins, they become `Due::Now`,
+//! and must pass. Their records then move from `native/recorded-only` to the others. What is `Due::Later` stays only recorded, and gets
+//! the number of the next slice. A case that has waited for that one is then one of its own. Its program then has cases of both
+//! kinds, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
 //!
 //! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
+use crate::facts::{self, Due, Facts, Program};
 use crate::images::Official;
-use crate::programs::{
-    Archive, Case, Input, MANUALS, Spec, TargetArch, in_archive, linux, slice_2,
-};
+use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
+use std::sync::LazyLock;
 
 /// What programs find beside themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,112 +60,38 @@ pub enum Until {
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
-pub const SLICES: &[Early] = &[
-    SLICE_3,
-    SLICE_3_FILES,
-    SLICE_3_DEBIAN,
-    SLICE_3_ALPINE,
-    SLICE_4,
-    SLICE_5,
-];
+///
+/// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
+/// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
+pub static SLICES: LazyLock<[Early; 6]> = LazyLock::new(|| {
+    let all = [
+        (3, Image::Small),
+        (3, Image::Yardstick),
+        (3, Image::Official(Official::Debian)),
+        (3, Image::Official(Official::Alpine)),
+        (4, Image::Small),
+        (5, Image::Small),
+    ];
+    all.map(|(slice, image)| Early::from_the_facts(slice, image))
+});
 
 /// The slices whose cases all run on carrick, whatever comes of it: `tests/slice3.rs`. It says itself when one does what Linux does. For
 /// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
 pub const TRIED: &[u8] = &[3];
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
 /// of them in its image, and holds it to that. Of all others it wants that they still miss a call.
-pub const RUN_ALREADY: &[&str] = &[
-    "accessx",
-    "closedstdio",
-    "devnullseek",
-    "etchostnamefile",
-    "execfatalstatus",
-    "execvenonutf8",
-    "forkserial",
-    "forkserial-dirty",
-    "hears_letters",
-    "mapfixed",
-    "mapfixedfork",
-    "mapflags",
-    "mapflags-file",
-    "mmap",
-    "mmap-limits",
-    "mmap-descriptors",
-    "mprotect-file",
-    "newfstatat",
-    "openempty",
-    "recursionguard",
-    "rlimitnofile",
-    "rosharedbus",
-    "selfhostnameresolve",
-    "sigaltstack-exec",
-    "escape",
-    "fchdir",
-    "first_file",
-    "lists-ours",
-    "mapfile",
-    "paths",
-    "paths-all",
-    "paths-older",
-    "readfile",
-    "readonly",
-    "readonly-access",
-    "scripts",
-    "scripts-programs",
-    "starts-few",
-    "starts",
-    "whatfiles",
-    "whatfiles-lists",
-    "whatfiles-others",
-    "debian-true",
-    "debian-echo",
-    "debian-seq",
-    "debian-cat",
-    "debian-head",
-    "debian-wc",
-    "debian-uname",
-    "debian-printenv",
-    "debian-ls",
-    "debian-sort",
-    "debian-uniq",
-    "debian-sed",
-    "debian-grep",
-    "debian-which",
-    "debian-perl",
-    "debian-sh",
-    "debian-bash",
-    "debian-lists",
-    "alpine-true",
-    "alpine-demonstration",
-    "alpine-lists",
-];
+pub static RUN_ALREADY: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
-pub const CPUS_DIFFER: &[&str] = &[
-    // x86-64 has two flags for mmap(2) that arm64 doesn't, and `MAP_SHARED_VALIDATE` refuses a flag that nobody knows.
-    "mapflags-file",
-    // One program begins at an address that isn't a multiple of 4. arm64 has no instruction there, and says SIGBUS. For x86-64 any address
-    // will do, but nobody may run what is in this one: SIGSEGV.
-    "scripts-programs",
-    // An image has other files for each CPU. `/usr/lib64` is only there on x86-64.
-    "debian-ls",
-    "debian-lists",
-    "alpine-lists",
-    // As the first one.
-    "epoll-old",
-    "getitimer-alarm",
-    // Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0 is no mistake.
-    "rt_sigaction-traps",
-    // As the first one.
-    "rt_sigsuspend-pause",
-    "select-old",
-];
+pub static CPUS_DIFFER: LazyLock<Vec<&str>> =
+    LazyLock::new(|| SLICES.iter().flat_map(Early::differ).collect());
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     SLICES.iter().enumerate().flat_map(|(at, early)| {
         let before = SLICES[..at].iter().flat_map(|early| early.programs);
-        let others: Vec<_> = before.chain(MANUALS).map(|spec| spec.name).collect();
+        let others: Vec<_> = before.chain(MANUALS.iter()).map(|spec| spec.name).collect();
         early
             .programs
             .iter()
@@ -173,6 +99,45 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
     })
 }
 impl Early {
+    /// Is this case one of its own?
+    fn has(&self, facts: &Facts) -> bool {
+        facts.due.slice() == Some(facts::Slice(self.slice)) && facts.image == self.image
+    }
+    fn differ(&self) -> impl Iterator<Item = &'static str> {
+        let its = facts::cases().filter(|its| self.has(its));
+        its.filter(|its| its.otherwise_on_arm64.is_some())
+            .map(|its| its.case.name)
+    }
+    /// What the [facts] say of this slice, in this image.
+    pub fn from_the_facts(slice: u8, image: Image) -> Early {
+        let forgotten = slice == 5 && wrong!(ASliceHasNoList);
+        let is_its = |facts: &&Facts| {
+            facts.due.slice() == Some(facts::Slice(slice)) && facts.image == image && !forgotten
+        };
+        let has_one = |program: &&Program| program.cases.iter().any(|facts| is_its(&facts));
+        let programs = facts::programs().filter(has_one);
+        let later = |facts: &Facts| match facts.due {
+            Due::Later { until, why, .. } => Some(Later {
+                case: facts.case.name,
+                until,
+                why,
+            }),
+            Due::Now | Due::With(_) | Due::AlreadyIn(_) => None,
+        };
+        let its: Vec<_> = facts::cases().filter(is_its).collect();
+        Early {
+            slice,
+            image,
+            programs: programs.map(|its| its.spec).collect::<Vec<_>>().leak(),
+            cases: its.iter().map(|its| its.case).collect::<Vec<_>>().leak(),
+            not_ready: &[],
+            later: its
+                .iter()
+                .filter_map(|its| later(its))
+                .collect::<Vec<_>>()
+                .leak(),
+        }
+    }
     /// All its cases on this CPU.
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
@@ -207,754 +172,9 @@ impl Early {
     }
 }
 
-/// One of the old carrick's. The others of slice 3 are written from the manual pages, as those in `programs::MANUALS` are.
-const fn three(name: &'static str) -> Spec {
-    in_archive(name, Archive("std-slice3"))
-}
-const SLICE_3: Early = Early {
-    slice: 3,
-    image: Image::Small,
-    programs: &[
-        three("accessx"),
-        linux("advice"),
-        linux("clocks"),
-        three("closedstdio"),
-        three("devnullseek"),
-        three("etchostnamefile"),
-        three("execfatalstatus"),
-        three("execvenonutf8"),
-        linux("fchdir"),
-        three("forkserial"),
-        linux("forks_like_glibc"),
-        three("hugepage"),
-        three("mapfixed"),
-        three("mapfixedfork"),
-        linux("mapflags"),
-        three("mmaptrimprotect"),
-        linux("mmap"),
-        three("mmapv8align"),
-        linux("moves"),
-        linux("mprotect"),
-        linux("mremap"),
-        three("mremapgrow"),
-        linux("newfstatat"),
-        three("openempty"),
-        linux("prctl"),
-        linux("prlimit64"),
-        three("recursionguard"),
-        three("rlimitasdata"),
-        three("rlimitnofile"),
-        three("rosharedbus"),
-        three("selfhostnameresolve"),
-        linux("sigaltstack"),
-    ],
-    cases: &[
-        Case::plain("accessx"),
-        Case::plain("advice"),
-        Case {
-            name: "advice-children",
-            args: &["children"],
-            ..Case::plain("advice")
-        },
-        Case {
-            name: "advice-rare",
-            args: &["rare"],
-            ..Case::plain("advice")
-        },
-        Case {
-            name: "clocks-cpu-time",
-            args: &["cpu-time"],
-            ..Case::plain("clocks")
-        },
-        Case::plain("closedstdio"),
-        Case::plain("devnullseek"),
-        Case::plain("etchostnamefile"),
-        Case::plain("execfatalstatus"),
-        Case::plain("execvenonutf8"),
-        Case::plain("fchdir"),
-        Case::plain("forkserial"),
-        // Only so does the parent write between two forks.
-        Case {
-            name: "forkserial-dirty",
-            args: &["dirty"],
-            ..Case::plain("forkserial")
-        },
-        Case {
-            name: "forks_like_glibc-shared",
-            args: &["shared"],
-            ..Case::plain("forks_like_glibc")
-        },
-        Case::plain("hugepage"),
-        Case::plain("mapfixed"),
-        Case::plain("mapfixedfork"),
-        Case::plain("mapflags"),
-        Case {
-            name: "mapflags-file",
-            args: &["file"],
-            ..Case::plain("mapflags")
-        },
-        Case::plain("mmaptrimprotect"),
-        Case::plain("mmap"),
-        Case {
-            name: "mmap-limits",
-            args: &["limits"],
-            ..Case::plain("mmap")
-        },
-        Case {
-            name: "mmap-descriptors",
-            args: &["descriptors"],
-            ..Case::plain("mmap")
-        },
-        Case::plain("mmapv8align"),
-        Case::plain("moves"),
-        Case {
-            name: "mprotect-file",
-            args: &["file"],
-            ..Case::plain("mprotect")
-        },
-        Case {
-            name: "mprotect-kinds",
-            args: &["kinds"],
-            ..Case::plain("mprotect")
-        },
-        Case::plain("mremap"),
-        Case::plain("mremapgrow"),
-        Case::plain("newfstatat"),
-        Case::plain("openempty"),
-        Case::plain("prctl"),
-        Case {
-            name: "prctl-capabilities",
-            args: &["capabilities"],
-            ..Case::plain("prctl")
-        },
-        Case {
-            name: "prctl-family",
-            args: &["family"],
-            ..Case::plain("prctl")
-        },
-        Case {
-            name: "prctl-memory",
-            args: &["memory"],
-            ..Case::plain("prctl")
-        },
-        Case {
-            name: "prlimit64-memory-more",
-            args: &["memory-more"],
-            ..Case::plain("prlimit64")
-        },
-        Case::plain("recursionguard"),
-        Case::plain("rlimitasdata"),
-        Case::plain("rlimitnofile"),
-        Case::plain("rosharedbus"),
-        Case::plain("selfhostnameresolve"),
-        Case {
-            name: "sigaltstack-exec",
-            args: &["exec"],
-            ..Case::plain("sigaltstack")
-        },
-    ],
-    not_ready: &[],
-    later: &[
-        Later {
-            case: "advice-children",
-            until: Until::AProgramNeedsIt,
-            why: "it asks for `DONTFORK` and `WIPEONFORK`",
-        },
-        Later {
-            case: "advice-rare",
-            until: Until::ItsCalls,
-            why: "it calls `mlock`",
-        },
-        Later {
-            case: "clocks-cpu-time",
-            until: Until::Slice(4),
-            why: "it needs a count of what each thread has worked",
-        },
-        Later {
-            case: "mprotect-kinds",
-            until: Until::AProgramNeedsIt,
-            why: "it maps memory with `MAP_GROWSDOWN`. We know of no program that does",
-        },
-        // Slice 3 writes the name, the core file and no new privileges, and refuses the rest. So a program goes on as on an older Linux.
-        // The census is `docs/design/census2.txt`: what programs asked of real Linux while Debian's packages came and went.
-        Later {
-            case: "prctl",
-            until: Until::AProgramNeedsIt,
-            why: "it asks for the timers' slack, how time is measured, and `PR_SET_KEEPCAPS`. The census has the last of these, 4 times",
-        },
-        Later {
-            case: "prctl-capabilities",
-            until: Until::AProgramNeedsIt,
-            why: "it asks which capabilities there are, and for the securebits. The census has both, 611 and 59 times",
-        },
-        Later {
-            case: "prctl-family",
-            until: Until::AProgramNeedsIt,
-            why: "it asks for a signal when its parent dies, and to get orphans. The census has the signal, 4 times",
-        },
-        Later {
-            case: "prctl-memory",
-            until: Until::AProgramNeedsIt,
-            why: "it asks for `PR_SET_MDWE` and `PR_SET_THP_DISABLE`. The census has neither",
-        },
-    ],
-};
-
-/// One part of a program: its argument.
-const fn part(name: &'static str, program: &'static str, args: &'static [&'static str]) -> Case {
-    Case {
-        name,
-        args,
-        ..Case::plain(program)
-    }
-}
-/// Slice 3's programs that ask about files, links and scripts.
-const SLICE_3_FILES: Early = Early {
-    slice: 3,
-    image: Image::Yardstick,
-    programs: &[
-        linux("escape"),
-        linux("first_file"),
-        linux("lists"),
-        linux("mapfile"),
-        linux("paths"),
-        linux("readfile"),
-        linux("readonly"),
-        linux("hears_letters"),
-        linux("scripts"),
-        linux("starts"),
-        linux("whatfiles"),
-    ],
-    cases: &[
-        Case::plain("escape"),
-        Case::plain("first_file"),
-        part("lists-ours", "lists", &["ours"]),
-        Case::plain("mapfile"),
-        Case::plain("paths"),
-        // Every path of up to four parts from nine names.
-        part("paths-all", "paths", &["all"]),
-        part("paths-older", "paths", &["older"]),
-        Case::plain("readfile"),
-        Case::plain("readonly"),
-        part("readonly-access", "readonly", &["access"]),
-        part("readonly-running", "readonly", &["running"]),
-        Case {
-            input: Input::Letters,
-            ..Case::plain("hears_letters")
-        },
-        Case::plain("scripts"),
-        part("scripts-programs", "scripts", &["programs"]),
-        part("starts-few", "starts", &["20", "/nothing"]),
-        // For timing: about 2 s in Docker.
-        part("starts", "starts", &["4000", "/nothing"]),
-        Case::plain("whatfiles"),
-        part("whatfiles-lists", "whatfiles", &["lists"]),
-        part("whatfiles-others", "whatfiles", &["others"]),
-    ],
-    not_ready: &[],
-    later: &[Later {
-        case: "readonly-running",
-        until: Until::Slice(6),
-        why: "somebody runs that program, and Linux says ETXTBSY. Carrick says EROFS on purpose, until files can be written",
-    }],
-};
-
-/// What Docker gives to a container's first program.
-const FROM_DOCKER: &[&str] = &[
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOSTNAME=carrick",
-    "HOME=/root",
-];
-/// A program of the image, with these arguments.
-const fn theirs(name: &'static str, path: &'static str, args: &'static [&'static str]) -> Case {
-    Case {
-        name,
-        is_ours: false,
-        args,
-        env: FROM_DOCKER,
-        ..Case::plain(path)
-    }
-}
-/// A line for an image's own shell.
-const fn shell(name: &'static str, line: &'static [&'static str; 2]) -> Case {
-    theirs(name, "bin/sh", line)
-}
-const fn somebodys(name: &'static str, path: &'static str) -> Case {
-    Case {
-        name,
-        is_ours: false,
-        ..Case::plain(path)
-    }
-}
-/// What slice 3 has to show at its end.
-const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
-/// One program after another, and the shell goes on when each has ended. Both shells ask for `vfork` for that, and for `fork` in a
-/// pipeline.
-const ONE_BY_ONE: &[&str; 2] = &["-c", "expr 6 \\* 7; expr 1 - 1 > /dev/null; echo $?"];
-/// These need a handler for a signal.
-const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
-const WAITS_FOR_IT: &[&str; 2] = &["-c", "false & wait $!; echo $?"];
-const TRAPS: &[&str; 2] = &["-c", "trap 'echo hi' INT; kill -INT $$"];
-/// Slice 5 brings handlers. Their thin version may land before it: then these have to pass with it, and whoever builds it moves them.
-/// `rt_sigaction` is here already and runs no handler, so to wait for the calls alone would be too short.
-const fn with_a_handler(case: &'static str) -> Later {
-    Later {
-        case,
-        until: Until::Slice(5),
-        why: "needs a signal's handler",
-    }
-}
-const SLICE_3_DEBIAN: Early = Early {
-    slice: 3,
-    image: Image::Official(Official::Debian),
-    programs: &[],
-    cases: &[
-        // The first program of a distribution that runs, and the first with somebody else's loader.
-        somebodys("debian-true", "bin/true"),
-        theirs("debian-echo", "bin/echo", &["hello", "there"]),
-        theirs("debian-seq", "usr/bin/seq", &["3"]),
-        theirs("debian-cat", "bin/cat", &["/etc/debian_version"]),
-        theirs("debian-head", "usr/bin/head", &["-n", "2", "/etc/passwd"]),
-        theirs("debian-wc", "usr/bin/wc", &["-l", "/etc/passwd"]),
-        // Its name and the machine's. The rest of `uname -a` says which Linux it is.
-        theirs("debian-uname", "bin/uname", &["-sn"]),
-        // Not `env`: that ends with 125 if it can't write, and so does Docker.
-        theirs("debian-printenv", "usr/bin/printenv", &[]),
-        theirs("debian-ls", "bin/ls", &["/usr"]),
-        theirs("debian-sort", "usr/bin/sort", &["-r", "/etc/shells"]),
-        theirs("debian-uniq", "usr/bin/uniq", &["-c", "/etc/shells"]),
-        theirs(
-            "debian-sed",
-            "usr/bin/sed",
-            &["-n", "s/root/nobody/p", "/etc/passwd"],
-        ),
-        theirs("debian-grep", "usr/bin/grep", &["root", "/etc/passwd"]),
-        theirs("debian-id", "usr/bin/id", &[]),
-        // A script of Debian's own.
-        theirs("debian-which", "usr/bin/which.debianutils", &["ls"]),
-        theirs(
-            "debian-perl",
-            "usr/bin/perl",
-            &["-e", "print 6 * 7, \"\\n\""],
-        ),
-        // It wants to know what time it is before it looks for anything, and ends itself if nobody says so. On x86-64 it asks `time`,
-        // because carrick has no vDSO.
-        theirs(
-            "debian-find",
-            "usr/bin/find",
-            &["/etc", "-maxdepth", "1", "-name", "passwd"],
-        ),
-        // It goes back to where it was with `fchdir` before it starts somebody. Without that it prints a mistake and finds nothing.
-        theirs(
-            "debian-find_exec",
-            "usr/bin/find",
-            &[
-                "/usr/share/doc/base-files",
-                "-name",
-                "copyright",
-                "-exec",
-                "wc",
-                "-l",
-                "{}",
-                ";",
-            ],
-        ),
-        // Two shells that start nobody else.
-        shell("debian-sh", &["-c", "echo from dash; exit 3"]),
-        theirs("debian-bash", "bin/bash", &["-c", "echo $((6 * 7))"]),
-        shell("debian-one_by_one", ONE_BY_ONE),
-        shell("debian-demonstration", DEMONSTRATION),
-        shell("debian-waits_behind", WAITS_BEHIND),
-        shell("debian-waits_for_it", WAITS_FOR_IT),
-        shell("debian-traps", TRAPS),
-        part("debian-lists", "lists", &[]),
-    ],
-    not_ready: &[],
-    later: &[
-        with_a_handler("debian-waits_behind"),
-        with_a_handler("debian-waits_for_it"),
-        with_a_handler("debian-traps"),
-    ],
-};
-const SLICE_3_ALPINE: Early = Early {
-    slice: 3,
-    image: Image::Official(Official::Alpine),
-    programs: &[],
-    cases: &[
-        somebodys("alpine-true", "bin/true"),
-        shell("alpine-one_by_one", ONE_BY_ONE),
-        shell("alpine-demonstration", DEMONSTRATION),
-        shell("alpine-waits_behind", WAITS_BEHIND),
-        shell("alpine-waits_for_it", WAITS_FOR_IT),
-        shell("alpine-traps", TRAPS),
-        part("alpine-lists", "lists", &[]),
-    ],
-    not_ready: &[],
-    later: &[
-        with_a_handler("alpine-waits_behind"),
-        with_a_handler("alpine-waits_for_it"),
-        with_a_handler("alpine-traps"),
-    ],
-};
-
-const fn four(name: &'static str) -> Spec {
-    in_archive(name, Archive("std-slice4"))
-}
 /// `docs/design/core.md`, "I'd refuse to add before the first proof".
-const LOCKS_WITH_AN_OWNER: &str =
+pub const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
-const fn with_an_owner(case: &'static str) -> Later {
-    Later {
-        case,
-        until: Until::AProgramNeedsIt,
-        why: LOCKS_WITH_AN_OWNER,
-    }
-}
-/// This slice also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit
-/// is refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
-const SLICE_4: Early = Early {
-    slice: 4,
-    image: Image::Small,
-    programs: &[
-        four("altstacktid"),
-        four("clockgetres"),
-        linux("clock_nanosleep"),
-        linux("clone"),
-        linux("clone3"),
-        four("clonefsumask"),
-        four("execpipe"),
-        four("exitgroupmainthreads"),
-        four("exitgroupthreads"),
-        four("forkcowwaitoutput"),
-        four("forkexecpthread"),
-        four("forkfpreclaim"),
-        four("forkstackstorm"),
-        linux("futex"),
-        four("futexdeadline"),
-        four("futexrealtime"),
-        four("manythreads"),
-        four("mtidlesleep"),
-        four("pidnsinitreap"),
-        four("pidnsorphanreap"),
-        four("procladder_mixed"),
-        four("reparenttoinit"),
-        four("schedaffinitysibling"),
-        four("schedaffinitythreads"),
-        four("sharedanonfutexfork"),
-        four("stackgrowmain"),
-        four("threadbarrier"),
-        four("threadrecycle"),
-        four("threadspawn"),
-        four("tlsswitch"),
-        four("vforkexecthread"),
-        four("vforkvmshare"),
-        four("waitidcputime"),
-        linux("rt_sigprocmask"),
-        linux("wait4"),
-    ],
-    cases: &[
-        Case::plain("altstacktid"),
-        Case::plain("clockgetres"),
-        Case::plain("clock_nanosleep"),
-        Case {
-            name: "clock_nanosleep-threads",
-            args: &["threads"],
-            ..Case::plain("clock_nanosleep")
-        },
-        Case::plain("clone"),
-        Case {
-            name: "clone-parent",
-            args: &["parent"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-shares",
-            args: &["shares"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-threads",
-            args: &["threads"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-vfork",
-            args: &["vfork"],
-            ..Case::plain("clone")
-        },
-        Case::plain("clone3"),
-        Case::plain("clonefsumask"),
-        Case::plain("execpipe"),
-        Case::plain("exitgroupmainthreads"),
-        Case::plain("exitgroupthreads"),
-        Case::plain("forkcowwaitoutput"),
-        Case::plain("forkexecpthread"),
-        Case::plain("forkfpreclaim"),
-        Case::plain("forkstackstorm"),
-        Case::plain("futex"),
-        Case {
-            name: "futex-pi",
-            args: &["pi"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-pi-mistakes",
-            args: &["pi-mistakes"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-pi-processes",
-            args: &["pi-processes"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-processes",
-            args: &["processes"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-robust",
-            args: &["robust"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-threads",
-            args: &["threads"],
-            ..Case::plain("futex")
-        },
-        Case::plain("futexdeadline"),
-        Case::plain("futexrealtime"),
-        Case::plain("manythreads"),
-        Case::plain("mtidlesleep"),
-        Case::plain("pidnsinitreap"),
-        Case::plain("pidnsorphanreap"),
-        Case::plain("procladder_mixed"),
-        Case::plain("reparenttoinit"),
-        Case::plain("schedaffinitysibling"),
-        Case::plain("schedaffinitythreads"),
-        Case::plain("sharedanonfutexfork"),
-        Case::plain("stackgrowmain"),
-        Case::plain("threadbarrier"),
-        Case::plain("threadrecycle"),
-        Case::plain("threadspawn"),
-        Case::plain("tlsswitch"),
-        Case::plain("vforkexecthread"),
-        Case::plain("vforkvmshare"),
-        Case::plain("waitidcputime"),
-        // Written anew from the manual pages.
-        Case {
-            name: "rt_sigprocmask-threads",
-            args: &["threads"],
-            ..Case::plain("rt_sigprocmask")
-        },
-        // Together with `getrusage`.
-        Case {
-            name: "wait4-usage",
-            args: &["usage"],
-            ..Case::plain("wait4")
-        },
-    ],
-    not_ready: &[],
-    later: &[
-        with_an_owner("futex-pi"),
-        with_an_owner("futex-pi-mistakes"),
-        with_an_owner("futex-pi-processes"),
-    ],
-};
-const SLICE_5: Early = Early {
-    slice: 5,
-    image: Image::Small,
-    programs: &[
-        linux("clock_nanosleep"),
-        linux("clone"),
-        linux("epoll"),
-        linux("futex"),
-        linux("getitimer"),
-        linux("kill"),
-        linux("rt_sigaction"),
-        linux("rt_sigprocmask"),
-        linux("rt_sigqueueinfo"),
-        linux("rt_sigsuspend"),
-        linux("rt_sigtimedwait"),
-        linux("select"),
-        linux("sigaltstack"),
-        linux("signalfd4"),
-        linux("tkill"),
-        linux("wait4"),
-    ],
-    cases: &[
-        Case {
-            name: "clock_nanosleep-signals",
-            args: &["signals"],
-            ..Case::plain("clock_nanosleep")
-        },
-        Case {
-            name: "clone-pidfd",
-            args: &["pidfd"],
-            ..Case::plain("clone")
-        },
-        Case {
-            name: "clone-signals",
-            args: &["signals"],
-            ..Case::plain("clone")
-        },
-        Case::plain("epoll"),
-        Case {
-            name: "epoll-old",
-            args: &["old"],
-            ..Case::plain("epoll")
-        },
-        Case {
-            name: "epoll-signals",
-            args: &["signals"],
-            ..Case::plain("epoll")
-        },
-        Case {
-            name: "epoll-wait",
-            args: &["wait"],
-            ..Case::plain("epoll")
-        },
-        Case {
-            name: "futex-pi-signals",
-            args: &["pi-signals"],
-            ..Case::plain("futex")
-        },
-        Case {
-            name: "futex-signals",
-            args: &["signals"],
-            ..Case::plain("futex")
-        },
-        Case::plain("getitimer"),
-        Case {
-            name: "getitimer-alarm",
-            args: &["alarm"],
-            ..Case::plain("getitimer")
-        },
-        Case {
-            name: "getitimer-ends",
-            args: &["ends"],
-            ..Case::plain("getitimer")
-        },
-        Case {
-            name: "getitimer-exec",
-            args: &["exec"],
-            ..Case::plain("getitimer")
-        },
-        Case {
-            name: "kill-default",
-            args: &["default"],
-            ..Case::plain("kill")
-        },
-        Case {
-            name: "kill-groups",
-            args: &["groups"],
-            ..Case::plain("kill")
-        },
-        Case {
-            name: "kill-stopped",
-            args: &["stopped"],
-            ..Case::plain("kill")
-        },
-        Case {
-            name: "rt_sigaction-children",
-            args: &["children"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-exec",
-            args: &["exec"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-fault",
-            args: &["fault"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-handler",
-            args: &["handler"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigaction-traps",
-            args: &["traps"],
-            ..Case::plain("rt_sigaction")
-        },
-        Case {
-            name: "rt_sigprocmask-fork",
-            args: &["fork"],
-            ..Case::plain("rt_sigprocmask")
-        },
-        Case {
-            name: "rt_sigprocmask-waits",
-            args: &["waits"],
-            ..Case::plain("rt_sigprocmask")
-        },
-        Case::plain("rt_sigqueueinfo"),
-        Case {
-            name: "rt_sigqueueinfo-queue",
-            args: &["queue"],
-            ..Case::plain("rt_sigqueueinfo")
-        },
-        Case::plain("rt_sigsuspend"),
-        Case {
-            name: "rt_sigsuspend-pause",
-            args: &["pause"],
-            ..Case::plain("rt_sigsuspend")
-        },
-        Case {
-            name: "rt_sigsuspend-sleeps",
-            args: &["sleeps"],
-            ..Case::plain("rt_sigsuspend")
-        },
-        Case::plain("rt_sigtimedwait"),
-        Case {
-            name: "rt_sigtimedwait-sleeps",
-            args: &["sleeps"],
-            ..Case::plain("rt_sigtimedwait")
-        },
-        Case::plain("select"),
-        Case {
-            name: "select-old",
-            args: &["old"],
-            ..Case::plain("select")
-        },
-        Case {
-            name: "select-signals",
-            args: &["signals"],
-            ..Case::plain("select")
-        },
-        Case {
-            name: "sigaltstack-handler",
-            args: &["handler"],
-            ..Case::plain("sigaltstack")
-        },
-        Case::plain("signalfd4"),
-        Case {
-            name: "signalfd4-others",
-            args: &["others"],
-            ..Case::plain("signalfd4")
-        },
-        Case {
-            name: "signalfd4-read",
-            args: &["read"],
-            ..Case::plain("signalfd4")
-        },
-        Case::plain("tkill"),
-        Case {
-            name: "tkill-threads",
-            args: &["threads"],
-            ..Case::plain("tkill")
-        },
-        Case {
-            name: "wait4-signals",
-            args: &["signals"],
-            ..Case::plain("wait4")
-        },
-    ],
-    not_ready: &[],
-    later: &[with_an_owner("futex-pi-signals")],
-};
 
 /// The files of [`Image::Small`], beside the programs themselves. Docker also mounts `/dev`, `/proc` and `/sys`, in both images. Nobody
 /// can change any of it.

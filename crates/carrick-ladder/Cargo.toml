@@ -5,8 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-# Links a kernel file the way its CPU leaf says.
-build = "../../build/kernel-file.rs"
+# Links a kernel file the way its CPU leaf says, and finds the files in `programs/facts` and `calls`.
+build = "build/main.rs"
 
 [package.metadata.carrick]
 linted = ["guest-tests"]

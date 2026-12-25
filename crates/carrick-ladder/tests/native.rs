@@ -167,8 +167,7 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    let known = ["maps", "mappings", "null", "descriptors", "clocks-older"];
-    assert_eq!(differ, known);
+    assert_eq!(differ, carrick_ladder::programs::cpus_differ());
 }
 
 /// The old carrick's programs that `docs/design/linux-tests.md` gives a slice.
