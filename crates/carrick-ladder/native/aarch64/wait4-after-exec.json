@@ -1,0 +1,43 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "b5f64e4edd4d0d09fb85df91396174580cee1996e3fbf3d2ade5c9b76643aa6c",
+  "args": [
+    "after-exec"
+  ],
+  "brings": {
+    "wait4": "b5f64e4edd4d0d09fb85df91396174580cee1996e3fbf3d2ade5c9b76643aa6c"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 519,
+  "stdout_sha256": "a249d2ab8e014ad121d366151f0e7f4753df25f40b39b66214f623ed5bbb424b",
+  "stdout": "a child with SIGTERM ends\n  these wait 1\n      15\n  a plain wait -10\n    the status 1515870810\n  one for all kinds 1\nits execve fails, and it ends\n  its execve -2\n  these wait 1\n      15\n  a plain wait -10\n    the status 1515870810\n  one for all kinds 1\nit runs another program, and that ends\n  these wait 1\n      17\n  a plain wait 1\n    the status 1024\n  one for all kinds -10\nits parent runs another program, and then it ends\n  these wait 1\n      17\n  a plain wait -10\n    the status 1515870810\n  one for all kinds 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b67937f7169bcfb0a0730599444501c6137b889eb9b2e0d98d74e199db75d16b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      134,
+      135,
+      136,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}

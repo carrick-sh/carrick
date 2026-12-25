@@ -241,6 +241,8 @@ pub const TAKES: Spec = linux("takes");
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
 pub const REFUSES: Spec = linux("refuses");
+/// Makes the one call that `refuses` needs too. A test looks whether it's still refused and heard, and carrick never runs it.
+pub const SENDS: Spec = linux("sends");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
@@ -391,6 +393,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &TAKES,
         &START,
         &REFUSES,
+        &SENDS,
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
@@ -885,6 +888,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("prlimit64")
     },
     Case {
+        name: "prlimit64-memory",
+        args: &["memory"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
@@ -899,6 +907,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("rt_sigprocmask"),
     Case::plain("sigaltstack"),
     Case::plain("wait4"),
+    Case {
+        name: "wait4-after-exec",
+        args: &["after-exec"],
+        brings: &["wait4"],
+        ..Case::plain("wait4")
+    },
     Case {
         name: "wait4-clones",
         args: &["clones"],
@@ -1032,7 +1046,7 @@ pub fn findings(all: &[(&'static str, Did)], listed: &BTreeSet<&str>) -> Vec<Str
 const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[
     // `openat`: they are `ON_ONE` too, and that has the reason. Slice 3 writes it, and takes these off. In a child they say that they
     // have to be process 1, and end.
-    ("another", Lacks::As(Form::First), 59),
+    ("another", Lacks::As(Form::First), 60),
     ("regroup", Lacks::As(Form::First), 52),
     ("regroup-ignored", Lacks::As(Form::First), 24),
 ];
@@ -1052,16 +1066,7 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
 }
-const UNFINISHED: &[(&str, Lacks)] = &[
-    ("waits", Lacks::Everywhere),
-    ("clones", Lacks::Everywhere),
-    ("prlimit64-each", Lacks::Everywhere),
-    ("prlimit64-others", Lacks::Everywhere),
-    ("robust_list-others", Lacks::Everywhere),
-    ("wait4-clones-usr1", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("wait4-last-signals", Lacks::As(Form::First)),
-];
+const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere), ("clones", Lacks::Everywhere)];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of

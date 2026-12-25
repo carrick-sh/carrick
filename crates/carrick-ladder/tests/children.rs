@@ -10,7 +10,7 @@ use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
-    run::{launch, launch_case, status},
+    run::{launch, launch_case, status, watched},
     times::MEMORY,
     toy::InUse,
 };
@@ -40,7 +40,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
@@ -414,11 +414,12 @@ fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
         as_on_linux(1, case("regroup-ignored"));
     })
 }
-/// `clone` with nothing that the child sends when it ends, or with a number that no signal has. A plain wait doesn't see such a child.
+/// `clone` with nothing that the child sends when it ends, or with the number of another signal than SIGCHLD. A plain wait doesn't see
+/// such a child. The parent is process 1, so it lives through the signal.
 ///
-/// That is three parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
+/// That is two parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
 #[test]
-fn a_child_that_sends_nothing_is_as_on_linux() {
+fn a_child_that_doesnt_send_sigchld_is_as_on_linux() {
     let part = |said: &str, first: &str| -> String {
         let lines = said.lines().skip_while(|line| !line.starts_with(first));
         lines.take(3).flat_map(|line| [line, "\n"]).collect()
@@ -432,7 +433,7 @@ fn a_child_that_sends_nothing_is_as_on_linux() {
             let running = machine.run(launch(case.spec(), case.args));
             let output = running.expect("a launch").wait_with_output();
             let here = output.expect("it runs").stdout.bytes;
-            for with in ["nobody", "it with 65", "it with 255"] {
+            for with in ["nobody", "it with SIGTERM's number"] {
                 let first = format!("a child that tells {with} ");
                 let want = part(&linux, &first);
                 assert_eq!(want.lines().count(), 3, "{first}");
@@ -545,6 +546,9 @@ const HAVE_TO_MEET: [([&str; 2], u64); 12] = [
 ];
 /// Far more rounds than that takes.
 const MOST_ROUNDS: u32 = 100;
+/// More than the host may have. If others keep the host busy, it seldom runs two of our CPUs at the same moment, and then only two that
+/// run can meet. Of 8 there are such two far more often than of 4 (#4954).
+const STORM_CPUS: u32 = 8;
 /// 2,000 children, and each comes to its end in one of five ways: `programs/storm.rs` has them. Each says something, and every end is
 /// heard, as on Linux.
 ///
@@ -553,6 +557,9 @@ const MOST_ROUNDS: u32 = 100;
 ///
 /// Each second storm has only children that end by themselves. In the whole one so many become other programs that the rest seldom
 /// meet each other.
+///
+/// A `fork` meets a `kill` because the program aims: process 1 kills when a child has said that it forks now. On KVM (x86-64) with 8
+/// CPUs this takes 3 rounds, and with 32 busy processes beside it 8 to 16.
 #[test]
 fn storm() {
     let cpus = thread::available_parallelism().expect("the host says so");
@@ -572,7 +579,7 @@ fn storm() {
             does_as_on_linux(&single, case, &its, || ())
         }
         has_all_its_calls(&stop(single));
-        let (machine, places) = begin(4);
+        let (machine, places) = begin(STORM_CPUS);
         let mut met = Met::default();
         let short = |met: &Met| {
             let mut all = HAVE_TO_MEET.iter();

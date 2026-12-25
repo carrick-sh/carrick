@@ -1,7 +1,7 @@
 {
   "program": "wait4",
   "arch": "x86_64",
-  "program_sha256": "c17c97600f0e7e543a3b344be8a0a0ecc3e2260f59c8665b14c71a066c48fbe2",
+  "program_sha256": "630d9db78b98e4520a875e7db8ab8f7aa99ca879a7e0f83bf03b41e8682ef6fb",
   "args": [
     "clones"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "25726d0141f9be29941cadba9b11ad8422d505a2b274394f587f5a1b81c9d2dc",
     "noticed": [
       0,
       1,

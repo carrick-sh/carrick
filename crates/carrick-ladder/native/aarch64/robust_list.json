@@ -1,7 +1,7 @@
 {
   "program": "robust_list",
   "arch": "aarch64",
-  "program_sha256": "9f8649a45c1613e34d5a751513b7a269b0de9a645b7829e3cac21f5246485720",
+  "program_sha256": "6939997faa652564c9ee92a54b4c9957f571e73fdb00c0e4a61300a601f810d5",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "by_sha256": "6ece4f2d0b3f8601fdb392e248fd04459941086faccc9c207c1d189b118d6fa5",
     "noticed": [
       64,
       99,

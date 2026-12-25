@@ -46,6 +46,10 @@ crate::mistakes! {
         "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
         "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
         "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    /// Somebody gives up on a machine, and hears that no answer was left in a ring. So no wake-up seems to be lost.
+    NothingLiesInARing => [
+        "carrick-wire a_ring_says_how_many_nobody_has_taken" says "nobody has taken them",
+        "carrick whoever_gives_up_hears_what_nobody_took" says "nobody says"];
     /// It says that there is nothing after a single look.
     PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
         says "neither found nor told"];
@@ -85,6 +89,10 @@ crate::mistakes! {
     // What an arm64 CPU says of itself.
     /// A CPU without floating point says so with all ones, and that is more than enough.
     AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];
+
+    /// A kernel was built without mistakes. Its boot record wants one, and it starts all the same.
+    NobodyHearsThatNoneIsPlanted => ["carrick-wire mistake::a_build_without_mistakes_takes_none"
+        says "nobody hears that it isn't planted"];
 
     // A packed image.
     /// A number that is too large leads behind the end of its table.

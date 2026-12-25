@@ -147,23 +147,32 @@ carrick_wire::mistakes! {
     /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
     ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
         says "renamed"];
+    /// A job on GitHub lets each crash start a program, and the machine runs out of memory.
+    ACrashMayStartAProgram => ["carrick-ladder crash::tests::a_job_stops_it_first" says "nobody stops it"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
+    /// A program that goes wrong takes the memory of the whole machine, and the ones beside it fail.
+    MemoryHasNoLimit => ["carrick-ladder no_program_takes_all_the_memory"
+        says "it got them all"] only_on "x86_64";
+    /// The memory of a program ran out, Docker says so too late, and the program's end counts as its answer.
+    WhoIsKilledHasAnswered => ["carrick-ladder native::tests::who_is_killed_hasnt_answered"
+        says "somebody killed it"] only_on "x86_64";
     /// A case waits for a later slice, and that one never hears of it.
     NobodyAsksForItAgain => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` waited for slice 4"];
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
-    /// A program has never been refused a call, and neither its record nor the list says so.
-    NobodyIsMissedOnTheList => ["carrick-ladder refused::tests::who_isnt_asked_is_on_the_list"
-        says "nobody misses `new`"];
-    /// A program stays on the list of those that were never asked, although it has been.
-    TheListKeepsWhoIsDone => ["carrick-ladder refused::tests::whoever_has_been_asked_leaves_the_list"
-        says "`done` can stay"];
+    /// A case that has to pass goes without a list of its calls, and nobody objects.
+    AnybodyMayGoUnheard => ["carrick-ladder refused::tests::only_a_later_slice_has_cases_that_nobody_hears"
+        says "`wait4` can go unheard"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
+    /// Whoever listens to a program's calls goes before the program has been ended. Linux refuses it every call from then on, and it goes
+    /// on with that.
+    TheListenerLetsGoFirst => ["carrick-ladder listen::tests::a_filter_stays_until_the_program_has_been_ended"
+        says "the filter went before the program"] only_on "x86_64";
     /// The part with its file leaves a test out, and no other part has it.
     ALongTestIsLost => ["carrick-ladder every_long_test_runs_once" says "left out, and in no part"];
     /// The part with a long test's file runs it too. That costs minutes, and nobody hears of it.
@@ -275,6 +284,9 @@ carrick_wire::mistakes! {
     TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
     /// A `.DS_Store` beside our crates is taken for one of them, and then nothing can be built.
     EveryNameIsACrate => ["carrick-ladder what_isnt_a_crate_is_left_alone" says "a stray file stops the build"];
+    /// The tests' slow host answers a report at once. So a test that only passes with such a host fails on a busy machine, and nowhere
+    /// else.
+    AReportIsAnsweredAtOnce => ["carrick-ladder a_report_is_answered_last" says "the report, and the question for a command"];
     /// Somebody's folder has an accent that follows its letter, and Rust's way to write that isn't TOML's.
     RustWritesTheFolder => ["carrick-ladder somebody_elses_crate" says "TOML parse error"];
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
@@ -283,6 +295,41 @@ carrick_wire::mistakes! {
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
+    /// A container never came, and only the listener's error is told, not Docker's.
+    TheReasonIsLost => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
+        says "no such image"] only_on "x86_64";
+    /// Nobody tells the listener that the container is gone, so it waits until its time is over.
+    NobodyHangsUp => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
+        says "hasn't called"] only_on "x86_64";
+    /// The refused calls of `wait4-groups` are taken for those of `wait4-clones`, because it is the same program.
+    ArgumentsDontCount => ["carrick-ladder native::tests::a_list_is_of_one_case" says "it is another case"]
+        only_on "x86_64";
+    /// A program says something else while somebody listens, and its calls are taken for all that it makes.
+    NobodyComparesWhoIsHeard => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
+        says "it said something else"] only_on "x86_64";
+    /// Somebody listens to a program only once, and what a thread did in that run is taken for what it always does.
+    OneRunSaysAllCalls => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_marked"
+        says "somebody listened once"] only_on "x86_64";
+    /// A log has two records of one case, and only the first one says that a call comes sometimes. That is lost.
+    TheSecondAnswerIsEnough => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
+        says "the mark is lost"];
+    /// A call that a program makes only sometimes isn't among its calls, and nobody waits for carrick to have it.
+    SometimesIsNever => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_marked"
+        says "all that it makes"] only_on "x86_64";
+    /// A program didn't make the call this time that somebody wanted to refuse, and counts as one that ends without it.
+    OneRefusalIsEnough => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_really_refused"
+        says "it came late"] only_on "x86_64";
+    /// Whoever listens lets the call through that he has to refuse.
+    NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
+    /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
+    ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
+        says "nobody saw the new call"];
+    /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
+    AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
+        says "it went on"] only_on "x86_64";
+    /// The refused calls of a record are of an older program, and nobody sees it.
+    AnyListWillDo => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
+        says "something is wrong"];
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];

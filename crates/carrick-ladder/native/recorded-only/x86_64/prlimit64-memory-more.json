@@ -1,0 +1,36 @@
+{
+  "program": "prlimit64",
+  "arch": "x86_64",
+  "program_sha256": "dcfc8d5eeba55de1b2aec7fcf59f5b554a1ac6e4d77786d6a5108bb2a97486fe",
+  "args": [
+    "memory-more"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 388,
+  "stdout_sha256": "dc0b05dd8ddc3ffcf950f7e878eb1753113aa7637f951176d1501d0c8eb356d5",
+  "stdout": "3 shared pages to read and write\n    addresses 3\n    data 0\n3 that grow down\n    addresses 3\n    data 0\n3 have become 5\n    addresses 2\n    data 2\nno address is left\n  a shared one -12\n  3 to write become 4 -12\n  3 to read become 4 -12\n  3 to write become 2 0\nno page is left that could be written\n  a shared one 0\n  3 to write become 4 -12\n  3 to read become 4 0\n  3 to write become 2 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3b9f6c2fcb4d27fe81b73b314d615522fac7e83363dc579b89798da231d0870c",
+    "noticed": [
+      1,
+      9,
+      11,
+      25,
+      56,
+      61,
+      302
+    ],
+    "unnoticed": []
+  }
+}

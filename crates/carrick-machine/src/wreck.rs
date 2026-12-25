@@ -49,12 +49,17 @@ pub struct Wreck {
     pub crashes: Vec<Crash>,
     /// Those of the CPUs that somebody asked in time.
     pub registers: Vec<(CpuId, RegisterFile)>,
+    /// If somebody gave up on it: what everybody waited for at that moment, a line for each thing. Empty otherwise.
+    pub stood: Vec<String>,
 }
 impl fmt::Display for Wreck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.why)?;
         for crash in &self.crashes {
             write!(f, "\n{crash}")?;
+        }
+        for line in &self.stood {
+            write!(f, "\n{line}")?;
         }
         if self.registers.is_empty() {
             f.write_str("\nnobody read the registers")?;
