@@ -108,7 +108,10 @@ pub const ALL: &[Facts] = &[
         Debian,
         theirs("debian-bash", "bin/bash", &["-c", "echo $((6 * 7))"]),
     ),
-    not_yet(Debian, shell("debian-one_by_one", ONE_BY_ONE)),
+    Facts {
+        after: EACH_BY_ITSELF,
+        ..as_on_linux(Debian, shell("debian-one_by_one", ONE_BY_ONE))
+    },
     Facts {
         after: PIPELINE,
         ..as_on_linux(Debian, shell("debian-demonstration", DEMONSTRATION))
@@ -124,7 +127,10 @@ pub const ALL: &[Facts] = &[
         ),
         ..as_on_linux(Alpine, somebodys("alpine-true", "bin/true"))
     },
-    not_yet(Alpine, shell("alpine-one_by_one", ONE_BY_ONE)),
+    Facts {
+        after: EACH_BY_ITSELF,
+        ..as_on_linux(Alpine, shell("alpine-one_by_one", ONE_BY_ONE))
+    },
     Facts {
         after: PIPELINE,
         ..as_on_linux(Alpine, shell("alpine-demonstration", DEMONSTRATION))
@@ -151,6 +157,11 @@ const PIPELINE: Option<After> = After::ends(
         exits(137),
     ],
     "the shell says 2 if it can't fork or has no pipe, 126 if it can't start `head`, 137 if `head` got no page and was ended, and otherwise what `head` said. `strace` has refused one call after another on real Linux",
+);
+/// The shell ends well, whatever has become of a program before the last line. But it may end itself first.
+const EACH_BY_ITSELF: Option<After> = After::ends(
+    &[exits(0), exits(1), exits(2), exits(127)],
+    "the shell says 1 if it can't keep its own output for later, as `>` needs it, 2 if it can't fork, and 127 if its loader finds no library. Else it ends well: what has become of `expr` stands in what the last line prints. `strace` has refused one call after another on real Linux",
 );
 /// What slice 3 has to show at its end.
 const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
@@ -194,13 +205,6 @@ const fn as_on_linux(image: Official, case: Case) -> Facts {
         image: Image::Official(image),
         due: Due::AlreadyIn(Slice(3)),
         ..Facts::of(case)
-    }
-}
-/// It still misses something that slice 3 brings.
-const fn not_yet(image: Official, case: Case) -> Facts {
-    Facts {
-        due: Due::With(Slice(3)),
-        ..as_on_linux(image, case)
     }
 }
 /// Slice 5 brings handlers. Their thin version may land before it: then these have to pass with it, and whoever builds it moves them.

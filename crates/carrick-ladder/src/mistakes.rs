@@ -9,6 +9,11 @@ carrick_wire::mistakes! {
     /// A record from the other CPU is as good as one from this one.
     ARecordFromTheWrongCpu => ["carrick-ladder a_record_for_another_program_is_refused"
         says "RecordError::ArchMismatch"];
+    /// A machine is stuck if a program takes long, whatever it does meanwhile. On a busy host some take very long.
+    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on"];
+    /// A program makes calls again and again, and a test waits for it for ever.
+    ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
+        says "it calls again and again"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -139,6 +144,10 @@ carrick_wire::mistakes! {
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
+    /// A test is ignored on arm64 Linux with no word about it, and the only job that has such a CPU is green.
+    NobodySaysWhy => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says why"];
+    /// That job is green whatever its tests ignore.
+    AnyoneMayBeIgnored => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says a word"];
     /// A case that is too slow for our own arm64 CPU is gone, and its name still stands there.
     ASlowOneIsNoCase => ["carrick-ladder whoever_is_too_slow_is_a_case" says "no case has these names"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
@@ -390,6 +399,4 @@ carrick_wire::mistakes! {
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];
-    /// A program is slow, because the machine has other work, and counts as one that hangs.
-    OnlyTheWholeTimeCounts => ["carrick-ladder run::tests::a_slow_program_gets_on" says "2 pieces are done"];
 }
