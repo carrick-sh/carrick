@@ -17,8 +17,10 @@ pub struct WholeMachine {
 record! {
     /// `struct sysinfo` of sysinfo(2), on a CPU with 64 bits.
     ///
-    /// Bare: only a program reads the numbers. Those for memory count bytes, because `unit` says 1. High memory is for CPUs with 32
-    /// bits, so there is none.
+    /// High memory is for CPUs with 32 bits, so there is none.
+    ///
+    /// Bare: only a program reads these. `up` is in seconds. `memory`, `free`, `shared`, `buffers`, `swap`, `free_swap`, `high` and
+    /// `free_high` count what `unit` says, and that is one byte. `loads` are averages, and `processes` is a count.
     pub struct Sysinfo {
         up: u64,
         loads: [u64; 3],
