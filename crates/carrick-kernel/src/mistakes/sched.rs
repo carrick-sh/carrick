@@ -5,9 +5,12 @@ carrick_wire::mistakes! {
         says "one waits, and no CPU takes the other"] only_waits 1;
     /// A thread of the kernel's own needs no user addresses. So its CPU gives back the space that it has, and goes on
     /// using it.
-    TheKernelsOwnThreadGivesItBack => [
-        "carrick-ladder an_old_space_waits_for_the_other_cpu" says "a space goes while CPU",
-        "carrick-ladder an_old_space_waits_for_every_cpu" says "the old space went, and a CPU has it"];
+    TheKernelsOwnThreadGivesItBack => ["carrick-ladder an_old_space_goes_beside_a_busy_cpu"
+        says "a space goes while CPU"];
+    /// The same, but its CPU keeps the space for as long as that thread runs. The program is long gone, and its memory isn't back.
+    TheKernelsOwnThreadKeepsASpace => [
+        "carrick-ladder an_old_space_goes_beside_a_busy_cpu" says "the old space stays, and only a CPU has it",
+        "carrick-ladder an_old_space_goes_from_every_cpu" says "the old space stays, and only a CPU has it"];
     /// A CPU is told twice of each thread that is ready. It comes at the first one, so only the count shows that.
     EachWakeTwice => ["carrick-ladder a_sleeping_cpu_is_woken_once"
         says "2 wakes for one thread, and its CPU was asleep"];
@@ -36,7 +39,7 @@ carrick_wire::mistakes! {
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "an object waits for nothing: it was granted, and it never ran"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
-    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
+    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "an idle CPU keeps a program's space"];
     /// A CPU takes a thread, and keeps the space of the one before it.
     SpaceNotSwitched => [
         "carrick-ladder two_programs_pass_a_token"

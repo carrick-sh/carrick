@@ -16,7 +16,7 @@ mod programs;
 mod threads;
 
 pub use crate::one_each::OneEach as Fake;
-pub use host::{Asked, Host, total};
+pub use host::{Asked, Host, stops_at, total};
 pub use memory::{FakeFlush, FakePte, FakeRoot, at_a_roots_end, frame_at, page_among_tables};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
@@ -943,7 +943,8 @@ unsafe impl Arch for FakeCpu {
         one.clock.notify_one()
     }
     fn idle() {
-        machine().idle(machine().cpu(here()))
+        machine().idle(machine().cpu(here()));
+        machine().stop_if_held(Host::WOKEN + u64::from(here().0), 1)
     }
     fn wake(cpu: CpuId) {
         machine().stop_if_held(Host::WAKES + u64::from(here().0), 1);

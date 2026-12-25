@@ -5,7 +5,7 @@
 //! `carrick-mem`'s own memory, and with Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Only the
 //! CPU, the scheduler and what is around those two are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
 //!
-//! **What it can't see:** memory's atomics, which aren't loom's, and an alert that is posted or read with a too weak order.
+//! **What it can't see:** memory's atomics, which aren't loom's but for the bits that say who gives, and an alert that is posted or read with a too weak order.
 //! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
 //! two end a process, because no scenario asks. And a child that a CPU takes while its parent's call or a kill still goes on:
 //! here it begins only when the others have stopped. The lists of mistakes name other tests for these.
@@ -79,6 +79,7 @@ mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
 mod linux_family;
 mod machine;
+mod memory;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(
     dead_code,

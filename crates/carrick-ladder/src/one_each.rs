@@ -8,9 +8,10 @@ use carrick_arch::{Arch, CpuId, Gpa};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Memory, Sys};
+use carrick_mem::{Memory, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
+    AlarmIs, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers,
+    Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -19,7 +20,7 @@ use core::{
     hint::spin_loop,
     mem::MaybeUninit,
     ops::Range,
-    ptr::from_ref,
+    ptr::{from_ref, null_mut},
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -34,8 +35,11 @@ pub enum Place {
     Counts(Count),
     /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
-    /// The same, and it goes to sleep now. It is in its queue already.
+    /// The same, and it goes to sleep now. It is in its queue already. But who lets it go on from here may be so fast that nobody
+    /// has to wake it, and then that one never comes to [`LetsGo`](Place::LetsGo).
     FallsAsleep,
+    /// It sleeps. Whoever lets it go on has to wake it, and does come to [`LetsGo`](Place::LetsGo).
+    Sleeps,
     /// This CPU has just opened a spinlock. It may still hold another one.
     Opens,
     /// It has just let somebody go on who slept. So that one has what it waited for, and this CPU holds no spinlock.
@@ -54,6 +58,8 @@ struct Then {
     call: unsafe fn(*mut ()) -> bool,
 }
 struct OneCpu {
+    /// Its thread's, once that has said so. Null until then.
+    word: AtomicPtr<Word<OneEach>>,
     list: DrainList,
     /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here, and there may be one inside
     /// another.
@@ -82,6 +88,7 @@ static ALL: All = All {
     drain: UnsafeCell::new(own_errands),
     cpus: [const {
         OneCpu {
+            word: AtomicPtr::new(null_mut()),
             list: DrainList::new(),
             then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
@@ -120,6 +127,10 @@ impl OneEach {
             }
             At::enter()
         }
+    }
+    /// This CPU's thread is this one from now on. So it can wait for memory that is on its way back.
+    pub fn runs(me: &Current<'static, OneEach>) {
+        here().word.store(from_ref(me.word()).cast_mut(), Relaxed)
     }
     /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`. `body` may do the same for
     /// another place.
@@ -228,6 +239,14 @@ impl Sys for OneEach {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
     }
+    fn with_me<R>(
+        f: impl FnOnce(&Current<'_, OneEach>, Option<&Space<OneEach>>) -> R,
+    ) -> Option<R> {
+        // SAFETY: `runs` got it from this CPU's thread, for ever.
+        let word: &'static _ = unsafe { here().word.load(Relaxed).as_ref()? };
+        // SAFETY: the same thread is running.
+        Some(f(&unsafe { Current::new(word) }, None))
+    }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
         let may = crate::fake_cpu::may_allocate();
@@ -259,6 +278,7 @@ unsafe impl Platform for OneEach {
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
+            OneEach::here_is(Place::Sleeps);
             while !seat.queued.swap(false, Acquire) {
                 Cpu::idle();
                 Cpu::cpu().pending.swap(0, SeqCst);

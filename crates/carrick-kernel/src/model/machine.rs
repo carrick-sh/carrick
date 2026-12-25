@@ -10,8 +10,8 @@ use crate::{
     Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Ref, Sys};
-use carrick_sync::{At, Keep, MembersL, SpinLock};
+use carrick_mem::{Memory, Ref, Space, Sys};
+use carrick_sync::{At, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
 use loom::{
     sync::atomic::{AtomicU32, fence},
@@ -82,6 +82,8 @@ std::thread_local! {
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
+    /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
+    static ME: Cell<*const ()> = Cell::new(null());
 }
 
 /// All that one order's machine has.
@@ -116,6 +118,10 @@ pub fn first_program<S: Sys>() -> &'static OnceCell<Program<S>> {
 
 /// A machine for this order. Whoever calls this is its first CPU.
 pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
+    start_with(FRAMES, kinds)
+}
+/// The same with so many frames of RAM.
+pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     STACK_OF.take();
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
@@ -125,7 +131,7 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
         // SAFETY: once in this order. Frame 0 is nobody's.
         memory: unsafe {
             Memory::new(
-                Frame(1).start()..Frame(FRAMES as u64).start(),
+                Frame(1).start()..Frame(frames as u64).start(),
                 Gpa(0)..Gpa(0),
             )
         },
@@ -181,6 +187,10 @@ fn sit_down<const ONE: bool>(cpu: usize) {
         Cpu::cpu().set_space(null());
         ThisCpu::install(place, Ticks(0), ground)
     }
+}
+/// This CPU's thread is this one from now on. So it can wait for memory that is on its way back.
+pub fn runs<const ONE: bool>(me: Current<'static, Loom<ONE>>) {
+    ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
 }
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
@@ -306,6 +316,11 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
+        let me = ME.with(Cell::get).cast::<Word<Self>>();
+        // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
+        Some(f(&unsafe { Current::new(me.as_ref()?) }, None))
     }
 }
 

@@ -9,8 +9,8 @@ use crate::{
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
-    Alert, Alerts, At, AtomPtr, ChangeL, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
-    MembersL, ObjectL, Top, Word,
+    Alert, Alerts, At, AtomPtr, AtomU64, ChangeL, Current, Drain, Gate, Keep, Killed, Law, Level,
+    Locked, MembersL, ObjectL, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
 use core::{
@@ -38,6 +38,10 @@ pub struct Thread<S: Sys> {
     pub(crate) space: S::Ptr<Space<S>>,
     /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
     pub(crate) lent: Gate<Lent, ObjectL, S>,
+    /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
+    pub(crate) wants_memory: S::U64,
+    /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
+    pub(crate) has_fault: S::U64,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -107,6 +111,8 @@ impl<S: Sys> Thread<S> {
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
+            wants_memory: S::U64::new(0),
+            has_fault: S::U64::new(0),
             errand: Errand::new(),
         }
     }
@@ -141,7 +147,13 @@ impl<S: Sys> Thread<S> {
     }
     /// It never keeps a CPU for long: it is the kernel's own, or on its way out. So the scheduler lets it go
     /// first. Whoever runs programs that only compute can still end them.
+    ///
+    /// Or it has waited for memory. Then it may be in the middle of something that others wait for, such as a turn at a pipe, and it
+    /// didn't choose to give up its CPU there. That goes for the one time that it's queued after such a wait, and not for the next.
     pub(crate) fn is_prompt(&self) -> bool {
+        if self.wants_memory.load(Relaxed) != 0 && !wrong!(MemoryComesBehindPrograms) {
+            return true;
+        }
         let own = self.program.is_none() && !wrong!(CommandsWaitTheirTurn);
         own || self.word.alive().is_err() && !wrong!(KilledSleeperWaitsItsTurn)
     }
@@ -376,6 +388,11 @@ impl<'a, S: Sys> Cx<'a, S> {
                 self.space.is_active(),
                 "a CPU runs a program, and has another space than the program's",
             );
+            S::memory().frames.check_all_is_back();
+            check(
+                !self.space.is_ending(),
+                "PAGE: a program goes on, and it was refused a page",
+            );
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
             let trap = S::A::enter_user(self.regs);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
@@ -427,7 +444,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
-                match self.space.resolve(&mut self.at, &self.me, va, access) {
+                self.thread.has_fault.store(1, Relaxed);
+                let done = self.space.resolve(&mut self.at, &self.me, va, access);
+                self.thread.has_fault.store(0, Relaxed);
+                match done {
                     Ok(()) => {}
                     Err(AccessError::Fault { .. }) => {
                         if !wrong!(FaultEndsNobody) {
@@ -447,7 +467,10 @@ impl<'a, S: Sys> Cx<'a, S> {
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);
                         }
-                        process.end(&mut self.at, Kill::OutOfMemory)
+                        process.end(&mut self.at, Kill::OutOfMemory);
+                        if wrong!(AnEndTakesMemory) {
+                            drop(S::memory().frames.take(&mut self.at))
+                        }
                     }
                 }
             }
