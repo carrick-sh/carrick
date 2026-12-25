@@ -1,0 +1,23 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "aarch64",
+  "program_sha256": "e42565107a33a5c81045b93653c8efb531c9867ad0c4d072ee589057bb3395b0",
+  "args": [
+    "signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2962,
+  "stdout_sha256": "acd4e84447254f8b0a38855c01f4b02b0b3097fb55f000a10ace8e8113cb0545",
+  "stdout": "a handler hears a signal, again and again\n  CLOCK_REALTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_MONOTONIC \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_BOOTTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_TAI \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_PROCESS_CPUTIME_ID \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\nwith SA_RESTART\n  CLOCK_REALTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_MONOTONIC \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_BOOTTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_TAI \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_PROCESS_CPUTIME_ID \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    both times have one place -4\n      nearly all of it is left 1\n    TIMER_ABSTIME -4\n      it says what is left 0\nsignals that nobody has a handler for\n  SIGURG, 20 milliseconds 0\n    so much has passed 1\n    it says what is left 0\na child is stopped twice while it sleeps, and goes on\n  so many stops have come while it slept 2\n  50 milliseconds 0\n    so much has passed 1\n  its end 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

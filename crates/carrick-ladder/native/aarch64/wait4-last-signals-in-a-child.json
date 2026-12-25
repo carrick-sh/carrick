@@ -1,0 +1,19 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "3ea1d8bf793a3bcec77fdc166aee3f1bffd0a3a0ba203853763851c8b76c8635",
+  "args": [
+    "last-signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 2
+  },
+  "stdout_bytes": 25,
+  "stdout_sha256": "bda8a0dabb860d38284adb20afa8217973e1fba185e0b8e2cbb75a1fca7f1a9e",
+  "stdout": "this has to be process 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

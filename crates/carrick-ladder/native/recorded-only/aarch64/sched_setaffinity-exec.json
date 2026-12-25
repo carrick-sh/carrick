@@ -1,0 +1,33 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "aarch64",
+  "program_sha256": "db2f122416ca90f3b9d257a198110459edcb9299b8888dc1b8ea44531e644eb1",
+  "args": [
+    "exec"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 56,
+  "stdout_sha256": "d5673ef82ff470717430dd4158632d376fe9ecbd4bafaa234ed0a08c8312428f",
+  "stdout": "a program had one CPU, and the next one has only that 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f8600f66cb7d5646ac3fc6fc1d936cd147fe9549e7dcad160f44c1d772260628",
+    "noticed": [
+      64,
+      122,
+      123,
+      221
+    ],
+    "unnoticed": []
+  }
+}
