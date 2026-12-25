@@ -2230,25 +2230,30 @@ enum Turn {
 }
 /// Two CPUs that do one thing after the other, thousands of times. Whoever waits sleeps. If it computed instead, a busy host would let
 /// it do so for a whole time slice at each turn, while the other one can't begin.
-struct Turns {
-    now: Mutex<Turn>,
+struct Turns<T = Turn> {
+    now: Mutex<T>,
     changed: Condvar,
 }
-impl Turns {
-    const fn new() -> Turns {
+impl<T: Copy> Turns<T> {
+    const fn from(first: T) -> Turns<T> {
         Turns {
-            now: Mutex::new(Turn::Childs),
+            now: Mutex::new(first),
             changed: Condvar::new(),
         }
     }
-    fn goes_to(&self, to: Turn) {
+    fn goes_to(&self, to: T) {
         *self.now.lock().expect("a panic ends the process") = to;
         self.changed.notify_one()
     }
-    fn until(&self, may: impl Fn(Turn) -> bool) -> Turn {
+    fn until(&self, may: impl Fn(T) -> bool) -> T {
         let now = self.now.lock().expect("a panic ends the process");
         let now = self.changed.wait_while(now, |now| !may(*now));
         *now.expect("a panic ends the process")
+    }
+}
+impl Turns {
+    const fn new() -> Turns {
+        Turns::from(Turn::Childs)
     }
     /// For the parent's CPU. It waits for its turn, and there may be none any more.
     fn is_the_parents(&self) -> bool {

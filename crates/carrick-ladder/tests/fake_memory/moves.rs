@@ -428,6 +428,14 @@ enum Does {
     /// To a page that stays, in the same block as the first ones that go.
     WritesBeside,
 }
+/// What the two CPUs are at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Now {
+    Moves,
+    Touches,
+    HasTouched,
+    Over,
+}
 /// At each of the kernel's looks at a frame in turn, another CPU uses a page of the old place or of the new one. If it has to wait, the
 /// move goes on. There is never a hole at the new place, and no write is lost.
 #[test]
@@ -436,26 +444,12 @@ fn a_touch_at_any_look_of_a_move() {
     static ASKED: Mutex<Option<(Ref<Space>, Does)>> = Mutex::new(None);
     /// The byte that it found or wrote, and `None` if it couldn't.
     static FOUND: Mutex<Option<u8>> = Mutex::new(None);
-    static TURN: AtomicU32 = AtomicU32::new(MOVES);
-    const MOVES: u32 = 0;
-    /// The other CPU's.
-    const TOUCHES: u32 = 1;
-    const DONE: u32 = 2;
-    const OVER: u32 = 3;
+    static TURN: Turns<Now> = Turns::from(Now::Moves);
     /// The other CPU writes this.
     const WROTE: u8 = 253;
     /// Which of the pages.
     const WHICH: usize = 6;
     const BESIDE: usize = BLOCK - 4;
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
     /// It may have been before the move or after it.
     fn touches(cx: &mut Cx, space: &Space, does: Does) -> Option<u8> {
         let at = |page: usize| pages(page as u64, 1).start;
@@ -479,17 +473,17 @@ fn a_touch_at_any_look_of_a_move() {
     alone("moves::a_touch_at_any_look_of_a_move", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now == TOUCHES || now == OVER) != OVER {
+                while TURN.until(|now| matches!(now, Now::Touches | Now::Over)) == Now::Touches {
                     let asked = ASKED.lock().expect("a panic ends the process").take();
                     let (space, does) = asked.expect("it was asked");
-                    let goes_on = || TURN.store(MOVES, Release);
+                    let goes_on = || TURN.goes_to(Now::Moves);
                     let found = OneEach::during(Place::FallsAsleep, goes_on, || {
                         Active::with(cx, &space, |cx, space| touches(cx, space, does))
                     });
                     *FOUND.lock().expect("a panic ends the process") = found;
                     drop(space);
                     cx.drain();
-                    TURN.store(DONE, Release)
+                    TURN.goes_to(Now::HasTouched)
                 }
                 return;
             }
@@ -512,8 +506,8 @@ fn a_touch_at_any_look_of_a_move() {
                             // While it has the machine's memory, it can't wait for anybody who needs some.
                             let may = !OneEach::has_the_memory();
                             if may {
-                                TURN.store(TOUCHES, Release);
-                                came.set(Some(until(|now| now != TOUCHES)))
+                                TURN.goes_to(Now::Touches);
+                                came.set(Some(TURN.until(|now| now != Now::Touches)))
                             }
                         }
                     };
@@ -522,14 +516,14 @@ fn a_touch_at_any_look_of_a_move() {
                     });
                     assert_eq!(done, Ok(()));
                     match came.get() {
-                        None => TURN.store(TOUCHES, Release),
+                        None => TURN.goes_to(Now::Touches),
                         Some(now) => {
                             met += 1;
-                            waited += u32::from(now == MOVES)
+                            waited += u32::from(now == Now::Moves)
                         }
                     }
-                    until(|now| now == DONE);
-                    TURN.store(MOVES, Release);
+                    TURN.until(|now| now == Now::HasTouched);
+                    TURN.goes_to(Now::Moves);
                     let found = FOUND.lock().expect("a panic ends the process").take();
                     let (is, beside) = Active::with(cx, &space, |cx, space| {
                         let new = byte(cx, space, (TO.0 + WHICH) as u64);
@@ -556,7 +550,7 @@ fn a_touch_at_any_look_of_a_move() {
                     }
                 }
             }
-            TURN.store(OVER, Release);
+            TURN.goes_to(Now::Over);
             println!("{met} touches came in the middle, and {waited} of them had to wait");
             assert!(waited > 100, "only {waited} had to wait")
         })
