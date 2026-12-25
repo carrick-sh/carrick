@@ -42,7 +42,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2},
-    run::{launch, launch_case, status},
+    run::{launch, launch_case, status, watched},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -124,10 +124,6 @@ const NEVER_END: &[&str] = &[
 const NOT_YET: &[&str] = &[
     // Threads, and a wait with a signal to its caller.
     "clones", "waits",
-    // What no program needs yet: a child that ends with another signal, limits that nobody holds, and what belongs to another
-    // process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1",
-    "wait4-last-signals",
 ];
 
 /// A program, and all that each run of it needs.
@@ -175,7 +171,7 @@ fn machine(cpus: u32) -> Machine {
     // all are there. On KVM it needs between 152 and 156 MiB then.
     let memory = u64::from(cpus) * (256 << 20);
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT.time() / 4).expect("a machine")
+    watched(machine.start(LIMIT.time() / 4).expect("a machine"))
 }
 
 /// One machine, and what it had when nobody had run in it yet.
@@ -531,7 +527,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 57] = [
+const AFTER: [(&str, &[End]); 61] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -563,12 +559,16 @@ const AFTER: [(&str, &[End]); 57] = [
     ("forksnapshot", &[exits(0), exits(101), ABORTS]),
     ("mmaprecl", &[exits(0), exits(101), ABORTS]),
     ("mmapzerofill", &[exits(0), exits(101), ABORTS]),
-    // They ask what `dup` or a child does, and that is one of the answers.
+    // They ask what `dup`, a child or a call for memory does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
+    ("prlimit64-memory", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
     ("wait4-clones", &[exits(0), exits(1)]),
+    ("wait4-clones-usr1", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
     ("wait4-ignored", &[exits(0), exits(1)]),
+    ("wait4-after-exec", &[exits(0), exits(1)]),
+    ("wait4-last-signals", &[exits(0), exits(1)]),
     ("wait4-options", &[exits(0), exits(1)]),
     // It counts those that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),

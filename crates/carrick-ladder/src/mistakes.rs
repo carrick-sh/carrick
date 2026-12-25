@@ -275,6 +275,9 @@ carrick_wire::mistakes! {
     TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
     /// A `.DS_Store` beside our crates is taken for one of them, and then nothing can be built.
     EveryNameIsACrate => ["carrick-ladder what_isnt_a_crate_is_left_alone" says "a stray file stops the build"];
+    /// The tests' slow host answers a report at once. So a test that only passes with such a host fails on a busy machine, and nowhere
+    /// else.
+    AReportIsAnsweredAtOnce => ["carrick-ladder a_report_is_answered_last" says "the report, and the question for a command"];
     /// Somebody's folder has an accent that follows its letter, and Rust's way to write that isn't TOML's.
     RustWritesTheFolder => ["carrick-ladder somebody_elses_crate" says "TOML parse error"];
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.

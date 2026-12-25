@@ -883,6 +883,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("prlimit64")
     },
     Case {
+        name: "prlimit64-memory",
+        args: &["memory"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
@@ -897,6 +902,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("rt_sigprocmask"),
     Case::plain("sigaltstack"),
     Case::plain("wait4"),
+    Case {
+        name: "wait4-after-exec",
+        args: &["after-exec"],
+        brings: &["wait4"],
+        ..Case::plain("wait4")
+    },
     Case {
         name: "wait4-clones",
         args: &["clones"],
@@ -1050,16 +1061,7 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
 }
-const UNFINISHED: &[(&str, Lacks)] = &[
-    ("waits", Lacks::Everywhere),
-    ("clones", Lacks::Everywhere),
-    ("prlimit64-each", Lacks::Everywhere),
-    ("prlimit64-others", Lacks::Everywhere),
-    ("robust_list-others", Lacks::Everywhere),
-    ("wait4-clones-usr1", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("wait4-last-signals", Lacks::As(Form::First)),
-];
+const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere), ("clones", Lacks::Everywhere)];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
