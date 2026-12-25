@@ -127,16 +127,8 @@ fn folder_of_links(packer: &mut Packer<'_>, path: &str, names: &[String]) {
             .expect("a new name")
     }
 }
-/// The host maps the file, and the kernel hears where.
-fn mapped(file: &File) -> ImageBytes {
-    let there = FakeCpu::map_image(file);
-    let len = there.end.0 - there.start.0;
-    // SAFETY: it was mapped just now.
-    let bytes = unsafe { ImageBytes::new::<Fake>(there.start, len) };
-    bytes.expect("it's in its area")
-}
 fn root_of(image: &Image) -> Node {
-    Node::root_of(mapped(image.file())).expect("a good image")
+    Node::root_of(FakeCpu::image(image.file())).expect("a good image")
 }
 
 /// The bytes of a small packed file, to be damaged. What lies behind these is zero.
@@ -702,11 +694,9 @@ fn a_read_ends_with_the_file() {
             }
         }));
         let space = Space::<Fake>::new(cx.at).expect("room");
-        let pages = VaRange {
-            start: UserVa::new(START).expect("an address of a program"),
-            pages: Pages(ROOM / PAGE),
-        };
-        map_pages(&space, cx.at, cx.me, pages, WRITE).expect("room");
+        let start = UserVa::new(START).expect("a user address");
+        let pages = Pages(ROOM / PAGE);
+        map_pages(&space, cx.at, cx.me, VaRange { start, pages }, WRITE).expect("room");
         for size in sizes {
             let file = cx.go(&root, &size.to_string());
             assert_eq!(cx.attr(&file).expect("its size").size, size as u64);

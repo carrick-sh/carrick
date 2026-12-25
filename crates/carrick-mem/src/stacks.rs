@@ -23,6 +23,10 @@ struct FreeStacks {
     ///
     /// Bare: a count of bytes.
     deepest: usize,
+    /// The deepest use of all that there ever were, as [`check`](Stacks::check) saw it last.
+    ///
+    /// Bare: a count of bytes.
+    measured: usize,
     /// How many somebody has.
     ///
     /// Bare: a count of stacks.
@@ -112,6 +116,7 @@ impl<S: Sys> Stacks<S> {
                 spares: 0,
                 places,
                 deepest: 0,
+                measured: 0,
                 out: 0,
             }),
         }
@@ -122,44 +127,44 @@ impl<S: Sys> Stacks<S> {
     pub fn out(&self, at: &mut At<'_, Drain>) -> usize {
         self.free.with(at, |free, _| free.out)
     }
+    /// How deep any thread has ever gone, as [`Memory::check`](crate::Memory::check) saw it last. The measure can be too low by less than
+    /// one frame, as in [`StackUse::leaves_a_quarter`].
+    ///
+    /// Bare: a count of bytes.
+    pub fn deepest(&self, at: &mut At<'_, Drain>) -> usize {
+        self.free.with(at, |free, _| free.measured)
+    }
+    /// What the check says of a thread that went too deep.
+    pub const TOO_DEEP: &str = "STACK: a thread used more than 12 KiB of its stack";
     /// Each is spare or somebody has it, and no thread has ever used more than [`MOST`] of its stack. That goes
-    /// for those in use too: what it reads is far below where a thread may be.
+    /// for those in use too: nobody runs, and it only reads.
     ///
     /// # Safety
     /// Nobody makes a stack meanwhile, or gives one back.
     pub(crate) unsafe fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
-        const DEEP: &str = "STACK: a thread used more than 12 KiB of its stack";
-        let (mut made, mut from) = (0, 0);
+        let (mut made, mut from, mut deepest) = (0, 0, 0);
         while let Some(place) = self.free.with(at, |free, _| free.places.next(from)) {
             (made, from) = (made + 1, place + 1);
             if wrong!(NobodyMeasuresStacks) {
                 continue;
             }
             let lowest = S::A::stack_at(place);
-            let unused = (0..KernelStack::LEN - MOST).step_by(8).all(|i| {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "it looks for what a thread wrote"
-                )]
-                // SAFETY: `map` has filled it, because nobody is still at that, says the caller. So nobody unmaps it
-                // either, and no thread should be this deep.
-                let word = unsafe { lowest.add(i).cast::<u64>().read_volatile() };
-                word == KernelStack::UNUSED
-            });
-            if !unused {
-                return Err(DEEP);
-            }
+            // Only where nobody has been so far. So this doesn't read again and again what every thread uses.
+            // SAFETY: `map` has filled it, because nobody is still at that, says the caller. So nobody unmaps it either.
+            let more = unsafe { StackUse::of(lowest, KernelStack::LEN - deepest) };
+            deepest += more.deepest
         }
         self.free.with(at, |free, _| {
+            free.measured = deepest.max(free.deepest);
+            if free.measured > MOST {
+                return Err(Self::TOO_DEEP);
+            }
             let spares = free.spare.walk(|_| Ok(()))?;
             if spares != free.spares || spares + free.out != made {
                 return Err("STACK: a stack got lost");
             }
             if spares >= STAY + AT_ONCE {
                 return Err("STACK: more stacks stay than should");
-            }
-            if free.deepest > MOST {
-                return Err(DEEP);
             }
             Ok(())
         })

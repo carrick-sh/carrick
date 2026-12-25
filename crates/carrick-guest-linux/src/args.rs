@@ -163,6 +163,52 @@ impl Argument<2> for GetrandomBuffer {
         at.buffer_of_getrandom(len)
     }
 }
+/// Where getcwd(2) puts its path.
+pub struct RoomForAPath {
+    at: Arg,
+    len: Arg,
+}
+impl RoomForAPath {
+    /// Where so many bytes of it go. If there isn't room for all, that is ERANGE, and comes before a bad address.
+    ///
+    /// Bare: a count of bytes.
+    pub fn whole(self, n: usize) -> Result<UserRange, Errno> {
+        if self.len.0 < n as u64 {
+            return Err(Errno::ERANGE);
+        }
+        self.at.range(n as u64)
+    }
+}
+impl Argument<2> for RoomForAPath {
+    type Read = RoomForAPath;
+    fn read([at, len]: [Arg; 2]) -> RoomForAPath {
+        RoomForAPath { at, len }
+    }
+}
+/// Where readlink(2) puts what a link leads to. Its length is an `int`, and 0 or less is EINVAL, before anything else.
+pub struct RoomForALink {
+    at: Arg,
+    /// Bare: a count of bytes.
+    len: u32,
+}
+impl RoomForALink {
+    /// Where the first bytes of so many go, as many as there is room for. Nobody else has to be there.
+    ///
+    /// Bare: a count of bytes.
+    pub fn first(self, n: usize) -> Result<UserRange, Errno> {
+        self.at.range((n as u64).min(self.len.into()))
+    }
+}
+impl Argument<2> for RoomForALink {
+    type Read = Result<RoomForALink, Errno>;
+    fn read([at, len]: [Arg; 2]) -> Self::Read {
+        let len = low_half(len.0);
+        if len.cast_signed() <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(RoomForALink { at, len })
+    }
+}
 /// Where the list of `readv` and `writev` is: [`Arg::pieces`].
 pub enum PieceList {}
 impl Argument<2> for PieceList {
@@ -598,13 +644,22 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
 }
 
 /// Where a record goes in the memory of the process that `clone` makes, and not in the caller's. After a `clone` without
-/// `CLONE_VM` the same address is another place there, so the caller can't write to it: there is no `put`.
+/// `CLONE_VM` the same address is another place there. So it goes to the child, which writes there itself: its number
+/// (`CLONE_CHILD_SETTID`).
 ///
-/// Whoever writes `clone` gives this what the new thread needs: it writes its number there itself (`CLONE_CHILD_SETTID`),
-/// and keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
+/// Slice 4: it also keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
 pub struct PlaceInTheChild<T> {
-    #[expect(dead_code, reason = "no thread writes there before clone is written")]
     place: Place<T>,
+}
+impl<T: Record> PlaceInTheChild<T> {
+    /// Only for the child itself. Anybody else would write into their own memory.
+    pub(crate) fn put_as_the_child<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        record: T,
+    ) -> Result<(), NotCopied> {
+        self.place.put(cx, record)
+    }
 }
 impl<T: Record> Argument<1> for PlaceInTheChild<T> {
     type Read = PlaceInTheChild<T>;

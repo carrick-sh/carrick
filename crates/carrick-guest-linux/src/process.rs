@@ -18,14 +18,32 @@ use carrick_linux_abi::{
     Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
-use carrick_sync::Killed;
+use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL};
 use carrick_wire::wrong;
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
 }
-#[derive(Clone, Default)]
-pub(crate) struct OfThread {}
+/// Where a child is to find its own number, if whoever made it wants that. It's here until the child has begun.
+pub(crate) struct OfThread<S: Sys> {
+    number_goes: Locked<NumberGoes, ObjectL, S>,
+}
+struct NumberGoes(Option<PlaceInTheChild<ChildTid>>);
+impl Law for NumberGoes {
+    /// Nobody waits for it. The child hears of it by an alert, `BEGINS`.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> OfThread<S> {
+    fn new(number_goes: Option<PlaceInTheChild<ChildTid>>) -> Self {
+        let number_goes = Locked::new(NumberGoes(number_goes));
+        OfThread { number_goes }
+    }
+}
+impl<S: Sys> Default for OfThread<S> {
+    fn default() -> Self {
+        OfThread::new(None)
+    }
+}
 
 impl From<Killed> for Early {
     fn from(_: Killed) -> Self {
@@ -58,20 +76,18 @@ arguments! {
     pub(crate) struct CloneArgs {
         flags: CloneFlags,
         stack: ChildStack,
-        #[expect(dead_code, reason = "2.4: CLONE_PARENT_SETTID")]
         parent_tid: Place<ParentTid>,
-        #[expect(dead_code, reason = "2.4: CLONE_CHILD_SETTID and CLONE_CHILD_CLEARTID")]
         child_tid: PlaceInTheChild<ChildTid>,
         #[expect(dead_code, reason = "slice 4: CLONE_SETTLS")]
         tls: Word,
     }
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
-/// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another, and with any signal that the
-/// child sends when it ends, or none.
+/// it's [`Tid::first_of`] that. Only what `fork` does is written, also glibc's, with the parent's stack or another, and with any signal
+/// that the child sends when it ends, or none.
 ///
-/// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
-/// The child writes `child_tid` itself, in its own memory.
+/// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So nobody looks at what `put` says.
+/// The child writes `child_tid` itself, in its own memory: [`begins`].
 ///
 /// With `CLONE_PIDFD` a descriptor goes where `parent_tid` would. There a bad place is EFAULT, and there is no child. This
 /// declaration has no room for that descriptor yet.
@@ -94,7 +110,45 @@ where
     } else {
         flags.at_its_end()
     };
-    new_process(cx, me, regs, at_its_end).map(Tid::first_of)
+    let mut told = Told {
+        to_its_parent: (flags.tells_the_parent()).then(|| args.parent_tid.read()),
+        to_itself: (flags.tells_the_child()).then(|| args.child_tid.read()),
+    };
+    if wrong!(TheParentHearsNoNumber) {
+        told.to_its_parent = None
+    }
+    #[cfg(carrick_planted)]
+    if wrong!(TheParentGetsTheNumber) {
+        let its_own = told.to_itself.take();
+        let child = new_process(cx, me, regs, at_its_end, told)?;
+        if let Some(place) = its_own {
+            let _forgotten = place.put_as_the_child(cx, Tid::first_of(child).into());
+        }
+        return Ok(Tid::first_of(child));
+    }
+    new_process(cx, me, regs, at_its_end, told).map(Tid::first_of)
+}
+/// Where a child's number goes, beside the answer to its parent. A bad place is no error.
+struct Told {
+    /// Into its parent's memory: `CLONE_PARENT_SETTID`.
+    to_its_parent: Option<Place<ParentTid>>,
+    /// Into its own: `CLONE_CHILD_SETTID`.
+    to_itself: Option<PlaceInTheChild<ChildTid>>,
+}
+/// The first thing that a child does, before its program's first instruction, if somebody wants it to find its own number. It has a
+/// copy of its parent's memory by now, and only it writes there.
+///
+/// If the place is bad, the program goes on, and nobody hears of it. If there is no memory for the page, the child has been ended.
+pub(crate) fn begins<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
+    let place = (me.family.number_goes).with(&mut cx.at, |place, _| place.0.take());
+    let Some(place) = place else {
+        return;
+    };
+    let number = Tid::first_of(me.process.family.member.pid());
+    let put = place.put_as_the_child(cx, number.into());
+    if put.is_err() && wrong!(ABadPlaceEndsTheChild) {
+        cx.end_process(Status::Signalled(Signal::SIGSEGV).into())
+    }
 }
 /// fork(2)
 pub(crate) fn fork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
@@ -102,7 +156,11 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, Some(Signal::SIGCHLD))
+    let nowhere = Told {
+        to_its_parent: None,
+        to_itself: None,
+    };
+    new_process(cx, me, regs, Some(Signal::SIGCHLD), nowhere)
 }
 /// A copy of this one, which goes on with `regs`, and to which the call answers 0.
 fn new_process<S: Sys>(
@@ -110,6 +168,7 @@ fn new_process<S: Sys>(
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
     at_its_end: Option<Signal>,
+    told: Told,
 ) -> Result<Pid, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -117,8 +176,11 @@ where
     regs.answer(().into());
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end);
-    let child = child.map_err(|why| no_child(cx, me, why))?;
-    let ready = me.copy(cx, child.member());
+    let mut child = child.map_err(|why| no_child(cx, me, why))?;
+    if told.to_itself.is_some() {
+        child.begins_with_an_alert()
+    }
+    let ready = me.copy(cx, child.member(), OfThread::new(told.to_itself));
     let promises = memory::can_be_promised_twice::<S>;
     let ready = ready.and_then(|roles| Ok(cx.fork(roles, promises, |copy| *copy = regs)?));
     let ready = match ready {
@@ -137,11 +199,29 @@ where
             return Err(why);
         }
     };
+    // The child's memory is what it was before this. And nobody runs in there yet: if somebody else has the parent's memory, as a child
+    // with `CLONE_VM` has, it finds the number at its first look, as on Linux. clone(2) only promises it before the call is back.
+    let number = Tid::first_of(child.member().pid());
+    let mut place = told.to_its_parent;
+    let mut put = Ok(());
+    if !wrong!(TheParentHearsTooLate) {
+        put = place
+            .take()
+            .map_or(put, |place| place.put(cx, number.into()))
+    }
     let done = member.commit(&mut cx.at, ready, child);
-    done.map_err(|why| match why {
+    let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::ends_it(cx, me),
-    })
+    })?;
+    #[cfg(carrick_planted)]
+    if let Some(place) = place {
+        put = place.put(cx, number.into())
+    }
+    if wrong!(ABadPlaceRefusesTheFork) {
+        put?
+    }
+    Ok(child)
 }
 arguments! {
     pub(crate) struct Wait4Args {

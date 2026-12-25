@@ -1,5 +1,7 @@
-//! `scripts/limits.sh` warns of a job that comes close to its limit. Nobody would notice if it stopped doing that.
+//! `scripts/limits.sh` warns of a job that comes close to its limit. Nobody would notice if it stopped doing that. And
+//! `scripts/checks.sh` keeps one of them short.
 #![cfg(unix)]
+use carrick_ladder::part::not_in_one;
 use std::{
     env, fs,
     io::Write,
@@ -146,4 +148,69 @@ fn our_own_workflow_lacks_nothing() {
     let (said, good) = says(&ours, "60 checks\n");
     assert!(good, "{said}");
     assert!(said.contains(": checks\n"), "{said}");
+}
+
+/// Here it has no machine, and says what it asks cargo for, one word on each line.
+fn asked_by(part: &str) -> Option<Vec<String>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
+    let path = env::var("PATH").expect("where programs are");
+    let mut sh = Command::new("sh");
+    sh.arg(root().join("scripts/checks.sh")).arg(part);
+    sh.env("PATH", format!("{}:{path}", folder.display()));
+    let out = sh.output().expect("sh");
+    let asked = String::from_utf8(out.stdout).expect("text");
+    let asked = asked.lines().map(str::to_owned).collect();
+    out.status.success().then_some(asked)
+}
+/// What stands behind each of these flags.
+fn behind(asked: &[String], flag: &str) -> Vec<String> {
+    let pairs = asked.windows(2).filter(|pair| pair[0] == flag);
+    pairs.map(|pair| pair[1].clone()).collect()
+}
+/// CI runs the job `checks` on several machines. Each file of the ladder's tests has to be in one of its parts, also one that comes
+/// tomorrow, and so has each crate. And the workflow has to start every part.
+#[test]
+fn every_test_is_in_one_part() {
+    let [long, rest, kernel, others] = ["long", "rest", "kernel", "others"]
+        .map(|part| asked_by(part).unwrap_or_else(|| panic!("{part} fails")));
+    assert!(asked_by("all").is_none(), "it has no such part");
+
+    let ours = fs::read_dir(root().join("crates/carrick-ladder/tests")).expect("our tests");
+    let ours = ours.map(|file| file.expect("a file").path());
+    let ours = ours.filter(|file| file.extension().is_some_and(|is| is == "rs"));
+    let name = |file: PathBuf| file.file_stem().expect("a name").to_string_lossy().into();
+    let ours: Vec<String> = ours.map(name).collect();
+    let files = [&long, &rest].map(|asked| behind(asked, "--test"));
+    assert_eq!(not_in_one(&ours, &files), [""; 0]);
+    assert!(!files[0].is_empty(), "{long:?}");
+    // What `--all-targets` has beside the files, and the examples in the documentation.
+    for more in ["--lib", "--bins", "--examples", "--benches", "--doc"] {
+        assert!(rest.iter().any(|it| it == more), "{more}: {rest:?}");
+    }
+
+    // Whatever the last part leaves out is in another one, or in the job `sync`.
+    let mut elsewhere = behind(&kernel, "-p");
+    elsewhere.extend(["carrick-ladder".to_owned(), "carrick-sync".to_owned()]);
+    assert_eq!(
+        not_in_one(&behind(&others, "--exclude"), &[elsewhere]),
+        [""; 0]
+    );
+    for part in [&kernel, &others] {
+        assert!(part.iter().any(|it| it == "--all-targets"), "{part:?}");
+    }
+
+    let made_up = ["one", "two", "three"].map(str::to_owned);
+    let parts = [
+        vec!["one".to_owned(), "two".to_owned()],
+        vec!["two".to_owned()],
+    ];
+    let wrong = ["two: in 2 parts", "three: in 0 parts"];
+    assert_eq!(not_in_one(&made_up, &parts), wrong);
+
+    let checks = fs::read_to_string(root().join(".github/workflows/checks.yml"));
+    let checks = checks.expect("our workflow");
+    if checks.contains("scripts/checks.sh ${{ matrix.part }}") {
+        let all = "part: [long, rest, kernel, others]";
+        assert!(checks.contains(all), "one part has no machine");
+    }
 }

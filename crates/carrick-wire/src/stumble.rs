@@ -283,7 +283,8 @@ pub enum Spots {
     },
     /// There, once.
     At(Place),
-    /// There, once. If that's a page fault, its thread goes on only once somebody else has ended its process. A call doesn't wait.
+    /// There, once, and its thread goes on only once somebody else has ended its process. It does so in a page fault
+    /// without memory, and before a wait. A call without memory doesn't stay.
     Late(Place),
     /// There, and at every place that anybody comes to after that.
     From(Place),
@@ -363,6 +364,8 @@ pub struct Stumbling {
     notes: AtomicU64,
     /// How often a thread has come to the [`Place`] in `at`, until it happened there. `list` can't say so: it ends at some point.
     there: AtomicU64,
+    /// How deep any thread has ever gone on its stack, as it was when `quiet` was written.
+    deepest: AtomicU64,
     noted: [AtomicU64; Noted::ALL],
     /// The first of these.
     log: [AtomicU64; LOG],
@@ -397,9 +400,9 @@ struct Row {
     first: AtomicU64,
     any: AtomicU64,
 }
-const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 7);
+const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 8);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 112 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 7,
+    size_of::<Stumbling>() == 120 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 8,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
@@ -469,6 +472,12 @@ impl Stumbling {
     /// Bare: how many there were.
     pub fn is_quiet_after(&self, launches: u32) -> bool {
         self.quiet.load(Acquire) == launches
+    }
+    /// How deep any thread of the machine has ever gone on its stack, as the kernel saw it when all was quiet.
+    ///
+    /// Bare: a count of bytes.
+    pub fn deepest(&self) -> u64 {
+        self.deepest.load(Relaxed)
     }
 }
 /// For the kernel.
@@ -551,7 +560,10 @@ impl Stumbling {
         }
     }
     /// Every CPU is idle, and nothing is left of any program.
-    pub fn is_quiet(&self) {
+    ///
+    /// Bare: `deepest` is a count of bytes.
+    pub fn is_quiet(&self, deepest: usize) {
+        self.deepest.store(deepest as u64, Relaxed);
         self.quiet.store(self.launches.load(Relaxed), Release)
     }
 }
@@ -574,7 +586,7 @@ mod build {
         }
         pub const fn note(&self, _: Noted) {}
         /// Nobody waits for that in this build.
-        pub const fn is_late(&self) -> bool {
+        pub const fn is_late(&self, _: Stumble) -> bool {
             false
         }
     }
@@ -659,10 +671,14 @@ mod build {
             }
             stumbles
         }
-        /// Its thread lacks something, and is to wait until somebody else has ended its process: [`Spots::Late`].
-        pub fn is_late(&self) -> bool {
-            let is_late = |here: &Stumbling| here.how.load(Relaxed) == Spots::LATE;
-            self.lacked.load(Relaxed) && stumbling().is_some_and(is_late)
+        /// This has just happened to its thread, which is to stay there until somebody else has ended its process:
+        /// [`Spots::Late`].
+        pub fn is_late(&self, what: Stumble) -> bool {
+            let is_late = |here: &Stumbling| {
+                here.how.load(Relaxed) == Spots::LATE && here.what.load(Relaxed) == what.word()
+            };
+            let has_happened = what == Stumble::WaitOnce || self.lacked.load(Relaxed);
+            has_happened && stumbling().is_some_and(is_late)
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {

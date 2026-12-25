@@ -139,6 +139,20 @@ impl<C: Cpu> OpenFlag<C> {
     pub const ASYNC: Self = Self::bit(0o20000);
     pub const NOATIME: Self = Self::bit(0o1000000);
     pub const CLOEXEC: Self = Self::bit(0o2000000);
+    /// It has to be a folder.
+    pub const DIRECTORY: Self = Self::bit(C::O_DIRECTORY);
+    /// A link at the end is a mistake.
+    pub const NOFOLLOW: Self = Self::bit(C::O_NOFOLLOW);
+    pub const CREAT: Self = Self::bit(0o100);
+    pub const EXCL: Self = Self::bit(0o200);
+    pub const TRUNC: Self = Self::bit(0o1000);
+    /// Only a place in the tree.
+    pub const PATH: Self = Self::bit(0o10000000);
+    /// `O_TMPFILE` is this one and [`DIRECTORY`](Self::DIRECTORY).
+    pub const NAMELESS: Self = Self::bit(0o20000000);
+    /// `O_DSYNC`. `O_SYNC` is this one and [`FILE_SYNC`](Self::FILE_SYNC).
+    pub const DATA_SYNC: Self = Self::bit(0o10000);
+    pub const FILE_SYNC: Self = Self::bit(0o4000000);
 
     /// Builds with exactly one bit, and outside the [`Access`]. Whether a flag of no bits is set, or one of several, has
     /// no single answer.

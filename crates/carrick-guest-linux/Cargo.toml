@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 carrick-arch.workspace = true
 carrick-elf.workspace = true
+carrick-files.workspace = true
 carrick-kernel.workspace = true
 carrick-linux-abi.workspace = true
 carrick-mem.workspace = true
@@ -24,6 +25,8 @@ carrick-wire.workspace = true
 [dev-dependencies]
 # For its fake CPU.
 carrick-ladder.workspace = true
+# It packs their images.
+carrick-linux.workspace = true
 
 # On the host it knows both, for its tests.
 [target.'cfg(any(target_arch = "aarch64", not(target_os = "none")))'.dependencies]
