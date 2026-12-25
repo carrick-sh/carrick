@@ -793,10 +793,10 @@ impl Linux {
         }
         for &call in &refused.sometimes {
             if !comes(|| self.ends_without(case, record, call))? {
+                let call = refused::name(call, arch);
                 eprintln!(
-                    "{}: NOT CHECKED without {}: it is on the list, but in {LISTENS} more runs it never came",
-                    case.name,
-                    refused::name(call, arch)
+                    "{}",
+                    crate::take::not_checked(case.name, arch, &call, LISTENS)
                 )
             }
         }

@@ -16,7 +16,7 @@ use crate::{
 use carrick_wire::wrong;
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -41,27 +41,48 @@ fn arch_of(name: &str) -> Option<TargetArch> {
     all.find(|arch| arch.name() == name)
 }
 
-/// Puts every new record of a log into this folder, as `native` has them, and says which files these are. If one of them
-/// doesn't fit, it writes none.
-pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
+/// A call that comes only sometimes didn't come when somebody wanted to refuse it. So nobody knows whether the program needs it.
+pub fn not_checked(case: &str, arch: TargetArch, call: &str, tries: usize) -> String {
+    let arch = arch.name();
+    format!(
+        "{NOT_CHECKED}{arch} {case} without {call}: it is on the list, but in {tries} more runs it never came"
+    )
+}
+const NOT_CHECKED: &str = "NOT CHECKED ";
+
+/// What a log had for us.
+#[derive(Debug)]
+pub struct Taken {
+    /// These files are written.
+    pub files: Vec<PathBuf>,
+    /// These records aren't, because Linux says something else than those that are here.
+    pub changed: Vec<String>,
+    /// Which calls nobody could refuse: [`not_checked`].
+    pub not_checked: Vec<String>,
+}
+
+/// Puts the new records of a log into this folder, as `native` has them. One that says something else than the record that is there
+/// stays out, and the others don't wait for it. If one can't be ours at all, it writes none.
+pub fn take(log: &str, native: &Path) -> Result<Taken, String> {
     let mut new = from_log(log)?;
     if new.is_empty() {
         return Err("the log has no new record".into());
     }
-    let mut wrong = Vec::new();
+    let (mut wrong, mut changed) = (Vec::new(), BTreeMap::new());
     for (path, record) in &mut new {
         let at = native.join(path);
         let old = no_link(path, native).and_then(|()| there_is(&at));
         match old {
             Ok(None) => {}
             Ok(Some(old)) => {
-                let changed = changes(&old, record);
-                if !changed.is_empty() {
-                    wrong.push(format!(
+                let other = changes(&old, record);
+                if !other.is_empty() {
+                    let why = format!(
                         "{}: Linux says something else than this record.\n{}",
                         at.display(),
-                        changed.join("\n")
-                    ))
+                        other.join("\n")
+                    );
+                    changed.insert(path.clone(), why);
                 }
                 keep_what_was_heard(&old, record)
             }
@@ -71,11 +92,30 @@ pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
     if !wrong.is_empty() {
         return Err(wrong.join("\n"));
     }
-    let new = new.iter().map(|(path, record)| {
+    if wrong!(OneChangeStopsThemAll) && !changed.is_empty() {
+        new.clear()
+    }
+    let new = new.iter().filter(|(path, _)| !changed.contains_key(*path));
+    let new = new.map(|(path, record)| {
         let text = serde_json::to_string_pretty(record).expect("a record");
         (native.join(path), format!("{text}\n"))
     });
-    write_all(&new.collect::<Vec<_>>())
+    Ok(Taken {
+        files: write_all(&new.collect::<Vec<_>>())?,
+        changed: changed.into_values().collect(),
+        not_checked: not_checked_in(log),
+    })
+}
+/// Each of them once, without what GitHub writes before it.
+fn not_checked_in(log: &str) -> Vec<String> {
+    let lines = log
+        .lines()
+        .filter_map(|line| line.find(NOT_CHECKED).map(|at| &line[at..]));
+    let all: BTreeSet<_> = lines.map(String::from).collect();
+    if wrong!(NobodyHearsOfIt) {
+        return Vec::new();
+    }
+    all.into_iter().collect()
 }
 
 /// Each new record, and its file in the folder `native`.
@@ -355,7 +395,8 @@ mod tests {
         // The second time they are there already, and say the same.
         for _ in 0..2 {
             let taken = take(&log, &folder).expect("both are whole");
-            assert_eq!(taken, files.map(|file| folder.join(file)));
+            assert!(taken.changed.is_empty(), "{taken:?}");
+            assert_eq!(taken.files, files.map(|file| folder.join(file)));
             let want = files.map(|file| {
                 let text = fs::read_to_string(records_dir().join(file)).expect("it is committed");
                 (folder.join(file), text)
@@ -396,10 +437,22 @@ mod tests {
             let mut old = must.clone();
             change(&mut old);
             is_there(&old);
-            // The other one is new, and isn't written either.
-            let why = take(&log(&must, &early), &folder);
-            assert!(why.is_err(), "nobody saw that the answer changed: {says}");
-            refused(&log(&must, &early), &folder, says);
+            let taken = take(&log(&must, &early), &folder).expect("both are ours");
+            let [why] = &taken.changed[..] else {
+                panic!("nobody saw that the answer changed: {says}")
+            };
+            assert!(why.contains(says), "not {says:?} but {why}");
+            assert!(why.contains("aarch64/wait4.json"), "which one? {why}");
+            let now = there_is(&there).expect("it is whole").expect("it is there");
+            assert_eq!(now, old, "the old one is gone");
+            // The other one is new, and nothing is wrong with it.
+            let other = folder.join("recorded-only/aarch64/sysinfo.json");
+            assert_eq!(
+                taken.files,
+                std::slice::from_ref(&other),
+                "it waits for another one"
+            );
+            fs::remove_file(other).expect("it is there");
         }
         // Another kernel and another runner say nothing, and neither does a record that nobody had asked about its calls.
         let mut old = must.clone();
@@ -440,7 +493,10 @@ mod tests {
         let [none, noticed, unnoticed, sometimes] = [0, 1, 2, 3].map(lists);
         let taken = |old: &NativeRecord, new: &NativeRecord| {
             fs::write(&there, json(old)).expect("a file");
-            take(&log(new, &early), &folder)?;
+            let taken = take(&log(new, &early), &folder)?;
+            if !taken.changed.is_empty() {
+                return Err(taken.changed.join("\n"));
+            }
             Ok::<_, String>(there_is(&there)?.expect("it is there"))
         };
         // Once it was marked, it may be anywhere, and stays marked. It is also marked if it came each time before.
@@ -476,6 +532,21 @@ mod tests {
             taken(&noticed, &unnoticed).is_err(),
             "nobody saw the change"
         );
+    }
+
+    #[test]
+    fn a_call_that_never_came_is_told() {
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        let one = not_checked("vforkexecthread", ARCH, "futex", 5);
+        // Two jobs may say so.
+        let log = format!(
+            "2026-12-25T07:42:44Z {one}\n{}x {one}\n",
+            log(&must, &early)
+        );
+        let taken = take(&log, &folder).expect("both are whole");
+        assert_eq!(taken.not_checked, [one], "nobody hears of it");
+        assert!(taken.not_checked[0].contains("aarch64 vforkexecthread without futex"));
     }
 
     #[test]

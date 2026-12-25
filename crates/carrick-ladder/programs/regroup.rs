@@ -248,9 +248,9 @@ fn try_what_the_others_need() {
         exit(0)
     }
     waits_for(newest);
-    // Nobody else is there, or `refuses` listens to our calls. That one is a "clone" child in this group, and never ends. So a wait
-    // for the group would go on where it should find nobody. It came before `newest`. But its number needn't be 2, for whoever has
-    // made the container may have used some.
+    // Nobody else should be there. If whoever has made the container left somebody in this group, a wait for the group would go on
+    // where it should find nobody. So that one goes to a group of its own. It came before `newest`, but its number needn't be 2, for
+    // some may have been used and be free again.
     for number in 2..newest {
         if !matches!(call(SETPGID, [number, number]), 0 | ESRCH) {
             exit(1)

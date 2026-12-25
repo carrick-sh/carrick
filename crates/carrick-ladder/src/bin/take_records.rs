@@ -13,12 +13,22 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     match take::take(&String::from_utf8_lossy(&log), &records_dir()) {
-        Ok(all) => {
-            for path in &all {
+        Ok(taken) => {
+            for path in &taken.files {
                 println!("{}", path.display())
             }
-            println!("{} records", all.len());
-            ExitCode::SUCCESS
+            println!("{} records", taken.files.len());
+            for one in &taken.not_checked {
+                eprintln!("{}", take::shown(one))
+            }
+            if taken.changed.is_empty() {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!(
+                "these aren't taken:\n{}",
+                take::shown(&taken.changed.join("\n"))
+            );
+            ExitCode::FAILURE
         }
         Err(why) => {
             eprintln!("this doesn't work:\n{}", take::shown(&why));

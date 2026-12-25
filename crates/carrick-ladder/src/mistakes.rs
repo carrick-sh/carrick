@@ -295,6 +295,12 @@ carrick_wire::mistakes! {
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
+    /// One record of a log says something else than ours, and all the others stay out too.
+    OneChangeStopsThemAll => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
+        says "it waits for another one"];
+    /// A log says that a call was never refused, and whoever takes its records doesn't hear of it.
+    NobodyHearsOfIt => ["carrick-ladder take::tests::a_call_that_never_came_is_told"
+        says "nobody hears of it"];
     /// A container never came, and only the listener's error is told, not Docker's.
     TheReasonIsLost => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
         says "no such image"] only_on "x86_64";

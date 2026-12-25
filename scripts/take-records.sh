@@ -4,8 +4,10 @@
 # Whoever adds or changes a program has no record of it yet. So GitHub's machines ask Linux: the jobs `records`, `checks`
 # and `native-arm64` print each new record, and fail. Then this fetches them. Look at what they say, and commit them.
 #
+# If Linux says something else than a record that is here, that one stays as it is, and this fails at the end and names it. If you
+# mean the new one, delete the old record first. The log also says which calls nobody could refuse, and this repeats it.
+#
 # It writes nothing at all if
-# - Linux says something else than a record that is here. If you mean that, delete the old record first.
 # - the run had another program than this tree, or ran it in another way. Then the run is too old, or this is the wrong branch.
 # - a record isn't whole, or no list of ours has its case.
 # - the calls that it notices were asked of another program, or by another `refuses`.
