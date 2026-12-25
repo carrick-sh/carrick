@@ -20,7 +20,7 @@ carrick_wire::mistakes! {
         "carrick-ladder a_program_becomes_another" says "a CPU runs a program, and has another space than the program's"];
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
-        says "left: End { how: Exited, code: 3 }"];
+        says "a program has another's registers: End { how: Exited, code: 3 }"];
     /// A program loads, which may take long, and only then its role hears that there is one.
     LoadsBeforeItBegins => ["carrick-ladder a_program_that_loads_can_be_found"
         says "nobody knows of a program that loads"];
