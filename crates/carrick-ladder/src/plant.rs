@@ -3,16 +3,22 @@
 //! If a test doesn't, then it can't fail, or the hook has gone. Either way it's an error, and so is
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
+use crate::part::{Part, parts_of};
 use carrick_wire::{Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     io::{Read, Write, pipe},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc::channel},
+    sync::{
+        Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::channel,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -569,14 +575,15 @@ impl Took {
 /// Wall time spent in each phase of [`check_scheduled`], and how many runs there were.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhaseTiming {
+    /// All tests with nothing planted. The others are the mistakes.
+    pub healthy: Duration,
     pub non_vm_parallel: Duration,
     pub vm_serial: Duration,
-    pub vm_waits_healthy: Duration,
-    pub vm_waits_planted: Duration,
+    pub vm_waits: Duration,
+    pub healthy_runs: usize,
     pub non_vm_runs: usize,
     pub vm_serial_runs: usize,
-    pub vm_waits_healthy_runs: usize,
-    pub vm_waits_planted_runs: usize,
+    pub vm_waits_runs: usize,
 }
 
 /// A planted run that takes this long does nothing but wait, or nearly. So whoever takes longer alone may
@@ -591,6 +598,8 @@ pub struct Report {
     /// Those that show only on another CPU, or under Miri, and where that is.
     pub left_out: Vec<(&'static str, &'static str)>,
     pub errors: Vec<String>,
+    /// How many nobody tried, because a test didn't pass with nothing planted. `errors` has why.
+    pub not_tried: usize,
     /// Mistakes that kept everybody else waiting for longer than [`WAITS`], and how long. That's no error, but
     /// it mustn't go unnoticed.
     pub slow_alone: Vec<(&'static str, Duration)>,
@@ -669,6 +678,25 @@ pub fn errors_of(name: &str, outcomes: &[Option<Result<String, String>>]) -> Vec
             None => Some(format!("{name}: internal error: witness did not run")),
         })
         .collect()
+}
+
+/// What is wrong with tests that don't pass with nothing planted: each once, though a hundred mistakes may name it.
+fn broken(states: &[MistakeState]) -> Vec<String> {
+    let mut all: Vec<(&str, &str, usize)> = Vec::new();
+    for state in states {
+        for why in state.outcomes.iter().flatten() {
+            let Err(why) = why else { continue };
+            match all.iter_mut().find(|(known, ..)| known == why) {
+                Some((_, _, others)) => *others += 1,
+                None => all.push((why, state.name, 0)),
+            }
+        }
+    }
+    let line = |(why, name, others): (&str, &str, usize)| match others {
+        0 => format!("{name}: {why}"),
+        more => format!("{name}, and {more} more: {why}"),
+    };
+    all.into_iter().map(line).collect()
 }
 
 fn format_took(took: &Took) -> String {
@@ -759,20 +787,6 @@ fn add_to(lane: &mut Lane, test: &'static str, one: Try) {
     }
 }
 
-enum Job {
-    /// A test with nothing planted, once for all who need it.
-    Healthy(&'static str, Vec<Try>),
-    Planted(Try),
-}
-impl Job {
-    fn cores(&self) -> usize {
-        match self {
-            Job::Healthy(_, users) => users.iter().map(|one| one.cores).max().unwrap_or(0),
-            Job::Planted(one) => one.cores,
-        }
-    }
-}
-
 /// Whoever had it may have panicked. Then the runner ends too, but not before all others have come to their end.
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -782,8 +796,30 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Board<'a> {
     states: Mutex<Vec<MistakeState>>,
     run: &'a (dyn Fn(&str, Option<&str>) -> Ran + Sync),
+    /// A test doesn't pass with nothing planted. So nobody starts another run.
+    stopped: AtomicBool,
 }
 impl Board<'_> {
+    /// Runs each test of a lane with nothing planted, unless one has failed before. Returns who may go on, and how many ran.
+    fn all_healthy(&self, lane: Lane, cores: usize) -> (Vec<Try>, usize) {
+        let needs = |(_, users): &(&str, Vec<Try>)| {
+            let cores = users.iter().map(|one| one.cores).max();
+            cores.unwrap_or(0)
+        };
+        let ran = side_by_side(lane, cores, needs, |(test, users)| {
+            let goes = !self.stopped.load(Relaxed) || wrong!(ABrokenTestStopsNobody);
+            goes.then(|| self.healthy(test, &users))
+        });
+        let ran: Vec<_> = ran.into_iter().flatten().collect();
+        let runs = ran.len();
+        let mut go_on: Vec<_> = ran.into_iter().flatten().collect();
+        go_on.sort_by_key(|one| (one.cores, one.mistake, one.witness));
+        (go_on, runs)
+    }
+    /// Plants each of these. Returns whose they are, and how long each took.
+    fn all_planted(&self, all: Vec<Try>, cores: usize) -> Vec<(&'static str, Duration)> {
+        side_by_side(all, cores, |one| one.cores, |one| self.planted(one))
+    }
     /// Runs `test` with nothing planted. Returns those of its `users` that may go on.
     fn healthy(&self, test: &str, users: &[Try]) -> Vec<Try> {
         let ran = (self.run)(test, None);
@@ -797,7 +833,10 @@ impl Board<'_> {
             let state = &mut states[one.mistake];
             match judge_healthy(&state.tests[one.witness], &ran) {
                 Ok(()) => go_on.push(*one),
-                Err(why) => state.settle(one.witness, Err(why)),
+                Err(why) => {
+                    self.stopped.store(true, Relaxed);
+                    state.settle(one.witness, Err(why))
+                }
             }
         }
         go_on
@@ -840,25 +879,25 @@ impl<J> Drop for Place<'_, J> {
     }
 }
 
-/// Runs `first`, and then whatever comes of each, side by side: always the next one for which there are cores
-/// enough. One that needs more than all of `cores` runs once nobody else needs any. Returns how many it ran.
+/// Runs `all` side by side: always the next one for which there are cores enough. One that needs more than all of `cores` runs once
+/// nobody else needs any. Returns what each gave, in the order in which they ended.
 ///
 /// # Panics
 /// If one of them does. Those that run beside it come to their end first, and nobody starts another.
-fn side_by_side<J: Send>(
-    first: impl IntoIterator<Item = J>,
+fn side_by_side<J: Send, R: Send>(
+    all: impl IntoIterator<Item = J>,
     cores: usize,
     needs: impl Fn(&J) -> usize,
-    run: impl Fn(J) -> Vec<J> + Sync,
-) -> usize {
+    run: impl Fn(J) -> R + Sync,
+) -> Vec<R> {
     let jobs = Mutex::new(Jobs {
-        waiting: first.into_iter().collect(),
+        waiting: all.into_iter().collect(),
         running: 0,
         cores: 0,
         broken: false,
     });
     let (news, run) = (Condvar::new(), &run);
-    let mut ran = 0;
+    let gave = Mutex::new(Vec::new());
     thread::scope(|scope| {
         loop {
             let (job, place) = {
@@ -882,23 +921,24 @@ fn side_by_side<J: Send>(
                     now = news.wait(now).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            ran += 1;
+            let gave = &gave;
             scope.spawn(move || {
-                let more = run(job);
-                lock(place.jobs).waiting.extend(more);
-                drop(place)
+                let _place = place;
+                let its = run(job);
+                lock(gave).push(its)
             });
         }
     });
-    ran
+    gave.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Tries every mistake that can show on `schedule.cpu`. A test runs with nothing planted before anybody plants a
-/// mistake for it, in the same company, and it must pass there:
+/// Tries every mistake that can show on `schedule.cpu`. First each test runs with nothing planted, and it must pass. If one doesn't,
+/// that is the end: whatever is wrong with it would be wrong with its mistakes too, and somebody waits for this answer. Then the
+/// mistakes are planted, each in the company in which its test has passed:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
 /// 2. Tests with a machine run strictly one at a time.
 /// 3. Mistakes with [`Planted::only_waits`] only wait for a limit. They do so beside each other, on all cores
-///    but one: first their tests with nothing planted, and once all of those have passed or failed, the mistakes.
+///    but one.
 ///
 /// # Panics
 /// If `run` does.
@@ -960,77 +1000,45 @@ pub fn check_scheduled(
     let board = Board {
         states: Mutex::new(states),
         run,
+        stopped: AtomicBool::new(false),
     };
-    let healthy = |lane: Lane| {
-        lane.into_iter()
-            .map(|(test, users)| Job::Healthy(test, users))
-    };
-
-    let started = Instant::now();
-    let runs = side_by_side(
-        healthy(without),
-        schedule.workers.max(1),
-        Job::cores,
-        |job| match job {
-            Job::Healthy(test, users) => {
-                let go_on = board.healthy(test, &users);
-                go_on.into_iter().map(Job::Planted).collect()
-            }
-            Job::Planted(one) => {
-                board.planted(one);
-                Vec::new()
-            }
-        },
-    );
-    report.phases.non_vm_parallel = started.elapsed();
-    report.phases.non_vm_runs = runs;
-
-    let started = Instant::now();
-    for (test, users) in alone {
-        let go_on = board.healthy(test, &users);
-        report.phases.vm_serial_runs += 1 + go_on.len();
-        for one in go_on {
-            let (name, took) = board.planted(one);
-            if took > WAITS {
-                report.slow_alone.push((name, took))
-            }
-        }
-    }
-    report.phases.vm_serial = started.elapsed();
-
     // One core stays free for whoever has to look at a clock.
-    let cores = schedule.workers.saturating_sub(1).max(1);
-    let started = Instant::now();
-    let go_on = Mutex::new(Vec::new());
-    let runs = side_by_side(healthy(waiting), cores, Job::cores, |job| {
-        if let Job::Healthy(test, users) = job {
-            let mut passed = board.healthy(test, &users);
-            lock(&go_on).append(&mut passed)
-        }
-        Vec::new()
-    });
-    report.phases.vm_waits_healthy = started.elapsed();
-    report.phases.vm_waits_healthy_runs = runs;
+    let waiters = schedule.workers.saturating_sub(1).max(1);
+    let phases = &mut report.phases;
 
     let started = Instant::now();
-    let mut go_on = go_on.into_inner().unwrap_or_else(PoisonError::into_inner);
-    go_on.sort_by_key(|one| (one.cores, one.mistake, one.witness));
-    let waited = Mutex::new(Vec::new());
-    let runs = side_by_side(
-        go_on,
-        cores,
-        |one| one.cores,
-        |one| {
-            let ended = board.planted(one);
-            lock(&waited).push(ended);
-            Vec::new()
-        },
-    );
-    report.phases.vm_waits_planted = started.elapsed();
-    report.phases.vm_waits_planted_runs = runs;
+    let (without, first) = board.all_healthy(without, schedule.workers.max(1));
+    let (alone, second) = board.all_healthy(alone, 1);
+    let (waiting, third) = board.all_healthy(waiting, waiters);
+    phases.healthy = started.elapsed();
+    phases.healthy_runs = first + second + third;
+
+    if board.stopped.load(Relaxed) {
+        let states = board.states.into_inner();
+        let states = states.unwrap_or_else(PoisonError::into_inner);
+        report.not_tried = states.len();
+        report.errors.append(&mut broken(&states));
+        return report;
+    }
+
+    let started = Instant::now();
+    phases.non_vm_runs = board.all_planted(without, schedule.workers.max(1)).len();
+    phases.non_vm_parallel = started.elapsed();
+
+    let started = Instant::now();
+    let took = board.all_planted(alone, 1);
+    phases.vm_serial = started.elapsed();
+    phases.vm_serial_runs = took.len();
+    let slow = took.into_iter().filter(|(_, took)| *took > WAITS);
+    report.slow_alone = slow.collect();
+
+    let started = Instant::now();
+    let waited = board.all_planted(waiting, waiters);
+    phases.vm_waits = started.elapsed();
+    phases.vm_waits_runs = waited.len();
     // One of its tests may see it at once. It's here for the one that has to wait.
     let mut longest = BTreeMap::new();
-    for (name, took) in waited.into_inner().unwrap_or_else(PoisonError::into_inner) {
+    for (name, took) in waited {
         let known = longest.entry(name).or_insert(took);
         *known = took.max(*known)
     }
@@ -1039,11 +1047,8 @@ pub fn check_scheduled(
         .filter(|(_, took)| *took < WAITS)
         .collect();
 
-    for state in board
-        .states
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-    {
+    let states = board.states.into_inner();
+    for state in states.unwrap_or_else(PoisonError::into_inner) {
         let mut errors = errors_of(state.name, &state.outcomes);
         if errors.is_empty() {
             report.noticed.push(state.name)
@@ -1065,24 +1070,152 @@ pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String>
         .collect()
 }
 
-/// In how many parts CI plants what everybody tries. One machine needs almost its whole limit for all of it.
-pub const PARTS: usize = 2;
-/// Which part that is, counted from 0, if it's one: `1/2` is the first.
-pub fn part(asked: &str) -> Option<usize> {
-    (0..PARTS).find(|part| asked == format!("{}/{PARTS}", part + 1))
+/// What the mistakes with this first test take together, on one of GitHub's machines.
+pub struct Slow {
+    pub first: &'static str,
+    pub takes: Duration,
 }
-/// What that part tries of this list, or all of it if nobody asks for a part. Mistakes with the same first test stay together: each
-/// part runs that test with nothing planted before anything else, and some take most of a minute.
-pub fn share(all: Vec<Planted>, part: Option<usize>) -> Vec<Planted> {
-    let Some(part) = part else { return all };
-    let mut places = BTreeMap::new();
-    let is_ours = |mistake: &Planted| {
-        let next = places.len();
-        let first = mistake.tests.first().map(|witness| witness.test);
-        let place = *places.entry(first).or_insert(next);
-        place % PARTS == part && !(wrong!(APartLosesOne) && place == PARTS)
+const fn slow(first: &'static str, secs: u64) -> Slow {
+    Slow {
+        first,
+        takes: Duration::from_secs(secs),
+    }
+}
+/// The ones that take a quarter of a minute or more: what two runs took on average (#4994). A part that gets two of the first few
+/// ends last. The runner says how long they take now. An old number only makes the parts less even.
+pub const SLOW: &[Slow] = &[
+    slow("carrick-ladder memory_may_run_out_anywhere", 133),
+    slow("carrick-ladder two_parents_end_at_the_same_moment", 70),
+    slow("carrick-ladder somebody_elses_crate", 66),
+    slow("carrick-ladder programs_from_the_manuals", 58),
+    slow("carrick-sync model::threads::many::wake_one", 48),
+    slow(
+        "carrick-ladder every_form_of_every_program::as_process_1",
+        47,
+    ),
+    slow("carrick-ladder every_form_of_every_program::as_a_child", 44),
+    slow("carrick-ladder programs_that_only_need_children", 42),
+    slow("carrick-ladder every_listed_program_ran", 40),
+    slow(
+        "carrick-ladder a_touch_waits_for_nobody_who_comes_later",
+        38,
+    ),
+    slow("carrick-ladder a_container_ends_as_a_process_forks", 36),
+    slow("carrick-ladder every_wait_may_take_a_while", 36),
+    slow("carrick-ladder rows::what_is_gone_costs_nothing", 31),
+    slow("carrick-ladder a_changed_kernel_is_built_again", 30),
+    slow("carrick-ladder rows::a_fork_gives_back_every_frame", 29),
+    slow("carrick-bare flush_waits_for_readers", 24),
+    slow(
+        "carrick-ladder a_child_has_a_copy_of_what_its_parent_said",
+        21,
+    ),
+    slow("carrick-ladder a_kill_ends_a_program", 20),
+    slow("carrick-soft-x86 a_panic_in_a_store_into_code", 19),
+    slow("carrick-sync model::threads::many::kill", 19),
+    slow("carrick link::tests::each_answer_comes_once_and_whole", 17),
+    slow("carrick reactor::tests::nothing_is_left_lying", 16),
+    slow("carrick-ladder a_mask_is_remembered", 15),
+];
+/// The others, one like the other.
+const QUICK: Duration = Duration::from_secs(1);
+
+/// The test that a mistake's place in a run hangs on.
+fn first_test(mistake: &Planted) -> Option<&'static str> {
+    mistake.tests.first().map(|witness| witness.test)
+}
+/// How long the mistakes with each first test took together, the slowest first.
+pub fn by_first_test(all: &[Planted], took: &[Took]) -> Vec<(&'static str, Duration)> {
+    let firsts: BTreeMap<_, _> = all.iter().map(|it| (it.name, first_test(it))).collect();
+    let mut sums = BTreeMap::new();
+    for took in took {
+        if let Some(Some(first)) = firsts.get(took.name) {
+            *sums.entry(*first).or_insert(Duration::ZERO) += took.wall;
+        }
+    }
+    let mut sums: Vec<_> = sums.into_iter().collect();
+    sums.sort_by_key(|(_, took)| Reverse(*took));
+    sums
+}
+/// Those of `slow` that are no mistake's first test any more. A renamed one would count as quick, and nobody would notice.
+pub fn slow_no_more(all: &[Planted], slow: &[Slow]) -> Vec<String> {
+    let firsts: BTreeSet<_> = all.iter().filter_map(first_test).collect();
+    slow.iter()
+        .filter(|slow| !firsts.contains(slow.first))
+        .map(|slow| {
+            format!(
+                "`SLOW` has {:?}, and no mistake names that test first",
+                slow.first
+            )
+        })
+        .collect()
+}
+/// What a part tries of this list. Mistakes with the same first test stay together: each part runs that test with nothing planted
+/// before anything else, and some take most of a minute. The slowest go first, each to the part that has the least so far. So every
+/// part must be given the same list.
+pub fn share(all: Vec<Planted>, part: Part, slow: &[Slow]) -> Vec<Planted> {
+    let (this, of) = match part {
+        Part::All => return all,
+        Part::OneOf { this, of } => (this, of),
+        Part::Elsewhere => return Vec::new(),
     };
-    all.into_iter().filter(is_ours).collect()
+    let takes = |first: Option<&str>| {
+        if wrong!(TheSlowOnesMeet) {
+            return QUICK;
+        }
+        let known = slow.iter().find(|slow| Some(slow.first) == first);
+        known.map_or(QUICK, |slow| slow.takes)
+    };
+    let firsts: BTreeSet<_> = all.iter().map(first_test).collect();
+    let mut firsts: Vec<_> = firsts.into_iter().collect();
+    // The others stay in the order of their names, so that neighbours, which are often of one kind, don't meet in one part.
+    firsts.sort_by_key(|first| Reverse(takes(*first)));
+    let last = firsts.last().copied();
+    let mut has = vec![Duration::ZERO; of];
+    let mut ours = BTreeSet::new();
+    for first in firsts {
+        let least = has.iter_mut().enumerate().min_by_key(|(_, has)| **has);
+        let Some((at, has)) = least else { break };
+        *has += takes(first);
+        if at + 1 == this && !(wrong!(APartLosesOne) && Some(first) == last) {
+            ours.insert(first);
+        }
+    }
+    all.into_iter()
+        .filter(|mistake| ours.contains(&first_test(mistake)))
+        .collect()
+}
+
+/// What is wrong with the job in `checks.yml` that plants all mistakes: it has to start every part, however many there are.
+pub fn parts_missing(steps: &str) -> Vec<String> {
+    const RUNS: &str = "- run: scripts/mistakes.sh ${{ matrix.part }}";
+    let Some((_, job)) = steps.split_once("\n  mistakes:\n") else {
+        return vec!["there is no job `mistakes`".to_owned()];
+    };
+    let its: Vec<_> = job
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("   "))
+        .map(str::trim)
+        .collect();
+    let mut errors = Vec::new();
+    if !its.contains(&RUNS) {
+        errors.push(format!("`mistakes` lacks `{RUNS}`"))
+    }
+    let Some(of) = parts_of(&its) else {
+        errors.push("`mistakes` doesn't have all parts".to_owned());
+        return errors;
+    };
+    // With another number of parts, a step for one of them would run in none.
+    for line in its.iter().filter(|line| line.contains("matrix.part ==")) {
+        let part = line
+            .trim_start_matches("- ")
+            .strip_prefix("if: matrix.part == '")
+            .and_then(|part| Part::named(part.strip_suffix('\'')?));
+        if !matches!(part, Some(Part::OneOf { of: its, .. }) if its == of) {
+            errors.push(format!("`mistakes` has {of} parts, and `{line}` is none"))
+        }
+    }
+    errors
 }
 
 /// What `scripts/mistakes.sh` tries only when it's told to, by that name.
