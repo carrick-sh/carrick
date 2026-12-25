@@ -938,7 +938,7 @@ For the third form, `runs_it` forks, its child becomes the program, and it passe
 
 A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. What such a program did wrong before it made that call shows only then.
 
-`UNFINISHED` in `src/programs.rs` names those that still lack something. `every_form_of_every_program` wants exactly these, each of its tests for its form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.** Three cases aren't on it although they make a call that nobody has written: `another` and both `regroup` open `/proc`, which slice 3 brings. On one CPU they say the same without it, so they run there, and `DOES_WITHOUT` wants exactly as many such calls as they make.
+`UNFINISHED` in `src/programs.rs` names those that still lack something. `every_form_of_every_program` wants exactly these, each of its tests for its form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **When the slice closes, only cases of a later slice may be on it.** Section 7 has them. Three cases aren't on it although they make a call that nobody has written: `another` and both `regroup` open `/proc`, which slice 3 brings. On one CPU they say the same without it, so they run there, and `DOES_WITHOUT` wants exactly as many such calls as they make.
 
 Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices. On our own arm64 CPU `getrandom` takes over 20 seconds, because it fills 32 MiB. `TOO_SLOW` in `src/soft_arm64.rs` names it, and only that CPU leaves it out. Every other case has three times as long there before it counts as hanging, as every test has (`HangLimit` in carrick-bare). A test that runs into its limit gives up on the machine that it started last, and shows what that says (`if_it_hangs`, there too). How long each form took, and its longest case, stands in the log.
 
@@ -1200,4 +1200,67 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 ## 7. The end of slice 2
 
-Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. All of the listed programs and ours agree with their records. Every planted mistake is caught. No `todo!` names a piece of this slice. The idle check finds nothing, the counts are exact, and the timed programs take at most twice Docker's time. **Stop and call the architect** if fork and then touching 64 MiB takes over twice as long, even with the child's tables filled at its first read (D7, #4821); if a wait appears that isn't at a gate; or if an exit needs memory.
+**Closed on 2026-12-25.** 19 of 19 are shown, all on one commit: `71b45d06e3` on `main` (batch 59, #4984).
+
+**The list is frozen** (owner, 2026-12-25). Only a wrong result, a crash or a hang, a security hole, or something that this plan already demands gets onto it. Everything else becomes an issue of its own.
+
+*Where it was shown:* **G** is GitHub's checks on that commit, [run 51793516654](https://github.com/carrick-sh/carrick/actions/runs/51793516654), on x86-64 with KVM and on arm64. **M4** is the run of all tests and planted mistakes on an Apple M4. **Bare metal** is x86-64 with KVM and no virtual machine around it, [each test in 11 runs of 11](https://github.com/carrick-sh/carrick/pull/4984#issuecomment-8068390153). **Times** are the tables below.
+
+| | What has to be true | Shown by | How |
+|---|---|---|---|
+| 1 | After an `execve`, `setpgid` says EACCES to the parent, and the child's end sends SIGCHLD | G, M4 | #4852: `what_an_exec_is_to_the_parent`, on KVM and on the M4. The program `another` prints there what real Linux printed. It runs on one CPU, because it needs `/proc` with more. So the two CPUs of an `execve` and of its parent's end meet only in the model |
+| 2 | Every program has been refused each of its calls on real Linux, and `NOT_ASKED_YET` is gone (#4823) | G | #4848: the test itself listens now, from outside of the container, and refuses each call once. The cases that nobody can listen to yet are all of slice 5: `UNHEARD` in `src/refused.rs` has their names |
+| 3 | A fork with 64 MiB takes at most twice as long as in Docker (#4800) | Times | `forks-64-mib`: 0.33 and 0.46 times as long on x86-64, and 0.42 times on the M4 |
+| 4 | A child that reads its parent's 64 MiB takes at most twice as long as in Docker (#4821) | Times | #4946: a read brings all pages of its 2 MiB that are there already. `forks-64-mib-read`: 0.98 and 1.31 times as long on x86-64, and 1.39 times on the M4. It was 64 to 66 times on x86-64 before |
+| 5 | The timed programs take at most twice as long as in Docker, on the code that closes the slice, on x86-64 and on the M4 | Times | all 11 programs, in two runs on x86-64 and in one on the M4. By the medians none takes more than 1.39 times as long, and no single turn took twice as long as one in Docker alone |
+| 6 | Nothing is left after 2,000 children that were killed, left an orphan or became another program | G, M4 | #4918: `nothing_is_left_after_two_thousand_children`, on KVM and on the M4 |
+| 7 | In the storm, a kill and an `execve` meet the other calls too, and often enough | G, M4 | #4918: `storm`, on KVM and on the M4. It also says which tests show what three names of this plan meant that nobody wrote |
+| 8 | Each program does after an `execve` what it does on real Linux: the third form | G, M4 | #4919: `every_form_of_every_program::after_an_exec`, on x86-64 and on the M4. On real Linux no program says anything else there |
+| 9 | No test hangs without a reason that we know: a parent once waited 30 seconds for its child (#4885) | G, M4 | #4951: a test that never ends says what its machine was doing, and a kernel that is built without planted mistakes refuses one. The 30 seconds are not explained, and 900 more runs all passed. That is enough for this slice. #4885 stays open, and if it comes back, there is something to go on |
+| 10 | The whole kernel has been reviewed, on the code that closes the slice | the reviews | the whole kernel was reviewed at `ca6357a4e2` ([the result](https://github.com/carrick-sh/carrick/pull/4920#issuecomment-8058747475)). Each change since then had a review of its own. The last one is #4967, [reviewed at `e131bfca48`](https://github.com/carrick-sh/carrick/pull/4967#pullrequestreview-6508206514): a program that finds no free page now waits as long as some is on its way back (#4964, closed). No finding that blocks is open |
+| 11 | Every test above passes on KVM x86-64 and on the M4, with at least two CPUs | G, M4, bare metal | every test passed on each. `stumble` isn't in the runs on bare metal, because it needs kernels with planted mistakes. G and the M4 have it |
+| 12 | `prctl` answers for core files, and `signals`, `packs`, `strikes` and `targets` lack nothing any more | G, M4 | #4899. None of them is on `UNFINISHED` any more, and `every_form_of_every_program` agrees |
+| 13 | The listed programs and ours agree with their records, but for the unfinished ones | G, M4 | `every_form_of_every_program`: each case in all three forms, on x86-64 and on the M4 |
+| 14 | No program meets an unwritten case that nobody knows of | G, M4 | `every_form_of_every_program`: exactly those on `UNFINISHED` do, and the three that need `/proc` make exactly as many such calls as `DOES_WITHOUT` says |
+| 15 | Every planted mistake is caught | G, M4 | GitHub's `mistakes` and the M4 noticed each one that they can try, and none was wrong. Those of our own arm64 CPU and of Miri have jobs of their own, which are green too |
+| 16 | No `todo!` names a piece of this slice | the source | those that are left name slices 3, 4 and 5 |
+| 17 | The idle check finds nothing | G, M4 | each machine of these tests runs it, and one that finds something ends as a failure |
+| 18 | The counts are exact | G, M4 | #4955: `a_fork_costs_exactly_this` and `a_pipe_costs_exactly_this`, on KVM and on the M4. On one CPU the counts are exact, and on two each machine keeps to its limit. The red run on bare metal (#4950) came from the test: it compared two machines, and their difference can be over the limit though both keep to theirs |
+| 19 | Memory may run out, and a wait may take a while, at every place | G, M4 | `memory_may_run_out_anywhere` and `every_wait_may_take_a_while` (2.8). They need a build with planted mistakes, so the job `mistakes` runs them, first with none planted |
+
+**The final times,** as how many times as long carrick took as Docker. Each is the median of ten turns on each side. x86-64 was measured twice, in a virtual machine:
+
+| Program | x86-64 | M4 |
+|---|---|---|
+| `calls` | 0.64 and 0.73 | 0.71 |
+| `lines` | 0.93 and 0.93 | 0.56 |
+| `forks` | 0.49 and 0.51 | 0.35 |
+| `forks-1-mib` | 0.21 and 0.31 | 0.31 |
+| `forks-64-mib` | 0.33 and 0.46 | 0.42 |
+| `forks-64-mib-written` | 0.34 and 0.49 | 0.45 |
+| `forks-64-mib-written-beside` | 0.12 and 0.12 | 0.08 |
+| `forks-64-mib-read` | 0.98 and 1.31 | 1.39 |
+| `forks-512-mib` | 0.35 and 0.44 | 0.59 |
+| `pingpong` | 0.59 and 0.59 | 0.34 |
+| `rewrite` | 0.68 and 0.73 | 0.82 |
+
+**The first touch of new memory is over our limit of twice,** and stays so after the slice. Step 2 of #4821 is to mend it, beside slice 3. In the same runs it took so many times as long as in Docker:
+
+| New memory | x86-64 | M4 |
+|---|---|---|
+| 1 MiB | 1.17 and 1.52 | 1.44 |
+| 64 MiB, in four programs | 3.55 to 6.03 | 7.12 to 7.57 |
+| 512 MiB | 5.68 and 7.32 | 8.44 |
+
+What else stays open is in `SLICES.md`, "The end of slice 2".
+
+**Two cases stay unfinished,** and each belongs to a later slice. Nothing else is on `UNFINISHED`:
+
+| Case | Lacks | Slice |
+|---|---|---|
+| `waits` | `wait4` and `waitid` with a place for the CPU time used, which comes with `getrusage` | 4 |
+| `clones` | `clone` with flags that a fork doesn't use | 4 |
+
+`another`, `regroup` and `regroup-ignored` aren't among them, though they look in `/proc` whether somebody sleeps. On one CPU they say the same without it, and with two they wait for slice 3.
+
+**Stop and call the architect** if fork and then touching 64 MiB takes over twice as long, even with the child's tables filled at its first read (D7, #4821); if a wait appears that isn't at a gate; or if an exit needs memory.

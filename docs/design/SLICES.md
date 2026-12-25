@@ -1771,3 +1771,35 @@ There are 564 of them, and they are our own code. #4438 sorts them by the slice 
 **Slice 1 was closed on 23 December 2026.** The final times are in 1.6b. This is what it had to show:
 
 Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Every planted mistake is caught, on each kind of CPU that can show it. No `todo!` names a piece of this slice. The idle check runs with every program and finds nothing. The counts are exact, and `calls` and `lines` take at most twice Docker's time on both. **Stop and call the architect** if the requests of a system call can't be made constant, something needs to wait that is neither a thread nor an object, or a piece needs a file that another one owns.
+
+## The end of slice 2
+
+**Closed on 2026-12-25.** 19 of 19 are shown, all on `71b45d06e3`. Section 7 of `SLICE2.md` has the list, what shows each, and the final times.
+
+**What works now, on KVM and on a Mac:**
+
+- **Ordinary static programs run,** without a library or with musl. They take memory with `mmap` and `brk` and give it back, and a page costs nothing until somebody touches it. The limits that a program sets on its memory hold.
+- **A program can have children.** `fork` copies no page before somebody writes to it. A child can become another program with `execve`. Its parent hears how it ended, and orphans go to process 1.
+- **They talk through pipes, and end each other with signals:** one process, a group, or all of them.
+- **"Not yet" and "no memory" are answers, and no crash.** The tests try both at every place in turn. A program that finds no free page waits as long as some is on its way back, but for the cases below. Two thousand children that were killed, left an orphan or became another program leave nothing behind.
+- **Each of the slice's programs says what it says on real Linux,** as process 1, as a child, and after an `execve`, but for the two cases below. `docs/linux.md` has the differences.
+
+**What stays open:**
+
+| What | Issue | When |
+|---|---|---|
+| **New memory is slow.** The first touch of 64 MiB or more takes 3.6 to 7.3 times as long as in Docker on x86-64, and 7.1 to 8.4 times on the M4. That's over our limit of twice, and whoever fills much memory notices it | #4821 | step 2, beside slice 3 |
+| **When memory is completely full, whoever asks next dies,** and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4980 | slice 5 chooses who dies |
+| A program that was killed and hasn't ended yet isn't waited for. So a second one can die, although memory comes back in a moment | #4983 | slice 5, with #4980 |
+| Waiting for memory relies on a space that has only one thread. That's so today | #4985 | with the first change that lets two share one, probably `vfork` |
+| Whoever needs a piece of the kernel's heap, and not a whole page, doesn't stand in line. It can be refused while pieces are on their way back | #4967, its review | not decided |
+| **The wait for memory costs a little** (#4967). With one CPU on x86-64, `munmap` of one page takes 8.2 % longer than before, `munmap` of 64 MiB 6.2 %, and a fork whose child writes to 1,024 pages 5.4 % | #4967, its review | not decided |
+| The search for a free process number is one long hold of a lock when very many in a row are taken. It takes about four million forks to get there | #4962 | the mend comes right after the slice |
+| The test of a fork's file table notices its planted mistake only if two CPUs meet. That's nearly always so by now | #4982 | the mend comes right after the slice |
+| A signal to a group or to everybody visits every process in one hold of a lock. That hold is what makes it complete beside a fork | #4763 | when a container can limit its processes, or the lock is split |
+| A long change of memory keeps its CPU until it's over. With one CPU, not even a kill comes in between | #4965 | beginning of slice 3 |
+| Smaller findings of the second review, such as a SIGCHLD that comes too late | #4968 | most at the beginning of slice 3 |
+
+**Two cases are unfinished:** `waits` needs the CPU time that a child has used, and `clones` needs flags of `clone` that a fork doesn't use. Both come with slice 4.
+
+**What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4. Handlers for signals are built beside slice 3 (#4825).
