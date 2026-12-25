@@ -177,6 +177,16 @@ carrick_wire::mistakes! {
     TheCloseOvertakesTheBytes => ["carrick tap::tests::a_close_comes_after_the_bytes" says "left:"];
     /// The kernel has its bytes and has asked for more, when it closes an input. Nobody answers that, and the machine never stops.
     ACloseSeesOnlyTheFirst => ["carrick tap::tests::a_close_cuts_whoever_asked_again" says "nobody answers the second one"];
+    /// Two requests wait for bytes of one input when it is closed, and only the first one is answered.
+    ACloseCutsOne => ["carrick tap::tests::a_close_cuts_all_that_wait" says "left: (3, 0, None)"];
+    /// A second `Recv` of an input comes beside the first, and the host takes it.
+    TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
+        "carrick two_recvs_at_once_stop_the_machine" says "it is still waiting for the kernel"] only_waits 0;
+    /// A program is over, and what it was lent stays open until the kernel's `Close`.
+    TheEndLeavesItLent => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent" says "it still waits"];
+    /// What waited at the end is answered, and a `Recv` that comes later is served.
+    ALateRecvIsServed => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent"
+        says "it is closed by now"];
     /// Bytes are read into a program's memory, and a soft CPU doesn't hear of it. It goes on with code that isn't there any more.
     AReadTellsNobody => ["carrick link::tests::whoever_listens_hears_what_is_read" says "who hears of it"];
     /// So does the thread that writes to this process's own output, if that never blocks.

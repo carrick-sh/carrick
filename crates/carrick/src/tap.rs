@@ -21,16 +21,31 @@ use std::{
     io::{self, ErrorKind, Read},
     mem::take,
     os::fd::AsRawFd,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 pub(crate) struct Tap {
     now: Mutex<Now>,
     wake: Wake,
 }
+/// What one program was lent: this process's input, under a descriptor of its own.
+pub(crate) struct Loan {
+    file: File,
+    /// It is taken back, and the program gets nothing from it any more. Only for whoever has the lock of [`Tap`].
+    is_over: AtomicBool,
+}
+impl Loan {
+    pub fn of(file: File) -> Arc<Loan> {
+        let is_over = AtomicBool::new(false);
+        Arc::new(Loan { file, is_over })
+    }
+}
 #[derive(Default)]
 struct Now {
-    /// The first one that wants something gets it. A program has a file of its own, and is in here once at most.
+    /// The first one that wants something gets it. The board sees to it that a program is in here once at most.
     line: Vec<Wish>,
     /// They were read for a program that is gone.
     rest: Option<Rest>,
@@ -42,29 +57,25 @@ struct Now {
     over: bool,
 }
 struct Wish {
-    of: Arc<File>,
+    of: Arc<Loan>,
     room: Room,
 }
 struct Rest {
-    of: Arc<File>,
+    of: Arc<Loan>,
     bytes: Vec<u8>,
 }
 struct Filling {
-    of: Arc<File>,
+    of: Arc<Loan>,
     /// The kernel has closed the input meanwhile. It hears so after the other answer.
     closed: Option<ReplyTo>,
 }
 impl Now {
     /// Nobody can cut it after this. The thread calls [`Tap::is_filled`] once it has its answer.
-    fn takes(&mut self, of: &Arc<File>) -> Option<Room> {
-        let room = self.cuts(of)?;
-        let (of, closed) = (of.clone(), None);
-        self.filling = Some(Filling { of, closed });
-        Some(room)
-    }
-    fn cuts(&mut self, of: &Arc<File>) -> Option<Room> {
+    fn takes(&mut self, of: &Arc<Loan>) -> Option<Room> {
         let place = self.line.iter().position(|one| Arc::ptr_eq(&one.of, of))?;
-        Some(self.line.remove(place).room)
+        let Wish { of, room } = self.line.remove(place);
+        self.filling = Some(Filling { of, closed: None });
+        Some(room)
     }
 }
 
@@ -75,9 +86,10 @@ impl Tap {
         Ok((Arc::new(Tap { now, wake }), woken))
     }
     /// The kernel has one of these out at a time for each program.
-    pub fn recv(&self, of: Arc<File>, room: Room) {
+    pub fn recv(&self, of: Arc<Loan>, room: Room) {
         let mut now = lock(&self.now);
-        if now.over {
+        let is_over = of.is_over.load(Relaxed) && !wrong!(ALateRecvIsServed);
+        if now.over || is_over {
             drop(now);
             return room.answer(refused(HostError::Closed));
         }
@@ -85,15 +97,23 @@ impl Tap {
         drop(now);
         self.wake.wake()
     }
-    /// The program needs its input no more. This never waits for whoever writes that.
-    pub fn hang_up(&self, of: &Arc<File>, reply: ReplyTo) {
+    /// The program gets nothing more. Whoever calls this answers all that still waited for something, with [`HostError::Closed`]. If the
+    /// thread has read something already and is just handing it over, that still comes.
+    pub fn takes_back(&self, of: &Arc<Loan>) -> Vec<Room> {
+        let mut now = lock(&self.now);
+        of.is_over.store(true, Relaxed);
         // The kernel may have the bytes that we are still busy with, and have asked for more.
-        let cut = {
-            let mut now = lock(&self.now);
-            let is_missed = now.filling.is_some() && wrong!(ACloseSeesOnlyTheFirst);
-            (!is_missed).then(|| now.cuts(of)).flatten()
-        };
-        if let Some(room) = cut {
+        if now.filling.is_some() && wrong!(ACloseSeesOnlyTheFirst) {
+            return Vec::new();
+        }
+        let its = |one: &mut Wish| Arc::ptr_eq(&one.of, of);
+        let most = if wrong!(ACloseCutsOne) { 1 } else { usize::MAX };
+        let cut = now.line.extract_if(.., its).take(most);
+        cut.map(|one| one.room).collect()
+    }
+    /// The program needs its input no more. This never waits for whoever writes that.
+    pub fn hang_up(&self, of: &Arc<Loan>, reply: ReplyTo) {
+        for room in self.takes_back(of) {
             room.answer(refused(HostError::Closed))
         }
         let mut now = lock(&self.now);
@@ -122,7 +142,7 @@ impl Tap {
             if wants.iter().any(|(of, _)| self.gives_the_rest(of)) {
                 continue;
             }
-            let files = wants.iter().map(|(of, _)| of.as_raw_fd());
+            let files = wants.iter().map(|(of, _)| of.file.as_raw_fd());
             let ready = until_ready([], files.chain([woken.as_raw_fd()]));
             let ready = wants.into_iter().zip(ready).find(|(_, is_ready)| *is_ready);
             if let Some(((of, most), _)) = ready {
@@ -131,9 +151,9 @@ impl Tap {
         }
     }
     /// If some of the same input was read for somebody who is gone.
-    fn gives_the_rest(&self, of: &Arc<File>) -> bool {
+    fn gives_the_rest(&self, of: &Arc<Loan>) -> bool {
         let mut now = lock(&self.now);
-        let same = |rest: &mut Rest| are_one(&rest.of, of).unwrap_or(false);
+        let same = |rest: &mut Rest| are_one(&rest.of.file, &of.file).unwrap_or(false);
         let Some(mut rest) = now.rest.take_if(same) else {
             return false;
         };
@@ -149,7 +169,7 @@ impl Tap {
         true
     }
     /// One read for this one, of `most` bytes. It may take for ever.
-    fn read(&self, of: &Arc<File>, most: usize, bytes: &mut Vec<u8>) {
+    fn read(&self, of: &Arc<Loan>, most: usize, bytes: &mut Vec<u8>) {
         let kept = {
             let mut now = lock(&self.now);
             // If it has been cut since we looked, nobody wants these bytes.
@@ -164,7 +184,7 @@ impl Tap {
         };
         bytes.resize(most, 0);
         let done = loop {
-            match (&**of).read(bytes) {
+            match (&of.file).read(bytes) {
                 Err(why) if why.kind() == ErrorKind::Interrupted => {}
                 done => break done,
             }
@@ -239,18 +259,18 @@ mod tests {
 
     const CLOSED: Option<HostError> = Some(HostError::Closed);
 
-    fn lent() -> (Arc<File>, PipeWriter) {
+    fn lent() -> (Arc<Loan>, PipeWriter) {
         let (reader, writer) = pipe().unwrap();
-        (Arc::new(File::from(OwnedFd::from(reader))), writer)
+        (Loan::of(File::from(OwnedFd::from(reader))), writer)
     }
     /// As another program has it.
-    fn again(file: &File) -> Arc<File> {
-        Arc::new(file.try_clone().unwrap())
+    fn again(one: &Loan) -> Arc<Loan> {
+        Loan::of(one.file.try_clone().unwrap())
     }
     /// What is there now, and nobody has read. Nobody blocks at this pipe any more.
-    fn left_in(file: &File) -> Vec<u8> {
-        dont_block(file).unwrap();
-        let (mut file, mut left) = (file, Vec::new());
+    fn left_in(one: &Loan) -> Vec<u8> {
+        dont_block(&one.file).unwrap();
+        let (mut file, mut left) = (&one.file, Vec::new());
         let why = file.read_to_end(&mut left).expect_err("it isn't closed");
         assert_eq!(why.kind(), ErrorKind::WouldBlock);
         left
@@ -279,11 +299,11 @@ mod tests {
             }
         }
         /// A program with a ring of 16 bytes wants some.
-        fn recv(&self, slot: u32, of: &Arc<File>) {
+        fn recv(&self, slot: u32, of: &Arc<Loan>) {
             let room = self.kernel.stream(slot, 16).room(0, 16);
             self.tap.recv(of.clone(), room)
         }
-        fn hang_up(&self, slot: u32, of: &Arc<File>) {
+        fn hang_up(&self, slot: u32, of: &Arc<Loan>) {
             self.tap.hang_up(of, self.kernel.reply_to(slot))
         }
         fn has(&self, slot: u32, bytes: &[u8]) {
@@ -291,6 +311,13 @@ mod tests {
             assert_eq!(heard, (slot, bytes.len() as u64, None));
             let there = self.kernel.stream(slot, 16).holds(0, bytes.len());
             assert_eq!(there, bytes);
+        }
+        /// The thread has looked at all that was there before this, because it answers this after that.
+        fn has_looked(&self) {
+            let (other, mut its) = lent();
+            self.recv(7, &other);
+            its.write_all(b"x").unwrap();
+            self.has(7, b"x")
         }
         fn ends(mut self) {
             assert!(self.tap.end(), "it hangs in a read");
@@ -338,16 +365,12 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (2, 0, None));
         writer.write_all(b"for somebody else").unwrap();
-        // The thread has looked at that before it answers this.
-        let (other, mut its) = lent();
-        lending.recv(3, &other);
-        its.write_all(b"x").unwrap();
-        lending.has(3, b"x");
+        lending.has_looked();
         assert_eq!(left_in(&file), b"for somebody else", "it's left alone");
         lending.ends()
     }
     /// A thread that is in a read, and nothing comes.
-    fn hangs(tap: &Arc<Tap>, file: &Arc<File>) -> JoinHandle<()> {
+    fn hangs(tap: &Arc<Tap>, file: &Arc<Loan>) -> JoinHandle<()> {
         let (its, of) = (tap.clone(), file.clone());
         let hangs = thread::spawn(move || its.read(&of, 16, &mut Vec::new()));
         let since = Instant::now();
@@ -447,6 +470,23 @@ mod tests {
         tap.is_filled(None);
         assert_eq!(lending.kernel.hears(), (3, 0, None));
     }
+    /// The board lets only one into the line for each input. If there are two all the same, a `Close` answers both.
+    #[test]
+    fn a_close_cuts_all_that_wait() {
+        let lending = Lending::new();
+        let (file, mut writer) = lent();
+        lending.recv(1, &file);
+        lending.recv(2, &file);
+        lending.hang_up(3, &file);
+        for slot in [1, 2] {
+            assert_eq!(lending.kernel.hears(), (slot, 0, CLOSED));
+        }
+        assert_eq!(lending.kernel.hears(), (3, 0, None));
+        writer.write_all(b"for somebody else").unwrap();
+        lending.has_looked();
+        assert_eq!(left_in(&file), b"for somebody else", "it's left alone");
+        lending.ends()
+    }
     /// The thread panics, or the machine is given up. Nobody waits for it any more, and the end isn't what they hear.
     #[test]
     fn whoever_waits_hears_that_it_is_over() {
@@ -466,7 +506,7 @@ mod tests {
     fn a_lent_pipe_that_never_blocks() {
         let lending = Lending::new();
         let (file, mut writer) = lent();
-        dont_block(&*file).unwrap();
+        dont_block(&file.file).unwrap();
         lending.recv(1, &file);
         // Somebody else was faster.
         lending.tap.read(&file, 16, &mut Vec::new());
@@ -479,7 +519,7 @@ mod tests {
     #[test]
     fn a_file_that_gives_nothing() {
         let lending = Lending::new();
-        let folder = Arc::new(File::open(std::env::temp_dir()).unwrap());
+        let folder = Loan::of(File::open(std::env::temp_dir()).unwrap());
         lending.recv(1, &folder);
         let failed = Some(HostError::Failed);
         assert_eq!(lending.kernel.hears(), (1, 0, failed));

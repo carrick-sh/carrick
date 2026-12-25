@@ -311,6 +311,33 @@ fn whoever_writes_hears_of_the_machines_end() {
         assert_eq!(why.kind(), io::ErrorKind::BrokenPipe);
     })
 }
+/// The kernel waits for bytes, and asks for the same ones with another slot. Only one of them could get them.
+#[test]
+fn two_recvs_at_once_stop_the_machine() {
+    alone(|| {
+        let machine = machine();
+        let recv = Request::Recv {
+            stream: StreamId(4),
+            ring: span(0, 16),
+            first: 0,
+            room: 16,
+        };
+        let all = script().loaded(1).open(4, 1).ask(10, recv).ask(11, recv);
+        let mut program = machine
+            .run(LaunchSpec {
+                stdin: Stdin::Piped,
+                ..all.ring().wait(1).end()
+            })
+            .unwrap();
+        // Nobody writes. So neither has an answer.
+        let _writes = program.take_stdin().expect("nobody has it yet");
+        let Err(Error::Kernel(wreck)) = program.wait() else {
+            panic!("the machine went on")
+        };
+        let why = "asks for bytes of stream 4 while it waits for some";
+        assert!(wreck.why.contains(why), "{wreck}")
+    })
+}
 /// One CPU closes the input, and the `Recv` before that lies in another one's outbox.
 #[test]
 fn a_close_comes_before_the_recv() {

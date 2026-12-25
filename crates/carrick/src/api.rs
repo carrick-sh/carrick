@@ -360,8 +360,9 @@ pub enum Stdin {
     ///
     /// While the pipe is full, your write waits for the program. That one may wait in turn, until somebody reads what it prints: so
     /// write on one thread, and read on another. Once neither the program nor what it has started has its input open any
-    /// more, or the machine is over, a write fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe), also one that is waiting. That is
-    /// so by the time that [`Running::wait`] returns. It never sends a signal.
+    /// more, or the machine is over, a write fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe), also one that is waiting. If the
+    /// program has run, that is so by the time that [`Running::wait`] returns. If it never started, that may take a moment longer. It
+    /// never sends a signal.
     ///
     /// It takes two descriptors, and what [`Stdio::Piped`] says of Macs goes for this one too: if another process has got your end,
     /// the program finds the end of its input only once that one is over.
@@ -369,8 +370,14 @@ pub enum Stdin {
     /// This process's own standard input, as it is when the program is launched. Each byte goes to whoever is first: this program,
     /// another one of any machine, or somebody else who reads it.
     ///
-    /// While no program wants any, it's left alone. Once [`Running::wait`] has returned, that program takes nothing more. But once one does, all that is there goes to it, up to 64 KiB. What it hasn't
-    /// read by its end is lost, unless something that it has started reads on.
+    /// While no program wants any, it's left alone. But once one does, all that is there goes to it, up to 64 KiB. What it hasn't
+    /// read by its end is lost.
+    ///
+    /// Once [`Running::wait`] has returned, nothing more is taken for this program. That goes for anybody who goes on after its end
+    /// with the same input too: they still get what had come by then, and after that an error.
+    ///
+    /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is for the next
+    /// program of this machine that inherits the same input. Without one, it's lost.
     ///
     /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
     Inherit,

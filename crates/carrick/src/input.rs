@@ -3,13 +3,10 @@ use crate::{
     link::{ReplyTo, Room},
     lock,
     reactor::{Feed, Reactor},
-    tap::Tap,
+    tap::{Loan, Tap},
 };
 use carrick_wire::Reply;
-use std::{
-    fs::File,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 /// Where the bytes of one input come from.
 pub(crate) enum Source {
@@ -18,7 +15,7 @@ pub(crate) enum Source {
     /// The embedder writes them into a pipe, whenever it likes.
     Pipe(Arc<Reactor>, Arc<Feed>),
     /// They come from wherever this process has its own.
-    Lent(Arc<Tap>, Arc<File>),
+    Lent(Arc<Tap>, Arc<Loan>),
 }
 /// What the program hasn't got yet.
 pub(crate) struct Rest {
@@ -41,6 +38,14 @@ impl Source {
             }
             Source::Pipe(reactor, from) => reactor.recv(from.clone(), room),
             Source::Lent(tap, of) => tap.recv(of.clone(), room),
+        }
+    }
+    /// The program is over. What somebody has given it is its own, but from what it was lent nobody takes anything any more. Gives
+    /// back what still waits for that.
+    pub fn takes_back(&self) -> Vec<Room> {
+        match self {
+            Source::Bytes(_) | Source::Pipe(..) => Vec::new(),
+            Source::Lent(tap, of) => tap.takes_back(of),
         }
     }
     /// All that the kernel has asked for has gone to [`recv`](Source::recv) before. Whoever has the other end of a pipe finds that

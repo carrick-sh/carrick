@@ -542,7 +542,23 @@ impl Batch {
 /// where the ring begins.
 pub(crate) struct Room {
     pieces: [GuestBuf; 2],
+    /// It stands before the reply, so it also goes first if nobody answers.
+    pub only: Option<OnlyOne>,
     reply: ReplyTo,
+}
+/// An input's `Recv` is out for as long as this is there. It goes before the answer does, because the kernel may ask again at once.
+pub(crate) struct OnlyOne(Arc<AtomicBool>);
+impl OnlyOne {
+    /// `None` if there is one already. Whoever asks after an answer has seen that, and the rings order this too, as for the slots
+    /// that are out.
+    pub fn of(input: &Arc<AtomicBool>) -> Option<OnlyOne> {
+        (!input.swap(true, Relaxed)).then(|| OnlyOne(input.clone()))
+    }
+}
+impl Drop for OnlyOne {
+    fn drop(&mut self) {
+        self.0.store(false, Relaxed)
+    }
 }
 impl Room {
     /// There is some, and no more than the ring holds, or it would be no request.
@@ -561,7 +577,11 @@ impl Room {
             ram: ram.clone(),
             span,
         });
-        Ok(Room { pieces, reply })
+        Ok(Room {
+            pieces,
+            only: None,
+            reply,
+        })
     }
     pub fn len(&self) -> usize {
         let [start, rest] = &self.pieces;
@@ -619,6 +639,7 @@ impl Room {
         Ok(come)
     }
     pub fn answer(self, reply: Reply) {
+        drop(self.only);
         self.reply.send(reply)
     }
     /// For whoever says what is wrong with the request.

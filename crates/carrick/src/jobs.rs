@@ -6,11 +6,12 @@ use crate::{
     Error, Kept, LaunchSpec, Lent, Stdin, Stdio,
     images::Place,
     input::Source,
-    link::{Bad, Batch, GuestBuf, ReplyTo, Room},
+    link::{Bad, Batch, GuestBuf, OnlyOne, ReplyTo, Room},
     lock,
     question::{Ended, Question},
     reactor::{Feed, Known, Near, Reactor, Wake, Woken, refused},
     stdio::{Desk, Lenders, OwnOutput, are_one, own_input},
+    tap::Loan,
     threads::{Alarm, words},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
@@ -25,7 +26,7 @@ use std::{
     mem::{replace, take},
     os::fd::OwnedFd,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, atomic::AtomicBool},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -142,10 +143,22 @@ enum To {
 /// A program's input. The kernel may close it while a `Recv` is out, and that one may even come later than the `Close`.
 struct Input {
     from: Arc<Source>,
+    /// Whether a `Recv` waits for its answer.
+    out: Arc<AtomicBool>,
     /// How many threads are about to bring bytes, or to hand the request to whoever does.
     busy: u32,
     /// The kernel uses it no more. It hears so once so many requests have come, each of them answered or handed on.
     closing: Option<(u32, ReplyTo)>,
+}
+impl Input {
+    fn new(from: Source) -> Input {
+        Input {
+            from: Arc::new(from),
+            out: Arc::default(),
+            busy: 0,
+            closing: None,
+        }
+    }
 }
 /// To the thread that writes it.
 #[derive(Clone)]
@@ -606,18 +619,13 @@ impl Now {
             }
             FreshInput::Lent(file) => {
                 let tap = self.lenders.tap(alarm).map_err(Error::Host)?;
-                (Some(Source::Lent(tap, Arc::new(file))), None)
+                (Some(Source::Lent(tap, Loan::of(file))), None)
             }
         };
         let mut reads = Offer::NONE;
         if let Some(from) = from {
             reads = Offer(next(&mut self.last_offer)?);
-            let input = Input {
-                from: Arc::new(from),
-                busy: 0,
-                closing: None,
-            };
-            sinks.push((reads.0, sink(To::Program(input))));
+            sinks.push((reads.0, sink(To::Program(Input::new(from)))));
         }
         let mut before = Offer::NONE;
         for ((fresh, offer), theirs) in fresh.into_iter().zip(&mut offers).zip(&mut theirs) {
@@ -727,6 +735,19 @@ impl Now {
         self.streams.remove(&id.0);
         Some((from, reply))
     }
+    /// Once a program is over, the host itself closes what it was lent, and doesn't wait for the kernel's `Close`. A program outside
+    /// of this job that has the same input finds it closed too. Whoever gets these has to answer them.
+    fn takes_back(&self, job: JobId) -> Vec<Room> {
+        if !self.is_over(job) || wrong!(TheEndLeavesItLent) {
+            return Vec::new();
+        }
+        let its = self.streams.values().filter(|sink| sink.job == job);
+        let its = its.filter_map(|sink| match &sink.to {
+            To::Program(input) => Some(input.from.takes_back()),
+            To::Memory(_) | To::Thread(_) => None,
+        });
+        its.flatten().collect()
+    }
     /// Lets go of whatever nobody needs of a program that is over.
     fn clear(&mut self, job: JobId) {
         let Some(it) = self.jobs.get(&job.0).filter(|it| it.state.is_over()) else {
@@ -789,9 +810,9 @@ impl Board {
             Err(why) => return bad(why, reply),
         };
         let come = sink.come();
-        // Besides its `Open`, an input has two slots that may be out beside this one.
+        // An input has one `Recv` out at a time, and that one may still be on its way.
         let most = match sink.to {
-            To::Program(_) => 2,
+            To::Program(_) => 1,
             To::Memory(_) | To::Thread(_) => 0,
         };
         if missing(after, come) > most && !wrong!(ClosesBeforeAllHasCome) {
@@ -834,8 +855,9 @@ impl Board {
         reply.send(TAKEN);
         Ok(())
     }
-    /// The kernel wants bytes for a program. If it has closed the stream meanwhile, on another CPU, it gets none.
-    pub fn recv(&self, stream: StreamId, room: Room) -> Result<(), Bad> {
+    /// The kernel wants bytes for a program, and has one of these out at a time for each input. If it has closed the stream meanwhile,
+    /// on another CPU, it gets none.
+    pub fn recv(&self, stream: StreamId, mut room: Room) -> Result<(), Bad> {
         let bad = |why, room: Room| {
             let reply = Some(room.into_reply());
             Err(Bad { why, reply })
@@ -850,6 +872,15 @@ impl Board {
                 let why = format!("asks for bytes of stream {}, which is an output", stream.0);
                 return bad(why, room);
             };
+            let only = OnlyOne::of(&input.out);
+            if only.is_none() && !wrong!(TwoRecvsAtOnce) {
+                let why = format!(
+                    "asks for bytes of stream {} while it waits for some",
+                    stream.0
+                );
+                return bad(why, room);
+            }
+            room.only = only;
             input.busy = input.busy.saturating_add(1);
             input.closing.is_none().then(|| input.from.clone())
         };
@@ -915,8 +946,13 @@ impl Board {
         {
             reader.wake();
         }
+        let cut = now.takes_back(job);
         now.clear(job);
         self.changed.notify_all();
+        drop(now);
+        for room in cut {
+            room.answer(refused(HostError::Closed))
+        }
         Ok(TAKEN)
     }
 }
@@ -1073,11 +1109,8 @@ mod tests {
     use carrick_wire::{How, MOST_BYTES, PersonalityName, Span};
     use std::{
         hint::spin_loop,
-        io::Read,
-        sync::{
-            atomic::{AtomicBool, Ordering::Relaxed},
-            mpsc,
-        },
+        io::{Read, Write},
+        sync::{atomic::Ordering::Relaxed, mpsc},
         thread,
         time::Instant,
     };
@@ -1419,14 +1452,12 @@ mod tests {
     const INPUT: StreamId = StreamId(2);
     /// The program reads these bytes, and so many requests about that have come.
     fn reads(board: &Board, bytes: &[u8], asked: u32) {
-        let input = Input {
-            from: Arc::new(Source::bytes(bytes.to_vec())),
-            busy: 0,
-            closing: None,
-        };
+        reads_from(board, Source::bytes(bytes.to_vec()), asked)
+    }
+    fn reads_from(board: &Board, from: Source, asked: u32) {
         let sink = Sink {
             job: JOB,
-            to: To::Program(input),
+            to: To::Program(Input::new(from)),
             sending: 0,
             closing: false,
             asked,
@@ -1460,15 +1491,10 @@ mod tests {
         }
     }
     /// All that the `Close` counts has come. So the host waits for nothing, although the kernel may not have seen the last answer.
-    /// More than the two that may be out beside it can't be missing.
+    /// More than the one that may be out beside it can't be missing.
     #[test]
     fn an_input_closes_at_once_or_waits_or_is_nonsense() {
-        for (missing, is_wrong, waits) in [
-            (0, false, false),
-            (1, false, true),
-            (2, false, true),
-            (3, true, true),
-        ] {
+        for (missing, is_wrong, waits) in [(0, false, false), (1, false, true), (2, true, true)] {
             let (board, kernel) = (board(), Kernel::new());
             reads(&board, b"", 5);
             let closed = board.close(INPUT, 5 + missing, kernel.reply_to(1));
@@ -1542,6 +1568,89 @@ mod tests {
             board.send(INPUT, &kernel.bytes(0, b"x")).is_err(),
             "it writes to an input"
         );
+    }
+
+    /// The program reads what comes out of a pipe that this process has lent it.
+    fn borrows(board: &Board) -> (File, PipeWriter) {
+        let (reader, writer) = io::pipe().unwrap();
+        let ours = File::from(OwnedFd::from(reader));
+        let tap = board.now().lenders.tap(&board.alarm).unwrap();
+        let theirs = Loan::of(ours.try_clone().unwrap());
+        reads_from(board, Source::Lent(tap, theirs), 1);
+        (ours, writer)
+    }
+    /// The program is over, or never began, and its input is still open. The host closes it then: what waits for bytes is answered,
+    /// and so is whatever comes later. The `Close` works as always.
+    #[test]
+    fn the_end_of_a_program_closes_what_it_was_lent() {
+        let over = News::Ended(End {
+            how: How::Exited,
+            code: 0,
+        });
+        let never = News::NotStarted(StartError::BadProgram);
+        for (news, waits) in [
+            (&[News::Loaded, over][..], true),
+            (&[News::Loaded, over], false),
+            (&[never], false),
+        ] {
+            let (board, kernel) = (board(), Kernel::new());
+            let (mut lent, mut writer) = borrows(&board);
+            let ring = kernel.stream(1, 16);
+            let mut asked = 1;
+            if waits {
+                assert!(board.recv(INPUT, ring.room(0, 16)).is_ok());
+                asked += 1
+            }
+            for news in news {
+                board.report(JOB, *news).unwrap();
+            }
+            // Before anybody can hear of the end.
+            let cut = waits.then_some((1, 0, CLOSED));
+            assert_eq!(kernel.hears_within(Duration::ZERO), cut, "it still waits");
+            let end = board.ended(JOB);
+            assert_eq!(end.is_err(), news == [never]);
+            writer.write_all(b"for somebody else").unwrap();
+            assert!(board.recv(INPUT, ring.room(0, 16)).is_ok());
+            assert_eq!(kernel.hears(), (1, 0, CLOSED), "it is closed by now");
+            dont_block(&lent).unwrap();
+            let mut left = Vec::new();
+            lent.read_to_end(&mut left).unwrap_err();
+            assert_eq!(left, b"for somebody else");
+            let closed = board.close(INPUT, asked + 1, kernel.reply_to(2));
+            assert!(closed.is_ok());
+            assert_eq!(kernel.hears(), (2, 0, None));
+            assert!(!is_open(&board));
+            board.now().lenders = Lenders::default();
+        }
+    }
+    /// The kernel has one `Recv` out at a time for each input. A second one makes no sense, wherever the bytes come from. Once the first
+    /// has its answer, the next one may come.
+    #[test]
+    fn a_second_recv_beside_the_first() {
+        for is_lent in [true, false] {
+            let (board, kernel) = (board(), Kernel::new());
+            let mut writer = if is_lent {
+                borrows(&board).1
+            } else {
+                let (feed, writer) = Feed::new().unwrap();
+                let reactor = board.now().reactor(&board.alarm).unwrap();
+                reads_from(&board, Source::Pipe(reactor, Arc::new(feed)), 1);
+                writer
+            };
+            let [first, second] = [1, 2].map(|slot| kernel.stream(slot, 16));
+            for word in [&b"one"[..], b"two"] {
+                assert!(board.recv(INPUT, first.room(0, 16)).is_ok());
+                let Err(Bad { why, reply }) = board.recv(INPUT, second.room(0, 16)) else {
+                    panic!("two are out at once")
+                };
+                assert_eq!(why, "asks for bytes of stream 2 while it waits for some");
+                drop(reply);
+                assert_eq!(kernel.hears(), (2, 0, Some(HostError::Unanswered)));
+                writer.write_all(word).unwrap();
+                assert_eq!(kernel.hears(), (1, 3, None));
+                assert_eq!(first.holds(0, 3), word)
+            }
+        }
     }
 
     /// The machine goes while the pipes' thread still has something to write. Whoever hears that it's over finds that
