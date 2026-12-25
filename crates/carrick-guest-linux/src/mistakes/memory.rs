@@ -38,10 +38,12 @@ carrick_wire::mistakes! {
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// There isn't enough memory for shared memory, and `mmap` says nothing.
     SharedMemoryPromisesNothing => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
-        says "too much, whatever its rights are"];
+        says "too much, whatever its rights are",
+        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
     /// Shared memory at a fixed place is too much, and what was there stays. On Linux it's gone.
     SharedMemoryTakesNothingAway => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
-        says "what was there is gone"];
+        says "what was there is gone",
+        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
     /// A program that has a place in the tree and no file maps it all the same.
     APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
     /// A program that has a file open for reading gets a shared mapping to write to.

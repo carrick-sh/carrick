@@ -353,14 +353,14 @@ impl<E: Into<Early>> From<E> for Denied {
 /// mmap(2), for memory of the program's own, for memory that it shares with its children, and for the files of an image. A shared
 /// mapping of a file that somebody writes comes in slice 6.
 ///
-/// Linux's order *(records of `maps` and `orders`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
+/// Linux's order *(records of `maps`, `orders` and `mmap`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
 /// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
 /// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file that can't
-/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), and last whether
-/// there is memory. For large pages and for shared memory it has made room before that, and looks only then whether the offset is
-/// one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails. Shared memory takes any offset, and no
-/// notice of it.
+/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), the limits on
+/// memory (ENOMEM, #4890 brings them), and last whether there is memory. For large pages and for shared memory it has made room
+/// before that, and looks only then whether the offset is one of theirs (EINVAL). So what was at a fixed place is gone, although the
+/// call fails. If a limit says no, it stays. Shared memory takes any offset, and no notice of it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
