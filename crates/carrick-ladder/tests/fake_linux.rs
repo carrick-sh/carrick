@@ -3223,6 +3223,19 @@ fn a_new_program_fits_into_its_limits() {
         other.does(limit(what.number(), 0, GIVES));
         other.finds(&[most * PAGES, ANYTHING])
     }
+    // What was counted from its file is what it has: there is no page left, and with one more there is just that one.
+    let place = [1 << 28, PAGE as u32];
+    let [read, write] = [1, 3];
+    other.maps(place, read, 0, false);
+    let one_more = |other: &mut Family, what: Resource, most: u64| {
+        other.puts(&[(most + 1) * PAGES, ANYTHING]);
+        other.does(limit(what.number(), TAKES, 0))
+    };
+    one_more(&mut other, Resource::AddressSpace, ALL);
+    other.maps(place, write, 0, false);
+    other.maps(place, read, 0, true);
+    one_more(&mut other, Resource::Data, DATA);
+    other.maps(place, write, 0, true);
     other.ends();
     let other = file(&[], &other.0, begins.0);
 
@@ -3257,6 +3270,54 @@ fn a_new_program_fits_into_its_limits() {
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
         assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        stop(host)
+    })
+}
+/// What a program will have stands in its file. So one that its process may not have is never brought, and takes memory from nobody. Six
+/// calls that are refused take no more frames than one: not a page, a page table or a list for the new program.
+#[test]
+fn a_program_that_is_too_large_takes_nothing() {
+    const NEW_ONE: u64 = OWN + 16;
+    let other = file(&[], &[], 0);
+    let calls = |refused: usize, what: Resource| {
+        let mut all = Family::new();
+        let begins = all.here();
+        all.0.push(Step::Store(NEW_ONE, PAGE as u64));
+        all.0.push(Step::Store(NEW_ONE + 8, u64::MAX));
+        let new = u32::try_from(NEW_ONE).expect("half a register");
+        all.does(limit(what.number(), new, 0));
+        for _ in 0..refused {
+            all.asks([EXECVE, FAR, 0], Errno::ENOMEM.into())
+        }
+        all.ends();
+        let first = file(b"/other\0", &all.0, begins.0);
+        let files = [
+            File::unnamed(&first),
+            File {
+                path: c"/other",
+                ..File::unnamed(&other)
+            },
+        ];
+        linux_files(Features::default(), &files)
+    };
+    alone("a_program_that_is_too_large_takes_nothing", || {
+        // One CPU, so nobody else takes any.
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let mut ran = 0;
+        let mut frames = |refused, what| {
+            ran += 1;
+            let before = host.counts()[Count::FrameOut as usize];
+            launch_as(&mut host, LINUX, ran, [0; 3], &calls(refused, what));
+            slow.serve(&mut host, |_, _| ());
+            let last = slow.news.last();
+            assert_eq!(last, Some(&(ran, EXITED)), "how the old program ended");
+            host.counts()[Count::FrameOut as usize] - before
+        };
+        for what in [Resource::AddressSpace, Resource::Data] {
+            // The heap has what it needs after the first one.
+            let [_, once, often] = [6, 1, 6].map(|refused| frames(refused, what));
+            assert_eq!(often, once, "frames, however often {what:?} refuses it")
+        }
         stop(host)
     })
 }

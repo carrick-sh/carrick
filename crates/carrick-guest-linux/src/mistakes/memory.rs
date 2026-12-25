@@ -62,6 +62,9 @@ carrick_wire::mistakes! {
     ASmallerHeapIsNewData => ["carrick-ladder a_limit_stops_no_stack_and_no_smaller_heap" says "how the parent ended"];
     /// A program becomes another one, which has more memory than its limits allow.
     ANewProgramMayHaveAnything => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
+    /// `execve` brings all of a new program, and only then sees that its process may not have so much. Until it has given that back, others
+    /// may find no memory.
+    ItIsBroughtAllTheSame => ["carrick-ladder a_program_that_is_too_large_takes_nothing" says "frames, however often AddressSpace refuses it"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.
     OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
 }
