@@ -9,7 +9,9 @@
 # is always one of `main`'s workflow, and is told which commit to ask about: the one that is here.
 #
 #   ask-linux.sh NAME...          a program, or one of its cases
-#   ask-linux.sh --run NUMBER     the same with a run that somebody else has started for the commit that is here
+#   ask-linux.sh --run            the same with a run that somebody else has started for the commit that is here, or starts now. If
+#                                 there are several, it takes the last one
+#   ask-linux.sh --run NUMBER     the same with that one
 #   ask-linux.sh --here NAME...   asks the Linux of this machine, and only prints what it says. GitHub's machines do this. It
 #                                 needs Docker
 #
@@ -29,7 +31,20 @@ case ${1:?which programs?} in
         early::the_records_are_what_linux_says \
         native_linux_agrees_with_the_record
     ;;
---run) run=${2:?which run? Its number is in the address of its page} ;;
+--run)
+    run=${2-}
+    here=$(git rev-parse HEAD)
+    tries=0
+    while [ -z "$run" ]; do
+        # The name of a run ends with its commit, and the last run comes first.
+        run=$(gh api "$repo/actions/workflows/ask-linux.yml/runs?per_page=100" \
+            --jq "[.workflow_runs[] | select((.display_title | split(\" \") | last) == \"$here\")] | .[0].id // empty") || run=
+        [ -z "$run" ] || break
+        tries=$((tries + 1))
+        [ "$tries" -lt 30 ] || { echo "GitHub tells of no run about $here, after five minutes. Is that the commit that somebody asked about?" >&2; exit 1; }
+        sleep 10
+    done
+    ;;
 -*) echo "what is $1?" >&2; exit 1 ;;
 *)
     known "$@"
