@@ -13,7 +13,7 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_at_zero,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_time,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -381,10 +381,10 @@ impl Wire {
         // The boot record says what the wall clock was when the CPUs' counter was 0. A note from just now would say the same of it, and an
         // older one says a later time, by its age. If somebody has set the clock since the machine began, the ages are wrong by that
         // much, and may be negative.
-        let now = SystemTime::now();
+        let now = wall_time(SystemTime::now());
         let hz = NonZeroU64::new(self.record.counter_hz).unwrap_or(NonZeroU64::MIN);
         let age = |time| {
-            let zero = wall_at_zero(now, Ticks(time), hz);
+            let zero = now.saturating_sub(Ticks(time).since_zero(hz));
             zero.0.saturating_sub(self.record.wall.0) / 1_000
         };
         let latest = notes.iter().flatten().map(|note| note.time).max();

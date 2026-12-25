@@ -1,6 +1,6 @@
 //! Which times are none: timespec(3type) wants seconds from 0 on, and less than a second of nanoseconds.
 use carrick_linux_abi::TimeSpec;
-use carrick_wire::{Cursor, bytes_of};
+use carrick_wire::{Cursor, WallTime, bytes_of};
 use std::time::Duration;
 
 const TIMES: [(u64, u64, bool); 9] = [
@@ -28,6 +28,49 @@ fn a_time_has_less_than_a_second_of_nanoseconds() {
             assert_eq!(TimeSpec::from(there), time(secs, nanos));
         }
     }
+}
+
+/// When a file was written, in nanoseconds since 1970, and as `stat` says it.
+const FILES: [(i64, i64, u64); 7] = [
+    (0, 0, 0),
+    (1_500_000_000, 1, 500_000_000),
+    (-1, -1, 999_999_999),
+    (-1_000_000_000, -1, 0),
+    (-1_500_000_000, -2, 500_000_000),
+    (i64::MAX, 9_223_372_036, 854_775_807),
+    (i64::MIN, -9_223_372_037, 145_224_192),
+];
+#[test]
+fn a_time_before_1970_counts_forwards_too() {
+    for (at, secs, nanos) in FILES {
+        let said = TimeSpec::from(WallTime(at));
+        assert_eq!(said, time(secs as u64, nanos), "{at} ns");
+    }
+}
+/// It says the same of a file that was written then.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_counts_forwards_too() {
+    use std::{env, fs, os::unix::fs::MetadataExt, process, time::SystemTime};
+    let path = env::temp_dir().join(format!("carrick-before-1970-{}", process::id()));
+    let file = fs::File::create_new(&path).expect("room for a file");
+    // The other two aren't the same on every file system.
+    for (at, secs, nanos) in &FILES[..5] {
+        let far = Duration::from_nanos(at.unsigned_abs());
+        let then = if *at < 0 {
+            SystemTime::UNIX_EPOCH - far
+        } else {
+            SystemTime::UNIX_EPOCH + far
+        };
+        file.set_modified(then).expect("it's ours");
+        let there = file.metadata().expect("std knows it");
+        assert_eq!(
+            (there.mtime(), there.mtime_nsec() as u64),
+            (*secs, *nanos),
+            "{at} ns"
+        );
+    }
+    fs::remove_file(path).expect("it's ours")
 }
 
 /// `ppoll` says EINVAL to the same ones.

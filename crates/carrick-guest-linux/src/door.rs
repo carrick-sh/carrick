@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    exec, files,
+    clock, exec, files,
     linux::{Early, LinuxThread},
     machine, memory, pipe, process, signal, start, users, write,
 };
@@ -122,6 +122,11 @@ where
         | Call::Setgid
         | Call::SchedGetaffinity => who_and_where(cx, me, call, passed),
 
+        Call::ClockGettime => passed.to(|args| clock::clock_gettime(cx, me, args)),
+        Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
+        Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
+        Call::Time => passed.to(|args| clock::time(cx, me, args)),
+
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
         // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: what a file
@@ -137,7 +142,7 @@ where
         | Call::Fadvise64
         | Call::Ioctl => Err(Early::Unwritten),
         Call::Mremap | Call::Madvise => Err(Early::Unwritten),
-        Call::ClockGettime | Call::ClockGetres | Call::Sysinfo => Err(Early::Unwritten),
+        Call::Sysinfo => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }

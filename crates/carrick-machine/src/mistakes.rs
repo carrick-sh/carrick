@@ -33,6 +33,8 @@ carrick_wire::mistakes! {
     /// The guest adds the whole time since the counter was 0 to a clock that has it already.
     TheCounterBeganNow => ["carrick-machine the_wall_clock_when_the_counter_was_0"
         says "a guest that adds its counter is wrong"];
+    /// The first look at both clocks counts, however long the host has let something else run in the middle of it.
+    TheFirstLookCounts => ["carrick-machine the_closest_look_counts" says "another look was closer"];
     /// This process may write into an image, and then all containers of that image see it.
     AnImageTakesWrites => ["carrick-machine an_image_takes_no_write" says "somebody wrote into it"];
     /// A soft CPU finds only what lies in the first image.

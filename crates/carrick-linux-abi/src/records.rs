@@ -7,7 +7,7 @@ use crate::{
     call::only_here::OnlyHere,
 };
 use carrick_arch::{CpuId, UserVa};
-use carrick_wire::{MAX_CPUS, Record, Writer, check, low_half, must, record, wrong};
+use carrick_wire::{MAX_CPUS, Record, WallTime, Writer, check, low_half, must, record, wrong};
 use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
@@ -314,8 +314,8 @@ record! {
     ///
     /// Bare: `secs` and `nanos` are as the program wrote them, until somebody asks for the duration.
     pub struct TimeSpec {
-        secs: u64,
-        nanos: u64,
+        pub(crate) secs: u64,
+        pub(crate) nanos: u64,
     }
 }
 flags! {
@@ -384,6 +384,22 @@ impl From<Duration> for TimeSpec {
         TimeSpec {
             secs: since.as_secs(),
             nanos: since.subsec_nanos().into(),
+        }
+    }
+}
+
+/// Nanoseconds never count backwards, so one before 1970 is that many whole seconds and a little more.
+impl From<WallTime> for TimeSpec {
+    fn from(at: WallTime) -> TimeSpec {
+        const SECOND: i64 = 1_000_000_000;
+        let (secs, nanos) = if wrong!(TimesBefore1970AreMirrored) {
+            (at.0 / SECOND, (at.0 % SECOND).abs())
+        } else {
+            (at.0.div_euclid(SECOND), at.0.rem_euclid(SECOND))
+        };
+        TimeSpec {
+            secs: secs.cast_unsigned(),
+            nanos: nanos.cast_unsigned(),
         }
     }
 }

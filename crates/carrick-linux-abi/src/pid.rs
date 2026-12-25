@@ -15,6 +15,8 @@ pub struct Pid(u32);
 impl Pid {
     /// The first process of a container. Orphans go to it: pid_namespaces(7).
     pub const FIRST: Pid = Pid(1);
+    /// No process or thread has a higher number: proc_sys_kernel(5), `pid_max`.
+    pub const HIGHEST: Pid = Pid(4_194_303);
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
     ///
     /// Bare: what the type is made of.
