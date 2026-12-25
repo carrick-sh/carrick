@@ -151,6 +151,9 @@ carrick_wire::mistakes! {
     /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
     NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
         says "refusals of a write that is allowed"];
+    /// It waits until the change is over, lets go, and gets in line once more to look at the page.
+    AWaitForARightIsTwo => ["carrick-ladder whoever_waits_for_a_right_is_next"
+        says "a second change came before the write"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "PAGE: a new mapping has old pages"];
     /// A block stays when its last mapping has gone, and so does its page table.

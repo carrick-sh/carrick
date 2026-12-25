@@ -1377,6 +1377,9 @@ impl<S: Sys> Space<S> {
         if let Some(done) = self.touch(at, me, va, access, &mut has, &f)? {
             return Ok(done);
         }
+        if wrong!(AWaitForARightIsTwo) {
+            self.change(at, me, |_, _| Ok::<_, Killed>(()))?
+        }
         let done = self.change(at, me, |_, at| self.touch(at, me, va, access, &mut has, &f))?;
         Ok(must(done, "nobody changes a space that somebody else has"))
     }

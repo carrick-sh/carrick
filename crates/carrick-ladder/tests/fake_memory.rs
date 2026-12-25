@@ -1538,75 +1538,130 @@ fn a_kill_ends_a_read_within_a_turn() {
         })
     })
 }
-/// A thread writes to a page while another one gives a long range the right to that. The entry allows it already, but no CPU has
-/// flushed, so the write has to wait until the change is over. A third thread kills it there. It goes at once, and doesn't wait for
-/// the second piece.
-#[test]
-fn a_kill_ends_the_wait_for_a_new_right() {
-    static KILLER: Killer = Killer::new("a kill comes while a write waits for its right");
-    static FIRST: Meeting = Meeting::new("a write comes in the first piece of a change of rights");
-    static SECOND: Meeting =
-        Meeting::new("the change is in its second piece until the kill has come");
-    alone("a_kill_ends_the_wait_for_a_new_right", || {
-        on(3, 16 << 20, 0, |cx| {
-            let all = pages(0, 600);
-            let space = Active::shared(cx);
-            match cx.cpu.0 {
-                0 => {
-                    let (mut first, mut second) = (FIRST.stays(1), SECOND.stays(1));
-                    map(cx, &space, Some(all.start), 600, WRITE).expect("room");
-                    touch(cx, &space, all);
-                    // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
-                    protect(cx, &space, pages(0, 512), Some(READ)).expect("it's mapped");
-                    cx.meet();
-                    let mut pieces = 0;
-                    let done = space.change(&mut cx.at, &cx.me, |mapped, at| {
-                        mapped.protect(at, &cx.me, all, |part| {
-                            pieces += 1;
-                            match pieces {
-                                1 => first.stay(),
-                                _ => second.stay(),
-                            }
-                            let (rights, mark) = (Some(WRITE), part.mark);
-                            Some(Allowed { rights, mark })
-                        })
-                    });
-                    done.expect("it's mapped")
-                }
-                1 => {
-                    let mut first = FIRST.comes(1);
-                    let victim = KILLER.victim(1);
-                    victim.new_thread(cx);
-                    cx.meet();
-                    first.wait();
-                    // First it waits for the list, and is next. Then it waits for the change.
-                    let mut waits = 0;
-                    let falls_asleep = || {
-                        waits += 1;
-                        match waits {
-                            1 => first.come(),
-                            _ => victim.stays.borrow_mut().stay(),
+/// One thread gives a long range the right to write back, in two pieces. In between another one writes there. The entry allows it
+/// already, but no CPU has flushed, so it sleeps until the change is over.
+struct WaitsForARight {
+    in_the_first: Meeting,
+    in_the_second: Meeting,
+    /// Whoever comes once the writer sleeps, and can kill it.
+    comes: Killer,
+}
+impl WaitsForARight {
+    const fn new() -> WaitsForARight {
+        WaitsForARight {
+            in_the_first: Meeting::new("a write comes in the first piece of a change of rights"),
+            in_the_second: Meeting::new("something else has come before the second piece is over"),
+            comes: Killer::new("somebody comes while a write waits for its right"),
+        }
+    }
+    /// All of that, on two CPUs. The third one does `meanwhile` once the writer sleeps. The change goes on when that calls what it
+    /// gets. Says to the writer what became of its write.
+    fn with(
+        &'static self,
+        cx: &mut Cx,
+        meanwhile: impl FnOnce(&mut Cx, &Space, VaRange, &mut dyn FnMut()),
+    ) -> Option<Result<(), AccessError>> {
+        let all = pages(0, 600);
+        let space = Active::shared(cx);
+        let done = match cx.cpu.0 {
+            0 => {
+                let mut first = self.in_the_first.stays(1);
+                let mut second = self.in_the_second.stays(1);
+                map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+                touch(cx, &space, all);
+                // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
+                protect(cx, &space, pages(0, 512), Some(READ)).expect("it's mapped");
+                cx.meet();
+                let mut pieces = 0;
+                let done = space.change(&mut cx.at, &cx.me, |mapped, at| {
+                    mapped.protect(at, &cx.me, all, |part| {
+                        pieces += 1;
+                        match pieces {
+                            1 => first.stay(),
+                            _ => second.stay(),
                         }
-                        waits == 2
-                    };
-                    let done = OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
-                        space.resolve(&mut cx.at, &cx.me, all.start, Access::Write)
-                    });
-                    assert!(
-                        matches!(done, Err(AccessError::Killed(_))),
-                        "a write waited for all of a change, and had been killed: {done:?}"
-                    );
-                    victim.new_thread(cx)
-                }
-                _ => {
-                    let mut second = SECOND.comes(1);
-                    cx.meet();
-                    KILLER.kills(cx, 1);
+                        let (rights, mark) = (Some(WRITE), part.mark);
+                        Some(Allowed { rights, mark })
+                    })
+                });
+                done.expect("it's mapped");
+                None
+            }
+            1 => {
+                let mut first = self.in_the_first.comes(1);
+                let writer = self.comes.victim(1);
+                writer.new_thread(cx);
+                cx.meet();
+                first.wait();
+                // First it waits for the list, and is next. Then it waits for the change.
+                let mut waits = 0;
+                let falls_asleep = || {
+                    waits += 1;
+                    match waits {
+                        1 => first.come(),
+                        _ => writer.stays.borrow_mut().stay(),
+                    }
+                    waits == 2
+                };
+                let done = OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
+                    space.resolve(&mut cx.at, &cx.me, all.start, Access::Write)
+                });
+                writer.new_thread(cx);
+                Some(done)
+            }
+            _ => {
+                let mut second = self.in_the_second.comes(1);
+                let mut writer = self.comes.comes.comes(1);
+                cx.meet();
+                writer.wait();
+                meanwhile(cx, &space, all, &mut || {
+                    writer.come();
                     second.wait();
                     second.come()
-                }
+                });
+                None
             }
-            cx.meet()
+        };
+        cx.meet();
+        done
+    }
+}
+/// Somebody is killed there. It goes at once, and doesn't wait for the second piece.
+#[test]
+fn a_kill_ends_the_wait_for_a_new_right() {
+    static WAITS: WaitsForARight = WaitsForARight::new();
+    alone("a_kill_ends_the_wait_for_a_new_right", || {
+        on(3, 16 << 20, 0, |cx| {
+            let done = WAITS.with(cx, |cx, _, _, goes_on| {
+                // SAFETY: a leaked one, stored before the other CPU slept.
+                let who = unsafe { &*WAITS.comes.who.load(Acquire) };
+                who.kill(&mut cx.at);
+                goes_on()
+            });
+            let killed = |done: &_| matches!(done, Err(AccessError::Killed(_)));
+            assert!(
+                done.as_ref().is_none_or(killed),
+                "a write waited for all of a change, and had been killed: {done:?}"
+            )
+        })
+    })
+}
+/// A second change stands in line behind the writer, and takes the right away again. The write comes before that. If the writer only
+/// waited, let go and looked again, changes that come one after the other could keep it from its page for ever.
+#[test]
+fn whoever_waits_for_a_right_is_next() {
+    static WAITS: WaitsForARight = WaitsForARight::new();
+    alone("whoever_waits_for_a_right_is_next", || {
+        on(3, 16 << 20, 0, |cx| {
+            let done = WAITS.with(cx, |cx, space, all, goes_on| {
+                let change = || protect(cx, space, all, Some(READ));
+                let done = OneEach::during(Place::FallsAsleep, goes_on, change);
+                done.expect("it's mapped")
+            });
+            assert!(
+                done.as_ref().is_none_or(Result::is_ok),
+                "a second change came before the write that had waited for the first: {done:?}"
+            )
         })
     })
 }
