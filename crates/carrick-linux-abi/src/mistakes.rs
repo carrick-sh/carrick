@@ -117,6 +117,9 @@ carrick_wire::mistakes! {
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
     /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
     ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
+    /// A program asks `fstatat` of a descriptor with a flag that nobody knows, and doesn't hear that. Linux 7.0 is like this, and 6.12
+    /// isn't.
+    AnEmptyPathTakesAnyFlag => ["carrick-guest-linux attributes::tests::which_mistake_comes_first" says "empty, and an unknown flag"];
     /// A program can give advice that nobody knows, and hears that all is well.
     AnyAdviceIsGood => ["carrick-linux-abi there_are_six_kinds_of_advice" says "advice 0x6"];
     /// A mode with more bits than there are seems to be a good one, and a program gets all of them.

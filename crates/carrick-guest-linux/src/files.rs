@@ -441,7 +441,12 @@ pub(crate) fn ioctl<S: Sys>(
         Control::CloseOnExec(closes) => open.set_closes_on_exec(&mut cx.at, fd, closes)?,
         Control::Nonblocking => {
             let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
-            file.change_flags(&mut cx.at, |flags| flags.nonblocking = on)
+            file.change_flags(&mut cx.at, |flags| {
+                if wrong!(FionbioForgetsTheRest) {
+                    *flags = FileFlags::default()
+                }
+                flags.nonblocking = on
+            })
         }
         Control::Ready => {
             let ready = match file.what() {

@@ -100,13 +100,13 @@ These work:
 | `stat` | x86-64 | All of it. "Different on purpose" has the few things that an image doesn't say |
 | `lstat` | x86-64 | The same |
 | `fstat` | both | The same. An output is a pipe that belongs to root, or the null device if nobody wants it, and their times are 1970 |
-| `newfstatat` | both | The same |
+| `newfstatat` | both | The same. An unknown flag is always EINVAL, as Linux 6.12 has it. With an empty or null path, `AT_EMPTY_PATH` and a descriptor, Linux 7.0 doesn't look at unknown flags, and answers. `statx` is the same. For now carrick does as 6.12 ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
 | `statx` | both | What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so |
-| `access` | x86-64 | All of it. Nothing in an image can be written, so that is EROFS |
+| `access` | x86-64 | All of it. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux |
 | `faccessat` | both | The same |
 | `faccessat2` | both | The same |
 | `getdents64` | both | All of it |
-| `ioctl` | both | `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file and of a pipe. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, and freezing a file system |
+| `ioctl` | both | `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file and of a pipe. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system |
 | `fadvise64` | both | It takes any advice that Linux knows, and does nothing. All of an image is in memory |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |

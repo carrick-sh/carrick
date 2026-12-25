@@ -14,6 +14,8 @@ use std::vec::Vec;
 
 const F_GETFD: u32 = 1;
 const F_GETFL: u32 = 3;
+const F_SETFL: u32 = 4;
+const O_APPEND: u32 = 0o2000;
 const O_NONBLOCK: u32 = 0o4000;
 const O_LARGEFILE: i64 = 0o100_000;
 const PATH_ONLY: u32 = 0o10_000_000;
@@ -72,6 +74,8 @@ fn ioctl_says_what_linux_said() {
         const IS_A_TERMINAL: u32 = 0x5401;
         const NOBODY_KNOWS: u32 = 0x1234;
         const BLOCK_SIZE: u32 = 2;
+        const FILE_SYSTEM: u32 = 0x8011_1500;
+        const KEEP_BLOCKS: u32 = 0x4030_5828;
         let ask = |fd, what, with| call(SYS_IOCTL, [fd, what, with]);
         let said = call(SYS_WRITE, [OUTPUT, TO, 4]);
         let [bad, fault, no_terminal, unwritten] =
@@ -105,6 +109,10 @@ fn ioctl_says_what_linux_said() {
             ("5", said, 4),
             ("of the end that writes", ask(WRITING, READY, TO), 0),
             ("the same", said, 4),
+            // It doesn't fit behind those 5, so it goes into a page of its own.
+            ("write", call(SYS_WRITE, [WRITING, DATA, SIZE]), SIZE.into()),
+            ("of two pages", ask(READING, READY, TO), 0),
+            ("all of both", said, 4),
             ("of the null device", ask(NULL, READY, TO), no_terminal),
             ("of a folder", ask(FOLDER, READY, TO), no_terminal),
             // `F_SETFD` and `F_SETFL` by another name.
@@ -117,24 +125,33 @@ fn ioctl_says_what_linux_said() {
             ("waits again", ask(READING, NONBLOCKING, ONE + 8), 0),
             ("is none", flags(READING), 0),
             ("nobody says", ask(READING, NONBLOCKING, HOLE), fault),
+            ("appends", call(SYS_FCNTL, [WRITING, F_SETFL, O_APPEND]), 0),
+            ("it waits no more", ask(WRITING, NONBLOCKING, ONE), 0),
+            (
+                "waits no more, and still appends",
+                flags(WRITING),
+                (1 | O_APPEND | O_NONBLOCK).into(),
+            ),
             ("a file has it too", ask(FILE, NONBLOCKING, ONE), 0),
             (
                 "and says so",
                 flags(FILE),
                 O_LARGEFILE | i64::from(O_NONBLOCK),
             ),
-            // Linux has an answer to these two: docs/linux.md.
+            // Linux has an answer to these: docs/linux.md.
             (
                 "how much nobody has taken",
                 ask(OUTPUT, READY, TO),
                 unwritten,
             ),
             ("how large a block is", ask(FILE, BLOCK_SIZE, TO), unwritten),
+            ("which file system", ask(FOLDER, FILE_SYSTEM, TO), unwritten),
+            ("blocks for later", ask(FILE, KEEP_BLOCKS, TO), unwritten),
         ]);
         assert_eq!(out.len() % 4, 0, "whole numbers");
         let mut out = Cursor::new(&out);
         let counts: Vec<ControlNumber> = iter::from_fn(|| out.take()).collect();
-        let want = [SIZE.into(), 10, -7, 0, 5, 5].map(ControlNumber::new);
+        let want = [SIZE.into(), 10, -7, 0, 5, 5, 5 + i64::from(SIZE)].map(ControlNumber::new);
         assert_eq!(counts, want, "how much there is to read");
     })
 }

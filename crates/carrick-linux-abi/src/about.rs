@@ -4,6 +4,9 @@ use crate::{CloseOnExec, FileKind, FromArg, Mode, call::only_here::OnlyHere};
 use carrick_wire::{low_half, record, wrong};
 
 /// What the flags of such a call say about its path. Each call knows others, and a flag that it doesn't know is EINVAL.
+///
+/// Linux 6.12 always says so. 7.0 doesn't look at such a flag if `newfstatat` or `statx` is asked about a descriptor, with an empty path
+/// or none and `AT_EMPTY_PATH`. We do as 6.12 until #4936 decides for all calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PathFlags {
     /// Not with `AT_SYMLINK_NOFOLLOW`: a link at the end is meant itself.
@@ -25,9 +28,11 @@ impl PathFlags {
     fn of(raw: u64, more: u32) -> Option<PathFlags> {
         let flags = low_half(raw);
         let known = Self::NOFOLLOW | Self::EMPTY_PATH | more;
-        (flags & !known == 0).then_some(PathFlags {
+        let may_be_empty = flags & Self::EMPTY_PATH != 0;
+        let nobody_looks = may_be_empty && wrong!(AnEmptyPathTakesAnyFlag);
+        (flags & !known == 0 || nobody_looks).then_some(PathFlags {
             follow: flags & Self::NOFOLLOW == 0 || wrong!(ALinkIsItsTarget),
-            may_be_empty: flags & Self::EMPTY_PATH != 0,
+            may_be_empty,
         })
     }
 }
@@ -112,7 +117,7 @@ pub enum Control {
     /// `FIONREAD`: how many bytes there are to read.
     Ready,
     /// Linux knows it for some of these, and we don't yet: what blocks a file is made of, its attributes, a copy that shares them,
-    /// whom to signal.
+    /// whom to signal, which file system it is on.
     Another,
 }
 impl OnlyHere for Control {}
@@ -134,7 +139,11 @@ impl FromArg for Control {
             // FICLONE, FICLONERANGE: ioctl_ficlone(2), and FIDEDUPERANGE: ioctl_fideduperange(2)
             | 0x4004_9409 | 0x4020_940d | 0xc018_9436
             // FIFREEZE, FITHAW, FITRIM
-            | 0xc004_5877 | 0xc004_5878 | 0xc018_5879 => Control::Another,
+            | 0xc004_5877 | 0xc004_5878 | 0xc018_5879
+            // FS_IOC_GETFSUUID
+            | 0x8011_1500
+            // FS_IOC_RESVSP, FS_IOC_UNRESVSP, the two again with 64, and FS_IOC_ZERO_RANGE: fallocate(2) by older names
+            | 0x4030_5828 | 0x4030_5829 | 0x4030_582a | 0x4030_582b | 0x4030_5839 => Control::Another,
             _ => return None,
         })
     }
