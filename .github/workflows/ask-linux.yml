@@ -1,0 +1,33 @@
+# Asks real Linux about some programs, on both CPUs, and does nothing else. `scripts/ask-linux.sh` starts it, waits for it and
+# takes the new records out of its log. It writes nothing anywhere, and only somebody who may write to this repository can
+# start it.
+name: ask-linux
+run-name: "ask Linux about ${{ inputs.programs }}"
+on:
+  workflow_dispatch:
+    inputs:
+      programs:
+        description: Names of programs, with spaces between them
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  ask:
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      # Never write the input into the command itself: a shell would read it.
+      - run: scripts/ask-linux.sh --here "$PROGRAMS"
+        env:
+          PROGRAMS: ${{ inputs.programs }}
