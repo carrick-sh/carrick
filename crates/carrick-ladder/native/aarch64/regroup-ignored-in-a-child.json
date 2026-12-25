@@ -1,7 +1,7 @@
 {
   "program": "regroup",
   "arch": "aarch64",
-  "program_sha256": "669005cea0fbc8ae07216b7e9595fd04650b808a6cdc3c72e80f2976d15d81d9",
+  "program_sha256": "06604b0ac185ec616df3ed58ac808a801268a7365b1767fed1a91a066671ff29",
   "args": [
     "ignored"
   ],
