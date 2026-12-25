@@ -24,6 +24,13 @@ commit messages and the dated documents in `docs/design` still say it that way.
 - **A flaky test is a defect.** Find the cause and file an issue. Never run it
   again until it's green, and never weaken a test, a lint or a count to get past
   it.
+- **No test depends on luck.** It makes the situation that it checks happen, and
+  never hopes for it or for a quiet machine. A new or changed test that needs two
+  things to meet passes 10 times beside 16 busy processes before its review
+  (owner, 2026-12-25).
+- **No counts by hand in a document.** A number that every change moves, such as
+  how many programs there are, comes from a test or stays out (owner,
+  2026-12-25).
 - **Prove every claim.** Give the command, the commit and the output. If you
   didn't run it, say so.
 - **Types, not bare numbers or byte arrays,** in every signature and field. Data

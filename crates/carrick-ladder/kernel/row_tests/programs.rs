@@ -1,15 +1,15 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG, RING, RUNS_ON,
-    Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done, rounds,
-    rounds_done, shared, spin_until, spin_until_or, turn,
+    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE,
+    RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record,
+    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
 use carrick_ladder::one_each::Cpu;
 use carrick_mem::Ref;
 use carrick_sync::{Ticks, Until};
-use carrick_wire::{Event, StartError};
+use carrick_wire::{Event, How, StartError};
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 
 /// Whether `test` is one of these. Then it has passed.
@@ -78,12 +78,16 @@ impl Row<'_, '_, '_> {
         while rounds_done() < rounds() {
             let ends = self.toys([toy!("toy_keeps"); 2]);
             for left in ends {
+                // 2 while it ran, and 3 if they were another's when it began.
+                let anothers = left.how == How::Exited && matches!(left.code, 2 | 3);
+                assert!(!anothers, "a program has another's registers: {left:?}");
                 assert_eq!(left, WELL, "a program doesn't find what it has left");
             }
         }
     }
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
-    /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
+    /// nobody but that program's own thread could hear the alarm. And that rings too early at first. Somebody keeps the
+    /// other CPU until the program runs, or that would take it. Once we're back, the program may go there.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
         let mut latest = 0;
         // Half a millisecond is enough to load a program on a real CPU, but not on every soft one.
@@ -91,7 +95,8 @@ impl Row<'_, '_, '_> {
         for _ in 0..rounds() {
             loop {
                 shared().out[1].fetch_add(1, Relaxed);
-                RUNS_ON.store(NOWHERE, Relaxed);
+                let keeper = self.keep_a_cpu();
+                spin_until(|| IS_KEPT.load(Acquire));
                 // Or it would end at its first call, and nothing would run while we sleep.
                 self.give_turn_to(NOBODYS);
                 let process = self.launch(Does::Calls);
@@ -99,17 +104,17 @@ impl Row<'_, '_, '_> {
                 let deadline = Ticks(Cpu::now().0 + ahead);
                 self.sleep_until(deadline);
                 let late = late(deadline);
-                let there = RUNS_ON.load(Relaxed);
+                let there = BEGAN_ON.load(Relaxed);
+                self.let_go();
                 self.give_turn_to(0);
                 assert_eq!(self.end_of(&process), SEVEN);
-                // Otherwise the other CPU has taken it, and ours was idle.
-                if there == here {
+                self.end_of(&keeper);
+                if there != NOWHERE {
+                    assert_eq!(there, here, "a CPU that somebody keeps has taken it");
                     latest = latest.max(late);
                     break;
                 }
-                if there == NOWHERE {
-                    ahead = (2 * ahead).min(record().counter_hz / 20);
-                }
+                ahead = (2 * ahead).min(record().counter_hz / 20)
             }
             round_done();
         }
@@ -164,30 +169,30 @@ impl Row<'_, '_, '_> {
     /// It sleeps on our CPU, goes on at the other one, and computes there. So nobody gets it back but an
     /// interrupt at its new CPU. In every second round the kill waits until it computes for certain, and in the
     /// others it may come just before that.
+    ///
+    /// Somebody keeps a CPU until it sleeps. So we can only wake where it has slept.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
         for n in 0..rounds() {
-            loop {
-                shared().out[1].fetch_add(1, Relaxed);
-                RUNS_ON.store(NOWHERE, Relaxed);
-                let process = self.launch(Does::SleepAndCompute);
-                self.wait_for_turn(FIRST);
-                let here = Cpu::cpu().id.0;
-                let slept_here = SLEPT_ON.load(Relaxed) == here;
-                self.give_turn_to(0);
-                if slept_here {
-                    // We keep our CPU, so only the other one can take it.
-                    spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
-                    assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
-                    if n % 2 == 0 {
-                        the_other_cpu_computes()
-                    }
-                }
-                self.kill_it_computes(&process, n);
-                self.give_turn_to(NOBODYS);
-                if slept_here {
-                    break;
-                }
+            let keeper = self.keep_a_cpu();
+            let process = self.launch(Does::SleepAndCompute);
+            self.wait_for_turn(FIRST);
+            let here = Cpu::cpu().id.0;
+            assert_eq!(
+                SLEPT_ON.load(Relaxed),
+                here,
+                "we woke on a CPU that somebody keeps"
+            );
+            self.let_go();
+            self.give_turn_to(0);
+            // We keep our CPU, so only the other one can take it.
+            spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
+            assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
+            if n % 2 == 0 {
+                the_other_cpu_computes()
             }
+            self.kill_it_computes(&process, n);
+            self.give_turn_to(NOBODYS);
+            self.end_of(&keeper);
             round_done();
         }
     }

@@ -1,6 +1,8 @@
 //! A layer comes out of its packing. Somebody else has written the file, so every number in it is checked, and it can't
 //! ask for more memory or give more bytes than it may.
-use crate::{Error, Layer, Packed, Step, Watch, digest::Hash, error::excerpt, go_on, store::disk};
+use crate::{
+    Digest, Error, Layer, Packed, Step, Watch, digest::Hash, error::excerpt, go_on, store::disk,
+};
 use carrick_wire::{Cursor, Record, wrong};
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
@@ -35,6 +37,10 @@ impl<'a> Allowed<'a> {
             most,
             watch,
         }
+    }
+    /// May it go on, at this byte of a layer's tar?
+    pub(crate) fn ask(&mut self, layer: &Digest, bytes: u64) -> Result<(), Error> {
+        go_on(self.watch, Step::Unpacks { layer, bytes })
     }
     fn take(&mut self, n: usize) -> Result<(), Error> {
         let n = u64::try_from(n).unwrap_or(u64::MAX);
@@ -215,8 +221,7 @@ struct Source<'a> {
 impl Source<'_> {
     /// May it go on? Somebody waits for that, whether anything comes out of the file or not.
     fn ask(&mut self) -> Result<(), Error> {
-        let (layer, bytes) = (self.layer.digest(), self.unpacked);
-        go_on(self.allowed.watch, Step::Unpacks { layer, bytes })
+        self.allowed.ask(self.layer.digest(), self.unpacked)
     }
     /// So many bytes of the tar more.
     fn gave(&mut self, n: usize) -> Result<(), Error> {

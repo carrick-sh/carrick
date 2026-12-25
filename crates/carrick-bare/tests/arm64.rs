@@ -2,7 +2,7 @@
 #![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use carrick_bare::{
-    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw, run_told,
     switch_cost::{self, SwitchCost},
 };
 #[cfg(target_os = "macos")]
@@ -181,6 +181,19 @@ fn a_stack_that_has_gone_is_named() {
     }
 }
 
+/// The boot record wants a mistake, and the kernel was built without any. If it went on, the test would pass, and look as if it didn't
+/// notice the mistake.
+#[test]
+fn a_kernel_without_mistakes_says_so() {
+    let test = "user_access_before_any_space_is_refused";
+    let end = alone(|| run_told::<Vm>(guest(), (), test, 1, |record| record.planted = 1));
+    let says = end.crashes.first().map(|crash| crash.why.as_str());
+    // A planted build's kernel has mistakes, though none with this number.
+    let wants = (!cfg!(carrick_planted))
+        .then_some("a mistake is planted, and this kernel was built without any");
+    assert_eq!(says, wants, "{end}");
+}
+
 #[test]
 fn user_access_before_any_space_is_refused() {
     for cpus in [1, 2, 4] {
@@ -320,9 +333,11 @@ fn flush_waits_for_readers() {
     // but now and then one never does (#4457).
     for (cpus, rounds) in [(2, 1000), (4, 1000)].repeat(10) {
         let end = run("flush_waits_for_readers", cpus, rounds);
+        let meetings = u64::from(rounds) * u64::from(cpus - 1);
         assert!(
-            end.out[1] > 0,
-            "nobody copied the pages that go, on {cpus} CPUs"
+            end.out[1] >= meetings,
+            "each reader copies the pages as they go, in each of {rounds} rounds on {cpus} CPUs, and that's {meetings} times, not {}",
+            end.out[1]
         );
         println!(
             "{rounds} unmaps on {cpus} CPUs cut {} copies short",

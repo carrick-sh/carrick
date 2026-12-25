@@ -17,67 +17,166 @@ const fn ladder(name: &'static str) -> TestFile {
     }
 }
 
-/// Every test in them passes there.
-pub const RUN: [TestFile; 15] = [
-    ladder("linux"),
-    ladder("embedder"),
-    ladder("exec"),
-    ladder("kernel_exec"),
-    ladder("copies"),
-    ladder("forms"),
-    ladder("kernel"),
-    ladder("kernel_idle_check"),
-    ladder("kernel_threads"),
-    ladder("line"),
-    ladder("load"),
-    ladder("memory"),
-    ladder("stumble"),
-    TestFile {
-        package: "carrick",
-        name: "machine",
+/// What one of GitHub's machines runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub files: &'static [TestFile],
+    /// Single tests that take minutes. The part with their file leaves them out.
+    pub long: &'static [(TestFile, &'static str)],
+    /// Packages whose unit tests belong there too: they start a machine, or are about this CPU's hang limits.
+    pub libraries: &'static [&'static str],
+}
+/// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
+pub const RUN: [Part; 7] = [
+    Part {
+        files: &[ladder("kernel"), ladder("kernel_exec"), ladder("line")],
+        long: &[(ladder("children"), "storm")],
+        libraries: &[],
     },
-    TestFile {
-        package: "carrick-bare",
-        name: "arm64",
+    Part {
+        files: &[ladder("space")],
+        long: &[(
+            ladder("children"),
+            "nothing_is_left_after_two_thousand_children",
+        )],
+        libraries: &[],
+    },
+    Part {
+        files: &[ladder("children")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[ladder("load"), ladder("shared")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[
+            ladder("copies"),
+            ladder("ladder"),
+            TestFile {
+                package: "carrick",
+                name: "machine",
+            },
+        ],
+        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
+        libraries: &["carrick", "carrick-bare"],
+    },
+    Part {
+        // Without its long ones, `forms` has only the programs as process 1.
+        files: &[
+            ladder("exec"),
+            ladder("forms"),
+            ladder("kernel_programs"),
+            TestFile {
+                package: "carrick-bare",
+                name: "arm64",
+            },
+        ],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[
+            ladder("code"),
+            ladder("embedder"),
+            ladder("kernel_family"),
+            ladder("kernel_idle_check"),
+            ladder("kernel_threads"),
+            ladder("linux"),
+            ladder("memory"),
+            ladder("stumble"),
+        ],
+        long: &[(
+            ladder("forms"),
+            "every_form_of_every_program::after_an_exec",
+        )],
+        libraries: &[],
     },
 ];
+/// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
+pub const NOT_YET: [(TestFile, &str); 1] = [(
+    ladder("kernel_times"),
+    "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
+)];
 
-/// The packages whose unit tests start a machine too. They all pass there.
-pub const LIBRARIES: [&str; 1] = ["carrick"];
-
-/// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
-/// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
-/// shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 7] = [
+const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
+/// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
+/// these that runs: then it goes from this list.
+pub const IGNORED: [(TestFile, &str, &str); 5] = [
+    (ladder("space"), "touches_in_time", "it only measures"),
     (
-        ladder("children"),
-        "nobody has tried since its programs became shorter: `forks` had 15,000 children, and `pingpong` sent a byte back and forth 120,000 times",
+        ladder("stumble"),
+        "a_signal_may_come_before_the_end",
+        NEEDS_PLACES,
     ),
     (
-        ladder("code"),
-        "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
+        ladder("stumble"),
+        "every_wait_may_take_a_while",
+        NEEDS_PLACES,
     ),
     (
-        ladder("kernel_family"),
-        "`a_container_ends_as_a_process_forks` waits until a fork has committed 16 times between two portions of its container's end. The end takes 0.2 ms, and a fork takes longer to get that far, so they hardly ever meet",
+        ladder("stumble"),
+        "memory_may_run_out_anywhere",
+        NEEDS_PLACES,
     ),
     (
-        ladder("kernel_programs"),
-        "`a_call_sets_a_time` counts to 537 million 20 times, and two others start thousands of programs",
-    ),
-    (
-        ladder("ladder"),
-        "six tests with millions of calls didn't get to run, and each call leaves translated code",
-    ),
-    (
-        ladder("shared"),
-        "it takes minutes: each fork flushes the pages that it shares, and each flush stops every CPU",
-    ),
-    (
-        ladder("space"),
-        "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
+        ladder("stumble"),
+        "whatever_is_taken_has_a_place",
+        NEEDS_PLACES,
     ),
 ];
+
+/// What a file of tests has said about them.
+#[derive(Debug, Default)]
+pub struct Said {
+    passed: u32,
+    ignored: u32,
+    names: Vec<String>,
+}
+impl Said {
+    /// Reads the next line of its output.
+    pub fn read(&mut self, line: &str) {
+        // `test a_name ... ignored, a reason`
+        if let Some((name, end)) =
+            (line.strip_prefix("test ")).and_then(|it| it.split_once(" ... "))
+            && (end == "ignored" || end.starts_with("ignored, "))
+        {
+            self.names.push(name.to_owned())
+        }
+        // `test result: ok. 12 passed; 0 failed; 1 ignored; ...`
+        for sum in
+            (line.strip_prefix("test result: ok. ").into_iter()).flat_map(|it| it.split("; "))
+        {
+            let number = |what| Some(sum.strip_suffix(what)?.parse::<u32>().expect("a number"));
+            self.passed += number(" passed").unwrap_or(0);
+            self.ignored += number(" ignored").unwrap_or(0);
+        }
+    }
+    /// How many tests have passed, if that is all of them but for those in [`IGNORED`]. A file without any for this CPU
+    /// would be green too, and would say nothing.
+    pub fn passed(&self, package: &str, name: &str) -> Result<u32, String> {
+        let mut names: Vec<_> = self.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        if names.len() != self.ignored as usize {
+            return Err(format!("it ignores {}, and names {names:?}", self.ignored));
+        }
+        let its = |file: TestFile| file.package == package && file.name == name;
+        let mut may: Vec<_> = (IGNORED.into_iter())
+            .filter(|&(file, ..)| its(file))
+            .map(|(_, test, _)| test)
+            .collect();
+        may.sort_unstable();
+        if names != may {
+            return Err(format!("it ignores {names:?}, and `IGNORED` has {may:?}"));
+        }
+        match self.passed {
+            0 => Err("it has no tests for this CPU".to_owned()),
+            passed => Ok(passed),
+        }
+    }
+}
 
 /// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
 /// answer. This list may get shorter, never longer.
@@ -96,8 +195,27 @@ fn here() -> bool {
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
 }
 
-/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. `kernel_times` measures, and only when a person
-/// asks. Each file is on this list or on one of the two above.
+/// The part with that number, from 1 on, or all of them if nobody asks for one. None if there is no such part.
+pub fn chosen(number: Option<&str>) -> Option<&'static [Part]> {
+    const ALL: &[Part] = &RUN;
+    let Some(number) = number else {
+        return Some(ALL);
+    };
+    let before: usize = number.parse::<usize>().ok()?.checked_sub(1)?;
+    ALL.get(before..)?.get(..1)
+}
+
+/// What a run of this whole file leaves out, because another part runs it.
+pub fn left_out(file: TestFile) -> Vec<&'static str> {
+    let long = RUN.iter().flat_map(|part| part.long);
+    let its = long.filter(|&&(of, _)| of == file).map(|&(_, test)| test);
+    let its = its.filter(|&test| !(wrong!(ALongTestRunsTwice) && test == "storm"));
+    let lost = wrong!(ALongTestIsLost).then_some("thousand");
+    its.chain(lost).collect()
+}
+
+/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the
+/// two above.
 pub const NO_MACHINE: [TestFile; 27] = [
     TestFile {
         package: "carrick-bare",
@@ -120,12 +238,12 @@ pub const NO_MACHINE: [TestFile; 27] = [
     ladder("fake_programs"),
     ladder("fake_threads"),
     ladder("features"),
+    ladder("files"),
     ladder("fits"),
     ladder("habits"),
     ladder("images"),
     ladder("interface"),
     ladder("jobs"),
-    ladder("kernel_times"),
     ladder("last_count"),
     ladder("layers"),
     ladder("limits"),

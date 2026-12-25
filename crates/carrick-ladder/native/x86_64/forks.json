@@ -1,11 +1,11 @@
 {
   "program": "forks",
   "arch": "x86_64",
-  "program_sha256": "4fbef0731ba5d7f7e1e485a1ba0d2dab8d719ab9b7def8e4f4e3616f3b8a6824",
+  "program_sha256": "9c457841ee370bfc71ca0016b34d4c6a8ac024b3f15cf942da0e3609ab9c885d",
   "args": [
     "1000"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 0

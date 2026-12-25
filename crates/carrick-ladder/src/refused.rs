@@ -261,8 +261,8 @@ pub const EXCEPTIONS: &[Exception] = &[
     Exception {
         name: "openat",
         call: both(257, 56),
-        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these two off",
-        whose: Cases(&["regroup", "regroup-ignored"]),
+        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these off",
+        whose: Cases(&["another", "regroup", "regroup-ignored"]),
     },
     Exception {
         name: "pipe2",

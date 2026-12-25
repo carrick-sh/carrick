@@ -1,8 +1,8 @@
 {
   "program": "targets",
   "arch": "x86_64",
-  "program_sha256": "e54fb3261c69dfabdf525d334e7eb00fa181e380bb6f5222e483d6406e035d0f",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "18fe9b2fd951f693e5f4c69739366a92d0350d985c2f7ec11a25bfe74c4958f6",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 2

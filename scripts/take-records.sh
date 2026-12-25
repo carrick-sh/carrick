@@ -26,7 +26,7 @@ echo "run $run is of $branch at $commit, by $who" >&2
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 jobs=$(gh api --paginate "$repo/actions/runs/$run/jobs?per_page=100" \
-    --jq '.jobs[] | select(.name == "native-arm64" or .name == "checks" or (.name | startswith("records ("))) | "\(.id) \(.status) \(.name)"')
+    --jq '.jobs[] | select(.name | test("^(native-arm64|checks|records)( |$)")) | "\(.id) \(.status) \(.name)"')
 [ -n "$jobs" ] || { echo "run $run has no job that asks Linux" >&2; exit 1; }
 while read -r id status name; do
     if [ "$status" = completed ]; then
