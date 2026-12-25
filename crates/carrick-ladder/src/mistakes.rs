@@ -191,6 +191,16 @@ carrick_wire::mistakes! {
         says "one part is missing"];
     /// CI runs the tests in parts, and a file of them is in none.
     AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
+    /// The build script overlooks a program's file, so nobody runs that program.
+    AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
+    /// It sees that something is wrong with a file, and builds.
+    AWrongFileIsBuilt => ["carrick-ladder a_wrong_file_stops_the_build" says "stops the build"];
+    /// An exception without a reason is as good as any other.
+    NobodyAsksWhy => ["carrick-ladder the_compiler_looks_at_every_file" says "nobody asks: const _: () = assert!(check::says_why"];
+    /// A case says which slice it's for, and that slice has no list.
+    ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
+    /// The tool that takes the lists apart loses a case, and that one is never run again.
+    ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.

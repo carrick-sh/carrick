@@ -283,7 +283,8 @@ pub enum Spots {
     },
     /// There, once.
     At(Place),
-    /// There, once. If that's a page fault, its thread goes on only once somebody else has ended its process. A call doesn't wait.
+    /// There, once, and its thread goes on only once somebody else has ended its process. It does so in a page fault
+    /// without memory, and before a wait. A call without memory doesn't stay.
     Late(Place),
     /// There, and at every place that anybody comes to after that.
     From(Place),
@@ -585,7 +586,7 @@ mod build {
         }
         pub const fn note(&self, _: Noted) {}
         /// Nobody waits for that in this build.
-        pub const fn is_late(&self) -> bool {
+        pub const fn is_late(&self, _: Stumble) -> bool {
             false
         }
     }
@@ -670,10 +671,14 @@ mod build {
             }
             stumbles
         }
-        /// Its thread lacks something, and is to wait until somebody else has ended its process: [`Spots::Late`].
-        pub fn is_late(&self) -> bool {
-            let is_late = |here: &Stumbling| here.how.load(Relaxed) == Spots::LATE;
-            self.lacked.load(Relaxed) && stumbling().is_some_and(is_late)
+        /// This has just happened to its thread, which is to stay there until somebody else has ended its process:
+        /// [`Spots::Late`].
+        pub fn is_late(&self, what: Stumble) -> bool {
+            let is_late = |here: &Stumbling| {
+                here.how.load(Relaxed) == Spots::LATE && here.what.load(Relaxed) == what.word()
+            };
+            let has_happened = what == Stumble::WaitOnce || self.lacked.load(Relaxed);
+            has_happened && stumbling().is_some_and(is_late)
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {

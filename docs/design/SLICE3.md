@@ -69,11 +69,14 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 
 | List | What goes in | Who notices if you forget |
 |---|---|---|
-| `WRITTEN` in the ladder's `programs.rs` | each call that does something now | `tests/linux.rs` asks for all the others |
-| `without_memory` in `tests/stumble.rs` | what your call may say without memory. 3.1 puts each new call into the last arm, "or aren't written yet". You move yours | the compiler for a new call, 3.12 for a wrong arm |
 | `NOT_YET` in `soft_arm64.rs` | a new test file that can't run on the soft arm64 CPU yet, with the reason | its own test |
 | `docs/linux.md` | the row of each call, and what differs from Linux on purpose | a test for the call, the reviewer for the rest |
 | the program's record, part `refused` | what your program says without each of its calls | `a_program_without_its_calls_says_so` |
+
+**A call and a program have a file each, and no list** (#4994). Both are in the ladder, and its `src/facts.rs` says how to write them:
+
+- `calls/NAME.rs` for each call that does something now, with what it may say without memory. `tests/linux.rs` asks for all the others, and 3.12 notices a wrong one.
+- `programs/facts/NAME.rs` for each program, with each way to run it and whatever is special about that, and why.
 
 ### The table
 
@@ -428,7 +431,7 @@ pub struct First<'a> {
 
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
 
-1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise.
+1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise. Since #4994 there is no such list: a call gets its file in `calls` when somebody writes it.
 2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
 3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen exactly as many. Until 3.10 it always has, and a kernel that says fewer or more is broken.
 4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
