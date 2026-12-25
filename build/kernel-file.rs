@@ -1,8 +1,8 @@
 //! Links a kernel file the way its CPU leaf says. A package in `crates` whose program is one has
-//! `build = "../../build/kernel-file.rs"`.
+//! `build = "../../build/kernel-file.rs"`, or calls it from a script of its own.
 use std::env;
 
-fn main() {
+pub fn main() {
     println!("cargo:rerun-if-changed=../../build/kernel-file.rs");
     let var = |name| env::var(name).unwrap_or_default();
     let leaf = match var("CARGO_CFG_TARGET_ARCH").as_str() {
