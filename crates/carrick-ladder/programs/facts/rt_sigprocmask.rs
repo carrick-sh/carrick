@@ -1,0 +1,32 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::manual(
+    "rt_sigprocmask",
+    &[
+        Facts::of(Case::plain("rt_sigprocmask")),
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "rt_sigprocmask-fork",
+                args: &["fork"],
+                ..Case::plain("rt_sigprocmask")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "rt_sigprocmask-threads",
+                args: &["threads"],
+                ..Case::plain("rt_sigprocmask")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "rt_sigprocmask-waits",
+                args: &["waits"],
+                ..Case::plain("rt_sigprocmask")
+            })
+        },
+    ],
+);

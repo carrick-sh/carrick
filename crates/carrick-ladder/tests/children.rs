@@ -652,7 +652,7 @@ fn cases_that_run_already() {
     /// all the planted mistakes in it leaves less.
     const ENOUGH: u64 = 72 << 20;
     alone(|| {
-        for name in RUN_ALREADY {
+        for name in RUN_ALREADY.iter() {
             let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
             let case = cases.find(|case| case.name == *name);
             let case = case.expect("it's on an early list");
