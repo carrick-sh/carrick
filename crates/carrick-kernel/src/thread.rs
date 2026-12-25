@@ -314,8 +314,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Says whether the new program may run.
     fn load(&mut self, what: Launch<S>) -> bool {
-        self.program.role.begins(self);
+        let is_late = wrong!(LoadsBeforeItBegins);
+        if !is_late {
+            self.program.role.begins(self)
+        }
         let loaded = self.program.role.load(self, &what);
+        if is_late {
+            self.program.role.begins(self)
+        }
         let Launch { payload, stdio, .. } = what;
         drop(stdio);
         if wrong!(APayloadIsKept) {
