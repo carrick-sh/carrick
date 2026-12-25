@@ -1,0 +1,30 @@
+{
+  "program": "half_there",
+  "arch": "aarch64",
+  "program_sha256": "404cce2f0af4c88b23a254068427cda22db41703a8ab67724813d9d2c5c4fd58",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 458,
+  "stdout_sha256": "94c3fa9abbec490805ab309992af8bcf5d3650ea94c20eee91f119f0ea1c4cbb",
+  "stdout": "one number, and nothing (.), some (+) or all (*) of what is there is written\n  wait4, how it ended ... -14\n  clone, for the parent ... 0\n  get_robust_list, where it is ....... -14\n  get_robust_list, how long ....... -14\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\nmore than one number, one after the other\n  gettimeofday .......*+++++++ -14\n  waitid ...*+++*+++*+++++++++++++++ -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b067257d444e91b7ab3673e1fbd0722a2c4bb3a54e1eff98727b69c99f67d814",
+    "noticed": [
+      64,
+      95,
+      100,
+      169,
+      215,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
