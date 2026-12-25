@@ -246,6 +246,8 @@ carrick_wire::mistakes! {
     /// What the first touch took is still in what is said to be the rounds alone.
     TheFirstTouchStaysIn => ["carrick-ladder times::tests::the_first_touch_is_said_by_itself"
         says "assertion `left == right` failed"];
+    /// The first touch is timed once in a turn. That is over in a few milliseconds, and Linux counts what others had in tens of them.
+    OneStartIsATurn => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
     /// Docker's Linux has no huge pages for `forks`, so its forks take 20 times as long, and carrick is good beside them.
     SmallPagesAreFastEnough => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
         says "assertion `left == right` failed: WhoeverAsks"];
