@@ -253,6 +253,9 @@ const HAS_COME: u8 = b'?';
 /// It waits until its child has ended, and leaves it as it is.
 const CHILD_ENDS: u8 = b'z';
 
+/// The answer of a child that can't take orders.
+const FAILED: u8 = 1;
+
 /// Where a process has its orders and its answers, and then the same for the child that it may have. An `execve` changes nothing there.
 const MINE: Pipe = Pipe(60, 61);
 const ITS_CHILDS: Pipe = Pipe(62, 63);
@@ -279,7 +282,11 @@ impl Child {
                 (its_answers.1, ITS_CHILDS.1),
             ];
             for (end, place) in copies {
-                must(call(DUP3, [end, place]));
+                if call(DUP3, [end, place]) < 0 {
+                    // Nobody would hear it if this only ended, because process 1 has both ends of each pipe.
+                    answers.put(FAILED);
+                    exit(1)
+                }
             }
             pipes.into_iter().for_each(Pipe::close);
             obeys(code)
@@ -321,7 +328,7 @@ impl Child {
 fn moves(who: u64, group: u64) -> i64 {
     call(SETPGID, [who, group])
 }
-/// Until its last order.
+/// Until its last order. A step that fails is answered too, or whoever gave the order would wait for ever.
 fn obeys(code: u8) -> ! {
     let mut its_child = 0;
     loop {
@@ -331,10 +338,13 @@ fn obeys(code: u8) -> ! {
             RUNS => becomes(c"/another", code),
             FAILS => match becomes(c"/no_such_program", code) {
                 ENOENT => 0,
-                _ => exit(1),
+                other => other,
             },
             GOES => moves(0, 0),
-            COMES => moves(0, must(call(GETPGID, [1]))),
+            COMES => match call(GETPGID, [1]) {
+                group if group > 0 => moves(0, group as u64),
+                other => other,
+            },
             BEGINS => call(SETSID, []).min(0),
             step @ (FORKS | CLONES) => {
                 its_child = must(call(CLONE, [if step == FORKS { SIGCHLD } else { 0 }]));
@@ -359,13 +369,15 @@ fn obeys(code: u8) -> ! {
             WAITS_FOR_ALL => waits(ANYBODY, WNOHANG | WALL),
             HAS_COME => {
                 let mut come = 0u64;
-                must(call(RT_SIGPENDING, [(&raw mut come) as u64, 8]));
-                (come & JUST_SIGCHLD != 0).into()
+                match call(RT_SIGPENDING, [(&raw mut come) as u64, 8]) {
+                    0 => (come & JUST_SIGCHLD != 0).into(),
+                    other => other,
+                }
             }
             CHILD_ENDS => match call(WAITID, [P_ALL, 0, 0, WEXITED | WNOWAIT | WALL]) {
                 // If SIGCHLD is ignored, nothing may be left of it.
                 0 | ECHILD => 0,
-                _ => exit(1),
+                other => other,
             },
             _ => exit(1),
         };
@@ -592,10 +604,10 @@ fn what_a_sleeper_hears() {
         if teller == 0 {
             news.take();
             until_it_sleeps(me);
-            for step in script.split(|&byte| byte == b' ') {
-                if let &[who, step] = step {
-                    row[usize::from(who - b'A')][0].can(&[step])
-                }
+            let goes_well = |step: &[u8]| matches!(step, &[who, step] if row[usize::from(who - b'A')][0].does(step) == 0);
+            if !script.split(|&byte| byte == b' ').all(goes_well) {
+                // All of them end, or process 1 would sleep for ever.
+                row.iter().for_each(|[one, _]| one.orders.put(ENDS))
             }
             exit(0)
         }
