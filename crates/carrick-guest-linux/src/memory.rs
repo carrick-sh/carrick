@@ -174,7 +174,8 @@ fn is_old_code(rights: Option<Rights>, had: Option<Option<Rights>>) -> bool {
     let runs = |rights: Option<Rights>| rights.is_some_and(|rights| rights.execute);
     let both = rights.is_some_and(|rights| rights.write && rights.execute);
     let gains = had.is_some_and(|had| !runs(had) && !wrong!(DataBecomesCode));
-    !both && !(runs(rights) && gains)
+    let is_new = runs(rights) && gains;
+    !both && !is_new
 }
 fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
     let code = me.about().itself(&mut cx.at, |itself| itself.new_code());

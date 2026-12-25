@@ -100,7 +100,7 @@ fn whoever_gets_no_new_code_gets_none_any_more() {
             assert_eq!(its.for_another_program().new_code(), now, "{what}");
             let its_child = match now {
                 NewCode::NeverHere => NewCode::May,
-                its => its,
+                its @ (NewCode::May | NewCode::Never) => its,
             };
             assert_eq!(its.for_a_child().new_code(), its_child, "a child, {what}");
         }

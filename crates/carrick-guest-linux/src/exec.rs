@@ -157,20 +157,23 @@ where
         close_for_exec(by.cx, me)?
     }
     let new = new_program(&mut by, &file, &lists, told)?;
-    fits(cx, me, &new.0)?;
-    if !memory::has_only_old_code(&new.0, cx, me)? {
-        return Err(Errno::EACCES.into());
-    }
+    may_become(cx, me, &new.0)?;
     Ok(new)
 }
-/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
-fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
+/// Whether this process may have so much memory, by `RLIMIT_AS` and `RLIMIT_DATA`, and then whether it may have this code.
+fn may_become<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    new: &Space<S>,
+) -> Result<(), Early> {
     let most = Most::for_the_caller(cx, me);
-    if memory::fits(new, &mut cx.at, &cx.me, most)? {
-        Ok(())
-    } else {
-        Err(Errno::ENOMEM.into())
+    if !memory::fits(new, &mut cx.at, &cx.me, most)? {
+        return Err(Errno::ENOMEM.into());
     }
+    if !memory::has_only_old_code(new, cx, me)? {
+        return Err(Errno::EACCES.into());
+    }
+    Ok(())
 }
 /// All of the new program, in a space that nobody runs in yet.
 fn new_program<S: Sys>(

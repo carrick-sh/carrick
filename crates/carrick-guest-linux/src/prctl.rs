@@ -44,34 +44,41 @@ pub(crate) fn prctl<S: Sys>(
     let answer = match operation.read() {
         Prctl::SetAtItsParentsEnd => {
             let member = &me.process.family.member;
-            member.hears_of_its_parent(at, one_of(value)?).into()
+            member.hears_of_its_parent(at, one_of(value)?);
+            done()
         }
         Prctl::AtItsParentsEnd => {
             let signal = about.itself(at, |itself| itself.at_its_parents_end);
-            value.place::<InAnInt>().put(cx, signal.into())?.into()
+            value.place::<InAnInt>().put(cx, signal.into())?;
+            done()
         }
         Prctl::SetOrphans => {
             let member = &me.process.family.member;
-            member.gets_orphans(at, value.any()).into()
+            member.gets_orphans(at, value.any());
+            done()
         }
         Prctl::Orphans => {
             let orphans = about.itself(at, |itself| itself.orphans);
-            value.place::<InAnInt>().put(cx, orphans.into())?.into()
+            value.place::<InAnInt>().put(cx, orphans.into())?;
+            done()
         }
-        Prctl::SetDumpable => about.sets_dumpable(at, one_of(value)?).into(),
+        Prctl::SetDumpable => {
+            about.sets_dumpable(at, one_of(value)?);
+            done()
+        }
         Prctl::Dumpable => about.dumpable(at).into(),
         Prctl::SetKeepsRights => {
             let keeps: KeepsRights = one_of(value)?;
-            about
-                .itself(at, |itself| itself.keeps_rights = keeps)
-                .into()
+            about.itself(at, |itself| itself.keeps_rights = keeps);
+            done()
         }
         Prctl::KeepsRights => about.itself(at, |itself| itself.keeps_rights).into(),
         Prctl::SecureBits => about.itself(at, |itself| itself.secure_bits()).into(),
         Prctl::SetNoNewPrivs => {
             let more: MoreRights = one_of(value)?;
             zeros([third, fourth, fifth])?;
-            about.sets_more_rights(at, more).into()
+            about.sets_more_rights(at, more);
+            done()
         }
         Prctl::NoNewPrivs => {
             zeros([value, third, fourth, fifth])?;
@@ -80,18 +87,21 @@ pub(crate) fn prctl<S: Sys>(
         Prctl::MayEverHave => Capabilities::OF_A_CONTAINER.has(one_of(value)?).into(),
         Prctl::Ambient => ambient(value, third, [fourth, fifth])?,
         // 0 is the only way that Linux has, although the page has another one: PR_SET_TIMING(2const).
-        Prctl::SetTiming => zeros([value])?.into(),
-        Prctl::Timing => ().into(),
+        Prctl::SetTiming => {
+            zeros([value])?;
+            done()
+        }
+        Prctl::Timing => done(),
         Prctl::SetTimerSlack => {
             let late = value.any();
-            about.itself(at, |itself| itself.may_be_late(late)).into()
+            about.itself(at, |itself| itself.may_be_late(late));
+            done()
         }
         Prctl::TimerSlack => about.itself(at, |itself| itself.late()).into(),
         Prctl::SetBrokenMemory => {
             let hears = broken_memory(value, third, [fourth, fifth])?;
-            about
-                .itself(at, |itself| itself.broken_memory = hears)
-                .into()
+            about.itself(at, |itself| itself.broken_memory = hears);
+            done()
         }
         Prctl::BrokenMemory => {
             zeros([value, third, fourth, fifth])?;
@@ -104,7 +114,8 @@ pub(crate) fn prctl<S: Sys>(
                 return Err(unwritten::<S>());
             }
             let huge = value.any();
-            about.itself(at, |itself| itself.huge_pages = huge).into()
+            about.itself(at, |itself| itself.huge_pages = huge);
+            done()
         }
         Prctl::HugePages => {
             zeros([value, third, fourth, fifth])?;
@@ -113,8 +124,9 @@ pub(crate) fn prctl<S: Sys>(
         Prctl::SetNewCode => {
             let code = one_of(value)?;
             zeros([third, fourth, fifth])?;
-            let done = about.itself(at, |itself| itself.may_get_code(code));
-            done.map_err(|NoWayBack| Errno::EPERM)?.into()
+            let went = about.itself(at, |itself| itself.may_get_code(code));
+            went.map_err(|NoWayBack| Errno::EPERM)?;
+            done()
         }
         Prctl::NewCode => {
             zeros([value, third, fourth, fifth])?;
@@ -124,6 +136,10 @@ pub(crate) fn prctl<S: Sys>(
         Prctl::Unwritten => return Err(unwritten::<S>()),
     };
     Ok(answer)
+}
+/// All is well, and there is nothing more to say.
+fn done() -> Answer {
+    ().into()
 }
 fn unwritten<S: Sys>() -> Early {
     if !wrong!(AnotherOperationIsNoGap) {
@@ -147,7 +163,8 @@ fn ambient(does: Arg, one: Arg, others: [Arg; 2]) -> Result<Answer, Errno> {
     zeros(others)?;
     let does: Ambient = one_of(does)?;
     if does == Ambient::Clear {
-        return Ok(zeros([one])?.into());
+        zeros([one])?;
+        return Ok(done());
     }
     let _: Capability = one_of(one)?;
     match does {
