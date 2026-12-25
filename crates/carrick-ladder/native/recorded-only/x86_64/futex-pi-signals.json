@@ -1,11 +1,11 @@
 {
   "program": "futex",
   "arch": "x86_64",
-  "program_sha256": "d963567e70945da2c9b03ca3478716d411557314874446c3ed68e4d2478d9a9c",
+  "program_sha256": "4f06e99c51375a3583e73316f5d77084cb513d0198ab47cdae302d6eefdc5ff6",
   "args": [
     "pi-signals"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20

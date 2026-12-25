@@ -1,7 +1,7 @@
 //! Native Linux records and runner helpers for verifying the committed ladder programs.
 
 use crate::{
-    crash,
+    ask, crash,
     early::{self, Early, Image},
     folder::Folder,
     images::{self, Official},
@@ -162,6 +162,12 @@ impl RunDigest {
 
 #[derive(Debug)]
 pub enum RecordError {
+    /// Nobody has asked real Linux yet. This command does.
+    NoRecordYet {
+        ask: String,
+    },
+    /// Nobody has asked it what the program does without one of its calls, or that was another program.
+    NothingRefused,
     Io(io::Error),
     Json(serde_json::Error),
     ProgramNameMismatch {
@@ -204,6 +210,58 @@ pub enum RecordError {
     HeardOtherwise(Box<RecordError>),
     /// It printed something, and these are all calls that anybody heard.
     LostCalls(Vec<u32>),
+}
+
+impl RecordError {
+    /// There is no record of what the program does now. So Linux has to be asked, and nobody has made a mistake. All the others say
+    /// that something is wrong.
+    pub fn is_a_gap(&self) -> bool {
+        match self {
+            RecordError::NoRecordYet { .. }
+            | RecordError::NothingRefused
+            | RecordError::ProgramMismatch { .. }
+            | RecordError::CaseMismatch { .. }
+            | RecordError::TakenOtherwise { .. } => true,
+            RecordError::Io(_)
+            | RecordError::Json(_)
+            | RecordError::ProgramNameMismatch { .. }
+            | RecordError::ArchMismatch { .. }
+            | RecordError::OutputMismatch { .. }
+            | RecordError::UnstableRuns { .. }
+            | RecordError::HangsWithout { .. }
+            | RecordError::TooManyCalls
+            | RecordError::HeardOtherwise(_)
+            | RecordError::LostCalls(_) => wrong!(AWrongRecordIsMissing),
+        }
+    }
+    /// For the end of a log, where a digest helps nobody.
+    pub fn in_words(&self) -> String {
+        match self {
+            RecordError::NoRecordYet { .. } => "nobody has asked Linux yet".to_owned(),
+            RecordError::NothingRefused => {
+                "nobody has asked yet what it does without its calls".to_owned()
+            }
+            RecordError::ProgramMismatch { .. } => {
+                "the program has changed since its record".to_owned()
+            }
+            RecordError::CaseMismatch { expected, found } => {
+                format!("it was run in another way for its record: {found}, and not {expected}")
+            }
+            RecordError::TakenOtherwise { .. } => {
+                "the container has changed since its record".to_owned()
+            }
+            RecordError::Io(_)
+            | RecordError::Json(_)
+            | RecordError::ProgramNameMismatch { .. }
+            | RecordError::ArchMismatch { .. }
+            | RecordError::OutputMismatch { .. }
+            | RecordError::UnstableRuns { .. }
+            | RecordError::HangsWithout { .. }
+            | RecordError::TooManyCalls
+            | RecordError::HeardOtherwise(_)
+            | RecordError::LostCalls(_) => format!("{self:?}"),
+        }
+    }
 }
 
 impl From<io::Error> for RecordError {
@@ -263,11 +321,17 @@ fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
 }
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    record_in(
-        &fs::read_to_string(record_path(case.name, arch))?,
-        case,
-        arch,
-    )
+    record_in(&kept(case, &record_path(case.name, arch))?, case, arch)
+}
+fn kept(case: &Case, path: &Path) -> Result<String, RecordError> {
+    fs::read_to_string(path).map_err(|why| {
+        if why.kind() != io::ErrorKind::NotFound {
+            return why.into();
+        }
+        RecordError::NoRecordYet {
+            ask: format!("{} {}", ask::COMMAND, case.program),
+        }
+    })
 }
 /// The same for a slice that hasn't begun. It is an error too if the record was taken in another way than `now`.
 pub fn early_record_of(
@@ -275,7 +339,7 @@ pub fn early_record_of(
     arch: TargetArch,
     now: &Taken,
 ) -> Result<NativeRecord, RecordError> {
-    let json = fs::read_to_string(early_record_path(case.name, arch))?;
+    let json = kept(case, &early_record_path(case.name, arch))?;
     early_record_in(&json, case, arch, now)
 }
 /// What `early_record_of` wants of a record, for one that has no file yet.

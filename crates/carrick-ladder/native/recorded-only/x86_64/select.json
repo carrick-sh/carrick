@@ -1,8 +1,8 @@
 {
   "program": "select",
   "arch": "x86_64",
-  "program_sha256": "ed3dc3be30f8e007261cfba806c0c0d11212b71bc8074602a0941a919996f62a",
-  "kernel": "7.0.0-1018-aws",
+  "program_sha256": "f9fa52148a522cb64f79e7cb143bb56cd568e1a640cc3ed1947c0ae257236c80",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20

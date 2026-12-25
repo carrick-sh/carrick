@@ -129,7 +129,11 @@ carrick_wire::mistakes! {
     /// Two readers copy the same bytes.
     NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "more was read than there is"];
     /// A program's buffer is bad, and the bytes are gone.
-    AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:"];
+    AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:",
+        "carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
+        "carrick-ladder memory_may_run_out_anywhere" says "not as on Linux"];
+    /// There is no memory for the second page of a buffer, and the program hears that all bytes have come.
+    NoMemoryCountsTheRest => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended"];
     /// A read has copied three good bytes and then none, and says three. On Linux it has read nothing.
     AFaultCountsEachByte => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
     /// A read that mustn't wait stands behind one that waits for the host.

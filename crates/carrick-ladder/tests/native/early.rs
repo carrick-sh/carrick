@@ -528,94 +528,83 @@ fn an_archive_of_an_official_image_is_the_whole_image() {
 }
 
 /// Asks real Linux about every case in these images, and compares what it says with the record. If that is missing or old, it asks 20
-/// times, and then once without each call that the program makes. Then it prints the new record and fails.
-/// With `CARRICK_RECORD=all` it does so for all of them. `CARRICK_PART` says which cases are for this run.
+/// times, and then once without each call that the program makes. Then it prints the new record and fails, unless somebody came
+/// for it. With `CARRICK_RECORD=all` it does so for all of them. `src/ask.rs` says which cases are for this run. Whoever names a
+/// program wants to hear of it in any image.
 #[cfg(target_os = "linux")]
 fn ask_linux(which: impl Fn(Image) -> bool) {
     {
         use carrick_ladder::{
+            ask::{Answer, Answers, Questions},
             native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
-            part::Part,
             take,
         };
-        use std::{
-            sync::{
-                Mutex,
-                atomic::{AtomicUsize, Ordering::Relaxed},
-            },
-            time::Duration,
-        };
+        use std::time::Duration;
 
-        let part = Part::of_this_run();
-        if part == Part::Elsewhere {
+        let questions = Questions::of_this_run();
+        if questions.are_asked_elsewhere() {
             return eprintln!("another job asks Linux about these");
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
         let again = std::env::var_os("CARRICK_RECORD").is_some_and(|which| which == "all");
-        let wrong = Mutex::new(Vec::new());
-        let say = |what: String| wrong.lock().expect("nobody panics with it").push(what);
-        let compared = AtomicUsize::new(0);
+        let is_asked = |case: &Case, record: &NativeRecord| {
+            if is_unheard(case.name) {
+                return Ok(record.refused.is_none());
+            }
+            is_asked(record, arch)
+        };
         let time = NewRecords::begin();
+        let ask = |linux: &Linux, now: &Taken, case: &Case| -> Result<Answer, RecordError> {
+            let (old, why) = match early_record_of(case, arch, now) {
+                Ok(record) if again || !is_asked(case, &record)? => {
+                    (Some(record), RecordError::NothingRefused)
+                }
+                Err(why) if why.is_a_gap() => (None, why),
+                record => {
+                    let run = linux.run(case, Duration::from_secs(120))?;
+                    compare_run(&record?, &kernel, &run)?;
+                    return Ok(Answer::Same);
+                }
+            };
+            let is_here = !time.time_is_up();
+            if is_here {
+                native::say_now(&format!("a new record of {} begins", case.name));
+                let run = linux.run_often(case)?;
+                if let Some(old) = old {
+                    compare_run(&old, &kernel, &run)?
+                }
+                let record = NativeRecord {
+                    taken: Some(now.clone()),
+                    ..record_from_run(case, arch, kernel.clone(), &run)?
+                };
+                let refused = if is_unheard(case.name) {
+                    None
+                } else {
+                    Some(linux.refuse_each(case, arch, &record)?)
+                };
+                let record = NativeRecord { refused, ..record };
+                // One line, because other tests write to the same log.
+                native::say_now(&take::early_line(case.name, &record))
+            }
+            Ok(Answer::New { is_here, why })
+        };
+        let answers = Answers::default();
         let mut cases = 0;
-        for early in SLICES.iter().filter(|early| which(early.image)) {
-            let all = part.of(early.cases(arch));
-            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+        let is_ours = |early: &&Early| which(early.image) || questions.are_by_name();
+        for early in SLICES.iter().filter(is_ours) {
+            let all = questions.of(early.cases(arch).copied());
+            if all.is_empty() {
+                continue;
+            }
+            let now = &Linux::taken(arch, early.image).expect("the runner's files are committed");
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {
-                let asked = |record: &NativeRecord| {
-                    if is_unheard(case.name) {
-                        return record.refused.is_none();
-                    }
-                    is_asked(record, arch).expect("`refuses` is committed")
-                };
-                let old = early_record_of(case, arch, &now).ok().filter(asked);
-                if let Some(record) = old.filter(|_| !again) {
-                    let run = linux.run(case, Duration::from_secs(120));
-                    let same = run
-                        .map_err(Into::into)
-                        .and_then(|run| compare_run(&record, &kernel, &run));
-                    match same {
-                        Ok(()) => _ = compared.fetch_add(1, Relaxed),
-                        Err(why) => say(format!("{}: {why:?}", case.name)),
-                    }
-                    return;
-                }
-                if time.time_is_up() {
-                    let later = "only in the next run, once those above are committed";
-                    return say(format!("{}: {later}", case.name));
-                }
-                native::say_now(&format!("a new record of {} begins", case.name));
-                let record = linux.run_often(case).and_then(|run| {
-                    let record = NativeRecord {
-                        taken: Some(now.clone()),
-                        ..record_from_run(case, arch, kernel.clone(), &run)?
-                    };
-                    let refused = if is_unheard(case.name) {
-                        None
-                    } else {
-                        Some(linux.refuse_each(case, arch, &record)?)
-                    };
-                    Ok(NativeRecord { refused, ..record })
-                });
-                match record {
-                    Ok(record) => {
-                        // One line, because other tests write to the same log.
-                        native::say_now(&take::early_line(case.name, &record));
-                        say(format!("{}: its new record is above", case.name))
-                    }
-                    Err(why) => say(format!("{}: {why:?}", case.name)),
-                }
+                answers.add(case, ask(&linux, now, case).unwrap_or_else(Answer::Wrong))
             });
         }
-        let compared = compared.into_inner();
         native::say_now(&say_who_is_unheard());
-        eprintln!(
-            "real Linux {kernel} said what the record says in {compared} of {cases} early cases"
-        );
-        let wrong = wrong.into_inner().expect("nobody panics with it");
-        assert!(wrong.is_empty(), "{wrong:#?}");
-        assert!(cases > 0 && compared == cases, "nobody asked Linux");
+        super::says(answers, &questions, cases)
     }
 }
