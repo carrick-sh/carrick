@@ -313,9 +313,11 @@ fn flush_waits_for_readers() {
     let kernel = guest();
     for (cpus, rounds) in [(4, 1000), (8, 1000), (16, 400), (20, 200)] {
         let end = passes::<Kvm>(&kernel, opts(), "flush_waits_for_readers", cpus, rounds);
+        let meetings = u64::from(rounds) * u64::from(cpus - 1);
         assert!(
-            end.out[1] > 0,
-            "nobody copied the pages that go, on {cpus} CPUs"
+            end.out[1] >= meetings,
+            "each reader copies the pages as they go, in each of {rounds} rounds on {cpus} CPUs, and that's {meetings} times, not {}",
+            end.out[1]
         );
         println!(
             "{rounds} unmaps on {cpus} CPUs cut {} copies short",
