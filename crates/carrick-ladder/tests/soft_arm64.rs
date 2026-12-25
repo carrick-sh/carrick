@@ -56,7 +56,7 @@ fn files() -> Vec<(TestFile, String)> {
 #[test]
 fn each_file_is_on_one_list() {
     let not_yet = NOT_YET.map(|(file, _)| file);
-    let listed = [&runs(None)[..], &not_yet, &NO_MACHINE].concat();
+    let listed = [&runs(None)[..], &not_yet, NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
     let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
