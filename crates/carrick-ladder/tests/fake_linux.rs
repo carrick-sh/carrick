@@ -13,7 +13,7 @@ use carrick_ladder::{
     hosted::{
         DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, ROOM, SLEEPER, Sleeper, Slow,
         THERE, boot_linux, boot_with, code, kill, launch, launch_as, linux_file, linux_files,
-        linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
+        linux_program, only_one_is_at, refused, stop, with_a_fifth, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -193,7 +193,9 @@ const PRIVATE: u32 = 2;
 const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const MPROTECT: u64 = 10;
+const MADVISE: u64 = 28;
 const MUNMAP: u64 = 11;
+const MREMAP: u64 = 25;
 const BRK: u64 = 12;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
@@ -497,6 +499,18 @@ impl Family {
             Errno::ENOMEM.into()
         };
         self.asks([MPROTECT, with_a_third(at, may), len.into()], answer)
+    }
+    /// madvise(2), for all of it.
+    fn advises(&mut self, [at, len]: [u32; 2], advice: u32) {
+        self.asks([MADVISE, with_a_third(at, advice), len.into()], ().into())
+    }
+    /// What is in the first place gets that length, or is in the second one then, however `flags` say it.
+    fn moves_it(&mut self, [from, to]: [[u32; 2]; 2], flags: u32, answer: Result<u32, Errno>) {
+        let there = |at: u32| UserVa::new(at.into()).expect("a user address");
+        let answer = answer.map_or_else(Answer::from, |at| there(at).into());
+        let call = with_a_fifth(MREMAP, to[0]);
+        let args = [with_a_third(from[0], to[1]), with_a_fourth(from[1], flags)];
+        self.asks([call, args[0], args[1]], answer)
     }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
@@ -3467,13 +3481,25 @@ enum Changes {
     Unmaps,
     MapsOver,
     Closes,
+    /// `mremap`, to a place where no page table fits as it is.
+    Moves,
+    /// `MADV_DONTNEED`.
+    Empties,
+    /// `MADV_DONTFORK`, for mappings with holes in between.
+    Advises,
     /// The kernel goes over all mappings, to count what the program has: `RLIMIT_AS`.
     CountsAll,
 }
 impl Changes {
     fn comes(self, all: &mut Family) {
-        if !matches!(self, Changes::CountsAll) {
-            return Much::Pages.comes(all);
+        match self {
+            Changes::CountsAll => {}
+            Changes::Advises => return Much::Mappings.comes(all),
+            Changes::Unmaps
+            | Changes::MapsOver
+            | Changes::Closes
+            | Changes::Moves
+            | Changes::Empties => return Much::Pages.comes(all),
         }
         const LIMIT: u32 = OWN as u32 + 16;
         all.0.push(Step::Store(LIMIT.into(), 1 << 40));
@@ -3483,8 +3509,21 @@ impl Changes {
     }
     fn does(self, all: &mut Family) {
         const NOTHING: u32 = 0;
+        const MAY_MOVE: u32 = 1;
+        const TO: u32 = 2;
+        const DONT_NEED: u32 = 4;
+        const DONT_FORK: u32 = 10;
         let place = [MANY_PAGES, 10 * BLOCK];
         match self {
+            Changes::Moves => {
+                let to = 0x3000_0000 + 100 * PAGE as u32;
+                all.moves_it([place, [to, place[1]]], MAY_MOVE | TO, Ok(to))
+            }
+            Changes::Empties => all.advises(place, DONT_NEED),
+            Changes::Advises => {
+                let at = with_a_third(place[0], DONT_FORK);
+                all.asks([MADVISE, at, place[1].into()], Errno::ENOMEM.into())
+            }
             Changes::Unmaps => all.does([MUNMAP, place[0].into(), place[1].into()]),
             Changes::MapsOver => all.maps(place, READ_AND_WRITE, 0, true),
             Changes::Closes => all.allows(place, NOTHING, true),
@@ -3543,7 +3582,7 @@ fn a_long_fork_gives_way() {
 #[test]
 fn a_long_change_gives_way() {
     use Changes::*;
-    let each = long_changes(&[Unmaps, MapsOver, Closes, CountsAll]);
+    let each = long_changes(&[Unmaps, MapsOver, Closes, Moves, Empties, Advises, CountsAll]);
     alone("a_long_change_gives_way", || {
         let mut host = linux_with(1);
         long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
@@ -3555,7 +3594,8 @@ fn a_long_change_gives_way() {
 #[test]
 fn a_kill_ends_a_long_change() {
     const MOST_AFTER: u64 = 2;
-    let each = long_changes(&[Changes::Unmaps, Changes::MapsOver]);
+    use Changes::*;
+    let each = long_changes(&[Unmaps, MapsOver, Moves, Empties]);
     alone("a_kill_ends_a_long_change", || {
         let mut host = linux_with(1);
         let flushes = |host: &Host| host.counts()[Count::Flush as usize];
@@ -4985,6 +5025,9 @@ fn a_promise_is_for_one_mapping() {
     /// Less than all memory. Two are more.
     const BIG: u32 = (RAM / 4 * 3) as u32;
     const PLACE: u32 = 1 << 28;
+    /// Far from there.
+    const FEW: u32 = 1 << 27;
+    const FIXED: u32 = 2;
     /// How each child ends.
     const CHILD: u32 = 7;
     let (first, second) = ([PLACE, BIG], [PLACE + BIG, BIG]);
@@ -5023,16 +5066,56 @@ fn a_promise_is_for_one_mapping() {
     has_no_child(&mut all);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
+    // What a child doesn't get needs no promise for it. And whoever throws the pages away keeps their promise.
+    let (dont_need, dont_fork, do_fork) = (4, 10, 11);
+    all.advises(both, dont_fork);
+    all.forks(child, 3);
+    all.waits_for_one_that(3, (CHILD << 8).into());
+    all.advises(both, do_fork);
+    has_no_child(&mut all);
+    all.advises(both, dont_need);
+    all.allows(both, READ, true);
+    has_no_child(&mut all);
+    all.allows(both, WRITE, true);
     // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
     all.maps(both, WRITE, 0, true);
     has_no_child(&mut all);
     all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
     all.maps(both, WRITE, 0, false);
     all.maps(both, WRITE, NORESERVE, true);
-    all.forks(child, 3);
-    all.waits_for_one_that(3, (CHILD << 8).into());
+    all.forks(child, 4);
+    all.waits_for_one_that(4, (CHILD << 8).into());
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
+    // When one gets longer, only what is new counts. When it's at two places, all of it does.
+    let there = |len| [PLACE + 2 * BIG, len];
+    let (stays, may, leaves_zeros) = (0, 1, 1 | 2 | 4);
+    all.maps(both, NOTHING, 0, true);
+    all.maps(first, WRITE, 0, true);
+    all.asks([MUNMAP, second[0].into(), second[1].into()], ().into());
+    all.moves_it([first, [PLACE, 3 * BIG]], stays, Err(Errno::ENOMEM));
+    all.moves_it([first, [PLACE, 3 * BIG]], may, Err(Errno::ENOMEM));
+    all.moves_it([first, both], stays, Ok(PLACE));
+    all.moves_it([both, there(2 * BIG)], leaves_zeros, Err(Errno::ENOMEM));
+    all.moves_it([first, there(BIG)], leaves_zeros, Ok(there(BIG)[0]));
+    // Half of a mapping could be written to for a while. If somebody has touched it, it stays a mapping of its own, and `mremap` moves
+    // no two. On Linux a read is no such touch unless it used a large page: docs/linux.md.
+    let (half, few) = (4 * PAGE as u32, 8 * PAGE as u32);
+    let (whole, second, longer) = ([FEW, few], [FEW + half, half], [FEW + few, 2 * few]);
+    let not_in_one = Err(Errno::EFAULT);
+    let reads = Step::Load(second[0].into());
+    let writes = Step::Store(second[0].into(), 1);
+    for (touch, answer) in [
+        (None, Ok(longer[0])),
+        (Some(reads), not_in_one),
+        (Some(writes), not_in_one),
+    ] {
+        all.maps(whole, READ, 0, true);
+        all.allows(second, WRITE, true);
+        all.0.extend(touch);
+        all.allows(second, READ, true);
+        all.moves_it([whole, longer], may | FIXED, answer)
+    }
     all.ends();
     alone("a_promise_is_for_one_mapping", || {
         does(all, begins, "how a program that asks for much memory ended")
@@ -5317,6 +5400,8 @@ fn a_limit_stops_no_stack_and_no_smaller_heap() {
 /// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these that only write. In 858,000 calls no
 /// answer was another one. Nor in 364,000 calls of 20,100 programs that also read, as long as Linux may use large pages by itself
 /// (`docs/linux.md`). A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
+/// The list in C, with `mremap` in it, has gone beside Linux 6.12.115 with 40,000 programs that write. It was so for 650,000 calls,
+/// 195,000 of them `mremap`, and 608 programs stopped there.
 #[derive(Default)]
 struct Promises([Option<Promised>; 8]);
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5403,6 +5488,48 @@ impl Promises {
         self.join();
         at >= end
     }
+    /// `mremap`, from so many to so many. Without a place the mapping stays where it is.
+    fn relocate(
+        &mut self,
+        [first, n]: [usize; 2],
+        [to, m]: [usize; 2],
+        how: Moves,
+    ) -> Result<(), Errno> {
+        let its = self.0[first].ok_or(Errno::EFAULT)?;
+        let place = to..to + m;
+        if how != Moves::Stays && place.start < first + n && first < place.end {
+            return Err(Errno::EINVAL);
+        }
+        let grows = m.saturating_sub(n);
+        let mapping = self.mapping(first);
+        // To cut something off, nobody has to know what it is.
+        if (how != Moves::Stays || grows > 0) && mapping.end < first + n.min(m) {
+            return Err(Errno::EFAULT);
+        }
+        let more = if how == Moves::LeavesZeros { m } else { grows };
+        if its.promise == Promise::Given && more > Self::FIT {
+            return Err(Errno::ENOMEM);
+        }
+        if how == Moves::Stays {
+            let behind = self.0.get(first + n..first + m).unwrap_or_default();
+            if grows > 0 && (mapping.end > first + n || behind.iter().any(Option::is_some)) {
+                return Err(Errno::ENOMEM);
+            }
+            // Of what stays, nothing changes.
+            self.0[first + n.min(m)..first + n].fill(None);
+            self.0[first + n.min(m)..first + m].fill(Some(its));
+            self.join();
+            return Ok(());
+        }
+        let zeros = (how == Moves::LeavesZeros).then_some(Promised {
+            is_touched: false,
+            ..its
+        });
+        self.0[first..][..n].fill(zeros);
+        self.0[place].fill(Some(its));
+        self.join();
+        Ok(())
+    }
     fn touch(&mut self, n: usize) {
         let mapping = self.mapping(n);
         for one in self.0[mapping].iter_mut().flatten() {
@@ -5416,25 +5543,65 @@ impl Promises {
         })
     }
 }
+/// Three ways to call `mremap`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moves {
+    Stays,
+    To,
+    LeavesZeros,
+}
+impl Moves {
+    fn flags(self) -> u32 {
+        match self {
+            Moves::Stays => 0,
+            Moves::To => 1 | 2,
+            Moves::LeavesZeros => 1 | 2 | 4,
+        }
+    }
+}
 const MAY_WRITE: u32 = 3;
-/// Programs that map, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
+/// Programs that map, move, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
 #[test]
 fn promises_are_kept_as_a_list_says() {
-    const PROGRAMS: u32 = 150;
+    const PROGRAMS: u32 = 400;
     const CHILD: u32 = 7;
     let mut dice = Dice(0x4710);
-    let mut one = || {
+    let mut one = |reads_first: bool| {
         let (mut all, mut list) = (Family::new(), Promises::default());
-        let (mut said, mut refused) = (Vec::new(), [0; 3]);
+        let (mut said, mut refused) = (Vec::new(), [0; 4]);
         let child = all.here();
         all.0.push(Step::Call([EXIT_GROUP, CHILD.into(), 0]));
         let (begins, mut number) = (all.here(), 1);
+        if reads_first {
+            let is_right = "by the list it works";
+            for first in [0, 2] {
+                assert!(list.map(first, 2, MAY_WRITE, false), "{is_right}");
+                all.maps(Promises::place(first, 2), MAY_WRITE, 0, true)
+            }
+            list.touch(0);
+            all.0.push(Step::Load(Promises::place(0, 1)[0].into()));
+            for may in [1, MAY_WRITE] {
+                assert!(list.allow(0, 4, may), "{is_right}");
+                all.allows(Promises::place(0, 4), may, true)
+            }
+        }
         for _ in 0..24 {
             let first = dice.below(8);
             let n = 1 + dice.below(4.min(8 - first));
+            let what = dice.below(24);
+            // Other rights and moves are often for a whole mapping. By chance alone few are long enough, and nearly each move is a
+            // mistake.
+            let is_whole = matches!(what, 7..12 | 18..) && dice.below(2) == 0;
+            let is_whole = is_whole && list.0[first].is_some();
+            let its = if is_whole {
+                list.mapping(first)
+            } else {
+                first..first + n
+            };
+            let (first, n) = (its.start, its.len());
             let may = [0, 1, MAY_WRITE][dice.below(3)];
             let here = Promises::place(first, n);
-            match dice.below(18) {
+            match what {
                 0..6 => {
                     let waived = dice.below(4) == 0;
                     let works = list.map(first, n, may, waived);
@@ -5478,16 +5645,35 @@ fn promises_are_kept_as_a_list_says() {
                     all.waits_for_one_that(number, (CHILD << 8).into());
                     said.push("no fork, but a vfork".into())
                 }
+                18.. => {
+                    let how = [Moves::Stays, Moves::To, Moves::LeavesZeros][dice.below(3)];
+                    let to = match how {
+                        Moves::Stays => first,
+                        Moves::To => dice.below(8),
+                        Moves::LeavesZeros => dice.below(9 - n),
+                    };
+                    let m = match how {
+                        Moves::Stays | Moves::To => 1 + dice.below(8 - to),
+                        Moves::LeavesZeros => n,
+                    };
+                    let answer = list.relocate([first, n], [to, m], how);
+                    let there = Promises::place(to, m);
+                    all.moves_it([here, there], how.flags(), answer.map(|()| there[0]));
+                    refused[3] += u32::from(answer == Err(Errno::ENOMEM));
+                    said.push(format!("move {first} {n} to {to} {m} {how:?}: {answer:?}"))
+                }
                 _ => {}
             }
         }
         all.ends();
         (all, begins, said, refused)
     };
-    let programs: Vec<_> = (0..PROGRAMS).map(|_| one()).collect();
+    // Reading a page is a touch too. That shows only in a mapping that is too long to be promised once more, and few programs come
+    // to that by chance. So the first one begins with it.
+    let programs: Vec<_> = (0..PROGRAMS).map(|n| one(n == 0)).collect();
     alone("promises_are_kept_as_a_list_says", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        let mut all = [0; 3];
+        let mut all = [0; 4];
         for (job, (family, begins, said, refused)) in (1..).zip(&programs) {
             launch_as(&mut host, LINUX, job, [0; 3], &program(&family.0, begins.0));
             slow.serve(&mut host, |_, _| ());
@@ -5501,7 +5687,7 @@ fn promises_are_kept_as_a_list_says() {
                 .zip(refused)
                 .for_each(|(all, one)| *all += one)
         }
-        println!("ENOMEM for a map, a change of rights and a fork: {all:?}");
+        println!("ENOMEM for a map, a change of rights, a fork and a move: {all:?}");
         assert!(all.iter().all(|n| *n > 0), "nothing asked for too much");
         stop(host)
     })
