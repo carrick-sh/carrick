@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         check_healthy, check_scheduled, forgotten, left_to_nobody, listed, parts_missing,
         run_built, share, slow_no_more, test_uses_vm, watch,
     };
-    use carrick_ladder::reach::{Asked, Change, Tree, Why, left_alone, reach};
+    use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
     use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
@@ -105,7 +105,7 @@ fn main() -> ExitCode {
     let reached = since.as_deref().map(|commit| -> Result<_, String> {
         let tree = Tree::read(&root).map_err(|why| why.to_string())?;
         let change = Change::since(commit, &root, &all)?;
-        Ok(reach(&all, &tests, &tree, &change))
+        Ok(Rule::new(&tests, &tree).reach(&all, &change))
     });
     let reached: Option<Vec<Option<Why>>> = match reached.transpose() {
         Ok(reached) => reached,
@@ -193,16 +193,19 @@ fn main() -> ExitCode {
         if left > 0 {
             only.push(format!("change since {commit}"))
         }
-        match reached.values().flatten().next() {
-            Some(why @ Why::Everything(_)) => println!("All {could} mistakes are tried: {why}."),
+        let of_all = |why: &&Why| matches!(why, Why::Everything(_));
+        match reached.values().flatten().find(of_all) {
+            Some(why) if left == 0 && !try_all => {
+                println!("All {could} mistakes are tried: {why}.")
+            }
             _ if try_all => println!(
                 "All {could} mistakes are tried. A pull request would leave {} out.",
                 reached.values().filter(|why| why.is_none()).count()
             ),
             Some(_) | None => println!(
-                "{left} of {could} mistakes are left out, because this change can't reach them: neither the file that they're \
-                 planted in has changed, nor one with their tests, nor anything that such a file names. `scripts/mistakes.sh list \
-                 --since {commit}` names them. A batch and the night try them all."
+                "{left} of {could} mistakes are left out, because we know each file that has changed, and none of them reaches these. \
+                 `scripts/mistakes.sh list --since {commit}` names them, and says why the others are tried. A batch and the night try \
+                 them all."
             ),
         }
     }
@@ -310,13 +313,14 @@ fn main() -> ExitCode {
     };
     let wall = started.elapsed();
     // So that everybody sees if the rule gets worse: this one has come through the pull request's own checks.
-    for error in &mut report.errors {
-        if error
-            .split_once(": ")
-            .is_some_and(|(name, _)| is_left_out(name))
-        {
-            *error += "\nNOBODY HAS TRIED THIS BEFORE: the pull requests in here left it out, because no change of theirs could reach \
-                it. Say so in #5011."
+    if try_all {
+        for error in &mut report.errors {
+            let its = error
+                .split_once(": ")
+                .and_then(|(name, _)| reached.get(name));
+            if let Some(more) = its.and_then(|why| who_left_it_out(why.as_ref())) {
+                *error += &format!("\n{more}")
+            }
         }
     }
     report.errors.append(&mut wrong);

@@ -157,9 +157,18 @@ carrick_wire::mistakes! {
     /// A pull request changes a test, and the mistakes that this test has to notice are left out.
     ATestsFileDoesntCount => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of crates/carrick-ladder/tests/uses.rs"];
-    /// The workflow, the lock file or the runner itself changes, and most mistakes are left out as ever.
-    NothingDecides => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
-        says "after a change of "];
+    /// A helper that nobody knows changes, and with it what many tests notice. All their mistakes are left out.
+    WhatNobodyKnowsIsNothing => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
+    /// mistake out.
+    ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "nobody hears that a pull request left it out"];
+    /// A crate borrows the tests of another one, and we have their file as `a/../b`. Git says `b`, and a change of it reaches nobody.
+    ABorrowedFileHasAnotherName => ["carrick-ladder reach::tests::every_file_is_known_or_reaches_whoever_could_use_it"
+        says "git has no such files"];
+    /// A crate that only tests use changes, and only its own tests count.
+    OnlyItsOwnTestsCount => ["carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
     /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.

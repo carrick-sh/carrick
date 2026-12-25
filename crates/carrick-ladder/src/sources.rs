@@ -6,7 +6,7 @@ use carrick_wire::{Planted, wrong};
 use std::{
     collections::BTreeSet,
     fs, io, mem,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// A build of our tests.
@@ -365,6 +365,10 @@ fn read(
         } else if is_test && let Some((_, name)) = item.split_once("fn ") {
             let name = name.split(['(', '<']).next().unwrap_or(name);
             let file = file.strip_prefix(root).unwrap_or(file);
+            let file = match wrong!(ABorrowedFileHasAnotherName) {
+                true => file.to_owned(),
+                false => without_dots(file),
+            };
             all.push(Test {
                 name: format!("{package} {}{name}", now.path),
                 at: format!("{}:{number}", file.display()),
@@ -375,6 +379,19 @@ fn read(
         }
     }
     Ok(())
+}
+/// `a/../b` is `b`, as git writes it.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir if plain.file_name().is_some() => _ = plain.pop(),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir => plain.push(part),
+            Component::Normal(name) => plain.push(name),
+        }
+    }
+    plain
 }
 /// Where its last bracket is, if that is there yet.
 fn end_of_attribute(code: &str) -> Option<usize> {
