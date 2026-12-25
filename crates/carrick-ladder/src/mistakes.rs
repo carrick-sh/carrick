@@ -130,6 +130,10 @@ carrick_wire::mistakes! {
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
+    /// A test is ignored on arm64 Linux with no word about it, and the only job that has such a CPU is green.
+    NobodySaysWhy => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says why"];
+    /// That job is green whatever its tests ignore.
+    AnyoneMayBeIgnored => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says a word"];
     /// A case that is too slow for our own arm64 CPU is gone, and its name still stands there.
     ASlowOneIsNoCase => ["carrick-ladder whoever_is_too_slow_is_a_case" says "no case has these names"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
