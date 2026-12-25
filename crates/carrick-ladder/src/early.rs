@@ -439,6 +439,7 @@ const SLICE_5: Early = Early {
         linux("clock_nanosleep"),
         linux("clone"),
         linux("context"),
+        linux("cpu_limit"),
         linux("epoll"),
         linux("epoll_sets"),
         linux("eventfd2"),
@@ -502,6 +503,17 @@ const SLICE_5: Early = Early {
             name: "context-rights",
             args: &["rights"],
             ..Case::plain("context")
+        },
+        Case::plain("cpu_limit"),
+        Case {
+            name: "cpu_limit-keeps",
+            args: &["keeps"],
+            ..Case::plain("cpu_limit")
+        },
+        Case {
+            name: "cpu_limit-threads",
+            args: &["threads"],
+            ..Case::plain("cpu_limit")
         },
         Case::plain("epoll"),
         Case {
