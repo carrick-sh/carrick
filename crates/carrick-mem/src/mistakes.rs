@@ -148,6 +148,10 @@ carrick_wire::mistakes! {
     /// Whoever looks for a mapping goes over all of them in one hold of the list.
     ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
         says "how often it gives way: Searched"];
+    /// It looks at a mapping, gives way, and then looks at it again. So the limits count that twice.
+    ASearchLooksTwice => ["carrick-ladder a_search_sees_each_mapping_once" says "what a search sees"];
+    /// It gives way, and goes on behind the mapping that it hasn't looked at yet.
+    ASearchSkipsOne => ["carrick-ladder a_search_sees_each_mapping_once" says "what a search finds"];
     /// Whoever changes a long range keeps the list from its first page to its last.
     NobodyComesInBetween => ["carrick-ladder rows::a_touch_comes_between_two_pieces"
         says "pieces that a touch has to wait for"];

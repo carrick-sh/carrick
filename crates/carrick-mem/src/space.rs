@@ -2179,11 +2179,17 @@ impl<S: Sys> Mappings<'_, S> {
             let found = self.space.layout.read(at, me, |layout, _| {
                 next = None;
                 for (looked, (start, mapping)) in layout.each_from(from).enumerate() {
+                    let part = mapping.part(start);
                     if looked == IN_ONE_LOOK && !wrong!(ASearchIsOnePiece) {
                         next = Some(start);
+                        if wrong!(ASearchLooksTwice) {
+                            like(&part);
+                        }
+                        if wrong!(ASearchSkipsOne) {
+                            next = UserVa::new(part.range.end())
+                        }
                         break;
                     }
-                    let part = mapping.part(start);
                     if like(&part) {
                         return Some(part);
                     }

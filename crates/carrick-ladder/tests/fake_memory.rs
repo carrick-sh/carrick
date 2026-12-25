@@ -2911,6 +2911,42 @@ fn a_long_change_gives_way_after_each_two_mib() {
         })
     })
 }
+/// Whoever looks for a mapping gives way after 256, and goes on where it was. It sees each one once, from the lowest to the highest,
+/// and none behind the one that it has found. The limits of a program are counted in this way.
+#[test]
+fn a_search_sees_each_mapping_once() {
+    alone("a_search_sees_each_mapping_once", || {
+        once(64 << 20, |cx| {
+            for much in [255, 256, 257, 512, 513] {
+                let space = Long::Searched.space(cx, much);
+                let there: Vec<_> = (0..much as u64).map(|n| pages(2 * n, 1)).collect();
+                let borders = [0, 254, 255, 256, 257, 511, 512];
+                let wanted = borders.map(|n| there.get(n).copied());
+                for wanted in wanted.into_iter().flatten().map(Some).chain([None]) {
+                    let mut saw = vec![];
+                    let found = space.change(&mut cx.at, &cx.me, |all, at| {
+                        all.find(at, &cx.me, |part| {
+                            saw.push(part.range);
+                            Some(part.range) == wanted
+                        })
+                    });
+                    let found = found.expect("nobody kills it").map(|part| part.range);
+                    assert_eq!(found, wanted, "what a search finds among {much}");
+                    let up_to = there.iter().position(|part| Some(*part) == wanted);
+                    let all = &there[..up_to.map_or(much, |n| n + 1)];
+                    assert!(
+                        saw == all,
+                        "what a search sees among {much}, up to {wanted:?}: {} of {}, {saw:?}",
+                        saw.len(),
+                        all.len()
+                    )
+                }
+                drop(space);
+                cx.drain()
+            }
+        })
+    })
+}
 /// The same for a block that goes whole. Another space had its pages too, and lets go of them while the CPUs flush. So this one is the
 /// last, and 512 pages come free at once. They do before anybody else has a turn, and not when the change goes on.
 #[test]
