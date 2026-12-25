@@ -58,6 +58,8 @@ pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 ///   return to.
 pub const CPUS_DIFFER: &[&str] = &[
     "clocks-older",
+    "clone-old",
+    "clone-old-signals",
     "epoll-old",
     "eventfd2-old",
     "getitimer-alarm",
@@ -326,6 +328,11 @@ const SLICE_4: Early = Early {
         },
         Case::plain("clone"),
         Case {
+            name: "clone-old",
+            args: &["old"],
+            ..Case::plain("clone")
+        },
+        Case {
             name: "clone-parent",
             args: &["parent"],
             ..Case::plain("clone")
@@ -467,6 +474,11 @@ const SLICE_5: Early = Early {
             name: "clock_nanosleep-signals",
             args: &["signals"],
             ..Case::plain("clock_nanosleep")
+        },
+        Case {
+            name: "clone-old-signals",
+            args: &["old-signals"],
+            ..Case::plain("clone")
         },
         Case {
             name: "clone-pidfd",
