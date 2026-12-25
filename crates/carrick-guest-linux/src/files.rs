@@ -10,6 +10,7 @@ use crate::{
     linux::{Early, LinuxThread},
     long_list::LongList,
     pieces_of, pipe,
+    signal::{Cut, waits},
     write::split,
 };
 use carrick_arch::{Arch, PAGE};
@@ -142,7 +143,7 @@ fn take<S: Sys>(
     me: &LinuxThread<S>,
     file: &OpenFile<S>,
     len: usize,
-    buffers: impl Iterator<Item = UserRange>,
+    buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     match file.what() {
         // Its end, before the first byte. So it never looks at the buffer's bytes.
@@ -153,9 +154,12 @@ fn take<S: Sys>(
             } else {
                 len
             };
-            let mut to = Transfer::of_pieces(&cx.space, buffers, len);
-            let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-            got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
+            let got = waits(cx, me, Cut::Restarts, |cx| {
+                let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
+                let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
+                got.map_err(|why| why.early(cx, me))
+            });
+            got.map(ByteCount::capped)
         }
         // Slice 3: standard input. A writing end is never open for reading.
         What::Stream(_) | What::Writing(_) => Err(Early::Unwritten),
@@ -335,7 +339,7 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::PipeSize => pipe::size(cx, me, &file)?.into(),
+        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
         FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock

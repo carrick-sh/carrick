@@ -17,8 +17,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::Sys;
 use carrick_sync::{Alerts, At, Ended, Law, Level, Locked, SignalsL, Top};
-use carrick_wire::{Count, check, must, stop, wrong};
-use state::Unwritten;
+use carrick_wire::{Count, must, stop, wrong};
+use state::{Next, Unwritten};
 
 mod state;
 pub(crate) use state::{OfProcess, SentToMany, To, Whose, until_a_signal};
@@ -31,8 +31,12 @@ impl From<Unwritten> for Early {
 /// The thread takes the signals that wait for it. If one of them ends the process, it has done so after this, and no more are taken.
 pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
     let process = cx.process();
-    if let Some(signal) = me.signals().takes(&mut cx.at, process) {
-        leaves_no_core(cx, me, signal)
+    loop {
+        match me.signals().takes(&mut cx.at, process) {
+            Next::Nothing => return,
+            Next::Runs => {}
+            Next::Ends(signal) => return leaves_no_core(cx, me, signal),
+        }
     }
 }
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
@@ -43,21 +47,84 @@ fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signa
         S::count(Count::UnknownCall)
     }
 }
-/// A call can't go on because of a signal. Whoever tells the thread of one does so only if it ends the process. Slice 4: if another
-/// thread has taken it by now, the process has ended by now too.
-pub(crate) fn ends_it<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
+/// The thread takes its signals, and if none of them ends the process, the program makes its call once more. For a fork that is so
+/// whatever a handler's flags say, so it never answers EINTR.
+pub(crate) fn comes_first<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
     look(cx, me);
-    let ends = cx.me.word().alive().is_err();
-    check(ends, "a signal has ended a call, and the program goes on");
-    Early::Dying
+    match cx.me.word().alive() {
+        Ok(()) => Early::Again,
+        Err(why) => why.into(),
+    }
 }
-/// What a call does whose wait has ended without a result.
-pub(crate) fn ended<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: Ended) -> Early {
-    match why {
-        Ended::Killed(_) => Early::Dying,
-        // Until handlers run, whatever disturbs a wait ends the process. So nobody reads an answer.
-        Ended::Attention(_) => ends_it(cx, me),
-        Ended::TimedOut => stop("no call has a time limit yet"),
+/// What becomes of a call whose wait has been cut short by a handler: signal(7), "Interruption of system calls and library functions
+/// by signal handlers". Nobody looks at it before handlers run: #4825, step c. Until then every such call is made again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Cut {
+    /// With `SA_RESTART` it's made again, and otherwise it answers EINTR.
+    Restarts,
+    /// It answers EINTR, whatever the handler's flags say.
+    #[expect(dead_code, reason = "#4825, step c: rt_sigsuspend and pause")]
+    Interrupted,
+}
+/// Why one try of a call has come to nothing.
+pub(crate) enum NotYet {
+    /// It has waited, and nothing has happened yet.
+    Ended(Ended),
+    Early(Early),
+}
+impl From<Ended> for NotYet {
+    fn from(why: Ended) -> Self {
+        NotYet::Ended(why)
+    }
+}
+impl<Why: Into<Early>> From<Why> for NotYet {
+    fn from(why: Why) -> Self {
+        NotYet::Early(why.into())
+    }
+}
+impl NotYet {
+    /// For the wait for a lock, which only a kill ends.
+    pub(crate) fn without_a_signal(self) -> Early {
+        match self {
+            NotYet::Early(why) => why,
+            NotYet::Ended(Ended::Killed(why)) => why.into(),
+            NotYet::Ended(Ended::Attention(_) | Ended::TimedOut) => {
+                stop("only a kill ends the wait for a lock")
+            }
+        }
+    }
+}
+/// How every call of Linux waits. `once` waits [until a signal comes](until_a_signal), and may run several times. So it gives back all
+/// that it holds, and begins anew each time. If a part is done, that is its result.
+///
+/// The thread takes the signal here, before the call has its answer, because the first one that it takes says what that is.
+pub(crate) fn waits<S: Sys, T>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    _: Cut,
+    mut once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
+) -> Result<T, Early> {
+    loop {
+        match once(cx) {
+            Ok(got) => return Ok(got),
+            Err(NotYet::Early(why)) => return Err(why),
+            Err(NotYet::Ended(Ended::Killed(why))) => return Err(why.into()),
+            Err(NotYet::Ended(Ended::TimedOut)) => stop("no call has a time limit yet"),
+            Err(NotYet::Ended(Ended::Attention(_))) => {}
+        }
+        // Before the look. Whoever sends one after it tells the thread once more.
+        cx.me.word().take_attention();
+        let process = cx.process();
+        match me.signals().takes(&mut cx.at, process) {
+            Next::Ends(signal) => {
+                leaves_no_core(cx, me, signal);
+                return Err(Early::Dying);
+            }
+            // More may wait, and one of them may end the process.
+            Next::Runs => return Err(comes_first(cx, me)),
+            // Slice 4: another thread of the process was faster, and nothing has happened to this one.
+            Next::Nothing => {}
+        }
     }
 }
 

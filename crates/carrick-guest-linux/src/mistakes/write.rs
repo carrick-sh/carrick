@@ -17,6 +17,8 @@ carrick_wire::mistakes! {
     /// The first pages of a write are in, there's no room for the next one, and the program hears only of that. So it writes
     /// all of them again.
     WhatWentInIsForgotten => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait" says "with room for a page"];
+    /// The first pages of a write are in, and a handler cuts the call short. It's made again from the start, so they go in twice.
+    WhatWentInGoesInTwice => ["carrick-ladder a_handler_cuts_a_write_short" says "what the host got"];
     /// Each piece of `writev`'s is a write of its own, so others' bytes may come in between.
     EachPieceIsAWrite => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
         says "with a full stream"];

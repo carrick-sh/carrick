@@ -660,7 +660,7 @@ pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both 
 **How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs one allocation, for the path itself, and each link needs one more.
 
 - **Each folder on the way** is asked about with `may(.., run)`. Root may go through any folder. For a *file*, `run` needs at least one `x` in its mode, also for root. Something in the middle that isn't a folder is ENOTDIR.
-- **What `FileEnd` becomes:** `Ended` goes through `signal::ended`, `NoMemory` is ENOMEM, and `Damaged` EIO.
+- **What `FileEnd` becomes:** `Ended` goes to `signal::waits`, which every wait of a call goes through (#4825, step a), `NoMemory` is ENOMEM, and `Damaged` EIO.
 - **At most 40 links in one walk.** The 41st is ELOOP *(asked; path_resolution(7) says 40)*.
 - **`..` at the process's root stays there.** It compares `FileId`s. An absolute link begins at the process's root, never at the image's.
 - **A slash at the end** means: it must be a folder, and if it's a link, follow it, also if the call said not to. So `lstat("link/")` describes the folder *(asked)*.

@@ -38,6 +38,8 @@ pub trait LinuxRegs: UserRegs {
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
+    /// The program makes its call once more. Not after an [`answer`](LinuxRegs::answer), which writes over what the call needs.
+    fn again(&mut self);
     /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
     /// clone(2).
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
@@ -98,6 +100,11 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn again(&mut self) {
+        /// `syscall`, and there is no other way in.
+        const ITS_LENGTH: u64 = 2;
+        self.rip = self.rip.wrapping_sub(ITS_LENGTH)
+    }
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
         if let Some(top) = stack.top() {
             self.rsp = top
@@ -154,6 +161,11 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     fn answer(&mut self, a: Answer) {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
+    }
+    fn again(&mut self) {
+        /// `svc`, and there is no other way in.
+        const ITS_LENGTH: u64 = 4;
+        self.pc = self.pc.wrapping_sub(ITS_LENGTH)
     }
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
         if let Some(top) = stack.top() {

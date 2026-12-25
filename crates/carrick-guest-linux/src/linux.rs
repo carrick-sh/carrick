@@ -229,6 +229,8 @@ pub(crate) enum Early {
     Unwritten,
     /// The thread gets no answer, because nobody will read it.
     Dying,
+    /// Something comes first, and then the program makes the same call once more. So nothing of it may have happened yet.
+    Again,
 }
 impl From<Errno> for Early {
     fn from(why: Errno) -> Self {

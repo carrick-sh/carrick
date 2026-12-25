@@ -9,7 +9,7 @@ use crate::{
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
     pieces_of,
-    signal::{self, ended},
+    signal::{self, Cut, NotYet, waits},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
@@ -98,7 +98,7 @@ fn send_all<S: Sys>(
     me: &LinuxThread<S>,
     file: &OpenFile<S>,
     len: usize,
-    mut buffers: impl Iterator<Item = UserRange> + Clone,
+    buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     let until = file.waits(&mut cx.at);
     let to = match file.what() {
@@ -109,34 +109,44 @@ fn send_all<S: Sys>(
             let until = |at: &mut At<'_, _>| file.waits(at);
             let writer = signal::Writer::new(cx, me);
             let nobody = |at: &mut At<'_, _>| writer.finds_nobody(at);
-            let mut done = 0;
-            loop {
-                let rest = behind(buffers.clone(), done);
-                let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
-                match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until, nobody) {
-                    Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
-                    Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
-                    Ok(None) => signal::breathe(cx, me)?,
-                    Err(why) => return Err(why.early(cx, me)),
+            // Once something has gone in, a signal doesn't end this without a result.
+            return waits(cx, me, Cut::Restarts, |cx| {
+                let mut done = 0;
+                loop {
+                    let rest = behind(buffers.clone(), done);
+                    let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
+                    match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until, nobody) {
+                        Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
+                        Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
+                        Ok(None) => signal::breathe(cx, me)?,
+                        Err(why) => return Err(why.early(cx, me)),
+                    }
                 }
-            }
+            });
         }
         // It's never open for writing.
         What::Reading(_) => return Err(Early::Unwritten),
     };
-    let (mut left, mut buffer) = (len, None);
+    let (mut left, mut rest) = (len, (None, buffers));
     while left > 0 {
         let some = left.min(PIECE);
-        let mut wanted = some;
-        // As many buffers, or parts of them, as there are in one piece.
-        let piece = iter::from_fn(|| {
-            let whole = buffer.take().or_else(|| buffers.next())?;
-            let (now, later) = split(whole, wanted);
-            wanted = wanted.saturating_sub(now.len());
-            buffer = Some(later).filter(|later| !later.is_empty());
-            Some(now)
+        let sent = waits(cx, me, Cut::Restarts, |cx| {
+            // If nothing has come of it, the next try has the same buffers.
+            let (mut buffer, mut buffers) = rest.clone();
+            let mut wanted = some;
+            // As many buffers, or parts of them, as there are in one piece.
+            let piece = iter::from_fn(|| {
+                let whole = buffer.take().or_else(|| buffers.next())?;
+                let (now, later) = split(whole, wanted);
+                wanted = wanted.saturating_sub(now.len());
+                buffer = Some(later).filter(|later| !later.is_empty());
+                Some(now)
+            });
+            let sent = send(cx, to, piece, some, until).map_err(|why| early(cx, me, why))?;
+            rest = (buffer, buffers);
+            Ok(sent)
         });
-        let why = match send(cx, to, piece, some, until) {
+        let why = match sent {
             Ok(Some(n)) => {
                 left = left.saturating_sub(n);
                 // The stream takes a piece whole. If it ever didn't, the answer would still be what has gone.
@@ -146,11 +156,16 @@ fn send_all<S: Sys>(
                 continue;
             }
             Ok(None) => Errno::EAGAIN.into(),
-            Err(why) => early(cx, me, why),
+            Err(why) => why,
         };
-        // Whoever asks for the rest hears of it.
-        let forgotten = wrong!(WhatWentInIsForgotten);
-        if left < len && matches!(why, Early::Refused(_)) && !forgotten {
+        // Whoever asks for the rest hears of it. If a signal has cut the call short, what went in is its answer: write(2). Made
+        // again, it would write that twice.
+        let is_answered = match why {
+            Early::Refused(_) => !wrong!(WhatWentInIsForgotten),
+            Early::Again => !wrong!(WhatWentInGoesInTwice),
+            Early::Unwritten | Early::Dying => false,
+        };
+        if left < len && is_answered {
             break;
         }
         return Err(why);
@@ -219,15 +234,15 @@ impl From<NotCopied> for Early {
     }
 }
 /// What a call answers whose read or write has ended before its time.
-pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> Early {
+pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> NotYet {
     match why {
-        StreamEnd::Ended(why) => ended(cx, me, why),
+        StreamEnd::Ended(why) => why.into(),
         StreamEnd::Fault => Errno::EFAULT.into(),
         StreamEnd::NoMemory if wrong!(NoMemoryIsABadPlace) => Errno::EFAULT.into(),
         // A page of the program itself has no memory, so it ends.
         StreamEnd::NoMemory => {
             cx.process().end(&mut cx.at, Kill::OutOfMemory);
-            Early::Dying
+            Early::Dying.into()
         }
         StreamEnd::Host(HostError::Closed) => {
             let writer = signal::Writer::new(cx, me);

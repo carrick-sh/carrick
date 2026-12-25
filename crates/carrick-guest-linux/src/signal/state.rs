@@ -69,7 +69,7 @@ impl<S: Sys> Actions<S> {
     }
 }
 /// The only thing that anybody tells a Linux thread: a signal waits that it should take. It is told only of one that does
-/// something. So a wait that ends with it doesn't go on.
+/// something: it ends the process, or a handler would run.
 const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
@@ -96,10 +96,20 @@ enum Now {
     Nothing,
     /// The process ends of it, whatever comes later.
     Ends(Signal),
-    /// It waits, and the thread has to take it.
+    /// It waits, and the thread has to take it: the process may leave a core file, or a handler would run.
     TakeIt,
     /// It would stop the process, and nobody has written that.
     Stops,
+}
+/// What a thread has taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// None waits that does something.
+    Nothing,
+    /// The process has ended of it.
+    Ends(Signal),
+    /// Its handler would run now. #4825, step b runs it. Until then it only counts as unwritten.
+    Runs,
 }
 impl<S: Sys> Signals<S> {
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
@@ -143,6 +153,7 @@ impl<S: Sys> Signals<S> {
             Now::Nothing
         } else {
             let now = match self.does(signal) {
+                Does::Nothing if self.has_handler(signal) => Now::TakeIt,
                 Does::Nothing => Now::Nothing,
                 Does::Ends => Now::Ends(signal),
                 Does::EndsWithACore => Now::TakeIt,
@@ -150,7 +161,7 @@ impl<S: Sys> Signals<S> {
                 Does::Stops => Now::Stops,
             };
             // The others count when the thread takes them, or as a stop.
-            if matches!(now, Now::Nothing | Now::Ends(_)) || wrong!(AHandlerCountsTwice) {
+            if matches!(now, Now::Ends(_)) || wrong!(AHandlerCountsTwice) {
                 self.a_handler_would_run(signal)
             }
             if now != Now::TakeIt {
@@ -192,6 +203,13 @@ impl<S: Sys> Signals<S> {
         {
             return;
         }
+        // #4825, step c: then the thread is told, as for any other signal. Until then nothing disturbs whoever waits for a child.
+        if self.has_handler(Signal::SIGCHLD) {
+            if !self.is_over || wrong!(TheDeadStillHear) {
+                self.a_handler_would_run(Signal::SIGCHLD)
+            }
+            return;
+        }
         let now = self.gets(Signal::SIGCHLD, To::Process);
         check(now == Now::Nothing, "SIGCHLD does something")
     }
@@ -213,8 +231,8 @@ impl<S: Sys> Signals<S> {
             Now::Nothing
         }
     }
-    /// The next one that ends the process. Whatever would come before it and does nothing is gone.
-    fn takes(&mut self) -> Option<Signal> {
+    /// The next one that does something. Whatever would come before it and does nothing is gone.
+    fn takes(&mut self) -> Next {
         loop {
             let own = self.for_thread.without(self.held_back);
             let shared = self.for_process.without(self.held_back);
@@ -230,7 +248,9 @@ impl<S: Sys> Signals<S> {
             } else {
                 all.and(SignalSet::of_mistakes())
             };
-            let next = mistakes.lowest().or_else(|| all.lowest())?;
+            let Some(next) = mistakes.lowest().or_else(|| all.lowest()) else {
+                return Next::Nothing;
+            };
             *waits = waits.without(next.into());
             let does = self.does(next);
             if does == Does::Stops {
@@ -241,7 +261,10 @@ impl<S: Sys> Signals<S> {
             }
             self.a_handler_would_run(next);
             if does != Does::Nothing {
-                return Some(next);
+                return Next::Ends(next);
+            }
+            if self.has_handler(next) {
+                return Next::Runs;
             }
         }
     }
@@ -406,22 +429,26 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>) -> SignalSet {
         self.all.with(at, |all, _| all.waiting())
     }
-    /// The thread takes what waits for it, until one ends its process: that one.
+    /// The thread takes the next signal that waits for it and does something. The rest go on waiting.
     ///
     /// Taking it and ending the process is one step. Slice 4: another thread of the process finds either the signal, or that the
     /// process has ended. In between, one that begins a fork would have a child that never hears of the signal, and one whose call
     /// the signal has ended would find no reason for that.
-    pub(crate) fn takes(&self, at: &mut At<'_, Top>, process: &Process<S>) -> Option<Signal> {
+    pub(crate) fn takes(&self, at: &mut At<'_, Top>, process: &Process<S>) -> Next {
         let end = |signal| Status::Signalled(signal).into();
         if wrong!(TakenBeforeItEnds) {
-            let signal = self.all.with(at, |all, _| all.takes())?;
-            process.end_as(at, end(signal));
-            return Some(signal);
+            let next = self.all.with(at, |all, _| all.takes());
+            if let Next::Ends(signal) = next {
+                process.end_as(at, end(signal))
+            }
+            return next;
         }
         self.all.with(at, |all, at| {
-            let signal = all.takes()?;
-            process.end_as(at, end(signal));
-            Some(signal)
+            let next = all.takes();
+            if let Next::Ends(signal) = next {
+                process.end_as(at, end(signal))
+            }
+            next
         })
     }
     /// Gives back what the thread has held back until now. If one waits that it no longer does, it takes that before it goes on.
