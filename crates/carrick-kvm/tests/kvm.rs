@@ -147,7 +147,13 @@ global_asm!(
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
-    "cmp rax, [rdi + 8]",
+    // The probe: the smallest step from the other's reading to mine, for each of the two, as a signed number.
+    "mov rdx, rax",
+    "sub rdx, [rdi + 8]",
+    "cmp rdx, [rdi + rsi * 8 + 32]",
+    "jge 4f",
+    "mov [rdi + rsi * 8 + 32], rdx",
+    "4: cmp rax, [rdi + 8]",
     "jae 3f",
     "inc qword ptr [rdi + 16]",
     "mov rdx, [rdi + 8]",
@@ -1415,4 +1421,114 @@ fn the_vcpu_closes_before_the_vm_drops() {
         !ram_mapped.load(SeqCst),
         "GuestRam was still mapped when Bell dropped"
     );
+}
+
+/// What KVM says that it has set, for each CPU of the machine that this process has now.
+fn offsets() -> String {
+    let mine = format!("{}-", std::process::id());
+    let mut said = Vec::new();
+    for vm in std::fs::read_dir("/sys/kernel/debug/kvm")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if !vm.file_name().to_string_lossy().starts_with(&mine) {
+            continue;
+        }
+        for cpu in std::fs::read_dir(vm.path()).into_iter().flatten().flatten() {
+            if cpu.file_name().to_string_lossy().starts_with("vcpu") {
+                let read = |name| {
+                    std::fs::read_to_string(cpu.path().join(name))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                };
+                said.push(format!(
+                    "{}={}*{}",
+                    cpu.file_name().to_string_lossy(),
+                    read("tsc-offset"),
+                    read("tsc-scaling-ratio")
+                ));
+            }
+        }
+    }
+    said.sort();
+    said.join(" ")
+}
+fn show(who: &str, round: usize, place: Option<[Core; 2]>, w: [u64; 6], more: &str) {
+    let [turns, _, back, furthest, to0, to1] = w;
+    let (to0, to1) = (to0 as i64, to1 as i64);
+    let place = place.map_or("free".into(), |[a, b]| format!("{}-{}", a.0, b.0));
+    println!(
+        "PROBE {who} round={round} place={place} turns={turns} back={back} furthest={furthest} min_to_first={to0} min_to_second={to1} second_ahead_by={} {more}",
+        (to1 - to0) / 2
+    );
+}
+#[test]
+#[ignore = "a probe"]
+fn probe_5028() {
+    const MANY: u64 = 100_000;
+    let cores = Core::all();
+    let mut places = vec![None];
+    for (i, a) in cores.iter().enumerate() {
+        for b in &cores[i + 1..] {
+            places.push(Some([*a, *b]));
+        }
+    }
+    for round in 0..10 {
+        for place in places.iter().copied() {
+            let w = [const { AtomicU64::new(0) }; 6];
+            w[4].store(i64::MAX as u64, SeqCst);
+            w[5].store(i64::MAX as u64, SeqCst);
+            thread::scope(|all| {
+                for mine in 0..2u64 {
+                    let w = &w;
+                    all.spawn(move || {
+                        if let Some(p) = place {
+                            p[mine as usize].stay()
+                        }
+                        for turn in (mine..MANY).step_by(2) {
+                            until("turn", || w[0].load(SeqCst) == turn);
+                            let now = now();
+                            let before = w[1].swap(now, SeqCst);
+                            if now < before {
+                                w[2].fetch_add(1, SeqCst);
+                                w[3].fetch_max(before - now, SeqCst);
+                            }
+                            let step = now.wrapping_sub(before) as i64;
+                            let least = &w[4 + mine as usize];
+                            if turn > 0 && step < least.load(SeqCst) as i64 {
+                                least.store(step as u64, SeqCst)
+                            }
+                            w[0].store(turn + 1, SeqCst);
+                        }
+                    });
+                }
+            });
+            show("host ", round, place, w.map(AtomicU64::into_inner), "");
+            let mut m = Machine::new(2);
+            m.cores = place;
+            m.set(DATA + 32, i64::MAX as u64);
+            m.set(DATA + 40, i64::MAX as u64);
+            let mut said = [String::new(), String::new()];
+            m.while_running(at!(take_turns), |all| {
+                all.wait("first", || m.get(DATA) >= 10);
+                said[0] = offsets();
+                all.wait("turns", || m.get(DATA) >= MANY);
+                said[1] = offsets();
+            });
+            let more = if said[0] == said[1] {
+                said[0].clone()
+            } else {
+                said.join(" THEN ")
+            };
+            show(
+                "guest",
+                round,
+                place,
+                [0, 8, 16, 24, 32, 40].map(|at| m.get(DATA + at)),
+                &more,
+            );
+        }
+    }
 }

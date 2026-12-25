@@ -1,8 +1,7 @@
 name: checks
 
-on:
-  pull_request:
-    branches: [main, next, 'slice*/**']
+# Off on this branch, which never lands.
+on: workflow_dispatch
 
 permissions:
   contents: read

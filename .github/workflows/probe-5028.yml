@@ -1,0 +1,38 @@
+name: probe 5028
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the host
+        run: |
+          uname -r
+          grep -m1 'model name' /proc/cpuinfo
+          lscpu -e
+          cat /sys/devices/system/clocksource/clocksource0/{current,available}_clocksource
+          cat /sys/module/kvm*/parameters/nested 2>/dev/null
+          sudo dmesg | grep -iE 'tsc|clocksource|hyper-v' || true
+          sudo modprobe msr || true
+          for c in 0 1 2 3; do echo "core $c: TSC_ADJUST $(sudo dd if=/dev/cpu/$c/msr bs=8 count=1 skip=59 iflag=skip_bytes status=none 2>&1 | od -An -td8)"; done
+      - run: rustup toolchain install --no-self-update --profile minimal
+      - run: cargo test --locked -p carrick-kvm --test kvm --no-run
+      - name: the test, ten times
+        run: |
+          bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
+          for i in 1 2 3 4 5 6 7 8 9 10; do sudo "$bin" two_cpus_never_see_time_go_back 2>&1 | grep -vE '^$|^running|^note' || true; done
+      - name: the probe
+        run: |
+          bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
+          sudo "$bin" --ignored --nocapture probe_5028
+          grep -m1 'model name' /proc/cpuinfo
