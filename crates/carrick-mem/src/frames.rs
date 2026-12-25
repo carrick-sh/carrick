@@ -200,6 +200,7 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU that has memory on its drain list, and hasn't given all of it back yet. A CPU sets its own as the first
     /// comes there, under whatever lock that is, and takes it back under the lock of `free`.
     gives: AtomicU64,
+    pub dbg: [AtomicU64; 6],
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
     first: Frame,
@@ -355,6 +356,7 @@ impl<S: Sys> Frames<S> {
                 from: PhantomData,
             }),
             gives: AtomicU64::new(0),
+            dbg: [const { AtomicU64::new(0) }; 6],
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
@@ -405,6 +407,7 @@ impl<S: Sys> Frames<S> {
         if *lengths.end() > LARGEST {
             return Err(NoMemory);
         }
+        let lengths2 = lengths.clone();
         let found = self.free.with(at, |free, _| {
             if !S::may_allocate() {
                 return Err(None);
@@ -418,11 +421,19 @@ impl<S: Sys> Frames<S> {
                 Some(Lack { least, most, turns })
             })
         });
+        let waited = matches!(found, Err(Some(_)));
         let found = match found {
             Ok(found) => Some(found),
             Err(None) => None,
             Err(Some(lack)) => S::with_me(|me| self.free.wait_prompt(at, me, lack)).flatten(),
         };
+        if found.is_none() {
+            let d = self.dbg.each_ref().map(|d| d.load(Relaxed));
+            let (o, t, tu) = self.free.with(at, |free, _| (free.out, free.turns, free.turn));
+            if !(d[0] & 1 == 1 || waited || o != self.table.len() as u64) {
+                panic!("DBG cpu {} waited {waited} overs {} pieces {} buried {} ends {} | out {o} of {} turns {t} turn {tu} gives {} want {:?}", S::A::cpu().id.0, d[0], d[1], d[2], d[3], self.table.len(), self.gives.load(Relaxed), lengths2)
+            }
+        }
         let ((first, used), n) = found.ok_or(NoMemory)?;
         let run = Run {
             first,
@@ -754,6 +765,7 @@ pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
                 let gives = &S::memory().frames.gives;
                 gives.fetch_or(1 << S::A::cpu().id.0, Relaxed);
             }
+            S::memory().frames.dbg[2].fetch_add(1, Relaxed);
             list.push(errand)
         })
     }
@@ -767,6 +779,7 @@ fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
     frames.free.with(at, |free, _| {
         let cpu = 1 << S::A::cpu().id.0;
         let gives = frames.gives.fetch_and(!cpu, Relaxed) & !cpu;
+        frames.dbg[3].fetch_add(1, Relaxed);
         free.gave_all(cpu, gives)
     })
 }

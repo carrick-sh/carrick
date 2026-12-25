@@ -10,6 +10,7 @@ use carrick_sync::{
     Mutex, PagesL, RwMutex, State, TablesL, Top, Until,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
+use core::sync::atomic::Ordering::Relaxed;
 use core::{iter, marker::PhantomData, mem, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -918,7 +919,10 @@ impl<S: Sys> Space<S> {
             self.go_over(at, me, range, Becomes::Free)?
         }
         let mut old = Shootdown::new(self);
+        let d = &S::memory().frames.dbg;
+        d[0].fetch_add(1, Relaxed); d[1].store(0, Relaxed); d[2].store(0, Relaxed); d[3].store(0, Relaxed);
         let done = self.go_on(at, me, range, &mut to, &mut old);
+        d[0].fetch_add(1, Relaxed);
         if wrong!(AChangeFlushesLater) {
             old.release(at)
         }
@@ -978,6 +982,7 @@ impl<S: Sys> Space<S> {
         rooms: &mut Option<Rooms<S>>,
         old: &mut Shootdown<'_, S>,
     ) -> Result<Option<VaRange>, MapError> {
+        S::memory().frames.dbg[1].fetch_add(1, Relaxed);
         let now = layout.piece(range, to);
         let piece = now.range;
         let left = behind(range, piece.pages);
