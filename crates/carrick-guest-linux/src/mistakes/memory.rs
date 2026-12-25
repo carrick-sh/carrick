@@ -64,4 +64,14 @@ carrick_wire::mistakes! {
     ANewProgramMayHaveAnything => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.
     OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A process has said that it gets no new code, and gets some all the same.
+    NewCodeIsAlwaysWelcome => [
+        "carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended",
+        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+    /// Its data becomes code. Only memory that is both at once is refused.
+    DataBecomesCode => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// It hears that nothing is mapped where it wanted code.
+    NewCodeIsAHole => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// It becomes another program, and that one has a part that it can write to and run.
+    ANewProgramBringsNewCode => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
 }

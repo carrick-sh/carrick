@@ -3,9 +3,7 @@
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
-use crate::{
-    Errno, Fd, FileInfo, Group, Pid, Seconds, Session, StatArm, StatX86, Tid, TimerSlack,
-};
+use crate::{Errno, Fd, FileInfo, Group, Pid, Seconds, Session, StatArm, StatX86, Tid, TimerSlack};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
 use core::fmt::{self, Debug, Formatter};

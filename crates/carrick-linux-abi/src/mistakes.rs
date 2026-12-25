@@ -102,7 +102,20 @@ carrick_wire::mistakes! {
     /// Root in a container hears that it may do anything. So it tries, and nobody has written that.
     RootMayDoAnything => [
         "carrick-linux-abi root_has_dockers_capabilities" says "0x1ffffffffff",
+        "carrick-ladder carrick_gives_a_program_dockers_capabilities" says "carrick's, and Docker's",
         "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A process gets no new code, takes that back, and then it does.
+    NewCodeComesBack => [
+        "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "Never, and then May",
+        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+    /// A process says that only it gets no new code, and its children don't get any either.
+    ItsChildrenMayNotEither => [
+        "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "a child, ",
+        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+    /// A program says that its children may get new code, and nothing about itself. Linux finds nothing in that, and says so.
+    OnlyChildrenMay => [
+        "carrick-linux-abi an_operation_takes_only_its_numbers" says "whether it gets new code 0x2",
+        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
     /// Whoever asks `prctl` for operation 1000 finds a gap in carrick, and Linux has none there either.
     EveryNumberIsLinuxs => [
         "carrick-linux-abi an_unknown_operation_is_far_behind_all_others" says "operation 0x3e8",

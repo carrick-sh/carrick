@@ -194,16 +194,6 @@ const SLICE_3: Early = Early {
         Case::plain("openempty"),
         Case::plain("prctl"),
         Case {
-            name: "prctl-family",
-            args: &["family"],
-            ..Case::plain("prctl")
-        },
-        Case {
-            name: "prctl-memory",
-            args: &["memory"],
-            ..Case::plain("prctl")
-        },
-        Case {
             name: "prlimit64-memory-more",
             args: &["memory-more"],
             ..Case::plain("prlimit64")

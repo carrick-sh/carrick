@@ -19,7 +19,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX,
-    MoreRights, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
+    MoreRights, NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -3657,6 +3657,52 @@ fn a_new_program_fits_into_its_limits() {
     ];
     let payload = linux_files(Features::default(), &files);
     alone("a_new_program_fits_into_its_limits", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        stop(host)
+    })
+}
+/// A process has said that it gets no new code, and then `execve` finds a program with a part that can be written and run. That is EACCES,
+/// and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process: docs/linux.md. It can still become
+/// one whose code nobody can write to, and that one gets no new code either.
+#[test]
+fn a_new_program_brings_no_new_code() {
+    const SET_MDWE: u64 = 65;
+    const GET_MDWE: u64 = 66;
+    let mut good = Family::new();
+    let begins = good.here();
+    good.asks([PRCTL, GET_MDWE, 0], NewCode::Never.into());
+    good.ends();
+    let good = file(&[], &good.0, begins.0);
+    let both = Part {
+        at: AT,
+        may: SegmentFlags::WRITE | SegmentFlags::EXECUTE,
+        bytes: &code(&[Step::Call([EXIT_GROUP, 4, 0])]),
+        len: PAGE,
+    };
+    let bad = linux_file(&[both], AT);
+
+    let (good_path, bad_path) = (FAR, FAR + 8);
+    let mut all = Family::new();
+    let begins = all.here();
+    all.does([PRCTL, SET_MDWE, 1]);
+    all.asks([EXECVE, bad_path, 0], Errno::EACCES.into());
+    all.does([EXECVE, good_path, 0]);
+    let first = file(b"/good\0\0\0/bad\0", &all.0, begins.0);
+    let named = |path, file| File {
+        path,
+        ..File::unnamed(file)
+    };
+    let files = [
+        File::unnamed(&first),
+        named(c"/good", &good[..]),
+        named(c"/bad", &bad[..]),
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_new_program_brings_no_new_code", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         launch_as(&mut host, LINUX, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());

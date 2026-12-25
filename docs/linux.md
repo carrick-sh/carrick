@@ -154,14 +154,17 @@ says otherwise here. That is as on Linux.
 |---|---|
 | `PR_SET_DUMPABLE` `PR_GET_DUMPABLE` | Whether the process may leave a core file. After `execve` it may. Nobody writes one yet |
 | `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the process more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
+| `PR_SET_CHILD_SUBREAPER` `PR_GET_CHILD_SUBREAPER` | Orphans from below come to this process, and not to process 1. A child doesn't have it, and the next program does |
+| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when its parent ends. A child doesn't have it, and the next program does |
 | `PR_SET_KEEPCAPS` `PR_GET_KEEPCAPS` | Whether the process keeps its capabilities as another user. It's forgotten after `execve`. Nothing goes by it, because nobody can become another user yet |
 | `PR_GET_SECUREBITS` | The same as a bit. No other bit can be set |
-| `PR_CAPBSET_READ` | Which capabilities a program may ever have: the 14 that Docker gives a container |
+| `PR_CAPBSET_READ` | Which capabilities a program may ever have: the 14 that Docker gives a container. Every program is root, and has all of them |
 | `PR_CAP_AMBIENT` | The set is empty, and stays so. To raise one is EPERM, because no process can pass one on yet |
 | `PR_SET_TIMERSLACK` `PR_GET_TIMERSLACK` | It remembers how late timers may come. They are always as exact as they can be |
 | `PR_SET_TIMING` `PR_GET_TIMING` | Only 0, as on Linux |
 | `PR_SET_THP_DISABLE` `PR_GET_THP_DISABLE` | It remembers whether the process wants no huge pages, and nothing goes by it. EINVAL for the flag that Linux has since 6.18, and that is counted |
-| `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any |
+| `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. For `execve`, see "Different on purpose" |
+| `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any. A call that is refused changes nothing. On Linux 6.12 one does: 2^32 as the time is EINVAL, and the thread hears "late" from then on |
 
 ## Container images
 
@@ -312,6 +315,7 @@ any time.
 | **Zeros around the parts of a program** | A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there | A part is mapped as if it were alone. The specification leaves this open |
 | **`execve` looks at the whole file first** | If something in it is wrong, `execve` answers ENOEXEC and the old program goes on. For some mistakes Linux notices only when the old program is gone. Then it ends the process with SIGSEGV | Whoever asked hears what is wrong |
 | **`execve` of a program that is too large for its limits** | If the process may not have so many addresses or so much data, `execve` answers ENOMEM and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process | This is kinder than Linux on purpose. Whoever asked hears of it, and can do something else |
+| **`execve` in a process that gets no new code** (`PR_SET_MDWE`) | If a part of the new program can be written and run, `execve` answers EACCES and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process | The same |
 | **The stack goes past the limit for addresses** | `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV | The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has |
 | **The heap and the data in the program's file** | `RLIMIT_DATA` also says how long the heap may be. Linux adds the data that the program's file has to that, so if the two together are over the limit, `brk` does nothing there, even if the heap would shrink or only grow within its last page. Here only the heap counts for this, and only as long as it will be, so it can still do both if it's within the limit then. It can't get a page past the limit on either: all data counts for that | A program that gives memory back can do no harm |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |

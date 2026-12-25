@@ -715,8 +715,61 @@ fn its_parent_is_another_program() {
     })
 }
 
+/// Process 1 has a child that wants orphans, that one has another, and that one has two parents below it. The first of these has more children
+/// than go in one hold. In the middle of its end the one right above it says that it wants orphans too, and that counts for the
+/// second one.
+///
+/// Then those above end as well. Each time all children stand in the same order as before, behind those that are there already.
+#[test]
+fn orphans_go_to_the_nearest_that_wants_them() {
+    alone(
+        "family::tests::orphans_go_to_the_nearest_that_wants_them",
+        || {
+            first_process(|at, first| {
+                let nearest = has_a_child(at, first);
+                nearest.gets_orphans(at, Orphans::ComeHere);
+                let above = has_a_child(at, &nearest);
+                let [one, other] = [(); 2].map(|()| has_a_child(at, &above));
+                let children = |at: &mut At<'_, Top>, of: &Member<Fake>, how_many| -> Vec<_> {
+                    (0..how_many).map(|_| has_a_child(at, of)).collect()
+                };
+                let ends = |at: &mut At<'_, Top>, who: &Member<Fake>| {
+                    who.leaves(&mut at.lend(), end_of(who.pid))
+                };
+                let whose = |at: &mut At<'_, Top>, all: &[Ref<Member<Fake>>], who: Pid| {
+                    for child in all {
+                        assert_eq!(child.parent(at), Some(who), "whose child {:?} is", child.pid)
+                    }
+                };
+                let many = children(at, &one, AT_ONCE + 1);
+                let few = children(at, &other, 3);
+                let known = &first.family.known;
+                let hold = known.with(at, |known, at| known.leaves(at, &one, end_of(one.pid)));
+                assert!(!hold.is_done, "all of them go in one hold");
+                whose(at, &many, one.pid);
+                above.gets_orphans(at, Orphans::ComeHere);
+                whose(at, &many, nearest.pid);
+                ends(at, &one);
+                ends(at, &other);
+                whose(at, &few, above.pid);
+                ends(at, &above);
+                whose(at, &few, nearest.pid);
+                ends(at, &nearest);
+                whose(at, &many, Pid::FIRST);
+                whose(at, &few, Pid::FIRST);
+                // Whoever came last ends first.
+                let row = many.iter().chain([&one, &other]).chain(&few);
+                let row = [&nearest, &above].into_iter().chain(row);
+                let row: Vec<_> = row.map(|one| one.pid).collect();
+                many.iter().chain(&few).rev().for_each(|one| ends(at, one));
+                gets_all(at, first, &row)
+            })
+        },
+    )
+}
+
 /// Somebody in a plain list, which has the rules of setpgid(2), setsid(2) and wait(2), and those for orphans, as real Linux has them
-/// (6.12, x86-64). It is so short that anybody can compare the two.
+/// (6.12, x86-64: `heirs` and #4694). It is so short that anybody can compare the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct One {
     pid: u32,
@@ -733,6 +786,8 @@ struct One {
     another: bool,
     /// It ignores SIGCHLD, and whoever it forks does so too.
     ignores: bool,
+    /// Orphans from below come to it. Whoever it forks gets none.
+    wants_orphans: bool,
 }
 /// They stand in the order in which they came to their parents.
 struct Plainly(Vec<One>);
@@ -755,6 +810,7 @@ impl Plainly {
             sends: true,
             another: false,
             ignores: false,
+            wants_orphans: false,
         };
         Plainly([first].to_vec())
     }
@@ -789,17 +845,30 @@ impl Plainly {
         (mine.group, mine.session) = (me, me);
         Ok(Session::made_by(pid(me)))
     }
+    /// Who gets the children of this one when it ends: the nearest one above it that wants them, or process 1. 0 if nobody is left.
+    fn heir_of(&self, who: u32) -> u32 {
+        let mut above = self.get(who).expect("whoever ends").parent;
+        while above > 1 {
+            let one = self.get(above).expect("a parent lives");
+            if one.wants_orphans {
+                break;
+            }
+            above = one.parent
+        }
+        above
+    }
     /// All of an end is one step. Says whose ends process 1 is told of: its own child's, and those of orphans that have ended.
     fn leaves(&mut self, me: u32) -> Vec<One> {
         let my = *self.get(me).expect("whoever ends");
         let ignores = |all: &Self, who| all.get(who).is_none_or(|one| one.ignores);
-        let heir = u32::from(me != 1 && self.get(1).is_some());
+        let heir = self.heir_of(me);
         let place = self.0.iter().filter(|one| one.parent != me);
         let place = place.take_while(|one| one.pid != me).count();
         let (its, mut others): (Vec<_>, Vec<_>) =
             (self.0.iter().copied()).partition(|one| one.parent == me);
         others.retain(|one| one.pid != me);
-        let mut told: Vec<_> = its.iter().filter(|one| one.over).copied().collect();
+        let first_gets = |one: &&One| one.over && heir == 1;
+        let mut told: Vec<_> = its.iter().filter(first_gets).copied().collect();
         if my.parent == 1 {
             told.push(my)
         }
@@ -870,6 +939,9 @@ impl Observer<Children<Fake>> for Sleeper {
         assert!(before.is_none())
     }
 }
+fn same(a: &Member<Fake>, b: &Member<Fake>) -> bool {
+    ptr::eq(a, b)
+}
 /// A family, and the plain list beside it. Whatever happens happens to both.
 struct World<'a> {
     first: &'a Member<Fake>,
@@ -913,6 +985,7 @@ impl<'a> World<'a> {
             ordinary: at_its_end == CHLD,
             sends: at_its_end == CHLD,
             another: false,
+            wants_orphans: false,
             ..its
         });
         pid
@@ -929,6 +1002,18 @@ impl<'a> World<'a> {
         }
         let its = self.plain.0.iter_mut().find(|one| one.pid == who);
         its.expect("it lives").ignores = ignores
+    }
+    /// Whoever is just leaving its children has ended before this, so it's done with that by then.
+    fn wants_orphans(&mut self, at: &mut At<'_, Top>, me: u32, wants: bool) {
+        let orphans = match wants {
+            true => Orphans::ComeHere,
+            false => Orphans::GoOn,
+        };
+        self.get(me).gets_orphans(at, orphans);
+        let gone = self.who_has_gone(at);
+        self.has_left(at, gone);
+        let its = self.plain.0.iter_mut().find(|one| one.pid == me);
+        its.expect("it lives").wants_orphans = wants
     }
     fn setpgid(&mut self, at: &mut At<'_, Top>, me: u32, who: u32, group: u32) {
         let to = ToGroup {
@@ -966,7 +1051,6 @@ impl<'a> World<'a> {
     /// One hold of the family's lock for `who`, which has ended. It may help somebody else in that. If anybody has left in this hold, all
     /// is done that comes after it. Says whether `who` is done.
     fn takes_a_hold(&mut self, at: &mut At<'_, Top>, who: &Ref<Member<Fake>>) -> bool {
-        let same = |a: &Ref<Member<Fake>>, b: &Ref<Member<Fake>>| ptr::eq(&raw const **a, &raw const **b);
         if !self.ended.iter().any(|one| same(one, who)) {
             self.ended.push(who.clone())
         }
@@ -976,12 +1060,8 @@ impl<'a> World<'a> {
             hold.is_done
         };
         let mut is_done = hold(at, who);
-        let mut has_gone = |one: &Ref<Member<Fake>>| !known.with(at, |known, _| known.knows(one));
-        if let Some(gone) = self.living.iter().position(&mut has_gone) {
-            let gone = self.living.remove(gone);
-            let had_ended = self.ended.iter().any(|one| same(one, &gone));
-            assert!(had_ended, "{:?} goes, and it hasn't ended", gone.pid);
-            let gone = gone.pid.get();
+        let gone = self.who_has_gone(at);
+        if gone.is_some() {
             let rest = |known: &mut Known<Fake>, _: &mut At<'_, _>| {
                 let leaving = known.leaving.as_ref().filter(|leaving| leaving.has_left);
                 leaving.map(|leaving| leaving.who.clone())
@@ -995,14 +1075,28 @@ impl<'a> World<'a> {
                     is_done = done
                 }
             }
-            let told = self.plain.leaves(gone);
-            let sends = |one: &One| one.sends || one.parent != 1;
-            self.hears(at, &told, told.iter().any(sends));
-            self.wakes(at, &told)
-        } else {
-            self.hears(at, &[], false)
         }
+        self.has_left(at, gone);
         is_done
+    }
+    /// It isn't among the living any more, and not yet out of the plain list.
+    fn who_has_gone(&mut self, at: &mut At<'_, Top>) -> Option<u32> {
+        let known = &self.first.family.known;
+        let has_gone = |one: &Ref<Member<Fake>>| !known.with(at, |known, _| known.knows(one));
+        let gone = self.living.iter().position(has_gone)?;
+        let gone = self.living.remove(gone);
+        let had_ended = self.ended.iter().any(|one| same(one, &gone));
+        assert!(had_ended, "{:?} goes, and it hasn't ended", gone.pid);
+        Some(gone.pid.get())
+    }
+    /// All of it is done, for the family. So it is for the plain list from now on, and process 1 hears what it has to.
+    fn has_left(&mut self, at: &mut At<'_, Top>, gone: Option<u32>) {
+        let told = gone.map_or(Vec::new(), |gone| self.plain.leaves(gone));
+        let sends = |one: &One| one.sends || one.parent != 1;
+        self.hears(at, &told, told.iter().any(sends));
+        if gone.is_some() {
+            self.wakes(at, &told)
+        }
     }
     /// SIGCHLD comes to process 1 just as whoever has sent it can be waited for, and never before.
     fn hears(&self, at: &mut At<'_, Top>, told: &[One], sends: bool) {
@@ -1021,15 +1115,15 @@ impl<'a> World<'a> {
                 got: Mutex::new(None),
             };
             let sleeper = Ref::new(at, &ALL, sleeper).expect("memory");
-            let means = self.means(wants);
+            let means = self.means(1, wants);
             let children = &self.first.children;
             children.enrol(at, &sleeper, |sleeper: &Sleeper| &sleeper.node, means);
             self.sleeps = Some((sleeper, wants));
             self.wakes(at, &[])
         }
     }
-    fn means(&self, Wants { whom, how }: Wants) -> Wants<Means> {
-        let own = self.plain.get(1).expect("it waits").group;
+    fn means(&self, me: u32, Wants { whom, how }: Wants) -> Wants<Means> {
+        let own = self.plain.get(me).expect("it waits").group;
         let whom = Means::new(whom, || Group::made_by(pid(own)));
         Wants { whom, how }
     }
@@ -1064,7 +1158,7 @@ impl<'a> World<'a> {
     }
     /// A wait of process 1 that begins now, and takes whoever it gets.
     fn waits(&mut self, at: &mut At<'_, Top>, wants: Wants) -> Option<Hears> {
-        let means = self.means(wants);
+        let means = self.means(1, wants);
         let got = asks(at, self.first, &means).map(hears);
         let want = self.plain.waits(1, wants);
         let all = &self.plain.0;
@@ -1158,6 +1252,7 @@ fn a_step(at: &mut At<'_, Top>, all: &mut World, mixed: &mut Mixed) {
         }
         4 => all.setsid(at, me),
         5 => all.execve(at, me),
+        6 => all.wants_orphans(at, me, who > 3),
         _ => all.setpgid(at, me, who, group),
     }
 }
@@ -1188,10 +1283,10 @@ fn what_a_sleeper_hears() {
         })
     })
 }
-/// Up to three parents end at one moment, and then perhaps process 1 as well. Some have more children than go in one hold of the lock.
-/// Whatever happens between two holds happens before all of that end or after it: another child ends, goes to another group or becomes another
-/// program, and process 1 forks, waits, sleeps in a wait, or begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just
-/// leaving it others (#4722).
+/// Up to three parents end at one moment, and then perhaps process 1 as well. Some have more children than go in one hold of the lock, and
+/// some want those of others. Whatever happens between two holds happens before all of that end or after it: another child ends, goes to
+/// another group or becomes another program, a parent that stays begins to want orphans, and process 1 forks, waits, sleeps in a wait, or
+/// begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just leaving it others (#4722).
 #[test]
 fn leaving_is_one_step() {
     const ROUNDS: usize = if cfg!(miri) { 2 } else { 800 };
@@ -1204,6 +1299,7 @@ fn leaving_is_one_step() {
                 let of = parents[mixed.below(parents.len() as u32) as usize];
                 let parent = all.forks(at, of, CHLD);
                 all.ignores(at, parent, mixed.below(2) == 0);
+                all.wants_orphans(at, parent, mixed.below(2) == 0);
                 parents.push(parent);
                 let sizes = [0, 1, 3, AT_ONCE, AT_ONCE + 1, 2 * AT_ONCE + 1];
                 for _ in 0..sizes[mixed.below(sizes.len() as u32) as usize] {
@@ -1220,6 +1316,9 @@ fn leaving_is_one_step() {
                 }
             }
             let first_leaves_too = mixed.below(4) == 0;
+            // The others are parents, and stay. They still do what anybody does.
+            let stays = |_: &mut u32| mixed.below(4) == 0;
+            let staying: Vec<_> = parents.extract_if(1.., stays).collect();
             let mut leaving: Vec<_> = parents[1..].iter().map(|one| all.get(*one)).collect();
             all.first_leaves = first_leaves_too;
             if first_leaves_too {
@@ -1260,6 +1359,13 @@ fn leaving_is_one_step() {
                         all.sleeps(at, Wants { whom, how })
                     }
                     (8, Some(one), _) => all.execve(at, one),
+                    (11, ..) if !staying.is_empty() => {
+                        let which = mixed.below(staying.len() as u32) as usize;
+                        let parent = staying[which];
+                        if all.living.iter().any(|one| one.pid.get() == parent) {
+                            all.wants_orphans(at, parent, mixed.below(2) == 0)
+                        }
+                    }
                     _ => {
                         if all.takes_a_hold(at, &leaving[which]) {
                             leaving.swap_remove(which);
@@ -1290,21 +1396,33 @@ fn leaving_is_one_step() {
         })
     })
 }
-/// While parents are leaving process 1 their children, that one can ask for each number and each group, and each of the living for its
-/// parent.
+/// While parents are leaving their children to others, whoever has some can ask for each number and each group, and each of the living for
+/// its parent.
 fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     let numbers = all.plain.numbers();
     assert_eq!(taken(at, all.first), numbers, "whose number is taken");
     let how = WaitidOptions::from_arg(1 << 24 | 4 | 1);
     let WaitidOptions(how) = how.expect("WNOWAIT, WEXITED and WNOHANG");
-    let numbers = all.plain.0.iter().map(|one| pid(one.pid));
-    let each = numbers.flat_map(|one| [Whom::One(one), Whom::Group(Group::made_by(one))]);
-    for whom in each.chain([Whom::OwnGroup, Whom::Everybody]) {
-        let wants = Wants { whom, how };
-        let got = asks(at, all.first, &all.means(wants)).map(hears);
-        let want = all.plain.waits(1, wants);
-        let list = &all.plain.0;
-        assert_eq!(got, want, "what process 1 sees of {whom:?}: {list:?}")
+    let list = &all.plain.0;
+    // Whoever has ended asks nothing any more.
+    let can_ask = |me: &&Ref<Member<Fake>>| {
+        let ended = all.ended.iter().any(|one| same(one, me));
+        !ended && list.iter().any(|one| one.parent == me.pid.get())
+    };
+    let first = iter::once(&all.living[0]);
+    for me in first.chain(all.living[1..].iter().filter(can_ask)) {
+        let numbers = list.iter().map(|one| pid(one.pid));
+        let each = numbers.flat_map(|one| [Whom::One(one), Whom::Group(Group::made_by(one))]);
+        let number = me.pid.get();
+        for whom in each.chain([Whom::OwnGroup, Whom::Everybody]) {
+            let wants = Wants { whom, how };
+            let got = asks(at, me, &all.means(number, wants)).map(hears);
+            let want = all.plain.waits(number, wants);
+            assert_eq!(
+                got, want,
+                "what process {number} sees of {whom:?}: {list:?}"
+            )
+        }
     }
     for one in &all.living {
         let its = all.plain.get(one.pid.get()).expect("it lives").parent;

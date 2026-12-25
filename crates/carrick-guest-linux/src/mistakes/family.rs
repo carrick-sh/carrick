@@ -28,6 +28,26 @@ carrick_wire::mistakes! {
             says "a wait for just one",
         "carrick-kernel model::exits::one::a_wait_for_a_parent_and_then_its_child"
             says "a wait for just one"];
+    /// Orphans come to process 1, although one above them has said that it wants them.
+    NobodyElseWantsOrphans => [
+        "carrick-guest-linux family::tests::orphans_go_to_the_nearest_that_wants_them" says "whose child",
+        "carrick-ladder programs_from_the_manuals" says "heirs: not as on Linux"];
+    /// Orphans come to whoever is right above them, although that one hasn't asked for any.
+    OrphansGoOneUp => [
+        "carrick-guest-linux family::tests::orphans_go_to_the_nearest_that_wants_them" says "whose child",
+        "carrick-ladder programs_from_the_manuals" says "heirs: not as on Linux"];
+    /// Somebody gets orphans and then leaves them to the next one, and there they stand among its own children, as if none had come before
+    /// another.
+    AllOrphansAreOneBatch => [
+        "carrick-guest-linux family::tests::orphans_go_to_the_nearest_that_wants_them" says "two children have one turn",
+        "carrick-ladder programs_from_the_manuals" says "two children have one turn"];
+    /// A process ends, and while its children are on their way to process 1, one in between says that it wants orphans. Nobody asks for whom
+    /// they are any more, so it hears that they are its own, and never gets them.
+    WantsOrphansHalfway => [
+        "carrick-guest-linux family::tests::orphans_go_to_the_nearest_that_wants_them" says "whose child"];
+    /// A child has asked for a signal when its parent ends, and hears nothing.
+    ADeathIsNoSignal => [
+        "carrick-ladder programs_from_the_manuals" says "heirs: not as on Linux"];
     /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [

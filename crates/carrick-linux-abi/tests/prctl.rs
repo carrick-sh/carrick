@@ -1,7 +1,8 @@
 //! What a thread says about itself with prctl(2).
 use carrick_linux_abi::{
     Ambient, Answer, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, FromAnyArg, FromArg,
-    HugePages, InAnInt, IsIn, Itself, KeepsRights, MceKill, Orphans, Prctl, Signal, TimerSlack,
+    HugePages, InAnInt, IsIn, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, Prctl,
+    Signal, TimerSlack,
 };
 use carrick_wire::{Cursor, bytes_of};
 
@@ -24,6 +25,7 @@ fn an_operation_takes_only_its_numbers() {
     only::<Capability>("a capability", &capabilities);
     let signals: Vec<_> = (0..=64).collect();
     only::<AtItsParentsEnd>("a signal at its parent's end", &signals);
+    only::<NewCode>("whether it gets new code", &[0, 1, 3]);
     // For these any number is a yes, if it isn't 0.
     for number in [1, 5, 1 << 32, u64::MAX] {
         assert_eq!(Orphans::from_any_arg(number), Orphans::ComeHere);
@@ -80,15 +82,42 @@ fn a_child_and_the_next_program_have_most_of_it() {
     }
 }
 
-/// As many bits as `/proc/self/status` shows for it in a container of Docker's.
+/// PR_SET_MDWE(2const). There is no way back, and only one that has asked for that has children that are free of it.
+#[test]
+fn whoever_gets_no_new_code_gets_none_any_more() {
+    const ALL: [NewCode; 3] = [NewCode::May, NewCode::Never, NewCode::NeverHere];
+    for first in ALL {
+        for then in ALL {
+            let mut its = Itself::FIRST;
+            assert_eq!(its.new_code(), NewCode::May);
+            its.may_get_code(first).expect("it has said nothing yet");
+            let free = first == NewCode::May || first == then;
+            let want = if free { Ok(()) } else { Err(NoWayBack) };
+            let what = std::format!("{first:?}, and then {then:?}");
+            assert_eq!(its.may_get_code(then), want, "{what}");
+            let now = if free { then } else { first };
+            assert_eq!(its.new_code(), now, "{what}");
+            assert_eq!(its.for_another_program().new_code(), now, "{what}");
+            let its_child = match now {
+                NewCode::NeverHere => NewCode::May,
+                its => its,
+            };
+            assert_eq!(its.for_a_child().new_code(), its_child, "a child, {what}");
+        }
+    }
+}
+
+/// As `/proc/self/status` shows them for it in a container of Docker's.
 #[test]
 fn root_has_dockers_capabilities() {
+    let its = Capabilities::OF_A_CONTAINER;
     let has = |number| {
         let one = Capability::from_arg(number).expect("there are 41");
-        u64::from(Capabilities::OF_A_CONTAINER.has(one) == IsIn::Yes) << number
+        u64::from(its.has(one) == IsIn::Yes) << number
     };
     let all: u64 = (0..=40).map(has).sum();
     assert_eq!(all, 0xa804_25fb, "{all:#x}");
+    assert_eq!(its.to_string(), "00000000a80425fb", "as Linux shows them");
 }
 
 /// An `int` has 4 bytes.

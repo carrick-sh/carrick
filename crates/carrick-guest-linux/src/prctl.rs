@@ -5,8 +5,8 @@ use crate::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Ambient, Answer, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, Errno, FromArg,
-    InAnInt, IsIn, KeepsRights, MceKill, MoreRights, Prctl, Zero,
+    Ambient, Answer, BrokenMemory, Capabilities, Capability, Errno, FromArg, InAnInt, IsIn,
+    KeepsRights, MceKill, MoreRights, NoWayBack, Prctl, Zero,
 };
 use carrick_mem::Sys;
 use carrick_wire::{Count, wrong};
@@ -43,18 +43,16 @@ pub(crate) fn prctl<S: Sys>(
     let at = &mut cx.at;
     let answer = match operation.read() {
         Prctl::SetAtItsParentsEnd => {
-            let signal: AtItsParentsEnd = one_of(value)?;
-            about
-                .itself(at, |itself| itself.at_its_parents_end = signal)
-                .into()
+            let member = &me.process.family.member;
+            member.hears_of_its_parent(at, one_of(value)?).into()
         }
         Prctl::AtItsParentsEnd => {
             let signal = about.itself(at, |itself| itself.at_its_parents_end);
             value.place::<InAnInt>().put(cx, signal.into())?.into()
         }
         Prctl::SetOrphans => {
-            let orphans = value.any();
-            about.itself(at, |itself| itself.orphans = orphans).into()
+            let member = &me.process.family.member;
+            member.gets_orphans(at, value.any()).into()
         }
         Prctl::Orphans => {
             let orphans = about.itself(at, |itself| itself.orphans);
@@ -111,6 +109,16 @@ pub(crate) fn prctl<S: Sys>(
         Prctl::HugePages => {
             zeros([value, third, fourth, fifth])?;
             about.itself(at, |itself| itself.huge_pages).into()
+        }
+        Prctl::SetNewCode => {
+            let code = one_of(value)?;
+            zeros([third, fourth, fifth])?;
+            let done = about.itself(at, |itself| itself.may_get_code(code));
+            done.map_err(|NoWayBack| Errno::EPERM)?.into()
+        }
+        Prctl::NewCode => {
+            zeros([value, third, fourth, fifth])?;
+            about.itself(at, |itself| itself.new_code()).into()
         }
         Prctl::Unknown => return Err(Errno::EINVAL.into()),
         Prctl::Unwritten => return Err(unwritten::<S>()),

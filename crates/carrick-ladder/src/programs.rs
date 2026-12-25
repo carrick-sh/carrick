@@ -335,9 +335,11 @@ pub const MANUALS: &[Spec] = &[
     linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
+    linux("heirs"),
     linux("itself"),
     linux("kill"),
     linux("mprotect"),
+    linux("new_code"),
     linux("no_new_privs"),
     linux("prctl"),
     linux("prlimit64"),
@@ -904,6 +906,7 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case::plain("heirs"),
     Case {
         brings: &["itself"],
         ..Case::plain("itself")
@@ -911,12 +914,26 @@ const SLICE_2: &[Case] = &[
     Case::plain("kill"),
     Case::plain("mprotect"),
     Case {
+        brings: &["new_code"],
+        ..Case::plain("new_code")
+    },
+    Case {
         brings: &["no_new_privs"],
         ..Case::plain("no_new_privs")
     },
     Case {
         name: "prctl-capabilities",
         args: &["capabilities"],
+        ..Case::plain("prctl")
+    },
+    Case {
+        name: "prctl-family",
+        args: &["family"],
+        ..Case::plain("prctl")
+    },
+    Case {
+        name: "prctl-memory",
+        args: &["memory"],
         ..Case::plain("prctl")
     },
     Case::plain("prlimit64"),

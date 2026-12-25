@@ -4,6 +4,7 @@
 //! The man pages don't say what a child has of all this. Where this file does, Linux 6.12 was asked, on x86-64.
 use crate::{Answer, FromAnyArg, FromArg, Signal, call::only_here::OnlyHere};
 use carrick_wire::{record, wrong};
+use core::fmt;
 
 /// All that a thread has said. Before slice 4 a process has one thread, so nobody has to know yet what is the whole process's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub struct Itself {
     late_at_first: TimerSlack,
     pub broken_memory: BrokenMemory,
     pub huge_pages: HugePages,
+    new_code: NewCode,
 }
 impl Itself {
     /// For the first process of a container.
@@ -27,6 +29,7 @@ impl Itself {
         late_at_first: TimerSlack::FIRST,
         broken_memory: BrokenMemory::AsTheMachine,
         huge_pages: HugePages::MayBe,
+        new_code: NewCode::May,
     };
     /// It gets no signal, and no orphans. All else is as its parent has it, and that is also what its timers were at first.
     pub fn for_a_child(self) -> Itself {
@@ -34,6 +37,10 @@ impl Itself {
             at_its_parents_end: AtItsParentsEnd(None),
             orphans: Orphans::GoOn,
             late_at_first: self.late,
+            new_code: match self.new_code {
+                NewCode::NeverHere if !wrong!(ItsChildrenMayNotEither) => NewCode::May,
+                its => its,
+            },
             ..self
         };
         if wrong!(AChildGetsItsParentsSignal) {
@@ -70,6 +77,17 @@ impl Itself {
             TimerSlack(0) if !wrong!(NoTimeIsATime) => self.late_at_first,
             to => to,
         }
+    }
+    pub fn new_code(self) -> NewCode {
+        self.new_code
+    }
+    /// Once there is no new code, nothing else can be said, not even the same with one bit more: PR_SET_MDWE(2const).
+    pub fn may_get_code(&mut self, to: NewCode) -> Result<(), NoWayBack> {
+        if self.new_code != NewCode::May && self.new_code != to && !wrong!(NewCodeComesBack) {
+            return Err(NoWayBack);
+        }
+        self.new_code = to;
+        Ok(())
     }
     pub fn secure_bits(self) -> SecureBits {
         SecureBits(self.keeps_rights)
@@ -205,7 +223,7 @@ impl From<IsIn> for Answer {
 pub struct Capabilities(&'static [Capability]);
 impl Capabilities {
     /// What root has in a container, and more than that no program there can get. It's what Docker gives it, unless it's told otherwise,
-    /// and images are made for that.
+    /// and images are made for that. The ladder compares it with what a program finds under Docker.
     pub const OF_A_CONTAINER: Capabilities = Capabilities(&[
         Capability(0),  // CAP_CHOWN
         Capability(1),  // CAP_DAC_OVERRIDE
@@ -228,6 +246,15 @@ impl Capabilities {
         } else {
             IsIn::No
         }
+    }
+}
+/// As `/proc/PID/status` shows it: 16 hexadecimal digits, with a bit for each capability. proc_pid_status(5), `CapBnd`.
+impl fmt::Display for Capabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let all = (0..=Capability::LAST).map(Capability);
+        let its = all.filter(|one| self.has(*one) == IsIn::Yes);
+        let bits = its.fold(0u64, |bits, Capability(number)| bits | 1 << number);
+        write!(f, "{bits:016x}")
     }
 }
 /// What PR_CAP_AMBIENT(2const) does with the ambient set. Any other number is EINVAL, and all 64 bits count.
@@ -335,6 +362,43 @@ impl From<HugePages> for Answer {
         Answer::number(match huge {
             HugePages::MayBe => 0,
             HugePages::Never => 1,
+        })
+    }
+}
+
+/// Whether a process may get new code: memory that it can write to and run, or that it can run from now on. PR_SET_MDWE(2const). Any
+/// other number is EINVAL, and all 64 bits count.
+///
+/// It's in [`Itself`], and only [`Itself::may_get_code`] changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewCode {
+    May,
+    /// `PR_MDWE_REFUSE_EXEC_GAIN`
+    Never,
+    /// The same with `PR_MDWE_NO_INHERIT`: its children may.
+    NeverHere,
+}
+/// It has said something else before: EPERM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoWayBack;
+impl OnlyHere for NewCode {}
+impl FromArg for NewCode {
+    fn from_arg(raw: u64) -> Option<NewCode> {
+        match raw {
+            0 => Some(NewCode::May),
+            1 => Some(NewCode::Never),
+            2 if wrong!(OnlyChildrenMay) => Some(NewCode::May),
+            3 => Some(NewCode::NeverHere),
+            _ => None,
+        }
+    }
+}
+impl From<NewCode> for Answer {
+    fn from(code: NewCode) -> Self {
+        Answer::number(match code {
+            NewCode::May => 0,
+            NewCode::Never => 1,
+            NewCode::NeverHere => 3,
         })
     }
 }

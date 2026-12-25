@@ -11,7 +11,7 @@ use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    NewRights, PageSize, Resource, Rlimit, Stretch,
+    NewCode, NewRights, PageSize, Resource, Rlimit, Stretch,
 };
 use carrick_mem::{Allowed, MapError, Mapped, Mappings, Mark, NewMapping, Part, Space, Sys};
 use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever, Top};
@@ -167,6 +167,34 @@ impl Most {
 /// Whether so many pages are within a limit.
 fn is_within(has: Pages, more: Pages, most: Limit) -> bool {
     Pages(has.0.saturating_add(more.0)).bytes() <= most.0
+}
+/// Whether pages may have these rights, although the process gets no new code: PR_SET_MDWE(2const). `had` is what they have now, or
+/// `None` for a new mapping. That one may be code, as long as nobody can write there.
+fn is_old_code(rights: Option<Rights>, had: Option<Option<Rights>>) -> bool {
+    let runs = |rights: Option<Rights>| rights.is_some_and(|rights| rights.execute);
+    let both = rights.is_some_and(|rights| rights.write && rights.execute);
+    let gains = had.is_some_and(|had| !runs(had) && !wrong!(DataBecomesCode));
+    !both && !(runs(rights) && gains)
+}
+fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
+    let code = me.about().itself(&mut cx.at, |itself| itself.new_code());
+    code != NewCode::May && !wrong!(NewCodeIsAlwaysWelcome)
+}
+/// Whether a new program is one that this process may become, if it gets no new code: no part of it can be written and run. Its stack
+/// may, as on Linux.
+pub(crate) fn has_only_old_code<S: Sys>(
+    space: &Space<S>,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+) -> Result<bool, Killed> {
+    if !gets_no_new_code(cx, me) || wrong!(ANewProgramBringsNewCode) {
+        return Ok(true);
+    }
+    let who = &cx.me;
+    space.change(&mut cx.at, who, |all, at| {
+        let new = |part: &Part| !Kept::of(part).grows_down && !is_old_code(part.rights, None);
+        Ok(all.find(at, who, new).is_none())
+    })
 }
 /// Whether these count as data: private pages that can be written, but not a stack.
 fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
@@ -434,7 +462,7 @@ arguments! {
 /// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
 /// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
 /// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
-/// and last whether the process may have so much, and whether there is memory. For large pages it makes room between these two, and
+/// code that can be written in a process that gets no new code (EACCES), and last whether the process may have so much, and whether there is memory. For large pages it makes room between these two, and
 /// looks only then whether the offset is one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails, unless a
 /// limit has stopped it.
 pub(crate) fn mmap<S: Sys>(
@@ -470,6 +498,7 @@ where
     };
     let MapRights(rights) = args.rights.read();
     let locked = me.about().locked_memory(&mut cx.at);
+    let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
@@ -488,6 +517,9 @@ where
             may_lock(pages, locked)?
         }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
+        if no_new_code && !is_old_code(rights, None) {
+            return Err(Errno::EACCES.into());
+        }
         match kind {
             MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
             MapKind::Private | MapKind::Shared | MapKind::Droppable => {
@@ -629,9 +661,9 @@ arguments! {
     }
 }
 /// mprotect(2). Linux's order: an address inside a page and rights that contradict each other (EINVAL), nothing to do (0), a
-/// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page, and all that can
-/// stop it is ENOMEM: a hole, the end of the user half, or more to write to than there is memory or than the process may have.
-/// What came before that has its new rights.
+/// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page. What can stop it is
+/// ENOMEM: a hole, the end of the user half, or more to write to than there is memory or than the process may have. Or it's EACCES,
+/// in a process that gets no new code. What came before that has its new rights.
 pub(crate) fn mprotect<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -657,6 +689,7 @@ where
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
+    let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
@@ -670,8 +703,14 @@ where
             }
             NewRights::Unknown | NewRights::BothWays => return Err(Errno::EINVAL.into()),
         };
+        let mut is_denied = false;
         let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
         let says = |part: &Part| {
+            // What is reserved is a hole to a program.
+            is_denied = no_new_code && !part.is_reserved && !is_old_code(rights, Some(part.rights));
+            if is_denied {
+                return None;
+            }
             let mut kept = Kept::of(part);
             if let Some(has) = &mut has
                 && is_data(rights, kept)
@@ -691,6 +730,9 @@ where
         };
         match all.protect(at, who, range, says) {
             Err(MapError::Killed(why)) => return Err(why.into()),
+            Err(MapError::Refused) if is_denied && !wrong!(NewCodeIsAHole) => {
+                return Err(Errno::EACCES.into());
+            }
             Err(MapError::NoMemory | MapError::Refused) => return Err(Errno::ENOMEM.into()),
             Ok(()) => {}
         }

@@ -12,6 +12,7 @@
 //! | the strings, from the environment's last back to the first argument | EFAULT, E2BIG |
 //! | what is in the file | ENOEXEC |
 //! | memory for the new program, and whether the process may have so much | ENOMEM |
+//! | code that the program could write to, in a process that gets no new code | EACCES |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
 //! old one, with an argument in it, ends the old one, as in every call. [`AccessError::NoMemory`] is the same for both, so
@@ -157,6 +158,9 @@ where
     }
     let new = new_program(&mut by, &file, &lists, told)?;
     fits(cx, me, &new.0)?;
+    if !memory::has_only_old_code(&new.0, cx, me)? {
+        return Err(Errno::EACCES.into());
+    }
     Ok(new)
 }
 /// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.

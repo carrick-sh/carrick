@@ -67,8 +67,8 @@ pub use pid::{
     WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
 pub use prctl::{
-    Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn, Itself,
-    KeepsRights, MceKill, Orphans, SecureBits, TimerSlack,
+    Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
+    Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;

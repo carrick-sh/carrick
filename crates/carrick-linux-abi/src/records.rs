@@ -205,6 +205,10 @@ pub enum Prctl {
     HugePages,
     /// `PR_CAP_AMBIENT`
     Ambient,
+    /// `PR_SET_MDWE`
+    SetNewCode,
+    /// `PR_GET_MDWE`
+    NewCode,
     /// Linux knows it, and nobody has written it. Or a later Linux will: its numbers go up one by one.
     Unwritten,
     /// Linux doesn't know it.
@@ -241,6 +245,8 @@ impl FromAnyArg for Prctl {
             41 => Prctl::SetHugePages,
             42 => Prctl::HugePages,
             47 => Prctl::Ambient,
+            65 => Prctl::SetNewCode,
+            66 => Prctl::NewCode,
             0 => Prctl::Unknown,
             Prctl::SET_VMA | Prctl::SET_PTRACER => Prctl::Unwritten,
             Prctl::NO_MORE.. if !wrong!(EveryNumberIsLinuxs) => Prctl::Unknown,
