@@ -159,6 +159,8 @@ carrick_wire::mistakes! {
         says "`done` can stay"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
+    /// No part of a run in parts tries a mistake, and each part is green.
+    APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times, and not once"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A file of tests says at its top that it's only for Linux, and nobody reads that. So a mistake may need one of them on a Mac.

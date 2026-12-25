@@ -5,9 +5,9 @@ mod stub;
 use carrick_ladder::folder::Folder;
 use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of, forgotten,
-    left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids, parse_test_list,
-    run_built, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, PARTS, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of,
+    forgotten, is_in, left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids,
+    parse_test_list, part, run_built, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::sources::{Build, missing_somewhere, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
@@ -1390,4 +1390,35 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed, ["w::Both"]);
     assert_eq!(report.hardly_waited, []);
+}
+
+/// CI runs the parts side by side. A mistake that is in none of them would never be tried, and a part without a machine neither.
+#[test]
+fn every_mistake_is_in_one_part() {
+    for place in 0..100 {
+        let times = (0..PARTS).filter(|&part| is_in(part, place)).count();
+        assert_eq!(
+            times, 1,
+            "mistake {place} is tried {times} times, and not once"
+        );
+    }
+    let names: Vec<_> = (1..=PARTS).map(|n| format!("{n}/{PARTS}")).collect();
+    for (nr, name) in names.iter().enumerate() {
+        assert_eq!(part(name), Some(nr));
+    }
+    let after = format!("{}/{PARTS}", PARTS + 1);
+    for none in ["", "1", "0/2", "core", &after] {
+        assert_eq!(part(none), None, "{none:?} is no part");
+    }
+    let checks = include_str!("../../../.github/workflows/checks.yml");
+    let (_, job) = checks
+        .split_once("\n  mistakes:\n")
+        .expect("the job `mistakes`");
+    let job = job.split("\n\n").next().expect("its lines");
+    for line in [
+        format!("        part: [{}]", names.join(", ")),
+        "      - run: scripts/mistakes.sh ${{ matrix.part }}".into(),
+    ] {
+        assert!(job.lines().any(|it| it == line), "it has no `{line}`");
+    }
 }
