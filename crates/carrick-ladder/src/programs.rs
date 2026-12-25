@@ -630,7 +630,7 @@ pub const TIMED: &[Timed] = &[
         "forks-64-mib-written-beside",
         64,
         Then::WrittenBeside,
-        Rounds(2_000),
+        Rounds(3_000),
     ),
     Timed::forks_with("forks-512-mib", 512, Then::Nothing, Rounds(6_000)),
     Timed::plain("pingpong", Some(Rounds(300_000))),
@@ -1355,7 +1355,7 @@ mod tests {
             ["forks-64-mib-written", "20000 64 written", "0 64 written"],
             [
                 "forks-64-mib-written-beside",
-                "2000 64 written-beside",
+                "3000 64 written-beside",
                 "0 64 written-beside",
             ],
             ["forks-512-mib", "6000 512", "0 512"],

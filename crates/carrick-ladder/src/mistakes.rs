@@ -227,9 +227,9 @@ carrick_wire::mistakes! {
     /// Docker's Linux has no huge pages for `forks`, so its forks take 20 times as long, and carrick is good beside them.
     SmallPagesAreFastEnough => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
         says "assertion `left == right` failed: WhoeverAsks"];
-    /// The setting is right, and no huge page was left. Nobody notices.
+    /// The setting is right, and too few huge pages were left. Nobody notices.
     NobodyCountsTheHugePages => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
-        says "hardly any were left"];
+        says "30 of 32"];
     /// Nobody tells `rewrite` how much memory to take, so it counts as a small one, and runs without huge pages.
     NobodyKnowsWhatItTakes => ["carrick-ladder times::tests::whoever_has_much_in_use_needs_huge_pages"
         says "who needs huge pages"];

@@ -138,12 +138,13 @@ fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
     {
         return Some(why);
     }
-    // Each has 2 MiB. Where they don't fit exactly, some of the memory has small ones.
+    // Each has 2 MiB. If the memory doesn't begin where one does, both ends of it have small pages, and one huge page fewer fits. More
+    // may not be missing: with half of them, a fork with 64 MiB took ten times as long as with all.
     let all = Some(timed.in_use()).filter(|&mib| mib >= HUGE_FROM)? / 2;
     let most = runs.iter().map(|run| run.given).max()?;
-    (most < u64::from(all / 2) && !wrong!(NobodyCountsTheHugePages)).then(|| {
+    (most + 1 < u64::from(all) && !wrong!(NobodyCountsTheHugePages)).then(|| {
         format!(
-            "Docker's Linux handed out {most} huge pages at most in a turn, and this memory would fill {all}"
+            "Docker's Linux handed out {most} huge pages at most in a turn, and this memory fills {all}. No more than one may be missing"
         )
     })
 }
@@ -872,6 +873,12 @@ mod tests {
         assert_eq!(answer(64, Always, [32, 32], 500), Answer::Good);
         // Nobody aligns the memory, so one of them may be missing.
         assert_eq!(answer(64, Always, [31, 0], 500), Answer::Good);
+        for given in [30, 16] {
+            let some = answer(64, Always, [given, 0], 500);
+            assert_eq!(some, Answer::NoMeasure, "{given} of 32");
+        }
+        assert_eq!(answer(512, Always, [255, 0], 500), Answer::Good);
+        assert_eq!(answer(512, Always, [254, 0], 500), Answer::NoMeasure);
         let (few, why) = says(64, Always, [3, 0], 500);
         assert_eq!(few, Answer::NoMeasure, "hardly any were left");
         assert!(why.contains(" 3 huge pages at most"), "{why}");

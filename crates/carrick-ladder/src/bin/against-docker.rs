@@ -132,7 +132,10 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
 
     let image = Image::new(two);
     let setting = image.setting();
-    println!("Docker's Linux gives huge pages: {setting:?}.");
+    println!(
+        "Docker's Linux gives huge pages: {setting:?}. Each turn says how many it handed out meanwhile, to anybody. If another program
+got some of them, the timed one had fewer, and nobody can tell."
+    );
     let time = |timed: &Timed| {
         let right = image.right(timed);
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
