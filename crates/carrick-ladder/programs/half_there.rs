@@ -2,7 +2,8 @@
 #![no_main]
 
 //! A call writes a record to a place whose end is behind the last page. The answer is EFAULT, and the manual pages don't say what is left
-//! in the part that is there. Real Linux has answered that: most records get there byte by byte, and a single number doesn't.
+//! in the part that is there. Real Linux has answered that: a single number is there whole or not at all, and so is each number of some
+//! records. Others get there byte by byte on x86-64. On arm64 they don't, so only `x86` asks for those.
 //!
 //! Each line has a sign for each place: first only one byte of the record is there, then two, and so on, up to all but one. Then comes
 //! the answer.
@@ -10,14 +11,7 @@
 mod shared;
 use shared::*;
 
-const RT_SIGPROCMASK: u64 = number(14, 135);
 const GETTIMEOFDAY: u64 = number(96, 169);
-const UNAME: u64 = number(63, 160);
-const RT_SIGPENDING: u64 = number(127, 136);
-const SIGALTSTACK: u64 = number(131, 132);
-const SCHED_GETAFFINITY: u64 = number(204, 123);
-const CLOCK_GETTIME: u64 = number(228, 113);
-const CLOCK_GETRES: u64 = number(229, 114);
 const PARENT_SETTID: u64 = 0x10_0000;
 const CHILD_SETTID: u64 = 0x100_0000;
 
@@ -152,34 +146,45 @@ fn numbers() {
         )
     }
 }
-/// arm64 doesn't have them.
-#[cfg(target_arch = "x86_64")]
-fn only_x86() {
-    const TIME: u64 = 201;
-    ask(b"time ", 8, |at| no_error(call(TIME, [at])));
-    const ARCH_PRCTL: u64 = 158;
-    const ARCH_GET_FS: u64 = 0x1003;
-    ask(b"arch_prctl, where a segment begins ", 8, |at| {
-        call(ARCH_PRCTL, [ARCH_GET_FS, at])
-    })
-}
-#[cfg(target_arch = "aarch64")]
-fn only_x86() {
-    title(b"this CPU has neither `time` nor `arch_prctl`")
-}
-fn records() {
-    title(b"more than one number");
+fn numbers_of_a_record() {
+    title(b"more than one number, one after the other");
     ask(b"  gettimeofday ", 16, |at| call(GETTIMEOFDAY, [at]));
-    ask(b"  its zone ", 8, |at| call(GETTIMEOFDAY, [0, at]));
-    ask(b"  clock_gettime ", 16, |at| call(CLOCK_GETTIME, [0, at]));
-    ask(b"  clock_getres ", 16, |at| call(CLOCK_GETRES, [0, at]));
-    ask(b"  pipe2 ", 8, |at| call(PIPE2, [at]));
     ask(b"  waitid ", 28, |at| {
         a_child_that_ends();
         const ANYBODY: u64 = 0;
         const EXITED: u64 = 4;
         has_gone(call(WAITID, [ANYBODY, 0, at, EXITED]))
+    })
+}
+#[cfg(target_arch = "x86_64")]
+fn only_x86() {
+    title(b"arm64 doesn't have these");
+    const TIME: u64 = 201;
+    ask(b"  time ", 8, |at| no_error(call(TIME, [at])));
+    const ARCH_PRCTL: u64 = 158;
+    const ARCH_GET_FS: u64 = 0x1003;
+    ask(b"  arch_prctl, where a segment begins ", 8, |at| {
+        call(ARCH_PRCTL, [ARCH_GET_FS, at])
     });
+    bytes_of_a_record()
+}
+/// On arm64 some of the bytes that have a place are missing at most lengths. Which ones is up to how its kernel copies.
+#[cfg(target_arch = "x86_64")]
+fn bytes_of_a_record() {
+    const RT_SIGPROCMASK: u64 = 14;
+    const UNAME: u64 = 63;
+    const RT_SIGPENDING: u64 = 127;
+    const SIGALTSTACK: u64 = 131;
+    const SCHED_GETAFFINITY: u64 = 204;
+    const CLOCK_GETTIME: u64 = 228;
+    const CLOCK_GETRES: u64 = 229;
+    title(b"byte by byte");
+    ask(b"  gettimeofday, its zone ", 8, |at| {
+        call(GETTIMEOFDAY, [0, at])
+    });
+    ask(b"  clock_gettime ", 16, |at| call(CLOCK_GETTIME, [0, at]));
+    ask(b"  clock_getres ", 16, |at| call(CLOCK_GETRES, [0, at]));
+    ask(b"  pipe2 ", 8, |at| call(PIPE2, [at]));
     const EIGHT: u64 = 8;
     ask(b"  rt_sigpending ", 8, |at| {
         call(RT_SIGPENDING, [at, EIGHT])
@@ -195,17 +200,21 @@ fn records() {
     ask(b"  sched_getaffinity ", 8, |at| {
         no_error(call(SCHED_GETAFFINITY, [0, EIGHT, at]))
     });
-    // It has 16 bytes more on x86-64, and they are the last ones.
-    ask(b"  fstat ", 128, |at| call(FSTAT, [0, at]));
+    // It has 16 bytes more than on arm64, and they are the last ones.
+    ask(b"  fstat ", 144, |at| call(FSTAT, [0, at]));
     ask(b"  sysinfo ", 112, |at| call(SYSINFO, [at]));
     ask(b"  uname ", 390, |at| call(UNAME, [at]));
+}
+#[cfg(target_arch = "aarch64")]
+fn only_x86() {
+    title(b"this CPU has neither `time` nor `arch_prctl`, and doesn't copy byte by byte")
 }
 
 fn main(start: Start) {
     match start.part {
         b"" => {
             numbers();
-            records()
+            numbers_of_a_record()
         }
         b"x86" => only_x86(),
         _ => no_such_part(),

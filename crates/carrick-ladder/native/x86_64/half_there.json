@@ -1,41 +1,29 @@
 {
   "program": "half_there",
   "arch": "x86_64",
-  "program_sha256": "8f230f46c3321c9436d4ed9d3a4fedfa217bb6a556e2f44a875f746d1d77aa1b",
+  "program_sha256": "27daa6cc661cfc2a5efd6b02018016a0fa9226495609b263100371b3f74d0603",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 914,
-  "stdout_sha256": "8073924564c7f186419f21f231a7eca219c64865bb786b94ed99e1731c16c539",
-  "stdout": "one number, and nothing (.), some (+) or all (*) of what is there is written\n  wait4, how it ended ... -14\n  clone, for the parent ... 0\n  get_robust_list, where it is ....... -14\n  get_robust_list, how long ....... -14\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\nmore than one number\n  gettimeofday .......*+++++++ -14\n  its zone ******* -14\n  clock_gettime *************** -14\n  clock_getres *************** -14\n  pipe2 ******* -14\n  waitid ...*+++*+++*+++++++++++++++ -14\n  rt_sigpending ******* -14\n  rt_sigprocmask ******* -14\n  rt_sigaction ******************************* -14\n  sigaltstack *********************** -14\n  prlimit64 *************** -14\n  sched_getaffinity ******* -14\n  fstat ******************************** -14\n  sysinfo ************************************* -14\n  uname *************************************** -14\n",
+  "stdout_bytes": 458,
+  "stdout_sha256": "94c3fa9abbec490805ab309992af8bcf5d3650ea94c20eee91f119f0ea1c4cbb",
+  "stdout": "one number, and nothing (.), some (+) or all (*) of what is there is written\n  wait4, how it ended ... -14\n  clone, for the parent ... 0\n  get_robust_list, where it is ....... -14\n  get_robust_list, how long ....... -14\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\nmore than one number, one after the other\n  gettimeofday .......*+++++++ -14\n  waitid ...*+++*+++*+++++++++++++++ -14\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "fdd88bbdc456c84af08f71e8551c866ab5ec65762207b196229868d4ce92f06f",
+    "by_sha256": "22d5906b5a315557a949677ab008360174d56a03d28772585fdbd51eb4c44a31",
     "noticed": [
       1,
-      5,
       9,
       11,
-      13,
-      14,
       56,
       61,
-      63,
       96,
-      99,
-      127,
-      131,
-      204,
-      228,
-      229,
       247,
-      274,
-      293,
-      302
+      274
     ],
     "unnoticed": []
   }

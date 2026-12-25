@@ -15,7 +15,7 @@ carrick_wire::mistakes! {
     /// A parent's place for the status is bad, and the wait says all the same that it has written it.
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
-        "carrick-ladder programs_from_the_manuals" says "wait4: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "half_there: not as on Linux"];
     /// glibc's `fork` wants the child to find its number in its own memory. The parent writes it, and so it's in the parent's.
     TheParentGetsTheNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
