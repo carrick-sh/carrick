@@ -56,6 +56,9 @@ carrick_wire::mistakes! {
     /// otherwise later. So the test has two codes for it, and says this for both (#4905).
     ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
         says "a program has another's registers: End { how: Exited, code: "];
+    /// Whoever leaves its stack has something large there, and it may leave from very deep.
+    ALeavingThreadGoesDeeper => ["carrick-ladder every_wait_may_take_a_while"
+        says "bytes of its stack, and nobody should use more than 10240"] only_on "x86_64";
     /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
     EarlierTimeForgotten => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 1"];
     /// Somebody waits for a time on another CPU's clock. Nobody minds, because it isn't the first one there.

@@ -21,7 +21,7 @@ use carrick_wire::{
 };
 use core::{
     cell::{Cell, UnsafeCell},
-    hint::spin_loop,
+    hint::{black_box, spin_loop},
     marker::PhantomData,
     mem::ManuallyDrop,
     ptr::{self, NonNull},
@@ -802,10 +802,25 @@ unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     if thread.space.load(Relaxed).is_null() {
         // SAFETY: the caller's.
         unsafe { leave::<A>(seat, left) }
+    } else if wrong!(ALeavingThreadGoesDeeper) {
+        // SAFETY: the caller's.
+        unsafe { leave_from_deeper::<A>(seat, left) }
     } else {
         // SAFETY: the caller's.
         unsafe { leave_a_program::<A>(seat, left) }
     }
+}
+/// For a mistake: about as deep as if the vector state were there twice more.
+///
+/// # Safety
+/// As for [`leave`].
+#[inline(never)]
+unsafe fn leave_from_deeper<A: Arch>(seat: *const Seat, left: Left) {
+    let copies = [0u64; 230];
+    black_box(&copies);
+    // SAFETY: the caller's.
+    unsafe { leave_a_program::<A>(seat, left) }
+    black_box(&copies);
 }
 
 /// [`leave`], and the vector state is on the thread's stack meanwhile. It's large, and a thread may leave from very deep. So
@@ -1178,7 +1193,8 @@ impl<A: Arch> Desk<A> {
         if let Some(test) = stumbling()
             && kernel.is_empty(&mut idle.at())
         {
-            test.is_quiet()
+            let deepest = Real::<A>::memory().stacks.deepest(&mut idle.at());
+            test.is_quiet(deepest)
         }
     }
     /// Returns once the thread has left this CPU again.

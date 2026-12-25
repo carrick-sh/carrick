@@ -2,7 +2,7 @@
 #![deny(clippy::todo)]
 use crate::{AllIdle, Channel, Container, boot::Checks, job::Job};
 use carrick_arch::{Arch, CpuId, StackUse};
-use carrick_mem::Sys;
+use carrick_mem::{Stacks, Sys};
 use carrick_sync::Waits;
 use carrick_wire::wrong;
 use core::fmt::{self, Display, Write};
@@ -156,5 +156,11 @@ pub(crate) fn audit<S: Sys>(
     idle.report.clear();
     // SAFETY: that's what an `AllIdle` says. No CPU goes to sleep with anything on its drain list, and none makes
     // a stack now.
-    unsafe { S::memory().check(&mut idle.at()) }.map_err(Finding)
+    unsafe { S::memory().check(&mut idle.at()) }.map_err(|what| {
+        if what == Stacks::<S>::TOO_DEEP {
+            let deepest = S::memory().stacks.deepest(&mut idle.at());
+            idle.report.about(format_args!("{deepest} bytes"))
+        }
+        Finding(what)
+    })
 }
