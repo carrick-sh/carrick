@@ -65,7 +65,10 @@ impl<S: Sys> Process<S> {
                 load,
                 thread: None,
             }),
-            space: Locked::new(CurrentSpace(Some(space))),
+            space: Locked::new(CurrentSpace {
+                space: Some(space),
+                loan: None,
+            }),
             role,
             container,
         }
@@ -141,13 +144,34 @@ impl<S: Sys> Process<S> {
         })
     }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
-        let space = self.space.with(at, |space, _| space.0.clone());
+        let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }
-    /// Its old one.
-    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> Ref<Space<S>> {
-        let old = self.space.with(at, |space, _| space.0.replace(new));
-        must(old, HAS_A_SPACE)
+    /// Its old one, and whose that was.
+    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> OldSpace<S> {
+        self.space.with(at, |now, _| {
+            let old = must(now.space.replace(new), HAS_A_SPACE);
+            OldSpace {
+                space: Some(old),
+                loan: now.loan.take(),
+            }
+        })
+    }
+    /// It is a child that has the space of `lender`, which sleeps until this process lets go of it. Nobody runs in it yet, so
+    /// nobody can give the space back before this.
+    pub(crate) fn borrows(&self, at: &mut At<'_, ContainerL>, lender: &Ref<Thread<S>>) {
+        lender.lent.with(at, |lent, _| {
+            check(!lent.0, "a thread that has lent its space makes a child");
+            lent.0 = true
+        });
+        let loan = Loan {
+            lender: lender.clone(),
+        };
+        let before = self.space.with(at, |now, _| now.loan.replace(loan));
+        check(
+            before.is_none(),
+            "a new process has borrowed its space twice",
+        )
     }
     /// For the idle check: its container doesn't know it, though its thread hasn't left.
     pub(crate) fn is_lost(&self, at: &mut At<'_, Drain>) -> Option<ThreadId> {
@@ -169,7 +193,14 @@ impl<S: Sys> Process<S> {
             drop(self.members.with(&mut at, |members, _| members.close()))
         }
         if !wrong!(ProcessKeepsItsSpace) {
-            drop(self.space.with(&mut at, |space, _| space.0.take()))
+            let (space, loan) =
+                (self.space).with(&mut at, |now, _| (now.space.take(), now.loan.take()));
+            drop(space);
+            if let Some(loan) = loan
+                && !wrong!(AnExitKeepsTheLoan)
+            {
+                loan.release(&mut at)
+            }
         }
         // All that the thread has dropped ends now, and the program's memory. The process's role tells others of the
         // end. By then a pipe's last writer has gone, and no page counts for this process any more.
@@ -223,6 +254,7 @@ impl<S: Sys> Process<S> {
     }
 }
 const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
+const NOT_NAMED: &str = "a wait ended for a reason that it hadn't named";
 const HAS_A_SPACE: &str = "a process whose thread runs has a space";
 
 /// `exec`. All of it is the running thread's, so it can't be done to another process. Another's [`Sole`] would build,
@@ -249,9 +281,7 @@ impl<S: Sys> Cx<'_, S> {
             Ok(Got::Sole(sole)) => Ok(sole),
             Err(Ended::Killed(why)) => Err(why),
             Ok(Got::Loaded(_) | Got::Closed(_)) => stop(ANOTHER),
-            Err(Ended::Attention(_) | Ended::TimedOut) => {
-                stop("a wait ended for a reason that it hadn't named")
-            }
+            Err(Ended::Attention(_) | Ended::TimedOut) => stop(NOT_NAMED),
         }
     }
     /// The process's space, this CPU's, and this thread's own change together: the one in [`space`](Cx::space), and
@@ -261,9 +291,16 @@ impl<S: Sys> Cx<'_, S> {
         self.is_ours(sole);
         let old = self.process().changes_space(&mut self.at, new);
         self.enter_new_space();
-        OldSpace {
-            space: Some(old),
-            loan: None,
+        old
+    }
+    /// Waits until the child has let go of this thread's space, if it has [lent](Cx::lend) it to one. Only a kill ends that
+    /// earlier. The child then goes on in the space, and it's the child's alone once this process has left.
+    pub fn has_it_back(&mut self) -> Result<(), Killed> {
+        let lent = &self.thread().lent;
+        match lent.wait(&mut self.at, &self.me, (), Until::default()) {
+            Ok(()) => Ok(()),
+            Err(Ended::Killed(why)) => Err(why),
+            Err(Ended::Attention(_) | Ended::TimedOut) => stop(NOT_NAMED),
         }
     }
     /// The process may have more threads again. A kill that has come since [`narrow`](Cx::narrow) stays.
@@ -460,7 +497,12 @@ impl<S: Sys> State for Members<S> {
     }
 }
 
-struct CurrentSpace<S: Sys>(Option<Ref<Space<S>>>);
+struct CurrentSpace<S: Sys> {
+    /// Until the last thread has left.
+    space: Option<Ref<Space<S>>>,
+    /// It is another process's, whose thread waits for it.
+    loan: Option<Loan<S>>,
+}
 impl<S: Sys> carrick_sync::Law for CurrentSpace<S> {
     /// Nothing waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -503,7 +545,9 @@ impl<S: Sys> OldSpace<S> {
         } else {
             drop(space)
         }
-        if let Some(loan) = self.loan.take() {
+        if let Some(loan) = self.loan.take()
+            && !wrong!(AnExecKeepsTheLoan)
+        {
             loan.release(at)
         }
     }
@@ -516,16 +560,29 @@ impl<S: Sys> Drop for OldSpace<S> {
     }
 }
 
-/// A vfork child's use of its parent's space. The parent waits until it is given back.
-#[must_use = "a dropped `Loan` stops a test build: call `release`"]
+/// A child's use of its parent's space. The thread that made the child waits until it is given back.
+///
+/// It names that thread and no process. So the parent's other threads go on, and each may lend the space to a child of its own.
+#[must_use = "whoever drops a `Loan` leaves a thread asleep for ever: call `release`"]
 pub struct Loan<S: Sys> {
-    lender: Ref<Process<S>>,
+    lender: Ref<Thread<S>>,
 }
 impl<S: Sys> Loan<S> {
-    /// The parent goes on.
+    /// The lender goes on. If it has been killed meanwhile, nobody hears of it.
     pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        self.lender.members.with(at, |_, _| todo!("slice 4: vfork"))
+        self.lender.lent.with(at, |lent, _| lent.0 = false)
     }
+}
+/// Whether a child has this thread's space. There is one such child at most, because the thread waits for it.
+pub(crate) struct Lent(pub(crate) bool);
+impl State for Lent {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "the space that a thread has lent";
+    fn ready(&self, _: &()) -> bool {
+        !self.0
+    }
+    fn take(&mut self, _: &()) {}
 }
 
 /// The last thread out, after the process has let go of its space.

@@ -15,6 +15,7 @@
 //! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to a group beside a fork | `forks.rs` |
 //! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | `execs.rs` |
+//! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;
@@ -71,6 +72,7 @@ mod exits;
 mod family;
 mod forks;
 mod heap;
+mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
 mod linux_family;
 mod machine;
