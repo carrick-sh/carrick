@@ -18,6 +18,7 @@ pub const LANES: &[Lane] = &[
             "carrick",
             "carrick_bare",
             "carrick_cpu_arm64",
+            "carrick_cpu_model",
             "carrick_cpu_x86",
             "carrick_guest_linux::about",
             "carrick_guest_linux::args",

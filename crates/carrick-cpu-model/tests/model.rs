@@ -135,6 +135,18 @@ fn what_the_host_lacks_is_named_or_hidden() {
     );
 }
 
+/// `docs/linux.md` says what a program may see on such a host. Many virtual machines are one.
+#[test]
+fn a_host_that_promises_no_steady_counter() {
+    const STEADY: u32 = 1 << 8;
+    let power = (0x8000_0007, 0);
+    let mut host = host();
+    host.get_mut(&power).unwrap().edx &= !STEADY;
+    let model = model(&host).expect("a machine runs there too");
+    let says = "the guest hears what the host says";
+    assert_eq!(shown(model, 0)[&power].edx & STEADY, 0, "{says}")
+}
+
 #[test]
 fn state_and_addresses_must_fit() {
     let changed = |at, regs| {

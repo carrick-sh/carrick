@@ -39,6 +39,7 @@ fn main() -> ExitCode {
         carrick::mistakes::MISTAKES,
         carrick_bare::mistakes::MISTAKES,
         carrick_cpu_arm64::mistakes::MISTAKES,
+        carrick_cpu_model::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
         carrick_files::mistakes::MISTAKES,
         carrick_guest_linux::mistakes::MISTAKES,

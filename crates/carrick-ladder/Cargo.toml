@@ -44,6 +44,7 @@ carrick-wire.workspace = true
 [target.'cfg(not(target_os = "none"))'.dependencies]
 # These everywhere, for their lists of mistakes.
 carrick-cpu-arm64.workspace = true
+carrick-cpu-model.workspace = true
 carrick-cpu-x86.workspace = true
 carrick-hvf.workspace = true
 carrick-kvm.workspace = true
