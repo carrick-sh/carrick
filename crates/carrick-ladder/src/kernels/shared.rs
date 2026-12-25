@@ -42,4 +42,10 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("what_is_left_shows_the_same_pages"),
     each_cpu("two_bring_one_page_at_once"),
     each_cpu("a_writer_of_shared_memory_goes_on"),
+    each_cpu("a_read_brings_what_is_there"),
+    each_cpu("nobody_writes_through_what_a_read_brought"),
+    each_cpu("a_fork_finds_what_a_read_brought"),
+    each_cpu("a_read_stays_in_its_mapping"),
+    each_cpu("a_read_leaves_what_has_an_entry"),
+    each_cpu("a_read_beside_a_read"),
 ];

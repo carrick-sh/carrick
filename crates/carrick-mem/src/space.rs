@@ -3,7 +3,7 @@ use crate::{
     About, Counted, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock},
-    tables::{Missing, Shootdown, Spare, Tables, To},
+    tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
@@ -925,11 +925,7 @@ impl<S: Sys> Space<S> {
         let mut turns = Turns::of(start, mapping);
         while let Some(turn) = turns.next(front) {
             self.tables.with(at, |tables, _| {
-                for va in each_page(turn) {
-                    if front.slot(va).frame().is_some() {
-                        tables.fill(front.turn(one_page(va)), rights, None)
-                    }
-                }
+                tables.fill(front.turn(turn), rights, Old::Gone, None);
                 tables.publish()
             })
         }
@@ -1429,7 +1425,7 @@ impl<S: Sys> Space<S> {
                 has.page = Some(new)
             }
             let done = self.layout.write(at, me, |layout, at| {
-                let frame = self.repair(at, layout, va, access, &mut has)?;
+                let frame = self.repair(at, me, layout, va, access, &mut has)?;
                 // SAFETY: a page that the space keeps as long as the list is held, and all its uses are atomic, or a program's.
                 // Or an image's page, which is there for as long as the machine. Nobody writes to that one: for a write,
                 // `repair` has put a copy there.
@@ -1459,7 +1455,7 @@ impl<S: Sys> Space<S> {
         let mut has = Supplies::none();
         let frame = loop {
             let found = self.layout.write(at, me, |layout, at| {
-                self.repair(at, layout, va, access, &mut has)
+                self.repair(at, me, layout, va, access, &mut has)
             });
             match found {
                 Ok(frame) => break frame,
@@ -1477,6 +1473,7 @@ impl<S: Sys> Space<S> {
     fn repair(
         &self,
         at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
         layout: &mut Layout<S>,
         va: UserVa,
         access: Access,
@@ -1565,6 +1562,7 @@ impl<S: Sys> Space<S> {
             Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
             Does::Fill(None) => wrong!(ZerosNotPublished),
         };
+        let was_there = matches!(does, Does::Keep);
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
         let new = does.page(&mut has.page);
         if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
@@ -1579,19 +1577,24 @@ impl<S: Sys> Space<S> {
         }
         self.replace(at, &mut layout.front, page, new, Some(rights), has);
         if is_an_images {
-            self.bring_neighbours(at, layout, page, rights)
+            self.show_neighbours(at, me, layout, page, rights)
+        }
+        // The page was there, and only its entry wasn't. So it is with the others, if this is a new child.
+        if was_there && (!writes || wrong!(AWriteBringsToo)) {
+            let mapped = VaRange { start, pages };
+            self.bring_neighbours(at, me, &mut layout.front, mapped, page, rights)
         }
         Ok(layout.front.frame(page))
     }
     /// Somebody reads a page of an image for the first time. The pages around it come too, as far as they are the same mapping's
     /// and the file's, and their places are empty.
     ///
-    /// It takes no memory: they have their block and their page table together with that page. And nobody flushes, because no CPU
-    /// remembers that there was nothing. Whoever writes brings only that one page: the first write to a page that is there
-    /// already is a flush.
-    fn bring_neighbours(
+    /// It takes no memory: they have their block together with that page. Whoever writes brings only that one page: the first write
+    /// to a page that is there already is a flush.
+    fn show_neighbours(
         &self,
         at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
         layout: &mut Layout<S>,
         page: UserVa,
         rights: Rights,
@@ -1612,7 +1615,8 @@ impl<S: Sys> Space<S> {
             end.min(end_of(*start, mapping.pages))
         };
         let first = UserVa::new(around).map_or(*start, |around| around.max(*start));
-        for va in each_page(VaRange::up_to(first, end)) {
+        let around = VaRange::up_to(first, end);
+        for va in each_page(around) {
             let is_free = matches!(layout.front.find(va), Found::Nothing);
             if va == page || !is_free && !wrong!(NeighboursCoverAnOwnPage) {
                 continue;
@@ -1628,10 +1632,58 @@ impl<S: Sys> Space<S> {
             if rights.execute && !wrong!(ANeighboursCodeNotPublished) {
                 S::A::publish_code(its)
             }
-            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its));
+            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its))
+        }
+        self.enter(at, me, &mut layout.front, around, rights)
+    }
+    /// Somebody has read `page` or run it, and it was there without an entry. Now all others get one that are there too, in its
+    /// block and in the same mapping. Otherwise a child that reads what its parent has would take a fault for each.
+    ///
+    /// It takes no memory. A write brings its own page only: whoever writes to a page that has an entry already, and that others have
+    /// too, has to flush.
+    fn bring_neighbours(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        front: &mut Front<S>,
+        mapped: VaRange,
+        page: UserVa,
+        rights: Rights,
+    ) {
+        if wrong!(ReadBringsOnlyItself) {
+            return;
+        }
+        let block = BlockNr::of(page);
+        let first = block.start().max(mapped.start);
+        let end = end_of(block.start(), Pages(SLOTS)).min(mapped.end());
+        let around = if wrong!(ReadGoesPastTheMapping) {
+            block.range()
+        } else {
+            VaRange::up_to(first, end)
+        };
+        self.enter(at, me, front, around, rights)
+    }
+    /// All pages of `around` that are there get an entry, if they have none. They are in one block, and somebody has just touched one
+    /// of them. So they have a page table. And nobody flushes, because no CPU remembers that there was nothing.
+    fn enter(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        front: &mut Front<S>,
+        around: VaRange,
+        rights: Rights,
+    ) {
+        let mut turns = Turns(Some(around), AT_ONCE);
+        while let Some(turn) = turns.next(front) {
+            // Whoever is killed needs none of them, and has the page that it asked for.
+            if me.word().alive().is_err() && !wrong!(AReadIsDeaf) {
+                return;
+            }
             self.tables.with(at, |tables, _| {
-                tables.fill(layout.front.turn(one_page(va)), rights, None);
-                tables.publish()
+                tables.fill(front.turn(turn), rights, Old::Stays, None);
+                if !wrong!(BroughtEntriesArentPublished) {
+                    tables.publish()
+                }
             })
         }
     }
@@ -1667,7 +1719,12 @@ impl<S: Sys> Space<S> {
         }
         let Some(rights) = to else { return };
         self.tables.with(at, |tables, _| {
-            tables.fill(front.turn(one_page(va)), rights, Some(&mut has.tables));
+            tables.fill(
+                front.turn(one_page(va)),
+                rights,
+                Old::Gone,
+                Some(&mut has.tables),
+            );
             tables.publish()
         })
     }

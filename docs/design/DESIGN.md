@@ -900,7 +900,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Faked:* the program still arrives in the launch, and a signal can only kill.
 - *Must pass:* its programs from #4438; rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
 - *Parallel:* `mem`; `kernel`; Linux processes; Linux pipes; CPU leaves.
-- *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at fork.
+- *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at its first read (#4821).
 
 **Slice 3. Programs from an image.**
 - *Built:* pack, map, read, names, exec of a file from the image (slice 2 has the rest of exec), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped.
