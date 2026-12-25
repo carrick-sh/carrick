@@ -234,13 +234,18 @@ fn together() {
         sleep()
     }
     extern "C" fn maps(_: u64) {
-        both_at_once();
-        loop {
+        let maps_one = || {
             let args = [0, PAGE as u64, 3, 0x22, u64::MAX, 0];
             let page = must(call(MMAP, args));
             // SAFETY: the page is there, and nobody else has it.
             unsafe { (page as *mut u8).write_volatile(1) };
             must(call(MUNMAP, [page, PAGE as u64]));
+        };
+        // Once for sure. Later the process may end before the second call.
+        maps_one();
+        both_at_once();
+        loop {
+            maps_one()
         }
     }
     for (words, other) in [
