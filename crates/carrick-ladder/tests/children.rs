@@ -558,7 +558,7 @@ const STORM_CPUS: u32 = 8;
 /// meet each other.
 ///
 /// A `fork` meets a `kill` because the program aims: process 1 kills when a child has said that it forks now. On KVM (x86-64) with 8
-/// CPUs this takes 3 or 4 rounds, and with 32 busy processes beside it about 11.
+/// CPUs this takes 3 rounds, and with 32 busy processes beside it 8 to 16.
 #[test]
 fn storm() {
     let cpus = thread::available_parallelism().expect("the host says so");
