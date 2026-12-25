@@ -220,6 +220,7 @@ fn what_the_flags_of_mremap_say() {
     }
 }
 /// madvise(2) has the names, and the `libc` crate the numbers. The record of `advice` says which are EINVAL.
+#[cfg(target_os = "linux")]
 #[test]
 fn what_the_advice_of_madvise_says() {
     use Advice::{DoFork, DontFork, DontNeed, Free, Hint, Unwritten};
