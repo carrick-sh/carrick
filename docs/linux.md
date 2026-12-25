@@ -319,6 +319,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **All files are on one file system** | `stat` says the same device for each of them, and nothing can be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only |
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
+| **A file that runs as its owner or its group** | The bits for that do nothing: whoever runs the file stays root, and `AT_SECURE` is 0. On Linux it gets the file's owner or group (`AT_EUID`, `AT_EGID`), and if that is another one than before, `AT_SECURE` is 1. In Debian `chage` is such a file |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
 | **A `read` that runs into a hole in its memory** | If another process reads through the same descriptor meanwhile, the bytes behind the hole are passed over, and neither gets them. On Linux the second one reads them. If the other one seeks meanwhile to just where this read would have ended, the next read still begins at the hole |
