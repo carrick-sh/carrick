@@ -6,7 +6,6 @@ use carrick_wire::{BootRecord, CrashRecord};
 use core::{
     fmt::{self, Write},
     panic::PanicInfo,
-    sync::atomic::Ordering::{Relaxed, Release},
 };
 
 /// For a kernel file's panic handler. It stops the machine, and leaves `info` in this CPU's crash record,
@@ -19,29 +18,13 @@ pub fn panicked<A: Arch>(record: &BootRecord, info: &PanicInfo<'_>) -> ! {
 }
 /// `mine` is this CPU's.
 pub(crate) fn last_words<A: Arch>(mine: &'static CrashRecord, words: fmt::Arguments<'_>) -> ! {
-    let mut place = Words(mine, 0);
+    let mut place = mine.last_words();
     #[expect(
         clippy::let_underscore_must_use,
         reason = "what doesn't fit is left out"
     )]
     let _ = place.write_fmt(words);
     // Last, so that a reader can tell what is whole.
-    mine.text_len.store(place.1, Release);
+    place.end();
     A::halt(HaltCode::FATAL)
-}
-/// The record, and how many bytes there are.
-struct Words(
-    &'static CrashRecord,
-    /// Bare: a count of bytes.
-    u32,
-);
-impl Write for Words {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            let place = self.0.text.get(self.1 as usize).ok_or(fmt::Error)?;
-            place.store(byte, Relaxed);
-            self.1 += 1;
-        }
-        Ok(())
-    }
 }

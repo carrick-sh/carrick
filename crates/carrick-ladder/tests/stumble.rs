@@ -51,6 +51,7 @@ use carrick_wire::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fmt,
+    num::NonZeroU32,
     ops::{ControlFlow, Range},
     sync::{
         LazyLock, Mutex,
@@ -388,7 +389,7 @@ impl Stumbles {
             (Stumble::WaitOnce, _) => {
                 ran.is_as_on_linux(program)?;
                 match place {
-                    Spots::Often { one_in: 1, .. } if ran.queued == 0 => {
+                    Spots::Often { one_in, .. } if one_in == EACH && ran.queued == 0 => {
                         return Err("nobody has queued for what was there".into());
                     }
                     Spots::Often { .. } | Spots::From(_) => Came::Often,
@@ -800,6 +801,8 @@ impl Chance {
         }
     }
 }
+/// One place of one: every place.
+const EACH: NonZeroU32 = NonZeroU32::MIN;
 /// Where a program can stumble.
 struct Places {
     /// How many there are.
@@ -819,10 +822,11 @@ impl Places {
             Stumble::WaitOnce => vec![8, 64, 512],
         };
         chance.shuffle(&mut often);
+        let mut often: Vec<_> = often.into_iter().filter_map(NonZeroU32::new).collect();
         if what == Stumble::WaitOnce {
-            often.insert(0, 1)
+            often.insert(0, EACH)
         }
-        often.retain(|one_in| u64::from(*one_in) <= self.all);
+        often.retain(|one_in| u64::from(one_in.get()) <= self.all);
         let each = often.into_iter().map(|one_in| Spots::Often {
             one_in,
             seed: chance.seed(),

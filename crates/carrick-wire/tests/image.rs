@@ -2,8 +2,8 @@
 use carrick_wire::{
     Cursor, Record, WallTime, bytes_of,
     image::{
-        BLOCK, BadName, Facts, LONGEST_TARGET, Name, NameNr, NodeNr, OwnerBytes, PAGE, PackedHead,
-        PackedName, PackedNode, Piece, Sizes, Tables, What,
+        BLOCK, BadName, Facts, LONGEST_TARGET, MOST, Name, NameNr, NodeNr, OwnerBytes, PAGE,
+        PackedHead, PackedName, PackedNode, Piece, Sizes, Tables, What,
     },
     record,
 };
@@ -29,7 +29,7 @@ fn node_nr(nr: u32) -> NodeNr {
     from_bytes(bytes_of(&nr))
 }
 fn name_nr(nr: u32) -> NameNr {
-    from_bytes(bytes_of(&nr))
+    NameNr::new(nr).expect("no name is number 0")
 }
 /// Any but the root. No file, link or device cares about its number.
 const SOME: u32 = 3;
@@ -71,6 +71,23 @@ fn a_head_says_where_everything_is() {
         data: u64::MAX - PAGE,
         ..some
     });
+    // All images of a machine have so much room together, so none has more.
+    let mut head = None;
+    for (data, fits) in [(MOST - BLOCK, true), (MOST, false)] {
+        let sizes = Sizes { data, ..some };
+        let is = PackedHead::new(sizes);
+        assert_eq!(is.is_some(), fits, "an image with {data} bytes of data");
+        head = head.or(is);
+    }
+    let longest: [u64; 11] = from_bytes(bytes_of(&head.unwrap()));
+    for (more, fits) in [(0, true), (BLOCK, false)] {
+        let mut words = longest;
+        words[2] += more;
+        words[10] += more;
+        let head: PackedHead = from_bytes(bytes_of(&words));
+        let says = head.tables(MOST + more).is_ok();
+        assert_eq!(says, fits, "a file with {more} bytes more than any has");
+    }
 }
 
 #[test]
@@ -167,7 +184,7 @@ fn what_isnt_in_the_file_isnt_found() {
         };
         let node = row(tables.node(node_nr(nr)));
         assert_eq!(node, there(3, 88, 72), "there is no such node: {nr}");
-        let name = row(tables.name(name_nr(nr)));
+        let name = row(NameNr::new(nr).and_then(|nr| tables.name(nr)));
         let names = 88 + 3 * 72;
         assert_eq!(name, there(5, names, 16), "there is no such name: {nr}");
     }
@@ -265,7 +282,7 @@ fn a_folder_is_in_one_before_it() {
     for nr in all {
         for parent in all {
             for own in all {
-                let own = (own != 0).then(|| name_nr(own));
+                let own = NameNr::new(own);
                 let node = PackedNode::folder(facts(), name_nr(1), 0, node_nr(parent), own);
                 let says = tables.what(node_nr(nr), &node);
                 // The table has five names.
@@ -362,11 +379,18 @@ fn a_node_says_what_went_into_it() {
         (1 << 63 | 5, [1, 2, 3, u32::MAX])
     );
 
-    // The kind is the first word. No other number is one.
-    let mut words: [u32; 18] = from_bytes(bytes_of(&special));
-    for kind in [0, 5, 1 << 31, u32::MAX] {
-        words[0] = kind;
-        let damaged: PackedNode = from_bytes(bytes_of(&words));
-        assert_eq!(tables.what(node_nr(SOME), &damaged), None, "kind {kind}");
+    let right: [u32; 18] = from_bytes(bytes_of(&special));
+    for (word, name, others) in [
+        (0, "kind", &[0, 5, 1 << 31, u32::MAX][..]),
+        (2, "runnable", &[2, 1 << 31, u32::MAX]),
+        (11, "spare", &[1, 1 << 31, u32::MAX]),
+    ] {
+        for other in others {
+            let mut words = right;
+            words[word] = *other;
+            let damaged: PackedNode = from_bytes(bytes_of(&words));
+            let says = tables.what(node_nr(SOME), &damaged);
+            assert_eq!(says, None, "the word `{name}` is {other}");
+        }
     }
 }
