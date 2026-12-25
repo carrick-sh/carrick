@@ -234,7 +234,7 @@ impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
             | OutGot::Room(_)
             | OutGot::Broken(_)
             | OutGot::ToSend(..)
-            | OutGot::Over(_) => stop("a job only waits until its bytes are gone"),
+            | OutGot::Over(..) => stop("a job only waits until its bytes are gone"),
         }
     }
 }

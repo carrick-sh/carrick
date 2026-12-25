@@ -3,7 +3,11 @@
     clippy::disallowed_types,
     reason = "an entry's partner is the CPU, which reads it at any time"
 )]
-use crate::{Array, Counted, NoMemory, Space, Sys, frames::PageSlot, space::AT_ONCE};
+use crate::{
+    Array, Counted, NoMemory, PageRef, Space, Sys,
+    list::{List, PageSlot, Turn},
+    space::{AT_ONCE, page_of},
+};
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
 use carrick_sync::{At, Law, Level, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
@@ -15,20 +19,22 @@ use core::{
     },
 };
 
-/// In a table. There are four levels of them, and those at level 0 name pages.
+/// In a table.
 const ENTRIES: usize = PAGE / 8;
 /// So many entries of the first table are the program's. The rest are the kernel's.
-const PROGRAMS: usize = index(number(UserVa::END, 3)) + 1;
-/// Which table's worth of addresses this one is in, counted from 0, or which page if `level` is 0.
-///
-/// Bare until #4616: an address, a level, and which table or page of that level it is in.
-const fn number(va: u64, level: u32) -> u64 {
-    va / PAGE as u64 / (ENTRIES as u64).pow(level)
+const PROGRAMS: usize = index(UserVa::END / (PAGE * ENTRIES.pow(3)) as u64) + 1;
+/// So many levels a table is above those that name pages.
+#[derive(Clone, Copy)]
+struct Above(u32);
+impl Above {
+    const PAGES: Above = Above(0);
+    /// Those that name tables, from the first one down.
+    const TABLES: [Above; 3] = [Above(3), Above(2), Above(1)];
 }
 
 pub(crate) struct Tables<S: Sys> {
-    /// The first table, which the space's root names. It names all others, and they are freed only
-    /// with the space.
+    /// The first table, which the space's root names. It names all others. They go with the space, or before that in
+    /// [`remove`](Tables::remove).
     first: Counted<S>,
     /// There are new entries, and a CPU may not see them yet.
     unpublished: bool,
@@ -42,19 +48,40 @@ impl<S: Sys> Law for Tables<S> {
     }
 }
 type Pte<S> = <<S as Sys>::A as Arch>::Pte;
-fn entries<S: Sys>(table: Frame) -> &'static [AtomicU64; ENTRIES] {
-    // SAFETY: a table is a frame of entries for as long as the space lives, and all their uses are
-    // atomic.
+fn entries<'t, S: Sys>(table: Frame) -> &'t [AtomicU64; ENTRIES] {
+    // SAFETY: whoever calls it has the `Tables`, and forgets the entries before it removes the table. Until then that is a
+    // frame of entries, and all their uses are atomic.
     unsafe { S::A::window(table).cast().as_ref() }
+}
+/// The entry on the way to `va` in a table of this level.
+fn entry_in<'t, S: Sys>(table: Frame, va: UserVa, Above(level): Above) -> &'t AtomicU64 {
+    let each_has = (PAGE * ENTRIES.pow(level)) as u64;
+    let n = index(va.get() / each_has) % ENTRIES;
+    must(entries::<S>(table).get(n), "a table has that many entries")
+}
+/// An entry of a table that names other tables. Nobody can write a page into it, and nobody can pass over one that is there: this
+/// is the only way to read such an entry, and it stops.
+#[derive(Clone, Copy)]
+struct NamesTable<'t>(&'t AtomicU64);
+impl NamesTable<'_> {
+    fn next<S: Sys>(self) -> Option<Frame> {
+        match Pte::<S>::decode(self.0.load(Relaxed)) {
+            Entry::Table(next) => Some(next),
+            Entry::Absent => None,
+            Entry::Page(..) if wrong!(APageAmongTablesIsPassedOver) => None,
+            Entry::Page(..) => stop("PAGE: a page is where a table should be"),
+        }
+    }
+    fn set<S: Sys>(self, next: Option<Frame>) {
+        let entry = next.map_or(Entry::Absent, Entry::Table);
+        self.0.store(Pte::<S>::encode(entry), Release)
+    }
 }
 /// The tables that these entries name.
 fn tables_in<S: Sys>(entries: &[AtomicU64]) -> impl Iterator<Item = Frame> {
     entries
         .iter()
-        .filter_map(|entry| match Pte::<S>::decode(entry.load(Relaxed)) {
-            Entry::Table(next) => Some(next),
-            Entry::Absent | Entry::Page(..) => None,
-        })
+        .filter_map(|entry| NamesTable(entry).next::<S>())
 }
 
 impl<S: Sys> Tables<S> {
@@ -68,35 +95,90 @@ impl<S: Sys> Tables<S> {
         }
     }
     /// The entry for the page at `va`. A table that is missing on the way comes from `spare`.
-    fn entry(
-        &self,
-        va: UserVa,
-        mut spare: Option<&mut Spare<S>>,
-    ) -> Result<&'static AtomicU64, Missing> {
-        let entry_in = |table: Frame, level| {
-            let n = index(number(va.get(), level)) % ENTRIES;
-            must(entries::<S>(table).get(n), "a table has that many entries")
-        };
+    fn entry(&self, va: UserVa, mut spare: Option<&mut Spare<S>>) -> Result<&AtomicU64, Missing> {
         let mut table = self.first.frame();
-        for level in [3, 2, 1] {
-            let entry = entry_in(table, level);
-            let missing = Missing(level as usize);
-            table = match Pte::<S>::decode(entry.load(Relaxed)) {
-                Entry::Table(next) => next,
-                Entry::Absent => {
+        for level in Above::TABLES {
+            let entry = NamesTable(entry_in::<S>(table, va, level));
+            let missing = Missing(level.0 as usize);
+            table = match entry.next::<S>() {
+                Some(next) => next,
+                None => {
                     let next = must(
                         spare.as_mut().ok_or(missing)?.0.pop(),
                         "too few tables were taken",
                     );
                     let next = next.into_frame();
                     // After its zeros, so that no CPU finds anything else in it.
-                    entry.store(Pte::<S>::encode(Entry::Table(next)), Release);
+                    entry.set::<S>(Some(next));
                     next
                 }
-                Entry::Page(..) => stop("PAGE: a page is where a table should be"),
             };
         }
-        Ok(entry_in(table, 0))
+        Ok(entry_in::<S>(table, va, Above::PAGES))
+    }
+    /// The table of that level on the way to `va`, if it has come so far down.
+    fn table_at(&self, va: UserVa, level: Above) -> Option<Frame> {
+        let mut way = Above::TABLES
+            .into_iter()
+            .take_while(|above| above.0 > level.0);
+        way.try_fold(self.first.frame(), |table, above| {
+            NamesTable(entry_in::<S>(table, va, above)).next::<S>()
+        })
+    }
+    /// From now on so many tables are missing on the way to `va`, from the last one up. Nothing is in them any more. But a CPU
+    /// may still go through them, so `out` keeps them until all have flushed.
+    pub(crate) fn remove(&mut self, va: UserVa, Missing(n): Missing, out: &mut Shootdown<'_, S>) {
+        for names_it in Above::TABLES.into_iter().rev().take(n) {
+            let above = self.table_at(va, names_it);
+            let entry = above.map(|above| NamesTable(entry_in::<S>(above, va, names_it)));
+            let table = entry.and_then(|entry| Some((entry, entry.next::<S>()?)));
+            // A child has a block for each of its parent's, and a table only where it has touched something.
+            let Some((entry, table)) = table else {
+                continue;
+            };
+            if cfg!(debug_assertions) {
+                let empty = entries::<S>(table).iter().all(|entry| {
+                    let entry = Pte::<S>::decode(entry.load(Relaxed));
+                    entry == Entry::Absent
+                });
+                check(empty, "PAGE: a page table goes, and something is in it");
+            }
+            entry.set::<S>(None);
+            // SAFETY: `entry` got it from `into_frame`, and nobody finds it again, because its only name is gone.
+            let table = unsafe { Counted::<S>::from_frame(table) };
+            if wrong!(ATableGoesBeforeTheFlush) {
+                drop(table)
+            } else {
+                let kept = out.add(PageSlot::new(PageRef::Ram(table)));
+                check(kept.is_ok(), "there is room for these tables")
+            }
+            if !wrong!(ATablesEndIsntFlushed) {
+                // For any page that was found through it. That does for all of them (Intel SDM Vol. 3, 5.10.4.1, INVLPG; Arm
+                // DDI 0487, TLBI VAE1IS, "from any level of the translation table walk").
+                out.note(va)
+            }
+        }
+    }
+    /// The entries for the pages of a turn, if their table is there.
+    ///
+    /// One last table has all of them, as a block has as many pages. So whoever wants them goes down there once, and not for each
+    /// page: a fork does this for all that its program has.
+    fn entries_of(&self, turn: VaRange) -> Option<&[AtomicU64]> {
+        let table = self.table_at(turn.start, Above::PAGES)?;
+        let first = index(turn.start.get() / PAGE as u64) % ENTRIES;
+        let behind = entries::<S>(table).get(first..);
+        let entries = behind.and_then(|entries| entries.get(..turn.pages.0));
+        Some(must(entries, "PAGE: a turn goes on in another table"))
+    }
+    /// What a program may do at each page of a turn as things are. `None` for one that has no entry.
+    pub(crate) fn look_at(&self, turn: VaRange) -> impl Iterator<Item = Option<Rights>> {
+        let entries = self.entries_of(turn).unwrap_or_default();
+        entries
+            .iter()
+            .map(|entry| match Pte::<S>::decode(entry.load(Relaxed)) {
+                Entry::Page(_, rights) => Some(rights),
+                Entry::Absent | Entry::Table(_) => None,
+            })
     }
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
@@ -106,25 +188,21 @@ impl<S: Sys> Tables<S> {
             Entry::Absent | Entry::Table(_) => None,
         })
     }
-    /// Absent to present. Never from one page to another.
+    /// Absent to present, for a turn of one page. Never from one page to another.
     ///
     /// Without `spare`, a page that has no table yet stays without an entry, and its first touch makes both. A page
     /// may be there without a table, because a new child has none. So nobody can count on a table but those who have
     /// brought them.
-    pub(crate) fn fill(
-        &mut self,
-        va: UserVa,
-        page: &PageSlot<S>,
-        to: Rights,
-        spare: Option<&mut Spare<S>>,
-    ) {
+    pub(crate) fn fill(&mut self, mut page: Turn<'_, S>, to: Rights, spare: Option<&mut Spare<S>>) {
+        let slot = page.slots.first();
+        let slot = must(slot, "a turn has a page");
         let rights = if wrong!(ShowOpensSharedPages) {
             to
         } else {
-            rights_now(to, page)
+            page.rights_now(to, slot)
         };
-        let page = must(page.frame(), "PAGE: an entry for a page that isn't there");
-        let entry = match self.entry(va, spare) {
+        let frame = must(slot.frame(), "PAGE: an entry for a page that isn't there");
+        let entry = match self.entry(page.range.start, spare) {
             Ok(entry) => entry,
             Err(_) if wrong!(AMappingHasItsTables) => stop("every table was made"),
             Err(_) => return,
@@ -134,7 +212,8 @@ impl<S: Sys> Tables<S> {
             old == Entry::Absent,
             "PAGE: an entry goes from one page to another",
         );
-        entry.store(Pte::<S>::encode(Entry::Page(page, rights)), Release);
+        page.notes(rights);
+        entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
         self.unpublished = true;
     }
     /// Before the lock opens after [`fill`](Tables::fill).
@@ -145,49 +224,59 @@ impl<S: Sys> Tables<S> {
         S::A::publish_entries();
         self.unpublished = false;
     }
-    /// If the page at `va` is present, it gets other rights, or it goes out. `out` flushes if that changes its
-    /// entry. That goes for a right that is only added, too: a CPU may still have the old entry, and refuse what
-    /// is allowed now (Intel SDM Vol. 3, 5.10.4.3; Arm 101811, section 8).
-    pub(crate) fn change(
-        &mut self,
-        va: UserVa,
-        page: &PageSlot<S>,
-        to: Option<Rights>,
-        out: &mut Shootdown<'_, S>,
-    ) {
-        let Ok(entry) = self.entry(va, None) else {
+    /// Each page of the turn that is present gets other rights, or it goes out. `out` flushes if that changes an entry. That goes
+    /// for a right that is only added, too: a CPU may still have the old entry, and refuse what is allowed now (Intel SDM Vol. 3,
+    /// 5.10.4.3; Arm 101811, section 8).
+    pub(crate) fn change(&mut self, mut turn: Turn<'_, S>, to: To, out: &mut Shootdown<'_, S>) {
+        let Some(entries) = self.entries_of(turn.range) else {
             return;
         };
-        let old = Pte::<S>::decode(entry.load(Relaxed));
-        let Entry::Page(frame, had) = old else {
-            return;
-        };
+        let slots = turn.slots;
         check(
-            page.frame() == Some(frame),
-            "PAGE: an entry names another page than the mapping",
+            slots.len() == entries.len(),
+            "PAGE: a turn has as many pages",
         );
-        let to = if wrong!(ProtectOpensSharedPages) {
-            to
-        } else {
-            to.map(|to| rights_now(to, page))
-        };
-        let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
-        if new != old || wrong!(WhatStaysIsFlushed) {
-            entry.store(Pte::<S>::encode(new), Release);
-            if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
-                return;
+        for (n, (page, entry)) in slots.iter().zip(entries).enumerate() {
+            let old = Pte::<S>::decode(entry.load(Relaxed));
+            let Entry::Page(frame, had) = old else {
+                continue;
+            };
+            check(
+                page.frame() == Some(frame),
+                "PAGE: an entry names another page than the mapping",
+            );
+            let to = match to {
+                To::Gone => None,
+                To::ReadOnly => Some(Rights {
+                    write: false,
+                    ..had
+                }),
+                To::With(rights) if wrong!(ProtectOpensSharedPages) => Some(rights),
+                To::With(rights) => Some(turn.rights_now(rights, page)),
+            };
+            let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
+            if new != old || wrong!(WhatStaysIsFlushed) {
+                if let Some(to) = to {
+                    turn.notes(to)
+                }
+                entry.store(Pte::<S>::encode(new), Release);
+                if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
+                    continue;
+                }
+                // Only now, because the last place of the highest block has no user address, and never an entry.
+                out.note(page_of(turn.range, n))
             }
-            out.note(va);
         }
     }
 }
-/// What a program may do with this page now. Only `Tables` writes entries, and it always asks here, whatever rights
-/// a mapping has. So nobody may write where another space would see it (PAGE).
-fn rights_now<S: Sys>(mapping: Rights, page: &PageSlot<S>) -> Rights {
-    Rights {
-        write: mapping.write && !page.is_shared(),
-        ..mapping
-    }
+/// What the entry of a page becomes.
+#[derive(Clone, Copy)]
+pub(crate) enum To {
+    Gone,
+    /// The rights of its mapping, or fewer.
+    With(Rights),
+    /// It may do what it could, but nobody writes through it.
+    ReadOnly,
 }
 impl<S: Sys> Drop for Tables<S> {
     /// No CPU has the space any more. The first table goes with its field.
@@ -244,30 +333,50 @@ impl<S: Sys> Spare<S> {
     }
 }
 
+/// A shootdown has room for so many pages and for the tables of two blocks. So 64 pages and all that goes with them need one
+/// flush, wherever they are.
+const ROOM: usize = AT_ONCE + 6;
 /// What was changed in the page tables, and what a CPU may still remember of it.
 #[must_use = "every CPU has to flush: call `release`"]
 pub struct Shootdown<'s, S: Sys> {
     space: &'s Space<S>,
     range: Option<VaRange>,
-    /// Out of the tables and out of their mapping. A CPU may still use them.
-    pages: [PageSlot<S>; AT_ONCE],
-    /// Bare: a count of pages.
+    /// Out of the tables and out of their mapping. A CPU may still use them. Page tables are among them.
+    pages: [PageSlot<S>; ROOM],
+    /// Bare: a count of frames.
     used: usize,
+    /// All pages of a block, for which the same goes.
+    list: Option<List<S>>,
+    /// Every CPU has flushed since. But this may be the last one that has the list, and then up to 512 pages go. So it's kept
+    /// until nobody waits for that: [`flushed`](Shootdown::flushed).
+    flushed: Option<List<S>>,
 }
 impl<'s, S: Sys> Shootdown<'s, S> {
     pub(crate) fn new(space: &'s Space<S>) -> Shootdown<'s, S> {
         Shootdown {
             space,
             range: None,
-            pages: [const { PageSlot::empty() }; AT_ONCE],
+            pages: [const { PageSlot::empty() }; ROOM],
             used: 0,
+            list: None,
+            flushed: None,
         }
     }
-    /// For so many pages more.
-    ///
-    /// Bare: a count of pages.
-    pub(crate) fn room(&self) -> usize {
-        AT_ONCE - self.used
+    /// Whether there is room for so many page tables, and for the list of a block.
+    pub(crate) fn takes(&self, Missing(n): Missing) -> bool {
+        n <= ROOM - self.used && self.list.is_none()
+    }
+    /// Keeps the list of a block that is gone, with all pages that are still in it, until every CPU has flushed.
+    pub(crate) fn keep(&mut self, list: List<S>) {
+        if list.is_empty() || wrong!(AListGoesBeforeTheFlush) {
+            return;
+        }
+        check(self.list.is_none(), "there is room for this list");
+        self.list = Some(list)
+    }
+    /// The list that no CPU uses any more, for whoever has let go of the locks.
+    pub(crate) fn flushed(&mut self) -> Option<List<S>> {
+        self.flushed.take()
     }
     /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
     pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {
@@ -309,12 +418,15 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(mem::replace(page, PageSlot::empty()))
         }
+        #[expect(clippy::mem_forget, reason = "that's the mistake")]
+        mem::forget(self.list.take())
     }
     fn flush(&mut self) {
         if let Some(range) = self.range.take() {
             S::count(Count::Flush);
             if wrong!(PagesGoBeforeTheFlush) {
-                self.pages = [const { PageSlot::empty() }; AT_ONCE]
+                self.pages = [const { PageSlot::empty() }; ROOM];
+                self.list = None
             }
             if !wrong!(ProtectDoesntFlush) {
                 S::A::flush(self.space.root(), range).wait()
@@ -323,6 +435,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         let used = mem::take(&mut self.used);
         for page in self.pages.iter_mut().take(used) {
             *page = PageSlot::empty()
+        }
+        if let Some(list) = self.list.take() {
+            self.flushed = Some(list)
         }
     }
 }

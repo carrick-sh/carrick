@@ -38,6 +38,16 @@ carrick_wire::mistakes! {
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"] only_waits 0;
     /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
+    /// A stream is closed while a request about it is still on its way, and the host forgets it all the same.
+    ClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
+        says "1 have come, and it says 2"];
+    /// The kernel closes a stream and has forgotten a request about it, and nobody tells it.
+    ACloseMayForgetSome => [
+        "carrick jobs::tests::a_close_says_how_many_came_before_it" says "2 have come, and it says 1",
+        "carrick a_malformed_slot_stops_the_machine" says "closing after more than it says: the machine went on"];
+    /// The host forgets to count a `Recv`. Then it stops a kernel that has counted right.
+    ARecvDoesntCount => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
+        says "after an `Open` and a `Recv`"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
     KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.
@@ -169,6 +179,12 @@ carrick_wire::mistakes! {
     SecondDoesntWait => ["carrick api::tests::the_second_to_give_up_waits_too" says "a thread is left"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"] only_waits 0;
+    /// Each launch maps its image once more. With enough programs, the machine has no room for images any more.
+    AnImageIsMappedTwice => ["carrick api::tests::one_image_is_mapped_once" says "the same image is there twice"];
+    /// Somebody has changed a file that the machine has mapped, and the next program starts from it all the same.
+    ALongerFileIsTheSame => ["carrick api::tests::a_file_that_has_changed_is_an_error" says "it has another length, and is taken"];
+    /// The kernel hears of an image that isn't there yet, and a program looks into it.
+    TheCommandGoesFirst => ["carrick-ladder a_program_reads_its_image" says "where there is nothing"] only_on "x86_64";
     /// Half of a machine's seed is always zero.
     HalfASeed => ["carrick api::tests::every_byte_of_a_seed_is_random" says "of a seed is always 0"];
 }

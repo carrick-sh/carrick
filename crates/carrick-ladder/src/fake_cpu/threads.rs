@@ -232,9 +232,10 @@ pub(super) fn start(
     let machine = Machine::new(&setup);
     let facts = HostFacts {
         counter_hz: const { NonZeroU64::new(FakeCpu::HZ).unwrap() },
+        wall: FakeCpu::WALL,
         max_ram: setup.ram,
-        images_base: Gpa(0),
-        images_len: 0,
+        images_base: machine.images.base(),
+        images_len: machine.images.room(),
         platform: [0; 4],
     };
     let start = Start {

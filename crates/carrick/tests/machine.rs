@@ -65,6 +65,12 @@ fn slot_after(written: u64, request: Request) -> [u8; 128] {
     place.wrote(written);
     bytes.0
 }
+/// What the host reads in a slot with these bytes.
+fn asked_in(bytes: [u8; 128]) -> Option<Request> {
+    let mut bytes = Bytes(bytes);
+    let place = Racy::of(&mut bytes.0);
+    place.view::<Slot>(0).expect("aligned").asked().ok()
+}
 fn send_all(stream: u32, ring: Span) -> Request {
     Request::Send {
         stream: StreamId(stream),
@@ -120,9 +126,49 @@ impl Script {
         let (stream, offer) = (StreamId(stream), Offer(offer));
         self.call(Request::Open { stream, offer }, 0, None)
     }
+    /// It says how many requests about the stream went out before it, or the host stops the machine.
     fn close(self, stream: u32) -> Script {
         let stream = StreamId(stream);
-        self.call(Request::Close { stream }, 0, None)
+        let (after, repeats) = self.asked_about(stream);
+        let close = slot(Request::Close { stream, after });
+        let mut all = self.step(Step::WRITE, 9, &close);
+        if repeats {
+            all = all.step(Step::REPEATED, 9, &[])
+        }
+        all.push(9).ring().wait(1).expect(9, 0, None)
+    }
+    /// How many requests about this stream it has sent, from its `Open` on. And whether a `REPEAT` has sent more: only `peer`
+    /// knows how many those were.
+    fn asked_about(&self, about: StreamId) -> (u32, bool) {
+        let (mut slots, mut asked, mut repeats) = (vec![None; SLOTS], 0, false);
+        for Step { what, n, bytes } in &self.0 {
+            let (request, times) = match *what {
+                Step::WRITE => {
+                    slots[*n as usize] = asked_in(*bytes);
+                    continue;
+                }
+                Step::ALL => {
+                    slots.fill(asked_in(*bytes));
+                    (slots[0], SLOTS as u32)
+                }
+                Step::PUSH => (slots.get(*n as usize).copied().flatten(), 1),
+                Step::REPEAT => (slots[*n as usize], 0),
+                _ => continue,
+            };
+            match request {
+                Some(Request::Open { stream, .. }) if stream == about => {
+                    (asked, repeats) = (1, false)
+                }
+                Some(Request::Send { stream, .. } | Request::Recv { stream, .. })
+                    if stream == about =>
+                {
+                    asked += times;
+                    repeats |= *what == Step::REPEAT
+                }
+                _ => {}
+            }
+        }
+        (asked, repeats)
     }
     fn report(self, job: u32, news: News) -> Script {
         let job = JobId(job);
@@ -135,11 +181,11 @@ impl Script {
         self.report(job, News::Ended(DONE))
     }
     fn end(self) -> LaunchSpec {
+        let payload = self.0.iter().flat_map(bytes_of).copied().collect();
         LaunchSpec {
-            personality: PERSONALITY,
-            payload: self.0.iter().flat_map(bytes_of).copied().collect(),
             stdout: PLENTY,
             stderr: PLENTY,
+            ..LaunchSpec::new(PERSONALITY, payload)
         }
     }
 }
@@ -210,6 +256,7 @@ fn a_malformed_slot_stops_the_machine() {
         let unknown = {
             let mut bytes = slot(Request::Close {
                 stream: StreamId(2),
+                after: 1,
             });
             bytes[0] = 99;
             bytes
@@ -230,6 +277,16 @@ fn a_malformed_slot_stops_the_machine() {
         let report = |job, news| Request::Report {
             job: JobId(job),
             news,
+        };
+        let recv = |stream| Request::Recv {
+            stream: StreamId(stream),
+            ring: span(0, 1),
+            first: 0,
+            room: 1,
+        };
+        let close = |stream, after| Request::Close {
+            stream: StreamId(stream),
+            after,
         };
         let last_byte = Gpa(RAM_END - 1);
         let outside = |at, len| send_all(2, Span { at, len });
@@ -267,8 +324,11 @@ fn a_malformed_slot_stops_the_machine() {
             ("sending more than there is room for", sends_after(5 + 9), "a ring of 8 bytes, or more than fits"),
             ("sending what has gone already", sends_after(4), "has less than nothing in a ring of 8 bytes"),
             ("sending to nowhere", script().ask(5, send_all(2, span(0, 1))), "stream 2, which isn't open"),
-            ("reading from nowhere", script().ask(5, Request::Recv { stream: StreamId(2), into: span(0, 1) }), "stream 2, which isn't open"),
-            ("closing twice", script().open(2, 1).close(2).ask(5, Request::Close { stream: StreamId(2) }), "stream 2, which isn't open"),
+            ("reading from nowhere", script().ask(5, recv(2)), "stream 2, which isn't open"),
+            ("closing twice", script().open(2, 1).close(2).ask(5, close(2, 1)), "stream 2, which isn't open"),
+            ("closing before all has come", script().open(2, 1).ask(5, close(2, 2)), "closes stream 2 after 2 requests, and 1 have come"),
+            ("closing after more than it says", script().open(2, 1).ask(5, close(2, 0)), "closes stream 2 after 0 requests, and 1 have come"),
+            ("closing without a word of a `Recv`", script().open(2, 1).call(recv(2), 0, Some(HostError::Unsupported)).ask(5, close(2, 1)), "closes stream 2 after 1 requests, and 2 have come"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
             ("an end before the start", script().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Launched"),
             ("two ends", good().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Ended"),
@@ -407,7 +467,9 @@ fn an_error_of_a_program_is_only_its_own() {
         // A captured stream has nothing to read. And whoever offers nothing uses up no number.
         let recv = Request::Recv {
             stream: StreamId(2),
-            into: span(0, 1),
+            ring: span(0, 1),
+            first: 0,
+            room: 1,
         };
         let all = script().loaded(2).open(2, 1);
         let all = all.call(recv, 0, Some(HostError::Unsupported)).close(2);
@@ -417,7 +479,7 @@ fn an_error_of_a_program_is_only_its_own() {
         assert_eq!(program.wait().unwrap(), DONE);
 
         // As much as fits, and one byte more.
-        let most = COMMAND_LEN as usize - 40;
+        let most = COMMAND_LEN as usize - size_of::<carrick_wire::Command>();
         let of_length = |len, script: Script| {
             let mut spec = script.end();
             spec.payload.resize(len, 0);
@@ -458,7 +520,9 @@ fn a_kernel_that_never_stops_sending() {
         // The answer comes at once, so the slot may be sent again.
         let recv = slot(Request::Recv {
             stream: StreamId(2),
-            into: span(0, 1),
+            ring: span(0, 1),
+            first: 0,
+            room: 1,
         });
         let all = script().open(2, 1).step(Step::WRITE, 5, &recv);
         let all = all.on(1).step(Step::FLOOD, 5, &[]);

@@ -11,9 +11,10 @@ use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
     hosted::{ROOM, Slow, boot_with, kill, launch_as, linux_files, only_one_is_at, stop},
+    toy::map_pages,
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
-use carrick_mem::{Array, Counted, Mapped, NewMapping, Pool, Pooled, Ref, Space, Sys, as_dyn};
+use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
@@ -59,6 +60,8 @@ static TAKEN: Mutex<Option<Frames>> = Mutex::new(None);
 type Frames = Array<Counted<Fakes>, Fakes>;
 /// All that are free but for so many.
 fn takes_all_but(cx: &mut Cx<'_, Fakes>, left: usize) -> Frames {
+    // Otherwise the page that has just been replaced would be free again afterwards, and that is all a touch needs.
+    drain_here::<Fakes>(&mut cx.at.lend());
     let mut hoard = Frames::new();
     hoard.reserve(&mut cx.at, RAM / PAGE).expect("room");
     while let Ok(frame) = Fakes::memory().frames.take(&mut cx.at) {
@@ -70,21 +73,18 @@ fn takes_all_but(cx: &mut Cx<'_, Fakes>, left: usize) -> Frames {
 }
 fn changes_the_page(cx: &mut Cx<'_, Fakes>, new: bool) {
     let theirs = LENT.lock().unwrap().take().expect("somebody has lent it");
-    let (at, pages) = (UserVa::new(FAR.into()).unwrap(), Pages(1));
+    let page = VaRange {
+        start: UserVa::new(FAR.into()).unwrap(),
+        pages: Pages(1),
+    };
+    let rights = Rights {
+        write: true,
+        execute: false,
+    };
     let done = if new {
-        let page = NewMapping {
-            at: Some(at),
-            pages,
-            rights: Rights {
-                write: true,
-                execute: false,
-            },
-            what: Mapped::Private(None),
-        };
-        theirs.map(&mut cx.at, &cx.me, page).map(drop)
+        map_pages(&theirs, &mut cx.at, &cx.me, page, rights)
     } else {
-        let page = VaRange { start: at, pages };
-        theirs.unmap(&mut cx.at, &cx.me, page)
+        theirs.change(&mut cx.at, &cx.me, |all, at| all.unmap(at, &cx.me, page))
     };
     done.expect("there is memory enough for that")
 }
@@ -108,9 +108,6 @@ impl Personality<Fakes> for Short {
         let thread = as_dyn!(thread, dyn ThreadRole<Fakes>);
         Ok(Roles { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-        self.linux.load(cx, what)
-    }
     fn audit(&self, idle: &mut AllIdle<'_, Fakes>) -> Result<(), Finding> {
         self.linux.audit(idle)
     }
@@ -120,6 +117,9 @@ impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Fakes> for ShortThread {
+    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+        self.0.load(cx, what)
+    }
     fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
         let [n, ..] = cx.regs().call;
         let left = match n as u32 {
@@ -437,8 +437,8 @@ const KILLED: End = End {
     how: How::Killed,
     code: 0,
 };
-/// More than anybody may do in one stretch: 256 steps.
-const SOON: usize = 300;
+/// More than anybody may do in one stretch: 128 steps.
+const SOON: usize = 150;
 /// The `n`-th page of the first program's data.
 const fn page(n: usize) -> u32 {
     DATA + (n * PAGE) as u32

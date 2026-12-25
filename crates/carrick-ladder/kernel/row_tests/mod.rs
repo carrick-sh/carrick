@@ -61,6 +61,7 @@ mod family;
 mod idle_check;
 mod programs;
 mod threads;
+mod times;
 
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 fn record() -> &'static BootRecord {
@@ -162,6 +163,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         programs::row,
         idle_check::row,
         family::row,
+        times::row,
         exec::row,
     ];
     let known = rows.iter().any(|one| one(&mut row, test));
@@ -230,6 +232,7 @@ impl Row<'_, '_, '_> {
             personality,
             payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
+            image: None,
         };
         self.kernel.launch(self.at, what)
     }
@@ -271,8 +274,10 @@ impl Row<'_, '_, '_> {
     /// Each waits on its CPU until the others are there, so no CPU can have run two of them.
     fn each_cpu_runs_one(&mut self) {
         match record().cpus {
+            1 => self.together([Does::Meet]),
             2 => self.together([(); 2].map(|()| Does::Meet)),
             4 => self.together([(); 4].map(|()| Does::Meet)),
+            8 => self.together([(); 8].map(|()| Does::Meet)),
             n => panic!("no row is for {n} CPUs"),
         }
     }
@@ -428,6 +433,8 @@ enum Does {
     SleepsAsLong(u32),
     /// Keeps its CPU until the other one has rung a bell, and sleeps again.
     OutlastsTheBell,
+    /// Measures how long a copy takes.
+    TimesCopies,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -449,6 +456,7 @@ impl Does {
             Does::TellsNobody => [13, 0, 0],
             Does::SleepsAsLong(times) => [14, times, 0],
             Does::OutlastsTheBell => [16, 0, 0],
+            Does::TimesCopies => [17, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -477,6 +485,7 @@ impl Does {
             Some([13, ..]) => Does::TellsNobody,
             Some([14, times, _]) => Does::SleepsAsLong(times),
             Some([16, ..]) => Does::OutlastsTheBell,
+            Some([17, ..]) => Does::TimesCopies,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -583,7 +592,7 @@ fn loiter(steps: i32) {
 }
 
 /// The thread that last did [`Does::Meet`] on each CPU.
-static MET_ON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MET_ON: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
@@ -719,6 +728,76 @@ impl Rows {
         let keeps = Locked::new(Keeps(mark.transpose()?));
         Ok(Role { keeps, rings })
     }
+}
+impl Personality<Machine> for Rows {
+    fn name(&self) -> PersonalityName {
+        ROW
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Machine>,
+    ) -> Result<Roles<Machine>, StartError> {
+        let does = Does::read(&what.payload);
+        let (process, thread) = (self.role(at, does, 4)?, self.role(at, does, 2)?);
+        let process = Ref::new(at, &self.processes, process)?;
+        let thread = Ref::new(at, &self.threads, thread)?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<Machine>),
+            thread: as_dyn!(thread, dyn ThreadRole<Machine>),
+        })
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        let wakes = WAKES.load(Relaxed);
+        if Cpu::now().0 < wakes {
+            LOOKING.store(true, Release);
+            // Long enough for the other CPU to wake.
+            while Cpu::now().0 < wakes + AHEAD.load(Relaxed) {
+                spin_loop()
+            }
+            MET.fetch_add(1, Relaxed);
+            LOOKING.store(false, Release)
+        }
+        if NUDGE_IS_LATE.swap(false, Relaxed) {
+            let others = (0..record().cpus).map(CpuId);
+            others
+                .filter(|cpu| *cpu != Cpu::cpu().id)
+                .for_each(Cpu::wake);
+            let long_enough = Cpu::now().0 + soon();
+            while Cpu::now().0 < long_enough {
+                spin_loop()
+            }
+            NUDGES.fetch_add(1, Relaxed);
+        }
+        idle.each(bells(), |bell, idle| {
+            // SAFETY: no clock ever goes away.
+            let Some(clock) = (unsafe { bell.clock.load(Relaxed).as_ref() }) else {
+                return Ok(());
+            };
+            if SHOWN_TWICE.load(Relaxed) {
+                idle.look(clock, &bell.node)?
+            }
+            idle.look(clock, &bell.node)
+        })
+    }
+}
+/// Nobody asks it anything.
+struct Role {
+    keeps: Locked<Keeps, ObjectL, Machine>,
+    rings: Option<Rings>,
+}
+/// For [`Does::SetsATime`] and [`Does::SetsItsEnd`].
+struct Rings {
+    bell: Ref<Bell>,
+    when: u32,
+    ends: bool,
+}
+struct Keeps(Option<Ref<Mark>>);
+impl Law for Keeps {
+    /// Nothing waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl Role {
     fn pass(&self, cx: &mut Cx<'_, Machine>, who: u32) -> Result<(), StartError> {
         loiter(-AIM.load(Relaxed));
         let before = total(Count::Switch);
@@ -753,25 +832,43 @@ impl Rows {
         round_done();
         turn().with(&mut cx.at, |turn, _| turn.0 = 1 - who)
     }
+    fn mark(&self, at: &mut At<'_, Drain>) -> Option<Ref<Mark>> {
+        self.keeps.with(at, |keeps, _| keeps.0.take())
+    }
 }
-impl Personality<Machine> for Rows {
-    fn name(&self) -> PersonalityName {
-        ROW
+impl Role {
+    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, rings: &Rings) {
+        let Rings { bell, when, ends } = rings;
+        if HAS_SET.swap(true, Relaxed) {
+            assert!(!ends, "a killed program goes on");
+            // It has computed for far longer than that.
+            assert!(
+                RANG.load(Relaxed),
+                "a call's time has long passed, and nobody has heard it: {when}"
+            );
+            return cx.end_process(WELL);
+        }
+        if *ends {
+            let its = cx.process().clone();
+            turn().with(&mut cx.at, |turn, _| turn.2 = Some(its))
+        }
+        let due = match when {
+            0 => 0,
+            1 => Cpu::now().0,
+            _ => Cpu::now().0 + record().counter_hz / 2_000,
+        };
+        ring_at(&mut cx.at, bell, Machine::clock(), Ticks(due));
+        // The alarm isn't set yet. That can wait, so this CPU may still try for a lock. Other things can't.
+        let earlier = Cpu::cpu().pending.load(Relaxed) & CpuHead::EARLIER != 0;
+        if earlier && Machine::try_again(0) {
+            shared().out[1].fetch_add(1, Relaxed);
+        }
     }
-    fn admit(
-        &'static self,
-        at: &mut At<'_, Top>,
-        what: &Launch<Machine>,
-    ) -> Result<Roles<Machine>, StartError> {
-        let does = Does::read(&what.payload);
-        let (process, thread) = (self.role(at, does, 4)?, self.role(at, does, 2)?);
-        let process = Ref::new(at, &self.processes, process)?;
-        let thread = Ref::new(at, &self.threads, thread)?;
-        Ok(Roles {
-            process: as_dyn!(process, dyn ProcessRole<Machine>),
-            thread: as_dyn!(thread, dyn ThreadRole<Machine>),
-        })
-    }
+}
+impl Pooled for Role {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl ThreadRole<Machine> for Role {
     /// A program that has done all it does here says that it never loaded.
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
         match Does::read(&what.payload) {
@@ -792,6 +889,7 @@ impl Personality<Machine> for Rows {
                     takes_a_busy_lock(lock)
                 }
             }
+            Does::TimesCopies => times::times_copies(cx),
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
@@ -856,94 +954,6 @@ impl Personality<Machine> for Rows {
         }
         Err(StartError::BadProgram)
     }
-    fn audit(&self, idle: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
-        let wakes = WAKES.load(Relaxed);
-        if Cpu::now().0 < wakes {
-            LOOKING.store(true, Release);
-            // Long enough for the other CPU to wake.
-            while Cpu::now().0 < wakes + AHEAD.load(Relaxed) {
-                spin_loop()
-            }
-            MET.fetch_add(1, Relaxed);
-            LOOKING.store(false, Release)
-        }
-        if NUDGE_IS_LATE.swap(false, Relaxed) {
-            let others = (0..record().cpus).map(CpuId);
-            others
-                .filter(|cpu| *cpu != Cpu::cpu().id)
-                .for_each(Cpu::wake);
-            let long_enough = Cpu::now().0 + soon();
-            while Cpu::now().0 < long_enough {
-                spin_loop()
-            }
-            NUDGES.fetch_add(1, Relaxed);
-        }
-        idle.each(bells(), |bell, idle| {
-            // SAFETY: no clock ever goes away.
-            let Some(clock) = (unsafe { bell.clock.load(Relaxed).as_ref() }) else {
-                return Ok(());
-            };
-            if SHOWN_TWICE.load(Relaxed) {
-                idle.look(clock, &bell.node)?
-            }
-            idle.look(clock, &bell.node)
-        })
-    }
-}
-/// Nobody asks it anything.
-struct Role {
-    keeps: Locked<Keeps, ObjectL, Machine>,
-    rings: Option<Rings>,
-}
-/// For [`Does::SetsATime`] and [`Does::SetsItsEnd`].
-struct Rings {
-    bell: Ref<Bell>,
-    when: u32,
-    ends: bool,
-}
-struct Keeps(Option<Ref<Mark>>);
-impl Law for Keeps {
-    /// Nothing waits for it.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
-}
-impl Role {
-    fn mark(&self, at: &mut At<'_, Drain>) -> Option<Ref<Mark>> {
-        self.keeps.with(at, |keeps, _| keeps.0.take())
-    }
-}
-impl Role {
-    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, rings: &Rings) {
-        let Rings { bell, when, ends } = rings;
-        if HAS_SET.swap(true, Relaxed) {
-            assert!(!ends, "a killed program goes on");
-            // It has computed for far longer than that.
-            assert!(
-                RANG.load(Relaxed),
-                "a call's time has long passed, and nobody has heard it: {when}"
-            );
-            return cx.end_process(WELL);
-        }
-        if *ends {
-            let its = cx.process().clone();
-            turn().with(&mut cx.at, |turn, _| turn.2 = Some(its))
-        }
-        let due = match when {
-            0 => 0,
-            1 => Cpu::now().0,
-            _ => Cpu::now().0 + record().counter_hz / 2_000,
-        };
-        ring_at(&mut cx.at, bell, Machine::clock(), Ticks(due));
-        // The alarm isn't set yet. That can wait, so this CPU may still try for a lock. Other things can't.
-        let earlier = Cpu::cpu().pending.load(Relaxed) & CpuHead::EARLIER != 0;
-        if earlier && Machine::try_again(0) {
-            shared().out[1].fetch_add(1, Relaxed);
-        }
-    }
-}
-impl Pooled for Role {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
-}
-impl ThreadRole<Machine> for Role {
     /// Only [`Does::Calls`], [`Does::Listen`], [`Does::SetsATime`] and [`Does::SetsItsEnd`] ever make one.
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         if let Some(rings) = &self.rings {

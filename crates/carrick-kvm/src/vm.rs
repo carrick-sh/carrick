@@ -7,9 +7,9 @@ use crate::{
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+    Images, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
 };
-use carrick_wire::{Cursor, MAX_CPUS, x86};
+use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
     CpuId as Leaves, KVM_API_VERSION, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_VCPU_ATTRIBUTES,
     KVM_CAP_VM_TSC_CONTROL, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES,
@@ -17,6 +17,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, VmFd};
 use std::{
+    arch::x86_64::_rdtsc,
     io,
     num::{NonZeroU32, NonZeroU64},
     ptr::{NonNull, null},
@@ -28,6 +29,7 @@ use std::{
             fence,
         },
     },
+    time::SystemTime,
 };
 
 pub struct Kvm {
@@ -134,9 +136,11 @@ impl Backend for Kvm {
         let reach = 1 << model.physical_bits();
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
+        let hz = NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).expect("not zero"));
         let facts = HostFacts {
-            counter_hz: NonZeroU64::from(khz)
-                .saturating_mul(NonZeroU64::new(1000).expect("not zero")),
+            counter_hz: hz,
+            // SAFETY: every x86-64 has it. Each CPU of the guest reads the host's own, because `KvmCpu` sets no offset.
+            wall: wall_at_zero(SystemTime::now(), Ticks(unsafe { _rdtsc() }), hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -167,8 +171,13 @@ impl Backend for Kvm {
             // RAM is in the first.
             let slot = before.saturating_add(1);
             let slot = u32::try_from(slot).map_err(io::Error::other)?;
+            let flags = if wrong!(AnImageIsMemory) {
+                0
+            } else {
+                KVM_MEM_READONLY
+            };
             // SAFETY: `Images` keeps it from now on.
-            unsafe { self.show(slot, KVM_MEM_READONLY, at, image.mapping()) }
+            unsafe { self.show(slot, flags, at, image.mapping()) }
         })
     }
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<KvmCpu, CpuError> {

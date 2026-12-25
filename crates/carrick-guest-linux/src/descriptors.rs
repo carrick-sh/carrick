@@ -2,13 +2,16 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
-use crate::pipe::{PipeId, Reading, Writing};
+use crate::{
+    pipe::{PipeId, Reading, Writing},
+    signal,
+};
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -70,7 +73,12 @@ impl<S: Sys> OpenFile<S> {
     /// How long a read or a write of it may wait. `None` is not at all, for `O_NONBLOCK`.
     pub(crate) fn waits<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {
         let waits = !self.flags(at).nonblocking || wrong!(NonblockingWaits);
-        waits.then(Until::default)
+        waits.then(|| {
+            if wrong!(ASleeperIsDeaf) {
+                return Until::default();
+            }
+            signal::until_a_signal()
+        })
     }
     /// In one hold, so that whoever changes only one of them keeps what another thread sets.
     pub(crate) fn change_flags<H: Level>(
@@ -492,14 +500,14 @@ impl<S: Sys> Files<S> {
     }
 
     /// For close_range(2). Each descriptor is a hold of its own, as on Linux, so what another thread opens meanwhile may
-    /// stay. Only marks them for `execve` if `only_on_exec`.
+    /// stay. Only marks them for `execve` if `only_on_exec`. What is left of the range is for the next stretch.
     pub(crate) fn close_range<H: Level>(
         &self,
         at: &mut At<'_, H>,
         FdRange { first, last }: FdRange,
         CloseRangeFlags { only_on_exec }: CloseRangeFlags,
-    ) {
-        self.walk(at, first, |table, fd| {
+    ) -> Option<FdRange> {
+        let first = self.walk(at, first, |table, fd| {
             if fd > last && !wrong!(RangeHasNoEnd) {
                 return ControlFlow::Break(());
             }
@@ -509,22 +517,36 @@ impl<S: Sys> Files<S> {
                 table.marks(fd, CloseOnExec(true))
             }
             ControlFlow::Continue(())
-        })
+        })?;
+        if wrong!(ALaterStretchHasNoEnd) {
+            return FdRange::new(first.get().into(), u32::MAX.into());
+        }
+        Some(FdRange { first, last })
     }
-    /// For each number that isn't free, from `first` up, in a hold of its own.
+    /// So many descriptors are closed in one stretch, in less than 50 µs. A process may have 524,288 of them, and all in one
+    /// stretch took more than 130 ms.
+    const IN_ONE_STRETCH: usize = 128;
+    /// For each number that isn't free, from `first` up, in a hold of its own. After one stretch it says where the next one
+    /// begins, and until then its caller has to [`breathe`](carrick_kernel::Cx::breathe).
     fn walk<H: Level>(
         &self,
         at: &mut At<'_, H>,
         first: Fd,
         mut each: impl FnMut(&mut Table<S>, Fd) -> ControlFlow<()>,
-    ) {
-        let mut from = Some(first);
-        while let Some(start) = from {
+    ) -> Option<Fd> {
+        let mut from = first;
+        let mut done = 0;
+        while done < Self::IN_ONE_STRETCH || wrong!(ClosingIsOneStretch) {
             from = self.table.with(at, |table, _| {
-                let (&fd, _) = table.all.starting_at(&start)?;
+                let (&fd, _) = table.all.starting_at(&from)?;
                 each(table, fd).is_continue().then(|| fd.after())?
-            })
+            })?;
+            done = done.saturating_add(1)
         }
+        if wrong!(ALaterStretchSkipsOne) {
+            return from.after();
+        }
+        Some(from)
     }
 
     /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. A number
@@ -540,12 +562,13 @@ impl<S: Sys> Files<S> {
             }
         }
     }
-    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory. The
-    /// process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
+    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up. It needs
+    /// no memory. The process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
+    /// Says where the next stretch begins.
     ///
     /// So no fork is half way through the table either. If one ever is, it hears of these as of any other close.
-    pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
-        self.walk(at, Fd::STDIN, |table, fd| {
+    pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>, first: Fd) -> Option<Fd> {
+        self.walk(at, first, |table, fd| {
             let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
             if closes && !wrong!(ExecClosesNothing)
                 || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
@@ -559,12 +582,24 @@ impl<S: Sys> Files<S> {
             ControlFlow::Continue(())
         })
     }
-    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
-    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
-        let all = self
+    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
+    /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
+    /// several ends with the last of them, so here its lowest one counts. On Linux its highest one does.
+    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S> {
+        let table = self
             .table
             .with(at, |table, _| mem::replace(table, Table::new()));
-        drop(all)
+        Closing(table.all.apart())
+    }
+}
+/// What a process had open at its end. What is left goes with this.
+pub(crate) struct Closing<S: Sys>(Apart<Fd, Entry<S>, S, Row<Fd>>);
+impl<S: Sys> Closing<S> {
+    /// Closes one stretch of them. If there may be more, the caller has to [pause](carrick_kernel::LastOut::pauses) before the
+    /// next one.
+    pub(crate) fn goes_on(&mut self) -> bool {
+        let most = Files::<S>::IN_ONE_STRETCH;
+        self.0.by_ref().take(most).map(drop).count() == most
     }
 }
 /// Why nothing has changed.

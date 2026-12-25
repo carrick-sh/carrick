@@ -72,8 +72,15 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Of slice 2, three that need no feature. `tests/forms.rs` has all of that slice, with every feature.
-const SLICE_2: [&str; 3] = ["null", "descriptors", "manyfiles"];
+/// Of slice 2, those that need no feature. `tests/forms.rs` has all of that slice, with every feature.
+const SLICE_2: [&str; 6] = [
+    "null",
+    "descriptors",
+    "manyfiles",
+    "maps",
+    "mappings",
+    "orders",
+];
 
 #[test]
 fn every_listed_program_ran() {
@@ -113,7 +120,7 @@ fn all_run(features: Features) {
             eprintln!("{}: {counts:?}", spec.name);
             leaves_only_for_that(&counts, 2);
             if SLICE_2.contains(&spec.name) {
-                assert_eq!(count(&counts, Count::UnknownCall), 0, "{}", spec.name)
+                assert_eq!(gaps(&counts), 0, "{}", spec.name)
             }
             ran += 1;
         }
@@ -133,7 +140,7 @@ fn whatever_isnt_timed_yet_lacks_something() {
             let running = machine.run(launch(programs::named(name), &["1"]));
             let output = running.expect("a launch").wait_with_output();
             output.expect("it runs");
-            let lacks = count(&stop(machine), Count::UnknownCall);
+            let lacks = gaps(&stop(machine));
             assert!(
                 lacks > 0,
                 "{name} lacks nothing, so it's no longer true that {why}. Move it from `NOT_TIMED_YET` to `TIMED`"
@@ -186,6 +193,10 @@ fn leaves_only_for_that(counts: &Counts, cpus: u64) {
 }
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
+}
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(counts: &Counts) -> u64 {
+    count(counts, Count::UnknownCall) + count(counts, Count::HandlerMissed)
 }
 /// What is still out in the end.
 fn left(counts: &Counts) -> Out {
@@ -530,6 +541,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
+        // All pages of a stretch, on arm64 also if its address is marked.
+        Call::Munmap | Call::Mprotect => {
+            let from = args[0] & !(0xff << 56);
+            let to = from.saturating_add(args[1]);
+            [IMAGE, STACK]
+                .iter()
+                .any(|needed| from < needed.end && needed.start < to)
+        }
+        // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
+        Call::Brk | Call::Mmap => false,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -541,24 +562,43 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
+        // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
+        Call::Kill | Call::Tkill | Call::Tgkill => false,
+        // The mask and the actions are its own, and it never asks for them.
+        Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
+        Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // Nobody has written these.
         Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
-        | Call::Kill
-        | Call::Tkill
-        | Call::RtSigaction
-        | Call::RtSigprocmask
-        | Call::Sigaltstack
         | Call::ArchPrctl
+        | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl
+        | Call::Mremap
+        | Call::Madvise
+        | Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo
         | Call::Unknown(_) => false,
     }
 }
@@ -567,16 +607,17 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 6] = [
+    const KINDS: [&[Call]; 7] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
         &[Call::Fcntl],
         &[Call::Fstat, Call::Poll, Call::Ppoll],
         &[Call::Clone, Call::Fork, Call::Wait4],
+        &[Call::Munmap, Call::Mprotect],
     ];
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 6]);
+        let (mut left_out, mut others) = (0, [0; 7]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;

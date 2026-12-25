@@ -187,14 +187,6 @@ impl Personality<Machine> for Exec {
             thread: as_dyn!(thread, dyn ThreadRole<Machine>),
         })
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        if Execs::read(&what.payload).0 == Execs::KeepsItsCpu {
-            STEP.store(1, Release);
-            spin_until(|| STEP.load(Acquire) == 2);
-            return Err(StartError::BadProgram);
-        }
-        load_code(cx, toy!("toy_keeps"))
-    }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         Ok(())
     }
@@ -288,6 +280,11 @@ impl ExecThread {
         self.exec(cx, |_, _| {}).expect("nobody kills it");
         round_done();
         if n + 1 == 100 {
+            // The other CPU may still be at clearing away the program that every row begins with there, or the first
+            // thread at launching us. Whatever they give back later would be in our first count, and in no other. Once
+            // that CPU is idle, both are over.
+            let other = 1 - Cpu::cpu().id.0;
+            spin_until(|| last_event(other) == Event::Idle as u32);
             EARLIER
                 .iter()
                 .zip(out(cx))
@@ -326,6 +323,14 @@ impl Pooled for ExecThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for ExecThread {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+        if self.does == Execs::KeepsItsCpu {
+            STEP.store(1, Release);
+            spin_until(|| STEP.load(Acquire) == 2);
+            return Err(StartError::BadProgram);
+        }
+        load_code(cx, toy!("toy_keeps"))
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         match cx.regs().call() {
             [PASS, ..] => {}

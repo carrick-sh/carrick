@@ -25,6 +25,7 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::family",
             "carrick_guest_linux::linux",
             "carrick_guest_linux::load",
+            "carrick_guest_linux::memory",
             "carrick_guest_linux::process",
             "carrick_guest_linux::regs",
             "carrick_guest_linux::signal",
@@ -47,6 +48,7 @@ pub const LANES: &[Lane] = &[
     Lane {
         name: "files",
         owns: &[
+            "carrick_files",
             "carrick_linux",
             "carrick_oci",
             "carrick_guest_linux::descriptors",

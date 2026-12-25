@@ -11,6 +11,7 @@ fn the_host_finds_each_count() {
     const ORDER: [Count; Count::ALL] = [
         Count::Call,
         Count::UnknownCall,
+        Count::HandlerMissed,
         Count::Fault,
         Count::Switch,
         Count::Wake,
@@ -27,6 +28,7 @@ fn the_host_finds_each_count() {
         Count::StackBack,
         Count::Copy,
         Count::FrameUnused,
+        Count::ListCopied,
     ];
     let mut raw = Box::new(Raw([0; size_of::<TraceRing>()]));
     let bytes = Racy::of(&mut raw.0);

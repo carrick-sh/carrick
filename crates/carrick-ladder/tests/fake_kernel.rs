@@ -19,7 +19,7 @@ use carrick_wire::{
 use std::{
     hint::spin_loop,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
@@ -35,6 +35,8 @@ const NAME: PersonalityName = PersonalityName::of(b"hosted");
 struct Test {
     /// On the machine's first thread.
     first: fn(&mut Row<'_, '_, '_>),
+    /// On a program's own thread, before anything else.
+    begins: fn(&mut Cx<'_, Machine>),
     /// On a program's own thread, until it says why it never became a program. The payload is its number.
     program: fn(&mut Cx<'_, Machine>, u8) -> Result<(), StartError>,
     /// What a program's calls do.
@@ -45,6 +47,7 @@ struct Test {
 /// What most tests have in common.
 const PLAIN: Test = Test {
     first: |_| {},
+    begins: |_| {},
     program: |_, _| Err(StartError::BadProgram),
     call: |_| unreachable!("no program ever loads"),
     audit: || {},
@@ -70,6 +73,7 @@ impl Row<'_, '_, '_> {
                 .and_then(|payload| payload.share(self.at))
                 .expect("room"),
             stdio: [None, None, None],
+            image: None,
         };
         self.kernel.launch(self.at, what).expect("a program")
     }
@@ -169,9 +173,6 @@ impl Personality<Machine> for Hosted {
             thread: as_dyn!(thread, dyn ThreadRole<Machine>),
         })
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        (test().program)(cx, what.payload[0])
-    }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         (test().audit)();
         Ok(())
@@ -182,6 +183,12 @@ impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
+    fn begins(&self, cx: &mut Cx<'_, Machine>) {
+        (test().begins)(cx)
+    }
+    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
+        (test().program)(cx, what.payload[0])
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         (test().call)(cx)
     }
@@ -540,6 +547,42 @@ fn a_kill_meets_a_programs_own_end() {
         ..PLAIN
     };
     runs("a_kill_meets_a_programs_own_end", it)
+}
+
+/// A program waits while it loads, as for a file that the host still has to bring. Somebody else finds it through what its role has
+/// heard, and ends it.
+#[test]
+fn a_program_that_loads_can_be_found() {
+    static KNOWN: Mutex<Option<Ref<Process<Machine>>>> = Mutex::new(None);
+    let it = Test {
+        first: |row| {
+            let process = row.launch(0);
+            let got = token().wait(row.at, row.me, 1, Until::default());
+            got.expect("nobody kills it");
+            let known = KNOWN.lock().expect("no panic").take();
+            let known = known.expect("nobody knows of a program that loads");
+            known.end(row.at, Kill::Asked);
+            let killed = End {
+                how: How::Killed,
+                code: 0,
+            };
+            assert_eq!(row.end_of(&process), killed)
+        },
+        begins: |cx| {
+            let me = cx.process().clone();
+            *KNOWN.lock().expect("no panic") = Some(me)
+        },
+        program: |cx, _| {
+            let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
+            got.expect("nobody has killed it yet");
+            let never = Gate::<Never, ObjectL, Machine>::new(Never);
+            let ended = never.wait(&mut cx.at, &cx.me, (), Until::default());
+            assert!(matches!(ended, Err(Ended::Killed(_))), "it goes on");
+            Err(StartError::BadProgram)
+        },
+        ..PLAIN
+    };
+    runs("a_program_that_loads_can_be_found", it)
 }
 
 /// A program has been on a CPU, which now runs a thread of the kernel's own. That one has no program, so the CPU still has the

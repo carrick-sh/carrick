@@ -4,6 +4,10 @@ crate::mistakes! {
     SpareWordPasses => ["carrick-wire every_malformed_slot_is_refused" says "a spare word passes"];
     /// A request may name more than the host does in one go.
     AnyLengthPasses => ["carrick-wire every_malformed_slot_is_refused" says "in piece 12 passes"];
+    /// The kernel asks for more than its ring holds. The host would write past the ring.
+    MoreRoomThanTheRing => ["carrick-wire every_malformed_slot_is_refused" says "0x6 in piece 4 passes"];
+    /// The kernel asks for no bytes at all, and the host has nothing that it could answer with.
+    NoRoomIsAsked => ["carrick-wire every_malformed_slot_is_refused" says "0x0 in piece 4 passes"];
     /// The other side claims to have sent more than there are slots, and is believed.
     TailTooFarPasses => ["carrick-wire a_ring_that_makes_no_sense_is_refused" says "waiting after"];
     /// The other side sends a slot that isn't there.
@@ -77,6 +81,10 @@ crate::mistakes! {
         "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
     /// The kernel claims to have written more than its ring holds, or less than the host has taken.
     MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
+
+    // What an arm64 CPU says of itself.
+    /// A CPU without floating point says so with all ones, and that is more than enough.
+    AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];
 
     // A packed image.
     /// A number that is too large leads behind the end of its table.

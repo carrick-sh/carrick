@@ -128,12 +128,29 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")
         .arg(all)
+        // `build.rs` of `carrick-linux` switches off a wrapper of somebody else's in this way. It says why Cargo counts even
+        // that. So both make the same file, byte for byte.
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
         .output()
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
     let file = all.join(target).join(profile).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
+}
+
+/// A file of so many bytes, all of them zero, opened twice, and nobody can write to it. It has no name any more, so nothing
+/// of it is left after the test.
+pub fn zeros(len: u64) -> [File; 2] {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let nth = MADE.fetch_add(1, Relaxed);
+    let name = format!("carrick-zeros-{}-{nth}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let new = File::create_new(&path).and_then(|file| file.set_len(len));
+    new.expect("a file with a hole");
+    let both = [(); 2].map(|()| File::open(&path).expect("the file"));
+    std::fs::remove_file(path).expect("its name");
+    both
 }
 
 /// Runs one test at a time, because a Mac's process has one machine at a time. If the test never ends, this
@@ -848,7 +865,7 @@ mod tests {
     use carrick_elf::*;
     use carrick_machine::{
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
-        Sealed, Seat, Seated,
+        Sealed, Seat, Seated, WallTime,
     };
     use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
@@ -921,6 +938,7 @@ mod tests {
             ram.listen(move |at, len| news.heard.lock().unwrap().push((at, len)));
             let facts = HostFacts {
                 counter_hz: NonZeroU64::new(1).unwrap(),
+                wall: WallTime(0),
                 max_ram: cfg.ram,
                 images_base: Gpa(0),
                 images_len: 0,

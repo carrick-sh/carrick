@@ -19,6 +19,7 @@ use core::{
     hint::spin_loop,
     mem::MaybeUninit,
     ops::Range,
+    ptr::from_ref,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -49,10 +50,13 @@ struct Then {
 }
 struct OneCpu {
     list: DrainList,
-    /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here.
-    then: UnsafeCell<Option<Then>>,
+    /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here, and there may be one inside
+    /// another.
+    then: UnsafeCell<[Option<Then>; 2]>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
+    /// How many of the spinlocks on the machine's memory it holds.
+    has_memory: AtomicU32,
     /// Entries of maps that this CPU has looked at.
     steps: AtomicU64,
     /// The most of them in one hold of a spinlock.
@@ -74,8 +78,9 @@ static ALL: All = All {
     cpus: [const {
         OneCpu {
             list: DrainList::new(),
-            then: UnsafeCell::new(None),
+            then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
+            has_memory: AtomicU32::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
             steps: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
@@ -89,15 +94,20 @@ impl OneEach {
     /// CPU 0 makes the memory. The others wait until it's there.
     ///
     /// # Safety
-    /// Every CPU calls it once, before anything else, and holds nothing. `free` is as [`Memory::new`]
-    /// wants it.
-    pub unsafe fn enter<'x>(cpu: CpuId, free: Range<Gpa>, drain: Errands) -> At<'x, Top> {
+    /// Every CPU calls it once, before anything else, and holds nothing. `free` and `images` are as [`Memory::new`]
+    /// wants them.
+    pub unsafe fn enter<'x>(
+        cpu: CpuId,
+        free: Range<Gpa>,
+        images: Range<Gpa>,
+        drain: Errands,
+    ) -> At<'x, Top> {
         // SAFETY: the clock is this CPU's, and CPU 0 is alone until `ready`.
         unsafe {
             (*here().clock.get()).write(Timers::new(Clock::new(Cpu::now())));
             if cpu == CpuId(0) {
                 *ALL.drain.get() = drain;
-                (*ALL.memory.get()).write(Memory::new(free));
+                (*ALL.memory.get()).write(Memory::new(free, images));
                 ALL.ready.store(true, Release);
             }
             while !ALL.ready.load(Acquire) {
@@ -106,7 +116,8 @@ impl OneEach {
             At::enter()
         }
     }
-    /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`.
+    /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`. `body` may do the same for
+    /// another place.
     pub fn during<R>(place: Place, mut then: impl FnMut(), body: impl FnOnce() -> R) -> R {
         let first = || {
             then();
@@ -126,12 +137,12 @@ impl OneEach {
             // SAFETY: the caller's.
             unsafe { (*what.cast::<F>())() }
         }
-        /// Also when `body` panics.
-        struct Over;
+        /// Also when `body` panics. It has the number of its own.
+        struct Over(usize);
         impl Drop for Over {
             fn drop(&mut self) {
                 // SAFETY: only this CPU, and it's not in the middle of `here_is`.
-                unsafe { *here().then.get() = None }
+                unsafe { (&mut *here().then.get())[self.0] = None }
             }
         }
         let then = Then {
@@ -139,24 +150,39 @@ impl OneEach {
             what: (&raw mut then).cast(),
             call: call::<F>,
         };
-        // SAFETY: only this CPU.
-        let before = unsafe { (*here().then.get()).replace(then) };
-        assert!(before.is_none(), "one inside another");
-        let _over = Over;
+        let mine = {
+            // SAFETY: only this CPU, and the reference ends here.
+            let all = unsafe { &mut *here().then.get() };
+            let mine = all.iter().position(Option::is_none);
+            let mine = mine.expect("no more than one inside another");
+            all[mine] = Some(then);
+            mine
+        };
+        let _over = Over(mine);
         body()
     }
     /// This CPU has come to `place`.
     fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
-        let then = unsafe { (*here().then.get()).take_if(|then| then.place == place) };
-        if let Some(then) = then {
+        let all = here().then.get();
+        // SAFETY: only this CPU. And it's out of there before anything else runs.
+        let then = unsafe {
+            let mut all = (*all).iter_mut().enumerate();
+            all.find_map(|(n, then)| Some((n, then.take_if(|then| then.place == place)?)))
+        };
+        if let Some((mine, then)) = then {
             // SAFETY: `during_if` takes it away before the closure goes, and nobody else calls it.
             let done = unsafe { (then.call)(then.what) };
             if !done {
-                // SAFETY: as above, and the closure is over.
-                unsafe { *here().then.get() = Some(then) }
+                // SAFETY: as above, and the closure is over. Its place is free: whatever began in there has ended too.
+                unsafe { (&mut *all)[mine] = Some(then) }
             }
         }
+    }
+    /// Whether this CPU holds one of the locks on the machine's memory. Then it may not wait for another CPU, because that one may
+    /// want some too.
+    pub fn has_the_memory() -> bool {
+        here().has_memory.load(Relaxed) > 0
     }
     /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
     /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.
@@ -292,6 +318,9 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        let memory = ALL.memory.get().cast::<OwnLock>().cast_const();
+        let end = ALL.memory.get().wrapping_add(1).cast::<OwnLock>();
+        let of_memory = u32::from((memory..end.cast_const()).contains(&from_ref(self)));
         let steps = || here().steps.load(Relaxed);
         // SAFETY: the caller's.
         let done = unsafe {
@@ -299,7 +328,9 @@ impl RawLock for OwnLock {
                 |_| spin_loop(),
                 || {
                     let before = steps();
+                    here().has_memory.fetch_add(of_memory, Relaxed);
                     let done = f();
+                    here().has_memory.fetch_sub(of_memory, Relaxed);
                     here().longest_hold.fetch_max(steps() - before, Relaxed);
                     done
                 },
