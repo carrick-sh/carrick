@@ -115,7 +115,7 @@ fn letter(answer: &Result<OpenFile<Fake>, Early>) -> char {
     }
 }
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn open_says_what_linux_said() {
     let tree = [
         ("file", Is::File),

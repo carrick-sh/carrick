@@ -142,7 +142,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 
 **Everything is written once for both CPUs,** but for call numbers, `struct stat`, a few flags of `open` such as `O_DIRECTORY` and `O_NOFOLLOW` (`call.rs:251`), and `publish_code`.
 
-**The soft CPUs** need `Backend::map_image`. The one for arm64 has it once #4772 has landed, and looks into the images with `Images::bytes` *(code: `carrick-soft-arm64/src/machine.rs:91` after slice 2)*. No program has run from an image there yet, so `first_file` is its first test too. For x86-64 I found no soft backend in the library, only in the ladder. Its images come with #4601, which makes it one. The fake CPU maps the file as a real machine does (3.1), so tests with an image don't run under Miri.
+**The soft CPUs** need `Backend::map_image`. The one for arm64 has it once #4772 has landed, and looks into the images with `Images::bytes` *(code: `carrick-soft-arm64/src/machine.rs:91` after slice 2)*. No program has run from an image there yet, so `first_file` is its first test too. For x86-64 I found no soft backend in the library, only in the ladder. Its images come with #4601, which makes it one. The fake CPU maps the file as a real machine does (3.1). Miri can't map one, so there the image is a copy in memory (`in_miri` in `carrick-machine/src/ram.rs`), and `files.rs` and `images.rs` run on it with fewer rounds.
 
 **Every write of the host into the guest's memory** goes through `GuestRam::write`, or ends with `GuestRam::wrote` before anybody hears of it (#4769). Otherwise a soft CPU may run what was there before. In this slice that concerns only 3.10. An image is mapped before the kernel knows its place, and never changes.
 

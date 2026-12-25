@@ -32,7 +32,6 @@ struct Cx<'a, 'b, 'c> {
     at: &'a mut At<'b, Top>,
     me: &'a Current<'c, Fake>,
 }
-/// Miri can't map a file, so it runs none of these.
 fn in_the_kernel(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>) + Sync) {
     alone(name, || {
         let setup = Setup {
@@ -144,6 +143,10 @@ impl Whole {
         let head: PackedHead = Cursor::new(&all).take().expect("a head");
         let tables = head.tables(len).expect("a good head");
         assert_eq!(len, BLOCK, "a small one");
+        // Whole pages first, because Miri needs too long for two million single bytes.
+        let is_empty = |page: &&[u8]| **page == [0; PAGE];
+        let empty = all.rchunks(PAGE).take_while(is_empty).count();
+        all.truncate(all.len() - empty * PAGE);
         let last = all.iter().rposition(|byte| *byte != 0);
         all.truncate(last.expect("a head") + 1);
         Whole { all, tables }
@@ -224,10 +227,10 @@ fn damaged(image: Vec<u8>) -> Node {
 
 /// Folders of any size, and beside each name also those that differ from it by a letter.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn every_name_is_found_and_no_other() {
+    const MANY: u32 = if cfg!(miri) { 20 } else { 3000 };
     in_the_kernel("every_name_is_found_and_no_other", |cx| {
-        let sizes = [0, 1, 2, 3, 3000];
+        let sizes = [0, 1, 2, 3, MANY];
         let names = |n: u32| (0..n).map(|i| format!("{:x}", i * 7919 % 100_003));
         let image = packed(|packer| {
             for n in sizes {
@@ -263,7 +266,6 @@ fn every_name_is_found_and_no_other() {
 }
 /// All names lie in one table, and those of the next folder come right behind a folder's own.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_lookup_never_leaves_its_folder() {
     in_the_kernel("a_lookup_never_leaves_its_folder", |cx| {
         let folders = [("a", "12"), ("b", "3"), ("c", ""), ("d", "4"), ("e", "56")];
@@ -334,7 +336,10 @@ fn everything(cx: &mut Cx<'_, '_, '_>, root: &Node) -> Vec<String> {
 /// Each number of a small image is another one, and all that can be asked gets an answer: of this image, or that it's
 /// damaged.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(
+    miri,
+    ignore = "it asks more than a thousand images, and Miri takes seconds for each"
+)]
 fn each_word_changed() {
     const WORD: usize = 4;
     in_the_kernel("each_word_changed", |cx| {
@@ -420,7 +425,6 @@ fn each_word_changed() {
 
 /// Damage that takes two numbers, so whoever changes one at a time never meets it.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn two_wrong_numbers_are_damage() {
     in_the_kernel("two_wrong_numbers_are_damage", |cx| {
         let image = packed(one_of_each);
@@ -490,9 +494,8 @@ fn two_wrong_numbers_are_damage() {
 /// Up to four numbers of a small image are other ones, picked at random but the same in every run. Each question still gets
 /// an answer, and no way through the tree goes on for ever.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn any_numbers_get_an_answer() {
-    const IMAGES: u64 = 3000;
+    const IMAGES: u64 = if cfg!(miri) { 6 } else { 3000 };
     in_the_kernel("any_numbers_get_an_answer", |cx| {
         let whole = Whole::of(&packed(one_of_each));
         let head: PackedHead = whole.record(Some(Piece::HEAD)).1;
@@ -541,15 +544,19 @@ fn any_numbers_get_an_answer() {
                 }
             }
         }
+        // Miri's few say nothing about how many there should be.
         let some = IMAGES / 20;
-        assert!(refused > some, "only {refused} were refused");
-        assert!(answers > some, "only {answers} showed their damage later");
+        let is_enough = |many: u64| cfg!(miri) || many > some;
+        assert!(is_enough(refused), "only {refused} were refused");
+        assert!(
+            is_enough(answers),
+            "only {answers} showed their damage later"
+        );
     })
 }
 
 /// A name leads to a folder that is somewhere else, or a folder says that it is.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_folder_says_the_way_to_it() {
     in_the_kernel("a_folder_says_the_way_to_it", |cx| {
         let image = packed(one_of_each);
@@ -587,7 +594,6 @@ fn a_folder_says_the_way_to_it() {
 }
 /// Up to the root, and no further.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn the_roots_parent_is_the_root() {
     in_the_kernel("the_roots_parent_is_the_root", |cx| {
         let root = root_of(&packed(one_of_each));
@@ -609,7 +615,6 @@ fn the_roots_parent_is_the_root() {
 
 /// In parts of any size, and from each place.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn list_goes_on_where_it_was() {
     in_the_kernel("list_goes_on_where_it_was", |cx| {
         let names: Vec<_> = (0..50).map(|i| format!("{i:02}")).collect();
@@ -639,7 +644,6 @@ fn list_goes_on_where_it_was() {
     })
 }
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn names_out_of_order_are_noticed() {
     in_the_kernel("names_out_of_order_are_noticed", |cx| {
         let names = ["1", "2", "3"].map(String::from);
@@ -680,14 +684,21 @@ fn range(at: u64, len: usize) -> UserRange {
 }
 /// From each place and with each length, also into two pieces, and into memory that ends too early.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_read_ends_with_the_file() {
     const START: u64 = 1 << 21;
-    const ROOM: usize = 4 * PAGE;
-    const LONG: usize = 10_000;
+    const PAGES: usize = 4;
+    const END: u64 = START + (PAGES * PAGE) as u64;
+    /// A page. Miri needs too long for so many bytes, so there it's the last few of one, and what is longer still goes on in the
+    /// next page.
+    const PART: usize = if cfg!(miri) { 40 } else { PAGE };
+    const TO: u64 = START + (PAGE - PART) as u64;
+    const ROOM: usize = 4 * PART;
+    const LONG: usize = if cfg!(miri) { 110 } else { 10_000 };
+    /// Miri takes only each seventh read. So it still meets each place and each length.
+    const EACH: usize = if cfg!(miri) { 7 } else { 1 };
     in_the_kernel("a_read_ends_with_the_file", |cx| {
         let text: Vec<u8> = (0..LONG).map(|n| (n % 251) as u8 + 1).collect();
-        let sizes = [0, 1, PAGE, LONG];
+        let sizes = [0, 1, PART, LONG];
         let root = root_of(&packed(|packer| {
             for size in sizes {
                 let path = at(&format!("/{size}"));
@@ -697,28 +708,33 @@ fn a_read_ends_with_the_file() {
         let space = Space::<Fake>::new(cx.at).expect("room");
         let pages = VaRange {
             start: UserVa::new(START).expect("an address of a program"),
-            pages: Pages(ROOM / PAGE),
+            pages: Pages(PAGES),
         };
         map_pages(&space, cx.at, cx.me, pages, WRITE).expect("room");
+        let mut reads = 0;
         for size in sizes {
             let file = cx.go(&root, &size.to_string());
             assert_eq!(cx.attr(&file).expect("its size").size, size as u64);
-            let places = [0, 1, PAGE - 1, PAGE, size.saturating_sub(1), size, size + 1];
+            let places = [0, 1, PART - 1, PART, size.saturating_sub(1), size, size + 1];
             let places = places.into_iter().map(|place| place as u64);
             for from in places.chain([i64::MAX as u64, u64::MAX]) {
                 let rest = text[..size].get(from as usize..).unwrap_or_default();
-                for len in [0, 1, PAGE, size, size + 10, ROOM] {
+                for len in [0, 1, PART, size, size + 10, ROOM] {
+                    reads += 1;
+                    if reads % EACH != 0 {
+                        continue;
+                    }
                     let should = &rest[..len.min(rest.len())];
                     let looked = cx.look_at(&file, from, len).expect("it isn't damaged");
                     assert_eq!(looked, should, "{len} bytes of {size}, from {from} on");
 
                     let mut empty = vec![0; ROOM];
-                    let mut all = Transfer::new(&space, range(START, ROOM));
+                    let mut all = Transfer::new(&space, range(TO, ROOM));
                     let wiped = all.put(cx.at, cx.me, &Racy::of(&mut empty));
                     wiped.expect("it may be written");
                     // A piece of its own for the first byte.
                     let first = len.min(1);
-                    let pieces = [range(START, first), range(START + 1, len - first)];
+                    let pieces = [range(TO, first), range(TO + 1, len - first)];
                     let mut to = Transfer::of_pieces(&space, pieces.into_iter(), len);
                     let got = file.read(cx.at, cx.me, from, &mut to, Until::default());
                     let got = got.expect("there is room");
@@ -728,24 +744,24 @@ fn a_read_ends_with_the_file() {
                         "how many bytes it got, of {size} from {from} on"
                     );
                     let mut there = vec![0; ROOM];
-                    let mut all = Transfer::new(&space, range(START, ROOM));
+                    let mut all = Transfer::new(&space, range(TO, ROOM));
                     let read = all.get(cx.at, cx.me, &Racy::of(&mut there));
                     read.expect("it may be read");
                     let (its, others) = there.split_at(got);
                     assert_eq!(its, should, "{len} bytes of {size}, from {from} on");
-                    assert!(others.iter().all(|byte| *byte == 0), "it wrote behind them");
+                    assert!(others == &[0; ROOM][got..], "it wrote behind them");
                 }
             }
         }
         // The last page ends where the program's memory does.
         let (long, room) = (cx.go(&root, &LONG.to_string()), 100);
-        let mut to = Transfer::new(&space, range(START + (ROOM - room) as u64, 200));
+        let mut to = Transfer::new(&space, range(END - room as u64, 200));
         let end = long.read(cx.at, cx.me, 5, &mut to, Until::default());
         let fault =
             matches!(end, Err(ReadEnd::Memory(AccessError::Fault { done })) if done == room);
         assert!(fault, "it stops at the hole: {end:?}");
         // At the end of the file, nobody asks whether there is memory.
-        let mut to = Transfer::new(&space, range(START + ROOM as u64, 200));
+        let mut to = Transfer::new(&space, range(END, 200));
         let end = long.read(cx.at, cx.me, LONG as u64, &mut to, Until::default());
         assert!(matches!(end, Ok(0)), "at the end: {end:?}");
     })
@@ -753,7 +769,6 @@ fn a_read_ends_with_the_file() {
 
 /// Each question to each kind.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn another_kind_is_an_answer() {
     in_the_kernel("another_kind_is_an_answer", |cx| {
         let root = root_of(&packed(one_of_each));
@@ -789,7 +804,6 @@ fn another_kind_is_an_answer() {
 }
 /// A path ends at a zero, so no link can have one, and whoever goes on behind it goes somewhere else.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_zero_in_a_link_is_damage() {
     in_the_kernel("a_zero_in_a_link_is_damage", |cx| {
         let image = packed(one_of_each);
@@ -810,7 +824,6 @@ fn a_zero_in_a_link_is_damage() {
 }
 /// Programs compare the numbers of two files' trees to see whether they are one file.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_tree_has_its_images_number() {
     in_the_kernel("a_tree_has_its_images_number", |cx| {
         let long = vec![1; BLOCK as usize];
@@ -831,7 +844,6 @@ fn a_tree_has_its_images_number() {
 
 /// `stat` and `execve` go by this. Each number here was known before anybody packed anything.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn attr_says_what_was_packed() {
     in_the_kernel("attr_says_what_was_packed", |cx| {
         let about = |mode, modified| About {
@@ -902,7 +914,6 @@ fn takes_all<T>(what: &str, mut one: impl FnMut() -> Result<T, FileEnd>) {
 }
 /// Only a link's way and a folder's own name take any. Without it nobody hears of damage, and later they are there again.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn without_memory_nothing_is_damaged() {
     in_the_kernel("without_memory_nothing_is_damaged", |cx| {
         let (name, way) = ("n".repeat(255), "w".repeat(4095));
