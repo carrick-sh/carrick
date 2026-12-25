@@ -1139,15 +1139,15 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 **It would be good to have, and doesn't hold the slice up:** #4890 takes four more cases off `UNFINISHED`. It waits for #4852.
 
-**This has to be true, and is.** What rests on batch 50's runs has to be shown once more on the code that closes the slice:
+**This has to be true, and is.** What rests on batch 51's runs has to be shown once more on the code that closes the slice:
 
 | What has to be true | How it was shown |
 |---|---|
-| Every test above passes on KVM x86-64 and on the M4, with at least two CPUs | Batch 50: [GitHub's run](https://github.com/carrick-sh/carrick/actions/runs/51683783806) is green, and all 1,818 tests passed on the M4. |
-| `prctl` answers for core files, and `signals`, `packs`, `strikes` and `targets` lack nothing any more | #4899, in batch 51. The first runs with it are those of #4917 |
-| The listed programs and ours agree with their records, but for the unfinished ones | `every_form_of_every_program`, in batch 50's runs: 96 cases as process 1 and as a child, on x86-64. arm64 has a few more |
+| Every test above passes on KVM x86-64 and on the M4, with at least two CPUs | Batch 51, `04524fe365`: [GitHub's run](https://github.com/carrick-sh/carrick/actions/runs/51694548431) is green, and all 1,835 tests passed on the M4 |
+| `prctl` answers for core files, and `signals`, `packs`, `strikes` and `targets` lack nothing any more | #4899, in batch 51. None of them is on `UNFINISHED` any more, and `no_unwritten_case` agrees in those runs |
+| The listed programs and ours agree with their records, but for the unfinished ones | `every_form_of_every_program`, in batch 51's runs: 97 cases as process 1 and as a child, on x86-64. arm64 has a few more |
 | No program meets an unwritten case that nobody knows of | `no_unwritten_case`: exactly those on `UNFINISHED` do |
-| Every planted mistake is caught | GitHub's `mistakes`: of 1,139 1,078 noticed, no error. The other 61 belong to another CPU or to Miri, and have jobs of their own. On the M4: 1,006 |
+| Every planted mistake is caught | GitHub's `mistakes`: of 1,162 1,101 noticed, no error. The other 61 belong to another CPU or to Miri, and have jobs of their own. On the M4: 1,029 |
 | No `todo!` names a piece of this slice | Looked for by hand in batches 50 and 51. Those that are left name slices 3, 4 and 5 |
 | The idle check finds nothing | Each machine of these tests runs it, and one that finds something ends as a failure |
 | The counts are exact | `a_fork_costs_exactly_this` and `a_pipe_costs_exactly_this` |
