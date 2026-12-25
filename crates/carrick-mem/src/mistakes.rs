@@ -87,11 +87,19 @@ carrick_wire::mistakes! {
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
     /// Some numbers count as taken, although one between them is free. So nobody gets that one.
-    ARowHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
-        says "the lowest from"];
+    ARowHidesAGap => [
+        "carrick-guest-linux descriptors::tests::each_number_is_the_lowest" says "the lowest from",
+        "carrick-guest-linux family::tests::each_number_is_the_next_that_is_free"
+            says "the next one after"];
+    /// Two rows of taken numbers become one, although there is a gap between them. So nobody gets the numbers in there.
+    TwoRowsHideAGap => [
+        "carrick-guest-linux descriptors::tests::each_number_is_the_lowest" says "the lowest from",
+        "carrick-guest-linux family::tests::each_number_is_the_next_that_is_free"
+            says "the next one after"];
     /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
     EachNumberIsLookedAt => [
         "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-guest-linux family::tests::many_numbers_hold_nobody_up" says "too many steps",
         "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
     /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];

@@ -26,6 +26,8 @@ mod pte;
 mod regs;
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 mod trap;
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+mod zeros;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub use cpu::{Arm64, Flushing, Root};

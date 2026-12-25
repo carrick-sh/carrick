@@ -24,6 +24,30 @@ carrick_wire::mistakes! {
     /// One wake reaches a group of 16 CPUs, and the one for CPU 16 goes to CPU 0.
     AWakeStaysInTheFirst16 => ["carrick-ladder a_storm_on_more_cpus_than_the_host_has"
         says "it is still waiting for the kernel"] only_on "aarch64";
+    /// The kernel clears with an instruction that this CPU doesn't let it use.
+    NobodyAsksWhetherItMay => ["carrick-cpu-arm64 zeros::tests::a_block_is_used_only_where_it_may_be"
+        says "`DCZID_EL0` is 0b10100"];
+    /// It clears one page, and the CPU clears two at once.
+    ABlockMayBeTwoPages => ["carrick-cpu-arm64 zeros::tests::a_block_is_used_only_where_it_may_be"
+        says "`DCZID_EL0` is 0b1011"];
+    /// Whole frames are cleared in steps of two blocks, so every second block keeps what was there.
+    ABlockIsTakenForTwo => ["carrick-bare cleared_frames_are_zeros"
+        says "isn't zero"] only_on "aarch64";
+    /// The last block of the last frame keeps what was there.
+    TheLastBlockIsLeftOut => ["carrick-bare cleared_frames_are_zeros"
+        says "isn't zero"] only_on "aarch64";
+    /// `memmove` begins at the lower end even if it writes to what it still has to read.
+    AMoveOnlyGoesUp => ["carrick-bare bytes_go_as_one_by_one"
+        says "moved over each other"] only_on "aarch64";
+    /// Of a copy that is longer than one turn of the loop, the last 16 bytes don't come.
+    ACopyLosesItsEnd => ["carrick-bare bytes_go_as_one_by_one"
+        says "copied"] only_on "aarch64";
+    /// The same for `memset`.
+    AFillLosesItsEnd => ["carrick-bare bytes_go_as_one_by_one"
+        says "filled"] only_on "aarch64";
+    /// A program's page ends in the middle of a turn. The copy says that nothing of that turn has gone.
+    ARefusedTurnIsForgotten => ["carrick-bare copy_stops_at_a_hole"
+        says "it's wrong about how many are left"] only_on "aarch64";
     /// A program that writes to an ID register is taken for one that reads it, and goes on.
     AWriteIsARead => ["carrick-cpu-arm64 trap::tests::a_read_of_an_id_register_says_which_and_into_what"
         says "it isn't a read in the space"];
