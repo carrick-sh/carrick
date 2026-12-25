@@ -13,6 +13,7 @@ linted = ["library"]
 workspace = true
 
 [dependencies]
+carrick-linux.workspace = true
 carrick-wire.workspace = true
 # Unpacks gzip. It has no unsafe code, and needs only `adler2`, which has none either.
 miniz_oxide = "0.9"
@@ -27,6 +28,7 @@ sha2 = "0.10"
 ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider"] }
 
 [dev-dependencies]
+carrick-linux-abi.workspace = true
 # A certificate for the tests' own server, new each time.
 graviola = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["pem"] }

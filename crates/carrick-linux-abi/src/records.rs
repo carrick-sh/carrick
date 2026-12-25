@@ -7,7 +7,7 @@ use crate::{
     call::only_here::OnlyHere,
 };
 use carrick_arch::{CpuId, UserVa};
-use carrick_wire::{MAX_CPUS, Record, Writer, check, low_half, must, record, wrong};
+use carrick_wire::{MAX_CPUS, Record, WallTime, Writer, check, low_half, must, record, wrong};
 use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
@@ -314,8 +314,8 @@ record! {
     ///
     /// Bare: `secs` and `nanos` are as the program wrote them, until somebody asks for the duration.
     pub struct TimeSpec {
-        secs: u64,
-        nanos: u64,
+        pub(crate) secs: u64,
+        pub(crate) nanos: u64,
     }
 }
 flags! {
@@ -388,11 +388,48 @@ impl From<Duration> for TimeSpec {
     }
 }
 
+/// Nanoseconds never count backwards, so one before 1970 is that many whole seconds and a little more.
+impl From<WallTime> for TimeSpec {
+    fn from(at: WallTime) -> TimeSpec {
+        const SECOND: i64 = 1_000_000_000;
+        let (secs, nanos) = if wrong!(TimesBefore1970AreMirrored) {
+            (at.0 / SECOND, (at.0 % SECOND).abs())
+        } else {
+            (at.0.div_euclid(SECOND), at.0.rem_euclid(SECOND))
+        };
+        TimeSpec {
+            secs: secs.cast_unsigned(),
+            nanos: nanos.cast_unsigned(),
+        }
+    }
+}
+
 record! {
     /// Which device: makedev(3).
     pub struct Device(pub u64);
 }
 impl Device {
+    /// The first number says what kind of device it is, and has 12 bits. The second one says which of them, and has 20.
+    /// `None` if one of them has more.
+    ///
+    /// Bare: the two numbers of a device, as an image names them.
+    pub const fn new(major: u32, minor: u32) -> Option<Device> {
+        if major >= 1 << 12 || minor >= 1 << 20 {
+            return None;
+        }
+        let (major, minor) = (major as u64, minor as u64);
+        Some(Device(major << 8 | minor & 0xff | (minor & 0xf_ff00) << 12))
+    }
+    /// Both of its numbers, as `ls` shows them.
+    ///
+    /// Bare: the two numbers of a device, for a list.
+    pub fn numbers(self) -> [u32; 2] {
+        let Device(all) = self;
+        [
+            low_half(all >> 8 & 0xfff),
+            low_half(all & 0xff | all >> 12 & 0xf_ff00),
+        ]
+    }
     /// What a file has that is no device.
     pub const NONE: Device = Device(0);
     /// 1:3 in null(4).

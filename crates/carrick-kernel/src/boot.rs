@@ -10,11 +10,12 @@ use crate::{
     job::Job,
     random::Random,
     sched::{CpuSet, Desk, Real, RunQueue, cpus, give_way, hurry, may_run, out_if_alone, prepare},
+    time::Times,
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, check, index, must,
@@ -101,7 +102,14 @@ pub fn run_with<A: Arch>(
         // SAFETY: the loader made it, and all its uses are atomic.
         let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
         let kernel = must(
-            Kernel::new(&mut at, kinds, &Real::<A>::SCHEDULER, seed).ok(),
+            Kernel::new(
+                &mut at,
+                kinds,
+                &Real::<A>::SCHEDULER,
+                seed,
+                Times::new(record),
+            )
+            .ok(),
             "no memory for the kernel",
         );
         // SAFETY: nobody reads it before `ready`.
@@ -131,6 +139,7 @@ pub struct Kernel<S: Sys> {
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     random: Random<S>,
+    pub(crate) times: Times,
     pub(crate) sched: &'static Scheduler<S>,
 }
 /// What the scheduler does for the others. A personality doesn't know which machine it runs on, and it launches
@@ -143,7 +152,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
-    pub(crate) give_way: fn(&mut At<'_, Top>),
+    pub(crate) give_way: fn(&mut At<'_, ChangeL>),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
@@ -202,8 +211,9 @@ impl<S: Sys> Kernel<S> {
         kinds: Add<S>,
         sched: &'static Scheduler<S>,
         seed: &Seed,
+        times: Times,
     ) -> Result<&'static Self, NoMemory> {
-        let kernel = Self::parts(at, kinds, sched)?;
+        let kernel = Self::parts(at, kinds, sched, times)?;
         let kernel = S::memory().keep(at, kernel)?;
         kernel.random.begin(at, seed);
         Ok(kernel)
@@ -213,6 +223,7 @@ impl<S: Sys> Kernel<S> {
         at: &mut At<'_, Top>,
         kinds: Add<S>,
         sched: &'static Scheduler<S>,
+        times: Times,
     ) -> Result<Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
@@ -230,6 +241,7 @@ impl<S: Sys> Kernel<S> {
                 closed: false,
             }),
             random: Random::new(),
+            times,
             sched,
         })
     }
@@ -245,6 +257,13 @@ impl<S: Sys> Kernel<S> {
     /// Bare: random bytes, which mean nothing until the caller says so.
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
+    }
+    /// How many processes run, in all containers and of every kind. One that has ended counts no more, though its parent may not have
+    /// waited for it. It's exact once all CPUs are idle.
+    ///
+    /// Bare: a count of processes.
+    pub fn processes_now(&self) -> usize {
+        self.processes.live()
     }
     /// All that the machine has, whoever runs there. Every thread may run on each of them.
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {

@@ -22,6 +22,7 @@ const USUALLY: u64 = 2 << 20;
 const LIMITS: TreeLimits = TreeLimits {
     unpacked: 4 << 20,
     names: 1 << 20,
+    packed: 1 << 30,
 };
 
 struct Dice(u64);
@@ -196,6 +197,7 @@ fn the_worst_archives_take_what_they_may() {
     let limits = TreeLimits {
         unpacked: 1 << 30,
         names: 8 << 20,
+        packed: 1 << 30,
     };
     let n = 10_000;
     let short = |n: usize| format!("{n:x}");
@@ -272,6 +274,45 @@ fn the_worst_archives_take_what_they_may() {
                 most <= limits.names + beside,
                 "{what}: it took {most} bytes"
             );
+        });
+    }
+    // Whoever packs an image has the tree, and all paths beside it. The folders alone have 5 MB of these.
+    let deep = "a/".repeat(2040);
+    let behind = |n: usize| {
+        let files = (0..n).map(|n| file(&format!("l/{}", short(n)), "x"));
+        let all: Vec<_> = [folder(&deep), link("l", &deep)]
+            .into_iter()
+            .chain(files)
+            .collect();
+        tar(&all)
+    };
+    // The long name is the first, so the packer goes along that for each of the others.
+    let short_for = |n: usize| {
+        let first = format!("{deep}f");
+        let more = (0..n).map(|n| same(&format!("z{n}"), "z"));
+        let all = [folder(&deep), file(&first, "x"), same("z", &first)];
+        tar(&all.into_iter().chain(more).collect::<Vec<_>>())
+    };
+    let all: [(&str, Vec<u8>, bool); 8] = [
+        ("many files", tar(&files[..7000]), false),
+        ("many folders with one file", tar(&single[..3500]), false),
+        ("many links", tar(&links[..700]), false),
+        ("many names for one file", tar(&same_file), false),
+        ("some files with a long path", behind(500), false),
+        ("many files with a long path", behind(1000), true),
+        ("some names for a long path", short_for(400), false),
+        ("many names for a long path", short_for(1000), true),
+    ];
+    for (what, bytes, too_many) in all {
+        with_layer(Packed::Plain, &bytes, |image, _| {
+            image
+                .tree(&limits, &mut on)
+                .expect("the tree is small enough");
+            let (done, most) = counts::most(|| image.packed(&limits, &mut on).map(drop));
+            println!("{what}, packed: {most} bytes, {done:?}");
+            assert_eq!(done.is_err(), too_many, "{what}: {done:?}");
+            let most_allowed = 2 * limits.names + USUALLY;
+            assert!(most <= most_allowed, "{what}: it took {most} bytes to pack");
         });
     }
     // The bytes of a file are never in memory.

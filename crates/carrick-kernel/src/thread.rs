@@ -1,8 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
-    drain::catch_up,
-    drain_here,
+    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -293,7 +291,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
     /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
-        (self.kernel().sched.give_way)(&mut self.at)
+        (self.kernel().sched.give_way)(&mut self.at.lend())
     }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
@@ -303,10 +301,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
     /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        catch_up::<S>(&mut self.at);
-        if !wrong!(LongLoopKeepsItsCpu) {
-            self.give_way()
-        }
+        S::pauses(&mut self.at.lend());
         if wrong!(LongLoopIsDeaf) {
             return Ok(());
         }
@@ -414,7 +409,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at)
+            self.give_way()
         }
     }
     fn see_to(&mut self, trap: Trap) {

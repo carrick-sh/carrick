@@ -19,7 +19,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL};
-use carrick_wire::{stop, wrong};
+use carrick_wire::wrong;
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
@@ -174,17 +174,18 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
-    memory::can_be_promised_twice(cx)?;
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
     if told.to_itself.is_some() {
         child.begins_with_an_alert()
     }
-    let roles = me.copy(&mut cx.at, child.member(), OfThread::new(told.to_itself));
-    let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
-        Ok(Ok(ready)) => ready,
-        failed => {
+    let ready = me.copy(cx, child.member(), OfThread::new(told.to_itself));
+    let promises = memory::can_be_promised_twice::<S>;
+    let ready = ready.and_then(|roles| Ok(cx.fork(roles, promises, |copy| *copy = regs)?));
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(why) => {
             if !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
@@ -195,9 +196,7 @@ where
                 // There is memory again.
                 return fork(cx, me).and(Err(Errno::ENOMEM.into()));
             }
-            return Err(failed.map_or_else(Early::from, |failed| {
-                failed.map_or_else(Early::from, |_| stop("that is the other arm"))
-            }));
+            return Err(why);
         }
     };
     // The child's memory is what it was before this. And nobody runs in there yet: if somebody else has the parent's memory, as a child
