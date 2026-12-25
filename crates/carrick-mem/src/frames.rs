@@ -248,17 +248,15 @@ impl FreeFrames {
         self.out = left(self.out, frames);
         self.runs_out = left(self.runs_out, runs)
     }
-    /// The longest run for somebody who needs one frame of it, and only would like the others. A sixteenth of `all` stays free after
-    /// that, for those who need theirs. If that much isn't free any more, it's one frame. A sixteenth is a guess.
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
-    fn longest_wish(&self, Pages(all): Pages) -> u8 {
+    /// How many frames there are at most for somebody who needs one, and only would like the others. A sixteenth of `all` stays free
+    /// after that, for those who need theirs. If that much isn't free any more, it's one frame. A sixteenth is a guess.
+    fn for_a_wish(&self, Pages(all): Pages) -> Pages {
         if wrong!(NobodyLooksHowMuchIsLeft) {
-            return LARGEST;
+            return Pages(1 << LARGEST);
         }
-        let all = all as u64;
-        let spare = all.saturating_sub(self.out).saturating_sub(all / 16);
-        low_byte(spare.max(1).ilog2().into())
+        let free = (all as u64).saturating_sub(self.out);
+        let spare = free.saturating_sub(all as u64 / 16);
+        Pages(usize::try_from(spare).unwrap_or(all).max(1))
     }
 }
 impl<S: Sys> Frames<S> {
@@ -382,7 +380,8 @@ impl<S: Sys> Frames<S> {
         let found = self.free.with(at, |free, _| {
             let lengths = match owners {
                 Owners::Each => {
-                    let most = free.longest_wish(self.all()).min(*lengths.end());
+                    let most = low_byte(free.for_a_wish(self.all()).0.ilog2().into());
+                    let most = most.min(*lengths.end());
                     most.min(*lengths.start())..=most
                 }
                 Owners::One => lengths,
