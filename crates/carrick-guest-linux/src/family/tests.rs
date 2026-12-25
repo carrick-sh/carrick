@@ -46,7 +46,7 @@ fn first_process_of_each(
             drop(first);
             own_errands(&mut at.lend());
             assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
-            assert_eq!(ALL.abouts.live(), 0);
+            assert_eq!((ALL.abouts.live(), ALL.memories.live()), (0, 0));
         }
     });
 }
@@ -186,7 +186,7 @@ fn has_a_child_that_sends(
     parent: &Member<Fake>,
     at_its_end: Option<Signal>,
 ) -> Ref<Member<Fake>> {
-    let child = parent.expects(at, at_its_end).ok().expect("memory");
+    let child = parent.expects(at, at_its_end, Memory::Copied).ok().expect("memory");
     let Unborn {
         member,
         place,
@@ -211,7 +211,7 @@ fn families(test: impl Fn(&mut At<'_, Top>, &'static Families<Fake>) + Sync) {
         test(at, &ALL);
         own_errands(&mut at.lend());
         assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
-        assert_eq!(ALL.abouts.live(), 0);
+        assert_eq!((ALL.abouts.live(), ALL.memories.live()), (0, 0));
     });
 }
 /// A launch has made its family, and fails before the first process begins (#4758).
@@ -244,7 +244,7 @@ fn nobody_goes_before_a_child() {
         || {
             families(|at, all| {
                 let first = all.first(at).expect("memory");
-                drop(first.expects(at, CHLD))
+                drop(first.expects(at, CHLD, Memory::Copied))
             })
         },
     )
@@ -287,25 +287,30 @@ fn with_few<R>(
 fn no_memory_for_a_child() {
     alone("family::tests::no_memory_for_a_child", || {
         first_process(|at, first| {
-            let mut failed = 0;
-            for size in 0..SIZES {
-                for few in 0..=ENOUGH {
-                    let child = with_few(at, (size, few), |at| first.expects(at, CHLD));
-                    match child {
-                        Ok(child) => {
-                            first.never_comes(at, child);
-                            break;
+            let places = |at: &mut At<'_, Top>, memory| {
+                let mut failed = 0;
+                for size in 0..SIZES {
+                    for few in 0..=ENOUGH {
+                        let child = with_few(at, (size, few), |at| first.expects(at, CHLD, memory));
+                        match child {
+                            Ok(child) => {
+                                first.never_comes(at, child);
+                                break;
+                            }
+                            Err(NoChild::NoMemory) => failed += 1,
+                            Err(NoChild::NoNumber) => panic!("there are numbers"),
+                            Err(NoChild::Signal) => panic!("nobody has sent one"),
                         }
-                        Err(NoChild::NoMemory) => failed += 1,
-                        Err(NoChild::NoNumber) => panic!("there are numbers"),
-                        Err(NoChild::Signal) => panic!("nobody has sent one"),
+                        let numbers = taken(at, first);
+                        assert_eq!(numbers, [], "a child that never was has a number");
                     }
-                    assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }
-            }
-            // Its actions for signals, what others may ask about it, two pieces for its place with its parent, one for its number, one for
-            // the number's place, and itself.
-            assert_eq!(failed, 7, "places where a family needs memory");
+                failed
+            };
+            // Its actions for signals, what is said of its memory, what others may ask about it, two pieces for its place with its
+            // parent, one for its number, one for the number's place, and itself. A lent memory has its first owner's.
+            let failed = [Memory::Copied, Memory::Lent].map(|memory| places(at, memory));
+            assert_eq!(failed, [8, 7], "places where a family needs memory");
         })
     })
 }
@@ -319,7 +324,7 @@ fn after_the_highest_number() {
             let last_was = |at: &mut At<'_, Top>, n: u32| {
                 (first.family.known).with(at, |known, _| known.last = pid(n))
             };
-            let next = |at: &mut At<'_, Top>| first.expects(at, CHLD).ok().expect("a number");
+            let next = |at: &mut At<'_, Top>| first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
             let numbers = |all: &[Unborn<Fake>]| -> Vec<u32> {
                 all.iter().map(|child| child.member().pid().get()).collect()
             };
@@ -363,7 +368,7 @@ fn many_numbers_hold_nobody_up() {
                 let last_was = |at: &mut At<'_, Top>, n: u32| {
                     (first.family.known).with(at, |known, _| known.last = pid(n))
                 };
-                let next = |at: &mut At<'_, Top>| first.expects(at, CHLD).ok().expect("a number");
+                let next = |at: &mut At<'_, Top>| first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
                 last_was(at, AND_THEN - 1);
                 let mut taken: Vec<_> = (0..many).map(|_| next(at)).collect();
                 // The search has to go past all of them, from the first on.
@@ -410,7 +415,7 @@ fn each_number_is_the_next_that_is_free() {
                     1..5 if all.len() < ROOM as usize => {
                         let mut numbers = (last + 1..=HIGHEST).chain(AND_THEN..=HIGHEST);
                         let free = numbers.find(|n| !all.contains_key(n)).expect("a number");
-                        let child = first.expects(at, CHLD).ok().expect("a number");
+                        let child = first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
                         let got = child.member().pid().get();
                         assert_eq!(got, free, "the next one after {last}, step {step}");
                         all.insert(got, child);
@@ -443,7 +448,7 @@ fn whom_a_call_means() {
             let [parent, over] = [(); 2].map(|_| has_a_child(at, first));
             let child = has_a_child(at, &parent);
             goes(&over, &mut at.lend(), end_of(over.pid));
-            let comes = first.expects(at, CHLD).ok().expect("a number");
+            let comes = first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
                 let (mut lives, mut left) = (Vec::new(), Vec::new());
                 let anybody = me.means(at, whom, |_, pid, found| match found {
