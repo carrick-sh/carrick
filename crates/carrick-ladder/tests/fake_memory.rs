@@ -161,6 +161,7 @@ mod rows {
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;
         whoever_writes_first_copies: 100;
+        a_fork_beside_a_copy: 100;
         a_copy_finds_what_another_cpu_has_mapped: 100;
         a_child_touches_what_its_parent_never_had: 20;
         parent_and_child_touch_a_new_page_at_once: 100;
@@ -187,16 +188,6 @@ mod rows {
         alone("rows::an_old_page_goes_after_the_flush", || {
             on(3, RAM, 100, |cx| {
                 row(cx, "an_old_page_goes_after_the_flush")
-            })
-        })
-    }
-    /// The copy is slow. So a fork that gets the mappings before all bytes are there comes in between.
-    #[test]
-    fn a_fork_beside_a_copy() {
-        alone("rows::a_fork_beside_a_copy", || {
-            on(2, RAM, 100, |cx| {
-                FakeCpu::dawdle();
-                row(cx, "a_fork_beside_a_copy")
             })
         })
     }
