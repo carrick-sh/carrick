@@ -356,6 +356,7 @@ pub const MANUALS: &[Spec] = &[
     linux("clocks"),
     linux("counts_input"),
     linux("dumpable"),
+    linux("forks_like_glibc"),
     linux("getppid"),
     linux("getrandom"),
     linux("kill"),
@@ -953,6 +954,7 @@ const SLICE_2: &[Case] = &[
         brings: &["dumpable"],
         ..Case::plain("dumpable")
     },
+    Case::plain("forks_like_glibc"),
     Case::plain("getppid"),
     Case::plain("getrandom"),
     Case::plain("kill"),
