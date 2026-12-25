@@ -686,6 +686,19 @@ pub fn recorded(arch: TargetArch) -> impl Iterator<Item = Case> {
     let first = first.filter(move |case| !depends_on_the_cpu(case));
     first.chain(slice_2(arch).chain(otherwise_in_a_child(arch)).copied())
 }
+/// All that `tests/native.rs` asks real Linux about, but for a child of process 1, which has a test of its own there. Each case as
+/// process 1, and each of slice 2 once more after an `execve`: that one says what a child says that was the program from its start.
+pub fn asked_of_linux(arch: TargetArch) -> Vec<Case> {
+    let first = |case: &Case| case.form == Form::First;
+    let mut cases: Vec<_> = recorded(arch).filter(first).collect();
+    if arch == TargetArch::X86_64 {
+        cases.push(Case::plain("limits"))
+    }
+    if !wrong!(NobodyAsksAfterAnExec) {
+        cases.extend(slice_2(arch).map(|case| case.as_a(Form::Execed)))
+    }
+    cases
+}
 const SLICE_2: &[Case] = &[
     Case::plain("first_child"),
     Case {
@@ -1507,6 +1520,30 @@ mod tests {
             ("forks", Lacks::As(Form::Child)),
         ];
         assert_eq!(for_nothing(&made_up), ["ctrel0", "forks"])
+    }
+    /// Whoever takes a form off that list would see nothing: each case that is still there agrees with its record.
+    #[test]
+    fn linux_is_asked_about_each_case() {
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let asked = asked_of_linux(arch);
+            let missing = |form| {
+                let cases = slice_2(arch).map(move |case| case.as_a(form));
+                let missing = cases.filter(|case| !asked.contains(case));
+                missing.map(|case| case.name).collect::<Vec<_>>()
+            };
+            for form in [Form::First, Form::Execed] {
+                assert_eq!(
+                    missing(form),
+                    [""; 0],
+                    "nobody asks Linux about these, {form:?} on {}",
+                    arch.name()
+                )
+            }
+            // `limits` too, whose record depends on the CPU.
+            let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+            let missing: Vec<_> = first.filter(|case| !asked.contains(case)).collect();
+            assert_eq!(missing, [], "nobody asks Linux about these programs");
+        }
     }
     #[test]
     fn a_case_may_lack_something_in_one_place() {

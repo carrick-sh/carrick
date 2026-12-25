@@ -121,6 +121,9 @@ carrick_wire::mistakes! {
     OneFindingHidesTheOthers => ["carrick-ladder programs::tests::no_finding_hides_another" says "somebody isn't named"];
     /// A name on that list has no case. No test could ever take it off, so the slice would never close.
     ANameWithoutACase => ["carrick-ladder programs::tests::whoever_is_unfinished_is_a_case" says "no case has these names"];
+    /// Nobody asks real Linux what a program says after an `execve`. The test that asks stays green, because all others agree.
+    NobodyAsksAfterAnExec => ["carrick-ladder programs::tests::linux_is_asked_about_each_case"
+        says "nobody asks Linux about these, Execed"];
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
