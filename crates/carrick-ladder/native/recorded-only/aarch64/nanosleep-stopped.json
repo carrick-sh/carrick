@@ -1,0 +1,23 @@
+{
+  "program": "nanosleep",
+  "arch": "aarch64",
+  "program_sha256": "78bf43f63f2be102bb1c089fce2c0ee672a791267df9b229e8878ad868f6bb90",
+  "args": [
+    "stopped"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 192,
+  "stdout_sha256": "75dab390317fd7ea190fbb481e7e73feac8a6e31558e4ed6dc903fc2fb6aa340",
+  "stdout": "somebody stops it again and again, and it goes on each time\n  1000 seconds, until a handler hears a signal -4\n    it has ended before that 0\n    nearly all of it is left 1\n  the child's end 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -1,7 +1,7 @@
 {
   "program": "rt_sigqueueinfo",
   "arch": "aarch64",
-  "program_sha256": "f6ced82048e57a9f615eef005aaf8f64a4d9eaa96e657267cae2b0d60c55c2ba",
+  "program_sha256": "e33951143cbf03ca6fda78c947895b598f9d85010ff86bf1d9a2e6b9616c276e",
   "args": [
     "queue"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8a2d3e94da5a9ad4148c394c8e8bb60e63f11904299c169be5f01a60ae336e2c",
+    "by_sha256": "3c4172f6b4f61cbbf32425d2f367eb05c611b2993ab40c6a0951e42be3c53a64",
     "noticed": [
       64,
       129,

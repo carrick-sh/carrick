@@ -1,0 +1,39 @@
+{
+  "program": "context",
+  "arch": "aarch64",
+  "program_sha256": "d5c5cf1edc1a5ea2f71f93c7f983586e1d2eec965de2bda42805231aa56606fb",
+  "args": [
+    "rights"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2178,
+  "stdout_sha256": "9486ddc464f90e52a25ab1947b53ebed5ae843a590fb451cbb620fa3e1faa84a",
+  "stdout": "the status of a program\n    it goes on. Its mode and what it has blocked 0\n    it ends with 0\na handler asks for another mode\n  mode 1\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 2\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 3\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 4\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 5\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 6\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 7\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 8\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 9\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 10\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 11\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 12\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 13\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 14\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 15\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 16\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 19\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  mode 31\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\nit keeps interrupts away\n  bit 6\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  bit 7\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  bit 8\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\n  bit 9\n    signal 11\n      code 2\n      address on its stack\n    it ends with 1280\na handler puts the program counter between two instructions\n    signal 7\n      code 1\n      address, from the function `rights` 2\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "49fc2e81381203370e540b1c3b8e62f63e773a0e70ad03124792280ad14d1eca",
+    "noticed": [
+      64,
+      129,
+      132,
+      134,
+      135,
+      167,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

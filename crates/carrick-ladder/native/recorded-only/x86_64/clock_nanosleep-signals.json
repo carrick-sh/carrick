@@ -1,11 +1,11 @@
 {
   "program": "clock_nanosleep",
   "arch": "x86_64",
-  "program_sha256": "5cd7e69534538a21990b2c33c29618a090822fed6600d49df98ee4c635ff4660",
+  "program_sha256": "b8c1bd269f17309f106ae6c70c6cc98034e6a9409d3ffd0c4239d7479f7f6713",
   "args": [
     "signals"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20

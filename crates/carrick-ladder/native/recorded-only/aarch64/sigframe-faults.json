@@ -1,0 +1,41 @@
+{
+  "program": "sigframe",
+  "arch": "aarch64",
+  "program_sha256": "4658fd8ab0f8018259807052848008f40d38d768851cf9c4d6cb1fabadba003b",
+  "args": [
+    "faults"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 447,
+  "stdout_sha256": "cb165725c3fbd95efc6b28175b168cf7c18bc853e0e8a010687d1761ff4422c6",
+  "stdout": "a child reads where nothing is, and SIGSEGV's handler has no room\n  nothing is there\n    it ends with 11\n  it may not be used\n    it ends with 11\n  it may only be read\n    it ends with 11\n  only 256 bytes may be written\n    it ends with 11\na handler where nothing is\n  by default\n    it ends with 11\n  SIGSEGV has a handler, which ends the child with 5\n      code 1\n      address 8\n      blocked 3\n      10\n      11\n      12\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3706bd4f02320804444ef9fe7ede487c9a4ada7c895d2e8168293e427a119a43",
+    "noticed": [
+      64,
+      129,
+      132,
+      134,
+      135,
+      167,
+      172,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

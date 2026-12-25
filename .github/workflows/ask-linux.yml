@@ -1,0 +1,49 @@
+# Asks real Linux about some programs, on both CPUs, and does nothing else. `scripts/ask-linux.sh` starts it, waits for it and
+# takes the new records out of its log. It writes nothing anywhere, and only somebody who may write to this repository can
+# start it.
+#
+# It is always started on `main`, and runs the code of `commit`, which is somebody's branch. So it has no secrets, and no cache:
+# what a branch put into one here, a job of `main` could take out again.
+name: ask-linux
+# `ask-linux.sh` and `take-records.sh` read the commit here, as the last word.
+run-name: "ask Linux about ${{ inputs.programs }} at ${{ inputs.commit }}"
+on:
+  workflow_dispatch:
+    inputs:
+      programs:
+        description: Names of programs, with spaces between them
+        required: true
+        type: string
+      commit:
+        description: The commit that has these programs, with all its 40 digits
+        required: true
+        type: string
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  ask:
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    cache-mode: none
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      # The name of a branch could be another commit by the time that it's looked up. And never write an input into a command
+      # itself: a shell would read it.
+      - run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "this is no commit with all its 40 digits: $COMMIT" >&2; exit 1; }
+        env:
+          COMMIT: ${{ inputs.commit }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/ask-linux.sh --here "$PROGRAMS"
+        env:
+          PROGRAMS: ${{ inputs.programs }}

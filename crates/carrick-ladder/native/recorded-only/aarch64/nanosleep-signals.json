@@ -1,0 +1,23 @@
+{
+  "program": "nanosleep",
+  "arch": "aarch64",
+  "program_sha256": "78bf43f63f2be102bb1c089fce2c0ee672a791267df9b229e8878ad868f6bb90",
+  "args": [
+    "signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 550,
+  "stdout_sha256": "8e63e7a97ce14280bf80beae34d39337c294504fcd557b6bcb2eaa876f607243",
+  "stdout": "a handler hears a signal, again and again\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\nwith SA_RESTART\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\na signal that nobody has a handler for, again and again\n  20 milliseconds 0\n    so much has passed 1\n    it says what is left 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

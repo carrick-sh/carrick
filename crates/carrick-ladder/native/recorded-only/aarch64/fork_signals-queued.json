@@ -1,0 +1,38 @@
+{
+  "program": "fork_signals",
+  "arch": "aarch64",
+  "program_sha256": "a401bffac4aecef1cef6b0d61953613ebaf970e4036d851d9ed3f7c5f77aa298",
+  "args": [
+    "queued"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 262,
+  "stdout_sha256": "17bd6d1dcf60010edcc65e98d2243ef607f5f7bda82f680f2da5da931abe77e1",
+  "stdout": "three of one real-time signal wait\n  before 1\n      40\n  for the child 0\n    it has heard 0\n  for its parent, afterwards 2\n      17\n      40\n    it has heard 3\n      40\n        with the value 1\n      40\n        with the value 2\n      40\n        with the value 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dfaf73f723ab42bf2ebc778ca00cffe5a3c6635406f3ff8dad204ad04a6ea5c6",
+    "noticed": [
+      64,
+      134,
+      135,
+      136,
+      138,
+      172,
+      174,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

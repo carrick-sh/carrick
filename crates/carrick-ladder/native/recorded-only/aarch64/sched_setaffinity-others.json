@@ -1,0 +1,38 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "aarch64",
+  "program_sha256": "db2f122416ca90f3b9d257a198110459edcb9299b8888dc1b8ea44531e644eb1",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 300,
+  "stdout_sha256": "76659b06c394b30e0e0750e7c070b5e04f0f19c3acc1a7f6ec7b018e6391e83b",
+  "stdout": "a child\n  has what its parent has 1\nits parent\n  reads the same for the child 1\n  gives it all 0\n  its own is as before 1\n  and now what its parent has given it 1\nthe child has ended, and nobody has waited for it\n  it still has all 1\n  it can get another set 0\nsomebody has waited\n  read -3\n  set -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8c9b5a19a73cf4056f6eb53650e082bddfb913c3e861851337da9d26e101d6a0",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      122,
+      123,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -9,6 +9,24 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            otherwise_on_arm64: Some("the CPUs differ"),
+            ..Facts::of(Case {
+                name: "clone-old",
+                args: &["old"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            otherwise_on_arm64: Some("the CPUs differ"),
+            ..Facts::of(Case {
+                name: "clone-old-signals",
+                args: &["old-signals"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
             ..Facts::of(Case {
                 name: "clone-parent",
                 args: &["parent"],
