@@ -1439,23 +1439,17 @@ impl Family {
 #[test]
 fn the_child_knows_its_number_first() {
     alone("the_child_knows_its_number_first", || {
-        knows_its_number_first(4)
+        children_know_their_numbers(2)
     })
 }
+/// There the child may have to wait until its parent waits for it.
 #[test]
-fn the_child_knows_its_number_first_on_two_cpus() {
-    alone("the_child_knows_its_number_first_on_two_cpus", || {
-        knows_its_number_first(2)
+fn a_child_with_no_cpu_of_its_own_knows_its_number() {
+    alone("a_child_with_no_cpu_of_its_own_knows_its_number", || {
+        children_know_their_numbers(1)
     })
 }
-/// Its parent has the only CPU until it waits.
-#[test]
-fn the_child_knows_its_number_first_on_one_cpu() {
-    alone("the_child_knows_its_number_first_on_one_cpu", || {
-        knows_its_number_first(1)
-    })
-}
-fn knows_its_number_first(cpus: u32) {
+fn children_know_their_numbers(cpus: u32) {
     // More steps don't fit into the program's one page.
     const CHILDREN: u32 = if cfg!(miri) { 3 } else { 8 };
     const ROUNDS: u32 = if cfg!(miri) { 1 } else { 6 };
@@ -1524,25 +1518,54 @@ fn a_bad_place_is_no_error() {
         )
     })
 }
-/// A child is killed before it has written its number, because its parent has the only CPU. It ends as any other, and its parent hears
-/// how. The place goes with it: the machine finds that nothing is left.
+/// A child is killed before it has written its number: it stands at the place when its parent sends the kill, and goes on only once
+/// that waits for its end. It ends as any other, and never comes to its program. The place goes with it: the machine finds that nothing
+/// is left.
 #[test]
 fn a_child_is_killed_before_it_knows_its_number() {
     let mut all = Family::new();
     let begins = all.here();
     all.forks_like_glibc(WRONG, 2, [0, GIVES]);
+    all.comes_to(SECOND);
     all.asks([KILL, 2, SIGKILL], ().into());
     all.waits_for_one_that(2, SIGKILL);
     all.waits_for_nobody();
     all.ends();
     alone("a_child_is_killed_before_it_knows_its_number", || {
-        let mut one = OneByOne::on(linux_with(1));
-        assert_eq!(
-            one.gaps_of(&all, begins),
-            Gaps::NONE,
-            "nothing here is unwritten"
-        );
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, unwritten) = one.goes_through(&all, begins, &[SECOND, GIVES.into()]);
+        assert_eq!(end, EXITED, "how the parent ended");
+        assert_eq!(unwritten, Gaps::NONE, "nothing here is unwritten");
         stop(one.host)
+    })
+}
+/// The number is in the parent's memory before the child is there. The parent is held on its way to that word, and nobody comes to the
+/// child's first place, though a CPU is free. So a child in the same memory finds it at its first look.
+#[test]
+fn a_parent_has_the_number_before_there_is_a_child() {
+    const PLACE: u64 = GIVES as u64;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.forks_like_glibc(child, 2, [GIVES, 0]);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_parent_has_the_number_before_there_is_a_child", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        host.hold(PLACE);
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        assert_eq!(held, [PLACE], "the child is there before its number");
+        host.let_go(PLACE);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve_until(&mut host, 1, EXITED);
+        stop(host)
     })
 }
 /// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
@@ -4349,9 +4372,9 @@ const PLACES: u32 = 29;
 /// is five there: the vector state, the process, its place in the container, the thread and its stack. Nobody copies a mapping or a
 /// page table.
 const PLACES_OF_A_VFORK: u32 = 18;
-/// A bit for each of those where it goes on all the same. It wants 64 bytes there, and the copy of the descriptors has given two such
-/// pieces back earlier in the same call. So they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it
-/// the memory at these too.
+/// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
+/// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
+/// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
 const HAS_ITS_OWN: u64 = 1 << 15 | 0b11 << 23;
 /// The vector state, and the place in the container.
 const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 14 | 1 << 16;

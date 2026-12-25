@@ -660,7 +660,7 @@ impl Ran {
             }
             // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
             Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
-            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
+            Doing::Begins | Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();

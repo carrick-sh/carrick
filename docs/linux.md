@@ -48,8 +48,8 @@ x86-64:
 
 - **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
   waits for its child, all as on Linux.
-- **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
-  fails with ENOSYS.
+- **C with glibc:** one was run on carrick, with glibc 2.41. It prints, takes 10 MiB of
+  memory, forks, and waits for its child, all as on Linux.
 - **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
   real Linux.
 

@@ -36,6 +36,9 @@ carrick_wire::mistakes! {
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// It tells the parent only once the child may run. Whoever shares the parent's memory then finds no number there.
+    TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_there_is_a_child"
+        says "the child is there before its number"];
     /// A parent goes on beside its child in one memory, and on one stack.
     TheLenderGoesOn => ["carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
         says "a wait takes them in the order in which they came"];
