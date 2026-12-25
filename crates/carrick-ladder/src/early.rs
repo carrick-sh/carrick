@@ -523,15 +523,12 @@ const SLICE_5: Early = Early {
         linux("futex"),
         linux("getitimer"),
         linux("kill"),
-<<<<<<< HEAD
         linux("kill_everyone"),
         linux("mprotect_exec"),
+        linux("nanosleep"),
         linux("orphaned_group"),
         linux("pidfd_open"),
         linux("poll"),
-=======
-        linux("nanosleep"),
->>>>>>> 3b0bb4fec58dcfa08b23c83cbc3d9c3f9eb5ed5e
         linux("rt_sigaction"),
         linux("rt_sigprocmask"),
         linux("rt_sigqueueinfo"),

@@ -344,6 +344,8 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("after_echild"),
+    linux("below_the_stack"),
     linux("clocks"),
     linux("dumpable"),
     linux("getppid"),
@@ -939,6 +941,8 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case::plain("after_echild"),
+    Case::plain("below_the_stack"),
     Case::plain("clocks"),
     Case {
         name: "clocks-older",
@@ -1260,6 +1264,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "after_echild-in-a-child",
+        ..Case::plain("after_echild").in_a_child()
     },
     Case {
         name: "wait4-last-signals-in-a-child",
