@@ -3,6 +3,7 @@
 //!
 //! The `libc` crate says where the fields are. Where a C library has a struct of its own, only Linux can say it.
 #![cfg(target_os = "linux")]
+use carrick_arch::CpuId;
 use carrick_linux_abi::*;
 #[cfg(target_arch = "aarch64")]
 use carrick_linux_abi::{Aarch64 as Host, aarch64 as host};
@@ -581,10 +582,114 @@ fn a_process_may_leave_a_core_or_not() {
         (3, Prctl::Dumpable),
         (1 << 32 | 3, Prctl::Dumpable),
         (4, Prctl::SetDumpable),
+        (38, Prctl::SetNoNewPrivs),
+        (1 << 32 | 38, Prctl::SetNoNewPrivs),
+        (39, Prctl::NoNewPrivs),
         (1 << 32, Prctl::Another),
         (u64::MAX, Prctl::Another),
     ] {
         assert_eq!(Prctl::from_any_arg(raw), what, "{raw:#x}");
+    }
+}
+/// PR_SET_NO_NEW_PRIVS(2const): only 1, and only with zeros behind it. Of all of them every bit counts. Each child asks for itself,
+/// because nobody can take it back.
+#[test]
+fn linux_lets_a_process_only_say_no_to_new_rights() {
+    const EINVAL: Result<u64, i32> = Err(libc::EINVAL);
+    let raws = [0, 1, 2, 1 << 32, 1 << 32 | 1, u64::MAX];
+    for raw in raws {
+        let linux = child(|| {
+            let set = ask(host::SYS_PRCTL, [38, raw, 0, 0, 0]) == Ok(0);
+            let now = ask(host::SYS_PRCTL, [39, 0, 0, 0, 0]);
+            i32::from(set) + now.map_or(4, |now| 2 * now as i32)
+        });
+        let ours = MoreRights::from_arg(raw);
+        let now = Answer::from(ours.unwrap_or(MoreRights::Allowed)).register() as i32;
+        let want = i32::from(ours.is_some()) + 2 * now;
+        assert_eq!(code_of(linux), want, "{raw:#x}");
+        for place in 1..=3 {
+            let linux = child(|| {
+                let mut args = [38, 1, 0, 0, 0];
+                args[1 + place] = raw;
+                (ask(host::SYS_PRCTL, args) == EINVAL).into()
+            });
+            let refused = i32::from(Zero::from_arg(raw).is_none());
+            assert_eq!(code_of(linux), refused, "{raw:#x} at place {place}");
+        }
+    }
+}
+/// setuid(2) and setgid(2): -1 is nobody, in the low half. Whether one may become anybody else is another question.
+#[test]
+fn minus_1_is_nobody_to_linux() {
+    const EINVAL: Result<u64, i32> = Err(libc::EINVAL);
+    let high = 1 << 32;
+    let nobody = u32::MAX.into();
+    for raw in [0, 1, high, nobody - 1, nobody, high | nobody, u64::MAX] {
+        let refused = |call| code_of(child(|| (ask(call, [raw]) == EINVAL).into())) == 1;
+        let user = Uid::from_arg(raw).is_none();
+        assert_eq!(user, refused(host::SYS_SETUID), "user {raw:#x}");
+        let group = Gid::from_arg(raw).is_none();
+        assert_eq!(group, refused(host::SYS_SETGID), "group {raw:#x}");
+    }
+}
+/// sched_getaffinity(2). This machine may have more CPUs than one word has bits, and then it wants more room than ours do. So the
+/// lengths are for as much as it wants.
+#[test]
+fn linux_has_room_for_the_cpus_or_not() {
+    const WORD: usize = size_of::<CpuMask>();
+    let mut words = [0u64; 1024];
+    let mut works = |len: u64| {
+        let to = words.as_mut_ptr().expose_provenance() as u64;
+        let got = ask(host::SYS_SCHED_GETAFFINITY, [0, len, to]);
+        assert!(
+            matches!(got, Ok(_) | Err(libc::EINVAL)),
+            "{len:#x}: {got:?}"
+        );
+        got.is_ok()
+    };
+    let more = (0..1023).find(|more| works((more + 1) * WORD as u64));
+    let more = more.expect("it says how many it has") * WORD as u64;
+    let wraps = 1 << 29;
+    let high = 1 << 32;
+    for (len, enough) in [
+        (0, false),
+        (1, false),
+        (4, false),
+        (7, false),
+        (8, true),
+        (9, false),
+        (12, false),
+        (16, true),
+        (4096, true),
+        (wraps, false),
+        (wraps + 4, false),
+        (wraps + 8, true),
+        (3 * wraps, false),
+        (high - 8, true),
+        (high - 4, false),
+        (high, false),
+        (high + 8, true),
+        (u64::MAX - 7, true),
+        (u64::MAX, false),
+    ] {
+        assert_eq!(RoomForCpus::from_arg(len).is_some(), enough, "{len:#x}");
+        // Nearly 2^32 bytes are enough for any machine, and more would be none again.
+        let plenty = len as u32 > u32::MAX / 2;
+        let theirs = if plenty { len } else { len + more };
+        assert_eq!(works(theirs), enough, "Linux with {theirs:#x}");
+    }
+}
+#[test]
+fn a_mask_has_a_bit_for_each_cpu() {
+    for (cpus, bits) in [
+        (&[][..], 0),
+        (&[0], 1),
+        (&[0, 1], 3),
+        (&[2, 0], 5),
+        (&[63], 1u64 << 63),
+    ] {
+        let mask: CpuMask = cpus.iter().copied().map(CpuId).collect();
+        assert_eq!(bytes_of(&mask), bytes_of(&bits), "{cpus:?}");
     }
 }
 #[test]

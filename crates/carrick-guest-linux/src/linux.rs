@@ -165,7 +165,7 @@ where
     ) -> Result<Roles<S>, StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
         let features = if wrong!(TheSetGetsLost) {
-            Features::default()
+            Features::EVERYTHING
         } else {
             payload.first().features
         };

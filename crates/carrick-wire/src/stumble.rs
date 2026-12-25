@@ -13,8 +13,11 @@
 //! Like the planted mistakes, this is only in a build with `--cfg carrick_planted`. In every other one an [`Errand`] is
 //! empty and stumbles nowhere, and the loader keeps no room for [`Stumbling`].
 use crate::{Atomics, PROTOCOL, laid_out, low_half};
+#[cfg(carrick_planted)]
+use core::num::NonZeroU64;
 use core::{
     fmt,
+    num::NonZeroU32,
     sync::atomic::{
         AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
@@ -285,15 +288,20 @@ pub enum Spots {
     /// There, and at every place that anybody comes to after that.
     From(Place),
     /// At one place of so many, by chance. If it's of 1, at every place. The same seed gives the same places.
+    ///
+    /// There is no one place of none:
+    /// ```compile_fail,E0308
+    /// let _ = carrick_wire::Spots::Often { one_in: 0, seed: 0 };
+    /// ```
     Often {
         /// Bare: a count of places.
-        one_in: u32,
+        one_in: NonZeroU32,
         /// Bare: any number.
         seed: u64,
     },
 }
 impl Spots {
-    /// Bare: a word of [`Stumbling`], for each of these. From [`OFTEN`](Spots::OFTEN) on it's one place of so many.
+    /// Bare: a word of [`Stumbling`], for each of these. All that are above them say one place of how many: [`often`](Spots::often).
     const NOWHERE: u32 = 0;
     /// Bare: as above.
     const AT: u32 = 1;
@@ -301,8 +309,6 @@ impl Spots {
     const FROM: u32 = 2;
     /// Bare: as above.
     const LATE: u32 = 3;
-    /// Bare: as above.
-    const OFTEN: u32 = 3;
     /// Two words of [`Stumbling`].
     ///
     /// Bare: this makes them.
@@ -312,8 +318,24 @@ impl Spots {
             Spots::At(place) => (Self::AT, place.word()),
             Spots::Late(place) => (Self::LATE, place.word()),
             Spots::From(place) => (Self::FROM, place.word()),
-            Spots::Often { one_in, seed } => (Self::OFTEN.saturating_add(one_in), seed),
+            Spots::Often { one_in, seed } => (Self::often(one_in), seed),
         }
+    }
+    /// Bare: a word of [`Stumbling`], and this makes it.
+    fn often(one_in: NonZeroU32) -> u32 {
+        let from = if crate::wrong!(OftenIsLate) {
+            Self::FROM
+        } else {
+            Self::LATE
+        };
+        from.saturating_add(one_in.get())
+    }
+    /// The other way. `None` if the word says something else.
+    ///
+    /// Bare: a word of [`Stumbling`].
+    #[cfg(carrick_planted)]
+    fn one_in(word: u32) -> Option<NonZeroU32> {
+        NonZeroU32::new(word.checked_sub(Self::LATE)?)
     }
 }
 
@@ -361,10 +383,10 @@ const SPREADS: u64 = 0x9e37_79b9_7f4a_7c15;
 ///
 /// Bare: any numbers.
 #[cfg(carrick_planted)]
-const fn is_one_of(all: u64, number: u64, seed: u64) -> bool {
+fn is_one_of(all: NonZeroU64, number: u64, seed: u64) -> bool {
     let mixed = (number ^ seed).wrapping_mul(SPREADS);
     let mixed = (mixed ^ (mixed >> 29)).wrapping_mul(SPREADS);
-    (mixed >> 32).is_multiple_of(all)
+    (mixed >> 32).is_multiple_of(all.get())
 }
 #[repr(C)]
 struct Row {
@@ -465,7 +487,7 @@ impl Stumbling {
                 row.first.store(word, Relaxed)
             }
             // So each has the same chance to stay.
-            if is_one_of(turn.saturating_add(1), word, at) {
+            if is_one_of(NonZeroU64::MIN.saturating_add(turn), word, at) {
                 row.any.store(word, Relaxed)
             }
         } else {
@@ -485,10 +507,8 @@ impl Stumbling {
             }
             // Only the control thread comes to a place twice.
             Spots::LATE => word == at,
-            Spots::FROM => {
-                word == at && self.now_it_is(Spots::FROM, Spots::OFTEN.saturating_add(1))
-            }
-            often => is_one_of(often.saturating_sub(Spots::OFTEN).into(), word, at),
+            Spots::FROM => word == at && self.now_it_is(Spots::FROM, Spots::often(NonZeroU32::MIN)),
+            often => Spots::one_in(often).is_some_and(|all| is_one_of(all.into(), word, at)),
         }
     }
     /// False if it was another CPU.

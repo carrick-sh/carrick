@@ -1,0 +1,31 @@
+{
+  "program": "users",
+  "arch": "x86_64",
+  "program_sha256": "8aa6517cc7a4b15a8fe27d809710248b77559ba73ce6e590a8a8d6494adc90e6",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 772,
+  "stdout_sha256": "55707f3558306f15d9a72d6aa481e62e4c47870d785bde5c92a64c4762a29b02",
+  "stdout": "a program of root\n  its user 0\n  whose rights it has 0\n  its group 0\n  the group whose rights it has 0\n  the same with anything in the registers 1\nsetuid\n  root again 0\n  with anything in the other registers 0\n  only the low half counts 0\n  the largest number of 32 bits -22\n  the largest number -22\n  the largest number of 32 bits, and 1 above it -22\nsetgid\n  root again 0\n  with anything in the other registers 0\n  only the low half counts 0\n  the largest number of 32 bits -22\n  the largest number -22\n  the largest number of 32 bits, and 1 above it -22\nafter all that\n  its user 0\n  whose rights it has 0\n  its group 0\n  the group whose rights it has 0\na child\n  its user 0\n  whose rights it has 0\n  its group 0\n  the group whose rights it has 0\n  setuid 0\n  setgid 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "fac2aa8a3a1c96e07a18ada83cfd9d521a6ff8249a1a2fafe20dcfead9456879",
+    "noticed": [
+      1,
+      56,
+      61,
+      102,
+      104,
+      105,
+      106,
+      107,
+      108
+    ],
+    "unnoticed": []
+  }
+}

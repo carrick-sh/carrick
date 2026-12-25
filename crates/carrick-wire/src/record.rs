@@ -1,9 +1,13 @@
 //! What a kernel leaves for whoever reads the wreckage: one ring of events and one crash record for
 //! each CPU. The host may read both at any time.
-use crate::{Atomics, laid_out};
+use crate::{Atomics, index, laid_out, wrong};
 use core::{
+    fmt,
     mem::offset_of,
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64},
+    sync::atomic::{
+        AtomicU8, AtomicU32, AtomicU64,
+        Ordering::{Relaxed, Release},
+    },
 };
 
 #[repr(u32)]
@@ -154,6 +158,38 @@ pub struct CrashRecord {
     pub site: [AtomicU64; 5],
     /// UTF-8, cut short if it doesn't fit.
     pub text: [AtomicU8; 456],
+}
+
+impl CrashRecord {
+    /// For the CPU whose record this is, once its kernel gives up.
+    pub fn last_words(&self) -> LastWords<'_> {
+        LastWords { to: self, many: 0 }
+    }
+}
+/// Writes a [`CrashRecord`]'s text, as far as there is room for it. Nobody reads it before [`end`](LastWords::end), and that says how much
+/// is there: nobody else counts it.
+pub struct LastWords<'a> {
+    to: &'a CrashRecord,
+    /// Bare: a count of bytes.
+    many: u32,
+}
+impl fmt::Write for LastWords<'_> {
+    /// An error if some of it was left out.
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            let place = self.to.text.get(index(self.many.into()));
+            if place.is_some() || wrong!(WhatIsLeftOutCounts) {
+                self.many = self.many.saturating_add(1)
+            }
+            place.ok_or(fmt::Error)?.store(byte, Relaxed)
+        }
+        Ok(())
+    }
+}
+impl LastWords<'_> {
+    pub fn end(self) {
+        self.to.text_len.store(self.many, Release)
+    }
 }
 
 // SAFETY: every field is an atomic, and the assertions below leave no room for padding.

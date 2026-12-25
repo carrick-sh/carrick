@@ -992,15 +992,9 @@ fn whatever_is_damaged_has_an_answer() {
     }
     assert!(heads > 11 * 20, "only {heads} heads were refused");
     assert!(trees > 1000, "only {trees} trees were damaged");
-    // Only a folder has a name of its own, and a device has no bytes. Any other word is noticed or shows somewhere.
-    let (size, begins, own) = (16, 24, 40);
-    let nobodys = [
-        ("file", own),
-        ("link", own),
-        ("special", size),
-        ("special", begins),
-        ("special", own),
-    ];
+    // A device has no bytes. Any other word is noticed or shows somewhere.
+    let (size, begins) = (16, 24);
+    let nobodys = [("special", size), ("special", begins)];
     assert_eq!(unseen, BTreeSet::from(nobodys));
 }
 
