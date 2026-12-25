@@ -286,6 +286,7 @@ fn never_ran(why: StartError) -> End {
         StartError::NoMemory => How::OutOfMemory,
         StartError::NoPersonality
         | StartError::BadProgram
+        | StartError::NotFound
         | StartError::SharedPage
         | StartError::Killed => How::Killed,
     };
@@ -313,7 +314,7 @@ impl<S: Sys> Kernel<S> {
         };
         let place = Vacant::new(at)?;
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
-        let thread = self.new_thread(at, id, Some(program), Begin::Load(kind, what))?;
+        let thread = self.new_thread(at, id, Some(program), Begin::Load(what))?;
         container.begin(at, place, &thread)?;
         Ok(process)
     }
@@ -388,13 +389,20 @@ impl<S: Sys> Members<S> {
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
-        let Some(thread) = self.thread.as_ref().filter(|_| first) else {
+        let Some(thread) = &self.thread else {
             return;
         };
         if end.how == How::OutOfMemory {
-            thread.errand.note(Noted::Ended)
+            let noted = if first {
+                Noted::Ended
+            } else {
+                Noted::EndedBefore
+            };
+            if first || !wrong!(NobodySaysItCameSecond) {
+                thread.errand.note(noted)
+            }
         }
-        if !wrong!(KillTellsNobody) {
+        if first && !wrong!(KillTellsNobody) {
             thread.kill(at)
         }
     }

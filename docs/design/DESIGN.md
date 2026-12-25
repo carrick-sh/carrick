@@ -183,8 +183,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 18], _room: [AtomicU64; 13], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 20], _room: [AtomicU64; 11], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -526,6 +526,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 
 ```rust
 pub trait ThreadRole<A: Arch>: Send + Sync {
+    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // only on a launch's first thread
     fn syscall(&self, cx: &mut Cx<A>, imm: u16);
     fn trouble(&self, cx: &mut Cx<A>, t: Trouble);  // a fault the core couldn't resolve
     fn attention(&self, cx: &mut Cx<A>, bits: Alerts);
@@ -540,7 +541,6 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
 pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
-    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3] }
@@ -561,8 +561,9 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, p
 ```rust
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
-    Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
+    Open { stream: StreamId, offer: Offer },          Close { stream: StreamId, after: u32 },
+    Recv { stream: StreamId, ring: Span, first: u64, room: u32 },
+    Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped

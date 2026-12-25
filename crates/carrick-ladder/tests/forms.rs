@@ -112,7 +112,7 @@ fn does(case: &Case) -> Result<Did, String> {
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
     let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
-    let unwritten = counts.kernel[Count::UnknownCall as usize];
+    let unwritten = gaps(|what| counts.kernel[what as usize]);
     if unwritten > without {
         return Ok(Did::Unwritten);
     }
@@ -125,6 +125,10 @@ fn does(case: &Case) -> Result<Did, String> {
     let did = digest(case, &output)?;
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
+}
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(count: impl Fn(Count) -> u64) -> u64 {
+    count(Count::UnknownCall) + count(Count::HandlerMissed)
 }
 fn says(why: impl Debug) -> String {
     format!("{why:?}")
@@ -152,7 +156,7 @@ fn watches(
         if now != turns {
             (turns, last) = (now, Instant::now());
         }
-        if !killed && machine.count_so_far(Count::UnknownCall) > without {
+        if !killed && gaps(|what| machine.count_so_far(what)) > without {
             program.kill().map_err(says)?;
             killed = true
         }

@@ -67,9 +67,6 @@ where
         let thread = as_dyn!(thread, dyn ThreadRole<S>);
         Ok(Roles { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        load_code(cx, &what.payload)
-    }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
@@ -78,6 +75,9 @@ impl<S: Sys> ThreadRole<S> for Thread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        load_code(cx, &what.payload)
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
@@ -178,6 +178,7 @@ const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
 const PIPE2: u64 = 293;
 const PRLIMIT64: u64 = 302;
+const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
@@ -420,14 +421,14 @@ fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
     let _uncounted = in_this_order_on(linux(), family, begins, places);
 }
 /// The same on this machine. Says what was counted as unwritten.
-fn in_this_order_on(host: Host, family: Family, begins: Begin, places: &[u64]) -> u64 {
-    let (news, unwritten) = goes_through_on(host, family, begins, places);
+fn in_this_order_on(host: Host, family: Family, begins: Begin, places: &[u64]) -> Gaps {
+    let (news, gaps) = goes_through_on(host, family, begins, places);
     let well = news.contains(&(1, EXITED));
     assert!(
         well,
         "a wait takes them in the order in which they came: {news:?}"
     );
-    unwritten
+    gaps
 }
 /// This process and its children are the whole container. Lets go of these places one after the other, each time after all
 /// that can happen has happened. Says what the host has heard of the first process.
@@ -440,14 +441,14 @@ fn goes_through_on(
     family: Family,
     begins: Begin,
     places: &[u64],
-) -> (Vec<(u32, News)>, u64) {
+) -> (Vec<(u32, News)>, Gaps) {
     let mut one = OneByOne::on(host);
-    let (last, unwritten) = one.goes_through(&family, begins, places);
+    let (last, gaps) = one.goes_through(&family, begins, places);
     // With a program that never ends the machine wouldn't stop. Whoever gets the news says what is wrong.
     if let News::Ended(_) = last {
         stop(one.host)
     }
-    (one.slow.news, unwritten)
+    (one.slow.news, gaps)
 }
 /// Two children have ended before their parent waits for any. It gets the one that it made first, though that one ended last:
 /// #4694, fact 1, on real Linux.
@@ -672,7 +673,11 @@ fn a_child_has_a_copy_of_what_its_parent_said() {
     remembers(&mut all, ROBUST);
     all.ends();
     alone("a_child_has_a_copy_of_what_its_parent_said", || {
-        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
     })
 }
 /// A program can say what it wants done with each signal, up to the last one, and its child wants the same: fork(2).
@@ -697,7 +702,11 @@ fn a_child_has_every_action_of_its_parent() {
     all.waits_for_a_good_one(2);
     all.ends();
     alone("a_child_has_every_action_of_its_parent", || {
-        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
     })
 }
 /// A child has each of its parent's limits, getrlimit(2). For four of them nobody has written a change: `prlimit64`.
@@ -733,15 +742,44 @@ fn a_child_has_every_limit_of_its_parent() {
     all.waits_for_a_good_one(2);
     all.ends();
     alone("a_child_has_every_limit_of_its_parent", || {
-        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
     })
 }
-/// Runs it as a container of its own, and it has to end well. Returns how many unwritten cases were counted.
-fn gaps_of(all: &Family, begins: Begin) -> u64 {
+/// Runs it as a container of its own, and it has to end well. Returns what was counted.
+fn gaps_of(all: &Family, begins: Begin) -> Gaps {
     let mut one = OneByOne::new();
     let gaps = one.gaps_of(all, begins);
     stop(one.host);
     gaps
+}
+/// What nobody has written, and a program would have needed it. Each kind has a count of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gaps {
+    /// Calls, and all else but handlers.
+    unwritten: u64,
+    handlers: u64,
+}
+impl Gaps {
+    const NONE: Gaps = Gaps {
+        unwritten: 0,
+        handlers: 0,
+    };
+    fn unwritten(unwritten: u64) -> Self {
+        Gaps {
+            unwritten,
+            ..Gaps::NONE
+        }
+    }
+    fn handlers(handlers: u64) -> Self {
+        Gaps {
+            handlers,
+            ..Gaps::NONE
+        }
+    }
 }
 /// A machine that runs such containers one after the other.
 struct OneByOne {
@@ -757,15 +795,18 @@ impl OneByOne {
         let slow = Slow::new(PAGE);
         OneByOne { host, slow, ran: 0 }
     }
-    fn gaps_of(&mut self, all: &Family, begins: Begin) -> u64 {
-        let (end, unwritten) = self.goes_through(all, begins, &[]);
+    fn gaps_of(&mut self, all: &Family, begins: Begin) -> Gaps {
+        let (end, gaps) = self.goes_through(all, begins, &[]);
         assert_eq!(end, EXITED, "how the parent ended");
-        unwritten
+        gaps
     }
     /// Lets go of these places one after the other, each time after all that can happen has happened. Says the last that the host
-    /// has heard of the first process, and how many unwritten cases were counted.
-    fn goes_through(&mut self, all: &Family, begins: Begin, places: &[u64]) -> (News, u64) {
-        let counted = |host: &Host| host.counts()[Count::UnknownCall as usize];
+    /// has heard of the first process, and what was counted.
+    fn goes_through(&mut self, all: &Family, begins: Begin, places: &[u64]) -> (News, Gaps) {
+        let counted = |host: &Host| {
+            let counts = host.counts();
+            [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
+        };
         let before = counted(&self.host);
         places.iter().for_each(|&at| self.host.hold(at));
         self.ran += 1;
@@ -784,7 +825,12 @@ impl OneByOne {
         }
         let &(whose, news) = self.slow.news.last().expect("the launch");
         assert_eq!(whose, self.ran, "news of another one");
-        (news, counted(&self.host) - before)
+        let after = counted(&self.host);
+        let gaps = Gaps {
+            unwritten: after[0] - before[0],
+            handlers: after[1] - before[1],
+        };
+        (news, gaps)
     }
 }
 /// A child has its parent's handler, and makes a mistake. The handler doesn't run before slice 5, so that is counted, and the
@@ -814,7 +860,11 @@ fn a_childs_handler_that_doesnt_run_is_counted() {
     }
     all.ends();
     alone("a_childs_handler_that_doesnt_run_is_counted", || {
-        assert_eq!(gaps_of(&all, begins), 1, "handlers were counted")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::handlers(1),
+            "handlers were counted"
+        )
     })
 }
 /// A program with a handler for SIGCHLD hears on Linux of its child's end. That handler doesn't run before slice 5, so it's
@@ -860,9 +910,10 @@ fn what_a_child_sends_is_counted() {
                 all.ends();
                 one.gaps_of(&all, begins)
             };
+            let not_run = Gaps::handlers(not_run);
             assert_eq!(gaps(false, false), not_run, "{name}");
             assert_eq!(gaps(true, true), not_run, "{name}, once it's let through");
-            assert_eq!(gaps(true, false), 0, "{name}, and it's held back");
+            assert_eq!(gaps(true, false), Gaps::NONE, "{name}, and it's held back");
         }
         stop(one.host)
     })
@@ -905,9 +956,21 @@ fn a_handler_for_a_sent_signal_is_counted() {
                 all.ends();
                 one.gaps_of(&all, begins)
             };
-            assert_eq!(gaps(false, false), 1, "{signal:?}, and it's sent");
-            assert_eq!(gaps(true, true), 1, "{signal:?}, once it's let through");
-            assert_eq!(gaps(true, false), 0, "{signal:?}, and it's held back");
+            assert_eq!(
+                gaps(false, false),
+                Gaps::handlers(1),
+                "{signal:?}, and it's sent"
+            );
+            assert_eq!(
+                gaps(true, true),
+                Gaps::handlers(1),
+                "{signal:?}, once it's let through"
+            );
+            assert_eq!(
+                gaps(true, false),
+                Gaps::NONE,
+                "{signal:?}, and it's held back"
+            );
         }
         stop(one.host)
     })
@@ -941,7 +1004,11 @@ fn a_signal_that_stops_is_unwritten() {
     all.does(sends(1, tstp));
     all.ends();
     alone("a_signal_that_stops_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 3, "stops were counted")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(3),
+            "stops were counted"
+        )
     })
 }
 /// Linux writes as much of the set as `rt_sigpending` is asked for: it's an unwritten case, and nothing is written. A set that is too
@@ -962,7 +1029,11 @@ fn half_a_set_is_unwritten() {
     all.finds(&[0]);
     all.ends();
     alone("half_a_set_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 3, "short sets were counted")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(3),
+            "short sets were counted"
+        )
     })
 }
 /// A child asks its own child to say its end with another signal than SIGCHLD: `clone`. That is unwritten, and there is no child.
@@ -977,7 +1048,11 @@ fn a_child_with_another_last_signal_is_unwritten() {
     all.waits_for_nobody();
     all.ends();
     alone("a_child_with_another_last_signal_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 3, "clones were counted")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(3),
+            "clones were counted"
+        )
     })
 }
 /// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
@@ -1014,11 +1089,16 @@ fn an_orphan_that_had_ended_is_heard() {
     all.waits_for_nobody();
     all.ends();
     alone("an_orphan_that_had_ended_is_heard", || {
-        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
     })
 }
 /// SIGQUIT ends a process, and it may leave a core file: `RLIMIT_CORE`. Linux writes one and says so in the status, core(5), and
-/// we do neither. So that is counted. Nobody counts a process that may not leave one, or a signal that never does.
+/// we do neither. So that is counted. Nobody counts a process that may not leave one, by its limit or because it said so, or a
+/// signal that never does.
 #[test]
 fn a_core_that_nobody_writes_is_counted() {
     const NOWHERE: u64 = 8;
@@ -1027,11 +1107,12 @@ fn a_core_that_nobody_writes_is_counted() {
     let segv = Signal::SIGSEGV.get().into();
     alone("a_core_that_nobody_writes_is_counted", || {
         let mut one = OneByOne::new();
-        let got = [0, u64::MAX].map(|longest| {
+        let got = [(0, 1), (u64::MAX, 1), (u64::MAX, 0)].map(|(longest, may)| {
             let fault = (Step::Load(NOWHERE), segv);
             [sends(SIGQUIT), sends(SIGTERM), fault].map(|(ends, status)| {
                 let mut all = Family::new();
                 let child = all.here();
+                all.asks([PRCTL, 4, may], ().into());
                 all.0.push(ends);
                 all.ends();
                 let begins = all.here();
@@ -1043,7 +1124,8 @@ fn a_core_that_nobody_writes_is_counted() {
                 one.gaps_of(&all, begins)
             })
         });
-        assert_eq!(got, [[0, 0, 0], [1, 0, 1]], "cores were counted");
+        let counted = [[0, 0, 0], [1, 0, 1], [0, 0, 0]].map(|row| row.map(Gaps::unwritten));
+        assert_eq!(got, counted, "cores were counted");
         stop(one.host)
     })
 }
@@ -1083,7 +1165,11 @@ fn a_call_about_a_relative_is_unwritten() {
     asks_both(&mut all, 1, 2);
     all.ends();
     alone("a_call_about_a_relative_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 6, "calls about others were counted")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(6),
+            "calls about others were counted"
+        )
     })
 }
 /// A child is the last one that has an output, and it ends while its parent sleeps in a wait. The host hears that the output is
@@ -1675,8 +1761,8 @@ fn a_writer_hears_how_much_went_in() {
             all.asks([CLOSE, 3, 0], ().into());
             all.waits_for_one_that(2, ended);
             all.ends();
-            let (end, unwritten) = one.goes_through(&all, begins, &[FIRST]);
-            assert_eq!((end, unwritten), (EXITED, 0), "{name}");
+            let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+            assert_eq!((end, gaps), (EXITED, Gaps::NONE), "{name}");
         }
         stop(one.host)
     })
@@ -1726,8 +1812,8 @@ fn a_signal_ends_a_pipes_wait() {
                 all.waits_for_one_that(2 + n, number)
             }
             all.ends();
-            let (end, unwritten) = one.goes_through(&all, begins, &places);
-            assert_eq!((end, unwritten), (EXITED, 0), "{name}, signal {number}");
+            let (end, gaps) = one.goes_through(&all, begins, &places);
+            assert_eq!((end, gaps), (EXITED, Gaps::NONE), "{name}, signal {number}");
         }
         stop(one.host)
     })
@@ -2173,7 +2259,11 @@ fn what_a_pipe_cant_do_is_counted() {
     all.0.push(Step::Call([PIPE2, OWN, DIRECT]));
     all.ends();
     alone("what_a_pipe_cant_do_is_counted", || {
-        assert_eq!(gaps_of(&all, begins), 1, "a pipe of packets")
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(1),
+            "a pipe of packets"
+        )
     })
 }
 const GET_SIZE: u64 = 1032;
@@ -2847,13 +2937,6 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         let thread = as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
         Ok(Roles { process, thread })
     }
-    fn load(
-        &self,
-        cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
-    ) -> Result<(), StartError> {
-        self.linux.load(cx, what)
-    }
     fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
         self.linux.audit(idle)
     }
@@ -2912,6 +2995,13 @@ fn each_place(
     places
 }
 impl ThreadRole<Real<FakeCpu>> for ShortThread {
+    fn load(
+        &self,
+        cx: &mut Cx<'_, Real<FakeCpu>>,
+        what: &Launch<Real<FakeCpu>>,
+    ) -> Result<(), StartError> {
+        self.0.load(cx, what)
+    }
     /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let before = cx.regs().clone();
@@ -3059,6 +3149,16 @@ fn a_promise_is_for_one_mapping() {
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
+    // Reading is enough for that, as on a Linux that uses large pages by itself.
+    all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
+    all.maps(first, READ, 0, true);
+    all.maps(second, READ, 0, true);
+    opens_each(&mut all);
+    all.finds_at(PLACE.into(), 0);
+    all.allows(both, READ, true);
+    has_no_child(&mut all);
+    all.allows(both, WRITE, true);
+    has_no_child(&mut all);
     // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
     all.maps(both, WRITE, 0, true);
     has_no_child(&mut all);
@@ -3177,8 +3277,9 @@ fn a_new_program_has_its_own_heap() {
 /// Linux's rules for what may be promised to a program, as a plain list. Each entry is three eighths of all memory, so two of
 /// them fit and three don't.
 ///
-/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these. In 858,000 calls no answer was another
-/// one. A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
+/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these that only write. In 858,000 calls no
+/// answer was another one. Nor in 364,000 calls of 20,100 programs that also read, as long as Linux may use large pages by itself
+/// (`docs/linux.md`). A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
 #[derive(Default)]
 struct Promises([Option<Promised>; 8]);
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3279,7 +3380,7 @@ impl Promises {
     }
 }
 const MAY_WRITE: u32 = 3;
-/// Programs that map, unmap, protect and touch at random, and fork now and then. Each answer has to be the list's.
+/// Programs that map, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
 #[test]
 fn promises_are_kept_as_a_list_says() {
     const PROGRAMS: u32 = 150;
@@ -3296,7 +3397,7 @@ fn promises_are_kept_as_a_list_says() {
             let n = 1 + dice.below(4.min(8 - first));
             let may = [0, 1, MAY_WRITE][dice.below(3)];
             let here = Promises::place(first, n);
-            match dice.below(16) {
+            match dice.below(18) {
                 0..6 => {
                     let waived = dice.below(4) == 0;
                     let works = list.map(first, n, may, waived);
@@ -3318,7 +3419,12 @@ fn promises_are_kept_as_a_list_says() {
                 12 | 13 if list.0[first].is_some_and(|one| one.may == MAY_WRITE) => {
                     list.touch(first);
                     all.0.push(Step::Store(here[0].into(), 1));
-                    said.push(format!("touch {first}"))
+                    said.push(format!("write {first}"))
+                }
+                16 | 17 if list.0[first].is_some_and(|one| one.may != 0) => {
+                    list.touch(first);
+                    all.0.push(Step::Load(here[0].into()));
+                    said.push(format!("read {first}"))
                 }
                 14 | 15 if list.can_fork() => {
                     number += 1;

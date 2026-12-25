@@ -9,14 +9,15 @@ use carrick_cpu_x86::Regs;
 use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{
-    AllIdle, Cx, Finding, Kinds, Launch, Personality, Real, Roles, drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Personality, Real, Roles, ThreadRole, Trouble,
+    drain_here, run,
 };
 use carrick_linux_abi::{
     Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, First, Payload, SegmentBase,
     Word, X86_64,
 };
-use carrick_mem::{Array, Counted, NoMemory, Sys};
-use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_mem::{Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
     PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index,
@@ -507,7 +508,7 @@ impl Slow {
             Request::Open { stream, .. } => {
                 self.open.insert(stream.0, Vec::new());
             }
-            Request::Close { stream } => self.closed.extend(self.open.remove(&stream.0)),
+            Request::Close { stream, .. } => self.closed.extend(self.open.remove(&stream.0)),
             Request::Send { stream, .. } => {
                 self.sent += 1;
                 return self.sends.push((stream, asked));
@@ -541,14 +542,62 @@ impl Dice {
     }
 }
 
+/// A personality whose programs are the toy's, once they have loaded in its own way.
+pub trait Loads<S: Sys>: Send + Sync {
+    /// `toy` is the thread's role there.
+    fn loads(
+        &self,
+        cx: &mut Cx<'_, S>,
+        what: &Launch<S>,
+        toy: &dyn ThreadRole<S>,
+    ) -> Result<(), StartError>;
+}
+/// The first thread of such a program. Whatever its children do is just the toy.
+pub struct Thread<S: Sys> {
+    toy: Ref<dyn ThreadRole<S>>,
+    all: &'static dyn Loads<S>,
+}
+impl<S: Sys> Thread<S> {
+    /// From the toy's roles. `all` is the personality.
+    pub fn of(
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<Thread<S>>,
+        Roles { process, thread }: Roles<S>,
+        all: &'static dyn Loads<S>,
+    ) -> Result<Roles<S>, StartError> {
+        let thread = Ref::new(at, pool, Thread { toy: thread, all })?;
+        let thread = as_dyn!(thread, dyn ThreadRole<S>);
+        Ok(Roles { process, thread })
+    }
+}
+impl<S: Sys> Pooled for Thread<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> ThreadRole<S> for Thread<S> {
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        self.all.loads(cx, what, &*self.toy)
+    }
+    fn syscall(&self, cx: &mut Cx<'_, S>, imm: u16) {
+        self.toy.syscall(cx, imm)
+    }
+    fn trouble(&self, cx: &mut Cx<'_, S>, trouble: Trouble) {
+        self.toy.trouble(cx, trouble)
+    }
+    fn attention(&self, cx: &mut Cx<'_, S>, alerts: Alerts) {
+        self.toy.attention(cx, alerts)
+    }
+    fn ending(&self, cx: &mut Exiting<'_, S>) {
+        self.toy.ending(cx)
+    }
+}
 /// A personality whose programs sleep for an hour, and then are the toy's.
-pub struct Sleeper<S: Sys>(Toy<S>, Gate<Never, ObjectL, S>);
+pub struct Sleeper<S: Sys>(Toy<S>, Pool<Thread<S>>, Gate<Never, ObjectL, S>);
 pub const SLEEPER: PersonalityName = PersonalityName::of(b"sleeper");
 /// So long.
 pub const HOUR: Ticks = Ticks(3600 * FakeCpu::HZ);
 impl<S: Sys> Default for Sleeper<S> {
     fn default() -> Self {
-        Sleeper(Toy::new(|| ()), Gate::new(Never))
+        Sleeper(Toy::new(|| ()), Pool::new::<S>(), Gate::new(Never))
     }
 }
 struct Never;
@@ -560,6 +609,25 @@ impl State for Never {
         false
     }
     fn take(&mut self, (): &()) {}
+}
+impl<S: Sys> Loads<S> for Sleeper<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn loads(
+        &self,
+        cx: &mut Cx<'_, S>,
+        what: &Launch<S>,
+        toy: &dyn ThreadRole<S>,
+    ) -> Result<(), StartError> {
+        let until = Until {
+            deadline: Some(Ticks(S::A::now().0 + HOUR.0)),
+            ..Until::default()
+        };
+        let slept = self.2.wait(&mut cx.at, &cx.me, (), until);
+        assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
+        toy.load(cx, what)
+    }
 }
 impl<S: Sys> Personality<S> for Sleeper<S>
 where
@@ -573,16 +641,8 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        self.0.admit(at, what)
-    }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let until = Until {
-            deadline: Some(Ticks(S::A::now().0 + HOUR.0)),
-            ..Until::default()
-        };
-        let slept = self.1.wait(&mut cx.at, &cx.me, (), until);
-        assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
-        self.0.load(cx, what)
+        let roles = self.0.admit(at, what)?;
+        Thread::of(at, &self.1, roles, self)
     }
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         self.0.audit(idle)

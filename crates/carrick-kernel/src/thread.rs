@@ -1,6 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble,
+    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
     drain::catch_up,
     drain_here,
     trace::{count, trace},
@@ -48,7 +48,7 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(&'static dyn Personality<S>, Launch<S>),
+    Load(Launch<S>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -149,10 +149,10 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(kind, what) => {
+            Begin::Load(what) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(kind, what));
+                Self::run_program(this, at, me, &mut regs, |cx| cx.load(what));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
@@ -323,9 +323,15 @@ impl<'a, S: Sys> Cx<'a, S> {
         (must(checks, "only a checked build counts").out_if_alone)(&mut self.at)
     }
     /// Says whether the new program may run.
-    fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {
-        self.program.role.begins(self);
-        let loaded = kind.load(self, &what);
+    fn load(&mut self, what: Launch<S>) -> bool {
+        let is_late = wrong!(LoadsBeforeItBegins);
+        if !is_late {
+            self.program.role.begins(self)
+        }
+        let loaded = self.program.role.load(self, &what);
+        if is_late {
+            self.program.role.begins(self)
+        }
         let Launch { payload, stdio, .. } = what;
         drop(stdio);
         if wrong!(APayloadIsKept) {
@@ -420,8 +426,11 @@ impl<'a, S: Sys> Cx<'a, S> {
                     Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
+                    Err(AccessError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
+                        // Only a test wants that. Somebody else ends the process just before this thread can.
+                        while self.thread.errand.is_late() && self.breathe().is_ok() {}
                         let process = &self.program.process;
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);

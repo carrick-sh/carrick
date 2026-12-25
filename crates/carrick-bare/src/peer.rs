@@ -51,6 +51,9 @@ impl Step {
     pub const SLEEP: u32 = 15;
     /// Doesn't look for replies before `n` of them are there. So this CPU is as late as one can be.
     pub const LATE: u32 = 16;
+    /// The `Close` in slot `n` says how many requests about its stream went out before it. This adds those of the last `REPEAT`,
+    /// because no script can know how many that were.
+    pub const REPEATED: u32 = 17;
 }
 
 pub const PERSONALITY: PersonalityName = PersonalityName::of(b"peer");

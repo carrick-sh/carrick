@@ -260,7 +260,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 ### 3.1 The signatures that several pieces share (C)
 
-**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls.
+**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls (#4862).
 
 *Files:* the new crate `carrick-files`; in `carrick-mem` the types of 3.4; `carrick-wire/src/{boot,command,slot,record,end}.rs`; `carrick-kernel/src/{control,role}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `signal.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,payload}.rs`; the ladder's `tests/interface/`, `tests/stumble.rs`; and the lines elsewhere that name `Recv` or `Close` and wouldn't build otherwise (`stream.rs`, `jobs.rs`, the tests' hosts).
 
@@ -323,68 +323,72 @@ The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machi
   - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, Linux ends it with SIGBUS. So does any read by the host itself. **A Mac differs:** macOS 27.0.1 goes on giving that process the old bytes, also of pages that weren't in its memory. Nobody promises that. The tests in `carrick-machine/tests/ram.rs` say what may happen on each. Nobody has asked yet what a guest sees under Hypervisor.framework.
 - *Not chosen:* a copy of the image in the VM's memory. It would stop all this, and give up what makes images cheap.
 
-Only `carrick-files` calls `piece`. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident. That line comes with the crate, in 3.3.
+Only `carrick-files` calls `piece`. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
 
 **`carrick-files`,** which comes whole with 3.3. It was written before anybody needed its signatures alone, so 3.1 has no stubs of it, and no user of them in `tests/interface/`:
 
 ```rust
 /// The packer and the reader of layers use the same types (3.2).
-pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name}};
+pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name, OwnerBytes}};
 
-/// Everything under one root.
-pub struct Tree<S: Sys> { /* private */ }
-impl<S: Sys> Tree<S> {
-    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
-    /// `StartError::BadProgram`.
-    pub fn of_image(bytes: ImageBytes) -> Result<Tree<S>, BadImage>;
-    pub fn root(&self) -> Node<S>;
-}
-
-/// One file, folder, link or device. Cheap to clone. It stays usable for as long as somebody has it.
-pub struct Node<S: Sys> { /* private: in this slice, a tree and a number */ }
+/// One file, folder, link or device. A small value, cheap to clone, and usable for as long as somebody has it.
+pub struct Node<S: Sys> { /* private: in this slice, an image and a number */ }
 
 pub struct FileId { pub tree: TreeId, pub nr: u64 }
 pub enum Kind { File, Folder, Link, Special }
 pub struct Attr {
-    pub id: FileId, pub kind: Kind, pub size: u64, pub links: u32, pub modified: WallTime,
+    pub id: FileId,
+    /// This one counts, also if the owner's bytes say something else.
+    pub kind: Kind,
+    pub size: u64, pub links: u32, pub modified: WallTime,
     /// May anybody run it? For a kind of program that has no other rights.
     pub runnable: bool,
     /// What only the kind that wrote it understands.
-    pub owner: [u8; 24],
+    pub owner: OwnerBytes,
 }
-/// A number for each `Tree` of a machine, from a counter, so that two images never look like one.
-pub struct TreeId(u64);
-/// A place in a folder's list. 0 is its beginning, and `n` is behind the `n`th name.
+/// Another one for each image, and the same for all containers of one image: 1 to 8,192, by its place in the area for images
+/// (`ImageBytes::number`). Trees of other kinds count from there.
+pub struct TreeId(/* private */);
+/// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
+/// and which one, says nothing.
 pub struct Mark(pub u64);
-/// Why something with a file came to nothing.
-pub enum FileEnd { Ended(Ended), NoMemory, Damaged }
+pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
+pub struct Called<S: Sys> { pub above: Node<S>, pub name: Bytes<S> }
+/// Why something with a file came to nothing. `OtherKind`: it isn't of the kind that can do this.
+pub enum FileEnd { Ended(Ended), NoMemory, Damaged, OtherKind }
+pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 
 impl<S: Sys> Node<S> {
+    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
+    /// `StartError::BadProgram`.
+    pub fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage>;
     pub fn id(&self) -> FileId;
+    pub fn attr<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Attr, FileEnd>;
+    /// What has this name in a folder. It never follows a link.
     pub fn lookup<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, name: Name<'_>, until: Until)
         -> Result<Option<Node<S>>, FileEnd>;
-    /// The root's parent is the root.
+    /// The folder that a folder is in. The root's is the root.
     pub fn parent<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Node<S>, FileEnd>;
-    pub fn attr<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Attr, FileEnd>;
-    /// To a program. Less than it wants only at the end of the file, or because of the program's own memory.
+    /// The same, and its name there. `None` for the root.
+    pub fn called<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until)
+        -> Result<Option<Called<S>>, FileEnd>;
+    /// The names in a folder behind `after`, until `each` breaks off. In the order of their bytes, without `.` and `..`.
+    pub fn list<H: MayWaitForever, B>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, after: Mark, until: Until,
+        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>) -> Result<ControlFlow<B>, FileEnd>;
+    /// To a program: as many bytes as `to` has left. It gives fewer only at the end of the file.
     pub fn read<H: MayWaitForever, L: Iterator<Item = UserRange>>(&self, at: &mut At<'_, H>, me: &Current<'_, S>,
         from: u64, to: &mut Transfer<'_, S, L>, until: Until) -> Result<usize, ReadEnd>;
     /// For the kernel's own eyes: the head of a program, and the first line of a script.
     pub fn look_at<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, from: u64, to: &mut [u8], until: Until)
         -> Result<usize, FileEnd>;
-    /// Where a link leads. All of it, or `FileEnd`.
+    /// Where a link leads. All of it: 1 to 4095 bytes without a zero.
     pub fn target<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Bytes<S>, FileEnd>;
-    /// What is in a folder, behind `after`. `each` says whether it wants more. `.` and `..` aren't among them.
-    pub fn list<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, after: Mark, until: Until,
-        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> bool) -> Result<(), FileEnd>;
-    /// What a folder is called in its parent.
-    pub fn called<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Bytes<S>, FileEnd>;
-    /// For a mapping. Whoever maps the file twice gets pages that agree.
+    /// For a mapping. Whoever maps the file twice gets pages that agree. **3.4 adds this one.**
     pub fn object<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Ref<MemObject<S>>, FileEnd>;
 }
-pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
-pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 ```
+
+#4845 has the reasons for each, and what Linux answers in the cases that lead here.
 
 **To a program, from bytes that nobody changes.** `Transfer::put` wants memory that somebody may write to, and an image's isn't. So 3.2 brings `Transfer::put_bytes(at, me, from: &[u8])`, and `Node::read` uses that.
 
@@ -425,8 +429,8 @@ pub struct First<'a> {
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
 
 1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise.
-2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. *If the thin version of handlers has landed by then,* those two places are gone, and so is this item.
-3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen as many. Until 3.10 it always has.
+2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
+3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen exactly as many. Until 3.10 it always has, and a kernel that says fewer or more is broken.
 4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
 
 *Tests:* `images.rs` and `line.rs` in the ladder take a launch with an image all the way to a program. 3.3 has a toy that opens a flat name, and 3.4 to 3.6 have the others: a Linux walk, and an `mmap` of a node.
@@ -461,7 +465,7 @@ The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`
 - **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. Only where a file's bytes lie depends on the order of the files, because they are written as they come and nobody knows before how many there will be. 3.8 always has the order of the layers. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
-- **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again.
+- **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again. `docs/linux.md` says it.
 
 **The owner's 24 bytes** are a record in `carrick-linux-abi`, because only Linux reads them. All four types are there *(code: `records.rs`)*:
 
@@ -548,7 +552,7 @@ pub struct LaunchSpec { /* as it is, and: */ pub image: Option<Arc<File>> }   //
 
 ### 3.3 Names, nodes and reading (C)
 
-*Files:* `crates/carrick-files/src/{lib,name,tree,image,node}.rs`, its `mistakes.rs`.
+*Files:* `crates/carrick-files/src/{lib,image,node}.rs`, its `mistakes.rs`.
 
 **`Node` is a value: which tree, and which number.** There's no object for each open file, no table of nodes, no count and no lock. A walk allocates nothing for a step. *Why:* the packed file already is what a cache of names would be, sorted and in memory. A second copy would need a lock and an owner, and slice 9 forbids one for host folders anyway. So the answer to "who owns the dentry cache" is: **there is none, and the packed file is the directory.**
 
@@ -556,12 +560,12 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 - **A lookup is a binary search** in the folder's part of the names, by bytes. It's exact: `Makefile` isn't `makefile`.
 - **Whatever is read from the packed file is checked,** each time: numbers against the tables, places against the length. What is wrong is `FileEnd::Damaged`, and a program hears EIO. *Why each time:* the file lies on the host's disk, which can be damaged, and checking all of it at the launch would touch every page of the tables. The kernel never stops for it, because an image comes from outside. This crate can't contain `unsafe` code (`core.md:967`).
-- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So no folder is below itself. In the same way `list` finds names that are out of order. A search by halves among such names ends as always, and may not find one.
+- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So does `list`. So no folder is below itself, and whoever has a folder can go up from it without another look. `list` also finds names that are out of order, also if the list was broken off between the two. A search by halves among such names ends as always, and may not find one.
 - **`read` copies from the image's page straight into the program's,** with `Transfer::put_bytes`. That is one copy (BYTES).
-- **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 has it.
-- **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is the place *behind* that name, so a later call that gets it as `after` goes on with the next. `getdents64` adds `.` and `..`, which are Linux's.
+- **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 cuts a long read into stretches. In the same way, whoever lists a large folder breaks off after some hundred names, breathes, and goes on from the mark.
+- **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is *behind* that name, so a later call that gets it as `after` goes on with the next. In an image it's the name's place. A folder that can change (slice 6) may take other numbers. `getdents64` adds `.` and `..`, which are Linux's.
 
-*Tests:* on the host, over `Image::pack`: `every_name_is_found_and_no_other`; `a_lookup_never_leaves_its_folder`; `each_word_changed`: one number after another in a small packed file is changed, and every operation ends with an answer; `list_goes_on_where_it_was`. *Planted:* `ASearchMissesTheLastName`, `ANumberIsTrusted`, `TheRootHasNoParent`, `ReadGoesPastTheEnd`.
+*Tests* (`carrick-ladder/tests/files.rs`), over packed images on the fake CPU: `every_name_is_found_and_no_other`; `a_lookup_never_leaves_its_folder`; `each_word_changed`: one number after another in a small packed file is changed, and every operation ends with an answer; `two_wrong_numbers_are_damage` and `any_numbers_get_an_answer`: the same with several at once; `a_folder_says_the_way_to_it`; `the_roots_parent_is_the_root`; `list_goes_on_where_it_was`; `names_out_of_order_are_noticed`; `a_read_ends_with_the_file`; `another_kind_is_an_answer`; `a_zero_in_a_link_is_damage`; `a_tree_has_its_images_number`; `attr_says_what_was_packed`; `without_memory_nothing_is_damaged`. *Planted:* `ASearchMissesTheLastName`, `ASearchGoesNextDoor`, `ANumberIsTrusted`, `AnyWayIsRight`, `TheRootHasNoParent`, `AMarkIsTheNameItself`, `AnyOrderWillDo`, `ACallForgetsTheOrder`, `ReadGoesPastTheEnd`, `AFolderReadsAsAnEmptyFile`, `AZeroIsALetter`, `ALinkHasNoSize`, `EachFileHasOneName`, `AnythingRuns`, `NoMemoryIsDamage`, `AllImagesAreOne`.
 
 *Leaves out:* writing, scratch, host folders.
 
@@ -569,7 +573,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 *Stop if* this crate needs anything that only Linux wants (`DESIGN.md`, section 7, slice 3, "Stop if"). `..`, links and permissions aren't in it. `runnable` and `parent` are, because every kind of program wants them.
 
-*Done when* the toy personality opens a flat name in the same image, and reads the same bytes as `first_file`.
+*Done when* the toy personality opens a flat name in an image, and reads its bytes (`toy_image`, and `each_program_reads_its_own_image` on the fake CPU).
 
 ---
 
@@ -868,7 +872,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 - **Two passes.** The first reads only the heads of the archives, and builds the tree. Each file remembers its layer and its place there. The second copies the bytes of those that are still there. So nothing of a removed file is in the pack.
 - **Some contents are never asked for.** Where carrick puts its own file, the image's file has lost its name, and the packer passes over it. Debian 13 and Alpine 3.22 have two such files each *(asked)*. The reader of layers gives one file after the other. So a closure that takes "the next one" gets the bytes of the wrong file. It has to go on until its own number comes.
-- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. A parent that is a link counts only if the *same layer* brings the link. Then it's followed inside the tree, and never leaves it. A link from a lower layer isn't followed: a layer that says `lib/x` has a folder `lib`, and that takes the place of the link, with nothing in it but `x`. Docker does both *(recorded: `in-its-own-link` and `in-a-lower-link` in `carrick-oci/tests/oci/rules.rs`)*.
+- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. A parent that is a link counts only if the *same layer* brings the link. Then it's followed inside the tree, and never leaves it. A link from a lower layer isn't followed: a layer that says `lib/x` has a folder `lib`, and that takes the place of the link, with nothing in it but `x`. Its owner and its mode are those of the folder that the link led to. Docker does both with containerd's store, its default *(recorded: `in-its-own-link`, `in-a-lower-link` and `in-a-lower-link-to-a-private-folder` in `carrick-oci/tests/oci/rules.rs`)*. With overlay2 some machines follow the link (#4843).
 - **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits what all names together take: memory, and the work with them.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
@@ -1016,7 +1020,7 @@ CPU 0: puts it into its outbox, and rings a moment later         the host has se
 `slot.rs` warns of this ("If something is still in another CPU's outbox"), and an output can't get there, because its `Close` waits until the `Send` is back. An input's can't wait for that: the answer may never come. So the host has to know that something is still to come.
 
 - **A yes or no isn't enough.** The kernel only knows that the slot is away. Perhaps the host hasn't seen that `Recv` yet, and perhaps it has answered it, and the answer is still on its way. In the second case it would wait for ever for one that never comes.
-- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense.
+- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too.
 - **Slice 8 needs no more than this** for a `Connect` or a `Send` beside a `Close`.
 - **It mustn't block CPU 1's thread for that,** as `Board::close` does for a short copy *(code: `jobs.rs`)*. CPU 0 may be waiting for CPU 1 at that moment, for a flush, and would never get to its doorbell.
 
@@ -1248,7 +1252,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 3. **All of arm64.** I have no trace from there. I expect other calls, but no other mechanism.
 4. **Where "shared" in `carrick-mem` silently means "copy at a write".** I found `repair` and `rights_now`. A fork, `protect` and `relocate` need the same look. Whoever builds 3.4 should search for each use of `is_shared` first.
 5. **That the packed file fits all images.** Extended attributes are dropped, and `security.capability` is one of them. A program that relies on it is one for slice 7. I haven't looked at how many images have any.
-6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 84 small images. `docs/linux.md` has every one where carrick does something else, and why.
+6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 125 small images, in all three of its ways to unpack them (#4843). `docs/linux.md` has every one where carrick does something else, and why.
 7. **Whether slice 6's overlay fits `Node` as it is.** I think so: a node of scratch remembers which node of the image it covers. `critique.md`'s M20 asks what a mapping of a file sees after somebody writes to that file for the first time. On Linux's overlay it goes on seeing the old one, and I'd do the same. That's slice 6's to decide, and nothing here depends on it.
 8. **The wall clock on a Mac that sleeps.** Not looked at.
 9. **That a stream with one gate does all that it does with two.** I read `stream.rs` and its tests, and built nothing. That's why the output moves first, alone, with its tests unchanged (3.10).

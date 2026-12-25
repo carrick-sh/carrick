@@ -160,6 +160,7 @@ impl KernelFile {
             platform: start.facts.platform,
             seed: seed.0,
             stumbling: stumbling.0,
+            wall: start.facts.wall,
         };
         write(ram, at, bytes_of(&record));
         write(ram, seed, &start.seed);

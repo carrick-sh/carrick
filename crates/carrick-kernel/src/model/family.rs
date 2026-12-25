@@ -207,9 +207,6 @@ impl<S: Sys> Personality<S> for Kin<S> {
         Member::begins(&member, at);
         Ok(roles)
     }
-    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
-        Ok(())
-    }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         unreachable!("the idle check doesn't run here")
     }
@@ -218,6 +215,9 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn begins(&self, cx: &mut Cx<'_, S>) {
         let (process, thread) = (cx.process().clone(), cx.thread().clone());
         (self.member).runs_on(&mut cx.at, Forked { process, thread })
+    }
+    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+        Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let not_told = cx.process().not_told(&mut cx.at.lend());

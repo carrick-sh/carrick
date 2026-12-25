@@ -79,6 +79,10 @@ carrick_wire::mistakes! {
     OnlySigchldsHandlerCounts => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
     /// A handler for a signal that may leave a core file counts when the signal is sent, and again when it's taken.
     AHandlerCountsTwice => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
+    /// A handler that should have run counts as a call that nobody has written.
+    AMissedHandlerIsACall => [
+        "carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent",
+        "carrick-ladder a_childs_handler_that_doesnt_run_is_counted" says "handlers were counted"];
     /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
     AStopDoesNothing => ["carrick-ladder a_signal_that_stops_is_unwritten" says "how the parent ended"];
     /// A process has held SIGTSTP back and lets it through. It goes on, and nobody hears that it should have stopped.
