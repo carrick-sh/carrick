@@ -157,7 +157,7 @@ fn random_programs() {
                     let was = was.map(|(byte, _)| byte);
                     assert_eq!(
                         was, want,
-                        "page {place} of space {n} after program {program}"
+                        "page {place} of space {n} at the end of program {program}"
                     )
                 }
             }
