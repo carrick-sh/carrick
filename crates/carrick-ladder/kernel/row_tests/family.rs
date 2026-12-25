@@ -164,7 +164,10 @@ fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
 /// There are so many processes in it that they aren't all killed in one hold, and the last one forks without a pause.
 /// Somebody ends the container, or its first process leaves. That process hears why, wherever it was in its fork.
 ///
-/// It goes on until a kill has come often enough in the middle of a commit, in each of the two ways.
+/// First the end comes at any moment. Then the process waits with some children that are ready until the end is about to begin,
+/// and commits them one by one. The lock goes to whoever is in line for it, so one of them comes between two holds. By then the
+/// container has ended, and the process, which is the last one in it, hasn't been told. It goes on until that has come often
+/// enough, in each of the two ways.
 fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
     for n in 0.. {
         let met = MET_IN_A_COMMIT.each_ref().map(|met| met.load(Relaxed));
@@ -173,6 +176,10 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
             shared().out[4].store(met[1].into(), Relaxed);
             break;
         }
+        let arranged = n >= rounds();
+        COMMITS_LATE.store(arranged, Relaxed);
+        HAS_CHILDREN.store(false, Relaxed);
+        ENDS_NOW.store(false, Relaxed);
         let first = launch_with(row, Kins::Crowd, n % 2);
         row.wait_for_turn(FIRST);
         turn().with(row.at, |turn, _| turn.0 = 0);
@@ -180,7 +187,13 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
         while Cpu::now().0 < until {
             spin_loop()
         }
+        if arranged {
+            spin_until_or("nobody has its children ready", || {
+                HAS_CHILDREN.load(Acquire)
+            })
+        }
         let (how, others) = if n % 2 == 0 {
+            ENDS_NOW.store(true, Release);
             first.container().end(row.at, Kill::OutOfMemory);
             (OUT_OF_MEMORY, How::OutOfMemory)
         } else {
@@ -201,9 +214,17 @@ const OUT_OF_MEMORY: End = End {
     how: How::OutOfMemory,
     code: 0,
 };
-/// How often a commit has refused though the parent was alive when it began, by who ended the container.
+/// How often a commit has refused though the parent was alive when it began, by who ended the container. The commit holds the
+/// kernel's one lock, so nobody kills the parent meanwhile: the container had ended before.
 static MET_IN_A_COMMIT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const MEETINGS: u32 = 8;
+/// Whether the one that forks waits for the end before it commits, whether it has its children ready, and whether the end is
+/// about to begin.
+static COMMITS_LATE: AtomicBool = AtomicBool::new(false);
+static HAS_CHILDREN: AtomicBool = AtomicBool::new(false);
+static ENDS_NOW: AtomicBool = AtomicBool::new(false);
+/// So many children it has ready. The end begins while it commits them, and one is hardly ever enough for that.
+const READY: usize = 16;
 /// Why the last process has ended that forked for ever.
 static FORKER: AtomicU32 = AtomicU32::new(0);
 /// How many children have gone that were never to run.
@@ -215,6 +236,7 @@ static KEEPS: AtomicBool = AtomicBool::new(false);
 static KEPT: AtomicBool = AtomicBool::new(false);
 /// Who has run so far, a digit for each time.
 static ORDER: AtomicU32 = AtomicU32::new(0);
+const NOT_HEARD: &str = "a time has come, and the loop goes on without a look at the clock";
 /// The program that loops in the kernel has been killed.
 static IS_KILLED: AtomicBool = AtomicBool::new(false);
 
@@ -316,22 +338,31 @@ impl Kin {
             cx.give_way()
         }
     }
-    /// Each time it drops an object, which goes at the next drain point. The first two times nobody waits for this
-    /// CPU: a change of threads would be a drain point too. The third time the first thread does, and kills us.
+    /// Each time it drops an object, which goes at the next drain point. The second time a clock still has that one, and its
+    /// time has come. Until then nobody waits for this CPU: a change of threads would be a drain point too, and a look at the
+    /// clock. The third time the first thread does, and kills us. Then another time comes only as the process ends.
     fn loops(&self, cx: &mut Cx<'_, Machine>) {
         for time in 0..3 {
             if time == 2 {
                 turn().with(&mut cx.at, |turn, _| turn.0 = FIRST)
             }
-            drop(new_bell(&mut cx.at, bells(), false));
+            RANG.store(time != 1, Relaxed);
+            let bell = new_bell(&mut cx.at, bells(), false);
+            if time == 1 {
+                ring_at(&mut cx.at, &bell, Machine::clock(), Cpu::now())
+            }
+            drop(bell);
             let killed = cx.breathe().is_err();
+            assert!(RANG.load(Relaxed), "{NOT_HEARD}");
             assert_eq!(
                 bells().live(),
                 0,
                 "what the loop has dropped is still there"
             );
             if killed {
-                return;
+                let bell = new_bell(&mut cx.at, bells(), false);
+                RANG.store(false, Relaxed);
+                return ring_at(&mut cx.at, &bell, Machine::clock(), Cpu::now());
             }
             let goes_on = IS_KILLED.load(Relaxed);
             assert!(!goes_on, "the loop of a killed program goes on")
@@ -360,32 +391,6 @@ impl Personality<Machine> for Kin {
                 calls,
             },
         )?)
-    }
-    /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        match Kins::read(&what.payload).0 {
-            Kins::KeepsItsCpu => {
-                KEPT.store(true, Release);
-                spin_until(|| !KEEPS.load(Relaxed))
-            }
-            Kins::First => self.takes_turns(cx, 1),
-            Kins::Second => self.takes_turns(cx, 2),
-            Kins::Third => self.takes_turns(cx, 3),
-            Kins::Loops => self.loops(cx),
-            Kins::Keeps
-            | Kins::Changes
-            | Kins::Forks
-            | Kins::IsKilledAsItForks
-            | Kins::KillsItsChild
-            | Kins::GivesUp
-            | Kins::HasNoMemory
-            | Kins::LeavesAChild
-            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
-            Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
-                unreachable!("they are children, and nobody launches one")
-            }
-        }
-        Err(StartError::BadProgram)
     }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         Ok(())
@@ -464,7 +469,7 @@ impl KinThread {
             calls,
         };
         let child = self.kin.roles(&mut cx.at, child)?;
-        cx.fork(child, change)
+        cx.fork(child, |_| true, change)
     }
     fn commit(
         &self,
@@ -612,28 +617,37 @@ impl KinThread {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
         let too_late = too_late();
         loop {
-            let ready = match self.fork(cx, Kins::Leaves, |_| {}) {
-                Ok(ready) => ready,
-                Err(NoFork::Killed(_)) => return,
-                Err(NoFork::NoMemory) => panic!("no memory for a child"),
-            };
-            let mut lived = false;
-            let word = cx.me.word();
-            let made = self.kin.family.with(&mut cx.at, |_, at| {
-                ready.commit(at, |_| {
-                    lived = word.alive().is_ok();
-                    // It takes its time, so a kill often comes just now.
-                    let until = Cpu::now().0 + soon() / 20;
-                    while Cpu::now().0 < until {
-                        spin_loop()
-                    }
-                    Ok::<_, Killed>(())
-                })
-            });
-            if made.is_err() && lived {
-                MET_IN_A_COMMIT[self.how as usize].fetch_add(1, Relaxed);
+            let late = COMMITS_LATE.load(Relaxed);
+            let mut all = [const { None }; READY];
+            for ready in all.iter_mut().take(if late { READY } else { 1 }) {
+                *ready = match self.fork(cx, Kins::Leaves, |_| {}) {
+                    Ok(ready) => Some(ready),
+                    Err(NoFork::Killed(_)) => return,
+                    Err(NoFork::NoMemory) => panic!("no memory for a child"),
+                }
             }
-            if made.is_err() || cx.breathe().is_err() {
+            if late {
+                HAS_CHILDREN.store(true, Release);
+                spin_until_or("the container never ends", || ENDS_NOW.load(Acquire))
+            }
+            for ready in all.into_iter().flatten() {
+                let mut lived = false;
+                let word = cx.me.word();
+                let made = self.kin.family.with(&mut cx.at, |_, at| {
+                    ready.commit(at, |_| {
+                        lived = word.alive().is_ok();
+                        Ok::<_, Killed>(())
+                    })
+                });
+                if made.is_err() && lived {
+                    MET_IN_A_COMMIT[self.how as usize].fetch_add(1, Relaxed);
+                }
+                if made.is_err() {
+                    return;
+                }
+            }
+            // Not between two of them: somebody else may get the CPU then, and the end goes by meanwhile.
+            if cx.breathe().is_err() {
                 return;
             }
             assert!(Cpu::now() < too_late, "nobody has killed it")
@@ -660,6 +674,32 @@ impl Pooled for KinThread {
     }
 }
 impl ThreadRole<Machine> for KinThread {
+    /// A program that has done all it does here says that it never loaded.
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+        match self.does {
+            Kins::KeepsItsCpu => {
+                KEPT.store(true, Release);
+                spin_until(|| !KEEPS.load(Relaxed))
+            }
+            Kins::First => self.kin.takes_turns(cx, 1),
+            Kins::Second => self.kin.takes_turns(cx, 2),
+            Kins::Third => self.kin.takes_turns(cx, 3),
+            Kins::Loops => self.kin.loops(cx),
+            Kins::Keeps
+            | Kins::Changes
+            | Kins::Forks
+            | Kins::IsKilledAsItForks
+            | Kins::KillsItsChild
+            | Kins::GivesUp
+            | Kins::HasNoMemory
+            | Kins::LeavesAChild
+            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
+            Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
+                unreachable!("they are children, and nobody launches one")
+            }
+        }
+        Err(StartError::BadProgram)
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         match cx.regs().call() {
             [PASS, ..] => match self.does {
@@ -697,7 +737,11 @@ impl ThreadRole<Machine> for KinThread {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts an alert")
     }
-    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+    fn ending(&self, _: &mut Exiting<'_, Machine>) {
+        if self.does == Kins::Crowd {
+            ENDS_NOW.store(true, Release)
+        }
+    }
 }
 struct KinProcess {
     does: Kins,
@@ -707,7 +751,11 @@ impl Pooled for KinProcess {
 }
 impl ProcessRole<Machine> for KinProcess {
     /// A child that sleeps needs a while for this. Whoever doesn't wait for it is earlier.
-    fn ending(&self, _: &mut LastOut<'_, Machine>, end: End) {
+    fn ending(&self, last: &mut LastOut<'_, Machine>, end: End) {
+        if self.does == Kins::Loops {
+            last.pauses();
+            assert!(RANG.load(Relaxed), "{NOT_HEARD}")
+        }
         if self.does == Kins::ForksForEver {
             FORKER.store(end.how as u32, Relaxed)
         }

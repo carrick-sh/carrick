@@ -22,7 +22,7 @@ use std::{
         mpsc::channel,
     },
     thread::{self, ThreadId},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const BLOCK: u64 = 2 << 20;
@@ -34,7 +34,7 @@ const STUCK: Duration = Duration::from_secs(20);
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
     ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image",
-    ".globl read_clock, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers",
+    ".globl read_clock, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
     "halt_with_registers:",
@@ -111,6 +111,10 @@ global_asm!(
     "xor edx, edx",
     "wrmsr",
     "iretq",
+    // An interrupt that nobody finishes. No other one comes meanwhile.
+    "never_ends:",
+    "hlt",
+    "jmp never_ends",
     // Reads, runs and then writes the image whose address is in the first word.
     "use_image:",
     "mov rbx, [rdi]",
@@ -178,6 +182,7 @@ unsafe extern "C" {
     static ring: u8;
     static idle: u8;
     static on_host: u8;
+    static never_ends: u8;
     static use_image: u8;
     static read_clock: u8;
     static read_cpuid: u8;
@@ -271,12 +276,15 @@ impl Machine {
             m.set(table, last << 48);
             m.set(table + 8, start);
         }
-        for (vector, to) in [(13u64, at!(on_gp)), (0x40, at!(on_host))] {
-            let low = (to & 0xffff) | 8 << 16 | 0x8e << 40 | (to >> 16 & 0xffff) << 48;
-            m.set(IDT + vector * 16, low);
-            m.set(IDT + vector * 16 + 8, to >> 32);
+        for (vector, to) in [(13, at!(on_gp)), (0x40, at!(on_host))] {
+            m.handle(vector, to)
         }
         m
+    }
+    fn handle(&self, vector: u64, to: u64) {
+        let low = (to & 0xffff) | 8 << 16 | 0x8e << 40 | (to >> 16 & 0xffff) << 48;
+        self.set(IDT + vector * 16, low);
+        self.set(IDT + vector * 16 + 8, to >> 32);
     }
     fn bytes(&self, at: u64, len: u64) -> carrick_wire::Racy<'_> {
         self.kvm.ram().bytes(Gpa(at), len).unwrap()
@@ -438,22 +446,68 @@ fn a_dead_cpu_shows_its_registers() {
     let (mut cpu, all) = m.bind(at!(fill_registers));
     let stop = cpu.run(&all);
     assert!(matches!(stop, Stop::Halted(HaltCode(1))), "{stop:?}");
+    let before = now();
     let RegisterFile(mut registers) = cpu.registers().unwrap();
-    let rip = registers.iter().position(|r| r.0 == "RIP").expect("a RIP");
-    let (_, rip) = registers.remove(rip);
+    let mut take = |name| {
+        let at = registers.iter().position(|r| r.0 == name).expect(name);
+        registers.remove(at).1
+    };
+    let (rip, tsc) = (take("RIP"), take("TSC"));
+    assert!((before..now()).contains(&tsc), "TSC={tsc:#x}");
     let program = at!(fill_registers)..=at!(spin);
     assert!(program.contains(&rip), "RIP={rip:#x}");
     let wreck = Wreck {
         why: "it halted".to_owned(),
         crashes: Vec::new(),
         registers: vec![(CpuId(0), RegisterFile(registers))],
+        stood: Vec::new(),
     };
     let want = format!(
         "it halted\ncpu 0 registers: RAX=0x1 RCX=0x2 RDX=0x3 RBX=0x4 RSP=0x5 RBP=0x6 RSI=0x7 RDI=0x8 \
          R8=0x9 R9=0xa R10=0xb R11=0xc R12=0xd R13=0xe R14=0xf R15=0x10 RFLAGS=0x3 CR0=0x80050033 \
-         CR2=0x2222 CR3={ROOT:#x} CR4=0x20 EFER=0x500 FS_BASE=0xf5000 GS_BASE=0x65000"
+         CR2=0x2222 CR3={ROOT:#x} CR4=0x20 EFER=0x500 FS_BASE=0xf5000 GS_BASE=0x65000 halted=0x0 \
+         irr_64_to_95=0x0 isr_64_to_95=0x0"
     );
     assert_eq!(wreck.to_string(), want);
+}
+
+/// Is it asleep, does an interrupt wait for it, and is there one that it hasn't finished? Each look gives it twice the time to get there.
+#[test]
+fn a_dead_cpu_shows_its_interrupts() {
+    let m = Machine::new(1);
+    m.handle(0x40, at!(never_ends));
+    let (mut cpu, all) = m.bind(at!(idle));
+    let mut shows = |want: [u64; 3]| {
+        let mut now = [0; 3];
+        for n in 0..10 {
+            thread::scope(|s| {
+                s.spawn(|| {
+                    until("the CPU never came up", || m.get(DATA + 0x200) == 1);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a CPU that goes to sleep tells nobody, and only a kick lets us look"
+                    )]
+                    thread::sleep(Duration::from_millis(1 << n));
+                    m.kvm.kick(CpuId(0))
+                });
+                let stop = cpu.run(&all);
+                assert!(matches!(stop, Stop::Kicked), "{stop:?}");
+            });
+            let RegisterFile(all) = cpu.registers().unwrap();
+            now = ["halted", "irr_64_to_95", "isr_64_to_95"]
+                .map(|name| all.iter().find(|r| r.0 == name).expect(name).1);
+            if now == want {
+                return;
+            }
+        }
+        panic!("it never shows {want:?}, only {now:?}")
+    };
+    shows([1, 0, 0]);
+    m.kvm.interrupt(CpuId(0));
+    shows([1, 0, 1]);
+    // It has to wait for the first one.
+    m.kvm.interrupt(CpuId(0));
+    shows([1, 1, 1]);
 }
 
 /// It dies of a fault that nobody handles. That is the one death that leaves no crash record, so whoever reads the
@@ -464,9 +518,9 @@ fn a_cpu_that_shuts_down_shows_its_own_registers_or_none() {
     let (mut cpu, all) = m.bind(at!(fill_registers));
     let stop = cpu.run(&all);
     assert!(matches!(stop, Stop::Halted(HaltCode(1))), "{stop:?}");
-    // The faults change these three.
+    // The faults change three of these.
     let without = |RegisterFile(all): RegisterFile| -> Vec<_> {
-        let changes = ["RIP", "RFLAGS", "CR2"];
+        let changes = ["RIP", "RFLAGS", "CR2", "TSC"];
         (all.into_iter().filter(|(name, _)| !changes.contains(name))).collect()
     };
     let filled = without(cpu.registers().unwrap());
@@ -734,6 +788,16 @@ fn guest_and_host_read_one_clock() {
     let after = now();
     let guest_time = m.get(DATA);
     assert!((before..after).contains(&guest_time));
+
+    // The counter and the wall clock together say what time it is. A second is much more than two looks are apart.
+    let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let wall = wall.expect("it's later than 1970").as_nanos() as i128;
+    let runs = i128::from(guest_time) * 1_000_000_000 / i128::from(m.facts.counter_hz.get());
+    let late = wall - (i128::from(m.facts.wall.0) + runs);
+    assert!(
+        (-1_000_000_000..60_000_000_000).contains(&late),
+        "the guest's clock is late by {late} ns"
+    );
 
     let (start, ticks) = (Instant::now(), now());
     #[expect(

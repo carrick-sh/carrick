@@ -107,7 +107,9 @@ impl<S: Sys> Its<S> {
         let child = self.member.expects(&mut cx.at, Some(Signal::SIGCHLD));
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
-        let ready = cx.fork(roles.expect("there is memory"), |_| ()).ok();
+        let ready = cx
+            .fork(roles.expect("there is memory"), |_| true, |_| ())
+            .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
@@ -214,9 +216,6 @@ impl<S: Sys> Personality<S> for Kin<S> {
         Member::begins(&member, at);
         Ok(roles)
     }
-    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
-        Ok(())
-    }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         unreachable!("the idle check doesn't run here")
     }
@@ -225,6 +224,9 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn begins(&self, cx: &mut Cx<'_, S>) {
         let (process, thread) = (cx.process().clone(), cx.thread().clone());
         (self.member).runs_on(&mut cx.at, Forked { process, thread })
+    }
+    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+        Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let not_told = cx.process().not_told(&mut cx.at.lend());
@@ -245,7 +247,7 @@ impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
         let how = Status::try_from(end).expect("it ends as a Linux process does");
         let member = self.member.clone();
-        let leaves = move |at: &mut At<'_, Drain>| member.leaves(at, how);
+        let leaves = move |at: &mut At<'_, Drain>| while !member.leaves(at, how) {};
         let now = PUT_OFF.with_borrow_mut(|all| match all {
             Some(all) => {
                 all.push(Leaves {

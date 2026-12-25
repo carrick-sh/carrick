@@ -4,7 +4,9 @@ use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Host, Step},
-    hosted::{HERE, PAGE, Slow, THERE, boot_with, code, kill, launch_as, only_one_is_at, stop},
+    hosted::{
+        HERE, PAGE, Slow, THERE, WAIT, boot_with, code, kill, launch_as, only_one_is_at, stop,
+    },
     toy::load_code,
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -71,7 +73,9 @@ enum Does {
     Sleeps,
     Ends(Kill),
 }
-/// The two that end it, by the only byte that they are launched with, and where each stops before that.
+/// The two that end it, by the only byte that they are launched with, and where each stops before that. Both stop at [`WAIT`] first.
+/// There the host answers what their CPUs have asked it. If a CPU found such an answer only after its last stop, it would look for
+/// another thread first, and could run the crowd's first process before the ender's call.
 const ENDERS: [(Kill, u64); 2] = [(Kill::OutOfMemory, HERE), (Kill::Asked, THERE)];
 struct Member<S: Sys> {
     all: &'static Crowded<S>,
@@ -119,7 +123,7 @@ impl<S: Sys> Crowded<S> {
         output: Option<Ref<Stream<S>>>,
     ) -> Result<(), NoMemory> {
         let child = self.roles(&mut cx.at, does, output)?;
-        let child = cx.fork(child, |_| ()).expect("there is memory");
+        let child = cx.fork(child, |_| true, |_| ()).expect("there is memory");
         let child = self.crowd.with(&mut cx.at, |_, at| {
             child.commit(at, |_| Ok::<_, Killed>(()))
         });
@@ -178,6 +182,14 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         }
         Ok(roles)
     }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
+}
+impl<S: Sys> Pooled for Member<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> ThreadRole<S> for Member<S> {
     /// Only the enders have code that makes a call. Whoever has an output stops once, and is in trouble after that.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let Some(n) = what.payload.first() else {
@@ -187,16 +199,9 @@ impl<S: Sys> Personality<S> for Crowded<S> {
             };
         };
         let (_, at) = ENDERS[usize::from(*n)];
-        load_code(cx, &code(&[Step::Load(at), Step::Call([0; 3])]))
+        let steps = [Step::Load(WAIT), Step::Load(at), Step::Call([0; 3])];
+        load_code(cx, &code(&steps))
     }
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
-    }
-}
-impl<S: Sys> Pooled for Member<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
-}
-impl<S: Sys> ThreadRole<S> for Member<S> {
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let Does::Ends(why) = self.does else {
             unreachable!("nobody else has code")
@@ -263,7 +268,11 @@ fn a_container_ends_for_one_reason() {
         let mut slow = Slow::new(PAGE);
         let mut serve = |host: &mut Host| slow.serve(host, |_, _| ());
         ENDERS.iter().for_each(|(_, at)| host.hold(*at));
+        host.hold(WAIT);
         launch_as(&mut host, CROWDED, 1, [0; 3], &[]);
+        serve(&mut host);
+        assert_eq!(host.held().len(), 2, "both are there");
+        host.let_go(WAIT);
         serve(&mut host);
         assert_eq!(host.held().len(), 2, "both are about to end it");
         let held = host.held();

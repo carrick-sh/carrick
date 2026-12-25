@@ -2,6 +2,10 @@
 carrick_wire::mistakes! {
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
     ALentSpaceIsACopy => ["carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
+    /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
+    /// so these are the fewest that always show.
+    AForkTakesFiveMore => ["carrick-ladder a_fork_costs_exactly_this"
+        says "in the machine's whole life, and 1004 are the most"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
@@ -28,6 +32,9 @@ carrick_wire::mistakes! {
             says "a process was ended, and its thread hasn't heard of it",
         "carrick-kernel model::forks::one::the_first_one_leaves"
             says "a process was ended, and its thread hasn't heard of it"];
+    /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
+    AForkKeepsItsCpu => ["carrick-ladder a_long_fork_gives_way"
+        says "a long fork gives way"];
     /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
     CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];

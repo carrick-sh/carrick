@@ -26,8 +26,9 @@ carrick_wire::record! {
         checksum: [u8; 8], kind: u8, link: [u8; 100], magic: [u8; 6], version: [u8; 2], _user_name: [u8; 32],
         _group_name: [u8; 32], major: [u8; 8], minor: [u8; 8], prefix: Prefix, _rest: [u8; 8], end: [u8; 4],
     }
-    /// The first part of a name that is too long for its own field. The archives of `star` have two times at its end.
-    struct Prefix { most: [u8; 131], rest: [u8; 24] }
+    /// The first part of a name that is too long for its own field. GNU's tar has two times at its beginning instead, and
+    /// the archives of `star` have them at its end.
+    struct Prefix { accessed: [u8; 12], changed: [u8; 12], middle: [u8; 107], end: [u8; 24] }
 }
 impl Raw {
     /// Whatever its version is. Nobody looks at that, and Docker doesn't either.
@@ -39,17 +40,40 @@ impl Raw {
         self.magic == *b"ustar " && self.version == *b" \0"
     }
     fn prefix(&self) -> &[u8] {
-        if !self.is_posix() {
-            // GNU has other things there.
+        let all = bytes_of(&self.prefix);
+        if self.is_posix() {
+            let is_star = self.end == *b"tar\0" && !wrong!(ATimeIsPartOfAName);
+            let most = all.strip_suffix(&self.prefix.end).filter(|_| is_star);
+            return until_zero(most.unwrap_or(all));
+        }
+        // Before version 1.8, Go's writer had a mistake: a few of its archives say that they are GNU's, and still have a name
+        // in two parts. Docker is written in Go. So whatever can't be two times is a part of the name, as for Go's own reader.
+        let times = [&self.prefix.accessed, &self.prefix.changed];
+        let has_times = times.into_iter().all(is_time) && !wrong!(ATimeIsPartOfAnOldName);
+        if !self.is_gnu() || has_times || wrong!(AnOldNameHasOnePart) {
             return &[];
         }
-        let is_star = self.end == *b"tar\0" && !wrong!(ATimeIsPartOfAName);
-        let all = if is_star {
-            &self.prefix.most
+        let part = until_zero(all);
+        if part.is_ascii() || wrong!(AnyBytesArePartOfAnOldName) {
+            part
         } else {
-            bytes_of(&self.prefix)
-        };
-        until_zero(all)
+            &[]
+        }
+    }
+}
+/// Could this be a time in a head of GNU's? If it begins with a zero, there is none, and that's fine too.
+fn is_time(field: &[u8; 12]) -> bool {
+    match field {
+        [0, ..] => true,
+        [0x80..=0xff, ..] => number_or_less(field).is_ok(),
+        _ => {
+            let is_space = |byte: &u8| matches!(byte, 0 | b' ');
+            let first = field.iter().position(|byte| !is_space(byte));
+            let last = field.iter().rposition(|byte| !is_space(byte));
+            let digits = first.zip(last).and_then(|(a, b)| field.get(a..=b));
+            let digits = until_zero(digits.unwrap_or_default());
+            digits.iter().all(|byte| matches!(byte, b'0'..=b'7'))
+        }
     }
 }
 
@@ -153,6 +177,9 @@ impl<'a> Archive<'a> {
                     more.posix = posix(&text).map_err(|why| self.from.bad(None, why))?;
                 }
                 // They are for all files that come. Docker leaves them out, and an archive made by git has one.
+                b'g' if wrong!(HeadsForAllAreFree) => {
+                    drop(self.text(&raw, &mut Budget::new(u64::MAX))?)
+                }
                 b'g' => drop(self.text(&raw, names)?),
                 b'L' => {
                     more.name.clear();
@@ -338,7 +365,7 @@ fn attributes(raw: &Raw, more: &More, what: &What) -> Result<Attributes, Why> {
 }
 
 fn device(raw: &Raw) -> Result<Device, Why> {
-    if !raw.is_posix() && !raw.is_gnu() {
+    if !raw.is_posix() && (!raw.is_gnu() || wrong!(OnlyPosixHasDevices)) {
         return Err("it's a device without a number");
     }
     let part = |field: &[u8; 8]| u32::try_from(number(field)?).map_err(|_| NO_DEVICE);

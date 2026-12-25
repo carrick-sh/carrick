@@ -2,7 +2,7 @@
 use crate::{
     Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, ThisCpu,
     Thread, ThreadId,
-    drain::{drain_here, drain_quietly},
+    drain::{catch_up, drain_here, drain_quietly},
 };
 use carrick_mem::{Pooled, Ref, Space, Sys, Vacant};
 use carrick_sync::{
@@ -323,6 +323,7 @@ fn never_ran(why: StartError) -> End {
         StartError::NoMemory => How::OutOfMemory,
         StartError::NoPersonality
         | StartError::BadProgram
+        | StartError::NotFound
         | StartError::SharedPage
         | StartError::Killed => How::Killed,
     };
@@ -350,7 +351,7 @@ impl<S: Sys> Kernel<S> {
         };
         let place = Vacant::new(at)?;
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
-        let thread = self.new_thread(at, id, Some(program), Begin::Load(kind, what))?;
+        let thread = self.new_thread(at, id, Some(program), Begin::Load(what))?;
         container.begin(at, place, &thread)?;
         Ok(process)
     }
@@ -425,13 +426,20 @@ impl<S: Sys> Members<S> {
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
-        let Some(thread) = self.thread.as_ref().filter(|_| first) else {
+        let Some(thread) = &self.thread else {
             return;
         };
         if end.how == How::OutOfMemory {
-            thread.errand.note(Noted::Ended)
+            let noted = if first {
+                Noted::Ended
+            } else {
+                Noted::EndedBefore
+            };
+            if first || !wrong!(NobodySaysItCameSecond) {
+                thread.errand.note(noted)
+            }
         }
-        if !wrong!(KillTellsNobody) {
+        if first && !wrong!(KillTellsNobody) {
             thread.kill(at)
         }
     }
@@ -594,5 +602,15 @@ impl<S: Sys> LastOut<'_, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
+    }
+    /// For long loops: a drain point, and a look at the clock. No kill ends the loop, because the process is over already, and
+    /// what is left of it has to go.
+    ///
+    /// It keeps its CPU, unlike [`Cx::breathe`](crate::Cx::breathe). The thread is prompt, so of all that
+    /// are ready it would be the first again. If it went behind the others, the end of a process would wait for whatever program
+    /// computes, and that may be for ever. That can change once a program's turn has an end (slice 4). Until then, other CPUs
+    /// take whoever a pause has made ready.
+    pub fn pauses(&mut self) {
+        catch_up::<S>(&mut self.at)
     }
 }

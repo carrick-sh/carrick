@@ -7,7 +7,7 @@ extern crate std;
 use super::*;
 use crate::{
     Arg,
-    descriptors::{Files, Numbers, OpenFile, What},
+    descriptors::{Copying, Files, Numbers, OpenFile, What},
 };
 use carrick_ladder::{
     alone::alone,
@@ -1123,7 +1123,8 @@ fn the_last_writer_ends_in_a_child() {
                     let fd = parent.open(program.at, file, numbers, CloseOnExec(false));
                     fd.unwrap()
                 });
-                let child = parent.copy_for_a_child(program.at).unwrap();
+                let mut copying = Copying::new(&parent, program.at).unwrap();
+                let child = copying.goes_on(program.at).unwrap().expect("a small table");
                 *childs.lock().unwrap() = Some((child, writing));
                 parent.close(program.at, writing).unwrap();
                 program.drain();
@@ -1138,14 +1139,14 @@ fn the_last_writer_ends_in_a_child() {
                 assert_eq!(heard.as_deref(), Ok(&b"last words"[..]));
                 let heard = program.read(&reading, 99, WAITS);
                 assert_eq!(heard, Ok(vec![]), "the child has ended");
-                parent.close_all(program.at)
+                drop(parent.close_all(program.at))
             } else {
                 program.come(&meeting, 2);
                 let (child, writing) = childs.lock().unwrap().take().unwrap();
                 let writing = child.get(program.at, writing).unwrap();
                 assert_eq!(program.write(&writing, b"last words", WAITS), Bytes(10));
                 drop(writing);
-                child.close_all(program.at);
+                drop(child.close_all(program.at));
                 program.drain();
                 program.come(&meeting, 2)
             }

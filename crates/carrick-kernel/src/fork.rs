@@ -10,8 +10,8 @@
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
-use carrick_mem::{NoFork, Ref, Sys, Vacant};
-use carrick_sync::{At, Killed, Spin};
+use carrick_mem::{NoFork, Part, Ref, Sys, Vacant};
+use carrick_sync::{At, ChangeL, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
 
@@ -53,15 +53,19 @@ pub struct Forked<S: Sys> {
 impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
+    ///
+    /// `promises` says for each mapping whether there may be memory for all of it once more. If not, it's
+    /// [`NoFork::NoMemory`].
     pub fn fork(
         &mut self,
         child: Roles<S>,
+        promises: impl FnMut(&Part) -> bool,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, change, Gets::ACopy)
+        self.child_with(child, promises, change, Gets::ACopy)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
-    /// on the space.
+    /// on the space. There is only one memory, so nothing in it is promised once more.
     ///
     /// Whoever commits it then waits for that: [`has_it_back`](Cx::has_it_back). Both are on one stack, so the program can't go on
     /// beside its child.
@@ -70,20 +74,31 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, change, Gets::ItsParents)
+        self.child_with(child, |_| true, change, Gets::ItsParents)
     }
     fn child_with(
         &mut self,
         child: Roles<S>,
+        promises: impl FnMut(&Part) -> bool,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
         gets: Gets,
     ) -> Result<ForkReady<'a, S>, NoFork> {
+        #[cfg(carrick_planted)]
+        if wrong!(AForkTakesFiveMore) {
+            self.turns_for_nothing(5)
+        }
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
+        let gives_way = |at: &mut At<'_, ChangeL>| {
+            if !wrong!(AForkKeepsItsCpu) {
+                kernel.pauses(at)
+            }
+        };
         let space = if gets == Gets::ItsParents && !wrong!(ALentSpaceIsACopy) {
             self.space.share()
         } else {
-            self.space.duplicate(&mut self.at, &self.me)?
+            self.space
+                .duplicate(&mut self.at, &self.me, promises, gives_way)?
         };
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {

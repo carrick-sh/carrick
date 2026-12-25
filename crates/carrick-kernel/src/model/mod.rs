@@ -13,7 +13,7 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to a group beside a fork | `forks.rs` |
-//! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
+//! | 14, an exit beside a fork, an exec, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | `execs.rs` |
 //! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
 //!
@@ -67,6 +67,9 @@ macro_rules! scenarios {
     };
 }
 
+#[path = "../../../carrick-guest-linux/src/about.rs"]
+#[expect(dead_code, reason = "no scenario asks about a process")]
+mod about;
 mod execs;
 mod exits;
 mod family;
@@ -87,6 +90,8 @@ mod platform;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
 mod signal;
 use linux_family::Remains;
+/// How long a program's first stack is. No order depends on it.
+const STACK: usize = 8 << 20;
 
 /// Whoever is queued sees what was done before it.
 fn queues() -> Ordering {

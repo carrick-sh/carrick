@@ -1,8 +1,8 @@
 {
   "program": "regroup",
   "arch": "x86_64",
-  "program_sha256": "5d174514fb91529480de9b29c82a276fbfa3343c3f037e613be756757505974e",
-  "kernel": "7.0.0-1020-azure",
+  "program_sha256": "306e2bc284042313269b7e1cc582132cee720c2f279379c0baff1dc21304add1",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 0
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "7f04690025b6745f9d4c27914c18345a226b0301b03f7ff9bece0f363d62f566",
     "noticed": [
       0,
       1,
@@ -26,9 +26,10 @@
       112,
       121,
       247,
-      257,
       293
     ],
-    "unnoticed": []
+    "unnoticed": [
+      257
+    ]
   }
 }

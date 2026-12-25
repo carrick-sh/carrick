@@ -223,8 +223,13 @@ carrick_wire::mistakes! {
     MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
         says "a thread sleeps for ever"];
     /// Whoever waits for a sleeping lock can't be killed there.
-    MutexHidesAKill => ["carrick-sync model::locks::many::mutex_killed_while_it_is_held"
-        says "a thread sleeps for ever"];
+    MutexHidesAKill => [
+        "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
+            says "a thread sleeps for ever",
+        "carrick-ladder a_kill_ends_the_wait_for_a_new_right"
+            says "a write waited for all of a change, and had been killed",
+        "carrick-ladder a_kill_ends_the_wait_for_a_fork"
+            says "a write waited for all of a fork, and had been killed"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
     /// Whoever finds a lock left to somebody else takes it.

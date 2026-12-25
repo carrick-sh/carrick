@@ -11,7 +11,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -549,19 +549,6 @@ impl<S: Sys> Files<S> {
         Some(from)
     }
 
-    /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. A number
-    /// that is only reserved is free in the child. Take the copy before the child is committed, because it needs memory. If
-    /// there is no child after all, drop it.
-    ///
-    /// That moment is the last hold of the lock. What others change before it goes into the copy as well: see [`Half`].
-    pub(crate) fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory> {
-        let mut copying = Copying::new(self, at)?;
-        loop {
-            if let Some(copy) = copying.goes_on(at)? {
-                return Ok(Files::of(copy));
-            }
-        }
-    }
     /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up. It needs
     /// no memory. The process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
     /// Says where the next stretch begins.
@@ -582,12 +569,24 @@ impl<S: Sys> Files<S> {
             ControlFlow::Continue(())
         })
     }
-    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
-    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
-        let all = self
+    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
+    /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
+    /// several ends with the last of them, so here its lowest one counts. On Linux its highest one does.
+    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S> {
+        let table = self
             .table
             .with(at, |table, _| mem::replace(table, Table::new()));
-        drop(all)
+        Closing(table.all.apart())
+    }
+}
+/// What a process had open at its end. What is left goes with this.
+pub(crate) struct Closing<S: Sys>(Apart<Fd, Entry<S>, S, Row<Fd>>);
+impl<S: Sys> Closing<S> {
+    /// Closes one stretch of them. If there may be more, the caller has to [pause](carrick_kernel::LastOut::pauses) before the
+    /// next one.
+    pub(crate) fn goes_on(&mut self) -> bool {
+        let most = Files::<S>::IN_ONE_STRETCH;
+        self.0.by_ref().take(most).map(drop).count() == most
     }
 }
 /// Why nothing has changed.
@@ -647,12 +646,12 @@ impl<S: Sys> Rooms<S> {
         self.more.pop().or_else(|| self.one.take())
     }
 }
-/// A fork that copies a table, in as many holds of the lock as that needs.
+/// A fork that copies a table, in as many holds of the lock as that needs. The child gets the same files with the same numbers,
+/// as they were at one moment, with close-on-exec too. A number that is only reserved is free in the child. Take the copy
+/// before the child is committed, because it needs memory. If there is no child after all, drop it.
 ///
-/// Nothing stops it in the middle but a lack of memory, because it never gives its CPU away. Once it does, a kill can end it
-/// there, and then it has to take its copy out of the table. Otherwise every later change goes into that copy too, and needs
-/// memory for it.
-struct Copying<'a, S: Sys> {
+/// That moment is the last hold of the lock. What others change before it goes into the copy as well: see [`Half`].
+pub(crate) struct Copying<'a, S: Sys> {
     from: &'a Files<S>,
     nth: Nth,
     rooms: Rooms<S>,
@@ -663,7 +662,7 @@ struct Copying<'a, S: Sys> {
 }
 impl<'a, S: Sys> Copying<'a, S> {
     /// From now on whoever changes the table changes the copy too.
-    fn new(from: &'a Files<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(from: &'a Files<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
         let (room, rooms) = (Vacant::new(at)?, Rooms::new());
         let (nth, missing) = (from.table).with(at, |table, _| {
             (table.starts_a_copy(room), table.next_piece(Fd::STDIN))
@@ -675,32 +674,37 @@ impl<'a, S: Sys> Copying<'a, S> {
             missing,
         })
     }
-    /// One hold, with its memory before. `None` if there is more to copy. After an error or a copy there is nothing more to do.
-    fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Table<S>>, NoMemory> {
-        let table = &self.from.table;
+    /// One hold, with its memory before. `None` if there is more to copy: then go on, or [break off](Copying::breaks_off).
+    /// After an error or a copy there is nothing more to do.
+    pub(crate) fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Files<S>>, NoMemory> {
         if let Err(none) = self.rooms.add(at, self.missing) {
-            if wrong!(AFailedForkLeavesItsCopy) {
-                return Err(none);
-            }
-            let half = table.with(at, |table, _| {
-                let half = table.copies.remove(&self.nth);
-                // Its entries go outside the lock.
-                half.filter(|_| !wrong!(AFailedCopyGoesUnderTheLock))
-            });
-            drop(half);
+            self.breaks_off(at);
             return Err(none);
         }
+        let table = &self.from.table;
         match table.with(at, |table, _| table.copies_on(self.nth, &mut self.rooms)) {
             Ok(mut copy) => {
                 // It's nobody else's now, so this holds up nobody.
                 copy.forget_reserved();
-                Ok(Some(copy))
+                Ok(Some(Files::of(copy)))
             }
             Err(TooFewRooms { missing }) => {
                 self.missing = missing;
                 Ok(None)
             }
         }
+    }
+    /// There is no child after all, so nobody has to change its copy any more.
+    pub(crate) fn breaks_off(&mut self, at: &mut At<'_, Top>) {
+        if wrong!(AFailedForkLeavesItsCopy) {
+            return;
+        }
+        let half = (self.from.table).with(at, |table, _| {
+            let half = table.copies.remove(&self.nth);
+            // Its entries go outside the lock.
+            half.filter(|_| !wrong!(AFailedCopyGoesUnderTheLock))
+        });
+        drop(half)
     }
 }
 impl<S: Sys> Table<S> {
@@ -713,9 +717,9 @@ impl<S: Sys> Table<S> {
     }
     /// Each copy that has this number if this table has it.
     ///
-    /// There are never more copies than CPUs, because a fork keeps its CPU until it has its copy. Each one makes a change of the
-    /// table longer: the review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. So once a fork gives way
-    /// between two pieces, something has to limit how many there are (SLICES.md, "The builders' gap list").
+    /// There is never more than one, because no program has two threads yet. Each one makes a change of the table longer: the
+    /// review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. A fork gives way between two
+    /// pieces. So with threads (slice 4) something has to limit how many there are (SLICES.md, "The builders' gap list").
     fn each_copy(&mut self, fd: Fd, mut with: impl FnMut(&mut Taken<S>)) {
         if wrong!(CopyInSteps) {
             return;

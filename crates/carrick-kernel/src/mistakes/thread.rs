@@ -20,7 +20,10 @@ carrick_wire::mistakes! {
         "carrick-ladder a_program_becomes_another" says "a CPU runs a program, and has another space than the program's"];
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
-        says "left: End { how: Exited, code: 3 }"];
+        says "a program has another's registers: End { how: Exited, code: 3 }"];
+    /// A program loads, which may take long, and only then its role hears that there is one.
+    LoadsBeforeItBegins => ["carrick-ladder a_program_that_loads_can_be_found"
+        says "nobody knows of a program that loads"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;
@@ -29,6 +32,12 @@ carrick_wire::mistakes! {
         says "how: Faulted"];
     /// There is no memory for a page of one process, and every other in its container ends with it.
     NoMemoryEndsTheContainer => ["carrick-ladder memory_may_run_out_anywhere"
+        says "nobody has said that this may come of it"];
+    /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once, and finds some.
+    NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere"
+        says "nobody has said that this may come of it"];
+    /// Somebody else has ended the process first, and the kernel doesn't say that a want of memory came second.
+    NobodySaysItCameSecond => ["carrick-ladder a_signal_may_come_before_the_end"
         says "nobody has said that this may come of it"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
@@ -52,6 +61,9 @@ carrick_wire::mistakes! {
     /// What it drops stays on this CPU's list until it's over.
     LongLoopKeepsErrands => ["carrick-ladder a_long_loop_breathes"
         says "what the loop has dropped is still there"];
+    /// An alarm rings during a long loop, and its CPU hears that only afterwards.
+    LongLoopMissesTheAlarm => ["carrick-ladder a_long_loop_breathes"
+        says "a time has come, and the loop goes on without a look at the clock"];
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];

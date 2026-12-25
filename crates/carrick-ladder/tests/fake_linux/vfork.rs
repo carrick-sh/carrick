@@ -14,6 +14,23 @@ const WORD: u64 = GIVES as u64;
 /// for the child's end: vfork(2).
 #[test]
 fn a_vfork_has_its_parents_memory() {
+    alone("vfork::a_vfork_has_its_parents_memory", || {
+        both_have_one_memory(4)
+    })
+}
+#[test]
+fn a_vfork_has_its_parents_memory_on_two_cpus() {
+    alone("vfork::a_vfork_has_its_parents_memory_on_two_cpus", || {
+        both_have_one_memory(2)
+    })
+}
+#[test]
+fn a_vfork_has_its_parents_memory_on_one_cpu() {
+    alone("vfork::a_vfork_has_its_parents_memory_on_one_cpu", || {
+        both_have_one_memory(1)
+    })
+}
+fn both_have_one_memory(cpus: u32) {
     let mut all = Family::new();
     let child = all.here();
     all.finds_at(WORD, 1);
@@ -29,13 +46,13 @@ fn a_vfork_has_its_parents_memory() {
     }
     all.waits_for_nobody();
     all.ends();
-    alone("vfork::a_vfork_has_its_parents_memory", || {
-        for cpus in [1, 2, 4] {
-            let mut one = OneByOne::on(linux_with(cpus));
-            assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
-            stop(one.host)
-        }
-    })
+    let mut one = OneByOne::on(linux_with(cpus));
+    assert_eq!(
+        one.gaps_of(&all, begins),
+        Gaps::NONE,
+        "nothing here is unwritten"
+    );
+    stop(one.host)
 }
 /// The child is held at a place, and everybody else does what they can meanwhile. The parent can do nothing.
 #[test]
@@ -191,6 +208,18 @@ fn two_go_on_in_one_memory() {
 /// left: the machine looks.
 #[test]
 fn a_container_ends_while_its_memory_is_lent() {
+    alone("vfork::a_container_ends_while_its_memory_is_lent", || {
+        ends_while_it_is_lent(2)
+    })
+}
+#[test]
+fn a_container_ends_while_its_memory_is_lent_on_one_cpu() {
+    alone(
+        "vfork::a_container_ends_while_its_memory_is_lent_on_one_cpu",
+        || ends_while_it_is_lent(1),
+    )
+}
+fn ends_while_it_is_lent(cpus: u32) {
     let mut all = Family::new();
     let last = all.here();
     all.comes_to(FIRST);
@@ -203,20 +232,16 @@ fn a_container_ends_while_its_memory_is_lent() {
     let begins = all.here();
     all.lends(VFORK, middle, 2);
     all.ends();
-    alone("vfork::a_container_ends_while_its_memory_is_lent", || {
-        for cpus in [1, 2] {
-            let (mut host, mut slow) = (linux_with(cpus), Slow::new(PAGE));
-            host.hold(FIRST);
-            launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
-            slow.serve(&mut host, |_, _| ());
-            only_one_is_at(&host, FIRST);
-            host.let_go(FIRST);
-            kill(&mut host, 1);
-            slow.serve_until(&mut host, 1, KILLED);
-            slow.serve(&mut host, |_, _| ());
-            stop(host)
-        }
-    })
+    let (mut host, mut slow) = (linux_with(cpus), Slow::new(PAGE));
+    host.hold(FIRST);
+    launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    only_one_is_at(&host, FIRST);
+    host.let_go(FIRST);
+    kill(&mut host, 1);
+    slow.serve_until(&mut host, 1, KILLED);
+    slow.serve(&mut host, |_, _| ());
+    stop(host)
 }
 /// There is no memory for a child that needs none of its own: the parent hears ENOMEM each time, and doesn't sleep. In the end there is
 /// enough. It needs less than a fork's child, because nobody copies a mapping or a page table.

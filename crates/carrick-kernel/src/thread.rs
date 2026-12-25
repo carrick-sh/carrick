@@ -1,14 +1,16 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
+    drain::catch_up,
+    drain_here,
     process::Lent,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
-    Alert, Alerts, At, AtomPtr, Current, Drain, Gate, Keep, Killed, Law, Level, Locked, MembersL,
-    ObjectL, Top, Word,
+    Alert, Alerts, At, AtomPtr, ChangeL, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
+    MembersL, ObjectL, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
 use core::{
@@ -49,7 +51,7 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(&'static dyn Personality<S>, Launch<S>),
+    Load(Launch<S>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -151,10 +153,10 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(kind, what) => {
+            Begin::Load(what) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(kind, what));
+                Self::run_program(this, at, me, &mut regs, |cx| cx.load(what));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
@@ -244,6 +246,20 @@ pub struct Cx<'a, S: Sys> {
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
+impl<S: Sys> Kernel<S> {
+    /// The running thread is in the middle of something long: a drain point, a look at the clock, and then others have a turn.
+    ///
+    /// A fork may do that although it has its space's `change`. Only somebody else in the same space can wait for that, and nobody
+    /// has a space together with another yet. Once there is `vfork`, or a program with two threads, one of them may wait there in the
+    /// middle of a pipe's turn, and then another program waits for that one. Nothing hangs for good, but programs that compute on
+    /// every CPU hold up all three until there are time slices (SLICES.md, "The builders' gap list").
+    pub(crate) fn pauses(&self, at: &mut At<'_, ChangeL>) {
+        catch_up::<S>(at);
+        if !wrong!(LongLoopKeepsItsCpu) {
+            (self.sched.give_way)(at)
+        }
+    }
+}
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
         self.thread.kernel
@@ -283,17 +299,17 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
     /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
-        (self.kernel().sched.give_way)(&mut self.at)
+        (self.kernel().sched.give_way)(&mut self.at.lend())
     }
-    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
-    /// also not for anybody who has a turn that others wait for.
+    /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
+    #[cfg(carrick_planted)]
+    pub fn turns_for_nothing(&mut self, turns: u32) {
+        (self.kernel().sched.turns_for_nothing)(&mut self.at, turns)
+    }
+    /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
+    /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        if !wrong!(LongLoopKeepsErrands) {
-            drain_here::<S>(&mut self.at.lend())
-        }
-        if !wrong!(LongLoopKeepsItsCpu) {
-            self.give_way()
-        }
+        self.kernel().pauses(&mut self.at.lend());
         if wrong!(LongLoopIsDeaf) {
             return Ok(());
         }
@@ -317,9 +333,15 @@ impl<'a, S: Sys> Cx<'a, S> {
         (must(checks, "only a checked build counts").out_if_alone)(&mut self.at)
     }
     /// Says whether the new program may run.
-    fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {
-        self.program.role.begins(self);
-        let loaded = kind.load(self, &what);
+    fn load(&mut self, what: Launch<S>) -> bool {
+        let is_late = wrong!(LoadsBeforeItBegins);
+        if !is_late {
+            self.program.role.begins(self)
+        }
+        let loaded = self.program.role.load(self, &what);
+        if is_late {
+            self.program.role.begins(self)
+        }
         let Launch { payload, stdio, .. } = what;
         drop(stdio);
         if wrong!(APayloadIsKept) {
@@ -390,7 +412,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at)
+            self.give_way()
         }
     }
     fn see_to(&mut self, trap: Trap) {
@@ -414,8 +436,11 @@ impl<'a, S: Sys> Cx<'a, S> {
                     Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
+                    Err(AccessError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
+                        // Only a test wants that. Somebody else ends the process just before this thread can.
+                        while self.thread.errand.is_late() && self.breathe().is_ok() {}
                         let process = &self.program.process;
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);

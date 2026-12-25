@@ -14,7 +14,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, check, index, must,
@@ -143,7 +143,9 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
-    pub(crate) give_way: fn(&mut At<'_, Top>),
+    pub(crate) give_way: fn(&mut At<'_, ChangeL>),
+    #[cfg(carrick_planted)]
+    pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
     /// Only in a checked build. So the kernel that ships has none of it.
     pub(crate) checks: Option<Checks<S>>,
@@ -177,6 +179,8 @@ impl<A: Arch> Real<A> {
         may_run: may_run::<A>,
         unused_stack: Seat::unused_stack,
         give_way: give_way::<A>,
+        #[cfg(carrick_planted)]
+        turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
         checks: if cfg!(debug_assertions) {
             Some(Checks {

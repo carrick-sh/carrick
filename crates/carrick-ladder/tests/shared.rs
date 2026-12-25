@@ -117,3 +117,65 @@ fn a_touch_waits_for_a_fork() {
 fn a_touch_comes_between_two_pieces() {
     passes("a_touch_comes_between_two_pieces", 300);
 }
+#[test]
+fn a_child_sees_one_moment() {
+    passes("a_child_sees_one_moment", 1_000);
+}
+#[test]
+fn a_write_comes_before_the_flush() {
+    // Nothing is left to luck: each round has all its meetings, and on our own arm64 CPU ten of them take 0.7 seconds.
+    const ROUNDS: u32 = 100;
+    passes("a_write_comes_before_the_flush", ROUNDS);
+}
+#[test]
+fn a_fork_finds_each_open_page() {
+    passes("a_fork_finds_each_open_page", 1_000);
+}
+#[test]
+fn what_goes_in_one_stays_in_the_other() {
+    passes("what_goes_in_one_stays_in_the_other", 20);
+}
+#[test]
+fn two_that_leave_one_list_at_once() {
+    passes("two_that_leave_one_list_at_once", 300);
+}
+#[test]
+fn two_neighbours_change_one_list_at_once() {
+    passes("two_neighbours_change_one_list_at_once", 5_000);
+}
+#[test]
+fn a_child_reads_before_it_has_flushed() {
+    passes("a_child_reads_before_it_has_flushed", 2_000);
+}
+#[test]
+fn three_generations_in_any_order() {
+    passes("three_generations_in_any_order", 20);
+}
+#[test]
+fn a_family_does_anything() {
+    passes("a_family_does_anything", 200);
+}
+#[test]
+fn a_read_brings_what_is_there() {
+    passes("a_read_brings_what_is_there", 100);
+}
+#[test]
+fn nobody_writes_through_what_a_read_brought() {
+    passes("nobody_writes_through_what_a_read_brought", 500);
+}
+#[test]
+fn a_fork_finds_what_a_read_brought() {
+    passes("a_fork_finds_what_a_read_brought", 1000);
+}
+#[test]
+fn a_read_stays_in_its_mapping() {
+    passes("a_read_stays_in_its_mapping", 1000);
+}
+#[test]
+fn a_read_leaves_what_has_an_entry() {
+    passes("a_read_leaves_what_has_an_entry", 1000);
+}
+#[test]
+fn a_read_beside_a_read() {
+    passes("a_read_beside_a_read", 1000);
+}

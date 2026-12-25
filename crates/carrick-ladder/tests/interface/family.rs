@@ -196,7 +196,7 @@ where
         process: as_dyn!(role.clone(), dyn ProcessRole<S>),
         thread: as_dyn!(thread, dyn ThreadRole<S>),
     };
-    let ready = cx.fork(roles, |regs| regs.answer(0))?;
+    let ready = cx.fork(roles, |_| true, |regs| regs.answer(0))?;
     // One hold, and nothing in it can fail but the commit's two looks. Whoever returns early drops the rest.
     family.known.with(&mut cx.at, |known, at| {
         let Forked { process, thread } = ready.commit(at, |at| {
@@ -408,6 +408,9 @@ impl<S: Sys> ThreadRole<S> for Its<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
+    fn load(&self, cx: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+        load(cx, &self.process)
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         let answer = match call {

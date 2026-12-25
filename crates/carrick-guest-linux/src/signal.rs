@@ -8,7 +8,7 @@ use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
     family::{Found, Remains, process_of},
     linux::{Early, LinuxThread},
-    start, tests_beside,
+    tests_beside,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Process, Thread};
@@ -18,7 +18,7 @@ use carrick_linux_abi::{
 use carrick_mem::Sys;
 use carrick_sync::{Alerts, At, Ended, Law, Level, Locked, SignalsL, Top};
 use carrick_wire::{Count, check, must, stop, wrong};
-use state::Unwritten;
+use state::{Unwritten, misses_a_handler};
 
 mod state;
 pub(crate) use state::{OfProcess, SentToMany, To, Whose, until_a_signal};
@@ -38,7 +38,7 @@ pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
 /// `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
 fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    let may = start::may_leave_a_core(cx, me);
+    let may = me.about().may_leave_a_core(&mut cx.at);
     if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
         S::count(Count::UnknownCall)
     }
@@ -75,7 +75,7 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
 /// has written it before slice 5. So the program ends all the same, and it's counted.
 pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
     if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
-        S::count(Count::UnknownCall)
+        misses_a_handler::<S>()
     }
     leaves_no_core(cx, me, signal);
     cx.end_process(Status::Signalled(signal).into())

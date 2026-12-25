@@ -11,7 +11,7 @@
 //! | how many strings there are, and how long the path is | E2BIG |
 //! | the strings, from the environment's last back to the first argument | EFAULT, E2BIG |
 //! | what is in the file | ENOEXEC |
-//! | memory for the new program | ENOMEM |
+//! | memory for the new program, and whether the process may have so much | ENOMEM |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
 //! old one, with an argument in it, ends the old one, as in every call. [`AccessError::NoMemory`] is the same for both, so
@@ -36,6 +36,7 @@ use crate::{
     files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack, parse, place},
+    memory::{self, Most},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
@@ -108,9 +109,6 @@ where
         Early::Dying
     })?;
     // Nothing has changed so far, and from here on nothing fails.
-    if wrong!(ANewProgramLeavesNoCore) {
-        space.set_mark(cx.space.mark())
-    }
     let old = cx.commit_space(&sole, space);
     me.begin_again(&mut cx.at);
     if wrong!(AnExecForgetsItsAlert) {
@@ -146,7 +144,7 @@ where
         args: args.args.read(),
         env: args.env.read(),
     };
-    let stack = me.process.start.limit(&mut cx.at, Resource::Stack).soft;
+    let stack = me.about().limit(&mut cx.at, Resource::Stack).soft;
     // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {
@@ -157,7 +155,18 @@ where
     if wrong!(ClosesTooEarly) {
         close_for_exec(by.cx, me)?
     }
-    new_program(&mut by, &file, &lists, told)
+    let new = new_program(&mut by, &file, &lists, told)?;
+    fits(cx, me, &new.0)?;
+    Ok(new)
+}
+/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
+fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
+    let most = Most::for_the_caller(cx, me);
+    if memory::fits(new, &mut cx.at, &cx.me, most)? {
+        Ok(())
+    } else {
+        Err(Errno::ENOMEM.into())
+    }
 }
 /// All of the new program, in a space that nobody runs in yet.
 fn new_program<S: Sys>(
@@ -203,6 +212,7 @@ fn not_started(why: StartError) -> Early {
         StartError::NoMemory => Errno::ENOMEM.into(),
         StartError::BadProgram | StartError::SharedPage => Errno::ENOEXEC.into(),
         StartError::Killed => Early::Dying,
+        StartError::NotFound => Errno::ENOENT.into(),
         StartError::NoPersonality => stop("a Linux program becomes a Linux program"),
     }
 }

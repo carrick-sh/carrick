@@ -84,7 +84,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: there's no wake function that safe code can call. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
 | **NOT-YET** | "Not ready" is never a value. An operation starts again only after a wait that finished, and each restart is counted | Type: `Ended` doesn't convert to an error code. Test: say "not yet" at the *n*th place, for every *n*, including `try_now` and every allocation |
 | **LEAVE** | A thread is a member of its process until its last act. The end status travels with the event | Type: `Members`, `Sole`, `Closed(End)`. Test: exec beside a sibling at each stage of leaving |
-| **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed | Type: `Tables` is private. Check: a dropped `Shootdown`. Test: freed frames are poisoned |
+| **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed. Nobody lets go of the list of mappings before that, unless the list says that a longer change isn't over | Type: `Tables` is private. Check: a dropped `Shootdown`, and `LayoutLock` each time that somebody lets go of the list. Test: freed frames are poisoned |
 | **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build, and nor does a spinlock at a level that may sleep. Check: a forgotten release |
 | **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
@@ -183,8 +183,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 18], _room: [AtomicU64; 13], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 20], _room: [AtomicU64; 11], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -255,7 +255,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 **A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`. `GuestRam::write` copies the host's bytes and then calls it, on the thread that wrote. For bytes that come in another way, as with `read`, `GuestRam::wrote` calls it. On hardware nobody listens. *(1.7b)*
 
-- **Before the listener returns,** no CPU finds an old translation any more, and each CPU that was running one has left it. So the listener needs two things of the engine: which pages hold code, and what each CPU is doing.
+- **Once the listener is back,** a guest that does what its architecture asks for new code runs the new bytes. On x86-64 nobody announces new code. So there no CPU finds an old translation any more, and each that was running one has left it. arm64 asks for `IC IVAU`, `DSB` and `ISB`, and until then a CPU may go on with old instructions, as a real one may. Our kernel does that for each page before a program may run it. So the listener needs to know which pages hold code, and for x86-64 also what each CPU is doing.
 - **It doesn't hold the memory,** because the memory holds the listener. So a function is enough. This was to be a trait, with a weak reference to the whole engine.
 - **A CPU that rings the doorbell counts as out** until `Bell::ring` is back. That runs on the CPU's own thread. If somebody wrote there, and the listener waited for this CPU, it would wait for ever.
 - **Nobody calls `write` or `wrote` while holding a lock** that a CPU's thread may want, because the listener waits for the CPUs.
@@ -331,7 +331,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
 | `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
 | `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
-| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
+| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does. By then no soft x86-64 CPU still runs what was there before. A soft arm64 one may, until the guest announces new code, as our kernel does before a program may run a page |
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -374,7 +374,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too. So one that nobody shows is missed silently only if another one is shown twice.
 
-**Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
+**Drain points:** before user mode, before every switch away, when idle, in `breathe()`, and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
 **What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order that the copy tries. A scenario with too many has a limit on forced switches beside it, from 2 to 5, and every mistake is caught within the limit. What the copy leaves out is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
@@ -464,15 +464,17 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut 
 - **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
 - **A long array needs frames that lie side by side,** because the kernel sees RAM at one fixed distance. The allocator hands out runs of 1, 2, 4 and so on up to 512 frames. If none is free, that's `NoMemory`, like any other.
 - **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between. The bytes in that hold go through the kernel's own window, so it doesn't matter what this CPU still knows of the page, nor whose space it is. What can't be repaired is the program's mistake. A space that isn't active gets each page this way, and the CPU's own copy never.
-- **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
-- **Who may write to a page is decided where its entry is written,** and nowhere else: never while anybody else has the page, whatever rights the mapping has. A mapping's rights and a page's owners change at different times, so `map`, `protect`, `duplicate` and a repair all go through `Tables::fill` and `Tables::change`, which ask. (In the old carrick a child's `mprotect` opened its parent's page, #3121.)
-- **A write to a shared page copies it.** With the layout lock held alone: take the memory, copy, take the old entry out, flush, fill in the new page. If it's the last one that has the page, it keeps it, and there is nothing to copy. Whoever looks how many have a page acquires what they released, so the last one also sees all that they did there.
+- **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b). The flush comes before the layout lock is let go. Otherwise a thread on such a CPU takes the same fault again and again, and each time the entry says that all is well. Only a change of rights in several pieces lets go of the lock before its flush, and then such a thread waits until the change is over.
+- **Who may write to a page is decided where its entry is written,** and nowhere else: never while anybody else has the page, whatever rights the mapping has. Others have it if they have the list that names it, or if another list names it too. **The list is asked first.** Asked the other way round, a page could look unshared because its other owner hasn't copied the list yet, and the list a moment later because that one has. A mapping's rights and a page's owners change at different times, so `map`, `protect`, `duplicate` and a repair all go through `Tables::fill` and `Tables::change`, which ask. (In the old carrick a child's `mprotect` opened its parent's page, #3121.)
+- **A write to a shared page copies it.** With the layout lock held alone: take the memory, make a list of one's own if the list is shared, copy the page, take the old entry out, flush, fill in the new page. If it's the last one that has the page, it keeps it, and there is nothing to copy. Whoever looks how many have a page acquires what they released, so the last one also sees all that they did there.
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another, nor from one table to another. A table goes when no mapping reaches into what it is for, and its frame is free once every CPU has flushed.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
-- **A space has one set of private pages, by address.** `munmap` or `mprotect` in the middle makes two mappings and moves no page, and a fork copies each page once. The pages that `munmap` takes out are freed at once, and so are the blocks of the set that no mapping reaches into any more.
+- **A space has one set of private pages, by address.** `munmap` or `mprotect` in the middle makes two mappings and moves no page. The set is a list of 512 places for each 2 MiB in which somebody has touched a page. The pages that `munmap` takes out are freed at once, unless another space has them too, and so are the lists that no mapping reaches into any more.
+- **A fork shares these lists, and copies none** (#4800). A page belongs to the lists that name it, and a list to the spaces that have it, so each has a count. Nobody changes a list that another space has too. Whoever wants to makes one of its own first. That counts every page once more before the old list goes, also the page that is about to be replaced, because a CPU may still read it. So letting go of a list never has to wait for a flush. Page tables are never shared: each space has its own, and a child begins without any.
+- **Each space notes for which 2 MiB an entry may allow a write.** A fork goes over those and leaves out the rest. It takes the note back only when it has gone over all of them, so after a kill in the middle the next fork looks again.
 - **The list of mappings finds a gap on one way down.** Each entry knows where everything below it begins and ends, and its widest gap. `Map` keeps that up to date for any `About`, and is an ordinary map without one.
-- **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else.
-- **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
+- **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else. Pages that another space has too need none either. If a whole list goes, it goes as it is, after the flush. Where something else is still mapped in the same 2 MiB, the space makes a list of its own, and if there is no memory for that, the pages stay in the shared list, where nobody sees them. Whoever maps something there next takes them out first. (`brk` can't say that there is no memory, so a heap must always be able to shrink.)
+- **What a page costs after a fork:** nothing, until one of the two writes to it. Then it's the new frame, and for the first write in each 2 MiB another frame for a list of 512 slots, 8 bytes each. So a child of a 64 MiB process begins with a few frames, whatever its parent has touched. If it writes everywhere, it pays 128 KiB for lists, from ordinary frames, freed when it execs or exits. Running out fails the write, and leaves the other one as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
 
 ### 4.6 The process and its end (`carrick-kernel`)
 
@@ -524,6 +526,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 
 ```rust
 pub trait ThreadRole<A: Arch>: Send + Sync {
+    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // only on a launch's first thread
     fn syscall(&self, cx: &mut Cx<A>, imm: u16);
     fn trouble(&self, cx: &mut Cx<A>, t: Trouble);  // a fault the core couldn't resolve
     fn attention(&self, cx: &mut Cx<A>, bits: Alerts);
@@ -538,7 +541,6 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
 pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
-    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3] }
@@ -559,8 +561,9 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, p
 ```rust
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
-    Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
+    Open { stream: StreamId, offer: Offer },          Close { stream: StreamId, after: u32 },
+    Recv { stream: StreamId, ring: Span, first: u64, room: u32 },
+    Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
@@ -859,7 +862,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork whose child waits for a byte and ends: 11 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 10 frames, 1 copied page, 1 copied list of pages, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait, also with 1, 64 and 512 MiB in use, and with a child that reads 64 MiB. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
@@ -893,7 +896,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Faked:* the program still arrives in the launch, and a signal can only kill.
 - *Must pass:* its programs from #4438; rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
 - *Parallel:* `mem`; `kernel`; Linux processes; Linux pipes; CPU leaves.
-- *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at fork.
+- *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at its first read (#4821).
 
 **Slice 3. Programs from an image.**
 - *Built:* pack, map, read, names, exec of a file from the image (slice 2 has the rest of exec), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped.
@@ -1063,7 +1066,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 
 - **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back. On a Mac that works only by unmapping and mapping again, which leaves a hole in the guest's view for about 15 µs per 2 MiB, so the kernel must hold the memory back until the host answers. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
-- **How many processes there may be:** `RLIMIT_NPROC` comes with slice 4, because Linux counts threads for it too. A container's own limit, which Linux has as `pids.max`, comes with slice 9 or later. Until then only the machine's memory is a limit, so one container that forks without end can use up the memory of the others.
+- **How many processes there may be:** `RLIMIT_NPROC` isn't for root on Linux, and every program here is root. So a program can set it, and it holds nobody. Whoever brings users also has to count for it, threads too. A container's own limit, which Linux has as `pids.max`, comes with slice 9 or later. Until then only the machine's memory is a limit, so one container that forks without end can use up the memory of the others.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.

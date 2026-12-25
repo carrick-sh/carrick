@@ -1,0 +1,16 @@
+{
+  "program": "another",
+  "arch": "x86_64",
+  "program_sha256": "d3fbce689729c8b99944333c86e46a1620f3e54dd0ff8b567b54aefa15d975a2",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 2
+  },
+  "stdout_bytes": 25,
+  "stdout_sha256": "bda8a0dabb860d38284adb20afa8217973e1fba185e0b8e2cbb75a1fca7f1a9e",
+  "stdout": "this has to be process 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -274,8 +274,8 @@ impl CloneFlags {
     pub const fn tells_the_child(self) -> bool {
         self.0 & CloneFlags::TELLS_THE_CHILD != 0
     }
-    /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: real Linux makes that
-    /// child too (`programs/clones.rs`). `fork` asks for SIGCHLD.
+    /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: Linux makes that child
+    /// too, up to 7.0. 7.3 answers EINVAL. `fork` asks for SIGCHLD.
     pub const fn at_its_end(self) -> Option<Signal> {
         Signal::new(self.0 & CloneFlags::SIGNAL)
     }

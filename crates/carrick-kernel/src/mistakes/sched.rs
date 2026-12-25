@@ -46,9 +46,10 @@ carrick_wire::mistakes! {
         "carrick-ladder a_token_beside_hello"
             says "a CPU runs a program, and has another space than the program's"];
     /// A thread sleeps, and other programs use the vector registers and the thread pointer. It gets what they
-    /// have left there.
+    /// have left there. If it gave way before its program's first instruction, the program sees it at its start, and
+    /// otherwise later. So the test has two codes for it, and says this for both (#4905).
     ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
-        says "left: End { how: Exited, code: 2 }"];
+        says "a program has another's registers: End { how: Exited, code: "];
     /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
     EarlierTimeForgotten => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 1"];
     /// Somebody waits for a time on another CPU's clock. Nobody minds, because it isn't the first one there.
