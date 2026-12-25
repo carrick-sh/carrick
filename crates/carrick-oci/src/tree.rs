@@ -12,9 +12,9 @@ use crate::{
 };
 use carrick_wire::wrong;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     io::{self, BufRead, Read},
-    mem, vec,
+    mem,
 };
 
 /// How much an image may take when somebody unpacks it. It's packed so well that a small one may have no end.
@@ -290,6 +290,17 @@ struct Marks {
     names: BTreeSet<Box<[u8]>>,
 }
 
+/// A folder that a layer has, and what the same way led to until now.
+struct Passed {
+    new: FileId,
+    /// How many names are before its own, on the way from the root.
+    depth: usize,
+    name: Box<[u8]>,
+    old: FileId,
+    /// There is a link from below on this way. So the old folder stays where it is, and the new one is another.
+    by_link: bool,
+}
+
 const MARK: &[u8] = b".wh.";
 const MARK_FOR_ALL: &[u8] = b".wh..wh..opq";
 
@@ -303,6 +314,13 @@ pub(crate) struct Budget {
 }
 pub(crate) struct TooMany;
 impl Budget {
+    pub(crate) fn new(most: u64) -> Budget {
+        Budget {
+            left: most,
+            most,
+            asked: most,
+        }
+    }
     /// For one thing with so many bytes of text. 512 more are enough for a file or for a name: the largest part of a name is
     /// a node of the map that it's in, and a folder with a single name has one of its own. `tests/broken.rs` measures it.
     pub(crate) fn take(&mut self, text: u64) -> Result<(), TooMany> {
@@ -378,11 +396,7 @@ impl<'image> Tree<'image> {
             layers,
             limits: *limits,
             nodes: Vec::new(),
-            names: Budget {
-                left: limits.names,
-                most: limits.names,
-                asked: limits.names,
-            },
+            names: Budget::new(limits.names),
             #[cfg(carrick_planted)]
             gone: BTreeSet::new(),
         };
@@ -412,6 +426,7 @@ impl<'image> Tree<'image> {
                     archive.ask()?;
                 }
             }
+            tree.keep_rights(&own, &mut archive)?;
             allowed = archive.finish()?;
             tree.lay_over(own);
         }
@@ -430,24 +445,37 @@ impl<'image> Tree<'image> {
     /// The bytes of every file that still has a name, each file once, in the order in which they lie in the layers. A
     /// file without any bytes doesn't come. `watch` can stop it, also where it goes past a large file that nobody wants.
     pub fn contents<'t>(&'t self, watch: Watch<'t>) -> Contents<'t> {
-        let files = self.walk().filter_map(|entry| match &entry.node.what {
-            Inside::File(place) if place.size > 0 => Some((*place, entry.id)),
-            Inside::Folder(_)
-            | Inside::File(_)
-            | Inside::Link(_)
-            | Inside::Characters(_)
-            | Inside::Blocks(_)
-            | Inside::Pipe => None,
-        });
-        // A file with two names is in here once.
-        let files: BTreeSet<_> = files.collect();
         Contents {
-            layers: self.layers,
+            tree: self,
             allowed: Some(Allowed::new(self.limits.unpacked, watch)),
-            files: files.into_iter().collect::<Vec<_>>().into_iter(),
+            files: None,
             open: None,
             failed: false,
         }
+    }
+    /// All files that have contents and a name, as [`contents`](Tree::contents) wants them.
+    fn files(&self, allowed: &mut Allowed<'_>) -> Result<BTreeSet<(Place, FileId)>, Error> {
+        // A file with two names is in here once.
+        let mut files = BTreeSet::new();
+        for (n, entry) in self.walk().enumerate() {
+            // It takes a moment for so many, and there may be millions.
+            if n % 4096 == 4095
+                && let Some(layer) = self.layers.first()
+                && !wrong!(NobodyAsksForTheList)
+            {
+                allowed.ask(layer.digest(), 0)?;
+            }
+            match &entry.node.what {
+                Inside::File(place) if place.size > 0 => drop(files.insert((*place, entry.id))),
+                Inside::Folder(_)
+                | Inside::File(_)
+                | Inside::Link(_)
+                | Inside::Characters(_)
+                | Inside::Blocks(_)
+                | Inside::Pipe => {}
+            }
+        }
+        Ok(files)
     }
 
     fn takes_extended(&mut self, attributes: &Attributes) -> Result<(), Why> {
@@ -705,6 +733,86 @@ impl<'image> Tree<'image> {
         Ok(here.last().copied())
     }
 
+    /// A folder that a layer only passes through may take the place of a link from below. Then it gets the owner and the
+    /// mode of the folder that the link led to, and the same goes for each folder in it. Else what the layer puts into a
+    /// private folder, by way of the link, would be in one that is open to everybody. Containerd does it too.
+    ///
+    /// All links lead to where they led before this layer. If that is no folder, nobody says anything about the new one.
+    fn keep_rights(&mut self, own: &Own, archive: &mut Archive<'_>) -> Result<(), Error> {
+        let mut open = vec![Passed {
+            new: own.root,
+            depth: 0,
+            name: Box::default(),
+            old: ROOT,
+            by_link: false,
+        }];
+        // The names from the root to here. The root's own is empty, and leads nowhere else.
+        let mut way: Vec<Box<[u8]>> = Vec::new();
+        while let Some(here) = open.pop() {
+            way.truncate(here.depth);
+            way.push(here.name);
+            let marks = own.marks.get(&here.new);
+            // What the layer removes says nothing about what comes after it.
+            let gone = |name: &[u8]| {
+                marks.is_some_and(|marks| marks.all || marks.names.contains(name))
+                    && !wrong!(ARemovedLinkHasRights)
+            };
+            let new = self.folder(here.new).into_iter().flatten();
+            let new = new.filter(|&(name, &id)| self.folder(id).is_some() && !gone(name));
+            let new: Vec<_> = new.map(|(name, &id)| (name.clone(), id)).collect();
+            for (name, new) in new {
+                let Some(&old) = self.folder(here.old).and_then(|all| all.get(&name)) else {
+                    continue;
+                };
+                let (old, by_link) = if self.folder(old).is_some() {
+                    (Some(old), here.by_link)
+                } else {
+                    let whole: Vec<_> = way.iter().chain([&name]).map(|part| &**part).collect();
+                    let old = self.find(ROOT, &whole, Missing::Left);
+                    (old.map_err(|_| self.names.too_many())?, true)
+                };
+                // Also if the way leads to no folder: it can be as long.
+                if self.names.is_long() && !wrong!(NobodyAsksForRights) {
+                    archive.ask()?;
+                }
+                let Some(old) = old else { continue };
+                if by_link && !own.said.contains(&new) {
+                    self.has_rights_of(new, old)
+                        .map_err(|_| self.names.too_many())?;
+                }
+                open.push(Passed {
+                    new,
+                    depth: way.len(),
+                    name,
+                    old,
+                    by_link,
+                });
+            }
+        }
+        Ok(())
+    }
+    /// It gets all that the other folder has, but not the time.
+    fn has_rights_of(&mut self, id: FileId, other: FileId) -> Result<(), Why> {
+        let Some(other) = self.nodes.get(other.0) else {
+            return Ok(());
+        };
+        let mut rights = Attributes {
+            modified: Time::default(),
+            ..other.attributes.clone()
+        };
+        if wrong!(APrivateFolderIsRoots) {
+            (rights.user, rights.group) = (UserId(0), GroupId(0));
+        }
+        if wrong!(APrivateFolderIsOpen) {
+            rights.mode = Mode::FOLDER;
+        }
+        self.takes_extended(&rights)?;
+        if let Some(node) = self.nodes.get_mut(id.0) {
+            node.attributes = rights;
+        }
+        Ok(())
+    }
+
     /// Lays the tree of a layer over what is there: first it removes what the layer wants gone, and then comes what the
     /// layer has.
     fn lay_over(&mut self, mut own: Own) {
@@ -852,10 +960,11 @@ impl<'t> Iterator for Walk<'t> {
 /// Once [`next`](Contents::next) says that there are no more, the digest of every layer that it has read was right.
 #[derive(Debug)]
 pub struct Contents<'t> {
-    layers: &'t [Layer],
+    tree: &'t Tree<'t>,
     /// The layer that is being read has it, if there is one.
     allowed: Option<Allowed<'t>>,
-    files: vec::IntoIter<(Place, FileId)>,
+    /// What is left. Nobody has made the list before the first call.
+    files: Option<btree_set::IntoIter<(Place, FileId)>>,
     /// The layer that is being read, and its number.
     open: Option<(usize, Unpacked<'t>)>,
     failed: bool,
@@ -873,7 +982,14 @@ impl<'t> Contents<'t> {
             return Err(Error::Stopped);
         }
         self.failed = true;
-        let next = self.files.next();
+        let files = match (&mut self.files, &mut self.allowed) {
+            (Some(files), _) => files,
+            (none, allowed) => {
+                let allowed = allowed.as_mut().ok_or(Error::Stopped)?;
+                none.insert(self.tree.files(allowed)?.into_iter())
+            }
+        };
+        let next = files.next();
         // The rest of a layer is read too, or nobody would know its digest.
         if let Some((n, open)) = self.open.take() {
             if next.is_some_and(|(place, _)| place.layer == n) {
@@ -887,7 +1003,7 @@ impl<'t> Contents<'t> {
             return Ok(None);
         };
         if self.open.is_none() {
-            let layer = self.layers.get(place.layer).ok_or(Error::Stopped)?;
+            let layer = self.tree.layers.get(place.layer).ok_or(Error::Stopped)?;
             let allowed = self.allowed.take().ok_or(Error::Stopped)?;
             self.open = Some((place.layer, Unpacked::new(layer, allowed)?));
         }

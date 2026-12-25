@@ -132,7 +132,8 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `rseq`
+- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
 
@@ -145,21 +146,50 @@ Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, own
 sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
 will show a difference.
 
-| A layer with | Docker 26.1.5 with overlay2 | carrick | Why |
+Docker itself has several ways to unpack a layer, and they don't agree. The table is about
+**containerd's store, which new installations use by default:** since Docker Engine 29.0.0
+(but not with `userns-remap`), and since Docker Desktop 4.34.0. Its answers are from Docker
+28.0.4 with that store switched on.
+
+| A layer with | Docker with containerd's store | carrick | Why |
 |---|---|---|---|
 | **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
 | **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
 | **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
-| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755 | The folder stays as the lower layers have it | The layer says nothing about it |
-| **folders that no layer names** | They were changed when Docker unpacked them | They were changed on 1 January 1970 | The same image always has the same files |
+| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
 | **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
-| **one name twice** | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
 | **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
-| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
 | **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
 | **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
 | **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
 | **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+
+**A file behind a link of a lower layer** is where Docker's ways differ most. Say `lib` is a link
+to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:
+
+| | What becomes of `lib` | Whose it is |
+|---|---|---|
+| **carrick** | A real folder with only `x`. `usr/lib` stays as it is | Its owner and mode are those of `usr/lib` |
+| Docker with containerd's store | The same | The same |
+| Docker with overlay2 that unpacks each layer alone | The same | Root's, with mode 755 |
+| Docker with overlay2 that unpacks over the older layers, as on GitHub's Ubuntu | It stays a link, and `x` is in `usr/lib` | |
+
+The specification says nothing about it. Carrick does what most authors of images see: an image
+that breaks this way breaks on a new Docker too. The owner and the mode are containerd's, so
+that a private folder's own mode isn't lost. Only the folder at the end of the link counts: if
+that one is open to everybody and is in a private one, the new folder is open to everybody.
+If the link led to no folder, the new one is root's, with mode 755.
+
+Docker gave the same answers for our small images, but by containerd's code the owner and the
+mode can differ if the link and its folder are in different layers, if the layer also empties the
+folder that the link is in, or after more than 40 links. The same code says that a link to a
+*private* file gives a folder of root's there too. Nobody has asked Docker about these four.
+
+The same happens if a link of the layer's own leads there. Say the layer brings `m`, a link to
+`lib`, and the file `m/x`. Then `lib` becomes a real folder too, and what was in `usr/lib` can't
+be reached through `lib` or `m` any more. Docker with containerd's store does the same.
 
 What else is refused, with an error that names the layer:
 
@@ -264,6 +294,7 @@ any time.
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
 | **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
@@ -275,6 +306,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 | Where | What a program notices |
 |---|---|
+| **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
 | **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |

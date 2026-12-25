@@ -18,7 +18,7 @@ use carrick_linux_abi::{
 use carrick_mem::Sys;
 use carrick_sync::{Alerts, At, Ended, Law, Level, Locked, SignalsL, Top};
 use carrick_wire::{Count, check, must, stop, wrong};
-use state::Unwritten;
+use state::{Unwritten, misses_a_handler};
 
 mod state;
 pub(crate) use state::{OfProcess, SentToMany, To, Whose, until_a_signal};
@@ -75,7 +75,7 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
 /// has written it before slice 5. So the program ends all the same, and it's counted.
 pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
     if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
-        S::count(Count::UnknownCall)
+        misses_a_handler::<S>()
     }
     leaves_no_core(cx, me, signal);
     cx.end_process(Status::Signalled(signal).into())

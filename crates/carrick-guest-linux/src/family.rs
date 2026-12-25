@@ -430,6 +430,12 @@ impl<S: Sys> Known<S> {
             dead.map_or(SignalSet::EMPTY, |_| Signal::SIGCHLD.into())
         };
         let has_heirs = first.is_some_and(|first| first.children.with(at, its));
+        #[cfg(carrick_planted)]
+        if has_heirs && wrong!(WhoeverLeavesAnOrphanStays)
+            || matches!(how, Status::Signalled(_)) && wrong!(WhoeverIsKilledStays)
+        {
+            planted::stays(&gone)
+        }
         if has_heirs
             && !parent.is_some_and(|parent| is_the_first(parent))
             && let Some(first) = first
@@ -1516,7 +1522,7 @@ impl<S: Sys> Children<S> {
 #[cfg(carrick_planted)]
 mod planted {
     use super::*;
-    use core::cell::Cell;
+    use core::{cell::Cell, mem::ManuallyDrop};
 
     /// Whoever looks next after every eighth end doesn't see it.
     pub(super) struct Unseen {
@@ -1549,6 +1555,12 @@ mod planted {
         match mem::replace(&mut next.life, Life::Over(how)) {
             Life::Over(its) => its,
             Life::Lives => stop("it is over"),
+        }
+    }
+    /// Whoever has ended is never given back.
+    pub(super) fn stays<S: Sys>(gone: &Person<S>) {
+        if let Person::Lives { member, .. } = gone {
+            let _for_ever = ManuallyDrop::new(member.clone());
         }
     }
 }

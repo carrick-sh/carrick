@@ -15,8 +15,9 @@
 //! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
 //!
 //! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
-//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. A call says ENOMEM, if it's one that
-//! may, and has done nothing. How the program goes on after that is in [`AFTER`].
+//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. If a signal has ended it just before, the
+//! kernel says that too, and then the run is as on Linux. A call says ENOMEM, if it's one that may, and has done nothing. How the
+//! program goes on after that is in [`AFTER`].
 //!
 //! **More than once in one run.** Each program also runs with memory that is missing for good, from one place on. And with
 //! waits that take a while at every place, and at one of 8, of 64 or of 512. A long program has time for only one of these, by
@@ -105,9 +106,8 @@ const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
 /// fills 32 MiB, and that was a quarter of the time of all programs.
 const AT_NIGHT: &[&str] = &["getrandom"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
-/// would have the only CPU for itself. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
-/// all are there, and they need more memory than [`machine`] has then.
-const ON_TWO: &[&str] = &["exitfork", "init", "kills", "packs", "strikes", "targets"];
+/// would have the only CPU for itself.
+const ON_TWO: &[&str] = &["init", "kills", "packs", "strikes", "targets"];
 /// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
 /// one CPU it does as soon as they run, and with two it only nearly always does.
 const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
@@ -170,7 +170,8 @@ impl Program {
 }
 fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    // `touches` has 100 MiB of its own. All children of `exitfork` together take 354 MiB, in case one of two CPUs stands still.
+    // `touches` has 100 MiB of its own. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
+    // all are there. On KVM it needs between 152 and 156 MiB then.
     let memory = u64::from(cpus) * (256 << 20);
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
     machine.start(LIMIT.time() / 4).expect("a machine")
@@ -259,7 +260,7 @@ impl Stumbles {
         let is_lost = |note: Note| match note.what {
             Noted::Ended | Noted::Refused => true,
             Noted::Answered => does_a_part(note.doing),
-            Noted::Stumbled | Noted::NoPage | Noted::Queued => false,
+            Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
@@ -367,7 +368,9 @@ impl Stumbles {
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
         let came = match (what, place) {
-            (_, Spots::At(place) | Spots::From(place)) if ran.notes.is_empty() => {
+            (_, Spots::At(place) | Spots::Late(place) | Spots::From(place))
+                if ran.notes.is_empty() =>
+            {
                 if ran.got_there {
                     return Err("it got there, and nothing has happened".into());
                 }
@@ -377,7 +380,9 @@ impl Stumbles {
                 ran.is_as_on_linux(program)?;
                 Came::Missed
             }
-            (Stumble::NoMemory, Spots::At(place)) => ran.follows_from(program, place)?,
+            (Stumble::NoMemory, Spots::At(place) | Spots::Late(place)) => {
+                ran.follows_from(program, place)?
+            }
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
                 Came::Often
@@ -390,8 +395,10 @@ impl Stumbles {
                         return Err("nobody has queued for what was there".into());
                     }
                     Spots::Often { .. } | Spots::From(_) => Came::Often,
-                    Spots::At(_) | Spots::Nowhere { .. } if ran.queued == 0 => Came::Anyway,
-                    Spots::At(_) | Spots::Nowhere { .. } => Came::Queued,
+                    Spots::At(_) | Spots::Late(_) | Spots::Nowhere { .. } if ran.queued == 0 => {
+                        Came::Anyway
+                    }
+                    Spots::At(_) | Spots::Late(_) | Spots::Nowhere { .. } => Came::Queued,
                 }
             }
         };
@@ -417,6 +424,8 @@ enum Came {
     NotStarted,
     /// A program needed the page, so it was ended.
     Ended,
+    /// A program needed the page, and somebody else had just ended it. So that's an end which it has on Linux too.
+    EndedBefore,
     /// A call has said ENOMEM.
     Refused,
     /// The call answers what it always does. It had asked for memory in case it needs some.
@@ -487,6 +496,28 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl
+        | Call::Mremap
+        | Call::Madvise
+        | Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo
         | Call::Unknown(_) => &[],
     }
 }
@@ -499,7 +530,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 54] = [
+const AFTER: [(&str, &[End]); 58] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -536,9 +567,13 @@ const AFTER: [(&str, &[End]); 54] = [
     ("wait4-clones", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
     ("wait4-ignored", &[exits(0), exits(1)]),
+    ("wait4-last-signals", &[exits(0), exits(1)]),
     ("wait4-options", &[exits(0), exits(1)]),
-    // It counts the children that have ended as they should.
+    // It counts those that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
+    ("ends-orphan", &[exits(0), exits(1)]),
+    ("ends-exec", &[exits(0), exits(1)]),
+    ("ends-kill", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
@@ -593,6 +628,8 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        // Without the last word, a program goes on without its page.
+        let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
         let of_the_new_one =
             is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
@@ -604,6 +641,7 @@ impl Ran {
                 Came::NotStarted
             }
             Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
@@ -612,6 +650,7 @@ impl Ran {
                     Came::Nothing | Came::Part => answers,
                     Came::NotStarted
                     | Came::Ended
+                    | Came::EndedBefore
                     | Came::Queued
                     | Came::Anyway
                     | Came::Missed
@@ -644,7 +683,7 @@ impl Ran {
         };
         let is_right = match came {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
-            Came::Nothing => return self.is_as_on_linux(program),
+            Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
@@ -832,6 +871,7 @@ impl Places {
         match place {
             Spots::Nowhere { .. } => "no place".into(),
             Spots::At(place) => its(place),
+            Spots::Late(place) => format!("{}, just after somebody has ended it", its(place)),
             Spots::From(place) => format!("{}, and at all that come after it", its(place)),
             Spots::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
         }
@@ -1095,6 +1135,59 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// There is no memory for a page of a child, and before the child can end for that, a signal has ended it. Its parent can't tell.
+/// In `carries` that happens by chance too (#4908).
+///
+/// In `kills`, "a child that waits" forks, and its own child tells process 1 that all is ready. Only then does the signal come. If
+/// the first child lacks a page right after its fork, it waits there for the signal, so no time decides about that. Only if it's
+/// slower on its way there than its child, process 1 and the signal together, the run says nothing, and there's another one.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_signal_may_come_before_the_end() {
+    const TRIES: u32 = 40;
+    /// The first thing that this thread wants after its fork. No page takes as many steps as a fork.
+    fn after_its_fork(who: u32, list: &[Place]) -> Option<Place> {
+        let its = || list.iter().filter(|place| place.who == who);
+        let fork = its().max_by_key(|place| place.step)?.errand;
+        its().find(|place| place.errand > fork).copied()
+    }
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "kills");
+        let [program] = &all[..] else {
+            panic!("there is one `kills`")
+        };
+        let mut test = Stumbles::new(2);
+        // Process 1 makes six children for each signal, one after another, and the third one makes one of its own.
+        for (signal, who) in [("SIGTERM", 4), ("SIGKILL", 11)] {
+            let mut in_vain = Vec::new();
+            let came_first = (0..TRIES).any(|_| {
+                let its = test.looks_at(program, Stumble::NoMemory, 0);
+                let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+                let place = after_its_fork(who, &its.list.expect("it has few places"));
+                let came = place.map_or(Ok(Came::Missed), |place| {
+                    let budget = &mut Budget::of_one_in(1);
+                    test.stumble(program, Stumble::NoMemory, Spots::Late(place), budget)
+                });
+                let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
+                // If its parent copies a page first, the child has a fault less before its fork. So the fork itself may have the
+                // name of this place, and it's refused.
+                assert!(
+                    matches!(came, Came::EndedBefore | Came::Missed | Came::Refused),
+                    "{signal} should have come first, and it was {came:?}"
+                );
+                if came != Came::EndedBefore {
+                    in_vain.push(came)
+                }
+                came == Came::EndedBefore
+            });
+            assert!(came_first, "{signal} never came first: {in_vain:?}");
+            println!("{signal} came first, and before that {in_vain:?}")
+        }
+    })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
 ///

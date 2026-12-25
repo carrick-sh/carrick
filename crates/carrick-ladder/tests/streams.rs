@@ -672,7 +672,7 @@ fn the_last_end_closes_after_the_bytes() {
         let mut over = false;
         slow.serve(&mut host, |slow, request| {
             over |= matches!(request, Request::Report { news: EXITED, .. });
-            if let Request::Close { stream } = request {
+            if let Request::Close { stream, .. } = request {
                 let has = slow.open[&stream.0].len();
                 assert_eq!(has, PAGE + 500, "the stream closed without its last bytes")
             }
@@ -1122,7 +1122,7 @@ fn in_any_order(mut host: Host) {
                 reply = took(taken);
                 reply.error = out.closed.then_some(HostError::Closed)
             }
-            Request::Close { stream } => {
+            Request::Close { stream, .. } => {
                 let out = open.remove(&stream.0).expect("it's open");
                 let [times, child] = jobs[&out.job].lines(out.offer);
                 // One that the host closed may end in the middle of a line.

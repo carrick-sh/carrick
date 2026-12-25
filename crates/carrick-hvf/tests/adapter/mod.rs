@@ -24,7 +24,7 @@ use std::{
         mpsc::{RecvTimeoutError, channel},
     },
     thread::{self, ThreadId},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const BLOCK: u64 = 2 << 20;
@@ -682,6 +682,16 @@ fn guest_and_host_read_one_clock() {
     let after = now();
     let guest_time = m.get(DATA);
     assert!((before..after).contains(&guest_time));
+
+    // The counter and the wall clock together say what time it is. A second is much more than two looks are apart.
+    let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let wall = wall.expect("it's later than 1970").as_nanos() as i128;
+    let runs = i128::from(guest_time) * 1_000_000_000 / i128::from(m.facts.counter_hz.get());
+    let late = wall - (i128::from(m.facts.wall.0) + runs);
+    assert!(
+        (-1_000_000_000..60_000_000_000).contains(&late),
+        "the guest's clock is late by {late} ns"
+    );
 
     let (start, ticks) = (Instant::now(), now());
     #[expect(
