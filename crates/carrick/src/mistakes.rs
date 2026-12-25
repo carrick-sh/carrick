@@ -201,6 +201,8 @@ carrick_wire::mistakes! {
         "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];
     /// A program is over, and what it was lent stays open until the kernel's `Close`.
     TheEndLeavesItLent => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent" says "it still waits"];
+    /// The host cuts a `Recv` at a program's end, and another CPU's `Close` is answered before that one.
+    TheEndForgetsTheClose => ["carrick jobs::tests::a_close_beside_the_end_of_the_program" says "nobody told it"];
     /// What waited at the end is answered, and a `Recv` that comes later is served.
     ALateRecvIsServed => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent"
         says "it is closed by now"];

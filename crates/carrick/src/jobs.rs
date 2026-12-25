@@ -154,7 +154,7 @@ struct Input {
     from: Arc<Source>,
     /// Whether a `Recv` waits for its answer.
     out: Arc<AtomicBool>,
-    /// How many threads are about to bring bytes, or to hand the request to whoever does.
+    /// How many threads have a `Recv` in hand: they are about to bring bytes, to hand it to whoever does, or to answer one that is cut.
     busy: u32,
     /// The kernel uses it no more. It hears so once so many requests have come, each of them answered or handed on.
     closing: Option<(u32, ReplyTo)>,
@@ -745,17 +745,23 @@ impl Now {
         Some((from, reply))
     }
     /// Once a program is over, the host itself closes what it was lent, and doesn't wait for the kernel's `Close`. A program outside
-    /// of this job that has the same input finds it closed too. Whoever gets these has to answer them.
-    fn takes_back(&self, job: JobId) -> Vec<Room> {
+    /// of this job that has the same input finds it closed too. Whoever gets these has to answer them, and then say of each stream that
+    /// it [`is_done`](Board::is_done).
+    fn takes_back(&mut self, job: JobId) -> Vec<(StreamId, Vec<Room>)> {
         if !self.is_over(job) || wrong!(TheEndLeavesItLent) {
             return Vec::new();
         }
-        let its = self.streams.values().filter(|sink| sink.job == job);
-        let its = its.filter_map(|sink| match &sink.to {
-            To::Program(input) => Some(input.from.takes_back()),
+        let its = self.streams.iter_mut().filter(|(_, sink)| sink.job == job);
+        let its = its.filter_map(|(&id, sink)| match &mut sink.to {
+            To::Program(input) => {
+                if !wrong!(TheEndForgetsTheClose) {
+                    input.busy = input.busy.saturating_add(1)
+                }
+                Some((StreamId(id), input.from.takes_back()))
+            }
             To::Memory(_) | To::Thread(_) => None,
         });
-        its.flatten().collect()
+        its.collect()
     }
     /// Lets go of whatever nobody needs of a program that is over.
     fn clear(&mut self, job: JobId) {
@@ -915,6 +921,12 @@ impl Board {
             Some(from) => from.recv(room),
             None => room.answer(refused(HostError::Closed)),
         }
+        self.is_done(stream);
+        Ok(())
+    }
+    /// Whoever had a `Recv` of this input in hand has answered it or handed it on. If a `Close` has waited only for that, it's answered
+    /// here.
+    fn is_done(&self, stream: StreamId) {
         let closed = {
             let mut now = self.now();
             if let Some(sink) = now.streams.get_mut(&stream.0)
@@ -927,7 +939,6 @@ impl Board {
         if let Some((from, reply)) = closed {
             from.close(reply)
         }
-        Ok(())
     }
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
     /// that. The answer goes out before the [`Sending`] does.
@@ -976,8 +987,11 @@ impl Board {
         now.clear(job);
         self.changed.notify_all();
         drop(now);
-        for room in cut {
-            room.answer(refused(HostError::Closed))
+        for (stream, cut) in cut {
+            for room in cut {
+                room.answer(refused(HostError::Closed))
+            }
+            self.is_done(stream)
         }
         Ok(TAKEN)
     }
@@ -1769,6 +1783,39 @@ mod tests {
             assert!(!is_open(&board));
             board.now().lenders = Lenders::default();
         }
+    }
+    /// The program is over while its input is still open and a `Recv` waits there. One CPU brings that news, and the host cuts the `Recv`.
+    /// Before it has answered that, another CPU brings the `Close`. This one goes on at once, and the `Recv` has its answer first all the
+    /// same.
+    #[test]
+    fn a_close_beside_the_end_of_the_program() {
+        let (board, kernel) = (board(), Kernel::new());
+        let (_lent, _writer) = borrows(&board);
+        let ring = kernel.stream(1, 16);
+        assert!(board.recv(INPUT, ring.room(0, 16)).is_ok());
+        board.report(JOB, News::Loaded).unwrap();
+        let held = kernel.holds_up_answers();
+        let over = News::Ended(End {
+            how: How::Exited,
+            code: 0,
+        });
+        let ends = Waits::new(&board, move |board| board.report(JOB, over).is_ok());
+        while !board.now().is_over(JOB) {
+            thread::yield_now()
+        }
+        let reply = kernel.reply_to(2);
+        let closes = Waits::new(&board, move |board| board.close(INPUT, 2, reply).is_ok());
+        assert!(closes.hears());
+        assert!(
+            is_open(&board),
+            "the `Close` has its answer, and the `Recv` hasn't"
+        );
+        drop(held);
+        assert!(ends.hears());
+        assert_eq!(kernel.hears(), (1, 0, CLOSED));
+        assert_eq!(kernel.hears(), (2, 0, None));
+        assert!(!is_open(&board));
+        board.now().lenders = Lenders::default();
     }
     /// The kernel has one `Recv` out at a time for each input. A second one makes no sense, wherever the bytes come from. Once the first
     /// has its answer, the next one may come.
