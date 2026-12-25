@@ -118,7 +118,7 @@ fn signals() {
     );
     say(b"    it says what is left ", (left != UNKNOWN).into());
 }
-/// signal(7) names calls that end when somebody has stopped their thread and it goes on again. This isn't one of them.
+/// signal(7) names calls that end when somebody has stopped their thread and it goes on again. This was one of them until Linux 2.4.
 fn stopped() {
     const WNOHANG: u64 = 1;
     title(b"somebody stops it again and again, and it goes on each time");

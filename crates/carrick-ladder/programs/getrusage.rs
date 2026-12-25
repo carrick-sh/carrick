@@ -5,7 +5,8 @@
 //! which mistake wins, and when exactly a child's time becomes its parent's.
 //!
 //! - `getrusage` asks about the call itself, and what it counts.
-//! - `getrusage children` asks when somebody else's time counts.
+//! - `getrusage children` asks when somebody else's time counts. It has to be the first process of its container, because that one gets
+//!   the children that others leave behind.
 //! - `getrusage threads` asks about RUSAGE_THREAD.
 //! - `getrusage exec` asks what is left when a program begins.
 //! - `getrusage times` asks about `times`, which counts the same in ticks.

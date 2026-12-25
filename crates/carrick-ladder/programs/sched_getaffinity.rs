@@ -10,7 +10,8 @@
 //! - `sched_getaffinity exec` asks what a new program has of it.
 //!
 //! How many CPUs there are, and how long the kernel's set is, are the machine's business. So this asks only for the lowest one that it
-//! may have, and whether two sets are the same. It works with one CPU, too.
+//! may have, and whether two sets are the same. It needs two, and has to begin with every one that it may ever have. If somebody has
+//! taken one away before, `taskset` for example, it gets that back when it asks for all numbers, and says so.
 
 mod shared;
 mod shared_signals;
@@ -42,6 +43,16 @@ fn mine() -> Set {
     must(answer);
     set
 }
+/// What it begins with. With one CPU, a kernel that sets nothing would look like a right one.
+#[track_caller]
+fn every_one() -> Set {
+    let all = mine();
+    let count: u32 = all.iter().map(|word| word.count_ones()).sum();
+    if count < 2 {
+        stop(b"  this needs two CPUs, and has ", count.into())
+    }
+    all
+}
 /// The one with the lowest number.
 #[track_caller]
 fn lowest(of: &Set) -> usize {
@@ -63,7 +74,7 @@ fn runs_on() -> usize {
 }
 
 fn the_calls() {
-    let all = mine();
+    let all = every_one();
     let one = only_cpu(lowest(&all));
     let (answer, _) = get(0);
     title(b"what it may have");
@@ -161,7 +172,7 @@ fn mistakes() {
 }
 
 fn others() {
-    let all = mine();
+    let all = every_one();
     let one = only_cpu(lowest(&all));
     let is = |of: u64, set: &Set| {
         let (answer, its) = get(of);
@@ -227,7 +238,7 @@ fn threads() {
             (mine() == one).into(),
         );
     }
-    let all = mine();
+    let all = every_one();
     let one = only_cpu(lowest(&all));
     must(set(0, LEN, &one));
     let thread = Thread::new(other, &raw const all as u64);
@@ -247,7 +258,7 @@ fn threads() {
 }
 
 fn exec(path: &core::ffi::CStr) {
-    must(set(0, LEN, &only_cpu(lowest(&mine()))));
+    must(set(0, LEN, &only_cpu(lowest(&every_one()))));
     again(path, c"new")
 }
 fn new_program() {
