@@ -104,7 +104,7 @@ fn send_all<S: Sys>(
     let to = match file.what() {
         // It takes everything and looks at nothing.
         What::Null => return Ok(ByteCount::capped(len)),
-        What::Stream(to) => to,
+        What::Output(to) => to,
         What::Writing(end) => {
             #[cfg(carrick_planted)]
             if wrong!(AByteTakesFourMore) {
@@ -125,8 +125,8 @@ fn send_all<S: Sys>(
                 }
             }
         }
-        // It's never open for writing.
-        What::Reading(_) => return Err(Early::Unwritten),
+        // They are never open for writing.
+        What::Input(_) | What::Reading(_) => return Err(Early::Unwritten),
     };
     let (mut left, mut buffer) = (len, None);
     while left > 0 {

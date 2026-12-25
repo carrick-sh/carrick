@@ -15,6 +15,7 @@ use carrick_wire::{
     bytes_of,
 };
 use std::{
+    io::{self, Read, Write},
     sync::{Arc, LazyLock},
     thread,
     time::{Duration, Instant},
@@ -209,6 +210,215 @@ fn good() -> Script {
     script().loaded(1).ended(1)
 }
 
+/// The kernel asks for a program's bytes twice, and gets the rest and the end. The program's number for its input comes before those
+/// for its outputs.
+#[test]
+fn a_program_gets_its_bytes() {
+    alone(|| {
+        let bytes = b"what the program reads";
+        let machine = machine();
+        let ring = span(0, 16);
+        let recv = |first, room| Request::Recv {
+            stream: StreamId(4),
+            ring,
+            first,
+            room,
+        };
+        let send = |first, all: u64| {
+            let stream = StreamId(5);
+            slot_after(
+                first + all,
+                Request::Send {
+                    stream,
+                    ring,
+                    first,
+                },
+            )
+        };
+        let all = script().loaded(1).open(4, 1).open(5, 2);
+        let mut all = all.call(recv(0, 16), 16, None);
+        all = all
+            .step(Step::WRITE, 6, &send(0, 16))
+            .push(6)
+            .ring()
+            .wait(1)
+            .expect(6, 16, None);
+        all = all.call(recv(16, 16), 6, None);
+        all = all
+            .step(Step::WRITE, 6, &send(16, 6))
+            .push(6)
+            .ring()
+            .wait(1)
+            .expect(6, 6, None);
+        all = all.call(recv(22, 16), 0, None).call(recv(22, 16), 0, None);
+        let spec = LaunchSpec {
+            stdin: Stdin::Bytes(bytes.to_vec()),
+            ..all.close(4).close(5).ended(1).end()
+        };
+        let output = machine.run(spec).unwrap().wait_with_output().unwrap();
+        assert_eq!(output.stdout, all_of(bytes));
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// The program waits for what is written to its pipe, twice, and then for the end. Once it has let go of its input, nobody can write
+/// any more.
+#[test]
+fn a_program_reads_what_is_written() {
+    alone(|| {
+        let machine = machine();
+        let ring = span(0, 16);
+        let stream = StreamId(4);
+        let recv = |first| Request::Recv {
+            stream,
+            ring,
+            first,
+            room: 16,
+        };
+        let says = |all: Script, at| all.call(send_all(5, span(at, 1)), 1, None);
+        let all = script().loaded(1).open(4, 1).open(5, 2);
+        let all = says(all.call(recv(0), 3, None), 0);
+        // The next byte lies behind those three.
+        let all = says(all.call(recv(3), 1, None), 3);
+        let all = all.call(recv(4), 0, None).close(4).close(5).ended(1);
+        let mut program = machine
+            .run(LaunchSpec {
+                stdin: Stdin::Piped,
+                stdout: Stdio::Piped,
+                ..all.end()
+            })
+            .unwrap();
+        let mut writes = program.take_stdin().expect("nobody has it yet");
+        assert!(program.take_stdin().is_none(), "somebody has it");
+        let mut reads = program.take_stdout().unwrap();
+        let mut one = [0];
+        for (word, first) in [(&b"abc"[..], b'a'), (b"d", b'd')] {
+            // It has answered before, so it's waiting now, or will be.
+            writes.write_all(word).unwrap();
+            reads.read_exact(&mut one).unwrap();
+            assert_eq!(one, [first]);
+        }
+        let other = writes.try_clone().unwrap();
+        drop(writes);
+        assert!(program.loaded().is_ok(), "the other one is still there");
+        drop(other);
+        assert_eq!(program.wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// Nobody has taken the program's input. So whoever waits for the program's end ends that first, or both would wait for ever.
+#[test]
+fn whoever_waits_ends_the_input() {
+    alone(|| {
+        let machine = machine();
+        for (job, wants_output) in [(1, false), (2, true)] {
+            let recv = Request::Recv {
+                stream: StreamId(4),
+                ring: span(0, 16),
+                first: 0,
+                room: 16,
+            };
+            // Each has an input and two outputs, and opens only the first.
+            let input = 3 * (job - 1) + 1;
+            let all = script().loaded(job).open(4, input);
+            let all = all.call(recv, 0, None).close(4).ended(job);
+            let program = machine
+                .run(LaunchSpec {
+                    stdin: Stdin::Piped,
+                    ..all.end()
+                })
+                .unwrap();
+            let end = if wants_output {
+                program.wait_with_output().unwrap().end
+            } else {
+                program.wait().unwrap()
+            };
+            assert_eq!(end, DONE);
+        }
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// The program never reads, and then the machine is gone. Whoever is still in a write hears of it.
+#[test]
+fn whoever_writes_hears_of_the_machines_end() {
+    alone(|| {
+        let machine = machine();
+        let all = script().loaded(1).open(4, 1);
+        let mut program = machine
+            .run(LaunchSpec {
+                stdin: Stdin::Piped,
+                ..all.end()
+            })
+            .unwrap();
+        program.loaded().unwrap();
+        let mut writes = program.take_stdin().unwrap();
+        let writer = thread::spawn(move || writes.write_all(&[7; 1 << 20]));
+        machine.give_up();
+        let why = writer.join().unwrap().expect_err("nobody has read it");
+        assert_eq!(why.kind(), io::ErrorKind::BrokenPipe);
+    })
+}
+/// Nobody writes to the program's input. So its first `Recv` stays out, and whatever comes beside that is what no right kernel asks.
+#[test]
+fn a_wrong_word_about_an_input_stops_the_machine() {
+    alone(|| {
+        let stream = StreamId(4);
+        let recv = Request::Recv {
+            stream,
+            ring: span(0, 16),
+            first: 0,
+            room: 16,
+        };
+        let close = |after| Request::Close { stream, after };
+        let waits = || script().loaded(1).open(4, 1).ask(10, recv);
+        #[rustfmt::skip]
+        let cases = [
+            ("asking twice", waits().ask(11, recv), "asks for bytes of stream 4 while it waits for some"),
+            ("closing without a word of a `Recv`", waits().ask(11, close(1)), "closes stream 4 after 1 requests, and 2 have come"),
+            ("closing with one more than may be out", waits().ask(11, close(4)), "closes stream 4 after 4 requests, and 2 have come"),
+        ];
+        for (what, wrong, why) in cases {
+            let machine = machine();
+            // If it goes on, the program ends.
+            let wrong = wrong.ring().ended(1);
+            let mut program = machine
+                .run(LaunchSpec {
+                    stdin: Stdin::Piped,
+                    ..wrong.end()
+                })
+                .unwrap();
+            let _writes = program.take_stdin().expect("nobody has it yet");
+            let over = program.wait();
+            let Err(Error::Kernel(wreck)) = over else {
+                panic!("{what}: the machine went on: {over:?}")
+            };
+            assert!(wreck.why.contains(why), "{what}: {wreck}")
+        }
+    })
+}
+/// One CPU closes the input, and the `Recv` before that lies in another one's outbox.
+#[test]
+fn a_close_comes_before_the_recv() {
+    alone(|| {
+        let machine = machine();
+        let stream = StreamId(4);
+        let recv = Request::Recv {
+            stream,
+            ring: span(0, 16),
+            first: 0,
+            room: 16,
+        };
+        let close = Request::Close { stream, after: 2 };
+        let all = script().loaded(1).open(4, 1).on(1).ask(10, close).ring();
+        let all = all.on(0).call(recv, 0, Some(HostError::Closed));
+        let all = all.on(1).wait(1).expect(10, 0, None).ended(1);
+        let spec = LaunchSpec {
+            stdin: Stdin::Bytes(b"nobody gets these".to_vec()),
+            ..all.end()
+        };
+        assert_eq!(machine.run(spec).unwrap().wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
 /// `peer` stops if a reply comes for a slot that isn't out, comes to the wrong CPU, or never comes. Many
 /// slots are out at once, on both CPUs, and between two launches the kernel sleeps until this process wakes
 /// it.
@@ -327,10 +537,10 @@ fn a_malformed_slot_stops_the_machine() {
             ("sending what has gone already", sends_after(4), "has less than nothing in a ring of 8 bytes"),
             ("sending to nowhere", script().ask(5, send_all(2, span(0, 1))), "stream 2, which isn't open"),
             ("reading from nowhere", script().ask(5, recv(2)), "stream 2, which isn't open"),
+            ("reading an output", script().open(2, 1).ask(5, recv(2)), "stream 2, which is an output"),
             ("closing twice", script().open(2, 1).close(2).ask(5, close(2, 1)), "stream 2, which isn't open"),
             ("closing before all has come", script().open(2, 1).ask(5, close(2, 2)), "closes stream 2 after 2 requests, and 1 have come"),
             ("closing after more than it says", script().open(2, 1).ask(5, close(2, 0)), "closes stream 2 after 0 requests, and 1 have come"),
-            ("closing without a word of a `Recv`", script().open(2, 1).call(recv(2), 0, Some(HostError::Unsupported)).ask(5, close(2, 1)), "closes stream 2 after 1 requests, and 2 have come"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
             ("an end before the start", script().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Launched"),
             ("two ends", good().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Ended"),
@@ -466,15 +676,8 @@ fn an_error_of_a_program_is_only_its_own() {
                 "{why}"
             );
         }
-        // A captured stream has nothing to read. And whoever offers nothing uses up no number.
-        let recv = Request::Recv {
-            stream: StreamId(2),
-            ring: span(0, 1),
-            first: 0,
-            room: 1,
-        };
-        let all = script().loaded(2).open(2, 1);
-        let all = all.call(recv, 0, Some(HostError::Unsupported)).close(2);
+        // Whoever offers nothing uses up no number.
+        let all = script().loaded(2).open(2, 1).close(2);
         let program = machine.run(all.ended(2).end()).unwrap();
         program.loaded().unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
@@ -528,7 +731,11 @@ fn a_kernel_that_never_stops_sending() {
         });
         let all = script().open(2, 1).step(Step::WRITE, 5, &recv);
         let all = all.on(1).step(Step::FLOOD, 5, &[]);
-        let over = machine.run(all.end()).unwrap().wait();
+        let spec = LaunchSpec {
+            stdin: Stdin::Bytes(Vec::new()),
+            ..all.end()
+        };
+        let over = machine.run(spec).unwrap().wait();
         let Err(Error::Kernel(wreck)) = over else {
             panic!("the machine went on: {over:?}")
         };
@@ -872,6 +1079,44 @@ fn whoever_gives_up_hears_what_nobody_took() {
             "the kernel doesn't ask for the next command",
         ] {
             assert!(says.contains(part), "nobody says {part:?}: {says}");
+        }
+    });
+}
+
+/// The same for inputs. The kernel hasn't opened the first one. Nobody writes to the second one, and the kernel says that a third
+/// request about it is still to come.
+#[test]
+fn whoever_gives_up_hears_how_an_input_stands() {
+    alone(|| {
+        let stream = StreamId(4);
+        let recv = Request::Recv {
+            stream,
+            ring: span(0, 16),
+            first: 0,
+            room: 16,
+        };
+        let close = Request::Close { stream, after: 3 };
+        let asks = script().open(4, 1).ask(10, recv).ask(11, close);
+        for (script, part) in [
+            (
+                script(),
+                "input 1 of program 1, from a pipe: the kernel hasn't opened it",
+            ),
+            (
+                asks.ring(),
+                "stream 4 of program 1, from a pipe: open, and the kernel waits for bytes, \
+                 and the kernel wants to close it after 3 requests, of which 2 have come",
+            ),
+        ] {
+            let machine = machine();
+            let program = machine.run(LaunchSpec {
+                stdin: Stdin::Piped,
+                ..script.loaded(1).end()
+            });
+            let program = program.unwrap();
+            program.loaded().unwrap();
+            let says = machine.give_up().to_string();
+            assert!(says.contains(part), "nobody says {part:?}: {says}")
         }
     });
 }

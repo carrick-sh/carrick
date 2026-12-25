@@ -9,7 +9,7 @@ use crate::{
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{Desk, Real, RunQueue, give_way, hurry, may_run, out_if_alone, prepare},
+    sched::{CpuSet, Desk, Real, RunQueue, cpus, give_way, hurry, may_run, out_if_alone, prepare},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
@@ -144,6 +144,7 @@ pub(crate) struct Scheduler<S: Sys> {
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, ChangeL>),
+    pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -179,6 +180,7 @@ impl<A: Arch> Real<A> {
         may_run: may_run::<A>,
         unused_stack: Seat::unused_stack,
         give_way: give_way::<A>,
+        cpus: cpus::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
@@ -243,6 +245,10 @@ impl<S: Sys> Kernel<S> {
     /// Bare: random bytes, which mean nothing until the caller says so.
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
+    }
+    /// All that the machine has, whoever runs there. Every thread may run on each of them.
+    pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
+        (self.sched.cpus)(at)
     }
     /// A new thread with its stack, which nobody runs before [`Thread::start`]. To give it up, drop it.
     pub(crate) fn new_thread(
