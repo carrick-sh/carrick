@@ -221,7 +221,7 @@ fn what_a_look_finds() {
         on(1, |_, at| {
             let both = PollEvent::OUT.with(PollEvent::WRNORM);
             let null = null(at);
-            assert_eq!(null.info(), the_null_device());
+            assert_eq!(null.info(), Some(the_null_device()));
             assert_eq!(
                 null.found(at),
                 both.with(PollEvent::IN).with(PollEvent::RDNORM)
@@ -423,7 +423,8 @@ fn a_copy_shares_the_flags() {
             let child = copied(at, &files).expect("memory");
             let new = FileFlags {
                 nonblocking: true,
-                append: false,
+                direct: true,
+                ..FileFlags::default()
             };
             files
                 .get(at, fd(2))

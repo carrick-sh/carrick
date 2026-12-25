@@ -12,6 +12,7 @@ mod list;
 mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod object;
 mod ref_;
 mod space;
 mod stacks;
@@ -21,13 +22,14 @@ mod transfer;
 pub use collections::*;
 pub use frames::*;
 pub use image::*;
+pub use object::{Mapped, MemObject, Source};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
 pub use transfer::*;
 
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Pages};
 use carrick_sync::{At, ChangeL, Current, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
@@ -43,6 +45,11 @@ pub trait Sys: Platform {
     /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {
         true
+    }
+    /// How many pages of an image one fault may bring: the one that somebody reads, and those around it. A power of two, and no
+    /// more than a page table has. 1 brings no other, until programs have been measured with more (SLICE3.md, section 4, item 1).
+    fn pages_at_once() -> Pages {
+        Pages(1)
     }
     /// The running thread is in the middle of something long, such as a change of a gigabyte. This CPU does what others want of
     /// it, and then it's their turn. It may be another CPU on which this one goes on.

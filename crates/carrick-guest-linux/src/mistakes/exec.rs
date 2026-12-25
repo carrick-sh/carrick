@@ -17,7 +17,7 @@ carrick_wire::mistakes! {
     /// However small the stack limit is, 128 KiB of strings fit onto the new stack.
     ASmallStackHoldsAll => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
     /// A program is killed when the next one is all there but for its first step. That one's memory never comes back.
-    AKilledExecKeepsItsNewSpace => ["carrick-ladder a_kill_ends_an_exec_anywhere" says "frames, pieces and stacks"];
+    AKilledExecKeepsItsNewSpace => ["carrick-ladder a_kill_ends_an_exec_at_each_wait" says "frames are out"];
     /// The process is never told that its new program may have more threads.
     AnExecNeverReopens => ["carrick-ladder a_program_becomes_another_one" says "LEAVE: nobody reopened a process"];
     /// Descriptors with close-on-exec are closed before the new program is there. Then there is none, and they are gone.

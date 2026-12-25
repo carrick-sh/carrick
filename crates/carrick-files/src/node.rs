@@ -3,8 +3,10 @@ use crate::{
     BadImage, Name, OwnerBytes, WallTime,
     image::{Damaged, Reader},
 };
-use carrick_mem::{AccessError, Bytes, ImageBytes, NoMemory, Sys, Transfer, UserRange};
-use carrick_sync::{At, Current, Ended, MayWaitForever, Until};
+use carrick_mem::{
+    AccessError, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, Transfer, UserRange,
+};
+use carrick_sync::{At, Current, Ended, MaySleep, MayWaitForever, Until};
 use carrick_wire::{
     image::{Folder, NodeNr, What},
     wrong,
@@ -347,6 +349,13 @@ impl<S: Sys> Node<S> {
             to.copy_from_slice(some)
         }
         Ok(some.len())
+    }
+    /// For a mapping of a file. Whoever maps it twice gets pages that agree.
+    pub fn object<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Ref<MemObject<S>>, FileEnd> {
+        match self.reader()?.node(self.nr)?.1 {
+            What::File(bytes) => Ok(MemObject::of_file(at, self.image, bytes)?),
+            What::Folder(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
+        }
     }
     /// Where a link leads. All of it: at least one byte and at most [`LONGEST_TARGET`](carrick_wire::image::LONGEST_TARGET),
     /// without a zero.

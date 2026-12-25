@@ -60,7 +60,6 @@ pub struct Memory<S: Sys> {
     pub(crate) heap: Heap<S>,
     pub(crate) spaces: Pool<Space<S>>,
     pub(crate) bytes: Pool<Bytes<S>>,
-    #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
@@ -1038,5 +1037,15 @@ impl<S: Sys> Drop for Counted<S> {
 /// What a page map holds for one page. An image's page is never written, counted or freed.
 pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
+    /// A page of an object that has its own. All who have it may write there, and nobody ever copies it.
+    Everybodys(Counted<S>),
     Image(Frame),
+}
+impl<S: Sys> PageRef<S> {
+    pub(crate) fn frame(&self) -> Frame {
+        match self {
+            PageRef::Ram(page) | PageRef::Everybodys(page) => page.frame(),
+            PageRef::Image(frame) => *frame,
+        }
+    }
 }

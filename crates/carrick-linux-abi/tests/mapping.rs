@@ -132,6 +132,48 @@ fn an_offset_is_a_whole_page() {
         assert_eq!(MapOffset::from_arg(raw), None, "offset {raw:#x}");
     }
 }
+/// Asked on Linux 6.12, with a file, and with a folder, a pipe and the null device for the others.
+#[test]
+fn a_file_ends_before_its_last_place() {
+    /// The page that begins at 2^63, and the one at 2^64.
+    const LAST: usize = 1 << 51;
+    const ALL: usize = 1 << 52;
+    for (from, pages, file, other) in [
+        (0, 1, true, true),
+        (LAST - 3, 2, true, true),
+        (LAST - 2, 1, true, true),
+        (LAST - 2, 2, false, true),
+        (LAST - 1, 1, false, true),
+        (LAST, 1, false, true),
+        (ALL - 2, 1, false, true),
+        (ALL - 1, 1, false, false),
+        (ALL - 1, 2, false, false),
+    ] {
+        let pages = Pages(pages);
+        let from = MapOffset(Pages(from));
+        let room = [from.has_room_in_a_file(pages), from.has_room(pages)];
+        assert_eq!(room, [file, other], "{pages:?} from {from:?}")
+    }
+}
+/// Asked on Linux 6.12, one flag after the other, for a file. Bits 2, 3, 8, 18 and 19 aren't here, because they are EINVAL or
+/// depend on the file system for every kind.
+#[test]
+fn validate_knows_some_flags() {
+    const UNKNOWN: [u32; 9] = [9, 10, 20, 21, 22, 23, 24, 25, 31];
+    let known = [4, 7, 11, 12, 13, 14, 15, 16, 17, 26, 27, 28, 29, 30];
+    for (kind, asks) in [(1, false), (2, false), (3, true)] {
+        let special = |bit: u32| {
+            let raw = kind | 1 << bit;
+            MapFlags::<X86_64>::from_any_arg(raw).is_special_for_a_file()
+        };
+        for bit in known {
+            assert!(!special(bit), "kind {kind} with bit {bit}")
+        }
+        for bit in UNKNOWN {
+            assert_eq!(special(bit), asks, "kind {kind} with bit {bit}")
+        }
+    }
+}
 #[test]
 fn only_arm64_has_marks() {
     for (raw, x86, arm) in [
