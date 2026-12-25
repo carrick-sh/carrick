@@ -2,7 +2,7 @@
 use crate::{
     About, Counted, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     list::{List, PageSlot, SLOTS, Turn},
-    tables::{Missing, Shootdown, Spare, Tables, To},
+    tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
@@ -884,7 +884,7 @@ impl<S: Sys> Space<S> {
         let mut turns = Turns::of(start, mapping);
         while let Some(turn) = turns.next(front) {
             self.tables.with(at, |tables, _| {
-                tables.fill(front.turn(turn), rights, None);
+                tables.fill(front.turn(turn), rights, Old::Gone, None);
                 tables.publish()
             })
         }
@@ -1546,7 +1546,7 @@ impl<S: Sys> Space<S> {
                 return;
             }
             self.tables.with(at, |tables, _| {
-                tables.fill(front.turn(turn), rights, None);
+                tables.fill(front.turn(turn), rights, Old::Stays, None);
                 if !wrong!(BroughtEntriesArentPublished) {
                     tables.publish()
                 }
@@ -1588,7 +1588,12 @@ impl<S: Sys> Space<S> {
         }
         let Some(rights) = to else { return };
         self.tables.with(at, |tables, _| {
-            tables.fill(front.turn(one_page(va)), rights, Some(&mut has.tables));
+            tables.fill(
+                front.turn(one_page(va)),
+                rights,
+                Old::Gone,
+                Some(&mut has.tables),
+            );
             tables.publish()
         })
     }

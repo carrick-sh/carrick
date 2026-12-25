@@ -193,36 +193,43 @@ impl<S: Sys> Tables<S> {
             Entry::Absent | Entry::Table(_) => None,
         })
     }
-    /// Absent to present, for each page of the turn that is there. An entry that is there already stays as it is. Never from one
-    /// page to another.
+    /// Absent to present, for each page of the turn that is there. Never from one page to another. `old` says whether some may
+    /// have an entry already.
     ///
     /// Without `spare`, pages that have no table yet stay without an entry, and the first touch makes both. A page
     /// may be there without a table, because a new child has none. So nobody can count on a table but those who have
     /// brought them.
-    pub(crate) fn fill(&mut self, mut turn: Turn<'_, S>, to: Rights, spare: Option<&mut Spare<S>>) {
+    pub(crate) fn fill(
+        &mut self,
+        mut turn: Turn<'_, S>,
+        to: Rights,
+        old: Old,
+        spare: Option<&mut Spare<S>>,
+    ) {
         let table = match self.last_table(turn.range.start, spare) {
             Ok(table) => table,
             Err(_) if wrong!(AMappingHasItsTables) => stop("every table was made"),
             Err(_) => return,
         };
         let slots = turn.slots;
-        let brings = slots.len() > 1;
+        let [opens, forgets] = match old {
+            Old::Stays => [
+                wrong!(ABroughtPageMayBeWritten),
+                wrong!(ABroughtEntryIsForgotten),
+            ],
+            Old::Gone => [wrong!(ShowOpensSharedPages), false],
+        };
         for (page, entry) in slots.iter().zip(entries_in::<S>(table, turn.range)) {
             let Some(frame) = page.frame() else { continue };
-            match Pte::<S>::decode(entry.load(Relaxed)) {
-                Entry::Absent => {}
-                Entry::Page(old, _) if old == frame => continue,
-                Entry::Page(..) | Entry::Table(_) => {
+            match (Pte::<S>::decode(entry.load(Relaxed)), old) {
+                (Entry::Absent, _) => {}
+                (Entry::Page(its, _), Old::Stays) if its == frame => continue,
+                (Entry::Page(..) | Entry::Table(_), _) => {
                     stop("PAGE: an entry goes from one page to another")
                 }
             }
-            let rights =
-                if wrong!(ShowOpensSharedPages) || brings && wrong!(ABroughtPageMayBeWritten) {
-                    to
-                } else {
-                    turn.rights_now(to, page)
-                };
-            if !(brings && wrong!(ABroughtEntryIsForgotten)) {
+            let rights = if opens { to } else { turn.rights_now(to, page) };
+            if !forgets {
                 turn.notes(rights)
             }
             entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release)
@@ -281,6 +288,14 @@ impl<S: Sys> Tables<S> {
             }
         }
     }
+}
+/// What [`fill`](Tables::fill) may find where it wants to write an entry.
+#[derive(Clone, Copy)]
+pub(crate) enum Old {
+    /// Nothing. Whoever calls it has seen to that.
+    Gone,
+    /// The entry of the same page. It stays as it is.
+    Stays,
 }
 /// What the entry of a page becomes.
 #[derive(Clone, Copy)]

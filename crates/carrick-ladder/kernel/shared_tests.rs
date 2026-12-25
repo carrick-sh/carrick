@@ -2006,8 +2006,15 @@ fn a_read_brings_what_is_there(cx: &mut Cx) {
     for page in [1, 2] {
         write(cx, &parent, place(page), sign(page)).expect("it may be written");
     }
-    let child = Active::new(fork(cx, &parent));
-    write(cx, &child, place(1), sign(1)).expect("it may be written");
+    let child = fork(cx, &parent);
+    // So the child has the old page alone, and no entry for it: its write needs no more than that.
+    write(cx, &parent, place(1), 9).expect("it may be written");
+    drop(parent);
+    let child = Active::new(child);
+    let wrote = cost(cx, |cx| {
+        write(cx, &child, place(1), sign(1)).expect("it may be written")
+    });
+    assert_eq!(wrote, [1, 0, 0, 0], "a write to a page that it has alone");
     assert_eq!(glances(place(2)), None, "a write brings its own page only");
     // Nobody had this one, so it's no sign that others are there without an entry.
     assert_eq!(read(cx, &child, place(3)).expect("it may be read"), (0, 1));
