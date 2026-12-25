@@ -223,7 +223,11 @@ impl<S: Sys> Tables<S> {
             let Some(frame) = page.frame() else { continue };
             match (Pte::<S>::decode(entry.load(Relaxed)), old) {
                 (Entry::Absent, _) => {}
-                (Entry::Page(its, _), Old::Stays) if its == frame => continue,
+                (Entry::Page(its, _), Old::Stays) if its == frame => {
+                    if !wrong!(AReadWritesEachEntry) {
+                        continue;
+                    }
+                }
                 (Entry::Page(..) | Entry::Table(_), _) => {
                     stop("PAGE: an entry goes from one page to another")
                 }

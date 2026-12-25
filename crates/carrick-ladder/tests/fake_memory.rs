@@ -176,6 +176,7 @@ mod rows {
         nobody_writes_through_what_a_read_brought: 5;
         a_fork_finds_what_a_read_brought: 20;
         a_read_stays_in_its_mapping: 20;
+        a_read_leaves_what_has_an_entry: 20;
         a_read_beside_a_read: 50;
     }
     #[test]
@@ -2955,5 +2956,254 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                 "it came only {met} times, and only {refused} were refused"
             )
         })
+    })
+}
+
+/// Each request for memory of a child's first touch is refused in turn. Then no entry is there and no frame has stayed, and the next
+/// read goes as if nothing had been.
+#[test]
+fn a_childs_first_read_without_memory() {
+    alone("a_childs_first_read_without_memory", || {
+        once(16 << 20, |cx| {
+            let all = pages(512, 512);
+            let parent = Active::own(cx);
+            map(cx, &parent, Some(all.start), 512, WRITE).expect("room");
+            for n in 0..512 {
+                shared_tests::write(cx, &parent, pages(512 + n, 1).start, n as u8 | 1).expect("w");
+            }
+            let parent = parent.leave();
+            let count = || {
+                (0..512)
+                    .filter(|n| shared_tests::glances(pages(512 + n, 1).start).is_some())
+                    .count()
+            };
+            let mut refusals = 0;
+            for access in [Access::Read, Access::Write] {
+                for kind in [Refuse::Only, Refuse::From] {
+                    for n in 0.. {
+                        let child = Active::new(shared_tests::fork(cx, &parent));
+                        cx.drain();
+                        let before = left();
+                        let (done, no) =
+                            kind(n).during(|| child.resolve(&mut cx.at, &cx.me, all.start, access));
+                        cx.drain();
+                        if no {
+                            refusals += 1;
+                            assert!(matches!(done, Err(AccessError::NoMemory)), "{done:?}");
+                            assert_eq!(left(), before, "refused {n}");
+                            assert_eq!(count(), 0, "entries, refused {n}");
+                        } else {
+                            done.expect("has all");
+                        }
+                        for p in 0..512 {
+                            let (byte, faults) =
+                                shared_tests::read(cx, &child, pages(512 + p, 1).start).expect("r");
+                            assert_eq!(byte, p as u8 | 1);
+                            let first = if no {
+                                0
+                            } else if matches!(access, Access::Write) {
+                                1
+                            } else {
+                                512
+                            };
+                            assert_eq!(faults, u64::from(p == first), "page {p} {no} {access:?}");
+                        }
+                        drop(child);
+                        cx.drain();
+                        if !no {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(refusals > 0, "nothing was refused");
+            drop(parent);
+            cx.drain();
+        })
+    })
+}
+/// Two threads each of a parent and its child, all in the same pages: they read, write, fork, unmap, and take rights away and give
+/// them back. Nobody ever sees what the other side has written, nor a page that may not be touched, and what may only be read stays.
+#[test]
+fn two_threads_each_in_the_same_pages() {
+    const ALL: usize = 576;
+    /// Always there and never writable, and never touchable.
+    const ONLY_READ: usize = 500;
+    const CLOSED: usize = 505;
+    const HOLE: usize = 510;
+    const OPS: usize = 300;
+    const ROUNDS: u32 = 8;
+    alone("two_threads_each_in_the_same_pages", || {
+        on(4, 64 << 20, ROUNDS, |cx| {
+            let at = |page: usize| pages(512 + page as u64, 1).start;
+            for round in 0..cx.rounds() {
+                let made = (cx.cpu.0 == 0).then(|| {
+                    let parent = Active::own(cx);
+                    map(cx, &parent, Some(at(0)), ALL, WRITE).expect("room");
+                    for page in 0..ALL {
+                        shared_tests::write(cx, &parent, at(page), 1).expect("w");
+                    }
+                    protect(cx, &parent, range(at(ONLY_READ), 5), Some(READ)).expect("p");
+                    protect(cx, &parent, range(at(CLOSED), 5), None).expect("p");
+                    unmap(cx, &parent, range(at(HOLE), 2)).expect("u");
+                    let parent = parent.leave();
+                    let child = Active::with(cx, &parent, shared_tests::fork);
+                    (parent, child)
+                });
+                let (parent, child) = made.unzip();
+                let parent = space_tests::from_the_first(cx, parent);
+                let child = space_tests::from_the_first(cx, child);
+                let is_child = cx.cpu.0 >= 2;
+                let changes = cx.cpu.0 % 2 == 1;
+                let tag = if is_child { 0x80 } else { 0x40 };
+                let space = if is_child { &child } else { &parent };
+                let right = |byte: u8, page: usize| {
+                    byte <= 1
+                        || byte & 0xc0 == tag
+                        || panic!("round {round}: page {page} has {byte:#x} on CPU with {tag:#x}")
+                };
+                cx.meet();
+                for _ in 0..OPS {
+                    let page = loop {
+                        let page = cx.below(ALL);
+                        if !(ONLY_READ..HOLE + 2).contains(&page) {
+                            break page;
+                        }
+                    };
+                    let what = cx.below(16);
+                    let fresh = Active::with(cx, space, |cx, space| {
+                        match what {
+                            0..=5 => {
+                                if let Ok((byte, _)) = shared_tests::read(cx, space, at(page)) {
+                                    right(byte, page);
+                                }
+                            }
+                            6..=8 => {
+                                let byte = tag | cx.below(64) as u8;
+                                let _ = shared_tests::write(cx, space, at(page), byte);
+                            }
+                            9 => {
+                                let n = cx.below(5);
+                                shared_tests::read(cx, space, at(ONLY_READ + n)).expect("r");
+                                for n in 0..5 {
+                                    let was = shared_tests::glances(at(ONLY_READ + n));
+                                    assert!(was.is_none_or(|was| was == 1), "only read: {was:?}");
+                                    assert!(
+                                        !shared_tests::dares(at(ONLY_READ + n), 0xff),
+                                        "written"
+                                    );
+                                    assert_eq!(
+                                        shared_tests::glances(at(CLOSED + n)),
+                                        None,
+                                        "closed"
+                                    );
+                                }
+                                for n in 0..2 {
+                                    assert_eq!(shared_tests::glances(at(HOLE + n)), None, "a hole");
+                                }
+                            }
+                            10 | 11 => return Some(shared_tests::fork(cx, space)),
+                            _ if changes => {
+                                let first = cx.below(ONLY_READ - 1);
+                                let n = 1 + cx.below((ONLY_READ - first).min(130));
+                                let part = range(at(first), n);
+                                match what {
+                                    12 => {
+                                        unmap(cx, space, part).expect("u");
+                                        for p in first..first + n {
+                                            assert_eq!(
+                                                shared_tests::glances(at(p)),
+                                                None,
+                                                "unmapped"
+                                            );
+                                        }
+                                        map(cx, space, Some(at(first)), n, WRITE).expect("room");
+                                    }
+                                    13 => {
+                                        protect(cx, space, part, None).expect("p");
+                                        for p in first..first + n {
+                                            assert_eq!(
+                                                shared_tests::glances(at(p)),
+                                                None,
+                                                "closed"
+                                            );
+                                        }
+                                        protect(cx, space, part, Some(WRITE)).expect("p");
+                                    }
+                                    _ => {
+                                        protect(cx, space, part, Some(READ)).expect("p");
+                                        let look = |cx: &mut Cx| {
+                                            let all: Vec<u8> = (first..first + n)
+                                                .map(|p| {
+                                                    shared_tests::read(cx, space, at(p))
+                                                        .expect("r")
+                                                        .0
+                                                })
+                                                .collect();
+                                            for p in first..first + n {
+                                                assert!(
+                                                    !shared_tests::dares(at(p), 0xff),
+                                                    "a page to read was written"
+                                                );
+                                            }
+                                            all
+                                        };
+                                        let one = look(cx);
+                                        let two = look(cx);
+                                        assert_eq!(one, two, "it changes, and nobody may write");
+                                        protect(cx, space, part, Some(WRITE)).expect("p");
+                                    }
+                                }
+                            }
+                            _ => {
+                                for p in (0..ONLY_READ).step_by(7) {
+                                    if let Some(byte) = shared_tests::glances(at(p)) {
+                                        right(byte, p);
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    });
+                    if let Some(fresh) = fresh {
+                        Active::with(cx, &fresh, |cx, space| {
+                            let first = cx.below(400);
+                            let mut had = [0; 8];
+                            for (n, had) in had.iter_mut().enumerate() {
+                                let Ok((byte, _)) = shared_tests::read(cx, space, at(first + n))
+                                else {
+                                    continue;
+                                };
+                                right(byte, first + n);
+                                *had = byte;
+                            }
+                            for (n, had) in had.into_iter().enumerate() {
+                                let Ok((byte, _)) = shared_tests::read(cx, space, at(first + n))
+                                else {
+                                    continue;
+                                };
+                                assert_eq!(byte, had, "a grandchild sees what comes later");
+                                if n % 2 == 0
+                                    && shared_tests::write(cx, space, at(first + n), 0xc0).is_ok()
+                                {
+                                    assert_eq!(shared_tests::glances(at(first + n)), Some(0xc0));
+                                }
+                            }
+                        });
+                        drop(fresh);
+                        cx.drain();
+                    }
+                }
+                drop((parent, child));
+                cx.drain();
+                cx.meet();
+                cx.drain();
+                cx.meet();
+                let left = out(Count::FrameOut, Count::FrameBack);
+                assert_eq!(left, 0, "a frame stayed behind in round {round}");
+                cx.meet();
+                cx.round_done()
+            }
+        });
     })
 }

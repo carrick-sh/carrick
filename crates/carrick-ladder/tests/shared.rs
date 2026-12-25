@@ -162,6 +162,10 @@ fn a_read_stays_in_its_mapping() {
     passes("a_read_stays_in_its_mapping", 1000);
 }
 #[test]
+fn a_read_leaves_what_has_an_entry() {
+    passes("a_read_leaves_what_has_an_entry", 1000);
+}
+#[test]
 fn a_read_beside_a_read() {
     passes("a_read_beside_a_read", 1000);
 }

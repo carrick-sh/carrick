@@ -67,6 +67,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         }
         "a_fork_finds_what_a_read_brought" => alone(cx, a_fork_finds_what_a_read_brought),
         "a_read_stays_in_its_mapping" => alone(cx, a_read_stays_in_its_mapping),
+        "a_read_leaves_what_has_an_entry" => alone(cx, a_read_leaves_what_has_an_entry),
         "a_read_beside_a_read" => a_read_beside_a_read(cx),
         _ => return false,
     }
@@ -2124,6 +2125,31 @@ fn a_read_stays_in_its_mapping(cx: &mut Cx) {
         drop(child);
         cx.drain()
     }
+}
+/// A child has written to a page, and forked. Its own child has ended, so it has that page alone again, and an entry only to read, which
+/// its CPU remembers. Then it reads another page. That brings what has no entry, and leaves this one as it is: nobody flushes for a
+/// read, and an Arm CPU could go on refusing the write by what it remembers.
+fn a_read_leaves_what_has_an_entry(cx: &mut Cx) {
+    let [parent, child] = a_family(cx, 3);
+    Active::with(cx, &child, |cx, space| {
+        write(cx, space, place(1), 2).expect("it may be written");
+        drop(fork(cx, space));
+        cx.drain();
+        let was = read(cx, space, place(1)).expect("it may be read");
+        assert_eq!(was, (2, 0), "it has an entry to read");
+        see(cx, space, [0]);
+        assert_eq!(glances(place(2)), Some(sign(2)), "a read brings the others");
+        let wrote = cost(cx, |cx| {
+            write(cx, space, place(1), 3).expect("it may be written")
+        });
+        assert_eq!(
+            wrote,
+            [1, 1, 0, 0],
+            "a read has changed an entry that was there"
+        );
+    });
+    drop((parent, child));
+    cx.drain()
 }
 /// Two threads of a new child. While the first one's read brings 2 MiB, the other one's CPU goes over the same pages all the time,
 /// without help. It finds nothing at a page or what is there, and never anything else. And once the first has said that it's done, it

@@ -240,6 +240,10 @@ carrick_wire::mistakes! {
     /// A read brings all pages of its 2 MiB with the rights of its own mapping, though other mappings have some of them.
     ReadGoesPastTheMapping => ["carrick-ladder rows::a_read_stays_in_its_mapping"
         says "a read went past its mapping"];
+    /// A read writes the entries once more that are there already. If one gets a right by that, a CPU goes on refusing by the old one,
+    /// because nobody flushes.
+    AReadWritesEachEntry => ["carrick-ladder rows::a_read_leaves_what_has_an_entry"
+        says "a fault that never ends"];
     /// A write brings the pages around it too. So each one after it has to flush.
     AWriteBringsToo => ["carrick-ladder rows::each_step_costs_what_it_must"
         says "the child's first touch is a write",
