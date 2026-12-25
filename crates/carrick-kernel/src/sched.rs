@@ -1159,6 +1159,11 @@ impl<A: Arch> Desk<A> {
         let checks = must(kernel.sched.checks.as_ref(), "only a checked build looks");
         let all = self.queue.with(at, |queue, _| queue.all);
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
+        let mut last = 0;
+        let deep = kernel_stacks::<A>().words_of_the_deepest(&mut idle.at(), &mut |_, _| ());
+        if deep > 12 << 10 {
+            kernel_stacks::<A>().words_of_the_deepest(&mut idle.at(), &mut |deep, word| if word >> 32 == 0xffff_8001 && word != last { last = word; trace::<Real<A>>(Event::Idle, word, deep as u64) });
+        }
         if let Err(Finding(what)) = audit(&mut idle, checks, each(all)) {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
@@ -1166,6 +1171,7 @@ impl<A: Arch> Desk<A> {
         if let Some(test) = stumbling()
             && kernel.is_empty(&mut idle.at())
         {
+            test.why(deep as u64);
             test.is_quiet()
         }
     }
@@ -1402,3 +1408,5 @@ mod tests {
         put(&mut queue, &thread);
     }
 }
+
+fn kernel_stacks<A: Arch>() -> &'static carrick_mem::Stacks<Real<A>> { &Real::<A>::memory().stacks }

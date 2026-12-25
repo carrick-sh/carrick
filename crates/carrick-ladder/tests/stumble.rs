@@ -180,6 +180,7 @@ fn machine(cpus: u32) -> Machine {
 struct Stumbles {
     machine: Machine,
     launches: u32,
+    deepest: u64,
     had: [u64; HAS.len()],
     hello: Program,
 }
@@ -204,6 +205,7 @@ impl Stumbles {
         let mut new = Stumbles {
             machine: machine(cpus),
             launches: 0,
+            deepest: 0,
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
         };
@@ -318,6 +320,10 @@ impl Stumbles {
             }
             thread::yield_now()
         }
+        static MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let deep = self.test().why_not();
+        self.deepest = self.deepest.max(deep);
+        if MOST.fetch_max(deep, Relaxed) < deep { println!("DEEP {deep} launches {} ", self.launches) }
         let test = self.test();
         Ok(Ran {
             end,
@@ -1069,6 +1075,7 @@ fn stumbles(
         assert!(its.all > 0, "{name} {nowhere}");
         // Either way it has said what is wrong.
         let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes_through(&its);
+        println!("PROGRAM {name} on {cpus}: {}", trial.test.as_ref().map_or(0, |test| test.deepest));
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
             its.all,
