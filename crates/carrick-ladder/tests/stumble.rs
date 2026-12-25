@@ -451,6 +451,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
+        // read(2) leaves that open as well. `readv` needs room for its list before it reads anything, so it has read nothing.
+        Call::Readv => &[Came::Refused],
         // mmap(2), munmap(2) and mprotect(2) have it, for a mapping more than there may be.
         Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
         // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
@@ -470,7 +472,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Gettid
         | Call::SchedYield
         | Call::Read
-        | Call::Readv
         | Call::Close
         | Call::CloseRange
         | Call::Fstat
@@ -525,7 +526,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 52] = [
+const AFTER: [(&str, &[End]); 53] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -575,6 +576,7 @@ const AFTER: [(&str, &[End]); 52] = [
     // They say how each child has ended, or what a call has answered, and go on.
     ("kill", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
+    ("reads_input", &[exits(0), exits(1)]),
     // They say how each child has ended, and go on. With an argument the last thing is always 5.
     ("kills", &[exits(0), exits(1)]),
     ("carries", &[exits(0), exits(1)]),
