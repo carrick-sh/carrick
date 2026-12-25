@@ -77,8 +77,7 @@ carrick_wire::mistakes! {
     AMoveOfAsManyIsMore => ["carrick-ladder programs_that_only_need_children"
         says "remaps-limits: not as on Linux"];
     /// What `mremap` takes the place of leaves room for data, although nobody could write there. That is so for `mmap` only.
-    AMoveMakesRoomAsMmapDoes => ["carrick-ladder programs_that_only_need_children"
-        says "remaps-limits: not as on Linux"];
+    AMoveMakesRoomAsMmapDoes => ["carrick-ladder mremap_is_as_on_linux_6_12" says "carrick's answers to"];
     /// Shared memory gets a second place, however many pages its program may have.
     ASecondPlaceHasNoLimit => ["carrick-ladder cases_that_run_already" says "remaps-shared: not as on Linux"];
     /// Pages have left the first stack, and it counts as long as if they were its lowest ones.

@@ -8,6 +8,16 @@
 //!
 //! `remaps shared` asks what memory does that several may write to. It has an end of its own, and an old length of 0 gives it a second
 //! place, also if there is a limit.
+//!
+//! Some questions aren't here, because Linux 6.12 and 7.0 answer them differently:
+//!
+//! - Which mistake wins if nothing is at the old place, or if the new length is more than any program can have?
+//! - Does an old length that is more than any program can have ever work?
+//! - Does what is at the new place still count for the limits?
+//!
+//! And one that arm64 answers differently from x86-64: where do pages go that aren't unmapped, if the hint for them is too low?
+//!
+//! `mremap_is_as_on_linux_6_12` in `tests/linux.rs` has all of them, and what carrick does.
 
 mod shared;
 use shared::*;
@@ -86,32 +96,13 @@ fn error(answer: i64) -> i64 {
 fn which_mistake_wins() {
     title(b"nothing is there, and the new place is wrong too");
     let nothing = room(2);
-    let to = area(1, b'1');
-    for (words, answer) in [
-        (&b"  to itself "[..], move_it(nothing, P, P, TO, nothing)),
-        (b"  inside a page ", move_it(nothing, P, P, TO, to + 1)),
-        (b"  too low ", move_it(nothing, P, P, TO, P)),
-        (
-            b"  in the kernel's half ",
-            move_it(nothing, P, P, TO, KERNELS),
-        ),
-        (
-            b"  and it isn't unmapped, and gets longer ",
-            move_it(nothing, P, 2 * P, DONT_UNMAP, 0),
-        ),
-        (
-            b"  1 EiB is wanted ",
-            move_it(nothing, P, 1 << 60, MAY_MOVE, 0),
-        ),
-        (
-            b"  1 EiB is wanted at a place ",
-            move_it(nothing, P, 1 << 60, TO, to),
-        ),
-    ] {
-        say(words, answer)
-    }
+    say(b"  too low ", move_it(nothing, P, P, TO, P));
+    say(
+        b"  and it isn't unmapped, and gets longer ",
+        move_it(nothing, P, 2 * P, DONT_UNMAP, 0),
+    );
     title(b"two pages, and the new place is wrong");
-    let at = area(2, b'a');
+    let (at, to) = (area(2, b'a'), area(1, b'1'));
     for (words, answer) in [
         (&b"  too low "[..], move_it(at, 2 * P, 2 * P, TO, P)),
         (b"  address 0 ", move_it(at, 2 * P, 2 * P, TO, 0)),
@@ -147,20 +138,14 @@ fn which_mistake_wins() {
     title(b"a very long range");
     for (words, old, new, flags) in [
         (&b"  1 EiB to a page "[..], 1 << 60, P, 0),
-        (b"  1 EiB to 1 EiB ", 1 << 60, 1 << 60, 0),
-        (b"  and it may move ", 1 << 60, 1 << 60, MAY_MOVE),
-        (b"  and it isn't unmapped ", 1 << 60, 1 << 60, DONT_UNMAP),
-        (b"  1 EiB to 2 EiB ", 1 << 60, 1 << 61, MAY_MOVE),
-        (b"  two pages to 1 EiB ", 2 * P, 1 << 60, 0),
-        (b"  and they may move ", 2 * P, 1 << 60, MAY_MOVE),
+        (
+            b"  1 EiB to 1 EiB, and it isn't unmapped ",
+            1 << 60,
+            1 << 60,
+            DONT_UNMAP,
+        ),
         (b"  all addresses to 1 EiB ", u64::MAX, 1 << 60, MAY_MOVE),
         (b"  to all addresses ", 2 * P, u64::MAX, MAY_MOVE),
-        (
-            b"  to all but a page ",
-            2 * P,
-            0u64.wrapping_sub(P),
-            MAY_MOVE,
-        ),
         (b"  all addresses to a page ", u64::MAX, P, 0),
         (
             b"  all addresses to two pages, and it may move ",
@@ -199,7 +184,6 @@ fn a_hint() {
     say(b"  inside a page ", not_unmapped(room(2) + 1));
     say(b"  over the old place ", not_unmapped(at + P));
     say(b"  in the kernel's half ", not_unmapped(KERNELS));
-    say(b"  too low ", not_unmapped(P));
     see(b"  all is as it was ", at, 2);
     say(b"  0, which is none ", error(not_unmapped(0)));
     see(b"  then there is ", at, 2);
@@ -487,26 +471,17 @@ fn limits() {
         say_error(b"    they can only be read ", copy(reads));
         say_error(b"    nobody may do anything there ", copy(none));
     });
-    title(b"no page is left, and something is at the new place");
+    title(b"no page is left, three stay mapped, and something is at the new place");
     apart(|which| {
         for (words, rights) in [
-            (&b"    it can be written"[..], READ_WRITE),
-            (b"    it can be read", READ_ONLY_PAGE),
+            (&b"    it can be written "[..], READ_WRITE),
+            (b"    it can be read ", READ_ONLY_PAGE),
         ] {
-            title(words);
             allow(which, RLIM_INFINITY);
-            let (at, more) = (three(READ_WRITE), three(READ_WRITE));
-            let to = map(room(8), 8, rights, FIXED);
+            let at = three(READ_WRITE);
+            let to = map(room(3), 3, rights, FIXED);
             leaves(which, 0);
-            let stay = DONT_UNMAP | TO;
-            say_error(
-                b"      three stay mapped ",
-                move_it(at, 3 * P, 3 * P, stay, to),
-            );
-            say_error(
-                b"      three become five ",
-                move_it(more, 3 * P, 5 * P, TO, to + 3 * P),
-            )
+            say_error(words, move_it(at, 3 * P, 3 * P, DONT_UNMAP | TO, to))
         }
     });
     title(b"no page is left, and the new place is too low");
@@ -517,11 +492,6 @@ fn limits() {
         say(b"    one more ", move_it(at, 3 * P, 4 * P, TO, P));
         say(
             b"    they stay mapped ",
-            move_it(at, 3 * P, 3 * P, DONT_UNMAP, P),
-        );
-        leaves(which, 3);
-        say(
-            b"    and three are left ",
             move_it(at, 3 * P, 3 * P, DONT_UNMAP, P),
         );
     });
@@ -640,7 +610,6 @@ fn shared_memory() {
         (b"  it isn't unmapped ", move_it(at, 0, P, DONT_UNMAP, 0)),
         (b"  inside a page ", move_it(at + 1, 0, P, MAY_MOVE, 0)),
         (b"  a new length of 0 ", move_it(at, 0, 0, MAY_MOVE, 0)),
-        (b"  1 EiB ", move_it(at, 0, 1 << 60, MAY_MOVE, 0)),
         (b"  nothing is there ", move_it(room(1), 0, P, MAY_MOVE, 0)),
     ] {
         say(words, answer)
@@ -675,20 +644,14 @@ fn shared_memory() {
 
     title(b"it wants two pages more, and may not have so many");
     apart(|which| {
-        let (at, to) = (shared(2), area(2, b'1'));
+        let at = shared(2);
         leaves(which, 1);
         say_error(b"    one is left ", move_it(at, 0, 2 * P, MAY_MOVE, 0));
         leaves(which, 2);
         say_error(b"    two are left ", move_it(at, 0, 2 * P, MAY_MOVE, 0));
-        leaves(which, 0);
-        say_error(
-            b"    none is left, and two are at the new place ",
-            move_it(at, 0, 2 * P, TO, to),
-        );
         leaves(which, -1);
         say_error(b"    it has one too many ", move_it(at, 0, 2 * P, 0, 0));
         say_error(b"    and too low ", move_it(at, 0, P, TO, P));
-        say_error(b"    at its own place ", move_it(at, 0, P, TO, at));
     });
 }
 

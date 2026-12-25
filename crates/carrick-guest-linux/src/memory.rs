@@ -354,7 +354,7 @@ fn may_map<S: Sys>(
 /// Whether the process may have so many pages more that are like `part`, or it's ENOMEM. If there are none, nobody asks, not even if it
 /// has more than it may *(record: `remaps limits`)*.
 ///
-/// `goes` is where `mremap` makes room for them. Linux does that first, unlike `mmap`. So of the data only what was some gives way.
+/// `goes` is where `mremap` makes room for them. Linux 6.12 does that first, unlike `mmap`. So of the data only what was some gives way.
 fn may_have_more<S: Sys>(
     all: &Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
@@ -1011,10 +1011,11 @@ arguments! {
 }
 /// mremap(2), for a program's own memory: a mapping gets another length, or another place, or both. No page is copied.
 ///
-/// Linux's order *(records of `moves` and `remaps`)*: the flags, an address inside a page, and a new length of 0 (EINVAL). Then that
-/// something is there at all (EFAULT). Then a new place that is no whole page of the user half, or that meets the old one, and an old
-/// length of 0 (EINVAL). A length that stays is right, however long it is, and what is cut off may have holes. All that moves or gets
-/// longer has to be in one mapping (EFAULT). Then come a new place that is too low (EPERM), and memory and room (ENOMEM).
+/// The order is that of Linux 6.12 *(records of `moves` and `remaps`. Where 7.0 has another one, `mremap_is_as_on_linux_6_12` in
+/// `tests/linux.rs`)*: the flags, an address inside a page, and a new length of 0 (EINVAL). Then that something is there at all
+/// (EFAULT). Then a new place that is no whole page of the user half, or that meets the old one, and an old length of 0 (EINVAL). A
+/// length that stays is right, however long it is, and what is cut off may have holes. All that moves or gets longer has to be in one
+/// mapping (EFAULT). Then come a new place that is too low (EPERM), and memory and room (ENOMEM).
 ///
 /// Here nothing has changed after any of these. Linux has made room at the new place by then, and cut off what is too long
 /// (docs/linux.md).
