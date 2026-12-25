@@ -954,7 +954,11 @@ fn kernel_memory_comes_back() {
                 let mut running = machine.run(launch).expect("a launch");
                 let mut said = [0; 6];
                 let mut out = running.take_stdout().expect("a pipe");
-                out.read_exact(&mut said).expect("it says so");
+                if let Err(why) = out.read_exact(&mut said) {
+                    let end = running.wait().expect("it ends");
+                    let count = count(&machine);
+                    panic!("{why:?}: {pipes} pipes on {cpus} CPUs: {end:?} {count:?}")
+                }
                 assert_eq!(&said, b"taken\n");
                 running.kill().expect("it is still there");
                 assert_eq!(running.wait().expect("it ends").how, How::Killed);

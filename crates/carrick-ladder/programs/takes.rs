@@ -4,8 +4,13 @@
 //! `takes PIPES`: opens so many pipes, or as many as it gets, and then has children until a fork finds no memory. None of them
 //! ends by itself, and each has all the pipes too. Then it says `taken`, and waits for ever.
 //!
-//! All that is done by a child of process 1, because whoever finds no memory for a page is ended (`docs/linux.md`). Process 1
-//! touches nothing new meanwhile, so it is still there.
+//! All that is done by a child of process 1, because whoever finds no memory for a page is ended (`docs/linux.md`). Process 1 has to
+//! be there still when all is taken, and two things see to that:
+//!
+//! - The taker begins only when process 1 has every page that it will need. A page of the program comes out of the image when somebody
+//!   touches it first, and the first write to the stack after a fork makes a copy.
+//! - It has the next child only when the last one sleeps, or has found no memory itself. So in the end nobody is left that hasn't
+//!   run yet, and would take what comes back when the taker ends.
 
 use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
@@ -41,6 +46,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 }
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
+const CLOSE: u64 = number(3, 57);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const EXIT_GROUP: u64 = number(231, 94);
@@ -88,30 +94,63 @@ fn pipe() -> Result<[u64; 2], i64> {
         why => Err(why),
     }
 }
+fn close(ends: [u64; 2]) {
+    for end in ends {
+        must(call(CLOSE, [end]));
+    }
+}
+/// Waits for a byte. It says false if nobody can write there any more.
+fn hears(end: u64) -> bool {
+    let mut byte = 0u8;
+    must(call(READ, [end, &raw mut byte as u64, 1])) == 1
+}
 /// Nobody ever writes there, and everybody could.
 fn sleep(gate: u64) -> ! {
-    let mut byte = 0u8;
-    call(READ, [gate, &raw mut byte as u64, 1]);
+    hears(gate);
     exit(5)
 }
 /// It ends with 0 once there is nothing left.
 fn take(gate: u64, pipes: u64) -> ! {
+    let mut last = None;
     for _ in 0..pipes {
         match pipe() {
-            Ok(_) => {}
-            Err(ENOMEM | EMFILE) => break,
+            Ok(ends) => last = Some(ends),
+            // Each child needs one more to say that it's there.
+            Err(EMFILE) => {
+                if let Some(ends) = last {
+                    close(ends)
+                }
+                break;
+            }
+            Err(ENOMEM) => break,
             Err(_) => exit(3),
         }
     }
     loop {
+        let [hears_it, says_it] = match pipe() {
+            Ok(ends) => ends,
+            Err(ENOMEM) => exit(0),
+            Err(_) => exit(3),
+        };
         match call(CLONE, [SIGCHLD]) {
-            0 => sleep(gate),
+            0 => {
+                call(WRITE, [says_it, SAID.as_ptr() as u64, 1]);
+                close([hears_it, says_it]);
+                sleep(gate)
+            }
             ENOMEM => exit(0),
             why if why < 0 => exit(4),
             _ => {}
         }
+        must(call(CLOSE, [says_it]));
+        if !hears(hears_it) {
+            // It has ended, because it found no memory for a page.
+            exit(0)
+        }
+        must(call(CLOSE, [hears_it]));
     }
 }
+const SAID: &[u8] = b"taken\n";
 
 extern "C" fn main(stack: *const u64) -> ! {
     // SAFETY: that's how a program's first stack is: how many arguments, a pointer to each, and then a null pointer.
@@ -124,19 +163,24 @@ extern "C" fn main(stack: *const u64) -> ! {
     let pipes = pipes
         .iter()
         .fold(0, |all, digit| 10 * all + u64::from(digit - b'0'));
-    let Ok([gate, _]) = pipe() else { exit(1) };
+    let (Ok([gate, _]), Ok([start, go])) = (pipe(), pipe()) else {
+        exit(1)
+    };
     let taker = must(call(CLONE, [SIGCHLD]));
     if taker == 0 {
+        hears(start);
+        close([start, go]);
         take(gate, pipes)
     }
+    // With this, process 1 has a stack of its own again, and the page with `SAID`. It needs no other.
     let mut status = 0u32;
+    must(call(WRITE, [go, SAID.as_ptr() as u64, 1]));
     must(call(WAIT4, [taker, &raw mut status as u64]));
     // Or it was itself the one that found no memory for a page, and SIGKILL has ended it.
     if status != 0 && status != 9 {
         exit(u64::from(status >> 8))
     }
-    let said = b"taken\n";
-    if call(WRITE, [1, said.as_ptr() as u64, said.len() as u64]) != said.len() as i64 {
+    if call(WRITE, [1, SAID.as_ptr() as u64, SAID.len() as u64]) != SAID.len() as i64 {
         exit(1)
     }
     sleep(gate)
