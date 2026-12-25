@@ -1,0 +1,45 @@
+# What a program finds
+
+## System calls
+
+These work, within the limits that are named, and on both CPUs unless it says otherwise:
+
+- **`read`:** From a pipe. With `O_NONBLOCK|O_CLOEXEC`, nothing else.
+
+- **`write`:** All of it.
+
+- **`pipe`, only on x86-64:** All of it.
+
+**Every other call answers ENOSYS.**
+
+Which of its calls work is in
+the list above.
+
+| Feature | Needs |
+|---|---|
+| `epoll` |  |
+
+## Different on purpose
+
+- **Few segments.**
+  A program with more doesn't start. Linux takes more.
+  *Why:* Each is compared with all the others.
+
+- **The signal at the end** (`PR_SET_PDEATHSIG`).
+  It comes later.
+  *Why:* Nobody waits.
+
+## Different for now
+
+- **`rseq`.**
+  ENOSYS.
+
+- **A full disk.**
+  A `write` succeeds. Is that good?
+
+## Missing
+
+- **Files.** There are none,
+  and no folders.
+
+- **Threads.**

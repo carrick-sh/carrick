@@ -65,7 +65,8 @@ pub fn took(bytes: usize) -> Reply {
 }
 
 /// The fake CPU's programs make Linux's calls as on x86-64. A step has room for two arguments. The upper half of the first
-/// one is the third, and that of the second one is the fourth: see [`with_a_third`] and [`with_a_fourth`].
+/// one is the third, and that of the second one is the fourth: see [`with_a_third`] and [`with_a_fourth`]. A fifth one is above the
+/// number: [`with_a_fifth`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -116,15 +117,21 @@ pub const fn with_a_third(first: u32, third: u32) -> u64 {
 pub const fn with_a_fourth(second: u32, fourth: u32) -> u64 {
     with_a_third(second, fourth)
 }
+/// The number of one that has five. This one may need 30 bits, because a step says with its two highest what it is.
+pub const fn with_a_fifth(number: u64, fifth: u32) -> u64 {
+    assert!(number >> 32 == 0 && fifth >> 30 == 0, "it has no room");
+    (fifth as u64) << 32 | number
+}
 fn as_on_x86(regs: &FakeRegs) -> Regs {
-    let [rax, first, second] = regs.call;
+    let [number, first, second] = regs.call;
     let low = u64::from(u32::MAX);
     Regs {
-        rax,
+        rax: number & low,
         rdi: first & low,
         rsi: second & low,
         rdx: first >> 32,
         r10: second >> 32,
+        r8: number >> 32,
         ..Regs::default()
     }
 }
