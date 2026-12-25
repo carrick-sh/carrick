@@ -142,6 +142,27 @@ impl<S: Sys> Memory<S> {
     }
 }
 
+/// Only for the study of #4821: with `STUDY_CLEARS=blocks` in the environment of its build, an arm64 kernel clears a frame as a CPU
+/// does it best, a block of the cache for each instruction (Arm `DC ZVA`). Otherwise the compiler's own way, a word for each turn.
+unsafe fn clear(place: NonNull<u8>, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if option_env!("STUDY_CLEARS").is_some() {
+        let (mut at, end) = (place.as_ptr().addr(), place.as_ptr().addr() + len);
+        // SAFETY: the caller's. All of it is ordinary memory in whole pages, and a block is smaller than one.
+        unsafe {
+            let kind: usize;
+            core::arch::asm!("mrs {}, dczid_el0", out(reg) kind, options(nomem, nostack));
+            let block = 4 << (kind & 15);
+            while at < end {
+                core::arch::asm!("dc zva, {}", in(reg) at, options(nostack));
+                at += block
+            }
+        }
+        return;
+    }
+    // SAFETY: the caller's.
+    unsafe { place.write_bytes(0, len) }
+}
 /// A run is at most 2 MiB.
 const LARGEST: u8 = 9;
 /// What the table says about a frame.
@@ -468,7 +489,7 @@ impl<S: Sys> Frames<S> {
             unsafe {
                 check_poison(place, run.bytes());
                 if !wrong!(FrameNotZeroed) {
-                    place.write_bytes(0, run.bytes())
+                    clear(place, run.bytes())
                 }
             }
         }
