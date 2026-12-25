@@ -30,6 +30,7 @@ pub const RUN: [Part; 5] = [
         files: &[
             ladder("copies"),
             ladder("kernel"),
+            ladder("kernel_exec"),
             ladder("kernel_family"),
             ladder("kernel_idle_check"),
             ladder("ladder"),
@@ -42,29 +43,25 @@ pub const RUN: [Part; 5] = [
         files: &[
             ladder("embedder"),
             ladder("exec"),
+            ladder("kernel_programs"),
+            ladder("kernel_threads"),
             ladder("linux"),
             ladder("shared"),
         ],
         libraries: &[],
     },
     Part {
-        files: &[
-            ladder("code"),
-            ladder("kernel_threads"),
-            ladder("line"),
-            ladder("space"),
-            ladder("stumble"),
-        ],
+        files: &[ladder("code"), ladder("line"), ladder("space")],
         libraries: &[],
     },
     Part {
-        files: &[ladder("children"), ladder("kernel_exec")],
+        files: &[ladder("children")],
         libraries: &[],
     },
     Part {
         files: &[
             ladder("forms"),
-            ladder("kernel_programs"),
+            ladder("stumble"),
             TestFile {
                 package: "carrick",
                 name: "machine",
