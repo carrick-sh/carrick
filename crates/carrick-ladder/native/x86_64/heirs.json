@@ -1,20 +1,20 @@
 {
   "program": "heirs",
   "arch": "x86_64",
-  "program_sha256": "93180646d533283f5483112fb998b8d0e96603b6b8f0f667812cc1d655b4e728",
+  "program_sha256": "47997d034dd64d3d8d4de7a29f60275f68129bb601b77f4d4a3af308014ebb9d",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 944,
-  "stdout_sha256": "6222008f64c157954e42988ad1d6fcd188cf5e8def0d89ad3b32cb7ab1172312",
-  "stdout": "handed on twice\n  first comes whoever had them 1\n    and then number 0\n    and then number 21\n    and then number 1\n    and then number 2\n    and then number 3\n    and then number 4\n    and then number 5\n    and then number 6\n    and then number 7\n    and then number 8\n    and then number 9\n    and then number 10\n    and then number 11\n    and then number 12\n    and then number 13\n    and then number 14\n    and then number 15\n    and then number 16\n    and then number 17\n    and then number 18\n    and then number 19\n    and then number 20\n    and then number 22\n  and nobody after that 1\nmany want a signal\n  have the first signal 7\n  have the second one 7\n  have none 6\ntwo parents end, one after the other\n  its status 15\none that wants no orphans any more\n  is without children 1\n  they are the next one's 1\n    which can wait for them 1\none that wants orphans, and ignores SIGCHLD\n  a wait finds nobody 1\n  a signal for the orphan -3\n",
+  "stdout_bytes": 1031,
+  "stdout_sha256": "6b3c1d8327a7beac67b75d5c93f95794036398a875695901da6455023ec1a3e9",
+  "stdout": "handed on twice\n  first comes whoever had them 1\n    and then number 0\n    and then number 21\n    and then number 1\n    and then number 2\n    and then number 3\n    and then number 4\n    and then number 5\n    and then number 6\n    and then number 7\n    and then number 8\n    and then number 9\n    and then number 10\n    and then number 11\n    and then number 12\n    and then number 13\n    and then number 14\n    and then number 15\n    and then number 16\n    and then number 17\n    and then number 18\n    and then number 19\n    and then number 20\n    and then number 22\n  and nobody after that 1\nmany want a signal\n  have the first signal 7\n  have the second one 7\n  have none 6\nmany die of the end of one that ignores SIGCHLD\n  can be waited for, in ten rounds 200\ntwo parents end, one after the other\n  its status 15\none that wants no orphans any more\n  is without children 1\n  they are the next one's 1\n    which can wait for them 1\none that wants orphans, and ignores SIGCHLD\n  a wait finds nobody 1\n  a signal for the orphan -3\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "3609b38816a76505bc40a2f39a7fc159a1c73da28fbcda8130c4eb5865b2c1e4",
+    "by_sha256": "f4360844bdbf796084f8c3f76d17d1d79176eec99bfaa0c7caca8cf8a70b8450",
     "noticed": [
       0,
       1,

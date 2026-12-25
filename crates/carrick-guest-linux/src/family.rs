@@ -597,6 +597,8 @@ impl<S: Sys> Known<S> {
     }
     /// Somebody ends whose parent is just leaving it to another process, and stands in the row there already. It's still its parent's
     /// child, so it goes back to that one's. What becomes of it is up to its new parent, once that gets it.
+    ///
+    /// That's only for one that wants no signal then. All others come after their parent: see [`Known::leaves`].
     fn stays_with_its_first_parent(&mut self, at: &mut At<'_, FamilyL>, who: Pid) {
         let Some(leaving) = &self.leaving else {
             return;
@@ -630,6 +632,17 @@ impl<S: Sys> Known<S> {
             [heir, parent].contains(&Some(who))
         })
     }
+    /// Whose child it is for everybody, if that one is just leaving it, and it stands in the next one's row already.
+    fn is_still_of(&self, at: &mut At<'_, FamilyL>, who: Pid) -> Option<Pid> {
+        let still = |all: &mut Children<S>, _: &mut At<'_, _>| all.still_of(who);
+        self.leaving.as_ref()?;
+        self.stands_with(who)?.children.with(at, still)
+    }
+    /// Whether it may have its signal for its parent's end, and that one is still here. So it helps that one first.
+    fn may_know_of_its_parents_end(&self, at: &mut At<'_, FamilyL>, who: &Member<S>) -> bool {
+        let wants = |itself: &mut Itself| itself.at_its_parents_end.0.is_some();
+        self.is_still_of(at, who.pid).is_some() && who.about.itself(at, wants)
+    }
     /// The same process as `who`, and it lives. Its number may be somebody else's by now.
     fn knows(&self, who: &Member<S>) -> bool {
         let its = self.living(who.pid);
@@ -653,6 +666,9 @@ impl<S: Sys> Known<S> {
     /// Only one process at a time leaves its children to another one ([`Leaving`]). Whoever has some while another one is at it does
     /// the next step for that one, and the next, until it's its own turn. All of that needs the family's lock anyway, so it costs
     /// no time that anybody else could have used.
+    ///
+    /// The same goes for one that may have died of its parent's end. Its parent leaves first, and it's its new parent's when it goes. Only
+    /// that one says whether it wants to hear of it.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         who.signals.are_over(at);
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
@@ -664,6 +680,9 @@ impl<S: Sys> Known<S> {
             if !self.knows(who) {
                 // Somebody else has done the rest.
                 return done(None);
+            }
+            if self.may_know_of_its_parents_end(at, who) && !wrong!(ItDiesBeforeItsParent) {
+                return self.goes_on(at, who);
             }
             if who.children.with(at, |all, _| all.is_empty()) {
                 return done(Some(self.loses(at, who.pid, how, None)));
@@ -711,7 +730,8 @@ enum Says {
 /// last of these holds, they are its children for everybody. See [`Children::coming`].
 ///
 /// Only the signal that a child wants at its parent's end comes in the same hold as its new parent, and so before that last one. Whoever
-/// may have seen it helps their parent to leave before it hears anything else: [`Known::knows_of_half_an_end`].
+/// may have seen it helps their parent to leave before it hears anything else, or leaves itself: [`Known::knows_of_half_an_end`] and
+/// [`Known::may_know_of_its_parents_end`].
 ///
 /// If the heir ignores SIGCHLD in that last hold, nobody will wait for those that have ended already. They stay behind until their
 /// parent has left, and one SIGCHLD in that same hold is for all of them. Then they go. Each time whoever sleeps in a wait of the heir
@@ -920,15 +940,13 @@ impl<S: Sys> Member<S> {
             let Some(parent) = known.stands_with(self.pid) else {
                 return Some(None);
             };
-            let still = |all: &mut Children<S>, _: &mut At<'_, _>| all.still_of(self.pid);
-            let leaves = known.leaving.is_some() && !wrong!(AnOrphanKnowsTooEarly);
-            let still = leaves.then(|| parent.children.with(at, still)).flatten();
+            let still = known.is_still_of(at, self.pid);
+            let still = still.filter(|_| !wrong!(AnOrphanKnowsTooEarly));
             let Some(first) = still else {
                 return Some(Some(parent.pid));
             };
-            let wants = |itself: &mut Itself| itself.at_its_parents_end.0.is_some();
-            let may_know = self.about.itself(at, wants) && !wrong!(ItHasTheSignalAndTheParent);
-            (!may_know).then_some(Some(first))
+            let may_know = known.may_know_of_its_parents_end(at, self);
+            (!may_know || wrong!(ItHasTheSignalAndTheParent)).then_some(Some(first))
         })
     }
     /// Whether anybody will hear of its end.

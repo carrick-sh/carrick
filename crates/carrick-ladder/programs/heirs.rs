@@ -3,8 +3,8 @@
 
 //! prctl(2): orphans that come to whoever wants them, and what they hear of it. PR_SET_CHILD_SUBREAPER(2const) and
 //! PR_SET_PDEATHSIG(2const) say who gets them and that there is a signal. They leave open in which order a wait finds them when they
-//! have been handed on twice, and whether everybody has the signal by the time that anybody knows of the end. Real Linux has answered
-//! that.
+//! have been handed on twice, whether everybody has the signal by the time that anybody knows of the end, and whose child somebody is that
+//! has died of it. Real Linux has answered that.
 //!
 //! `prctl family` asks the rest, with one orphan at a time. `heirs thousands` has no record: `tests/children.rs` runs it.
 //!
@@ -122,6 +122,39 @@ fn many_hear_of_it() {
     say(b"  have none ", with[2]);
     ended(parent, 0);
     all.iter().for_each(|one| ended(*one, 0));
+}
+
+/// Many want a signal when their parent ends, and die of it, and that one has ignored SIGCHLD. None of them has died before their parent has
+/// ended. So they are this process's children when they die, and it can wait for each.
+fn many_die_of_it() {
+    const ROUNDS: usize = 10;
+    title(b"many die of the end of one that ignores SIGCHLD");
+    let mut killed = 0;
+    for _ in 0..ROUNDS {
+        let parent = child(|| {
+            Action::plain(IGNORE).set(SIGCHLD);
+            let ready = Pipe::new();
+            for _ in 0..MANY {
+                child(|| {
+                    prctl([SET_PDEATHSIG, SIGKILL]);
+                    let ready = ready.writer();
+                    ready.give(0);
+                    ready.close();
+                    Pipe::silent().wait()
+                });
+            }
+            let ready = ready.reader();
+            for _ in 0..MANY {
+                ready.take();
+            }
+        });
+        ended(parent, 0);
+        let mut status = 0u32;
+        while call(WAIT4, [u64::MAX, &raw mut status as u64]) > 0 {
+            killed += i64::from(status == SIGKILL as u32)
+        }
+    }
+    say(b"  can be waited for, in ten rounds ", killed)
 }
 
 /// So many that no kernel should go through all of them while every other CPU waits.
@@ -290,6 +323,7 @@ fn main(start: Start) {
         b"" => {
             the_order();
             many_hear_of_it();
+            many_die_of_it();
             again_and_again();
             takes_it_back();
             whoever_ignores_them();

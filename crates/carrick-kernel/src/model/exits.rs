@@ -17,8 +17,8 @@ use super::{
 };
 use crate::Cx;
 use carrick_linux_abi::{
-    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, Signal, Status, Tid, ToGroup,
-    WaitOptions, WaitidOptions, Whom,
+    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, Status, Tid,
+    ToGroup, WaitOptions, WaitidOptions, Whom,
 };
 use carrick_mem::Ref;
 use std::any::Any;
@@ -34,6 +34,7 @@ scenarios! {
     whoever_has_its_signal_asks_for_its_parent = a_signal_beside_its_parent::<ItsParent, ONE>, Some(2), Some(2);
     whoever_knows_of_a_signal_waits_for_the_parent = a_signal_beside_its_parent::<TheParent, ONE>, Some(2), Some(2);
     whoever_knows_of_a_signal_waits_for_the_orphan = a_signal_beside_its_parent::<TheOrphan, ONE>, Some(2), Some(2);
+    a_child_dies_of_its_parents_end = a_child_dies_of_its_parents_end::<ONE>, Some(2), Some(2);
     a_child_that_asks_for_a_signal = a_child_that_asks::<ONE>, Some(2), Some(2);
     a_child_that_wants_no_signal_any_more = a_child_that_wants_none::<ONE>, Some(2), Some(2);
     one_begins_to_want_orphans = one_begins_to_want_orphans::<ONE>, Some(2), Some(2);
@@ -410,6 +411,37 @@ fn a_signal_beside_its_parent<K: Knows, const ONE: bool>() {
         assert!(has_it_then, "its parent has ended, and it has no signal");
         drop(rest);
         both_go(cx, its, child, if has_it { K::THEN } else { &[2, 3] })
+    })
+}
+/// 2 ignores SIGCHLD and ends, and 3 dies of the signal that it wants then. So 2 has ended before it, and 3 is process 1's child. That one
+/// ignores nothing, and hears of both.
+fn a_child_dies_of_its_parents_end<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
+        let ignores = SigAction {
+            handler: SigAction::IGNORE,
+            ..SigAction::NONE
+        };
+        let two = who_is(its.member(), pid(2));
+        two.signals.wants(&mut cx.at, Signal::SIGCHLD, ignores);
+        drop(two);
+        let rest = leaves_beside::<ONE>(parent);
+        if child_3(its).signals.waiting(&mut cx.at).has(IT) {
+            drop(leaves(child));
+            join_all::<ONE>()
+        } else {
+            join_all::<ONE>();
+            drop(leaves(child))
+        }
+        drop(rest);
+        let all = [(); 2].map(|()| its.waits(cx, Whom::Everybody, at_once()));
+        assert_eq!(
+            all,
+            [2, 3].map(has_ended),
+            "whom it hears of, and 3 has died of the end of 2"
+        );
+        everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
     })
 }
 /// 3 says that it wants a signal, and then looks whether its parent is still there: this is how a program does it that wants to be sure. If
