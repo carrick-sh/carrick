@@ -63,7 +63,10 @@ where
         if came.is_refused && !wrong!(ARefusalIsAHole) {
             return Err(Errno::EINVAL.into());
         }
-        let has_a_hole = came.has_a_hole || matches!(stretch, Stretch::CutOff(_));
+        // Nothing can be behind the end of a program's addresses.
+        let goes_past_the_end =
+            matches!(stretch, Stretch::CutOff(_)) && !wrong!(NobodyHearsOfTheEnd);
+        let has_a_hole = came.has_a_hole || goes_past_the_end;
         if has_a_hole && !wrong!(AHoleTakesAdvice) {
             return Err(Errno::ENOMEM.into());
         }

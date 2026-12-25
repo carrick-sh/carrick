@@ -46,6 +46,8 @@ const KEEPONFORK: u64 = 19;
 const POPULATE_READ: u64 = 22;
 const POPULATE_WRITE: u64 = 23;
 const DONTNEED_LOCKED: u64 = 24;
+/// No program can have a page after this one: a CPU with x86-64 would misread an address behind it.
+const LAST: u64 = number(0x7fff_ffff_e000, 0xffff_ffff_f000);
 /// Linux has no such advice.
 const WRONG: u64 = 77;
 
@@ -208,6 +210,9 @@ fn what_is_left() {
     unmap(at + P, 1);
     say(b"  the answer ", advise(at, 4 * P, DONTNEED));
     see(b"  there is ", at, 4);
+    // A stack may be there or not.
+    title(b"DOFORK for the last page that there can be, and what is behind it");
+    say(b"  the answer ", advise(LAST, 2 * P, DOFORK));
     title(b"FREE, and then somebody writes to the first of two pages");
     let at = area(2);
     say(b"  the answer ", advise(at, 2 * P, FREE));

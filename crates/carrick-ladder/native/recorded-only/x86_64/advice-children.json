@@ -1,11 +1,11 @@
 {
   "program": "advice",
   "arch": "x86_64",
-  "program_sha256": "0b9fb156dd5ac415ef1acee9346eb024f5165f23177d19dc619389dffe0d9926",
+  "program_sha256": "b4fa10d667a9c355167c34f7af3a57206a0b14c61ac64854a50d7b8c2006b23c",
   "args": [
     "children"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e125c643e3601f8dc310fa4de09ea2c8d6bbad108a24fe54e7f40dbcc16bffc8",
+    "by_sha256": "bc875cf0adb1f73d49277888762eff7781c8e9122b9054c1272b044772651b5b",
     "noticed": [
       1,
       3,

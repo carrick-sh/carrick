@@ -1,13 +1,13 @@
 {
   "program": "advice",
   "arch": "x86_64",
-  "program_sha256": "0b9fb156dd5ac415ef1acee9346eb024f5165f23177d19dc619389dffe0d9926",
+  "program_sha256": "b4fa10d667a9c355167c34f7af3a57206a0b14c61ac64854a50d7b8c2006b23c",
   "args": [
     "data"
   ],
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
   },
   "status": {
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "ea191bd8481e578ed507b20d6eed76d7ff325fe2c5d023df4138f16974ee6984",
     "noticed": [
       1,
       3,
