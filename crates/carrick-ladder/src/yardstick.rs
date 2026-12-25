@@ -10,7 +10,7 @@ use carrick_elf::{
 };
 use carrick_linux_abi::{Gid, Mode, Uid};
 use carrick_wire::{bytes_of, wrong};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::{
     ffi::OsStr,
     fs::{self, Permissions},
@@ -478,8 +478,8 @@ fn mark(path: &str) -> Entry {
 /// could pack it.
 ///
 /// Linux can keep the rest. A Mac can't: its file system wants names that are text, and takes `Upper` and `upper` for one. So there only an
-/// [`archive`] has it all.
-#[cfg(target_os = "linux")]
+/// [`archive`] has it all, and this is for a few entries.
+#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "it goes into an image, and nobody runs it from here"
@@ -554,4 +554,81 @@ pub fn archive(entries: &[Entry]) -> io::Result<Vec<u8>> {
         out.append(&head, bytes)?
     }
     out.into_inner()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::folder::Folder;
+    use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
+
+    fn is_below(folder: &[u8], path: &[u8]) -> bool {
+        let rest = path.strip_prefix(folder);
+        rest.is_some_and(|rest| rest.starts_with(b"/"))
+    }
+    /// What somebody gets who puts each layer over the ones before it: layer.md of the OCI image specification. A mark is for what is below
+    /// its own layer.
+    fn over_each_other(layers: Vec<Vec<Entry>>) -> BTreeMap<Vec<u8>, Entry> {
+        const GONE: &str = ".wh.";
+        const ALL_GONE: &str = ".wh..wh..opq";
+        let mut all = BTreeMap::new();
+        for layer in layers {
+            let (mut marks, mut brings) = (Vec::new(), Vec::new());
+            for one in layer {
+                // Some names are no text, but no mark's is.
+                let path = String::from_utf8_lossy(&one.path).into_owned();
+                match path.rsplit_once('/').unwrap_or(("", &path)) {
+                    (folder, ALL_GONE) => marks.push((folder.to_owned(), true)),
+                    (folder, name) => match name.strip_prefix(GONE) {
+                        Some(name) if folder.is_empty() => marks.push((name.to_owned(), false)),
+                        Some(name) => marks.push((format!("{folder}/{name}"), false)),
+                        None => brings.push(one),
+                    },
+                }
+            }
+            for (gone, stays) in marks {
+                let gone = gone.as_bytes();
+                all.retain(|path: &Vec<u8>, _| !is_below(gone, path) && (stays || path != gone))
+            }
+            for one in brings {
+                if one.what != What::Folder {
+                    all.retain(|path, _| !is_below(&one.path, path))
+                }
+                all.insert(one.path.clone(), one);
+            }
+        }
+        all
+    }
+    /// Docker says the same of them: `our_image_is_the_same_in_layers_and_as_one` in `tests/native/layers.rs`. Not every machine has it.
+    #[test]
+    fn the_layers_make_the_same_image() {
+        for arch in TargetArch::ALL {
+            let ours = entries(arch).expect("the image").into_iter();
+            let ours: BTreeMap<_, _> = ours.map(|one| (one.path.clone(), one)).collect();
+            let made = over_each_other(layers(arch).expect("its layers"));
+            let more = made.keys().filter(|path| !ours.contains_key(*path));
+            let more: Vec<_> = more.map(|path| String::from_utf8_lossy(path)).collect();
+            assert!(more.is_empty(), "nobody has taken these away: {more:?}");
+            for (path, one) in &ours {
+                let name = String::from_utf8_lossy(path);
+                assert!(
+                    made.get(path) == Some(one),
+                    "{name} isn't there, or is another"
+                );
+            }
+        }
+    }
+    /// A file system that can't have all names of the image has these.
+    #[test]
+    fn two_names_are_one_file() {
+        let root = Folder::new("names").expect("a folder");
+        let all = [
+            folder("same"),
+            file("same/one", "one file\n"),
+            entry("two", 0o644, What::Same(b"same/one".into())),
+        ];
+        into_folder(&all, &root).expect("it takes them");
+        let number = |name| fs::metadata(root.join(name)).expect("it's there").ino();
+        assert_eq!(number("two"), number("same/one"), "two is another file");
+    }
 }
