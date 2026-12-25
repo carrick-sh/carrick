@@ -84,7 +84,7 @@ impl Row<'_, '_, '_> {
     }
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
     /// nobody but that program's own thread could hear the alarm. And that rings too early at first. Somebody keeps the
-    /// other CPU until the program runs, or that would take it.
+    /// other CPU until we have looked where the program was, or it could go there, before we wake or right after.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
         let mut latest = 0;
         // Half a millisecond is enough to load a program on a real CPU, but not on every soft one.

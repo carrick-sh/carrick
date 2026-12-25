@@ -255,7 +255,7 @@ impl Row<'_, '_, '_> {
         let end = process.closed(self.at, self.me, Until::default());
         end.expect("nobody kills the first thread")
     }
-    /// Somebody keeps a CPU from soon on, until [`Self::let_go`] or until a program runs.
+    /// Somebody keeps a CPU from soon on, until [`Self::let_go`].
     fn keep_a_cpu(&mut self) -> Ref<Process<Machine>> {
         RUNS_ON.store(NOWHERE, Relaxed);
         IS_KEPT.store(false, Relaxed);
@@ -444,8 +444,7 @@ enum Does {
     SleepsAsLong(u32),
     /// Keeps its CPU until the other one has rung a bell, and sleeps again.
     OutlastsTheBell,
-    /// Keeps its CPU until [`KEEPS`] says no, or a program is heard of in [`RUNS_ON`]. So everybody else has to share
-    /// the others.
+    /// Keeps its CPU until [`KEEPS`] says no. So everybody else has to share the others.
     KeepsACpu,
     /// Measures how long a copy takes.
     TimesCopies,
@@ -826,7 +825,7 @@ impl Personality<Machine> for Rows {
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::KeepsACpu => {
                 IS_KEPT.store(true, Release);
-                spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
+                spin_until(|| !KEEPS.load(Acquire))
             }
             Does::SleepAndCompute => {
                 // Whoever we wake can only go on where we sleep then.
