@@ -169,6 +169,7 @@ fn each_image_has_another_number() {
     })
 }
 
+#[expect(clippy::disallowed_methods, reason = "there is no `Node` here")]
 fn record<T: Record>(image: &ImageBytes, at: Option<Piece>) -> T {
     let bytes = image.piece(at.expect("a place in the image"));
     let mut bytes = Cursor::new(bytes.expect("it's inside"));
@@ -194,6 +195,7 @@ fn the_file(image: &ImageBytes) -> (Tables, FileBytes) {
 /// Whoever wants more than there is gets nothing: not what lies behind the image, and no page of another file.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[expect(clippy::disallowed_methods, reason = "this is its test")]
 fn a_piece_ends_with_its_image() {
     alone("a_piece_ends_with_its_image", || {
         on_one_cpu(|| {
