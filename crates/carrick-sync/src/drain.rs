@@ -80,13 +80,18 @@ impl Errands {
 pub struct DrainList {
     woken: Errands,
     errands: Errands,
+    /// What to do once there are no errands left.
+    at_the_end: Cell<Option<AtTheEnd>>,
     enrolled: Cell<isize>,
 }
+/// Called on the CPU whose list it was, with no lock held.
+pub type AtTheEnd = fn(&mut At<'_, Drain>);
 impl DrainList {
     pub const fn new() -> Self {
         DrainList {
             woken: Errands::new(),
             errands: Errands::new(),
+            at_the_end: Cell::new(None),
             enrolled: Cell::new(0),
         }
     }
@@ -96,6 +101,15 @@ impl DrainList {
         // SAFETY: the caller's.
         unsafe { self.errands.push(errand) }
     }
+    /// For whoever is about to [`push`](DrainList::push): the next time that this list is empty, `then` is called, once. True if
+    /// nobody has asked for that since the last time. There is one such thing in a kernel, so nobody asks for another.
+    pub fn at_the_end(&self, then: AtTheEnd) -> bool {
+        self.at_the_end.replace(Some(then)).is_none()
+    }
+    /// For an errand that adds none: is it the last one? Then the caller does what was to come at the end, and nobody else will.
+    pub fn is_the_end(&self) -> bool {
+        self.errands.is_empty() && self.at_the_end.take().is_some()
+    }
     /// Runs until the list is empty, with whatever the errands add to it. False if it was empty
     /// already.
     pub fn run(&self, at: &mut At<'_, Drain>) -> bool {
@@ -103,7 +117,18 @@ impl DrainList {
         if wrong!(DrainsOnce) {
             return take(&self.errands).run(at);
         }
-        self.errands.run(at)
+        if wrong!(TheEndComesFirst)
+            && let Some(then) = self.at_the_end.take()
+        {
+            then(at)
+        }
+        let ran = self.errands.run(at);
+        while let Some(then) = self.at_the_end.take() {
+            then(at);
+            // It may have added some, and they may ask for the same.
+            self.errands.run(at);
+        }
+        ran
     }
     pub fn is_empty(&self) -> bool {
         self.errands.is_empty() && self.woken.is_empty()

@@ -4,7 +4,7 @@ use carrick_arch::*;
 use carrick_wire::Racy;
 use core::{
     ptr::{NonNull, null_mut},
-    sync::atomic::AtomicPtr,
+    sync::atomic::{AtomicPtr, fence},
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -209,6 +209,17 @@ static WAIT_SEQS: [SeqCell; carrick_wire::MAX_CPUS] =
     [const { SeqCell(AtomicU64::new(0)) }; carrick_wire::MAX_CPUS];
 static WAIT_SNAP: [AtomicU64; carrick_wire::MAX_CPUS] =
     [const { AtomicU64::new(0) }; carrick_wire::MAX_CPUS];
+/// What [`WAIT_SEQS`] says of a reader. Each time it begins to copy, that's another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyNr(u64);
+impl CopyNr {
+    fn of(reader: usize) -> CopyNr {
+        CopyNr(WAIT_SEQS[reader].0.load(SeqCst))
+    }
+    fn copies(self) -> bool {
+        self.0 & 1 == 1
+    }
+}
 
 /// The first word that this reader gets from the pages that go. Zero until it does.
 fn first_that_goes(reader: usize) -> &'static AtomicU64 {
@@ -217,13 +228,25 @@ fn first_that_goes(reader: usize) -> &'static AtomicU64 {
     // atomic words, or in the CPU layer's own copy.
     unsafe { &*copy.add(PAGE).cast() }
 }
+/// Whether this reader copies the pages that go, and has got something from them. Then it goes on until they have gone.
+///
+/// The number alone doesn't say what a reader has got, and the word doesn't say in which copies. The reader can go on to its
+/// next ones between two looks, and then the word isn't of the number (#4979). So the number has to be the same before and
+/// after. A test puts something in between with `meanwhile`.
+fn has_some(reader: usize, meanwhile: impl FnOnce(CopyNr)) -> Option<CopyNr> {
+    let nr = CopyNr::of(reader);
+    meanwhile(nr);
+    let has = first_that_goes(reader).load(Acquire) != 0;
+    let is_still = carrick_bare::an_old_number_will_do() || CopyNr::of(reader) == nr;
+    (nr.copies() && has && is_still).then_some(nr)
+}
 fn fill_frame(frame: Frame, word: u64) {
     // SAFETY: frame holds PAGE bytes and all accesses here are atomic u64 words.
     let words = unsafe { A::window(frame).cast::<[AtomicU64; PAGE / 8]>().as_ref() };
     for slot in words {
         slot.store(word, Relaxed);
     }
-    core::sync::atomic::fence(Release);
+    fence(Release);
 }
 
 /// The others copy a page that stays and then [`WAIT_GOES`] pages of one frame. The first CPU unmaps those, flushes and
@@ -233,6 +256,8 @@ fn fill_frame(frame: Frame, word: u64) {
 /// A reader that has begun copies again and again, and only stops once the pages have gone. In each round the first CPU waits
 /// until each reader has got something from there, and so remembers the first of the pages. So every flush meets every reader at
 /// it, however fast either of them is. With one copy at a time, all of them were over before the interrupt came (#4949).
+///
+/// Before the first round, a reader goes on to its next copies just as the first CPU asks what it's doing.
 ///
 /// `out[1]` says how often a reader had something from the pages as they went, and `out[2]` how many copies ended in the
 /// middle of a page: the flush took it from under them.
@@ -258,8 +283,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
                 .rev()
                 .for_each(|pte| pte.store(Pte::encode(what), Release))
         };
-        map(Entry::Page(frames[0], RO));
-        A::publish_entries();
+        // The tables are there now, and the pages aren't yet.
         let shared = new_bytes(size_of::<Space>()).cast::<Space>();
         // SAFETY: fresh memory of its own, which nobody frees.
         unsafe { shared.write(space) };
@@ -274,18 +298,39 @@ pub fn waits_for_readers(cx: &mut Cx) {
             start: user(WAIT_VA_SECOND),
             pages: Pages(WAIT_GOES),
         };
-        let readers = cx.cpus as usize;
+        let cpus = cx.cpus as usize;
+        // Each reader, and where its number stands while the first CPU waits for it.
+        let readers = || WAIT_SNAP.iter().enumerate().take(cpus).skip(1);
+        let mut has_gone_on = false;
+        while !has_gone_on {
+            let has = has_some(1, |nr| {
+                if !nr.copies() {
+                    return;
+                }
+                // It gets nothing, so these copies end by themselves.
+                while CopyNr::of(1) == nr {
+                    core::hint::spin_loop();
+                }
+                map(Entry::Page(frames[0], RO));
+                A::publish_entries();
+                while first_that_goes(1).load(Acquire) == 0 {
+                    core::hint::spin_loop();
+                }
+                has_gone_on = true
+            });
+            assert_eq!(has, None, "a reader has gone on, and its old copies count");
+        }
         for round in 0..rounds {
             let old = frames[(round & 1) as usize];
             let new = frames[((round + 1) & 1) as usize];
             fill_frame(new, GOOD_WORD);
             loop {
                 let mut all_copy = true;
-                for id in 1..readers {
-                    let s = WAIT_SEQS[id].0.load(SeqCst);
-                    WAIT_SNAP[id].store(s, Relaxed);
-                    // It clears this word before it begins, and says after that that it has begun.
-                    all_copy &= s & 1 == 1 && first_that_goes(id).load(Acquire) != 0;
+                for (id, now) in readers() {
+                    match has_some(id, |_| ()) {
+                        Some(CopyNr(nr)) => now.store(nr, Relaxed),
+                        None => all_copy = false,
+                    }
                 }
                 if all_copy {
                     break;
@@ -298,9 +343,9 @@ pub fn waits_for_readers(cx: &mut Cx) {
             // for `old` sees `0xaa` instead of `0x55`. Hold the pages absent until every in-flight
             // reader has stopped copying, so remapping `new` cannot hide a late read of `old`.
             fill_frame(old, POISON_WORD);
-            for id in 1..readers {
-                let before = WAIT_SNAP[id].load(Relaxed);
-                while WAIT_SEQS[id].0.load(Acquire) == before {
+            for (id, then) in readers() {
+                let its_copies = CopyNr(then.load(Relaxed));
+                while CopyNr::of(id) == its_copies {
                     core::hint::spin_loop();
                 }
             }
@@ -365,6 +410,8 @@ pub fn waits_for_readers(cx: &mut Cx) {
             let before = seq.load(Relaxed);
             first.store(0, Relaxed);
             seq.store(before + 1, SeqCst);
+            // Whoever sees a word of these copies sees their number too.
+            fence(Release);
             let mut whole = 0usize;
             let copied = loop {
                 // SAFETY: as many bytes from there on are in the user half, and `bufs` has room for them.

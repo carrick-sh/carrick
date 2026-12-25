@@ -48,6 +48,9 @@ impl FreeList {
             unsafe { write(second, next, before) }
         }
     }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
     pub(crate) fn pop(&mut self) -> Option<NonNull<u8>> {
         let piece = self.first?.cast();
         // SAFETY: it is the first.

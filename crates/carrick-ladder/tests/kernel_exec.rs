@@ -26,8 +26,8 @@ fn a_program_changes_2000_times() {
     machine::passes(&KERNEL, "a_program_changes_2000_times", 2_000);
 }
 #[test]
-fn an_old_space_waits_for_every_cpu() {
-    machine::passes(&KERNEL, "an_old_space_waits_for_every_cpu", 200);
+fn an_old_space_goes_from_every_cpu() {
+    machine::passes(&KERNEL, "an_old_space_goes_from_every_cpu", 200);
 }
 #[test]
 fn an_old_space_has_to_be_released() {
