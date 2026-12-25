@@ -100,8 +100,10 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::moved_within_a_ready_gate"
             says "I2: somebody waits for what is there"];
     /// New waiters join at the front of the queue instead of the back.
-    LifoQueue => ["carrick-sync model::threads::many::served_in_order"
-        says "a thread sleeps for ever"];
+    LifoQueue => [
+        "carrick-sync model::threads::many::served_in_order" says "a thread sleeps for ever",
+        "carrick-ladder a_second_change_waits_for_one_that_gives_way"
+            says "the third one comes last"];
     /// A FIFO gate skips a first waiter that isn't ready yet.
     FifoSkipsFirst => ["carrick-sync model::threads::many::first_in_line_is_served_first"
         says "I10: the second in line overtook the first"];

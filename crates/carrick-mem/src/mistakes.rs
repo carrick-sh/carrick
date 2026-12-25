@@ -135,6 +135,9 @@ carrick_wire::mistakes! {
     AChangeKeepsItsCpu => [
         "carrick-ladder a_long_change_gives_way" says "a long change gives way",
         "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way"];
+    /// It gives its CPU away after each piece, however small that is.
+    EachPieceGivesWay => ["carrick-ladder rows::each_step_costs_what_it_must"
+        says "a small step gives its CPU away"];
     /// Somebody is killed in the middle of a piece, and lets the others go first all the same.
     TheKilledGiveWay => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
     /// Others have their turn between two pieces, and the pages of a block that has just gone still wait for this thread.

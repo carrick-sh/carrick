@@ -263,7 +263,8 @@ impl Since {
     /// One more piece is done, and there is more to come.
     fn goes_on<S: Sys>(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, more: Pages) {
         self.0.0 = self.0.0.saturating_add(more.0);
-        if self.0.0 >= SLOTS && !wrong!(AChangeKeepsItsCpu) {
+        let turn = self.0.0 >= SLOTS || wrong!(EachPieceGivesWay);
+        if turn && !wrong!(AChangeKeepsItsCpu) {
             self.0 = Pages(0);
             gives_way(at, me)
         }

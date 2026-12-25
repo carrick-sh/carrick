@@ -316,6 +316,26 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         [0, 1, 0, 0],
         "a fork of pages that were written again"
     );
+
+    // A change of so little never gives its CPU away, which `cost` looks at each time.
+    let more = range(place(MANY), MANY);
+    Active::with(cx, &parent, |cx, space| {
+        map(cx, space, Some(more.start), MANY, WRITE).expect("room");
+        for page in MANY..2 * MANY {
+            write(cx, space, place(page), 7).expect("it may be written");
+        }
+        let less = cost(cx, |cx| {
+            protect(cx, space, more, Some(READ)).expect("it's mapped");
+            0
+        });
+        assert_eq!(less, [0, 1, 0, 0], "a right less");
+        let gone = cost(cx, |cx| {
+            unmap(cx, space, more).expect("it's mapped");
+            0
+        });
+        // At most 64 pages wait for one flush.
+        assert_eq!(gone, [0, 2, 0, 0], "a small mapping goes")
+    });
 }
 /// All CPUs run threads of the same program, and remember that they may only read. Its child has gone. Then all write
 /// at once. Each gets there, nobody copies, and it's flushed once.

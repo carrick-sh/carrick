@@ -2942,15 +2942,18 @@ fn a_blocks_pages_go_before_a_pause() {
     })
 }
 /// While one thread gives way in the middle of a change, another one of the same program comes. It may use what is still there, and
-/// finds what has changed already. A change of its own waits for all of the first one, and then nothing of that is still to come.
+/// finds what has changed already. A change of its own waits for all of the first one, and then nothing of that is still to come. A
+/// third one that comes after that is the last. It closes what the second one maps, and would find nothing there before that.
 #[test]
 fn a_second_change_waits_for_one_that_gives_way() {
     static PAUSE: Meeting = Meeting::new("a second change waits while the first one gives way");
+    static THEN: Meeting = Meeting::new("a third one waits behind the second");
     const PAGES: usize = 600;
     alone("a_second_change_waits_for_one_that_gives_way", || {
-        on(2, 16 << 20, 0, |cx| {
-            let mut first = (cx.cpu.0 == 0).then(|| PAUSE.stays(1));
+        on(3, 16 << 20, 0, |cx| {
+            let mut first = (cx.cpu.0 == 0).then(|| (PAUSE.stays(1), THEN.stays(1)));
             let mut second = (cx.cpu.0 == 1).then(|| PAUSE.comes(1));
+            let mut third = (cx.cpu.0 == 2).then(|| THEN.comes(1));
             let space = Active::shared(cx).leave();
             let all = pages(0, PAGES);
             if first.is_some() {
@@ -2960,8 +2963,11 @@ fn a_second_change_waits_for_one_that_gives_way() {
                     .expect("it may be written")
             }
             cx.meet();
-            if let Some(first) = &mut first {
-                let stays = || first.stay();
+            if let Some((second, third)) = &mut first {
+                let stays = || {
+                    second.stay();
+                    third.stay()
+                };
                 let done = Fake::during(Place::Pauses, stays, || unmap(cx, &space, all));
                 assert_eq!(done, Ok(()))
             } else if let Some(second) = &mut second {
@@ -2981,10 +2987,21 @@ fn a_second_change_waits_for_one_that_gives_way() {
                     map(cx, &space, Some(all.start), 100, WRITE)
                 });
                 assert!(done.is_ok() && waited, "the second one waits: {done:?}")
+            } else if let Some(third) = &mut third {
+                third.wait();
+                let mut waited = false;
+                let come = || {
+                    waited = true;
+                    third.come()
+                };
+                let done = Fake::during(Place::FallsAsleep, come, || {
+                    protect(cx, &space, pages(0, 100), Some(READ))
+                });
+                assert!(done.is_ok() && waited, "the third one comes last: {done:?}")
             }
             cx.meet();
             let was = [0, 99, 100, PAGES as u64 - 1].map(|page| byte(cx, &space, page));
-            assert_eq!(was, [Some(0), Some(0), None, None], "after both changes");
+            assert_eq!(was, [Some(0), Some(0), None, None], "after all changes");
             cx.meet();
             drop(space);
             cx.drain();
