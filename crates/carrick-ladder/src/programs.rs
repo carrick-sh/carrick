@@ -1050,13 +1050,7 @@ pub fn findings(all: &[(&'static str, Did)], listed: &BTreeSet<&str>) -> Vec<Str
 }
 /// Cases that make a call that nobody has written, and say the same without it. And where they do, and how often they make it. Whoever
 /// writes that call takes the case off here.
-const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[
-    // `openat`: they are `ON_ONE` too, and that has the reason. Slice 3 writes it, and takes these off. In a child they say that they
-    // have to be process 1, and end.
-    ("another", Lacks::As(Form::First), 59),
-    ("regroup", Lacks::As(Form::First), 52),
-    ("regroup-ignored", Lacks::As(Form::First), 24),
-];
+const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[];
 /// How many calls that nobody has written this case makes in its form, and still says what it says on Linux.
 pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
     let its =
@@ -1067,7 +1061,7 @@ pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
         .map_or(0, |(.., calls)| *calls)
 }
 /// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
-/// one CPU it does as soon as they run, and with two it only nearly always does. So `openat` is the one call that they do without.
+/// one CPU it does as soon as they run, and with two it only nearly always does. So they do without what they would open there.
 pub const ON_ONE: &[&str] = &["another", "regroup", "regroup-ignored"];
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
