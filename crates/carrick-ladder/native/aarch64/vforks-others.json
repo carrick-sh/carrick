@@ -1,0 +1,39 @@
+{
+  "program": "vforks",
+  "arch": "aarch64",
+  "program_sha256": "3fc0e24c39c37e900a27866594b21b66af1eea5a8ae8dc33314aa818cffc1f05",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1402,
+  "stdout_sha256": "a98196868832c0d26952a3bc9157cf29bc18e9635b5416844961906998960a36",
+  "stdout": "a child has its parent's memory\n    a third one looks at the parent 0\n      and at the child 0\n  it says that there may be no core file 0\n    a third one looks at the parent -1\n      and at the child -1\n  it wants a program that isn't there -2\n    and has 0\n    a third one looks at the parent -1\n      and at the child -1\n  it becomes another program\n    and has 1\n    its parent has 0\n    a third one looks at the parent -1\n      and at the child 0\n  the parent says that there may be one 0\n    and the child that there may be none 0\n    the parent has 1\n    a third one looks at the parent 0\n      and at the child -1\na child says that there may be none, and ends\n  its parent has 0\n    a third one looks at the parent -1\n      and at the child -1\n  its parent says the opposite 0\n    a third one looks at the parent 0\n      and at the child -1\na child says that there may be one, and ends\n  its parent has 1\n    a third one looks at the parent 0\n      and at the child 0\n  its parent says the opposite 0\n    a third one looks at the parent -1\n      and at the child 0\nthe parent is killed, and the child says that there may be none\n    a third one looks at the parent 0\n      and at the child 0\n    a third one looks at the parent 0\n      and at the child -1\n  it becomes another program, which has 1\n    a third one looks at the parent 0\n      and at the child 0\nthe third one still has its own 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ea3cae833799e4693f5b998f72b383430b27a0011135829b87a31f82696c5a97",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      95,
+      100,
+      129,
+      167,
+      172,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
