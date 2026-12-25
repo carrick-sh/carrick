@@ -393,7 +393,7 @@ enum Means { One(Pid), Group(Group), All }                 // whom a wait or a `
 enum Got { Child(Pid, WaitStatus), NotYet, Nobody }        // `Nobody` is ECHILD
 ```
 
-- **All memory is taken before the commit:** the child's three places with its parent, by number, in the row of all and in that of its group, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
+- **All memory is taken before the commit:** the child's three places with its parent, by number, in the row of all and in that of its group, its place among the numbers, and its descriptors: `Copying` (2.3). So the exit never allocates.
 - **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
 - **The first process is known from `admit` on,** as soon as its object is there. `load` can't do it, because it can't reach its process's role. A launch can still fail after that, and then the family forgets the process as its object goes.
 - **2.7 needs more of a `Person`:** the process for a kill, and the thread for a signal. Neither is in there yet. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
@@ -597,7 +597,7 @@ impl<S: Sys> Files<S> {
     pub fn dup(&self, at, old: Fd, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;
     pub fn dup_over(&self, at, old: Fd, new: Fd, below: Limit, closes: CloseOnExec) -> Result<Fd, Errno>;        // dup2 and dup3
     pub fn close(&self, at, fd: Fd) -> Result<(), Errno>;
-    pub fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory>;   // F4, before the commit. To give it up, drop it
+    // F4, before the commit: `Copying::new(files, at)?`, and `goes_on(at)?` until it has a `Files<S>`. In between the fork gives way
     pub fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>, first: Fd) -> Option<Fd>;  // F5, after the commit. It can't fail. Says where the next stretch begins
     pub fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S>;                  // F4, for a last thread. It can't fail. `Closing::goes_on` closes one stretch
 }
