@@ -1751,6 +1751,58 @@ fn a_pipe_says_that_a_child_is_another_program() {
         stop(host)
     })
 }
+/// A program sleeps, and its CPU has nothing else to do. Then the program goes on at another one, and ends there. The first CPU still
+/// sleeps, and if it had kept the program's space, that memory would never come back.
+///
+/// Whoever wakes the program wants to wake its old CPU, and stops just before that. A brother ends meanwhile, and so another CPU
+/// takes the program.
+#[test]
+fn an_idle_cpu_keeps_no_space() {
+    let (word, there) = (OWN + 16, [3, 4]);
+    let mut all = Family::new();
+    let sleeper = all.here();
+    all.moves(READ, [there[0], 8], word, bytes(8));
+    all.ends();
+    let brother = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, there);
+    all.forks(sleeper, 2);
+    all.forks(brother, 3);
+    all.comes_to(FIRST);
+    all.moves(WRITE, [there[1], 8], word, bytes(8));
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    let program = file(&[], &all.0, begins.0);
+    let payload = linux_files(Features::default(), &[File::unnamed(&program)]);
+    alone("an_idle_cpu_keeps_no_space", || {
+        let (mut host, mut slow) = (linux_with(3), Slow::new(PAGE));
+        slow.serve(&mut host, |_, _| ());
+        let before = host.out();
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let wakes = held.iter().find(|(_, at)| *at == FIRST);
+        let (wakes, _) = *wakes.expect("the parent is about to write");
+        assert_eq!(held.len(), 2, "only the program sleeps: {held:x?}");
+        host.hold_waker(wakes);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let waits = held.iter().any(|(cpu, at)| *cpu == wakes && *at != FIRST);
+        assert!(waits, "it's about to wake the program's CPU: {held:x?}");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go_waker(wakes);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        assert_eq!(host.out(), before, "an idle CPU keeps a program's space");
+        stop(host)
+    })
+}
 /// A pipeline in a machine that is nearly full. The first program has much memory of its own, and becomes another one. That closes
 /// its end of the pipe, so the second one goes on, and needs memory itself. The first one's old pages are still on its CPU's list
 /// then, because its old space goes before its files do. So there is none for the second program, and it waits for them.
@@ -1825,16 +1877,14 @@ fn a_pipeline_waits_for_the_memory_of_an_old_program() {
         assert!(wakes, "it's about to wake the second program: {held:x?}");
         host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(
-            slow.news
-                .iter()
-                .find(|(job, news)| *job == 2 && *news != News::Loaded),
-            None,
-            "the second program is killed, and the first one's memory was on its way back"
-        );
+        // The second one is process 1. If it's killed, the host hears that only once the first one has gone too.
         host.let_go_waker(writers);
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(2, EXITED)), "how it ended");
+        assert_eq!(
+            slow.news.last(),
+            Some(&(2, EXITED)),
+            "the second program is killed, and the first one's memory was on its way back"
+        );
         launch(&mut host, 3, [0; 3], &code(&[Step::Call([GIVE, 0, 0])]));
         slow.serve(&mut host, |_, _| ());
         stop(host)

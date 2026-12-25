@@ -749,14 +749,13 @@ pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
 }
 /// This CPU's list is empty.
 fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
-    if wrong!(NobodySaysThatAllIsBack) {
-        return;
-    }
     let frames = &S::memory().frames;
     frames.free.with(at, |free, _| {
         let cpu = 1 << S::A::cpu().id.0;
         let gives = frames.gives.fetch_and(!cpu, Relaxed) & !cpu;
-        free.gave_all(cpu, gives)
+        if !wrong!(NobodySaysThatAllIsBack) {
+            free.gave_all(cpu, gives)
+        }
     })
 }
 

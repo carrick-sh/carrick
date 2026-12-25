@@ -50,10 +50,10 @@ carrick_wire::mistakes! {
         says "no memory, and a CPU had some that the last touch didn't wait for"];
     /// Whoever waits for memory goes on once no CPU has any on its list. On a busy machine that may never be.
     WaitsUntilNobodyGives => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
-        says "nothing is on its way that it could wait for"];
+        says "nothing is on its way that it could wait for"] only_waits 2;
     /// A CPU has given all back, and there was no frame. Whoever waits for one doesn't hear of that.
     NobodySaysThatAllIsBack => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
-        says "nothing is on its way that it could wait for"];
+        says "nothing is on its way that it could wait for"] only_waits 2;
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.

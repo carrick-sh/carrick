@@ -39,7 +39,7 @@ carrick_wire::mistakes! {
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "an object waits for nothing: it was granted, and it never ran"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
-    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
+    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "an idle CPU keeps a program's space"];
     /// A CPU takes a thread, and keeps the space of the one before it.
     SpaceNotSwitched => [
         "carrick-ladder two_programs_pass_a_token"
