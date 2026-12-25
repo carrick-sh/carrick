@@ -87,9 +87,9 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | **3.2** | The packed file: its format, who writes it, and how it gets into the machine | 3.1 |
 | **3.3** | `carrick-files`: names, nodes and reading | 3.1 |
 | **3.4** | Pages that come from an object | 3.1, 2.2 |
-| **3.5** | Paths: the walk, `open`, the working folder | 3.3 |
+| **3.5** | Paths: the walk, `open`, `read`, the working folder, `readlink` | 3.3 |
 | **3.6** | `execve` from the image: interpreter, scripts, and the cost budget | 3.3, 3.4, the walk of 3.5, and F5 |
-| **3.7** | What a file is: the stat family, `access`, `readlink`, `getdents64`, `/dev/null` | 3.5 |
+| **3.7** | What a file is: the stat family, `access`, `getdents64`, `/dev/null` | 3.5 |
 | **3.8** | Layers: from a pulled image to a packed file, and from its settings to a program | the reading of layers: nothing. The rest: 3.2 |
 | **3.9** | `mremap`, `madvise`, and limits on memory | 3.4 |
 | **3.10** | Standard input, and the receiving half of every stream | 3.1, 2.7, #4769 |
@@ -320,7 +320,7 @@ The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machi
 - **Inside the VM nobody can.** Two things keep them from it, and each has a test of its own: the host maps the file for reading only, and the backend gives the guest no right to write there.
 - **On the host, whoever may write to the file can,** and no backend can stop them. That is the embedder's to prevent, and `Image::open` says so. What happens then:
   - *Other bytes:* each program of the image may see them, at any moment. The kernel copies a record before it looks at it, so it never decides by one value and uses another. What makes no sense is `Damaged`.
-  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, the system ends it with SIGBUS. So does any read by the host itself. Hypervisor.framework: a Mac has to show it.
+  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, Linux ends it with SIGBUS. So does any read by the host itself. **A Mac differs:** macOS 27.0.1 goes on giving that process the old bytes, also of pages that weren't in its memory. Nobody promises that. The tests in `carrick-machine/tests/ram.rs` say what may happen on each. Nobody has asked yet what a guest sees under Hypervisor.framework.
 - *Not chosen:* a copy of the image in the VM's memory. It would stop all this, and give up what makes images cheap.
 
 Only `carrick-files` calls `piece`. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
@@ -717,7 +717,7 @@ pub(crate) struct Next(pub Position);
 ```
 
 - **The position is in the open file.** `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't touch it.
-- **A `read` claims its stretch first.** In one short hold it asks how much there is from the position on, and moves the position behind that. Then it copies, in stretches of 1 MiB, and breathes between two of them. It holds nothing meanwhile. So two readers never get the same bytes, every read is whole, and nobody waits for another one's copy. That is what Linux does for its programs too, with a lock that it keeps for the whole copy *(asked: 3 MiB at a time, by two processes)*. *Why not such a lock:* nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*).
+- **A `read` claims its stretch first.** In one short hold it asks how much there is from the position on, and moves the position behind that. Then it copies, in stretches of 1 MiB, and breathes between two of them. There it ends if its container does, or if a signal ends its process. It holds nothing meanwhile. So two readers never get the same bytes, every read is whole, and nobody waits for another one's copy. That is what Linux does for its programs too, with a lock that it keeps for the whole copy *(asked: 3 MiB at a time, by two processes)*. *Why not such a lock:* nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*).
 - **If the program's memory has a hole,** the position goes back to it, but only if it's still where this read has put it. If somebody else has read or seeked meanwhile, their place stays, and nobody gets the bytes behind the hole. A seek to the very place that this read has put it to can't be told from none. `docs/linux.md` says so.
 - **The size is asked for each time,** and never kept.
 - **What `F_GETFL` shows** beside the access: `O_LARGEFILE`, the four flags that `F_SETFL` can change, and `O_DIRECTORY`, `O_NOFOLLOW`, `O_DSYNC`, `O_SYNC` and `O_ASYNC` as they were given. After `O_PATH` only that, `O_DIRECTORY` and `O_NOFOLLOW` *(asked)*.
@@ -727,11 +727,11 @@ pub(crate) struct Next(pub Position);
 - **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and puts the names together from the last to the first. It returns the length with the zero. Too small a buffer is ERANGE, and that comes before a bad address. It gives up with ENAMETOOLONG above 4096 bytes, before both *(asked)*.
 - **`readlink`, `readlinkat`** cut without a word. A size of 0 is EINVAL, before anybody looks at the path.
 
-*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`; `a_program_goes_into_a_folder_and_reads_a_link`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_hole_behind_the_first_stretch`, `a_long_read_is_killed`, `a_seek_says_where_it_goes`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `OnlyAPlaceIsAFolder`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `ALinkToNothingIsNew`, `NoFollowFollows`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ALaterHoleTakesItsStretch`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `PreadMovesThePosition`, `AFolderHasNoFarPlaces`, `NoBytesOfAFolder`.
+*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`; `a_program_goes_into_a_folder_and_reads_a_link`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_hole_behind_the_first_stretch`, `a_long_read_is_killed`, `a_signal_ends_a_long_read`, `a_seek_says_where_it_goes`, `a_read_never_goes_behind_the_last_place`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `OnlyAPlaceIsAFolder`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `ALinkToNothingIsNew`, `NoFollowFollows`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ALaterHoleTakesItsStretch`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `ALongReadIsDeafToSignals`, `PreadMovesThePosition`, `AFolderHasNoFarPlaces`, `NoBytesOfAFolder`.
 
 *Leaves out:* `openat2`, `chroot`, `fchdir` (slice 6), mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 
-*Done when* `paths`, `escape`, `readonly`, `openempty`, `accessx`, `dirfdnotdir`, `closedstdio`, `rlimitnofile`, `devnullseek`, `etchostnamefile` and `selfhostnameresolve` pass.
+*Done when* `readfile`, `openempty`, `rlimitnofile`, `devnullseek` and `selfhostnameresolve` pass, and with 3.4 also `readonly`, which maps two files. **The other programs that ask about paths are on 3.7's list,** because each also makes a call that 3.7 brings *(their records)*. `readonly running` waits for slice 6: Linux says ETXTBSY there, and we say EROFS (`docs/linux.md`).
 
 ---
 
@@ -850,13 +850,13 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
-*Done when* `whatfiles` passes, and `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
+*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
 
 ---
 
 ### 3.8 Layers (A)
 
-*Files:* `carrick-oci/src/{unpack,tar,packed}.rs` (new), `store.rs`; `carrick-linux/src/{container,lib}.rs`, and its `build.rs` (new).
+*Files:* `carrick-oci/src/{unpack,tar,tree,packed}.rs` (new), `store.rs`; `carrick-linux/src/{container,lib}.rs`, and its `build.rs` (new).
 
 ```rust
 // carrick-oci
@@ -866,7 +866,7 @@ impl Image {
 }
 ```
 
-`carrick-oci` gets a dependency on `carrick-linux`, as the crates' table in `DESIGN.md`, section 2, has it, and one that unpacks gzip and zstd. *Which crates is the builder's choice,* with a permissive licence and in Rust alone if possible. An `Image` already gives its layers from the lowest to the highest, checked, with their kinds of packing *(code)*.
+`carrick-oci` gets a dependency on `carrick-linux`, as the crates' table in `DESIGN.md`, section 2, has it, and `miniz_oxide`, which unpacks gzip. Zstd comes later, because the crate for it has unsafe code (#4817). Until then such a layer is refused by name. An `Image` already gives its layers from the lowest to the highest, checked, with their kinds of packing *(code)*.
 
 **Merging.** The rules are the OCI image specification's (`layer.md`):
 
@@ -876,19 +876,19 @@ impl Image {
 4. A folder over a folder changes only its attributes. Anything else over something takes its place, with all that was under it.
 5. A hard link names a file that is already in the tree, also from a lower layer.
 
-So **each name in the tree remembers which layer brought it.** The old carrick kept a removed name from being used again (#3584), which can't happen here, because a whiteout is an act and not a thing.
+So **each layer is first read into a tree of its own, and that is laid over what is below.** Then a mark can't touch what its own layer brings, whichever comes first. Docker does it the same way. The old carrick kept a removed name from being used again (#3584), which can't happen here, because a whiteout is an act and not a thing.
 
 - **Two passes.** The first reads only the heads of the archives, and builds the tree. Each file remembers its layer and its place there. The second copies the bytes of those that are still there. So nothing of a removed file is in the pack.
 - **Some contents are never asked for.** Where carrick puts its own file, the image's file has lost its name, and the packer passes over it. Debian 13 and Alpine 3.22 have two such files each *(asked)*. The reader of layers gives one file after the other. So a closure that takes "the next one" gets the bytes of the wrong file. It has to go on until its own number comes.
-- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. If a parent is a link, it's followed inside the tree and never leaves it, because layers built on Debian say `lib/x` where `lib` is a link *(record: what Docker does, with an image of our own)*.
-- **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits the memory that zstd may ask for.
+- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. A parent that is a link counts only if the *same layer* brings the link. Then it's followed inside the tree, and never leaves it. A link from a lower layer isn't followed: a layer that says `lib/x` has a folder `lib`, and that takes the place of the link, with nothing in it but `x`. Docker does both *(recorded: `in-its-own-link` and `in-a-lower-link` in `carrick-oci/tests/oci/rules.rs`)*.
+- **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits what all names together take: memory, and the work with them.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
 **Where it lies.** In the store, in a folder of its own beside the layers. `packed` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree. It is written under another name, and renamed when it's whole. `clean_up` treats it like a layer. Two processes that want the same one take the store's lock for it, and the second finds it done.
 
 **From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` remembers how many of its arguments are the entry point. The environment and the working folder come from there too, and the embedder can change each field afterwards. **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine.
 
-**The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It needs a target folder of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same folder *(inferred; nobody has tried this)*. If Rust's bare target isn't installed, the build stops with the command that installs it. This has nothing to do with layers, and may be a pull request of its own.
+**The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It has folders of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same one *(tried)*. If Rust's bare target isn't installed, the build stops with the command that installs it. Flags and profile of whoever builds the crate stay out: `-C overflow-checks=off` would give a kernel that doesn't stop when a number wraps, and nobody would hear of it *(tried)*. A Cargo config file in any folder above can say the same, so the script says each key of our own profile again, in a config file on the command line, which counts most. It uses `cargo install`, because `cargo build` first looks for every crate that our tests use, and asks the internet for them. The kernel needs none. Under Miri no machine can start, so there is no `linux()`. *Built on its own, before the layers.*
 
 *Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `clean_up_beside_a_launch`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`.
 
@@ -1108,10 +1108,10 @@ impl Room {
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
-- **The two coarse clocks** answer like the fine ones. Their resolution was 1 ms here, and depends on how a Linux is built *(asked)*.
+- **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
 - **`rseq` would be counted in each start of a glibc program,** and the rule says that no program of the list may cause a count. glibc goes on without it *(asked)*. *My choice:* its feature is off by default until slice 4. The feature exists (`Feature::Rseq`), the door answers ENOSYS for one that is off, and doesn't count that *(code: `door.rs`)*. `docs/linux.md` says so.
 
-*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
+*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 
@@ -1260,7 +1260,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 3. **All of arm64.** I have no trace from there. I expect other calls, but no other mechanism.
 4. **Where "shared" in `carrick-mem` silently means "copy at a write".** I found `repair` and `rights_now`. A fork, `protect` and `relocate` need the same look. Whoever builds 3.4 should search for each use of `is_shared` first.
 5. **That the packed file fits all images.** Extended attributes are dropped, and `security.capability` is one of them. A program that relies on it is one for slice 7. I haven't looked at how many images have any.
-6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. 3.8 asks Docker.
+6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 84 small images. `docs/linux.md` has every one where carrick does something else, and why.
 7. **Whether slice 6's overlay fits `Node` as it is.** I think so: a node of scratch remembers which node of the image it covers. `critique.md`'s M20 asks what a mapping of a file sees after somebody writes to that file for the first time. On Linux's overlay it goes on seeing the old one, and I'd do the same. That's slice 6's to decide, and nothing here depends on it.
 8. **The wall clock on a Mac that sleeps.** Not looked at.
 9. **That a stream with one gate does all that it does with two.** I read `stream.rs` and its tests, and built nothing. That's why the output moves first, alone, with its tests unchanged (3.10).

@@ -3,8 +3,7 @@
 extern crate std;
 
 use crate::{Arg, Base, Linux, LinuxRegs};
-use carrick_arch::Arch;
-use carrick_arch::Gpa;
+use carrick_arch::{Arch, Gpa, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
@@ -16,8 +15,8 @@ use carrick_ladder::{
     },
 };
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase, Word,
-    X86_64, x86_64::*,
+    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase,
+    Word, X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -36,24 +35,32 @@ use std::{sync::Mutex, vec, vec::Vec};
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is
-/// how long a set of signals is, which only `ppoll` looks at. But with [`WHOLE`] the second number is one argument.
+/// how long a set of signals is, which only `ppoll` looks at. What the first two have above their lower half is with the
+/// call's number: see [`far`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
-    fn can() -> Option<Word> {
-        None
+    fn can() -> CpuCan {
+        CpuCan {
+            first: None,
+            second: None,
+        }
     }
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
-        let args = if n & WHOLE == 0 {
-            [half(one), one >> 32, half(two), two >> 32, 8, 0]
-        } else {
-            [half(one), two, one >> 32, 0, 0, 0]
-        };
-        carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
+        let above = |shift: u32| (n >> shift & 0x7fff) << 32;
+        let args = [
+            above(32) | half(one),
+            above(47) | one >> 32,
+            half(two),
+            two >> 32,
+            8,
+            0,
+        ];
+        carrick_linux_abi::x86_64::call(half(n), args.map(Arg::new))
     }
     fn number(&self) -> u32 {
         let [n, ..] = self.call;
@@ -61,7 +68,7 @@ impl LinuxRegs for FakeRegs {
     }
     fn feature(&self) -> Option<Feature> {
         let [n, ..] = self.call;
-        carrick_linux_abi::x86_64::feature(n)
+        carrick_linux_abi::x86_64::feature(n & 0xffff_ffff)
     }
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register();
@@ -78,16 +85,18 @@ impl LinuxRegs for FakeRegs {
         Word::from(self.sp)
     }
 }
-/// It's in the half of a call's number that Linux doesn't look at.
-const WHOLE: u64 = 1 << 32;
-/// lseek(2) from the start, also to where 32 bits don't lead.
-pub(crate) fn seek_far(fd: u32, to: u64) -> Step {
-    Step::Call([u64::from(SYS_LSEEK) | WHOLE, fd.into(), to])
-}
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
     Step::Call([n.into(), two(0), two(2)])
+}
+/// The same with two numbers of up to 47 bits. All addresses are such.
+pub(crate) fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
+    let Step::Call([number, first, second]) = call(n, [one as u32, two as u32, args[0], args[1]])
+    else {
+        unreachable!("a call is one")
+    };
+    Step::Call([number | one >> 32 << 32 | two >> 32 << 47, first, second])
 }
 
 /// fork(2), and then the parent does something else than the child, which ends after that.
@@ -554,6 +563,35 @@ fn an_unwritten_case_is_counted() {
     })
 }
 
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
+/// those that nobody knows with them.
+#[test]
+fn another_operation_of_prctl_is_counted() {
+    alone("calls::another_operation_of_prctl_is_counted", || {
+        let mut host = boot();
+        const PDEATHSIG: u32 = 1;
+        const NAME: u32 = 15;
+        const NO_NEW_PRIVS: u32 = 38;
+        const SECCOMP: u32 = 21;
+        let others = [PDEATHSIG, NAME, NO_NEW_PRIVS, SECCOMP, 0, 1000, u32::MAX];
+        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        let written = [
+            (call(SYS_PRCTL, [3]), 1),
+            (call(SYS_PRCTL, [4, 0]), 0),
+            (call(SYS_PRCTL, [3]), 0),
+            (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
+        ];
+        let steps = [&others[..], &written.map(|(step, _)| step)].concat();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let mut want = vec![no(Errno::EINVAL); others.len()];
+        want.extend(written.map(|(_, answer)| answer));
+        assert_eq!(answers, want, "what `prctl` says");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, others.len() as u64, "gaps in carrick");
+        stop(host)
+    })
+}
+
 /// Without them, `fcntl` doesn't know the command, and that is no gap in carrick. A lease is no lock.
 #[test]
 fn locks_go_with_their_feature() {
@@ -580,6 +618,32 @@ fn locks_go_with_their_feature() {
         let table = Feature::FileLocks.entry().flags;
         assert_eq!(table.len(), LOCKS.len());
         assert!(table.iter().all(|flag| flag.refusal == Some(Errno::EINVAL)));
+        stop(host)
+    })
+}
+
+/// The last page that a program has. All of it is there, and `mprotect` goes on behind it. That's an error, and the page has its
+/// new rights all the same. The program `orders` in `carrick-ladder` asks Linux.
+#[test]
+fn a_right_reaches_to_the_last_page() {
+    alone("calls::a_right_reaches_to_the_last_page", || {
+        let mut host = boot();
+        const PAGE: u64 = 4096;
+        const LAST: u64 = UserVa::END - PAGE;
+        const READ: u32 = 1;
+        const WRITE: u32 = 2;
+        // Private, of zeros, and only if nothing is there. The stack may be.
+        const NEW: u32 = 0x10_0022;
+        let steps = [
+            far(SYS_MMAP, LAST, PAGE, [READ | WRITE, NEW]),
+            far(SYS_MPROTECT, LAST, PAGE, [READ | WRITE, 0]),
+            far(SYS_FSTAT, 1, LAST, [0, 0]),
+            far(SYS_MPROTECT, LAST, 2 * PAGE, [READ, 0]),
+            far(SYS_FSTAT, 1, LAST, [0, 0]),
+        ];
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let want = [0, 0, no(Errno::ENOMEM), no(Errno::EFAULT)];
+        assert_eq!(answers[1..], want, "at a program's last page");
         stop(host)
     })
 }

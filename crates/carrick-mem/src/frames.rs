@@ -7,7 +7,6 @@ use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, poison},
     heap::{Heap, Room},
-    space::Front,
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
@@ -60,7 +59,6 @@ pub struct Memory<S: Sys> {
     pub stacks: Stacks<S>,
     pub(crate) heap: Heap<S>,
     pub(crate) spaces: Pool<Space<S>>,
-    pub(crate) fronts: Pool<Front<S>>,
     pub(crate) bytes: Pool<Bytes<S>>,
     #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
@@ -85,7 +83,6 @@ impl<S: Sys> Memory<S> {
             frames: unsafe { Frames::new(rest..free.end) },
             heap: Heap::new(),
             spaces: Pool::new::<S>(),
-            fronts: Pool::new::<S>(),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
             images,
@@ -472,6 +469,12 @@ impl<S: Sys> Frames<S> {
     fn now(&self, frame: Frame) -> Option<Now> {
         Some(Now::read(self.word(frame)?.load(Relaxed)))
     }
+    /// It is in a free run, so the poison is in it. That comes some time after its last count has gone.
+    #[cfg(carrick_planted)]
+    pub(crate) fn is_free(&self, frame: Frame) -> bool {
+        let run = |n: u8| Frame(frame.0 >> n << n);
+        (0..=LARGEST).any(|n| self.now(run(n)) == Some(Now::Free(n)))
+    }
     fn set(&self, frame: Frame, now: Now) {
         self.count_of(frame).store(now.word(), Relaxed)
     }
@@ -726,7 +729,9 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
     /// it could (PAGE).
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    ///
+    /// That's a change for this one as well, so whoever does it has the slot alone.
+    pub(crate) fn share(&mut self) -> PageSlot<S> {
         if let Some(frame) = self.counted() {
             S::memory().frames.share(frame)
         }

@@ -2,30 +2,34 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, STACK, Undecided,
     args::not_copied,
     arguments,
     linux::{Early, LinuxThread},
-    process,
+    process, signal,
     write::split,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Limit, Limits, Resource, Rlimit,
-    RobustList, Tid, UtsText, Utsname, Word,
+    Answer, ArchPrctl, ByteCount, Dumpable, Errno, GetrandomFlags, HOST_NAME, Limit, Limits, Prctl,
+    Resource, Rlimit, RobustList, Tid, UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{Racy, must, wrong};
+use carrick_wire::{Count, Racy, must, wrong};
 use core::ffi::CStr;
 
 pub(crate) struct OfProcess<S: Sys> {
-    limits: Locked<AllLimits, ObjectL, S>,
+    allowed: Locked<Allowed, ObjectL, S>,
 }
-struct AllLimits(Limits);
-impl Law for AllLimits {
-    /// Each has a law of its own, and [`Rlimit::may_become`] is that.
+/// What a process may.
+struct Allowed {
+    limits: Limits,
+    dumpable: Dumpable,
+}
+impl Law for Allowed {
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
@@ -41,21 +45,49 @@ impl<S: Sys> OfProcess<S> {
         limit
     }
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
-        self.limits.with(at, |all, _| all.0.of(of))
+        self.allowed.with(at, |may, _| may.limits.of(of))
     }
-    /// For a child: getrlimit(2).
+    /// How much of its memory the program may lock.
+    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+        self.limit(at, Resource::LockedMemory).soft
+    }
+    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
+    pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
+        self.allowed.with(at, |may, _| {
+            let wants = may.dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
+            wants && may.limits.of(Resource::Core).soft != Limit(0)
+        })
+    }
+    /// For the next program. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on Linux if it has
+    /// rights that the old one hadn't, and here no program has any of its own.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ANewProgramLeavesNoCore) {
+            self.allowed.with(at, |may, _| may.dumpable = Dumpable::Yes)
+        }
+    }
+    /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasTheFirstLimits) {
             return OfProcess::default();
         }
-        let limits = Locked::new(AllLimits(self.limits.with(at, |all, _| all.0)));
-        OfProcess { limits }
+        let (mut limits, mut dumpable) = self.allowed.with(at, |may, _| (may.limits, may.dumpable));
+        if wrong!(EveryChildMayLeaveACore) {
+            dumpable = Dumpable::Yes
+        }
+        if wrong!(AChildHasOneFirstLimit) {
+            limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
+        }
+        let allowed = Locked::new(Allowed { limits, dumpable });
+        OfProcess { allowed }
     }
 }
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {
-        let limits = Locked::new(AllLimits(Limits::new(first_limit)));
-        OfProcess { limits }
+        let allowed = Locked::new(Allowed {
+            limits: Limits::new(first_limit),
+            dumpable: Dumpable::Yes,
+        });
+        OfProcess { allowed }
     }
 }
 /// The limits that a program begins with: what the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
@@ -70,7 +102,7 @@ pub fn first_limit(of: Resource) -> Rlimit {
     };
     match of {
         Resource::Stack => Rlimit {
-            soft: Limit(8 << 20),
+            soft: Limit(STACK as u64),
             ..without
         },
         Resource::Core => Rlimit {
@@ -171,6 +203,37 @@ where
     }
 }
 arguments! {
+    pub(crate) struct PrctlArgs {
+        operation: Prctl,
+        value: Arg,
+    }
+}
+/// prctl(2), so far only for whether the process may leave a core file.
+///
+/// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
+/// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
+pub(crate) fn prctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PrctlArgs,
+) -> Result<Answer, Early> {
+    let allowed = &me.process.start.allowed;
+    match args.operation.read() {
+        Prctl::Dumpable => Ok(allowed.with(&mut cx.at, |may, _| may.dumpable).into()),
+        Prctl::SetDumpable => {
+            let to = args.value.read().read(Errno::EINVAL)?;
+            allowed.with(&mut cx.at, |may, _| may.dumpable = to);
+            Ok(().into())
+        }
+        Prctl::Another => {
+            if !wrong!(AnotherOperationIsNoGap) {
+                S::count(Count::UnknownCall)
+            }
+            Err(Errno::EINVAL.into())
+        }
+    }
+}
+arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }
 }
 /// set_tid_address(2). It answers who the caller is, and it never fails.
@@ -268,14 +331,14 @@ pub(crate) fn prlimit64<S: Sys>(
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
     is_the_caller(me, args.who.read()?)?;
     let what = args.what.read()?;
-    let old = me.process.start.limits.with(&mut cx.at, |all, _| {
-        let old = all.0.of(what);
+    let old = me.process.start.allowed.with(&mut cx.at, |may, _| {
+        let old = may.limits.of(what);
         if let Some(new) = new {
             old.may_become(new)?;
             if new != old && nobody_holds_it(what) {
                 return Err(Early::Unwritten);
             }
-            all.0.set(what, new)
+            may.limits.set(what, new)
         }
         Ok(old)
     })?;
@@ -284,9 +347,8 @@ pub(crate) fn prlimit64<S: Sys>(
     }
     Ok(())
 }
-/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all: the
-/// family knows who is called so, but it can't give out the process before 2.7. On Linux it's ESRCH only for nobody, and a child
-/// that has ended is somebody until its parent has waited for it.
+/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all. On Linux
+/// it's ESRCH only for nobody, and a child that has ended is somebody until its parent has waited for it.
 fn is_the_caller<S: Sys>(me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Early> {
     let own = Tid::first_of(me.process.family.member.pid());
     match who {
@@ -302,8 +364,7 @@ fn nobody_holds_it(what: Resource) -> bool {
         Resource::Cpu | Resource::Data | Resource::Processes | Resource::AddressSpace => {
             !wrong!(ALimitThatNobodyHolds)
         }
-        // For the next program, as on Linux. This one has its stack already. It's 128 KiB long whatever
-        // the limit says, until its pages come when they are touched.
+        // For the next program, as on Linux. This one has its stack already, and that stays as long as it is.
         Resource::Stack => false,
         // `descriptors` goes by it.
         Resource::OpenFiles => false,
@@ -336,14 +397,14 @@ const PIECE: usize = 512;
 /// whole or not at all.
 pub(crate) fn getrandom<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: GetrandomArgs,
 ) -> Result<ByteCount, Early> {
     let GetrandomArgs { to, flags } = args;
     flags.read()?;
     let to = to.read()?;
     let mut bytes = [0; PIECE];
-    let done = random_bytes(cx, to, &mut bytes);
+    let done = random_bytes(cx, me, to, &mut bytes);
     // The program's keys may be among the last ones. These writes are volatile, or the compiler would leave them out.
     Racy::of(&mut bytes).copy_from(&[0; PIECE]);
     done
@@ -353,6 +414,7 @@ pub(crate) fn getrandom<S: Sys>(
 /// Bare: random bytes, which mean nothing to us.
 fn random_bytes<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     mut rest: UserRange,
     bytes: &mut [u8; PIECE],
 ) -> Result<ByteCount, Early> {
@@ -378,7 +440,7 @@ fn random_bytes<S: Sys>(
         }
         // It can go on for 2 GiB, and nothing in it waits.
         if !rest.is_empty() && !wrong!(RandomNeverBreathes) {
-            cx.breathe().map_err(|_| Early::Dying)?
+            signal::breathe(cx, me)?
         }
     }
     Ok(ByteCount::capped(done))

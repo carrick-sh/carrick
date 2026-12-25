@@ -5,18 +5,20 @@ use crate::{
     door, exec,
     family::{Families, Member},
     files,
-    load::{Steps, first_stack, parse, place},
+    load::{Start, Steps, first_stack, parse, place},
     memory, paths,
     pipe::{self, Pipes},
-    process, signal, start,
+    process,
+    regs::Heard,
+    signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::Node;
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, LINUX, Payload, Program, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, Doing, End, PersonalityName, StartError, must, stop, wrong};
+use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
@@ -56,6 +58,10 @@ impl<S: Sys> Linux<S> {
     }
 }
 impl<S: Sys> LinuxThread<S> {
+    /// Its process's, and its own among them.
+    pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
+        &self.process.family.member.signals
+    }
     /// What a child of this process starts with, which `member` will be in its family. Whoever gives a part something that a
     /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
     pub(crate) fn copy(
@@ -75,7 +81,6 @@ impl<S: Sys> LinuxThread<S> {
             pipe,
             paths,
             memory,
-            signal,
             start,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
@@ -102,7 +107,6 @@ impl<S: Sys> LinuxThread<S> {
             pipe: pipe.clone(),
             paths: paths.copy(at),
             memory: memory.clone(),
-            signal: signal.copy(at)?,
             start: start.copy(at),
         };
         let (signal, start) = (self.signal.copy(at), self.start.for_a_child(at));
@@ -134,18 +138,17 @@ impl<S: Sys> LinuxThread<S> {
             linux: _,
             features: _,
             exec: _,
-            family: _,
+            family: process::OfProcess { member },
             files,
             pipe: _,
             // Nor does the folder that it's in: execve(2).
             paths: _,
             memory: _,
-            signal,
-            // Its limits stay: getrlimit(2).
-            start: _,
+            start,
         } = &**process;
         files.open.close_for_exec(at);
-        signal.begin_again(at);
+        member.signals.begin_again(at);
+        start.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)
     }
@@ -182,7 +185,6 @@ where
             pipe: Default::default(),
             paths: paths::OfProcess::new(root),
             memory: Default::default(),
-            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
         let thread = |process| LinuxThread {
@@ -201,12 +203,8 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let File { path, bytes, .. } = payload.program;
-        let program = parse::<S>(bytes)?;
-        let stack = first_stack(cx, payload.told(), path, &program)?;
-        let mut strings = Brought(payload.strings());
-        let space = cx.space.share();
-        let start = place(&space, &mut Steps::new(cx), &stack, &mut strings)?;
+        let program = parse::<S>(payload.program.bytes)?;
+        let start = first_program(cx, &payload, &program)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
@@ -214,6 +212,22 @@ where
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
+}
+
+/// Puts a launch's program and its first stack into the space that the thread already has. What describes that stack is
+/// large, so it's in a frame of its own here.
+fn first_program<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    payload: &Payload<'_>,
+    program: &Program<'_>,
+) -> Result<Start, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let stack = first_stack(cx, payload.told(), payload.program.path, program)?;
+    let mut strings = Brought(payload.strings());
+    let space = cx.space.share();
+    place(&space, &mut Steps::new(cx), &stack, &mut strings)
 }
 
 /// Why a call returned early.
@@ -258,18 +272,17 @@ where
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program: signal(7). It doesn't help to ignore one that comes from a fault, or to hold
-    /// it back. If the program has a handler, Linux runs that, and nobody has written it before slice 5. So the program ends
-    /// all the same, and it's counted.
+    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        let signal = signal(t);
-        if signal::has_handler(cx, self, signal) && !wrong!(AHandlerIsForgotten) {
-            S::count(Count::UnknownCall)
+        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+            && cx.regs().hears(asks) == Heard::Answer
+        {
+            return;
         }
-        cx.end_process(Status::Signalled(signal).into())
+        signal::by_mistake(cx, self, signal(t))
     }
-    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
-        stop("nobody posts an alert to a Linux thread yet")
+    fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
+        signal::look(cx, self)
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
@@ -278,7 +291,7 @@ fn signal(t: Trouble) -> Signal {
     match t {
         Trouble::Memory { .. } => Signal::SIGSEGV,
         Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined => Signal::SIGILL,
+            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
             UserFault::Divide | UserFault::Float => Signal::SIGFPE,
             UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,
@@ -298,7 +311,6 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess<S>,
     pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
