@@ -28,7 +28,7 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::Arch;
-use carrick_sync::{Current, Platform};
+use carrick_sync::{At, ChangeL, Current, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -44,6 +44,12 @@ pub trait Sys: Platform {
     fn may_allocate() -> bool {
         true
     }
+    /// The running thread is in the middle of something long, such as a change of a gigabyte. This CPU does what others want of
+    /// it, and then it's their turn. It may be another CPU on which this one goes on.
+    ///
+    /// Whoever calls it may have the `change` of its space, and nothing else that others wait for. So first the pages go that every
+    /// CPU has let go of, and not after the wait. It says nothing of a kill: whoever goes on looks for one.
+    fn pauses(at: &mut At<'_, ChangeL>);
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
     /// the machine boots, and then nobody waits. With it comes its program's space, if that program ends unless there is memory.
     fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {

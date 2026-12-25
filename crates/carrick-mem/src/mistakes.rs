@@ -59,6 +59,10 @@ carrick_wire::mistakes! {
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
     AnUnmapTellsNobody => ["carrick-ladder a_touch_waits_for_the_flush_of_an_unmap"
         says "no memory, and some was on its way back"];
+    /// The same in a long unmap, but only after it has given way for the first time. Its CPU has given all back there, and what it takes
+    /// out from then on is on its way again.
+    OnlyTheFirstPieceTells => ["carrick-ladder whoever_is_in_line_has_a_page_at_the_next_pause"
+        says "no memory at pause 2"];
     /// A CPU has given all back, and still says that it has some.
     ACpuGivesForEver => ["carrick-ladder a_pipeline_waits_for_the_memory_of_an_old_program"
         says "PAGE: a CPU goes on, and memory is still on its way there"];
@@ -191,6 +195,27 @@ carrick_wire::mistakes! {
         says "what the space says of its highest gap"];
     /// Somebody is killed while it changes a long range, and goes on to the last page.
     AChangeIsDeaf => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// It lets go of the list after each piece, and never gives its CPU away.
+    AChangeKeepsItsCpu => [
+        "carrick-ladder a_long_change_gives_way" says "a long change gives way",
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way"];
+    /// It gives its CPU away after each piece, however small that is.
+    EachPieceGivesWay => ["carrick-ladder rows::each_step_costs_what_it_must"
+        says "a small step gives its CPU away"];
+    /// Somebody is killed in the middle of a piece, and lets the others go first all the same.
+    TheKilledGiveWay => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// Others have their turn between two pieces, and the pages of a block that has just gone still wait for this thread.
+    ThePagesWaitForTheOthers => ["carrick-ladder a_blocks_pages_go_before_a_pause"
+        says "a block's pages, before anybody else has a turn"];
+    /// Somebody looks for a mapping, is killed, and goes on to the last one.
+    ASearchIsDeaf => ["carrick-ladder a_kill_in_a_pause_ends_a_long_change" says "it was killed: Searched"];
+    /// Whoever looks for a mapping goes over all of them in one hold of the list.
+    ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
+        says "how often it gives way: Searched"];
+    /// It looks at a mapping, gives way, and then looks at it again. So the limits count that twice.
+    ASearchLooksTwice => ["carrick-ladder a_search_sees_each_mapping_once" says "what a search sees"];
+    /// It gives way, and goes on behind the mapping that it hasn't looked at yet.
+    ASearchSkipsOne => ["carrick-ladder a_search_sees_each_mapping_once" says "what a search finds"];
     /// Whoever changes a long range keeps the list from its first page to its last.
     NobodyComesInBetween => ["carrick-ladder rows::a_touch_comes_between_two_pieces"
         says "pieces that a touch has to wait for"];
@@ -424,6 +449,9 @@ carrick_wire::mistakes! {
     AForkIsOnePiece => [
         "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
         "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
+    /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
+    AForkKeepsItsCpu => ["carrick-ladder a_long_fork_gives_way"
+        says "a long fork gives way"];
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
     ATouchGoesOnBesideAFork => ["carrick-ladder rows::a_child_sees_one_moment"
         says "a child sees a write without the one before it"];

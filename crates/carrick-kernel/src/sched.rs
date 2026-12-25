@@ -4,7 +4,9 @@
     reason = "a late `nudge` reads a seat's CPU, and the rest is `Platform`'s own"
 )]
 use crate::{
-    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit, drain_here, last_words,
+    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit,
+    drain::catch_up,
+    drain_here, last_words,
     trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
@@ -169,6 +171,18 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    /// A drain point, a look at the clock, and then others have a turn.
+    ///
+    /// A long change of a space may do that although it has its `change`. Only somebody else in the same space can wait for that,
+    /// and nobody has a space together with another yet. Once there is `vfork`, or a program with two threads, one of them may
+    /// wait there in the middle of a pipe's turn, and then another program waits for that one. Nothing hangs for good, but
+    /// programs that compute on every CPU hold up all three until there are time slices (SLICES.md, "The builders' gap list").
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        catch_up::<Self>(at);
+        if !wrong!(LongLoopKeepsItsCpu) {
+            give_way::<A>(at)
+        }
     }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;

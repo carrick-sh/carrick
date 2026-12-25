@@ -383,6 +383,9 @@ pub struct Shootdown<'s, S: Sys> {
     /// Every CPU has flushed since. But this may be the last one that has the list, and then up to 512 pages go. So it's kept
     /// until nobody waits for that: [`flushed`](Shootdown::flushed).
     flushed: Option<List<S>>,
+    /// For a mistake: it has said once that it takes some.
+    #[cfg(carrick_planted)]
+    has_said_so: bool,
 }
 impl<'s, S: Sys> Shootdown<'s, S> {
     pub(crate) fn new(space: &'s Space<S>) -> Shootdown<'s, S> {
@@ -393,6 +396,8 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             used: 0,
             list: None,
             flushed: None,
+            #[cfg(carrick_planted)]
+            has_said_so: false,
         }
     }
     /// Whether there is room for so many page tables, and for the list of a block.
@@ -408,9 +413,15 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         self.takes_some();
         self.list = Some(list)
     }
-    /// Its first page since the last flush leaves its owner. A flush may take long, and whoever finds no memory meanwhile waits.
-    fn takes_some(&self) {
-        if self.used == 0 && self.list.is_none() && !wrong!(AnUnmapTellsNobody) {
+    /// Its first page since the last flush leaves its owner. A flush may take long, and whoever finds no memory meanwhile waits. A long
+    /// change gives way between two flushes, and then its CPU has nothing on its way. So it says so each time.
+    fn takes_some(&mut self) {
+        let is_first = self.used == 0 && self.list.is_none();
+        #[cfg(carrick_planted)]
+        if is_first && mem::replace(&mut self.has_said_so, true) && wrong!(OnlyTheFirstPieceTells) {
+            return;
+        }
+        if is_first && !wrong!(AnUnmapTellsNobody) {
             gives_soon::<S>()
         }
     }

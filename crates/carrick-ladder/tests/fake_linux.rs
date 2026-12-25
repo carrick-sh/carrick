@@ -3115,11 +3115,13 @@ enum Much {
     Pages,
 }
 const EACH: [Much; 3] = [Much::Files, Much::Mappings, Much::Pages];
+/// Where they are.
+const MANY_PAGES: u32 = 0x9000_0000;
+const BLOCK: u32 = 2 << 20;
+const READ_AND_WRITE: u32 = 3;
 impl Much {
     fn comes(self, all: &mut Family) {
-        const AT: u32 = 0x9000_0000;
-        const BLOCK: u32 = 2 << 20;
-        const READ_AND_WRITE: u32 = 3;
+        const AT: u32 = MANY_PAGES;
         match self {
             Much::Files => {
                 all.0.push(Step::Call([DUP, 0, 0]));
@@ -3146,10 +3148,13 @@ impl Much {
         }
     }
 }
-/// There is one CPU. A program with so much of this has a child that waits for the CPU, and it forks once more. The child writes
-/// a byte into a pipe that nobody ever waits at, and then it comes to a place where a test can hold it. If the fork gives way, the
-/// byte is there right after it.
-fn a_long_fork(much: Much) -> (Family, Begin) {
+/// There is one CPU. A program with much of something has a child that waits for the CPU, and makes a call that takes long. The child
+/// writes a byte into a pipe that nobody ever waits at, and then it comes to a place where a test can hold it. If the call gives way,
+/// the byte is there right after it.
+fn a_long_call(
+    comes: impl FnOnce(&mut Family),
+    calls: impl FnOnce(&mut Family, Begin),
+) -> (Family, Begin) {
     let mut all = Family::new();
     let child = all.here();
     all.moves(WRITE, [4, 1], OWN, bytes(1));
@@ -3157,23 +3162,79 @@ fn a_long_fork(much: Much) -> (Family, Begin) {
     all.ends();
     let begins = all.here();
     all.pipes(OWN, NONBLOCK.into(), [3, 4]);
-    much.comes(&mut all);
+    comes(&mut all);
     alone_with_its_cpu(&mut all);
     all.forks(child, 2);
-    all.forks(child, 3);
+    calls(&mut all, child);
     all.moves(READ, [3, 1], OWN, bytes(1));
     all.ends();
     (all, begins)
 }
-/// Forks each of them on a machine with one CPU. `in_the_middle` comes when the first child has got the CPU, if it's held there.
-fn long_forks(
+/// It forks once more, with so much of each.
+fn long_forks() -> [(String, (Family, Begin)); 3] {
+    EACH.map(|much| {
+        let forks = a_long_call(|all| much.comes(all), |all, child| all.forks(child, 3));
+        (format!("a long fork gives way: {much:?}"), forks)
+    })
+}
+/// What a program does with much memory, or with very many mappings.
+#[derive(Clone, Copy, Debug)]
+enum Changes {
+    Unmaps,
+    MapsOver,
+    Closes,
+    /// The kernel goes over all mappings, to count what the program has: `RLIMIT_AS`.
+    CountsAll,
+}
+impl Changes {
+    fn comes(self, all: &mut Family) {
+        if !matches!(self, Changes::CountsAll) {
+            return Much::Pages.comes(all);
+        }
+        const LIMIT: u32 = OWN as u32 + 16;
+        all.0.push(Step::Store(LIMIT.into(), 1 << 40));
+        all.0.push(Step::Store(u64::from(LIMIT) + 8, u64::MAX));
+        all.does(limit(Resource::AddressSpace.number(), LIMIT, 0));
+        very_many_mappings(all, 200)
+    }
+    fn does(self, all: &mut Family) {
+        const NOTHING: u32 = 0;
+        let place = [MANY_PAGES, 10 * BLOCK];
+        match self {
+            Changes::Unmaps => all.does([MUNMAP, place[0].into(), place[1].into()]),
+            Changes::MapsOver => all.maps(place, READ_AND_WRITE, 0, true),
+            Changes::Closes => all.allows(place, NOTHING, true),
+            Changes::CountsAll => all.maps([MANY_PAGES, PAGE as u32], READ_AND_WRITE, 0, true),
+        }
+    }
+}
+/// It changes its memory.
+fn long_changes(all: &[Changes]) -> Vec<(String, (Family, Begin))> {
+    let each = all.iter().map(|how| {
+        let changes = a_long_call(|all| how.comes(all), |all, _| how.does(all));
+        (format!("a long change gives way: {how:?}"), changes)
+    });
+    each.collect()
+}
+/// Twice as many mappings, anywhere, and each with other rights than its neighbours, or they would be one.
+fn very_many_mappings(all: &mut Family, pairs: u64) {
+    for may in [1, 3] {
+        const PRIVATE_ANONYMOUS: u32 = 0x22;
+        let len = with_a_fourth(PAGE as u32, PRIVATE_ANONYMOUS);
+        all.0.push(Step::Call([MMAP, with_a_third(0, may), len]))
+    }
+    let times = pairs - 1;
+    all.0.push(Step::Repeat { back: 2, times })
+}
+/// Runs each of them on a machine with one CPU. `in_the_middle` comes when the first child has got the CPU, if it's held there.
+fn long_calls(
     host: &mut Host,
+    each: impl IntoIterator<Item = (String, (Family, Begin))>,
     held: &[u64],
     end: News,
     mut in_the_middle: impl FnMut(&mut Host, &mut Slow, u32),
 ) {
-    for (job, much) in (1..).zip(EACH) {
-        let (all, begins) = a_long_fork(much);
+    for (job, (what, (all, begins))) in (1..).zip(each) {
         let mut slow = Slow::new(PAGE);
         held.iter().for_each(|&at| host.hold(at));
         launch_as(host, LINUX, job, [0; 3], &program(&all.0, begins.0));
@@ -3183,14 +3244,56 @@ fn long_forks(
         slow.serve(host, |_, _| ());
         in_the_middle(host, &mut slow, job);
         let last = slow.news.last();
-        assert_eq!(last, Some(&(job, end)), "a long fork gives way: {much:?}")
+        assert_eq!(last, Some(&(job, end)), "{what}")
     }
 }
 #[test]
 fn a_long_fork_gives_way() {
     alone("a_long_fork_gives_way", || {
         let mut host = linux_with(1);
-        long_forks(&mut host, &[FIRST], EXITED, |_, _, _| ());
+        long_calls(&mut host, long_forks(), &[FIRST], EXITED, |_, _, _| ());
+        stop(host)
+    })
+}
+/// A change of much memory does so too, and so does a call that only looks at very many mappings.
+#[test]
+fn a_long_change_gives_way() {
+    use Changes::*;
+    let each = long_changes(&[Unmaps, MapsOver, Closes, CountsAll]);
+    alone("a_long_change_gives_way", || {
+        let mut host = linux_with(1);
+        long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
+        stop(host)
+    })
+}
+/// With one CPU nobody can kill a program that keeps it. Here somebody can, and what is left of the change isn't done any more. Each
+/// piece has a flush of its own, and there are ten.
+#[test]
+fn a_kill_ends_a_long_change() {
+    const MOST_AFTER: u64 = 2;
+    let each = long_changes(&[Changes::Unmaps, Changes::MapsOver]);
+    alone("a_kill_ends_a_long_change", || {
+        let mut host = linux_with(1);
+        let flushes = |host: &Host| host.counts()[Count::Flush as usize];
+        long_calls(
+            &mut host,
+            each,
+            &[FIRST, SECOND],
+            KILLED,
+            |host, slow, job| {
+                only_one_is_at(host, SECOND);
+                kill(host, job);
+                let before = flushes(host);
+                host.let_go(SECOND);
+                slow.serve(host, |_, _| ());
+                let after = flushes(host) - before;
+                println!("{after} flushes after the kill of job {job}");
+                assert!(
+                    after <= MOST_AFTER,
+                    "a change goes on after a kill: {after} flushes"
+                )
+            },
+        );
         stop(host)
     })
 }
@@ -3200,12 +3303,18 @@ fn a_long_fork_gives_way() {
 fn a_kill_ends_a_long_fork() {
     alone("a_kill_ends_a_long_fork", || {
         let mut host = linux_with(1);
-        long_forks(&mut host, &[FIRST, SECOND], KILLED, |host, slow, job| {
-            only_one_is_at(host, SECOND);
-            kill(host, job);
-            host.let_go(SECOND);
-            slow.serve(host, |_, _| ())
-        });
+        long_calls(
+            &mut host,
+            long_forks(),
+            &[FIRST, SECOND],
+            KILLED,
+            |host, slow, job| {
+                only_one_is_at(host, SECOND);
+                kill(host, job);
+                host.let_go(SECOND);
+                slow.serve(host, |_, _| ())
+            },
+        );
         stop(host)
     })
 }
@@ -3224,14 +3333,7 @@ fn a_kill_stops_a_fork_of_very_many_mappings() {
     all.comes_to(SECOND);
     all.ends();
     let begins = all.here();
-    // Anywhere, and each with other rights than its neighbours, or they would be one.
-    for may in [1, 3] {
-        const PRIVATE_ANONYMOUS: u32 = 0x22;
-        let len = with_a_fourth(PAGE as u32, PRIVATE_ANONYMOUS);
-        all.0.push(Step::Call([MMAP, with_a_third(0, may), len]))
-    }
-    let times = PAIRS - 1;
-    all.0.push(Step::Repeat { back: 2, times });
+    very_many_mappings(&mut all, PAIRS);
     alone_with_its_cpu(&mut all);
     all.forks(child, 2);
     all.comes_to(THIRD);
