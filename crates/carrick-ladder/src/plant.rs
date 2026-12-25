@@ -3,9 +3,11 @@
 //! If a test doesn't, then it can't fail, or the hook has gone. Either way it's an error, and so is
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
+use crate::part::{Part, parts_of};
 use carrick_wire::{Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     io::{Read, Write, pipe},
@@ -1065,24 +1067,152 @@ pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String>
         .collect()
 }
 
-/// In how many parts CI plants what everybody tries. One machine needs almost its whole limit for all of it.
-pub const PARTS: usize = 2;
-/// Which part that is, counted from 0, if it's one: `1/2` is the first.
-pub fn part(asked: &str) -> Option<usize> {
-    (0..PARTS).find(|part| asked == format!("{}/{PARTS}", part + 1))
+/// What the mistakes with this first test take together, on one of GitHub's machines.
+pub struct Slow {
+    pub first: &'static str,
+    pub takes: Duration,
 }
-/// What that part tries of this list, or all of it if nobody asks for a part. Mistakes with the same first test stay together: each
-/// part runs that test with nothing planted before anything else, and some take most of a minute.
-pub fn share(all: Vec<Planted>, part: Option<usize>) -> Vec<Planted> {
-    let Some(part) = part else { return all };
-    let mut places = BTreeMap::new();
-    let is_ours = |mistake: &Planted| {
-        let next = places.len();
-        let first = mistake.tests.first().map(|witness| witness.test);
-        let place = *places.entry(first).or_insert(next);
-        place % PARTS == part && !(wrong!(APartLosesOne) && place == PARTS)
+const fn slow(first: &'static str, secs: u64) -> Slow {
+    Slow {
+        first,
+        takes: Duration::from_secs(secs),
+    }
+}
+/// The ones that take a quarter of a minute or more: what two runs took on average (#4994). A part that gets two of the first few
+/// ends last. The runner says how long they take now. An old number only makes the parts less even.
+pub const SLOW: &[Slow] = &[
+    slow("carrick-ladder memory_may_run_out_anywhere", 133),
+    slow("carrick-ladder two_parents_end_at_the_same_moment", 70),
+    slow("carrick-ladder somebody_elses_crate", 66),
+    slow("carrick-ladder programs_from_the_manuals", 58),
+    slow("carrick-sync model::threads::many::wake_one", 48),
+    slow(
+        "carrick-ladder every_form_of_every_program::as_process_1",
+        47,
+    ),
+    slow("carrick-ladder every_form_of_every_program::as_a_child", 44),
+    slow("carrick-ladder programs_that_only_need_children", 42),
+    slow("carrick-ladder every_listed_program_ran", 40),
+    slow(
+        "carrick-ladder a_touch_waits_for_nobody_who_comes_later",
+        38,
+    ),
+    slow("carrick-ladder a_container_ends_as_a_process_forks", 36),
+    slow("carrick-ladder every_wait_may_take_a_while", 36),
+    slow("carrick-ladder rows::what_is_gone_costs_nothing", 31),
+    slow("carrick-ladder a_changed_kernel_is_built_again", 30),
+    slow("carrick-ladder rows::a_fork_gives_back_every_frame", 29),
+    slow("carrick-bare flush_waits_for_readers", 24),
+    slow(
+        "carrick-ladder a_child_has_a_copy_of_what_its_parent_said",
+        21,
+    ),
+    slow("carrick-ladder a_kill_ends_a_program", 20),
+    slow("carrick-soft-x86 a_panic_in_a_store_into_code", 19),
+    slow("carrick-sync model::threads::many::kill", 19),
+    slow("carrick link::tests::each_answer_comes_once_and_whole", 17),
+    slow("carrick reactor::tests::nothing_is_left_lying", 16),
+    slow("carrick-ladder a_mask_is_remembered", 15),
+];
+/// The others, one like the other.
+const QUICK: Duration = Duration::from_secs(1);
+
+/// The test that a mistake's place in a run hangs on.
+fn first_test(mistake: &Planted) -> Option<&'static str> {
+    mistake.tests.first().map(|witness| witness.test)
+}
+/// How long the mistakes with each first test took together, the slowest first.
+pub fn by_first_test(all: &[Planted], took: &[Took]) -> Vec<(&'static str, Duration)> {
+    let firsts: BTreeMap<_, _> = all.iter().map(|it| (it.name, first_test(it))).collect();
+    let mut sums = BTreeMap::new();
+    for took in took {
+        if let Some(Some(first)) = firsts.get(took.name) {
+            *sums.entry(*first).or_insert(Duration::ZERO) += took.wall;
+        }
+    }
+    let mut sums: Vec<_> = sums.into_iter().collect();
+    sums.sort_by_key(|(_, took)| Reverse(*took));
+    sums
+}
+/// Those of `slow` that are no mistake's first test any more. A renamed one would count as quick, and nobody would notice.
+pub fn slow_no_more(all: &[Planted], slow: &[Slow]) -> Vec<String> {
+    let firsts: BTreeSet<_> = all.iter().filter_map(first_test).collect();
+    slow.iter()
+        .filter(|slow| !firsts.contains(slow.first))
+        .map(|slow| {
+            format!(
+                "`SLOW` has {:?}, and no mistake names that test first",
+                slow.first
+            )
+        })
+        .collect()
+}
+/// What a part tries of this list. Mistakes with the same first test stay together: each part runs that test with nothing planted
+/// before anything else, and some take most of a minute. The slowest go first, each to the part that has the least so far. So every
+/// part must be given the same list.
+pub fn share(all: Vec<Planted>, part: Part, slow: &[Slow]) -> Vec<Planted> {
+    let (this, of) = match part {
+        Part::All => return all,
+        Part::OneOf { this, of } => (this, of),
+        Part::Elsewhere => return Vec::new(),
     };
-    all.into_iter().filter(is_ours).collect()
+    let takes = |first: Option<&str>| {
+        if wrong!(TheSlowOnesMeet) {
+            return QUICK;
+        }
+        let known = slow.iter().find(|slow| Some(slow.first) == first);
+        known.map_or(QUICK, |slow| slow.takes)
+    };
+    let firsts: BTreeSet<_> = all.iter().map(first_test).collect();
+    let mut firsts: Vec<_> = firsts.into_iter().collect();
+    // The others stay in the order of their names, so that neighbours, which are often of one kind, don't meet in one part.
+    firsts.sort_by_key(|first| Reverse(takes(*first)));
+    let last = firsts.last().copied();
+    let mut has = vec![Duration::ZERO; of];
+    let mut ours = BTreeSet::new();
+    for first in firsts {
+        let least = has.iter_mut().enumerate().min_by_key(|(_, has)| **has);
+        let Some((at, has)) = least else { break };
+        *has += takes(first);
+        if at + 1 == this && !(wrong!(APartLosesOne) && Some(first) == last) {
+            ours.insert(first);
+        }
+    }
+    all.into_iter()
+        .filter(|mistake| ours.contains(&first_test(mistake)))
+        .collect()
+}
+
+/// What is wrong with the job in `checks.yml` that plants all mistakes: it has to start every part, however many there are.
+pub fn parts_missing(steps: &str) -> Vec<String> {
+    const RUNS: &str = "- run: scripts/mistakes.sh ${{ matrix.part }}";
+    let Some((_, job)) = steps.split_once("\n  mistakes:\n") else {
+        return vec!["there is no job `mistakes`".to_owned()];
+    };
+    let its: Vec<_> = job
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("   "))
+        .map(str::trim)
+        .collect();
+    let mut errors = Vec::new();
+    if !its.contains(&RUNS) {
+        errors.push(format!("`mistakes` lacks `{RUNS}`"))
+    }
+    let Some(of) = parts_of(&its) else {
+        errors.push("`mistakes` doesn't have all parts".to_owned());
+        return errors;
+    };
+    // With another number of parts, a step for one of them would run in none.
+    for line in its.iter().filter(|line| line.contains("matrix.part ==")) {
+        let part = line
+            .trim_start_matches("- ")
+            .strip_prefix("if: matrix.part == '")
+            .and_then(|part| Part::named(part.strip_suffix('\'')?));
+        if !matches!(part, Some(Part::OneOf { of: its, .. }) if its == of) {
+            errors.push(format!("`mistakes` has {of} parts, and `{line}` is none"))
+        }
+    }
+    errors
 }
 
 /// What `scripts/mistakes.sh` tries only when it's told to, by that name.

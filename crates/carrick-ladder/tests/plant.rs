@@ -4,10 +4,12 @@ mod stub;
 
 use carrick_ladder::folder::Folder;
 use carrick_ladder::lanes::{LANES, Lane, misplaced};
+use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, PARTS, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of,
-    forgotten, left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids,
-    parse_test_list, part, run_built, share, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
+    check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed, parse_artifacts,
+    parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
+    symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::sources::{Build, missing_somewhere, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
@@ -1417,7 +1419,7 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     assert_eq!(report.hardly_waited, []);
 }
 
-/// CI runs the parts side by side. A mistake that is in none of them would never be tried, and a part without a machine neither.
+/// CI runs the parts side by side. A mistake that is in none of them would never be tried.
 #[test]
 fn every_mistake_is_in_one_part() {
     const fn of(test: &'static str) -> Witness {
@@ -1436,45 +1438,140 @@ fn every_mistake_is_in_one_part() {
         planted("a::F", FOUR),
         planted("a::G", TWO),
     ];
+    const SLOW: &[Slow] = &[
+        Slow {
+            first: "p two",
+            takes: Duration::from_secs(20),
+        },
+        Slow {
+            first: "p three",
+            takes: Duration::from_secs(30),
+        },
+        Slow {
+            first: "p four",
+            takes: Duration::from_secs(40),
+        },
+    ];
     let names_in = |part| -> Vec<_> {
-        let its = share(all.to_vec(), part);
+        let its = share(all.to_vec(), part, SLOW);
         its.iter().map(|mistake| mistake.name).collect()
     };
-    let parts: Vec<_> = (0..PARTS).map(|part| names_in(Some(part))).collect();
-    for Planted { name, .. } in all {
-        let times = parts.iter().flatten().filter(|it| **it == name).count();
-        assert_eq!(
-            times, 1,
-            "mistake {name} is tried {times} times instead of once"
-        );
+    // More parts than there are tests too. Then some are empty.
+    for of in 1..=12 {
+        let parts: Vec<_> = (1..=of)
+            .map(|this| names_in(Part::OneOf { this, of }))
+            .collect();
+        for Planted { name, .. } in all {
+            let times = parts.iter().flatten().filter(|it| **it == name).count();
+            assert_eq!(
+                times, 1,
+                "mistake {name} is tried {times} times instead of once, in {of} parts"
+            );
+        }
+        // Every part runs a test with nothing planted before it plants a mistake for it. So one test is in one part.
+        for same in [&["a::A", "a::B", "a::E"][..], &["a::C", "a::G"]] {
+            let has = |part: &&Vec<_>| same.iter().any(|name| part.contains(name));
+            let parts = parts.iter().filter(has).count();
+            assert_eq!(parts, 1, "{same:?} have one test, and {parts} parts");
+        }
+        let empty = parts.iter().filter(|part| part.is_empty()).count();
+        assert_eq!(empty, of.saturating_sub(4), "{parts:?}");
     }
-    // Every part runs a test with nothing planted before it plants a mistake for it. So one test is in one part.
-    for same in [&["a::A", "a::B", "a::E"][..], &["a::C", "a::G"]] {
-        let has = |part: &&Vec<_>| same.iter().any(|name| part.contains(name));
-        let parts = parts.iter().filter(has).count();
-        assert_eq!(parts, 1, "{same:?} have one test, and {parts} parts");
+    // 40 and 1, 30 and 20.
+    let halves = [1, 2].map(|this| names_in(Part::OneOf { this, of: 2 }));
+    assert_eq!(
+        halves,
+        [
+            vec!["a::A", "a::B", "a::E", "a::F"],
+            vec!["a::C", "a::D", "a::G"]
+        ],
+        "the slow ones meet"
+    );
+    assert_eq!(names_in(Part::All).len(), all.len(), "a run without parts");
+    assert_eq!(names_in(Part::Elsewhere), [""; 0]);
+
+    // The runner says so of our own list.
+    assert_eq!(slow_no_more(&all, SLOW), [""; 0]);
+    let renamed = slow_no_more(&all[..5], SLOW);
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert!(renamed[0].contains("\"p four\""), "{renamed:?}");
+}
+
+/// The slowest first tests are what `SLOW` is made from. A mistake's time counts for its first test alone.
+#[test]
+fn the_slowest_tests_are_named() {
+    const fn of(test: &'static str) -> Witness {
+        Witness { test, says: SAYS }
     }
-    assert!(parts.iter().all(|part| !part.is_empty()), "{parts:?}");
-    assert_eq!(names_in(None).len(), all.len(), "a run without parts");
-    let names: Vec<_> = (1..=PARTS).map(|n| format!("{n}/{PARTS}")).collect();
-    for (nr, name) in names.iter().enumerate() {
-        assert_eq!(part(name), Some(nr));
-    }
-    let after = format!("{}/{PARTS}", PARTS + 1);
-    for none in ["", "1", "0/2", "core", &after] {
-        assert_eq!(part(none), None, "{none:?} is no part");
-    }
-    let checks = include_str!("../../../.github/workflows/checks.yml");
-    let (_, job) = checks
-        .split_once("\n  mistakes:\n")
-        .expect("the job `mistakes`");
-    let job = job.split("\n\n").next().expect("its lines");
-    for line in [
-        format!("        part: [{}]", names.join(", ")),
-        "      - run: scripts/mistakes.sh ${{ matrix.part }}".into(),
-        // One part has a step more. With another number of parts, none would have it.
-        format!("      - if: matrix.part == '{PARTS}/{PARTS}'"),
+    const ONE: &[Witness] = &[of("p one"), of("p two")];
+    const TWO: &[Witness] = &[of("p two")];
+    let all = [
+        planted("a::A", ONE),
+        planted("a::B", TWO),
+        planted("a::C", ONE),
+        planted("a::D", TWO),
+    ];
+    let took = |name, secs| Took {
+        name,
+        wall: Duration::from_secs(secs),
+        ..Took::default()
+    };
+    // `a::D` is for another CPU.
+    let took = [took("a::A", 2), took("a::B", 4), took("a::C", 3)];
+    assert_eq!(
+        by_first_test(&all, &took),
+        [
+            ("p one", Duration::from_secs(5)),
+            ("p two", Duration::from_secs(4))
+        ]
+    );
+}
+
+/// GitHub starts what the workflow lists. A part that isn't there is tried by nobody, and all the others are green.
+#[test]
+fn every_part_is_started() {
+    let ours = include_str!("../../../.github/workflows/checks.yml");
+    assert_eq!(parts_missing(ours), [""; 0]);
+    let good = "\
+jobs:
+  sync:
+    steps:
+      - run: true
+
+  mistakes:
+    strategy:
+      matrix:
+        part: [1/3, 2/3, 3/3]
+    steps:
+      - run: scripts/mistakes.sh ${{ matrix.part }}
+      - if: matrix.part == '3/3'
+        run: true
+
+  others:
+    strategy:
+      matrix:
+        part: [1/2, 2/2]
+";
+    assert_eq!(parts_missing(good), [""; 0]);
+    let without = good.replace("      - if: matrix.part == '3/3'\n        run: true\n", "");
+    assert_eq!(parts_missing(&without), [""; 0]);
+    for (part, instead) in [
+        ("part: [1/3, 2/3, 3/3]", "part: [1/3, 3/3]"),
+        ("part: [1/3, 2/3, 3/3]", "part: [1/2, 2/2]"),
+        ("        part: [1/3, 2/3, 3/3]\n", ""),
+        ("== '3/3'", "== '4/3'"),
+        ("== '3/3'", "== '2/2'"),
+        ("== '3/3'", "== 'core'"),
+        ("== '3/3'", "== matrix.last"),
+        ("mistakes.sh ${{ matrix.part }}", "mistakes.sh 1/3"),
+        ("  mistakes:", "  slips:"),
     ] {
-        assert!(job.lines().any(|it| it == line), "it has no `{line}`");
+        let bad = good.replace(part, instead);
+        assert_ne!(bad, good, "{part:?} isn't there");
+        assert_ne!(
+            parts_missing(&bad),
+            [""; 0],
+            "{instead:?} instead of {part:?}"
+        );
     }
 }

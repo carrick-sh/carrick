@@ -179,6 +179,11 @@ carrick_wire::mistakes! {
     ALongTestRunsTwice => ["carrick-ladder every_long_test_runs_once" says "runs with its file too"];
     /// No part of a run in parts tries a mistake, and each part is green.
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
+    /// The slowest tests come in one part, and everybody waits for that one.
+    TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// CI starts fewer parts than there are, and nobody tries what the others have.
+    APartNeedntStart => ["carrick-ladder part::tests::a_job_has_all_its_parts"
+        says "one part is missing"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.

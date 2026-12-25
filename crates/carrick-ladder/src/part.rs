@@ -67,11 +67,22 @@ impl Part {
     }
 }
 
+/// Into how many parts a job of a workflow goes, by the line of its matrix that says so. `None` if one of them is missing.
+pub fn parts_of(job: &[&str]) -> Option<usize> {
+    let line = |line: &&str| Some(line.strip_prefix("part: [")?.strip_suffix(']')?.to_owned());
+    let line = job.iter().find_map(line)?;
+    let names: Vec<_> = line.split(", ").collect();
+    let of = names.len();
+    let whole = (1..=of).map(|this| Some(Part::OneOf { this, of }));
+    let has = names.iter().copied().map(Part::named);
+    (has.eq(whole) || wrong!(APartNeedntStart)).then_some(of)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crash;
-    use std::{collections::BTreeSet, fs};
+    use std::fs;
 
     #[test]
     fn the_parts_are_all_cases() {
@@ -105,6 +116,31 @@ mod tests {
         assert_eq!(gone(&list(&[first, "early::renamed"])), [second], "renamed");
         let longer = format!("{first}_too");
         assert_eq!(gone(&list(&[&longer, second])), [first], "a longer name");
+    }
+
+    #[test]
+    fn a_job_has_all_its_parts() {
+        let parts = |line: &str| parts_of(&["matrix:", line, "steps:"]);
+        assert_eq!(parts("part: [1/1]"), Some(1));
+        assert_eq!(parts("part: [1/3, 2/3, 3/3]"), Some(3));
+        let ten: Vec<_> = (1..=10).map(|this| format!("{this}/10")).collect();
+        assert_eq!(parts(&format!("part: [{}]", ten.join(", "))), Some(10));
+        assert_eq!(parts("part: [1/3, 3/3]"), None, "one part is missing");
+        for wrong in [
+            "part: [1/2]",
+            "part: [1/3, 2/3]",
+            "part: [1/2, 1/2]",
+            "part: [1/2, 2/3]",
+            "part: [2/2, 1/2]",
+            "part: [1/1, elsewhere]",
+            "part: [elsewhere]",
+            "part: []",
+            "part: 1/1",
+            "parts: [1/1]",
+        ] {
+            assert_eq!(parts(wrong), None, "{wrong}");
+        }
+        assert_eq!(parts_of(&[]), None);
     }
 
     /// The jobs of a workflow, each with its lines.
@@ -172,22 +208,7 @@ mod tests {
                 lacks.push(format!("`records` has `{line}`"))
             }
         }
-        let parts = its
-            .iter()
-            .find_map(|line| line.strip_prefix("part: [")?.strip_suffix(']'));
-        let parts: BTreeSet<_> = parts
-            .unwrap_or("")
-            .split(", ")
-            .map(Part::named)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|part| match part {
-                Some(Part::OneOf { this, of }) => (this, of),
-                _ => (0, 0),
-            })
-            .collect();
-        let of = parts.len();
-        if !parts.iter().copied().eq((1..=of).map(|this| (this, of))) {
+        if parts_of(its).is_none() {
             lacks.push("`records` doesn't have all parts".to_owned())
         }
         lacks

@@ -7,11 +7,14 @@
 # `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
 # `mistakes.sh aarch64-linux` tries those of the soft arm64 CPU, which runs only there, and no others.
 # `mistakes.sh list` tries none, and prints a line for each test that has to notice one.
-# `mistakes.sh 1/2` and `mistakes.sh 2/2` share a whole run between two machines, as CI does.
+# `mistakes.sh 1/8`, `2/8` and so on share a whole run between machines, as CI does. Any number of parts will do.
 # `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"
+# Nobody looks into these builds with a debugger. Without what it needs, they take three quarters of the time and a quarter
+# of the space (#4994).
+export CARGO_PROFILE_DEV_DEBUG=0
 planted="--cfg carrick_planted"
 # `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
 arm="$planted -C target-feature=+lse"
