@@ -9,7 +9,7 @@ use crate::{
     arguments,
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
-    paths,
+    paths, signal,
     write::{behind, split},
 };
 use carrick_files::{Attr, Node, ReadEnd};
@@ -118,8 +118,8 @@ fn so_far(done: usize, end: Result<(), Early>) -> Result<ByteCount, Early> {
 }
 /// How many bytes went to the program, and why there weren't more.
 ///
-/// Nothing is held meanwhile, so it can breathe. A handler for a signal doesn't end it: signal(7) has files among what is
-/// never interrupted.
+/// Nothing is held meanwhile, so it can breathe. A signal ends it only if it ends the process. A handler doesn't: signal(7) has
+/// files among what is never interrupted.
 ///
 /// Bare: a count of bytes.
 fn copy<S: Sys>(
@@ -131,14 +131,20 @@ fn copy<S: Sys>(
 ) -> (usize, Result<(), Early>) {
     let mut done = 0;
     while done < stretch.len {
-        if done > 0 && !wrong!(ALongReadNeverBreathes) && cx.breathe().is_err() {
-            return (done, Err(Early::Dying));
+        if done > 0 && !wrong!(ALongReadNeverBreathes) {
+            let goes_on = if wrong!(ALongReadIsDeafToSignals) {
+                cx.breathe().map_err(Early::from)
+            } else {
+                signal::breathe(cx, me)
+            };
+            if goes_on.is_err() {
+                return (done, goes_on);
+            }
         }
         let some = stretch.len.saturating_sub(done).min(IN_ONE_STRETCH);
         let from = stretch.after(done).get();
         let mut to = Transfer::of_pieces(&cx.space, behind(buffers.clone(), done), some);
-        let (at, who) = (&mut cx.at, &cx.me);
-        let end = file.read(at, who, from, &mut to, Until::default());
+        let end = file.read(&mut cx.at, &cx.me, from, &mut to, Until::default());
         let copied = some.saturating_sub(to.left());
         if done == 0 || copied == some || !wrong!(ALaterHoleTakesItsStretch) {
             done = done.saturating_add(copied)

@@ -11,10 +11,10 @@ use crate::{
     exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
-    write,
+    signal,
 };
 use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
-use carrick_kernel::{Cx, StreamEnd};
+use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
@@ -213,7 +213,7 @@ pub(crate) fn early<S: Sys>(
     other_kind: Errno,
 ) -> Early {
     match why {
-        FileEnd::Ended(why) => write::early(cx, me, StreamEnd::Ended(why)),
+        FileEnd::Ended(why) => signal::ended(cx, me, why),
         FileEnd::NoMemory => Errno::ENOMEM.into(),
         FileEnd::Damaged => Errno::EIO.into(),
         FileEnd::OtherKind => other_kind.into(),

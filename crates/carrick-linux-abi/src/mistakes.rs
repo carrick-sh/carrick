@@ -145,4 +145,7 @@ carrick_wire::mistakes! {
     ALineIsReadToItsEnd => ["carrick-linux-abi a_first_line_is_read_as_on_linux" says "xxxxxxxx"];
     /// A file names two interpreters, and the second one runs it.
     TheLastInterpreterCounts => ["carrick-linux-abi an_interpreter_is_named_as_on_linux" says "two the other way round: we say Ok"];
+    /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
+    /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
+    TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
 }

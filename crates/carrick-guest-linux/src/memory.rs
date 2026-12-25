@@ -99,7 +99,7 @@ impl Promise {
     }
 }
 impl Kept {
-    /// Nobody may write there from now on. If nobody ever has, Linux forgets that it was promised *(record)*.
+    /// Nobody may write there from now on. If nobody has ever touched it, Linux forgets that it was promised *(record)*.
     fn closes(self, part: &Part) -> Promise {
         let stays = self.over_a_file && !wrong!(AFilesPromiseGoes);
         match self.promise {

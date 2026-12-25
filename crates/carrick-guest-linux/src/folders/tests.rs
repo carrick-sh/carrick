@@ -10,11 +10,13 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{self, File, LinuxLaunch, ROOM, Slow, launch_linux_in, linux_files, stop},
+    hosted::{
+        self, File, LinuxLaunch, ROOM, Slow, launch_linux_in, linux_files, only_one_is_at, stop,
+    },
 };
 use carrick_linux::{About, Contents, Device, Packer, Special, TreePath};
 use carrick_linux_abi::{EntryHead, Errno, Features, Gid, Inode, Mode, StatX86, Uid, x86_64::*};
-use carrick_wire::{Cursor, News, WallTime};
+use carrick_wire::{Cursor, News, WallTime, bytes_of};
 use core::{iter, mem};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -365,55 +367,92 @@ fn a_long_list_is_one_answer() {
     })
 }
 
-/// A child seeks back to the beginning while its parent has 256 names and copies the next ones. So the parent's list ends there,
-/// and no answer has a name twice. The next list begins where the child went.
+/// A child seeks back to the beginning while its parent has 256 names and copies the next ones.
 #[test]
 fn a_seek_in_the_middle_ends_a_list() {
     alone("folders::tests::a_seek_in_the_middle_ends_a_list", || {
-        const ROOM: u32 = 15 * PAGE as u32;
-        let mut host = boot_on(2);
-        let image = tree((0..600).map(|n| format!("{n}")));
-        let mut texts = Texts::default();
-        let (path, gate) = (texts.at("/all"), DATA + 1024);
-        let to = DATA + PAGE as u32;
-        let list = call(SYS_GETDENTS64, [FOLDER, to, ROOM]);
-        let mut steps = vec![call(SYS_OPEN, [path, 0])];
-        steps.extend(forks(
-            &[Step::Load(gate.into()), call(SYS_LSEEK, [FOLDER, 0, SET])],
-            &[
-                list,
-                call(SYS_WRITE, [1, to, ROOM]),
-                call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
-                call(SYS_GETDENTS64, [FOLDER, to, 24]),
-                call(SYS_WRITE, [1, to, 24]),
-            ],
-        ));
-        let program = file_with(&steps, &texts.0, 17 * PAGE);
-        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
-        // 256 names take 6 KiB.
-        let second = to + 2 * PAGE as u32;
-        host.hold(gate.into());
-        host.hold(second.into());
-        let mut slow = Slow::new(hosted::ROOM);
-        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
-        slow.serve(&mut host, |_, _| ());
-        both_are_at(&host, [gate, second]);
-        host.let_go(gate.into());
-        slow.serve(&mut host, |_, _| ());
-        host.let_go(second.into());
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
-        let answers = mem::take(&mut *ANSWERS.lock().expect("nobody has failed"));
-        let first = answers.iter().max_by_key(|n| **n % i64::from(ROOM));
-        let first = usize::try_from(*first.expect("a list")).expect("no error");
-        let (list, next) = slow.closed[0].split_at(ROOM as usize);
-        let list = entries(&list[..first]);
-        let once: BTreeSet<_> = names(&list).into_iter().collect();
-        assert_eq!(once.len(), list.len(), "a name twice in one answer");
-        assert_eq!(list.len(), 256, "what it had before the seek");
-        assert_eq!(names(&entries(next)), ["."]);
-        stop(host)
+        a_child_seeks_back(When::InTheCopy)
     })
+}
+/// The same while the parent copies nothing. There is one CPU, and the child waits for a byte from its parent, which lists right
+/// after that. No time passes, and the host has nothing to say. So the child's turn comes when the parent gives way, and not before.
+#[test]
+fn a_seek_in_the_pause_ends_a_list() {
+    alone("folders::tests::a_seek_in_the_pause_ends_a_list", || {
+        a_child_seeks_back(When::InThePause)
+    })
+}
+enum When {
+    InTheCopy,
+    InThePause,
+}
+/// The parent's list ends there, and no answer has a name twice. The next list begins where the child went.
+fn a_child_seeks_back(when: When) {
+    const ROOM: u32 = 15 * PAGE as u32;
+    let mut host = boot_on(match when {
+        When::InTheCopy => 2,
+        When::InThePause => 1,
+    });
+    let image = tree((0..600).map(|n| format!("{n}")));
+    let mut texts = Texts::default();
+    let (path, gate) = (texts.at("/all"), DATA + 1024);
+    let to = DATA + PAGE as u32;
+    // The pipe's ends are the next descriptors.
+    let (reading, writing, ends, byte) = (FOLDER + 1, FOLDER + 2, gate + 8, gate + 16);
+    let stop_here = Step::Load(gate.into());
+    let (childs, parents) = match when {
+        When::InTheCopy => (vec![stop_here], vec![]),
+        When::InThePause => (
+            vec![call(SYS_READ, [reading, byte, 1])],
+            vec![stop_here, call(SYS_WRITE, [writing, byte, 1])],
+        ),
+    };
+    let child = [childs, vec![call(SYS_LSEEK, [FOLDER, 0, SET])]].concat();
+    let lists = [
+        call(SYS_GETDENTS64, [FOLDER, to, ROOM]),
+        call(SYS_WRITE, [1, to, ROOM]),
+        call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+        call(SYS_GETDENTS64, [FOLDER, to, 24]),
+        call(SYS_WRITE, [1, to, 24]),
+    ];
+    let opens = [call(SYS_OPEN, [path, 0]), call(SYS_PIPE, [ends])];
+    let both = forks(&child, &[&parents[..], &lists].concat());
+    let steps = [&opens[..], &both].concat();
+    let program = file_with(&steps, &texts.0, 17 * PAGE);
+    let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+    // 256 names take 6 KiB.
+    let second = to + 2 * PAGE as u32;
+    host.hold(gate.into());
+    host.hold(second.into());
+    let mut slow = Slow::new(hosted::ROOM);
+    launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
+    slow.serve(&mut host, |_, _| ());
+    match when {
+        When::InTheCopy => {
+            both_are_at(&host, [gate, second]);
+            host.let_go(gate.into());
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(second.into())
+        }
+        When::InThePause => {
+            only_one_is_at(&host, gate.into());
+            host.stop_the_clock();
+            host.let_go(second.into());
+            host.let_go(gate.into())
+        }
+    }
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+    let answers = mem::take(&mut *ANSWERS.lock().expect("nobody has failed"));
+    let first = answers.iter().max_by_key(|n| **n % i64::from(ROOM));
+    let first = usize::try_from(*first.expect("a list")).expect("no error");
+    let (list, next) = slow.closed[0].split_at(ROOM as usize);
+    let list = entries(&list[..first]);
+    let once: BTreeSet<_> = names(&list).into_iter().collect();
+    assert_eq!(once.len(), list.len(), "a name twice in one answer");
+    assert_eq!(list.len(), 256, "what it had before the seek");
+    assert_eq!(names(&entries(next)), ["."]);
+    stop(host)
 }
 
 /// There is one CPU, so nobody hears of the kill unless the list gives way.
@@ -429,6 +468,51 @@ fn a_long_list_is_killed() {
         let soon = to + (16 << 10);
         let news = killed_at(&mut host, image, 1, &program, &[to], soon, "a list");
         assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
+        stop(host)
+    })
+}
+
+/// The child lists the folder, and its parent sends it SIGQUIT. Their container goes on, so only the signal ends the list. As in
+/// `a_signal_ends_a_long_read`, SIGKILL wouldn't do here.
+#[test]
+fn a_signal_ends_a_long_list() {
+    const NAMES: usize = 3000;
+    const ROOM_FOR_ALL: u32 = 32 * NAMES as u32;
+    const CHILD: u32 = 2;
+    const SIGQUIT: u32 = 3;
+    alone("folders::tests::a_signal_ends_a_long_list", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/all");
+        let (parent, status) = (DATA + 1024, DATA + 2048);
+        let to = DATA + PAGE as u32;
+        let kills = [
+            Step::Load(parent.into()),
+            call(SYS_KILL, [CHILD, SIGQUIT]),
+            call(SYS_WAIT4, [CHILD, status, 0, 0]),
+            call(SYS_WRITE, [1, status, 4]),
+        ];
+        let both = forks(&[call(SYS_GETDENTS64, [FOLDER, to, ROOM_FOR_ALL])], &kills);
+        let steps = [&[call(SYS_OPEN, [path, 0])], &both[..]].concat();
+        let program = file_with(&steps, &texts.0, PAGE + ROOM_FOR_ALL as usize);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let image = tree((0..NAMES).map(|n| format!("{n}")));
+        // 256 names fit into 8 KiB.
+        let soon = to + (16 << 10);
+        for place in [parent, to, soon] {
+            host.hold(place.into())
+        }
+        let mut slow = Slow::new(ROOM);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [parent, to]);
+        host.let_go(parent.into());
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held(), [], "it goes on and on");
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        assert_eq!(slow.closed[0], bytes_of(&SIGQUIT), "its status");
         stop(host)
     })
 }

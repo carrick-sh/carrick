@@ -25,6 +25,8 @@ carrick_wire::mistakes! {
     /// Memory ends in the middle of a long list, and nobody hears that the rest of it has no place.
     ALongListIsCutShort => ["carrick-guest-linux long_list::tests::no_memory_for_a_long_list"
         says "a list, Only("];
+    /// A program gives advice about less than nothing, and doesn't hear that this is a mistake.
+    AnyLengthWillDo => ["carrick-guest-linux files::tests::advice_is_taken_or_refused" says "less than nothing"];
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];

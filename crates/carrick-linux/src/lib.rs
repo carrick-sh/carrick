@@ -42,7 +42,8 @@ use std::{error::Error, fmt};
 ///
 /// Building it needs Rust's target `x86_64-unknown-none` or `aarch64-unknown-none-softfloat`. If that isn't there, the
 /// build says which command installs it. It needs nothing from the internet, and no flag, profile or Cargo config file of
-/// yours changes the kernel. Only on a nightly Rust, `[unstable]` in such a file still counts.
+/// yours changes the kernel. Only on a nightly Rust, `[unstable]` in such a file still counts. And with `RUSTC_BOOTSTRAP` under
+/// `[env]` there, the kernel's symbols get other names, but its instructions stay the same.
 #[cfg(not(miri))]
 pub fn linux() -> System {
     let file: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-kernel-linux"));

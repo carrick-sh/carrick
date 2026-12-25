@@ -3,7 +3,7 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, PAGE, Texts, boot_on, call, no, program, runs_in},
+    calls::{DATA, PAGE, Texts, advise, boot_on, call, no, program, runs_in},
     read::tests::numbers,
 };
 use carrick_ladder::{alone::alone, fake_cpu::Step, hosted::stop};
@@ -146,8 +146,7 @@ fn advice_is_taken_or_refused() {
         const NO_ADVICE: u32 = 6;
         const NEGATIVE: u32 = 1 << 31;
         let [bad, no_places, invalid] = [Errno::EBADF, Errno::ESPIPE, Errno::EINVAL].map(no);
-        // Each argument of these calls has 32 bits, so no length can be less than 0 here.
-        let ask = |fd, advice| call(SYS_FADVISE64, [fd, 0, 0, advice]);
+        let ask = |fd, advice| advise(fd, 0, advice);
         asks(&[
             ("a file", ask(FILE, DONT_NEED), 0),
             ("a folder", ask(FOLDER, DONT_NEED), 0),
@@ -155,7 +154,12 @@ fn advice_is_taken_or_refused() {
             ("no advice", ask(FILE, NO_ADVICE), invalid),
             ("for the null device", ask(NULL, NO_ADVICE), invalid),
             ("nor that", ask(FILE, NEGATIVE), invalid),
+            ("less than nothing", advise(FILE, -1, DONT_NEED), invalid),
+            ("of a folder", advise(FOLDER, i64::MIN, DONT_NEED), invalid),
+            ("of the null device", advise(NULL, -1, DONT_NEED), invalid),
+            ("all there can be", advise(FILE, i64::MAX, DONT_NEED), 0),
             ("a pipe", ask(READING, NO_ADVICE), no_places),
+            ("less of a pipe", advise(READING, -1, DONT_NEED), no_places),
             ("an output", ask(OUTPUT, DONT_NEED), no_places),
             ("only a place", ask(PLACE, NO_ADVICE), bad),
             ("not open", ask(NOT_OPEN, NO_ADVICE), bad),

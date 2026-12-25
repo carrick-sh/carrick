@@ -75,7 +75,8 @@ where
         args.flags.read(),
     )
 }
-/// Linux's order: the flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads.
+/// The flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads. That is Linux
+/// 6.12's order. 7.0 looks for the number before the text, and carrick does as 6.12 for now.
 fn open_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -87,11 +88,17 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
+    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
+    let open = &me.process.files.open;
+    if wrong!(ANumberComesFirst) {
+        let none = open.open_new(cx, |cx| &mut cx.at, numbers, |_, [_]| Err(Errno::ENOENT));
+        if none == Err(Errno::EMFILE) {
+            return Err(Errno::EMFILE.into());
+        }
+    }
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
-    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
     let mut number = None;
-    let open = &me.process.files.open;
     open.open_new(
         cx,
         |cx| &mut cx.at,

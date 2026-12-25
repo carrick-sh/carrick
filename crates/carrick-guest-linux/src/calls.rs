@@ -40,7 +40,7 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// | | |
 /// |---|---|
 /// | `statx` | the fifth argument. In all other calls it's how long a set of signals is, which only `ppoll` looks at |
-/// | `lseek` | [`WHOLE`] if the second number is one argument |
+/// | `fadvise64` | [`WHOLE`] if the second number is one argument |
 /// | the others | what the first two arguments have above their lower half: see [`far`] |
 ///
 /// Only `mmap` has six: see [`maps`].
@@ -61,7 +61,7 @@ impl LinuxRegs for FakeRegs {
         let above = |shift: u32| (n >> shift & 0x7fff) << 32;
         let mut args = match low_half(n) {
             SYS_STATX => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
-            SYS_LSEEK if n >> 32 == WHOLE => [half(one), two, one >> 32, 0, 0, 0],
+            SYS_FADVISE64 if n >> 32 == WHOLE => [half(one), 0, two, one >> 32, 0, 0],
             _ => {
                 let (first, second) = (above(32) | half(one), above(47) | one >> 32);
                 [first, second, half(two), two >> 32, 8, 0]
@@ -98,9 +98,11 @@ impl LinuxRegs for FakeRegs {
     }
 }
 const WHOLE: u64 = 1;
-/// lseek(2) from the start, also to where 32 bits don't lead.
-pub(crate) fn seek_far(fd: u32, to: u64) -> Step {
-    Step::Call([u64::from(SYS_LSEEK) | WHOLE << 32, fd.into(), to])
+/// posix_fadvise(2) from the start on, also about a length that has no 32 bits, or is less than 0.
+pub(crate) fn advise(fd: u32, len: i64, advice: u32) -> Step {
+    let fd_and_advice = u64::from(fd) | u64::from(advice) << 32;
+    let n = u64::from(SYS_FADVISE64) | WHOLE << 32;
+    Step::Call([n, fd_and_advice, len.cast_unsigned()])
 }
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
@@ -603,6 +605,35 @@ fn an_unwritten_case_is_counted() {
         assert_eq!(answers, want, "what isn't written");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, unwritten.len() as u64);
+        stop(host)
+    })
+}
+
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
+/// those that nobody knows with them.
+#[test]
+fn another_operation_of_prctl_is_counted() {
+    alone("calls::another_operation_of_prctl_is_counted", || {
+        let mut host = boot();
+        const PDEATHSIG: u32 = 1;
+        const NAME: u32 = 15;
+        const NO_NEW_PRIVS: u32 = 38;
+        const SECCOMP: u32 = 21;
+        let others = [PDEATHSIG, NAME, NO_NEW_PRIVS, SECCOMP, 0, 1000, u32::MAX];
+        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        let written = [
+            (call(SYS_PRCTL, [3]), 1),
+            (call(SYS_PRCTL, [4, 0]), 0),
+            (call(SYS_PRCTL, [3]), 0),
+            (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
+        ];
+        let steps = [&others[..], &written.map(|(step, _)| step)].concat();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let mut want = vec![no(Errno::EINVAL); others.len()];
+        want.extend(written.map(|(_, answer)| answer));
+        assert_eq!(answers, want, "what `prctl` says");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, others.len() as u64, "gaps in carrick");
         stop(host)
     })
 }

@@ -4,7 +4,7 @@
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
-use carrick_files::{FileEnd, Kind, Mark, Name, Node, ReadEnd};
+use carrick_files::{FileEnd, Kind, Name, Node, ReadEnd};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{
@@ -548,7 +548,7 @@ impl<S: Sys> ToyThread<S> {
 /// The toy has no paths. What it opens has a flat name, in the image's root folder.
 fn first_file<S: Sys>(cx: &mut Cx<'_, S>, image: ImageBytes) -> Result<Option<Node<S>>, FileEnd> {
     let root = Node::root_of(image).map_err(|_| FileEnd::Damaged)?;
-    let (at, me, from) = (&mut cx.at, &cx.me, Mark::default());
+    let (at, me, from) = (&mut cx.at, &cx.me, carrick_files::Mark::default());
     let end = root.list(at, me, from, Until::default(), |at, one| match one.kind {
         Kind::File => ControlFlow::Break(Bytes::<S>::new(at, one.name.bytes())),
         Kind::Folder | Kind::Link | Kind::Special => ControlFlow::Continue(()),

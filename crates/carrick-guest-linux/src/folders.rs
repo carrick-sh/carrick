@@ -10,6 +10,7 @@ use crate::{
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     paths::early,
+    signal,
 };
 use carrick_files::{FileEnd, Listed, Mark, Node};
 use carrick_kernel::Cx;
@@ -19,7 +20,7 @@ use carrick_sync::{At, Current, Locked, ObjectL, Top, Until};
 use carrick_wire::{sent, wrong};
 use core::ops::ControlFlow::{self, Break, Continue};
 
-/// So many names go to the program before others get a turn, and a kill is heard.
+/// So many names go to the program before others get a turn, and a kill or another signal that ends the process is heard.
 const IN_ONE_STRETCH: usize = 256;
 
 arguments! {
@@ -61,8 +62,13 @@ pub(crate) fn getdents64<S: Sys>(
         let why = match end {
             End::GoesOn if wrong!(AListNeverBreathes) => continue,
             End::GoesOn => {
-                if cx.breathe().is_err() {
-                    return Err(Early::Dying);
+                if wrong!(ALongListIsDeafToSignals) {
+                    cx.breathe()?
+                } else {
+                    signal::breathe(cx, me)?
+                }
+                if wrong!(ASeekInThePauseIsMissed) {
+                    last = Some(next.with(&mut cx.at, |next, _| next.0))
                 }
                 continue;
             }
