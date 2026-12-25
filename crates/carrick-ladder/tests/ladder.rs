@@ -551,6 +551,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Gettimeofday
         | Call::Time
         | Call::SchedGetaffinity
+        | Call::Sysinfo
         | Call::Prctl => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
@@ -617,11 +618,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // is a place to write to. It passes three.
         Call::Umask | Call::Futex | Call::SetRobustList | Call::Prlimit64 => false,
         // Nobody has written these.
-        Call::Rseq
-        | Call::Mremap
-        | Call::Madvise
-        | Call::Sysinfo
-        | Call::Unknown(_) => false,
+        Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before

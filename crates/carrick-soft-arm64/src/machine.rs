@@ -14,9 +14,9 @@ use crate::state::{
 use crate::translate::GuestInstruction;
 use crate::{Hint, Immediate16, Instruction, OperandRegister, SystemDirection, SystemRegister};
 use carrick_machine::{
-    Backend, BackendFault, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HaltCode,
-    HostFacts, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, RegisterFile, Sealed, Seat,
-    Seated, Stop, Ticks, VmConfig, WallTime, most_ram, wall_at_zero,
+    Backend, BackendFault, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam,
+    HaltCode, HostFacts, HostTicks, ImageFile, Images, Kick, Machine, MapError, RAM_BASE,
+    RegisterFile, Sealed, Seat, Seated, Stop, Ticks, VmConfig, WallTime, most_ram,
 };
 use carrick_soft::{LeafAccess, budget::TranslationBudget};
 use carrick_wire::{REACH, arm64, wrong};
@@ -26,7 +26,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// A machine whose CPUs are threads of this process, and nothing else.
 pub struct Soft {
@@ -36,6 +36,8 @@ pub struct Soft {
     /// Every ring, halt and kick, on all CPUs.
     exits: AtomicU64,
     clock: NonZeroU64,
+    /// The one that every CPU of the guest reads.
+    counter: Counter,
 }
 
 /// 40 bits, as `ID_AA64MMFR0_EL1` tells the guest.
@@ -60,12 +62,13 @@ impl Backend for Soft {
         let clock = clock.ok_or(CreateError::Lacks("a clock whose speed it knows"))?;
         let images = Images::after(cfg.ram, PHYSICAL_REACH)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
+        let counter = Counter::begin(host_ticks);
         let facts = HostFacts {
             counter_hz: clock,
             wall: if wrong!(TheWallClockIsLeftOut) {
                 WallTime(0)
             } else {
-                wall_at_zero(clock, || Ticks(ticks()), SystemTime::now)
+                counter.wall_at_zero(clock)
             },
             max_ram: most_ram(PHYSICAL_REACH),
             images_base: images.base(),
@@ -87,6 +90,7 @@ impl Backend for Soft {
             kicks: (0..cpus).map(|_| Kick::new()).collect(),
             exits: AtomicU64::new(0),
             clock,
+            counter,
         };
         Ok((soft, facts))
     }
@@ -156,7 +160,7 @@ impl SoftCpu {
             let what = format!("cpu seat {} exceeds machine size {size}", id.0);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         };
-        let state = start(id, entry, vm.clock)?;
+        let state = start(id, entry, vm.clock, vm.counter.began())?;
         let cpu = Cpu::new(vm.shared.clone(), id, state);
         let cpu =
             cpu.map_err(|why| io::Error::other(format!("no memory for its code: {why:?}")))?;
@@ -351,13 +355,22 @@ fn broken(why: String) -> Stop {
 }
 
 /// What the kernel file asks for, then the arguments.
-fn start(id: CpuId, entry: &EntryState, clock: NonZeroU64) -> io::Result<CpuState> {
+fn start(
+    id: CpuId,
+    entry: &EntryState,
+    clock: NonZeroU64,
+    began: HostTicks,
+) -> io::Result<CpuState> {
     let flags = Pstate::restore(SavedPstate(arm64::START_FLAGS));
     let mut state = CpuState::default();
     state.pc = ProgramCounter(entry.pc);
     state.pstate = flags.ok_or_else(|| io::Error::other("no CPU starts like this"))?;
-    // The guest's counter is the host's, so all CPUs agree and so does this process.
-    state.counter = CounterSource::host();
+    // All CPUs get the same beginning, so they agree.
+    state.counter = if wrong!(OnlyTheFirstSoftCpuBegins) && id != CpuId(0) {
+        CounterSource::host(HostTicks(0))
+    } else {
+        CounterSource::host(began)
+    };
     state.named.cntfrq = SystemValue(clock.get());
     state.named.mpidr = SystemValue(affinity(id));
     for wanted in &entry.registers {
@@ -413,11 +426,11 @@ const SPECIAL: [Special; 14] = [
 ];
 
 /// The host's counter, which every CPU of the host shares.
-pub(crate) fn ticks() -> u64 {
-    let now: u64;
+pub(crate) fn host_ticks() -> HostTicks {
+    let now;
     // SAFETY: Linux lets every program read it. The barrier keeps the read from moving before earlier work.
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) now, options(nostack)) };
-    now
+    HostTicks(now)
 }
 fn clock_hz() -> u64 {
     let hz: u64;

@@ -5,6 +5,7 @@
 //! interrupts or kicks. Everything else is bytes in RAM.
 #![deny(clippy::todo)]
 
+mod counter;
 mod kick;
 mod loader;
 #[cfg(carrick_planted)]
@@ -14,6 +15,7 @@ mod roster;
 #[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod wreck;
 
+pub use counter::{Counter, HostTicks};
 pub use kick::{AlreadyListening, Kick};
 pub use loader::*;
 pub use ram::*;
@@ -103,7 +105,7 @@ pub trait Bell: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct HostFacts {
     pub counter_hz: NonZeroU64,
-    /// [`wall_at_zero`], from the counter that the guest reads.
+    /// [`Counter::wall_at_zero`].
     pub wall: WallTime,
     /// As much as the guest's physical addresses can reach.
     pub max_ram: u64,
@@ -153,12 +155,15 @@ pub fn wall_at_zero(
     if wrong!(TheCounterBeganNow) {
         runs = Duration::ZERO
     }
+    wall_time(best.wall).saturating_sub(runs)
+}
+/// What this host's wall clock says, as a guest has it.
+pub fn wall_time(now: SystemTime) -> WallTime {
     let in_1970 = WallTime(0);
-    let now = match best.wall.duration_since(SystemTime::UNIX_EPOCH) {
+    match now.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(after) => in_1970.saturating_add(after),
         Err(before) => in_1970.saturating_sub(before.duration()),
-    };
-    now.saturating_sub(runs)
+    }
 }
 /// At both clocks, one between two looks at the other.
 struct Look {

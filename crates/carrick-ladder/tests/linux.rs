@@ -1779,6 +1779,87 @@ fn the_wall_clock_is_the_hosts() {
     })
 }
 
+/// `CLOCK_MONOTONIC` is 0 when the machine starts, however long the host has been running. So it is for a second machine.
+#[test]
+fn a_machines_clock_begins_with_it() {
+    carrick::alone(|| {
+        for _ in 0..2 {
+            let before = Instant::now();
+            let machine = carrick::machine();
+            let look = Look::new(|case| {
+                let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+                got.stdout.bytes
+            });
+            carrick::stop(machine);
+            let (says, most) = (look.since_zero, look.after.1 - before);
+            // The host's two clocks may differ by a little.
+            assert!(
+                (Duration::from_nanos(1)..=most.mul_f64(1.01)).contains(&says),
+                "it began earlier: it says {says:?}, and the machine is {most:?} old at most"
+            );
+        }
+    })
+}
+
+/// sysinfo(2) says how long the machine is up in whole seconds. That is `CLOCK_BOOTTIME`, and the second that has begun counts.
+fn is_up_as_long_as_its_clock_says(who: &str, run: impl Fn(&Case) -> Vec<u8>) {
+    const BOOTTIME: u64 = 7;
+    const TIME: u64 = 16;
+    const INFO: u64 = 112;
+    let place = |at| *TAKES + at;
+    let time = |at| Call {
+        n: host::SYS_CLOCK_GETTIME.into(),
+        fd: BOOTTIME,
+        at: place(at),
+        len: 0,
+    };
+    let info = Call {
+        n: host::SYS_SYSINFO.into(),
+        fd: place(TIME),
+        at: 0,
+        len: 0,
+    };
+    let len = 2 * TIME + INFO;
+    let said = run(&Case {
+        out: Out::Any(len as usize),
+        ..Case::into_nothing(&[
+            (time(0), 0),
+            (info, 0),
+            (time(TIME + INFO), 0),
+            (write(1, place(0), len), len as i64),
+        ])
+    });
+    let words: Option<[u64; 18]> = Cursor::new(&said).take();
+    let [secs, nanos, up, .., later_secs, later_nanos] = words.expect("all of it");
+    let begun = |secs, nanos| secs + u64::from(nanos > 0);
+    let (before, after) = (begun(secs, nanos), begun(later_secs, later_nanos));
+    assert!(
+        (before..=after).contains(&up),
+        "{who} is up for {up} s, and its clock said {before} to {after}"
+    );
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn linuxs_uptime_is_a_clock_too() {
+    is_up_as_long_as_its_clock_says("Linux", |case| {
+        let got = natively::command(case).output().expect("Linux runs it");
+        assert_eq!(String::from_utf8_lossy(&got.stderr), case.err);
+        got.stdout
+    })
+}
+#[test]
+fn a_machines_uptime_is_a_clock_too() {
+    carrick::alone(|| {
+        let machine = carrick::machine();
+        is_up_as_long_as_its_clock_says("carrick", |case| {
+            let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+            assert_eq!(String::from_utf8_lossy(&got.stderr.bytes), case.err);
+            got.stdout.bytes
+        });
+        carrick::stop(machine);
+    })
+}
+
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
 fn unknown() -> Case {
     let numbered = |n| Call { n, ..good(5, 5) };

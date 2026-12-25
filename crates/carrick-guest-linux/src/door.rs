@@ -150,12 +150,11 @@ where
         | Call::Getegid
         | Call::Setuid
         | Call::Setgid
-        | Call::SchedGetaffinity => who_and_where(cx, me, call, passed),
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => who_and_where(cx, me, call, passed),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which.
-        Call::Sysinfo => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
@@ -286,6 +285,7 @@ fn who_and_where<S: Sys>(
         Call::Setuid => passed.to(users::setuid),
         Call::Setgid => passed.to(users::setgid),
         Call::SchedGetaffinity => passed.to(|args| machine::sched_getaffinity(cx, me, args)),
+        Call::Sysinfo => passed.to(|args| machine::sysinfo(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

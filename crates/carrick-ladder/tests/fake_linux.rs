@@ -1,5 +1,5 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
-use carrick_arch::{Arch, Ticks, UserVa};
+use carrick_arch::{Arch, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
@@ -25,7 +25,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{
-    Count, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
+    Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
 };
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
@@ -34,7 +34,10 @@ use std::{
     hint::spin_loop,
     mem,
     ops::Range,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
@@ -192,6 +195,7 @@ const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
 const SCHED_GETAFFINITY: u64 = 204;
+const SYSINFO: u64 = 99;
 const SETUID: u64 = 105;
 const SETGID: u64 = 106;
 const CLOCK_GETTIME: u64 = 228;
@@ -894,6 +898,105 @@ fn a_program_hears_of_the_only_cpu() {
 #[test]
 fn a_program_hears_of_each_cpu() {
     alone("a_program_hears_of_each_cpu", || hears_of(5))
+}
+/// sysinfo(2). `sysinfo.rs` runs on real Linux too, where nobody knows what the machine has. So it only compares the numbers with
+/// each other, and these are from the kernel's own lists.
+#[test]
+fn a_program_hears_what_its_machine_has() {
+    /// [`THEN`] is 41 ns later than a second, and the one that has begun counts.
+    const UP: u64 = 100_001;
+    const WORDS: usize = 14;
+    const LEN: u32 = 8 * WORDS as u32;
+    /// Nothing else is there.
+    const NEW: u32 = 0x5000_0000;
+    const TOUCHED: u32 = 64;
+    let asks = |all: &mut Family| {
+        all.empties(WORDS);
+        all.does([SYSINFO, GIVES.into(), 0]);
+        all.moves(
+            WRITE,
+            [1, LEN],
+            GIVES.into(),
+            ByteCount::capped(LEN as usize).into(),
+        )
+    };
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    asks(&mut all);
+    // More pages, which it uses.
+    all.maps([NEW, TOUCHED * PAGE as u32], 3, 0, true);
+    let pages = (0..TOUCHED).map(|page| NEW + page * PAGE as u32);
+    let pages = pages.map(|page| Step::Store(page.into(), 1));
+    all.0.extend(pages);
+    asks(&mut all);
+    // A child that runs. And then it has ended, and nobody has waited for it: Linux would still count it (`docs/linux.md`).
+    all.forks(child, 2);
+    asks(&mut all);
+    all.comes_to(SECOND);
+    asks(&mut all);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_program_hears_what_its_machine_has", || {
+        // Only a CPU of the machine can look at its memory.
+        static HAS: AtomicU64 = AtomicU64::new(0);
+        let host = boot_with(2, RAM, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
+                kinds.add(at, Linux::default())
+            })
+        });
+        let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
+        // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for (at, held) in [(FIRST, 2), (SECOND, 1)] {
+            assert_eq!(host.held().len(), held, "whoever has come so far");
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
+        let has = HAS.load(Relaxed);
+        let said = slow.closed.concat();
+        let mut said = Cursor::new(&said);
+        let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
+        for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
+            assert_eq!(up, UP, "how long it's up");
+            assert_eq!(loads, [0; 3], "nobody counts it");
+        }
+        let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
+            assert_eq!(all, has, "how much memory it has");
+            assert!(free < all, "what is free: {free} of {all}");
+            (free, rest)
+        });
+        // Beside the pages there are tables for them.
+        let used = rest[0].0 - rest[1].0;
+        let may = Pages(TOUCHED as usize).bytes()..=Pages(TOUCHED as usize + 3).bytes();
+        assert!(
+            may.contains(&used),
+            "what is free: {used} less, and not {may:?}"
+        );
+        for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
+            let [
+                shared,
+                buffers,
+                swap,
+                free_swap,
+                count,
+                high,
+                free_high,
+                unit,
+            ] = rest;
+            assert_eq!(count, processes, "how many processes");
+            assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
+            assert_eq!(unit, 1, "it counts bytes");
+        }
+        stop(host)
+    })
 }
 /// PR_SET_NO_NEW_PRIVS(2const): a container's first program may get new rights until it says otherwise. So it is under Docker unless
 /// somebody asks for `no-new-privileges`. `no_new_privs.rs` can't ask that, because whoever starts it may have said so before.
@@ -1773,7 +1876,9 @@ impl Family {
 const NOT_YET: u64 = u64::MAX;
 /// On this machine the clock stands at [`THEN`].
 fn linux_then(cpus: u32) -> Host {
-    let mut host = linux_with(cpus);
+    at_that_time(linux_with(cpus))
+}
+fn at_that_time(mut host: Host) -> Host {
     let Ticks(now) = host.stop_the_clock();
     host.time_passes(Ticks(THEN.0 - now));
     host

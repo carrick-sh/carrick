@@ -2,7 +2,8 @@
 use crate::{Hvf, check};
 use applevisor_sys::{hv_reg_t::*, hv_sys_reg_t::*, *};
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated, Stop,
+    BackendFault, Cpu, CpuError, EntryState, HaltCode, HostTicks, RegisterFile, Sealed, Seat,
+    Seated, Stop,
 };
 use carrick_wire::arm64::{HVC_BELL, HVC_HALT, START_FLAGS};
 use std::{
@@ -103,9 +104,14 @@ impl HvfCpu {
         // share the second level.
         const ALWAYS_SET: u64 = 1 << 31;
         self.set_special(MPIDR_EL1, ALWAYS_SET | (id / 16) << 8 | (id % 16))?;
-        // SAFETY: as above. The guest's counter is the host's, so all CPUs agree and so does this
-        // process.
-        check(unsafe { hv_vcpu_set_vtimer_offset(self.cpu, 0) })?;
+        // The CPU takes this from the host's counter (Arm `CNTVOFF_EL2`). All CPUs get the same, and none has run yet.
+        let HostTicks(began) = self.vm.counter.began();
+        // SAFETY: as above.
+        let set = check(unsafe { hv_vcpu_set_vtimer_offset(self.cpu, began) });
+        set.map_err(|why| {
+            let what = format!("the hypervisor can't say when a CPU's counter begins: {why}");
+            io::Error::new(why.kind(), what)
+        })?;
         self.set(CPSR, START_FLAGS)?;
         self.set(PC, entry.pc)?;
         self.set(X0, entry.record)?;

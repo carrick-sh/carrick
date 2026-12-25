@@ -250,7 +250,6 @@ const SLICE_3: Early = Early {
         three("rosharedbus"),
         three("selfhostnameresolve"),
         linux("sigaltstack"),
-        linux("sysinfo"),
     ],
     cases: &[
         Case::plain("accessx"),
@@ -375,7 +374,6 @@ const SLICE_3: Early = Early {
             args: &["exec"],
             ..Case::plain("sigaltstack")
         },
-        Case::plain("sysinfo"),
     ],
     not_ready: &[],
     later: &[
