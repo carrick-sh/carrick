@@ -8,9 +8,9 @@
 use carrick::{Counts, LaunchSpec, Machine, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    native::{RunDigest, compare_run, record_of},
+    native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
-    run::{image_of, launch_case, loaded_by, runs, status},
+    run::{image_of, launch_case, launch_file, loaded_by, runs, status, without_code},
 };
 use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
@@ -114,6 +114,19 @@ fn a_program_becomes_another_one() {
             }
             stop(machine);
         }
+    })
+}
+/// It has started, and its first instruction isn't one. `starts where no code is` in `carrick-linux-abi/tests/program.rs` asks Linux.
+/// With an interpreter nobody ever comes there: that is how `often` is loaded below.
+#[test]
+fn a_program_without_code_dies_at_its_first_step() {
+    alone(|| {
+        let machine = machine(1);
+        let running = machine.run(launch_file(without_code(&[]), "empty", &[]));
+        let output = running.expect("a launch").wait_with_output();
+        let end = output.expect("it starts").end;
+        assert_eq!(status(end), RecordStatus::Signalled(11), "SIGSEGV");
+        assert_eq!(left(&stop(machine)), [0; 3], "frames, pieces and stacks");
     })
 }
 /// A child asks for a program that isn't there, and then becomes one that is. Its parent waits for it meanwhile, and gets what

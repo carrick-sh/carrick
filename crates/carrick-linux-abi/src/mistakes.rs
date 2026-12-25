@@ -11,6 +11,8 @@ carrick_wire::mistakes! {
         says "the rules say Err(Overlaps"];
     /// A program that can go anywhere is put where its file says, and that is where null pointers point.
     NobodyMovesIt => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
+    /// A program that starts where there is no code is refused. But its interpreter starts in its place.
+    ItStartsInItsCode => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
     /// A program that can go anywhere runs without the alignment that it asked for.
     NobodyAsksForTheAlignment => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(OutOfReach"];

@@ -78,7 +78,6 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
             )),
         },
     };
-    let mut code = Vec::new();
     for s in segments {
         let empty = s.file_len == 0 && s.memory_len == 0;
         let start = u128::from(s.address.0) + u128::from(moved);
@@ -111,9 +110,6 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
         if before.any(|p| p.pages.start < pages.end && pages.start < p.pages.end) {
             return Err(BadProgram::Overlaps(s));
         }
-        if s.flags.0 & 1 != 0 {
-            code.push(to.clone());
-        }
         found.parts.push(Place {
             at: to.start as u64,
             bytes: from.start as usize..from.end as usize,
@@ -124,7 +120,7 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
             }),
         });
     }
-    if !code.iter().any(|c| c.contains(&entry)) {
+    if found.parts.is_empty() || entry >= u128::from(UserVa::END) {
         return Err(BadProgram::BadEntry(header.entry));
     }
     Ok(found)
@@ -401,14 +397,19 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 mod linux {
     use super::*;
     use carrick_wire::Writer;
+    use std::os::unix::process::ExitStatusExt;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Linux {
         Runs,
+        /// SIGSEGV or SIGBUS has ended it. Nobody can see whether it had started: Linux finds many mistakes only when the old
+        /// program has gone, and ends the new one so.
+        Dies,
+        /// Linux refuses it, or it dies.
         Fails,
         Varies,
     }
-    use Linux::{Fails, Runs, Varies};
+    use Linux::{Dies, Fails, Runs, Varies};
 
     const R: SegmentFlags = SegmentFlags::READ;
     const RW: SegmentFlags = SegmentFlags(6);
@@ -422,6 +423,7 @@ mod linux {
     fn ask(file: &[u8]) -> Linux {
         match run(file, &[c"p"], &[]) {
             Ok((ended, _)) if ended.code() == Some(7) => Runs,
+            Ok((ended, _)) if matches!(ended.signal(), Some(libc::SIGSEGV | libc::SIGBUS)) => Dies,
             Ok(_) => Fails,
             // What Linux says of a file that it won't run, execve(2). The others are for a file that names an interpreter
             // behind its own end, or one that isn't there. Any other error isn't about the file.
@@ -512,6 +514,12 @@ mod linux {
         let table: Vec<(&str, Linux, bool, Vec<u8>)> = vec![
             ("one part", Runs, true, one(good, AT)),
             ("starts further in", Runs, true, one(good, AT + 0x7f0)),
+            (
+                "starts in a part's page, and not in the part",
+                Runs,
+                true,
+                one(load(RX, P + 0x100, AT + 0x100, 0x100, 0x100), AT),
+            ),
             (
                 "writable code",
                 Runs,
@@ -749,21 +757,39 @@ mod linux {
             ),
             (
                 "starts at the first byte behind it",
-                Fails,
-                false,
+                Dies,
+                true,
                 one(good, AT + P),
             ),
-            ("starts where nothing is", Fails, false, one(good, AT - P)),
+            ("starts where nothing is", Dies, true, one(good, AT - P)),
+            (
+                "starts where a null pointer points",
+                Dies,
+                true,
+                one(good, 0),
+            ),
+            (
+                "starts in the kernel's half",
+                Dies,
+                false,
+                one(good, 1 << 63),
+            ),
+            (
+                "has no part",
+                Dies,
+                false,
+                program(AT, &[other(SegmentKind::NOTE)], 1),
+            ),
             (
                 "starts where no code is",
-                Fails,
-                false,
+                Dies,
+                true,
                 one(load(R, P, AT, P, P), AT),
             ),
             (
                 "starts where nothing may be done",
-                Fails,
-                false,
+                Dies,
+                true,
                 one(load(SegmentFlags(0), P, AT, P, P), AT),
             ),
             (
@@ -835,12 +861,6 @@ mod linux {
                 false,
                 one(load(RX, P, AT, 2 * P, 2 * P), AT),
             ),
-            (
-                "starts in a part's page, and not in the part",
-                Runs,
-                false,
-                one(load(RX, P + 0x100, AT + 0x100, 0x100, 0x100), AT),
-            ),
             // There Linux also looks for a better place.
             (
                 "it can go anywhere, but says that it's in the upper half of ours",
@@ -856,8 +876,9 @@ mod linux {
             if runs != *ours {
                 wrong.push(format!("{name}: we say {got:?}"));
             }
-            if ![ask(file), Varies].contains(linux) {
-                wrong.push(format!("{name}: Linux doesn't say {linux:?}"));
+            let says = ask(file);
+            if ![says, Varies].contains(linux) && (*linux, says) != (Fails, Dies) {
+                wrong.push(format!("{name}: Linux says {says:?}, and not {linux:?}"));
             }
         }
         assert!(
@@ -928,14 +949,16 @@ mod linux {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Whether it starts with [`code`] that is all there. What isn't is zero for us, and Linux may show
+    /// Whether it starts with [`code`] that is all there and may be run. What isn't is zero for us, and Linux may show
     /// what the file has there.
     fn has_code(program: &Expected, file: &[u8]) -> bool {
         let entry = program.entry;
         program.parts.iter().any(|part| {
             let into = entry.checked_sub(part.at).unwrap_or(u64::MAX) as usize;
             let here = file[part.bytes.clone()].get(into..);
-            entry.is_multiple_of(16) && here.is_some_and(|here| here.starts_with(&code()[..12]))
+            let runs = part.rights.is_some_and(|rights| rights.execute);
+            runs && entry.is_multiple_of(16)
+                && here.is_some_and(|here| here.starts_with(&code()[..12]))
         })
     }
 
@@ -971,22 +994,21 @@ mod linux {
                     // Linux puts the lowest part where it likes, and we add the same to every address.
                     s.address.0 < 1 << 16 || far || movable()
                 }
-                Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
-                    true
-                }
+                Err(BadProgram::Overlaps(_) | BadProgram::TooMany) => true,
                 // It doesn't look whether they are 64-bit and little-endian.
                 Err(BadProgram::Elf(BadElf::NotElf64)) => file.starts_with(b"\x7fELF"),
-                Err(BadProgram::Elf(_) | BadProgram::NotAProgram(_)) | Ok(_) => false,
+                Err(BadProgram::Elf(_) | BadProgram::NotAProgram(_) | BadProgram::BadEntry(_))
+                | Ok(_) => false,
             };
             let ends = ours.as_ref().is_ok_and(|program| has_code(program, &file));
             let runs = ours.as_ref().is_ok_and(Expected::runs_alone);
             match (runs, ask(&file)) {
                 (true, Runs) => both += 1,
-                // It runs, and its own code is what fails.
-                (true, Fails) if !ends => {}
+                // It runs, and its own code is what fails, or there is none.
+                (true, Fails | Dies) if !ends => {}
                 // See `program.rs`.
-                (true, Fails) if movable() && begins_with_nothing(&file) => {}
-                (false, Fails) => neither += 1,
+                (true, Fails | Dies) if movable() && begins_with_nothing(&file) => {}
+                (false, Fails | Dies) => neither += 1,
                 (false, Runs) if choice => linux_only += 1,
                 (_, linux) => panic!("Linux says {linux:?}, and we {ours:?}"),
             }

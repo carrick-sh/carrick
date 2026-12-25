@@ -28,7 +28,7 @@
 //!
 //! - a part that has more bytes in the file than in memory, that lies in the kernel's half or at address 0, or that has
 //!   another place in its page than in the file's;
-//! - no part at all, or an entry where nothing is or nothing may run.
+//! - no part at all, or an entry that lies outside the user half.
 //!
 //! Others are ENOEXEC here and run on Linux. [`Program`](carrick_linux_abi::Program)'s file lists them.
 use crate::{
