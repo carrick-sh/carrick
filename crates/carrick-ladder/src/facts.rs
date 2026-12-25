@@ -15,7 +15,7 @@
 //! 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 //!
 //! **A program that finds files** says in [`Facts::image`] which ones. Those of Debian and Alpine themselves have no source here, so
-//! they have no file either. They are in [`images::theirs`](crate::images::theirs).
+//! they have no file either. They are in [`images::theirs`].
 //!
 //! **To make a call work,** write `calls/NAME.rs`. Until then `tests/linux.rs` and `tests/features.rs` want ENOSYS from it.
 //!
