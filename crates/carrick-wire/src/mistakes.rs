@@ -86,6 +86,10 @@ crate::mistakes! {
     /// A CPU without floating point says so with all ones, and that is more than enough.
     AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];
 
+    /// A kernel was built without mistakes. Its boot record wants one, and it starts all the same.
+    NobodyHearsThatNoneIsPlanted => ["carrick-wire mistake::a_build_without_mistakes_takes_none"
+        says "nobody hears that it isn't planted"];
+
     // A packed image.
     /// A number that is too large leads behind the end of its table.
     AnyRowIsThere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "there is no"];

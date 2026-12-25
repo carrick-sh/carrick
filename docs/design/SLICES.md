@@ -834,11 +834,11 @@ carrick_wire::mistakes! {
 // carrick-wire/src/mistake.rs
 pub struct Planted { pub name: &'static str, pub tests: &'static [&'static str], pub only_on: Option<&'static str> }   // `MISTAKES` in each crate
 pub fn planted() -> u32;                      // which one is on. 0 is none, and always 0 in an ordinary build
-pub fn plant(id: u32);                        // for the CPU layers' first lines, from `BootRecord::planted`, which takes the place of `_pad`
+pub fn plant(id: u32) -> bool;                // for the CPU layers' first lines, from `BootRecord::planted`, which takes the place of `_pad`. False if this build has none
 ```
 
 - **In an ordinary build there is nothing:** `wrong!` is the word `false`, and the list isn't compiled. With `--cfg carrick_planted` every hook is in the code, and at most one is on. So one build for each target covers any number of mistakes, hosted or bare.
-- **Which one is on** comes from outside. A host process reads `CARRICK_PLANTED` once, and a model's child process inherits it. A guest finds it in its boot record, because the loader puts it there. This variable exists only in that build, which nobody ships. D8's rule against environment switches stands for every other build.
+- **Which one is on** comes from outside. A host process reads `CARRICK_PLANTED` once, and a model's child process inherits it. A guest finds it in its boot record, because the loader puts it there. A kernel that was built without mistakes stops if its boot record wants one (`a_kernel_without_mistakes_says_so`). Otherwise the test would pass, and look as if it didn't notice. `NudgeWakesNobody` seemed to be missed that way. This variable exists only in that build, which nobody ships. D8's rule against environment switches stands for every other build.
 - **It holds on to the code and not to a line,** so it moves along with it. In the planted build, a hook whose name isn't in the list doesn't compile.
 - **`carrick-ladder`'s `mistakes`** goes through every list. It runs each named test with nothing planted, and it must pass. Then with the mistake: exactly one test must run, and it must fail. So these are all errors: a mistake that nobody catches, a test that was renamed, a listed mistake with no hook, and a test that is broken anyway.
 - **It builds all test programs in one go and starts them itself,** each in a process of its own that writes into a pipe of its own. A mistake is planted in one run and no other. The runs share the CPUs like this (#4551):
