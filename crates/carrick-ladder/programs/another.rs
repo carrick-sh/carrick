@@ -53,6 +53,7 @@ const SETSID: u64 = number(112, 157);
 const RT_SIGPENDING: u64 = number(127, 136);
 const GETPGID: u64 = number(121, 155);
 const EXIT_GROUP: u64 = number(231, 94);
+const WAITID: u64 = number(247, 95);
 const OPENAT: u64 = number(257, 56);
 const PIPE2: u64 = number(293, 59);
 const DUP3: u64 = number(292, 24);
@@ -63,6 +64,10 @@ const ANYBODY: u64 = u64::MAX;
 const WNOHANG: u64 = 1;
 const WALL: u64 = 1 << 30;
 const WCLONE: u64 = 1 << 31;
+/// `waitid` waits for anybody's end, and leaves the child for the next wait: wait(2).
+const P_ALL: u64 = 0;
+const WEXITED: u64 = 4;
+const WNOWAIT: u64 = 1 << 24;
 /// All that `fork` asks of `clone`: a signal when the child ends. Without one, wait(2) calls it a "clone" child.
 const SIGCHLD: u64 = 17;
 /// A set of signals: sigprocmask(2).
@@ -163,7 +168,8 @@ impl Pipe {
 /// Until this process is in this state, or has gone. proc_pid_stat(5) has the letters.
 ///
 /// Carrick has no `/proc` yet, and with one CPU it doesn't need any here: a process runs until it sleeps or ends, and then the next one
-/// does, in the order in which they were woken. So process 1 sleeps in its wait as soon as anybody else runs.
+/// does, in the order in which they were woken. So process 1 sleeps in its wait as soon as anybody else runs. But a parent whose next
+/// step needs its child's end may run before the child does. So it waits for that end itself: [`CHILD_ENDS`].
 fn until(process: u64, state: u8) {
     let mut path = [0; 32];
     let mut len = 0;
@@ -224,6 +230,8 @@ const WAITS: u8 = b'w';
 const WAITS_FOR_ALL: u8 = b'a';
 /// It says 1 if SIGCHLD has come, or 0.
 const HAS_COME: u8 = b'?';
+/// It waits until its child has ended, and leaves it as it is.
+const CHILD_ENDS: u8 = b'z';
 
 /// Where a process has its orders and its answers, and then the same for the child that it may have. An `execve` changes nothing there.
 const MINE: Pipe = Pipe(60, 61);
@@ -334,6 +342,11 @@ fn obeys(code: u8) -> ! {
                 must(call(RT_SIGPENDING, [(&raw mut come) as u64, 8]));
                 (come & JUST_SIGCHLD != 0).into()
             }
+            CHILD_ENDS => match call(WAITID, [P_ALL, 0, 0, WEXITED | WNOWAIT | WALL]) {
+                // If SIGCHLD is ignored, nothing may be left of it.
+                0 | ECHILD => 0,
+                _ => exit(1),
+            },
             _ => exit(1),
         };
         // All of these are small.
@@ -341,6 +354,7 @@ fn obeys(code: u8) -> ! {
     }
 }
 const ENOENT: i64 = -2;
+const ECHILD: i64 = -10;
 /// It returns only if it failed. The new program ends with the same code.
 fn becomes(path: &CStr, code: u8) -> i64 {
     let code = [code, 0];
@@ -611,10 +625,14 @@ fn what_its_own_execve_changes() {
         child.can(&[BLOCKS]);
         child.can(steps);
         its_child.can(its);
+        if its.contains(&ENDS) {
+            child.can(&[CHILD_ENDS])
+        }
         child.can(then);
         if !its.contains(&ENDS) {
             say(b"    a plain wait, at once ", child.does(WAITS));
-            its_child.can(&[ENDS])
+            its_child.can(&[ENDS]);
+            child.can(&[CHILD_ENDS])
         }
         // This wait comes first: once it has looked, whoever ends has sent its signal too.
         say(b"    a plain wait after its end ", child.does(WAITS));

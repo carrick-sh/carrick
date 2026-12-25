@@ -1,9 +1,9 @@
 {
   "program": "another",
   "arch": "x86_64",
-  "program_sha256": "a3e8284fe91306d16ce72b748cf37750d20d0a62e0bf338316f29a199cdb5f37",
+  "program_sha256": "df13b0fe155c02fc9d43deb49075262a2d3563f13b3678cb08b3ab39daf29eb0",
   "brings": {
-    "another": "a3e8284fe91306d16ce72b748cf37750d20d0a62e0bf338316f29a199cdb5f37"
+    "another": "df13b0fe155c02fc9d43deb49075262a2d3563f13b3678cb08b3ab39daf29eb0"
   },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {

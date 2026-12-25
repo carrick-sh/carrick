@@ -1,7 +1,7 @@
 {
   "program": "another",
   "arch": "x86_64",
-  "program_sha256": "8424f2af5512835e32b359b10259adad2be9aa69c28c7f0bd7a154e98c42a6f8",
+  "program_sha256": "9e519fc4880e99e73994d74940a4a5d5f53b2a469196a4da4cdd9bab3ca75023",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
