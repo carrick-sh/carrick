@@ -202,7 +202,7 @@ struct Table {
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 struct Neighbours(
-    /// Bare until #4616: ten bits say how many there are, and the others are the first one's number.
+    /// Ten bits say how many there are, and the others are the first one's number.
     u64,
 );
 impl Neighbours {
@@ -231,20 +231,18 @@ impl Neighbours {
             .then(|| Neighbours::new(self.first(), Pages(many + 1)))
     }
     /// In runs of 2ⁿ, each aligned to its own size, because only such a run can be free.
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
-    fn runs(self) -> impl Iterator<Item = (Frame, u8)> {
-        let (Frame(mut next), mut left) = (self.first(), self.many().0 as u64);
+    fn runs(self) -> impl Iterator<Item = Neighbours> {
+        let (Frame(mut next), Pages(mut left)) = (self.first(), self.many());
         iter::from_fn(move || {
-            let n = left.checked_ilog2()?.min(next.trailing_zeros());
-            let n = low_byte(n.into()).min(LARGEST);
-            let first = Frame(next);
-            next += 1 << n;
-            left -= 1 << n;
+            let longest = left.checked_ilog2()?.min(LARGEST.into());
+            let many = 1 << longest.min(next.trailing_zeros());
+            let run = Neighbours::new(Frame(next), Pages(many));
+            next += many as u64;
+            left -= many;
             if wrong!(NeighboursLoseTheirRest) {
                 left = 0
             }
-            Some((first, n))
+            Some(run)
         })
     }
 }
@@ -542,7 +540,10 @@ impl<S: Sys> Frames<S> {
     }
     /// All of these are free. Each had an owner of its own.
     fn give_all(&self, free: &mut FreeFrames, all: Neighbours) {
-        all.runs().for_each(|(first, n)| self.give(free, first, n));
+        for run in all.runs() {
+            let n = low_byte(run.many().0.ilog2().into());
+            self.give(free, run.first(), n)
+        }
         let many = all.many().0 as u64;
         free.came_back(many, many)
     }
