@@ -12,9 +12,11 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
+    use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        PARTS, Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
-        left_to_nobody, listed, part, run_built, share, test_uses_vm, watch,
+        Ran, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
+        check_scheduled, forgotten, left_to_nobody, listed, parts_missing, run_built, share,
+        slow_no_more, test_uses_vm, watch,
     };
     use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
     use carrick_wire::Planted;
@@ -77,6 +79,8 @@ fn main() -> ExitCode {
     let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
     let steps = steps.expect("what CI does");
     wrong.append(&mut left_to_nobody(&all, &steps));
+    wrong.append(&mut parts_missing(&steps));
+    wrong.append(&mut slow_no_more(&all, SLOW));
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
@@ -85,10 +89,11 @@ fn main() -> ExitCode {
     let lane = LANES
         .iter()
         .find(|lane| asked.as_deref() == Some(lane.name));
-    let half = asked.as_deref().and_then(part);
+    let part = asked.as_deref().and_then(Part::named);
+    let part = part.filter(|part| matches!(part, Part::OneOf { .. }));
     match asked.as_deref() {
         None => {}
-        Some(_) if lane.is_some() || half.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
+        Some(_) if lane.is_some() || part.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") => {
             print!("{}", listed(&all));
@@ -119,7 +124,7 @@ fn main() -> ExitCode {
             let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
             let lanes = lanes.join(", ");
             eprintln!(
-                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), a part as `1/{PARTS}`, or nothing at all, and not {other:?}"
+                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {other:?}"
             );
             return ExitCode::FAILURE;
         }
@@ -130,9 +135,13 @@ fn main() -> ExitCode {
     all.retain(|mistake| !on_arm_linux || mistake.only_on == Some(ARM_LINUX));
     let whole = all.len();
     all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
-    let all = share(all, half);
+    let all = share(all, part.unwrap_or(Part::All), SLOW);
+    if all.is_empty() {
+        eprintln!("There is no mistake to try in {asked:?}");
+        return ExitCode::FAILURE;
+    }
     let only = lane.map(|lane| format!("lane {}", lane.name));
-    let only = only.or_else(|| Some(format!("part {}", half.and(asked.as_deref())?)));
+    let only = only.or_else(|| Some(format!("part {}", part.and(asked.as_deref())?)));
 
     let cpu = if on_arm_linux {
         ARM_LINUX
@@ -212,6 +221,15 @@ fn main() -> ExitCode {
     let wall = started.elapsed();
 
     report.errors.append(&mut wrong);
+    let part = only.as_deref().map(|only| (only, all.len()));
+    if report.not_tried > 0 {
+        println!(
+            "\nA test doesn't pass with nothing planted. So the run ends after {:.2}s, and nobody has planted any of {} mistakes.",
+            wall.as_secs_f64(),
+            report.not_tried
+        );
+        return outcome(whole, part, &report);
+    }
 
     let mut slowest = report.took.clone();
     slowest.sort_by(|a, b| b.wall.cmp(&a.wall).then_with(|| a.name.cmp(b.name)));
@@ -229,6 +247,12 @@ fn main() -> ExitCode {
             took.cargo_warm.as_secs_f64(),
             took.build.as_secs_f64(),
         );
+    }
+
+    // What `SLOW` says, as it is on this machine.
+    println!("\nThe slowest first tests, with all mistakes that name them first:");
+    for (first, took) in by_first_test(&all, &report.took).iter().take(30) {
+        println!("  {:>7.2}s  {first}", took.as_secs_f64());
     }
 
     let mut by_crate: BTreeMap<&str, (usize, Took)> = BTreeMap::new();
@@ -271,16 +295,16 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nPhases ({workers} workers): prep {:.2}s  non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits: healthy {:.2}s ({} runs), planted {:.2}s ({} runs)",
+        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
         (prep.build + prep.sign + prep.list).as_secs_f64(),
+        report.phases.healthy.as_secs_f64(),
+        report.phases.healthy_runs,
         report.phases.non_vm_parallel.as_secs_f64(),
         report.phases.non_vm_runs,
         report.phases.vm_serial.as_secs_f64(),
         report.phases.vm_serial_runs,
-        report.phases.vm_waits_healthy.as_secs_f64(),
-        report.phases.vm_waits_healthy_runs,
-        report.phases.vm_waits_planted.as_secs_f64(),
-        report.phases.vm_waits_planted_runs,
+        report.phases.vm_waits.as_secs_f64(),
+        report.phases.vm_waits_runs,
     );
     println!(
         "Totals ({} runs): wall {:.2}s  sum {:.2}s  healthy {:.2}s  planted {:.2}s  test {:.2}s  outside {:.2}s  cargo {:.2}s  build {:.2}s",
@@ -305,11 +329,7 @@ fn main() -> ExitCode {
             "\nQUICK     {name} says `only_waits`, and ended after {took:.1?}, not {WAITS:?} or more."
         );
     }
-    outcome(
-        whole,
-        only.as_deref().map(|only| (only, all.len())),
-        &report,
-    )
+    outcome(whole, part, &report)
 }
 
 /// What is wrong, and the sum. The last line is the same for every way to run, but for a single lane or part: whoever looks

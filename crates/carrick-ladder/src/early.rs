@@ -1,5 +1,5 @@
-//! Programs of slices that haven't begun. **None of them is known to pass, and nothing here runs them on carrick.** All
-//! that we have is what real Linux says to each, so that a slice finds its yardstick ready.
+//! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass, and nothing runs the others on
+//! carrick.** All that we have of those is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
 //! Each program says in its [file](crate::facts) for which slice a case is: [`Due`]. When that slice begins, they become `Due::Now`,
 //! and must pass. Their records then move from `native/recorded-only` to the others. What is `Due::Later` stays only recorded, and gets
@@ -51,6 +51,11 @@ pub enum Until {
 /// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
 /// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
 pub static SLICES: LazyLock<[Early; 3]> = LazyLock::new(|| [3, 4, 5].map(Early::from_the_facts));
+
+/// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
+/// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
+pub static RUN_ALREADY: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
 /// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0

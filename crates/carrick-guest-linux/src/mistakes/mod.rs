@@ -11,8 +11,11 @@ mod linux;
 mod load;
 mod machine;
 mod memory;
+mod open;
+mod paths;
 mod pipe;
 mod process;
+mod read;
 mod regs;
 mod signal;
 mod start;
@@ -31,8 +34,11 @@ carrick_wire::mistakes_of!(
     load,
     machine,
     memory,
+    open,
+    paths,
     pipe,
     process,
+    read,
     regs,
     signal,
     start,

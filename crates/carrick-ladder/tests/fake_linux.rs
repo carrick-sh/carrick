@@ -185,6 +185,10 @@ const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
+const SHARED: u32 = 1;
+const PRIVATE: u32 = 2;
+const FIXED: u32 = 0x10;
+const ANONYMOUS: u32 = 0x20;
 const MPROTECT: u64 = 10;
 const MUNMAP: u64 = 11;
 const BRK: u64 = 12;
@@ -457,8 +461,7 @@ impl Family {
     }
     /// New pages at this place, and with these flags beside the usual ones.
     fn maps(&mut self, [at, len]: [u32; 2], may: u32, flags: u32, works: bool) {
-        const PRIVATE_FIXED_ANONYMOUS: u32 = 0x32;
-        let len = with_a_fourth(len, PRIVATE_FIXED_ANONYMOUS | flags);
+        let len = with_a_fourth(len, PRIVATE | FIXED | ANONYMOUS | flags);
         let there = UserVa::new(at.into()).expect("a user address").into();
         let answer = if works { there } else { Errno::ENOMEM.into() };
         self.asks([MMAP, with_a_third(at, may), len], answer)
@@ -1406,6 +1409,157 @@ fn a_last_signal_waits_beside_the_orphans() {
             Gaps::NONE,
             "nothing here is unwritten"
         )
+    })
+}
+/// What glibc's `fork` asks of `clone`, and that the parent is told the child's number as well: clone(2).
+const CLEARS: u32 = 0x20_0000;
+const TELLS_CHILD: u32 = 0x100_0000;
+const TELLS_PARENT: u32 = 0x10_0000;
+impl Family {
+    /// Its first two arguments and its last two.
+    fn forks_like_glibc(&mut self, child: Begin, number: u32, [parents, childs]: [u32; 2]) {
+        let mut flags = SIGCHLD as u32 | CLEARS | TELLS_CHILD;
+        if parents != 0 {
+            flags |= TELLS_PARENT
+        }
+        let (flags, childs) = (with_a_third(flags, parents), with_a_fourth(0, childs));
+        self.0.push(Step::Call([CLONE, flags, childs]));
+        self.back(child, number)
+    }
+}
+/// glibc's `fork`: the child's very first instruction reads the word where its number is to be, and finds it. It may run on another CPU
+/// while its parent is still in `clone`. The parent has a word of its own at the same place, and that stays as it was. If it asks
+/// for the number too, it has it once `clone` is back.
+#[test]
+fn the_child_knows_its_number_first() {
+    alone("the_child_knows_its_number_first", || {
+        children_know_their_numbers(2)
+    })
+}
+/// There the child may have to wait until its parent waits for it.
+#[test]
+fn a_child_with_no_cpu_of_its_own_knows_its_number() {
+    alone("a_child_with_no_cpu_of_its_own_knows_its_number", || {
+        children_know_their_numbers(1)
+    })
+}
+fn children_know_their_numbers(cpus: u32) {
+    // More steps don't fit into the program's one page.
+    const CHILDREN: u32 = if cfg!(miri) { 3 } else { 8 };
+    const ROUNDS: u32 = if cfg!(miri) { 1 } else { 6 };
+    const WAS: u64 = 7 << 32 | 7;
+    let (childs, parents) = (GIVES, GIVES + 8);
+    let of = |number: u32| u64::from(number) | 7 << 32;
+    let mut all = Family::new();
+    let numbers = 2..2 + CHILDREN;
+    let children: Vec<_> = numbers
+        .clone()
+        .map(|number| {
+            let child = all.here();
+            all.finds_at(childs.into(), of(number));
+            all.is_told(GETPID, number);
+            all.ends();
+            child
+        })
+        .collect();
+    let begins = all.here();
+    for (number, child) in numbers.zip(children) {
+        all.0.push(Step::Store(childs.into(), WAS));
+        all.0.push(Step::Store(parents.into(), WAS));
+        all.forks_like_glibc(child, number, [parents, childs]);
+        all.finds_at(parents.into(), of(number));
+        all.finds_at(childs.into(), WAS);
+        all.waits_for_a_good_one(number);
+    }
+    all.waits_for_nobody();
+    all.ends();
+    let mut one = OneByOne::on(linux_with(cpus));
+    for _ in 0..ROUNDS {
+        assert_eq!(
+            one.gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    }
+    stop(one.host)
+}
+/// The number has no place: at a null pointer, where nothing is, half behind the last page, and where one may only read. The child is
+/// there all the same, for both of them, and nobody hears of it: `forks_like_glibc` asks real Linux.
+#[test]
+fn a_bad_place_is_no_error() {
+    const HALF: u32 = (OWN + PAGE as u64 - 2) as u32;
+    let mut all = Family::new();
+    // Whoever hears another answer than it wants comes here too, and that is no child.
+    let child = all.here();
+    all.back(WRONG, 0);
+    all.ends();
+    let begins = all.here();
+    let mut number = 2;
+    for bad in [0, 8, HALF, AT as u32] {
+        for places in [[GIVES, bad], [bad, GIVES], [bad, bad]] {
+            all.forks_like_glibc(child, number, places);
+            all.waits_for_a_good_one(number);
+            number += 1
+        }
+    }
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_bad_place_is_no_error", || {
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// A child is killed before it has written its number: it stands at the place when its parent sends the kill, and goes on only once
+/// that waits for its end. It ends as any other, and never comes to its program. The place goes with it: the machine finds that nothing
+/// is left.
+#[test]
+fn a_child_is_killed_before_it_knows_its_number() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.forks_like_glibc(WRONG, 2, [0, GIVES]);
+    all.comes_to(SECOND);
+    all.asks([KILL, 2, SIGKILL], ().into());
+    all.waits_for_one_that(2, SIGKILL);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_child_is_killed_before_it_knows_its_number", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, unwritten) = one.goes_through(&all, begins, &[SECOND, GIVES.into()]);
+        assert_eq!(end, EXITED, "how the parent ended");
+        assert_eq!(unwritten, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// The number is in the parent's memory before the child is there. The parent is held on its way to that word, and nobody comes to the
+/// child's first place, though a CPU is free. So a child in the same memory finds it at its first look.
+#[test]
+fn a_parent_has_the_number_before_there_is_a_child() {
+    const PLACE: u64 = GIVES as u64;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.forks_like_glibc(child, 2, [GIVES, 0]);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_parent_has_the_number_before_there_is_a_child", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        host.hold(PLACE);
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        assert_eq!(held, [PLACE], "the child is there before its number");
+        host.let_go(PLACE);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve_until(&mut host, 1, EXITED);
+        stop(host)
     })
 }
 /// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
@@ -4209,8 +4363,9 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// Nobody has touched [`OWN`] yet: with that page there would be one more.
 const PLACES: u32 = 28;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
-/// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too.
-const HAS_ITS_OWN: u64 = 0b11 << 13 | 0b11 << 22;
+/// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
+/// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
+const HAS_ITS_OWN: u64 = 1 << 14 | 0b11 << 22;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -4298,8 +4453,12 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     ) -> Result<(), StartError> {
         self.0.load(cx, what)
     }
-    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
+    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. Of an `mmap`
+    /// only the last one is the program's own.
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        if cx.regs().call[0] == MMAP {
+            self.shares_without_memory(cx, imm)
+        }
         let before = cx.regs().clone();
         self.0.syscall(cx, imm);
         if before.call[0] == CLONE {
@@ -4318,7 +4477,50 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
         self.0.ending(cx)
     }
 }
+/// So often does shared memory need some: once for its object, and once for the list of mappings.
+const SHARES: u32 = 2;
 impl ShortThread {
+    /// The program asks for shared memory at a fixed place, and has a page of its own there each time. Without memory for the
+    /// object that page is gone, as if there were too little for all that is to be shared. If only the list has no room, it's still
+    /// there, as with new private memory. After a mistake like this one, POSIX lets both be.
+    fn shares_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let asked = cx.regs().clone();
+        let [_, place, len] = asked.call;
+        let answers = |cx: &mut Cx<'_, Real<FakeCpu>>, call| {
+            cx.regs().call = call;
+            self.0.syscall(cx, imm);
+            let answer = cx.regs().call[0];
+            *cx.regs() = asked.clone();
+            answer
+        };
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        let places = each_place(|frames, _, short| {
+            all.leave(&mut cx.at, Free::Apart(ENOUGH), None, None);
+            let own = [MMAP, place, len ^ with_a_fourth(0, SHARED ^ PRIVATE)];
+            let there = place & u64::from(u32::MAX);
+            assert_eq!(answers(cx, own), there, "a page of its own");
+
+            all.leave(&mut cx.at, Free::Apart(frames), None, short);
+            let before = total(Count::PieceOut) + total(Count::FrameOut);
+            let answer = answers(cx, asked.call);
+            let had = total(Count::PieceOut) + total(Count::FrameOut) - before;
+            // Only where something is mapped can the rights change.
+            let is_there = answers(cx, [MPROTECT, place, len & u64::from(u32::MAX)]) == 0;
+            let is_refused = answer == Answer::from(Errno::ENOMEM).register();
+            assert_eq!(
+                (is_refused || answer == there, is_there),
+                (true, !is_refused || had > 0),
+                "what is there after place {had}, and `mmap` said {answer:#x}"
+            );
+            is_refused.then_some(had)
+        });
+        all.give_back(&mut cx.at);
+        assert_eq!(
+            places,
+            (1 << SHARES) - 1,
+            "shared memory finds none at these places: {places:b}"
+        )
+    }
     fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
         let places = each_place(|frames, stacks, short| {
@@ -4400,6 +4602,28 @@ fn a_fork_without_memory_is_refused() {
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+
+/// There is enough memory for all that is to be shared, but none for the kernel to know of it. `mmap` says ENOMEM, and what was at
+/// its place is gone.
+#[test]
+fn shared_memory_without_its_object_is_refused() {
+    let mut all = Family::new();
+    let begins = all.here();
+    let place = with_a_third(OWN as u32, 3);
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    let there = UserVa::new(OWN).expect("a user address");
+    all.asks([MMAP, place, len], there.into());
+    all.finds_at(OWN, 0);
+    all.ends();
+    alone("shared_memory_without_its_object_is_refused", || {
+        let mut host = short::<false>();
+        let mut slow = Slow::new(PAGE);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
     })
 }

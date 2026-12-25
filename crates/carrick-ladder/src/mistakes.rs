@@ -182,6 +182,15 @@ carrick_wire::mistakes! {
     ALongTestRunsTwice => ["carrick-ladder every_long_test_runs_once" says "runs with its file too"];
     /// No part of a run in parts tries a mistake, and each part is green.
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
+    /// The slowest tests come in one part, and everybody waits for that one.
+    TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// A test fails with nothing planted, and everybody waits until all others have run too.
+    ABrokenTestStopsNobody => ["carrick-ladder a_test_that_is_broken_anyway_ends_the_run" says "nobody runs after it"];
+    /// CI starts fewer parts than there are, and nobody tries what the others have.
+    APartNeedntStart => ["carrick-ladder part::tests::a_job_has_all_its_parts"
+        says "one part is missing"];
+    /// CI runs the tests in parts, and a file of them is in none.
+    AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
     /// The build script overlooks a program's file, so nobody runs that program.
     AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
     /// It sees that something is wrong with a file, and builds.

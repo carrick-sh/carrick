@@ -27,6 +27,8 @@ carrick_wire::mistakes! {
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;
+    /// A program touches a page that its file doesn't have, and hears that nothing is mapped there.
+    TheEndIsAFault => ["carrick-guest-linux memory::tests::behind_the_end_is_sigbus" says "2 1 Load(268447744)"];
     /// There is no memory for a program's page, and the program hears that it has made a mistake.
     NoMemoryIsAFault => ["carrick-ladder no_memory_for_a_page_ends_the_program"
         says "how: Faulted"];

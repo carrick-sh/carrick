@@ -4,11 +4,6 @@ pub const PROGRAM: Program = Program::ours(
     "regroup",
     &[
         Facts {
-            does_without: Some(Without {
-                place: Lacks::As(Form::First),
-                calls: 52,
-                why: "it opens `/proc` to see whether another process sleeps. Slice 3 writes `openat`, and takes this off. In a child it says that it has to be process 1, and ends",
-            }),
             cpus: Cpus::One(
                 "it looks in `/proc` whether another process sleeps, and carrick has none yet. With one CPU that one does as soon as this one runs, and with two only nearly always",
             ),
@@ -24,11 +19,6 @@ pub const PROGRAM: Program = Program::ours(
             ..Facts::of(Case::plain("regroup"))
         },
         Facts {
-            does_without: Some(Without {
-                place: Lacks::As(Form::First),
-                calls: 24,
-                why: "it opens `/proc` to see whether another process sleeps. Slice 3 writes `openat`, and takes this off. In a child it says that it has to be process 1, and ends",
-            }),
             cpus: Cpus::One(
                 "it looks in `/proc` whether another process sleeps, and carrick has none yet. With one CPU that one does as soon as this one runs, and with two only nearly always",
             ),

@@ -21,7 +21,6 @@ use carrick_sync::{
     At, ContainerL, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top,
 };
 use carrick_wire::{End, JobId, News, Request, StartError, check, must, stop, wrong};
-use core::hint::spin_loop;
 
 pub(crate) struct Job<S: Sys> {
     id: JobId,
@@ -248,14 +247,7 @@ impl<S: Sys> Observer<Reports> for Job<S> {
                     census.enrol(at, this, |job: &Self| &job.everybody, ())
                 }
             }
-            News::NotStarted(_) | News::Ended(_) => {
-                this.now.with(at, |now, _| now.news = None);
-                if wrong!(ReportBeforeTheBytes) {
-                    // Time enough for the embedder to look, before the bytes go.
-                    ThisCpu::<S>::here(at).0.host.ring();
-                    (0..100_000).for_each(|_| spin_loop())
-                }
-            }
+            News::NotStarted(_) | News::Ended(_) => this.now.with(at, |now, _| now.news = None),
         }
     }
 }
