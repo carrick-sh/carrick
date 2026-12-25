@@ -110,6 +110,22 @@ pub const RUN_ALREADY: &[&str] = &[
     "whatfiles-lists",
     "whatfiles-others",
     "debian-true",
+    "debian-echo",
+    "debian-seq",
+    "debian-cat",
+    "debian-head",
+    "debian-wc",
+    "debian-uname",
+    "debian-printenv",
+    "debian-ls",
+    "debian-sort",
+    "debian-uniq",
+    "debian-sed",
+    "debian-grep",
+    "debian-which",
+    "debian-perl",
+    "debian-sh",
+    "debian-bash",
     "debian-lists",
     "alpine-true",
     "alpine-demonstration",
@@ -476,6 +492,40 @@ const SLICE_3_DEBIAN: Early = Early {
     cases: &[
         // The first program of a distribution that runs, and the first with somebody else's loader.
         somebodys("debian-true", "bin/true"),
+        theirs("debian-echo", "bin/echo", &["hello", "there"]),
+        theirs("debian-seq", "usr/bin/seq", &["3"]),
+        theirs("debian-cat", "bin/cat", &["/etc/debian_version"]),
+        theirs("debian-head", "usr/bin/head", &["-n", "2", "/etc/passwd"]),
+        theirs("debian-wc", "usr/bin/wc", &["-l", "/etc/passwd"]),
+        // Its name and the machine's. The rest of `uname -a` says which Linux it is.
+        theirs("debian-uname", "bin/uname", &["-sn"]),
+        // Not `env`: that ends with 125 if it can't write, and so does Docker.
+        theirs("debian-printenv", "usr/bin/printenv", &[]),
+        theirs("debian-ls", "bin/ls", &["/usr"]),
+        theirs("debian-sort", "usr/bin/sort", &["-r", "/etc/shells"]),
+        theirs("debian-uniq", "usr/bin/uniq", &["-c", "/etc/shells"]),
+        theirs(
+            "debian-sed",
+            "usr/bin/sed",
+            &["-n", "s/root/nobody/p", "/etc/passwd"],
+        ),
+        // It prints nothing if its output is `/dev/null`, and that is where the runner sends it to hear its calls. So here it never does.
+        theirs(
+            "debian-grep",
+            "usr/bin/grep",
+            &["-q", "nologin", "/etc/passwd"],
+        ),
+        theirs("debian-id", "usr/bin/id", &[]),
+        // A script of Debian's own.
+        theirs("debian-which", "usr/bin/which.debianutils", &["ls"]),
+        theirs(
+            "debian-perl",
+            "usr/bin/perl",
+            &["-e", "print 6 * 7, \"\\n\""],
+        ),
+        // Two shells that start nobody else.
+        shell("debian-sh", &["-c", "echo from dash; exit 3"]),
+        theirs("debian-bash", "bin/bash", &["-c", "echo $((6 * 7))"]),
         shell("debian-demonstration", DEMONSTRATION),
         shell("debian-waits_behind", WAITS_BEHIND),
         shell("debian-traps", TRAPS),
