@@ -137,8 +137,11 @@ mod tests {
         let code = workflow.lines().map(str::trim);
         let odd: Vec<String> = code
             .filter(|line| !line.starts_with('#'))
-            // With `CARRICK_ASK` a new record is no mistake: `src/ask.rs`.
-            .filter(|line| line.contains("CARRICK_PART") || line.contains("CARRICK_ASK"))
+            // The last two are for somebody who came for new records, and there such a one is no mistake: `src/ask.rs`.
+            .filter(|line| {
+                let mut ours = ["CARRICK_PART", "CARRICK_ASK", "ask-linux"].into_iter();
+                ours.any(|its| line.contains(its))
+            })
             .filter(|line| ![PART, "CARRICK_PART: elsewhere"].contains(line))
             .map(|line| format!("what is `{line}`?"))
             .collect();
@@ -257,6 +260,10 @@ jobs:
             (
                 "      - run:",
                 "      - env: {CARRICK_ASK: hello}\n        run:",
+            ),
+            (
+                "      - run:",
+                "      - run: scripts/ask-linux.sh --here hello\n      - run:",
             ),
             ("PART: elsewhere", "PART: \"elsewhere\""),
             ("PART: elsewhere", "PART: 1/2"),

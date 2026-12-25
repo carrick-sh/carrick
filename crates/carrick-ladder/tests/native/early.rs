@@ -471,10 +471,11 @@ fn the_records_are_what_linux_says() {
         };
         let time = NewRecords::begin();
         let ask = |linux: &Linux, case: &Case| -> Result<Answer, RecordError> {
-            let why = match early_record_of(case, arch, &now) {
-                Ok(_) if again => RecordError::NothingRefused,
-                Ok(record) if !is_asked(case, &record)? => RecordError::NothingRefused,
-                Err(why) if why.is_a_gap() => why,
+            let (old, why) = match early_record_of(case, arch, &now) {
+                Ok(record) if again || !is_asked(case, &record)? => {
+                    (Some(record), RecordError::NothingRefused)
+                }
+                Err(why) if why.is_a_gap() => (None, why),
                 record => {
                     let run = linux.run(case, Duration::from_secs(120))?;
                     compare_run(&record?, &kernel, &run)?;
@@ -485,6 +486,9 @@ fn the_records_are_what_linux_says() {
             if is_here {
                 native::say_now(&format!("a new record of {} begins", case.name));
                 let run = linux.run_often(case)?;
+                if let Some(old) = old {
+                    compare_run(&old, &kernel, &run)?
+                }
                 let record = NativeRecord {
                     taken: Some(now.clone()),
                     ..record_from_run(case, arch, kernel.clone(), &run)?

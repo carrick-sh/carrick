@@ -8,10 +8,10 @@ use crate::{
     early::SLICES,
     native::RecordError,
     part::Part,
-    programs::{Case, TargetArch, recorded},
+    programs::{Case, TargetArch, asked_of_linux, slice_2},
 };
 use carrick_wire::wrong;
-use std::{collections::BTreeSet, env, sync::Mutex};
+use std::{collections::BTreeSet, env, fmt, sync::Mutex};
 
 /// The command that gets the records of these programs.
 pub const COMMAND: &str = "scripts/ask-linux.sh";
@@ -40,13 +40,13 @@ impl Questions {
         let names = names.to_str().expect("names of programs");
         Questions::about(names).unwrap_or_else(|why| panic!("CARRICK_ASK: {why}"))
     }
-    /// The names have spaces between them. It is an error if one of them is on no list.
+    /// The names have spaces between them. It is an error if nobody asks anything about one of them.
     pub fn about(names: &str) -> Result<Questions, String> {
         let names: Vec<_> = names.split_whitespace().map(str::to_owned).collect();
         if names.is_empty() {
             return Err("it names no program".to_owned());
         }
-        let all: Vec<_> = TargetArch::ALL.into_iter().flat_map(on_a_list).collect();
+        let all: Vec<_> = TargetArch::ALL.into_iter().flat_map(all_of).collect();
         let unknown = names
             .iter()
             .filter(|name| !all.iter().any(|case| is_of(case, name)));
@@ -74,13 +74,21 @@ impl Questions {
         *self == Questions::Part(Part::Elsewhere)
     }
 }
-/// A case is also asked again when a program changes that it only brings along: that is in its record too.
+/// A case has another name for its record in a child of process 1. And it's asked again when a program changes that it only brings
+/// along: that is in its record too.
 fn is_of(case: &Case, name: &str) -> bool {
-    case.name == name || case.program == name || case.brings.contains(&name)
+    let its_record = case.recorded_as().name == name && !wrong!(NobodyAsksAboutAChild);
+    case.name == name || case.program == name || case.brings.contains(&name) || its_record
 }
-fn on_a_list(arch: TargetArch) -> impl Iterator<Item = Case> {
+/// Each case of slice 2 in a child of process 1.
+pub fn in_a_child(arch: TargetArch) -> impl Iterator<Item = Case> {
+    slice_2(arch).map(|case| case.in_a_child())
+}
+/// All that [`TESTS`] ask on this CPU. Only a name that is in here is any good.
+fn all_of(arch: TargetArch) -> impl Iterator<Item = Case> {
     let early = SLICES.iter().flat_map(move |early| early.cases(arch));
-    recorded(arch).chain(early.copied())
+    let must_pass = asked_of_linux(arch).into_iter().chain(in_a_child(arch));
+    must_pass.chain(early.copied())
 }
 
 /// What came of one question.
@@ -102,6 +110,39 @@ pub struct Answers(Mutex<Vec<(Case, Answer)>>);
 
 /// How a line of the log begins that somebody wants to see who asked. `take_records` shows them.
 pub const WORDS: &str = "REAL LINUX: ";
+
+/// The first line of a test's words. `take_records` counts what is in a log, and compares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sum {
+    pub same: usize,
+    pub asked: usize,
+    /// New records in the log.
+    pub new: usize,
+}
+impl fmt::Display for Sum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Sum { same, asked, new } = self;
+        write!(
+            f,
+            "{same} of {asked} cases say what their records say, and {new} new records are in this log"
+        )
+    }
+}
+impl Sum {
+    /// From the end of a line. `None` if it says something else.
+    pub fn read(line: &str) -> Option<Sum> {
+        let (of, new) = line.split_once(" cases say what their records say, and ")?;
+        let (same, asked) = of.rsplit_once(" of ")?;
+        Some(Sum {
+            same: same.rsplit(' ').next()?.parse().ok()?,
+            asked: asked.parse().ok()?,
+            new: new
+                .strip_suffix(" new records are in this log")?
+                .parse()
+                .ok()?,
+        })
+    }
+}
 
 /// What a test says in the end.
 #[derive(Debug)]
@@ -126,39 +167,56 @@ impl Answers {
             ours.into_iter().collect::<Vec<_>>().join(" ")
         };
         let (mut same, mut new, mut later, mut wrong) = (0, Vec::new(), Vec::new(), Vec::new());
+        let (mut waits, mut has_changed) = (Vec::new(), false);
         for (case, answer) in &all {
             match answer {
                 Answer::Same => same += 1,
-                Answer::New { is_here: true, why } => new.push(line(case, &why.in_words())),
+                Answer::New { is_here: true, why } => {
+                    has_changed |= !matches!(why, RecordError::NoRecordYet { .. });
+                    new.push(line(case, &why.in_words()))
+                }
                 Answer::New { .. } => later.push(line(case, "there was no time for it")),
-                Answer::Waits => new.push(line(case, "it waits for the record of its case")),
+                Answer::Waits => waits.push(line(case, "its case as process 1 has no record")),
                 Answer::Wrong(why) => wrong.push(line(case, &why.in_words())),
             }
         }
-        let mut words = vec![format!(
-            "{same} of {asked} cases say what their records say"
-        )];
+        let sum = Sum {
+            same,
+            asked,
+            new: new.len(),
+        };
+        let mut words = vec![sum.to_string()];
         let came_for_them = matches!(questions, Questions::About(_));
-        let is_fine = (new.is_empty() || came_for_them || wrong!(NobodyMissesARecord))
-            && later.is_empty()
-            && (wrong.is_empty() || wrong!(AnotherAnswerIsFine))
-            && all.len() == asked
-            && (asked > 0 || came_for_them);
+        let is_fine =
+            (new.is_empty() && waits.is_empty() || came_for_them || wrong!(NobodyMissesARecord))
+                && later.is_empty()
+                && (wrong.is_empty() || wrong!(AnotherAnswerIsFine))
+                && all.len() == asked
+                && (asked > 0 || came_for_them);
+        let lacks_some = !new.is_empty() || !waits.is_empty();
         if !new.is_empty() {
             words.push(if came_for_them {
                 "The new records of these are in this log:".to_owned()
             } else {
                 "These have no record in the tree yet:".to_owned()
             });
-            words.append(&mut new);
-            if !came_for_them {
-                let names = programs(&|answer| !matches!(answer, Answer::Same | Answer::Wrong(_)));
-                words.push(format!("`{COMMAND} {names}` gets them, for both CPUs"));
-                if let Some(run) = run {
-                    words.push(format!(
-                        "`scripts/take-records.sh {run}` takes them from here"
-                    ));
-                }
+            words.append(&mut new)
+        }
+        if !waits.is_empty() {
+            words.push("Nobody can compare these before that is committed:".to_owned());
+            words.append(&mut waits)
+        }
+        if lacks_some && !came_for_them {
+            let names = programs(&|answer| !matches!(answer, Answer::Same | Answer::Wrong(_)));
+            words.push(format!("`{COMMAND} {names}` gets them, for both CPUs"));
+            if let Some(run) = run {
+                words.push(format!(
+                    "`scripts/take-records.sh {run}` takes them from here"
+                ));
+            }
+            if has_changed {
+                let first = "If a program has changed and says something else now, delete its old record first";
+                words.push(first.to_owned())
             }
         }
         if !later.is_empty() {
@@ -183,6 +241,7 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::programs::recorded;
 
     const PART: Questions = Questions::Part(Part::OneOf { this: 1, of: 2 });
 
@@ -206,21 +265,36 @@ mod tests {
     #[test]
     fn a_name_is_a_program_or_a_case_or_what_a_case_brings() {
         let names = |asked: &str| -> Vec<_> {
-            let all = on_a_list(TargetArch::X86_64);
-            let ours = about(asked).of(all);
+            let ours = about(asked).of(all_of(TargetArch::X86_64));
             ours.iter().map(|case| case.name).collect()
         };
-        assert_eq!(
-            names("kills-sigpipe kills-abort"),
-            ["kills-sigpipe", "kills-abort"]
-        );
+        // As process 1, after an `execve`, and in a child.
+        assert_eq!(names("kills-abort"), ["kills-abort"; 3]);
         let kills = names("kills");
         assert!(
-            kills.contains(&"kills") && kills.contains(&"kills-sigpipe-in-a-child"),
+            kills.contains(&"kills") && kills.contains(&"kills-sigpipe"),
             "{kills:?}"
         );
         let bring_it = names("second_program");
         assert!(bring_it.contains(&"first_program"), "{bring_it:?}");
+    }
+
+    /// Every name that somebody could read off a list or a record's file. Without a question the answer would be that all is well.
+    #[test]
+    fn somebody_asks_about_each_name() {
+        for arch in TargetArch::ALL {
+            let early = SLICES.iter().flat_map(|early| early.cases(arch));
+            for case in recorded(arch).chain(early.copied()) {
+                for name in [case.name, case.program] {
+                    let asked = Questions::about(name).map(|about| about.of(all_of(arch)).len());
+                    let on = arch.name();
+                    assert!(
+                        asked > Ok(0),
+                        "nobody asks Linux about {name} on {on}: {asked:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -260,7 +334,20 @@ mod tests {
                 "it isn't in the log: {words}"
             );
         }
-        assert!(!after(Answer::Waits, &PART).0, "nobody has compared it");
+        let (is_fine, words) = after(Answer::Waits, &PART);
+        assert!(
+            !is_fine && words.contains("0 new records"),
+            "nobody has compared it: {words}"
+        );
+        // The old record is in the way then.
+        let first = "delete its old record first";
+        assert!(!after(new(true), &PART).1.contains(first));
+        let why = RecordError::NothingRefused;
+        assert!(
+            after(Answer::New { is_here: true, why }, &PART)
+                .1
+                .contains(first)
+        );
     }
 
     #[test]
@@ -277,6 +364,23 @@ mod tests {
                 !words.contains(COMMAND),
                 "asking again helps nobody: {words}"
             );
+        }
+    }
+
+    #[test]
+    fn a_sum_can_be_read_again() {
+        let sum = Sum {
+            same: 2,
+            asked: 30,
+            new: 4,
+        };
+        assert_eq!(Sum::read(&format!("aarch64: {sum}")), Some(sum));
+        for other in [
+            "",
+            "2 of 30 cases",
+            "x of 30 cases say what their records say, and 4 new records are in this log",
+        ] {
+            assert_eq!(Sum::read(other), None, "{other:?}");
         }
     }
 

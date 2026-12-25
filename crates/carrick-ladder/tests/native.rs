@@ -249,7 +249,7 @@ fn a_child_does_what_process_1_does() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            ask::Questions,
+            ask::{Questions, in_a_child},
             native::{Linux, record_of},
             part::Part,
             programs::{Case, TargetArch, otherwise_in_a_child, slice_2},
@@ -262,7 +262,7 @@ fn a_child_does_what_process_1_does() {
         };
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::with_children(arch).expect("a container with our programs");
-        let cases = questions.of(slice_2(arch).map(|case| case.in_a_child()));
+        let cases = questions.of(in_a_child(arch));
         agrees(&linux, &questions, &cases);
         if matches!(questions, Questions::About(_)) {
             // The rest is about records that are committed.

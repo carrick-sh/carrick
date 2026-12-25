@@ -153,6 +153,11 @@ carrick_wire::mistakes! {
     /// Somebody mistypes the name of a program that they want a record of. Nobody is asked, and the answer is that all is well.
     AnUnknownNameIsFine => ["carrick-ladder ask::tests::a_name_that_nobody_has_is_an_error"
         says "assertion `left == right` failed"];
+    /// The record of a case in a child of process 1 has a name of its own, and no test knows who that is.
+    NobodyAsksAboutAChild => ["carrick-ladder ask::tests::somebody_asks_about_each_name"
+        says "nobody asks Linux about"];
+    /// A run asked about no case at all, and there is no new record. That looks as if Linux had said what the records say.
+    NobodyWasAsked => ["carrick-ladder take::tests::a_log_has_its_records" says "something is wrong"];
     /// A pull request has a program without a record, and its checks are green: whoever comes for new records is glad about them, and
     /// here everybody is.
     NobodyMissesARecord => ["carrick-ladder ask::tests::a_new_record_is_fine_only_for_whoever_came_for_it"

@@ -8,7 +8,7 @@
 # The programs have to be committed and pushed, and to be on our lists. No pull request is needed, and none of its checks.
 #
 #   ask-linux.sh NAME...          a program, or one of its cases
-#   ask-linux.sh --run NUMBER     the same with a run that somebody else has started
+#   ask-linux.sh --run NUMBER     the same with a run that somebody else has started, of the commit that is here
 #   ask-linux.sh --here NAME...   asks the Linux of this machine, and only prints what it says. GitHub's machines do this. It
 #                                 needs Docker
 #
@@ -39,18 +39,37 @@ case ${1:?which programs?} in
     [ "$there" = "$(git rev-parse HEAD)" ] || { echo "push $branch first: GitHub has another commit of it, or none" >&2; exit 1; }
     # It answers with the address of the run.
     page=$(gh workflow run ask-linux.yml --repo "${repo#repos/}" --ref "$branch" --raw-field "programs=$*") || {
-        echo "Somebody else may be allowed to start it, on $branch with the programs \"$*\". Then: $0 --run NUMBER" >&2
+        cat >&2 <<END
+No run was started, and above is why. If GitHub doesn't know ask-linux.yml, $branch is older than that: merge main. If you may
+not start one, ask somebody who may: ask-linux.yml, on $branch, with the programs "$*". Then: $0 --run NUMBER
+END
         exit 1
     }
     run=${page##*/}
+    [ -n "$run" ] || { echo "a run has begun, and this \`gh\` doesn't say which. Look for its number, and then: $0 --run NUMBER" >&2; exit 1; }
     ;;
 esac
 case $run in
 '' | *[!0-9]*) echo "\"$run\" is no number of a run" >&2; exit 1 ;;
 esac
 
+# Of another commit its records may be of other programs, or of ours run in another way.
+of=$(gh api "$repo/actions/runs/$run" --jq .head_sha)
+[ "$of" = "$(git rev-parse HEAD)" ] || {
+    echo "run $run is of commit $of, and here is $(git rev-parse HEAD). Nothing is written" >&2
+    exit 1
+}
 echo "waiting for run $run" >&2
-while state=$(gh api "$repo/actions/runs/$run" --jq '"\(.status) \(.conclusion) \(.html_url)"') && [ "${state%% *}" != completed ]; do
+failed=0
+while :; do
+    if state=$(gh api "$repo/actions/runs/$run" --jq '"\(.status) \(.conclusion) \(.html_url)"'); then
+        failed=0
+        case $state in completed\ *) break ;; esac
+    else
+        # The run goes on, whether GitHub answers or not.
+        failed=$((failed + 1))
+        [ "$failed" -lt 30 ] || { echo "GitHub doesn't answer any more. Later: $0 --run $run" >&2; exit 1; }
+    fi
     sleep 10
 done
 scripts/take-records.sh "$run"
