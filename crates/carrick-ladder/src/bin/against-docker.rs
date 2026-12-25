@@ -8,7 +8,8 @@
 //! ```
 //!
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
-//! itself. It is in the program's time too. It ends too soon for a second, so it has to last ten times as long as the program's start.
+//! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
+//! each start has a machine of its own.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
 //! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
@@ -32,7 +33,9 @@ use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     cpus::{self, Counted, Known, TwoCpus},
     native::RecordStatus,
-    programs::{self, Rounds, Spec, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir},
+    programs::{
+        self, Rounds, Spec, Starts, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir,
+    },
     run::{launch, status},
     times::{
         Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, Setting, TURNS, by_turns,
@@ -160,8 +163,6 @@ got some of them, the timed one had fewer, and nobody can tell."
         )
     };
     let mut answers = Vec::new();
-    // Only a program with memory needs it, and then once is enough.
-    let mut start = None;
     for timed in asked.programs() {
         if let Some(why) = has_small_pages(&timed, setting)
             && looks.is_empty()
@@ -176,10 +177,9 @@ got some of them, the timed one had fewer, and nobody can tell."
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
-            let start = start.get_or_insert_with(|| time(&Timed::START));
-            let touch = judged.first_touch(&timed, &time(&touch), start);
+            let touch = judged.first_touch(&touch, &time(&touch));
             println!("{touch}");
-            answers.extend(touch.answer)
+            answers.push(touch.answer())
         }
     }
     for (name, why) in asked.missing() {
@@ -238,10 +238,13 @@ fn two_cpus() -> Result<TwoCpus, String> {
 /// The same for people.
 fn said_as(timed: &Timed) -> String {
     match timed.rounds {
-        Some(Rounds(0)) if timed.memory.is_none() => {
-            format!("the start of {}, no round", timed.name)
+        Some(Rounds(0)) => {
+            let Starts(starts) = timed.starts;
+            format!(
+                "the first touch of the memory of {}, {starts} starts",
+                timed.name
+            )
         }
-        Some(Rounds(0)) => format!("the first touch of the memory of {}, no round", timed.name),
         Some(Rounds(rounds)) => format!("{} with {rounds} rounds", timed.name),
         None => timed.name.to_owned(),
     }
@@ -271,8 +274,8 @@ fn uses_much(machine: &Machine) {
         "how it ends that has 512 MiB in use"
     );
 }
-/// On a machine of its own, so that nothing of ours runs while it is Docker's turn. Starting and stopping that
-/// isn't in the time, as starting a container isn't.
+/// Each start on a machine of its own, so that nothing of ours runs while it is Docker's turn, and so that nobody has had its memory.
+/// Starting and stopping that isn't in the time, as starting a container isn't.
 fn on_carrick(
     kernel: &System,
     timed: &Timed,
@@ -282,52 +285,75 @@ fn on_carrick(
 ) -> OnCarrick {
     let name = said_as(timed);
     within(&format!("carrick, with `{name}`,"), || {
-        let machine = machine(kernel).start(LIMIT).expect("a machine");
-        let on_our_cpus = two.known != Known::Virtual;
-        if on_our_cpus {
-            // The one that watches for a machine that hangs is among them.
-            let ours = cpus::of_our_threads().expect("Linux says where they may run");
-            assert!(
-                two.have(&ours),
-                "a thread of carrick's isn't tied: {ours:?}"
-            );
+        let look = || (two.known != Known::Virtual).then(counted);
+        let (before, busy) = (look(), cpu_time());
+        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, two, has_been));
+        let runs: Vec<_> = runs.collect();
+        let (after, busy) = (look(), cpu_time() - busy);
+        for once in &runs {
+            if let Err(why) = right.is(once.status, &once.output) {
+                panic!("{name} on carrick: {why}")
+            }
         }
-        if let HasBeen::Used = has_been {
-            uses_much(&machine)
-        }
-        let look = || on_our_cpus.then(counted);
-        let args = timed.args();
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let launch = LaunchSpec {
-            // As in Docker, where `times` reads a pipe.
-            stdout: Stdio::Piped,
-            ..launch(programs::named(timed.program), &args)
-        };
-        let before = look();
-        let (start, busy) = (Instant::now(), cpu_time());
-        let output = machine.run(launch).and_then(Running::wait_with_output);
-        let (took, cpu) = (start.elapsed(), cpu_time() - busy);
-        let after = look();
-        let output = output.expect("it runs");
-        let refused = machine.entry_refusals();
-        machine.shutdown(Duration::ZERO).expect("every CPU halts");
-        let status = status(output.end);
-        if let Err(why) = right.is(status, &output.stdout.bytes) {
-            panic!("{name} on carrick: {why}")
-        }
+        // Linux counts in tens of milliseconds, and a start may take less. So nobody can tell what was taken from one of them.
         let taken = before.zip(after).map(|(before, after)| {
-            let taken = two.taken(&before, &after, cpu);
+            let taken = two.taken(&before, &after, busy);
             taken.expect("Linux counts for both CPUs")
         });
         let run = Run {
-            took,
-            cpu,
-            status,
-            bytes: output.stdout.bytes.len() as u64,
+            took: runs.iter().map(|once| once.took).sum(),
+            cpu: runs.iter().map(|once| once.cpu).sum(),
+            status: runs.last().expect("it starts at least once").status,
+            bytes: runs.iter().map(|once| once.output.len() as u64).sum(),
             taken,
         };
-        OnCarrick { run, refused }
+        OnCarrick {
+            run,
+            refused: runs.iter().map(|once| once.refused).sum(),
+        }
     })
+}
+/// What one start took.
+struct Once {
+    took: Duration,
+    cpu: Duration,
+    status: RecordStatus,
+    output: Vec<u8>,
+    refused: u64,
+}
+fn once_on_carrick(kernel: &System, timed: &Timed, two: TwoCpus, has_been: HasBeen) -> Once {
+    let machine = machine(kernel).start(LIMIT).expect("a machine");
+    if two.known != Known::Virtual {
+        // The one that watches for a machine that hangs is among them.
+        let ours = cpus::of_our_threads().expect("Linux says where they may run");
+        assert!(
+            two.have(&ours),
+            "a thread of carrick's isn't tied: {ours:?}"
+        );
+    }
+    if let HasBeen::Used = has_been {
+        uses_much(&machine)
+    }
+    let args = timed.args();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let launch = LaunchSpec {
+        // As in Docker, where `times` reads a pipe.
+        stdout: Stdio::Piped,
+        ..launch(programs::named(timed.program), &args)
+    };
+    let (start, busy) = (Instant::now(), cpu_time());
+    let output = machine.run(launch).and_then(Running::wait_with_output);
+    let (took, cpu) = (start.elapsed(), cpu_time() - busy);
+    let output = output.expect("it runs");
+    let refused = machine.entry_refusals();
+    machine.shutdown(Duration::ZERO).expect("every CPU halts");
+    Once {
+        took,
+        cpu,
+        status: status(output.end),
+        output: output.stdout.bytes,
+        refused,
+    }
 }
 
 /// As `times` does it in the container.
@@ -394,20 +420,21 @@ impl Image {
     /// What the Linux says that runs our containers. On a Mac that is another one than anybody can ask from outside.
     fn setting(&self) -> Setting {
         // Any program will do.
-        let run = self.time(programs::named("forks"), &["1".to_owned()]);
+        let run = self.time(Starts(1), programs::named("forks"), &["1".to_owned()]);
         run.huge.setting
     }
     /// `times` starts this program and reads what it writes, all inside the container.
-    fn time(&self, program: &Spec, args: &[String]) -> InDocker {
+    fn time(&self, Starts(starts): Starts, program: &Spec, args: &[String]) -> InDocker {
         let (times, program) = (format!("/{}", file(&TIMES)), format!("/{}", file(program)));
         let args = args.iter().map(String::as_str);
-        let words = [times.as_str(), &program].into_iter().chain(args);
+        let starts = starts.to_string();
+        let words = [times.as_str(), &starts, &program].into_iter().chain(args);
         let words = self.says(&words.collect::<Vec<_>>());
         InDocker::read(&words, &self.cpus).unwrap_or_else(|| panic!("`times` said {words:?}"))
     }
     fn run(&self, timed: &Timed, right: &Right) -> InDocker {
-        let run = self.time(programs::named(timed.program), &timed.args());
-        if let Err(why) = right.is_as_long(&run) {
+        let run = self.time(timed.starts, programs::named(timed.program), &timed.args());
+        if let Err(why) = right.is_as_long(&run.run, timed.starts) {
             panic!("{} in Docker: {why}", said_as(timed))
         }
         run
