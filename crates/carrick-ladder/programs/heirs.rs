@@ -339,7 +339,9 @@ fn whoever_ignores_them() {
         let over = number.reader().take() as u64;
         has_ended(parent);
         say(b"  a wait finds nobody ", (anybody() == 0).into());
-        say(b"  a signal for the orphan ", call(KILL, [over, 0]));
+        // Real Linux lets go of it a moment after the parent's end can be seen.
+        let answer = until_some(|| Some(call(KILL, [over, 0])).filter(|&answer| answer != 0));
+        say(b"  a signal for the orphan ", answer);
     });
     ended(ignores, 0)
 }
