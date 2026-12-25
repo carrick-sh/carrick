@@ -1,7 +1,7 @@
 {
   "program": "sched_setaffinity",
   "arch": "x86_64",
-  "program_sha256": "a703ed0f47672c95fb672ed97af17a3196a5c3e96ddde225fecb65de9e30476e",
+  "program_sha256": "39937d1b6491ed0e2fd675cfd78f075fc7df82330e01dddcba9885f5037fd13a",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a619ce4e4b6e97611a4ec2eedb78570bd9d66168b725e40d399b6fcdfbf7ddcf",
+    "by_sha256": "1a0b9032b70b4175ec93945905d71d394e338d935869bf37b0a6a55b5c9ebe51",
     "noticed": [
       1,
       9,

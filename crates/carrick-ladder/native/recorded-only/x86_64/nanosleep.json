@@ -1,7 +1,7 @@
 {
   "program": "nanosleep",
   "arch": "x86_64",
-  "program_sha256": "a2eae0f48f6250a9e9ef3d4bf1d873115efc1c279ed378c358c08f181325bdb6",
+  "program_sha256": "eea8975ef8f8065ef57bcb6b6c37c174b71e836a58e935143431bdb3572499c7",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0757b453384eaaca33b3f0db29bfe9a8b843e6ee67374740c7fb5b111cb62b55",
+    "by_sha256": "c77405cd8b004ff78feff7b45d9c7f88503e37145808fa29f63f8585d4134014",
     "noticed": [
       1,
       35,

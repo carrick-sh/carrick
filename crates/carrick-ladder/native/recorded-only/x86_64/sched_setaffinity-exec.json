@@ -1,7 +1,7 @@
 {
   "program": "sched_setaffinity",
   "arch": "x86_64",
-  "program_sha256": "a703ed0f47672c95fb672ed97af17a3196a5c3e96ddde225fecb65de9e30476e",
+  "program_sha256": "39937d1b6491ed0e2fd675cfd78f075fc7df82330e01dddcba9885f5037fd13a",
   "args": [
     "exec"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ad9ec19e57d81379120c51ec87131fab6f5be4f8160f83acc4089efc9567e62d",
+    "by_sha256": "609ce0935db5d5a15ef95600c972adf08e7c7138d0fdcd4debb97ac263e6c076",
     "noticed": [
       1,
       59,

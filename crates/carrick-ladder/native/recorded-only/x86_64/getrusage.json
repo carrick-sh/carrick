@@ -1,7 +1,7 @@
 {
   "program": "getrusage",
   "arch": "x86_64",
-  "program_sha256": "e60e8c6a21e1673e9cfa3182a27533b526a835559e01d66fc342231dd5565308",
+  "program_sha256": "b2d32324964e6ed496730a08251bd04d3c93536ce95fee09308cc87217142f21",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "31448378175f1775dc77d45bc447bc8b6e4595db078e713e36d1a33d80a65259",
+    "by_sha256": "17ff30334fd66ad27dd414aea6996dd002ba8e30ab2828b81d3f2c7945f53960",
     "noticed": [
       1,
       9,

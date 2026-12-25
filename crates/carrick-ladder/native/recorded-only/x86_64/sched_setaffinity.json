@@ -1,7 +1,7 @@
 {
   "program": "sched_setaffinity",
   "arch": "x86_64",
-  "program_sha256": "a703ed0f47672c95fb672ed97af17a3196a5c3e96ddde225fecb65de9e30476e",
+  "program_sha256": "39937d1b6491ed0e2fd675cfd78f075fc7df82330e01dddcba9885f5037fd13a",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a9677db08c667efbfcba6096ebc1bfe7bcae4e89491458127e85d0c6c46f4ff2",
+    "by_sha256": "0d8422a3d06d0018d6bb381b84403a97fa1ff8dc471bab64f251046a8b3401f7",
     "noticed": [
       1,
       203,

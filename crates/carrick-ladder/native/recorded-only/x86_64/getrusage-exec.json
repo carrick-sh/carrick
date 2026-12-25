@@ -1,7 +1,7 @@
 {
   "program": "getrusage",
   "arch": "x86_64",
-  "program_sha256": "e60e8c6a21e1673e9cfa3182a27533b526a835559e01d66fc342231dd5565308",
+  "program_sha256": "b2d32324964e6ed496730a08251bd04d3c93536ce95fee09308cc87217142f21",
   "args": [
     "exec"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7a8ca13239ae2ce033c8e032c889520a7e9c2577ea8778a08a0aaa7b626296fa",
+    "by_sha256": "b9dfc60a8782b9570f3d7ebe4c8e7a0c8d295cc3b3b13a6062221fb0d9c806b3",
     "noticed": [
       1,
       9,

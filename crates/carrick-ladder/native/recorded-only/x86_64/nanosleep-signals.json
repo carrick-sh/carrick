@@ -1,7 +1,7 @@
 {
   "program": "nanosleep",
   "arch": "x86_64",
-  "program_sha256": "a2eae0f48f6250a9e9ef3d4bf1d873115efc1c279ed378c358c08f181325bdb6",
+  "program_sha256": "eea8975ef8f8065ef57bcb6b6c37c174b71e836a58e935143431bdb3572499c7",
   "args": [
     "signals"
   ],
