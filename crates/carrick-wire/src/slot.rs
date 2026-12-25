@@ -76,8 +76,11 @@ pub enum Request {
     /// Gives the host's stream this id.
     Open { stream: StreamId, offer: Offer },
     /// The host forgets the id. `after` requests about this stream went out before this one, its `Open` among them, and the
-    /// number may wrap. The host waits until it has seen them all, because one may still lie in another CPU's outbox. Then
-    /// it answers each with what had moved, a `Recv` of which nothing has come with [`HostError::Closed`], and this one last.
+    /// number may wrap. If the host has seen more than that, the kernel has lost count, and the machine stops.
+    ///
+    /// If it has seen fewer, one may still lie in another CPU's outbox. From piece 3.10 on, the host waits for that one. Then it
+    /// answers each with what had moved, a `Recv` of which nothing has come with [`HostError::Closed`], and this one last. Until
+    /// then no kernel closes a stream before it has every answer, and the host stops the machine then too.
     Close { stream: StreamId, after: u32 },
     /// The bytes from number `first` on go into this ring, at most `room` of them, and `room` is never 0. Answered when there
     /// are some, and `count` is how many came. A `count` of 0 without an error is the end of the stream.
@@ -191,7 +194,9 @@ impl Request {
                 let ring = span?;
                 let [room, ..] = news;
                 let room = low_half(room);
-                if !(1..=ring.len).contains(&room) && !crate::wrong!(MoreRoomThanTheRing) {
+                let is_nothing = room == 0 && !crate::wrong!(NoRoomIsAsked);
+                let is_too_much = room > ring.len && !crate::wrong!(MoreRoomThanTheRing);
+                if is_nothing || is_too_much {
                     return None;
                 }
                 Request::Recv {

@@ -676,15 +676,17 @@ impl Board {
     /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most. Whoever is in
     /// the way answers instead.
     ///
-    /// `after` requests about the stream went out before this one. Until programs read, the kernel closes a stream only once
-    /// it has an answer to each of them, so all have come (#4862).
+    /// `after` requests about the stream went out before this one, and as many have to have come. Until programs read, the
+    /// kernel closes a stream only once it has an answer to each of them, so none is still on its way (#4862).
     pub fn close(&self, stream: StreamId, after: u32) -> Result<Option<Way>, String> {
         let mut now = self.now();
         let sink = now.stream(stream)?;
         let come = sink.asked.wrapping_sub(1);
         // Both numbers may have wrapped, and then the later one is the smaller.
         let missing = after.wrapping_sub(come).cast_signed();
-        if missing > 0 && !wrong!(ClosesBeforeAllHasCome) {
+        let passes = missing > 0 && wrong!(ClosesBeforeAllHasCome)
+            || missing < 0 && wrong!(ACloseMayForgetSome);
+        if missing != 0 && !passes {
             return Err(format!(
                 "closes stream {} after {after} requests, and {come} have come",
                 stream.0
@@ -707,7 +709,11 @@ impl Board {
     }
     /// Nobody can lend a stream that has anything to read yet.
     pub fn recv(&self, stream: StreamId) -> Result<Reply, String> {
-        self.now().stream(stream)?;
+        let mut now = self.now();
+        let sink = now.stream(stream)?;
+        if wrong!(ARecvDoesntCount) {
+            sink.asked = sink.asked.wrapping_sub(1)
+        }
         Ok(refused(HostError::Unsupported))
     }
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
@@ -1218,17 +1224,21 @@ mod tests {
         assert_eq!(board.now().streams.len(), 0);
     }
 
-    /// It says how many requests came before it, and one may still be on its way. The host mustn't forget the stream then.
+    /// It says how many requests came before it. If one is still on its way, the host mustn't forget the stream. And if more have
+    /// come, the kernel has lost count.
     #[test]
     fn a_close_says_how_many_came_before_it() {
         let stream = StreamId(2);
-        for (come, after, missing) in [
+        for (come, after, wrong) in [
             (1, 1, false),
             (2, 2, false),
             (1, 2, true),
             (3, 5, true),
-            // The kernel's number has wrapped, and the host's hasn't yet.
+            (2, 1, true),
+            (1, 0, true),
+            // The kernel's number has wrapped, and the host's hasn't yet. Then the other way round.
             (u32::MAX, 0, true),
+            (0, u32::MAX, true),
             (0, 0, false),
         ] {
             let board = board();
@@ -1242,10 +1252,25 @@ mod tests {
             board.now().streams.insert(stream.0, sink);
             let closed = board.close(stream, after);
             let what = format!("{come} have come, and it says {after}");
-            assert_eq!(closed.is_err(), missing, "{what}");
+            assert_eq!(closed.is_err(), wrong, "{what}");
             let known = board.now().streams.contains_key(&stream.0);
-            assert_eq!(known, missing, "{what}");
+            assert_eq!(known, wrong, "{what}");
         }
+
+        // The host counts each kind of request itself.
+        let (board, offer) = (board(), Offer(3));
+        let sink = Sink {
+            job: JOB,
+            to: To::Memory(Weak::new()),
+            sending: 0,
+            closing: false,
+            asked: 0,
+        };
+        board.now().offers.insert(offer.0, sink);
+        board.open(stream, offer).expect("somebody offers it");
+        board.recv(stream).expect("it's open");
+        let closed = board.close(stream, 2);
+        assert_eq!(closed.err(), None, "after an `Open` and a `Recv`");
     }
 
     /// The machine goes while the pipes' thread still has something to write. Whoever hears that it's over finds that

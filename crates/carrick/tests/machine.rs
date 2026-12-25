@@ -65,6 +65,12 @@ fn slot_after(written: u64, request: Request) -> [u8; 128] {
     place.wrote(written);
     bytes.0
 }
+/// What the host reads in a slot with these bytes.
+fn asked_in(bytes: [u8; 128]) -> Option<Request> {
+    let mut bytes = Bytes(bytes);
+    let place = Racy::of(&mut bytes.0);
+    place.view::<Slot>(0).expect("aligned").asked().ok()
+}
 fn send_all(stream: u32, ring: Span) -> Request {
     Request::Send {
         stream: StreamId(stream),
@@ -120,11 +126,49 @@ impl Script {
         let (stream, offer) = (StreamId(stream), Offer(offer));
         self.call(Request::Open { stream, offer }, 0, None)
     }
-    /// A script may not know how often it has sent something, so it speaks only of the `Open`. The host doesn't mind if more
-    /// has come.
+    /// It says how many requests about the stream went out before it, or the host stops the machine.
     fn close(self, stream: u32) -> Script {
-        let (stream, after) = (StreamId(stream), 1);
-        self.call(Request::Close { stream, after }, 0, None)
+        let stream = StreamId(stream);
+        let (after, repeats) = self.asked_about(stream);
+        let close = slot(Request::Close { stream, after });
+        let mut all = self.step(Step::WRITE, 9, &close);
+        if repeats {
+            all = all.step(Step::REPEATED, 9, &[])
+        }
+        all.push(9).ring().wait(1).expect(9, 0, None)
+    }
+    /// How many requests about this stream it has sent, from its `Open` on. And whether a `REPEAT` has sent more: only `peer`
+    /// knows how many those were.
+    fn asked_about(&self, about: StreamId) -> (u32, bool) {
+        let (mut slots, mut asked, mut repeats) = (vec![None; SLOTS], 0, false);
+        for Step { what, n, bytes } in &self.0 {
+            let (request, times) = match *what {
+                Step::WRITE => {
+                    slots[*n as usize] = asked_in(*bytes);
+                    continue;
+                }
+                Step::ALL => {
+                    slots.fill(asked_in(*bytes));
+                    (slots[0], SLOTS as u32)
+                }
+                Step::PUSH => (slots.get(*n as usize).copied().flatten(), 1),
+                Step::REPEAT => (slots[*n as usize], 0),
+                _ => continue,
+            };
+            match request {
+                Some(Request::Open { stream, .. }) if stream == about => {
+                    (asked, repeats) = (1, false)
+                }
+                Some(Request::Send { stream, .. } | Request::Recv { stream, .. })
+                    if stream == about =>
+                {
+                    asked += times;
+                    repeats |= *what == Step::REPEAT
+                }
+                _ => {}
+            }
+        }
+        (asked, repeats)
     }
     fn report(self, job: u32, news: News) -> Script {
         let job = JobId(job);
@@ -283,6 +327,8 @@ fn a_malformed_slot_stops_the_machine() {
             ("reading from nowhere", script().ask(5, recv(2)), "stream 2, which isn't open"),
             ("closing twice", script().open(2, 1).close(2).ask(5, close(2, 1)), "stream 2, which isn't open"),
             ("closing before all has come", script().open(2, 1).ask(5, close(2, 2)), "closes stream 2 after 2 requests, and 1 have come"),
+            ("closing after more than it says", script().open(2, 1).ask(5, close(2, 0)), "closes stream 2 after 0 requests, and 1 have come"),
+            ("closing without a word of a `Recv`", script().open(2, 1).call(recv(2), 0, Some(HostError::Unsupported)).ask(5, close(2, 1)), "closes stream 2 after 1 requests, and 2 have come"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
             ("an end before the start", script().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Launched"),
             ("two ends", good().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Ended"),
