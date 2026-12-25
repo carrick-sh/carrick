@@ -170,7 +170,9 @@ impl Pipe {
 /// Carrick has no `/proc` yet, and with one CPU it doesn't need any here: a process runs until it sleeps or ends, and then the next one
 /// does, in the order in which they were woken. So process 1 sleeps in its wait as soon as anybody else runs. But a parent whose next
 /// step needs its child's end may run before the child does. So it waits for that end itself: [`CHILD_ENDS`].
-fn until(process: u64, state: u8) {
+///
+/// `false` if there is no `/proc`.
+fn until(process: u64, is: impl Fn(u8, &[u8]) -> bool) -> bool {
     let mut path = [0; 32];
     let mut len = 0;
     let mut put = |byte| {
@@ -189,17 +191,35 @@ fn until(process: u64, state: u8) {
     loop {
         let file = call(OPENAT, [0, path.as_ptr() as u64]);
         if file < 0 {
-            return;
+            return false;
         }
-        let mut stat = [0u8; 256];
-        call(READ, [file as u64, stat.as_mut_ptr() as u64, 256]);
+        let mut stat = [0u8; 512];
+        call(READ, [file as u64, stat.as_mut_ptr() as u64, 512]);
         must(call(CLOSE, [file as u64]));
         // Behind the name, which is in brackets.
         let name = stat.iter().rposition(|&byte| byte == b')');
-        let its = name.and_then(|name| stat.get(name + 2));
-        if its.is_none_or(|its| *its == state) {
-            return;
+        let mut its = stat[name.map_or(0, |name| name + 2)..].split(|&byte| byte == b' ');
+        let state = its.next().and_then(|state| state.first());
+        // The state is field 3, and this one field 35.
+        let place = its.nth(31).unwrap_or(b"");
+        if name.is_none() || state.is_none_or(|&state| is(state, place)) {
+            return true;
         }
+    }
+}
+
+/// Until process 1 sleeps in the call that it makes next, and has seen what there is to see before.
+///
+/// The state alone doesn't say that. A process can have it a moment before it stops, while it still looks at its children. But field
+/// 35 is 0 until it has really stopped.
+///
+/// And on a Linux where somebody listens to our calls, process 1 may have stopped because its call hasn't been let through yet.
+/// Whoever listens answers them in the order in which they came, and each look makes calls of its own. So by the second look that
+/// one has been let through. If process 1 has stopped again, it is in there.
+fn until_it_sleeps(process: u64) {
+    let sleeps = |state, place: &[u8]| state == b'S' && place != b"0";
+    if until(process, sleeps) {
+        until(process, sleeps);
     }
 }
 
@@ -281,7 +301,7 @@ impl Child {
     fn does(self, step: u8) -> i64 {
         self.orders.put(step);
         if step == ENDS {
-            until(self.number, b'Z');
+            until(self.number, |state, _| state == b'Z');
             0
         } else {
             i64::from(self.answers.take() as i8)
@@ -554,8 +574,15 @@ fn what_it_sends_at_its_end() {
 fn what_a_sleeper_hears() {
     title(b"process 1 sleeps in a wait for its group, and A and B are its children\n");
     // Whoever is the second letter's child does its step. `outside` has a group of its own at first.
-    let asleep = |words: &[u8], kinds: [u64; 2], outside: bool, options: u64, script: &[u8]| {
-        let row = [Child::new(10, kinds[0]), Child::new(11, kinds[1])];
+    //
+    // Linux may wake a process that sleeps in a wait for no reason that a program can see. Then that one looks at its children again,
+    // and if there is none of the right kind just then, it says so, and rightly. So where B comes only after A isn't of that kind any
+    // more, there is a third one. It stays in the group and does nothing until the wait is over.
+    let asleep = |words: &[u8], kinds: &[u64], outside: bool, options: u64, script: &[u8]| {
+        let two = [Child::new(10, kinds[0]), Child::new(11, kinds[1])];
+        let third = kinds.get(2).map(|&kind| Child::new(12, kind));
+        let all = [two[0], two[1], third.unwrap_or(two[1])];
+        let row = &all[..kinds.len()];
         if outside {
             row[1][0].can(&[GOES])
         }
@@ -564,7 +591,7 @@ fn what_a_sleeper_hears() {
         let teller = must(call(CLONE, [SIGCHLD]));
         if teller == 0 {
             news.take();
-            until(me, b'S');
+            until_it_sleeps(me);
             for step in script.split(|&byte| byte == b' ') {
                 if let &[who, step] = step {
                     row[usize::from(who - b'A')][0].can(&[step])
@@ -582,19 +609,19 @@ fn what_a_sleeper_hears() {
             }
         }
         news.close();
-        is_over(&row)
+        is_over(row)
     };
     let (ordinary, clone) = (SIGCHLD, 0);
     asleep(
         b"  B, a \"clone\" child, tries to become another program, and ends, and A ends ",
-        [ordinary, clone],
+        &[ordinary, clone],
         false,
         0,
         b"Bf Be Ae",
     );
     asleep(
         b"  B, a \"clone\" child, becomes another program, and ends ",
-        [ordinary, clone],
+        &[ordinary, clone],
         false,
         0,
         b"Bx Be",
@@ -602,14 +629,14 @@ fn what_a_sleeper_hears() {
     title(b"the same with a wait for \"clone\" children, and both are\n");
     asleep(
         b"  A becomes another program, B comes, and ends ",
-        [clone, clone],
+        &[clone, clone, clone],
         true,
         WCLONE,
         b"Ax Bc Be",
     );
     asleep(
         b"  A becomes another program, and ends ",
-        [clone, clone],
+        &[clone, clone],
         true,
         WCLONE,
         b"Ax Ae",
