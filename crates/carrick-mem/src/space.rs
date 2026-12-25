@@ -1585,10 +1585,12 @@ impl<S: Sys> Space<S> {
             }
             let moved = self.layout.write(at, me, |layout, at| {
                 let mut moved = self.move_step(at, layout, moves, left, &mut spare, &mut old);
+                // A step that lacks a page table hasn't moved anything. It comes again, after that has come.
                 while let Ok(Some(left)) = moved
                     && wrong!(AMoveKeepsTheList)
+                    && let Ok(after) = self.move_step(at, layout, moves, left, &mut spare, &mut old)
                 {
-                    moved = self.move_step(at, layout, moves, left, &mut spare, &mut old)
+                    moved = Ok(after)
                 }
                 moved
             });
@@ -1683,7 +1685,7 @@ impl<S: Sys> Space<S> {
                 return false;
             };
             let nr = BlockNr::of(part.start);
-            if layout.front.is_empty(nr) {
+            if layout.front.is_empty(nr) && !wrong!(GivingUpLeavesItsBlocks) {
                 self.block_goes(at, layout, nr, &mut old)
             }
             old.release(at);
@@ -2762,6 +2764,7 @@ impl<S: Sys> Mappings<'_, S> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leaves {
     Nothing,
-    /// One like it, which nobody has touched any page of.
+    /// One like it. All its pages have moved, so each shows zeros until somebody touches it again. The mapping itself still counts as
+    /// touched.
     Zeros,
 }

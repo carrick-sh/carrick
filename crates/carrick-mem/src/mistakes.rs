@@ -578,6 +578,9 @@ carrick_wire::mistakes! {
     /// It's killed before the first page has moved, and moves them all the same.
     AMoveIsDeaf => ["carrick-ladder moves::a_kill_leaves_no_half_moved_mapping"
         says "no kill came in time"];
+    /// It finds no memory, and what it has brought to the new place stays there, though nothing is in it.
+    GivingUpLeavesItsBlocks => ["carrick-ladder moves::a_move_that_gives_up_leaves_no_block"
+        says "in use after a move without memory"];
     /// The first block that a mapping leaves is the last that it comes to, and goes when it's empty in between.
     ABlockGoesBeforeItsPagesCome => ["carrick-ladder rows::a_move_to_the_next_pages"
         says "PAGE: nobody has touched this block"];

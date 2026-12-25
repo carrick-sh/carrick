@@ -289,6 +289,9 @@ enum Touches {
 }
 /// One CPU moves a mapping to a place where another one was. It is stopped as its first pages have lost their entries, and
 /// another CPU touches a page. Nobody finds a hole at the new place, or a page of zeros.
+///
+/// Somebody has touched some pages of each step, and the first and the last of all. `random_moves_keep_every_byte` looks at every
+/// page.
 fn a_touch_beside_a_move(cx: &mut Cx) {
     static FIRST_STEP: Meeting = Meeting::new("a touch comes in the first step of a move");
     /// In the block of the first pages that move.
@@ -296,6 +299,9 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
     const TO: usize = 4 * BLOCK + 3;
     let mut mover = (cx.cpu.0 == 0).then(|| FIRST_STEP.stays(cx.rounds()));
     let mut other = (cx.cpu.0 == 1).then(|| FIRST_STEP.comes(cx.rounds()));
+    /// Fewer than the shortest step has.
+    const APART: usize = 31;
+    let some = || (0..LEN).step_by(APART).chain([LEN - 1]);
     let flushes = || OneEach::counts()[Count::Flush as usize];
     let space = Active::shared(cx).leave();
     for round in 0..cx.rounds() as usize {
@@ -307,7 +313,9 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
                 map(cx, space, Some(place(BESIDE)), 1, WRITE).expect("room");
                 fill(cx, space, BESIDE, 1);
                 map(cx, space, Some(from.start), LEN, WRITE).expect("room");
-                fill(cx, space, FIRST, LEN);
+                for page in some() {
+                    fill(cx, space, FIRST + page, 1)
+                }
                 map(cx, space, Some(to.start), LEN, READ).expect("room")
             });
             // Without a child, the page beside needs no copy, but only the right that it lost to the fork. So the touch gets it when it
@@ -357,7 +365,9 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
         cx.meet();
         if mover.is_some() {
             Active::with(cx, &space, |cx, space| {
-                moved(cx, space, FIRST, LEN, TO);
+                for page in some() {
+                    moved(cx, space, FIRST + page, 1, TO + page);
+                }
                 assert!(is_gone(cx, space, FIRST + LEN - 1));
                 unmap(cx, space, pages(0, 8 * BLOCK)).expect("room")
             });

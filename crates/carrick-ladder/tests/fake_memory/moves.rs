@@ -257,6 +257,42 @@ fn a_move_without_memory() {
     })
 }
 
+/// A move finds no memory after it has brought a block to the new place, where nothing was. That block goes again, so as much is in use
+/// as before.
+#[test]
+fn a_move_that_gives_up_leaves_no_block() {
+    alone("moves::a_move_that_gives_up_leaves_no_block", || {
+        once(16 << 20, |cx| {
+            let mut refused = 0;
+            for n in 0.. {
+                let space = Active::own(cx);
+                map(cx, &space, Some(here((0, 1)).start), BLOCK + 20, WRITE).expect("room");
+                fill(cx, &space, FROM.0, FROM.1);
+                cx.drain();
+                let before = left();
+                let (done, no) = Refuse::Only(n)
+                    .during(|| relocate(cx, &space, here(FROM), here(TO), Leaves::Nothing));
+                cx.drain();
+                if done.is_err() {
+                    refused += 1;
+                    assert_eq!(
+                        left(),
+                        before,
+                        "in use after a move without memory, request {n}"
+                    )
+                }
+                drop(space);
+                if !no {
+                    break;
+                }
+            }
+            println!("{refused} moves had no memory");
+            assert!(refused > 1, "one of them has brought a block before");
+            nothing_is_out(cx, "all that")
+        })
+    })
+}
+
 /// A page goes from a list that a child has too, and there is no memory for a list of one's own. So it stays there, where nobody sees
 /// it. A mapping that gets longer up to there begins with zeros all the same, and so does the end of one that moves there.
 #[test]
