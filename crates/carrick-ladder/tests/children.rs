@@ -628,6 +628,30 @@ fn cases_that_run_already() {
     })
 }
 
+/// Of all that `prctl` asks for, the names come first. Of the rest, nobody has written enough yet.
+#[test]
+fn a_thread_is_called_as_on_linux() {
+    alone(|| {
+        let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
+        let case = cases.find(|case| case.name == "prctl");
+        let case = case.expect("it's on an early list");
+        let names = |said: &str| {
+            let (names, _) = said.split_once("whether there may be a core dump\n")?;
+            Some(String::from(names))
+        };
+        let now = Linux::taken(host()).expect("the runner's files are committed");
+        let linux = early_record_of(case, host(), &now).expect("its record");
+        let linux = linux.stdout.as_deref().and_then(names);
+        assert!(linux.is_some(), "the names come first");
+        let machine = machine(1, 64 << 20);
+        let running = machine.run(launch_case(case)).expect("a launch");
+        let output = running.wait_with_output().expect("it runs");
+        let here = String::from_utf8_lossy(&output.stdout.bytes);
+        assert_eq!(names(&here), linux, "what `prctl` says of names");
+        stop(machine);
+    })
+}
+
 /// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
 fn in_use(machine: &Machine) -> Out {
     count(machine).out

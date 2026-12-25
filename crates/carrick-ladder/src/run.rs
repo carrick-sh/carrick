@@ -51,14 +51,17 @@ fn cpu() -> Cpu {
         TargetArch::Aarch64 => Cpu::AARCH64,
     }
 }
-/// A program that wants to be loaded by the one at this path, as others want `ld.so`. Its own code never runs, and it's where
-/// none of the ladder's programs is.
+/// A program that wants to be loaded by the one at this path, as others want `ld.so`. It has no code itself.
 pub fn loaded_by(path: &CStr) -> Vec<u8> {
+    without_code(path.to_bytes_with_nul())
+}
+/// A program that nobody can run: it has one page, and may only read that. It's where none of the ladder's programs is. If this
+/// path of an interpreter isn't empty, that one runs in its place.
+pub fn without_code(path: &[u8]) -> Vec<u8> {
     const AT: Address = Address(0x7000_0000);
-    let path = path.to_bytes_with_nul();
     let its = |kind, offset: usize, len: usize| Segment {
         kind,
-        flags: SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0),
+        flags: SegmentFlags::READ,
         offset: FileOffset(offset as u64),
         address: AT,
         physical: AT,
@@ -66,10 +69,10 @@ pub fn loaded_by(path: &CStr) -> Vec<u8> {
         memory_len: len as u64,
         align: HEAD as u64,
     };
-    let segments = [
-        its(SegmentKind::LOAD, 0, HEAD),
-        its(SegmentKind::INTERPRETER, HEAD, path.len()),
-    ];
+    let mut segments = vec![its(SegmentKind::LOAD, 0, HEAD)];
+    if !path.is_empty() {
+        segments.push(its(SegmentKind::INTERPRETER, HEAD, path.len()))
+    }
     let header = FileHeader {
         ident: Ident::ELF64,
         kind: FileKind::FIXED,

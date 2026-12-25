@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::Node;
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -119,8 +119,8 @@ impl<S: Sys> LinuxThread<S> {
         linux.roles(at, process, thread)
     }
     /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
-    /// next program must not find says here what becomes of it.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+    /// next program must not find says here what becomes of it. `name` is the new one's.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
         let LinuxThread {
             process,
             family: _,
@@ -145,7 +145,7 @@ impl<S: Sys> LinuxThread<S> {
         member.signals.begin_again(at);
         start.begin_again(at);
         its_signals.begin_again(at);
-        its_start.begin_again(at)
+        its_start.begin_again(at, name)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>

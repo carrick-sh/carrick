@@ -167,6 +167,10 @@ pub enum Prctl {
     Dumpable,
     /// `PR_SET_DUMPABLE`
     SetDumpable,
+    /// `PR_SET_NAME`
+    SetName,
+    /// `PR_GET_NAME`
+    Name,
     /// Nobody has written it, or Linux doesn't know it either.
     Another,
 }
@@ -176,6 +180,8 @@ impl FromAnyArg for Prctl {
         match low_half(raw) {
             3 => Prctl::Dumpable,
             4 => Prctl::SetDumpable,
+            15 => Prctl::SetName,
+            16 => Prctl::Name,
             _ => Prctl::Another,
         }
     }
@@ -204,6 +210,30 @@ impl From<Dumpable> for Answer {
             Dumpable::No => 0,
             Dumpable::Yes => 1,
         })
+    }
+}
+record! {
+    /// What a thread is called: PR_SET_NAME(2const). Behind its last byte there are zeros, and one at least.
+    pub struct ThreadName([u8; ThreadName::LONGEST + 1]);
+}
+impl ThreadName {
+    /// So many bytes it has at most, without its zero.
+    pub const LONGEST: usize = 15;
+    /// Up to the first zero, and no more than so many bytes. The rest is cut off.
+    ///
+    /// Bare: a string as a program, or a path, has it.
+    pub fn new(text: &[u8]) -> ThreadName {
+        let mut all = [0; Self::LONGEST + 1];
+        let most = Self::LONGEST.saturating_add(usize::from(wrong!(ANameWithoutItsZero)));
+        let its = text.iter().take_while(|byte| **byte != 0).take(most);
+        all.iter_mut().zip(its).for_each(|(to, byte)| *to = *byte);
+        ThreadName(all)
+    }
+    /// The first thread of a program has the last part of the path that somebody has run, wherever that leads: a link's own name, and a
+    /// script's. No man page says so (asked on 6.12).
+    pub fn of_program(path: &CStr) -> ThreadName {
+        let mut parts = path.to_bytes().rsplit(|byte| *byte == b'/');
+        ThreadName::new(parts.next().unwrap_or_default())
     }
 }
 

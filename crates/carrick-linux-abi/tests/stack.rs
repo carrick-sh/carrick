@@ -4,7 +4,7 @@ use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
 use carrick_linux_abi::{AuxKey, CpuCan, Ends, FirstStack, Told, Word};
 #[cfg(target_os = "linux")]
-use carrick_linux_abi::{Errno, Script, path_of_interpreter};
+use carrick_linux_abi::{Errno, Script, ThreadName, path_of_interpreter};
 use carrick_wire::{Cursor, Racy};
 use std::{
     collections::BTreeMap,
@@ -304,13 +304,15 @@ fn a_moved_program_hears_where_it_is() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use carrick_wire::bytes_of;
     use std::{
         env, fs,
         io::{self, Write},
         os::{
             fd::AsRawFd,
-            unix::{fs::symlink, process::ExitStatusExt},
+            unix::{ffi::OsStrExt, fs::symlink, process::ExitStatusExt},
         },
+        path::Path,
         process,
     };
 
@@ -828,6 +830,63 @@ mod linux {
             .flat_map(|kind| linux.map(|(place, end)| (kind, place, end)))
             .collect();
         assert_eq!(real, want);
+    }
+
+    /// What Linux calls the first thread of a program that has this path. Whoever has ended keeps its name until somebody waits
+    /// for it.
+    fn called(path: &Path) -> String {
+        let mut child = process::Command::new(path).spawn().expect("it runs");
+        let id = child.id();
+        // SAFETY: zeros are one, and it's our own child, which nobody has waited for.
+        let ended = unsafe {
+            let mut news: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, id, &mut news, libc::WEXITED | libc::WNOWAIT)
+        };
+        assert_eq!(ended, 0, "{}", io::Error::last_os_error());
+        let name = fs::read_to_string(format!("/proc/{id}/comm")).expect("its name");
+        assert_eq!(child.wait().expect("it has ended").code(), Some(9));
+        String::from(name.strip_suffix('\n').expect("a line"))
+    }
+    /// By the path that somebody has run, and not by what is there: these are all links to one program, or to a script for it.
+    #[test]
+    fn a_program_is_called_by_its_path() {
+        let all = env::temp_dir().join(format!("carrick-called-{}", process::id()));
+        fs::create_dir_all(&all).unwrap();
+        let program = nameless(&ends(9));
+        let line = [b"#!", path_of(&program).as_bytes(), b"\n"].concat();
+        let script = nameless(&line);
+        for (to, name) in [
+            (&program, "short"),
+            (&program, "fifteen letters"),
+            (&program, "sixteen letters!"),
+            (&program, "more than sixteen letters, by far"),
+            (&program, "a.b-c"),
+            (&script, "a script"),
+        ] {
+            symlink(path_of(to).into_string().unwrap(), all.join(name)).unwrap();
+        }
+        let mut real = Vec::new();
+        for (path, is) in [
+            ("short", "short"),
+            ("fifteen letters", "fifteen letters"),
+            ("sixteen letters!", "sixteen letters"),
+            ("more than sixteen letters, by far", "more than sixte"),
+            ("a.b-c", "a.b-c"),
+            ("a script", "a script"),
+            (".//short", "short"),
+        ] {
+            let path = all.join(path);
+            let ours = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mut want = [0; 16];
+            want[..is.len()].copy_from_slice(is.as_bytes());
+            let ours = bytes_of(&ThreadName::of_program(&ours)) == want;
+            real.push((is, called(&path), ours))
+        }
+        fs::remove_dir_all(&all).unwrap();
+        for (is, linux, ours) in real {
+            assert_eq!(linux, is, "Linux");
+            assert!(ours, "we don't say {is}")
+        }
     }
 
     /// The strings that a script puts in front count like the others, and what the first argument took is free again. That comes

@@ -14,7 +14,7 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
 use carrick_files::{Kind, Node};
-use carrick_linux_abi::{Errno, Script, Told, Wanted, path_of_interpreter};
+use carrick_linux_abi::{Errno, Script, ThreadName, Told, Wanted, path_of_interpreter};
 use carrick_mem::{Array, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
 use core::{ffi::CStr, iter::once};
@@ -151,6 +151,10 @@ where
         *args = args.saturating_add(self.count);
         *bytes = bytes.saturating_add(self.texts.len())
     }
+    /// Who runs the script, if there is one. For the planted mistake below.
+    fn first(&self) -> Option<&CStr> {
+        CStr::from_bytes_until_nul(&self.texts).ok()
+    }
     /// What a script's first line says.
     fn runs(
         &mut self,
@@ -184,6 +188,8 @@ where
 }
 /// The files that run, and what they add to the arguments.
 pub(crate) struct Chain<S: Sys> {
+    /// What the thread is called that runs all this. A script has a name of its own, and not that of whoever runs it.
+    pub(crate) name: ThreadName,
     program: Opened<S>,
     interpreter: Option<Opened<S>>,
     front: Front<S>,
@@ -210,7 +216,14 @@ where
         let (node, program) = front.up_to_a_program(by, from, file, path, given)?;
         let interpreter = loads(by, from, &node, &program)?;
         front.replaces(given);
+        let mut name = ThreadName::of_program(path);
+        if wrong!(AScriptIsCalledAsWhoRunsIt)
+            && let Some(first) = front.first()
+        {
+            name = ThreadName::of_program(first)
+        }
         Ok(Chain {
+            name,
             program,
             interpreter,
             front,

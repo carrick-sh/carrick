@@ -29,10 +29,11 @@ where
     let mut by = Steps::new(cx);
     let from = goes_to(&mut by, me, payload.first().folder)?;
     let found = find(&mut by, &from, payload)?;
-    enter(&mut by, &from, found, payload)
+    enter(&mut by, me, &from, found, payload)
 }
 fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
     from: &Place<S>,
     Found { path, file }: Found<S>,
     payload: &Payload<'_>,
@@ -47,6 +48,9 @@ where
         room: None,
     };
     let chain = Chain::of(by, from, file, path.text(), &mut given).map_err(not_run)?;
+    if !wrong!(TheFirstProgramHasNoName) {
+        me.start.is_called(&mut by.cx.at, chain.name)
+    }
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
     let space = by.cx.space.share();

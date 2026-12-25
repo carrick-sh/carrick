@@ -2,7 +2,8 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, STACK, Undecided,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, NotCopied, Place, PlaceOrNull, STACK, Text,
+    Undecided,
     args::not_copied,
     arguments,
     linux::{Early, LinuxThread},
@@ -13,7 +14,7 @@ use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Answer, ArchPrctl, ByteCount, Dumpable, Errno, GetrandomFlags, HOST_NAME, Limit, Limits, Prctl,
-    Resource, Rlimit, RobustList, Tid, UtsText, Utsname, Word,
+    Resource, Rlimit, RobustList, ThreadName, Tid, UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -130,6 +131,7 @@ pub fn first_limit(of: Resource) -> Rlimit {
 
 pub(crate) struct OfThread<S: Sys> {
     robust: Locked<Robust, ObjectL, S>,
+    name: Locked<Called, ObjectL, S>,
 }
 /// Where the list of the locks begins that a thread still has when it ends, as it says itself. Nobody looks there yet: that
 /// comes with the futexes in slice 4.
@@ -138,28 +140,52 @@ impl Law for Robust {
     /// Linux takes any number.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<S: Sys> Default for OfThread<S> {
-    fn default() -> Self {
-        let robust = Locked::new(Robust(Word::ZERO));
-        OfThread { robust }
-    }
+/// What it is called. So far only the thread itself can ask: `/proc` comes later.
+struct Called(ThreadName);
+impl Law for Called {
+    /// [`ThreadName`] has all that there is to say.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfThread<S> {
-    /// For the next program. The list was in the memory of the old one, so it goes: get_robust_list(2).
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+    fn new(robust: Word, name: ThreadName) -> Self {
+        OfThread {
+            robust: Locked::new(Robust(robust)),
+            name: Locked::new(Called(name)),
+        }
+    }
+    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
+        self.name.with(at, |now, _| now.0 = name)
+    }
+    fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
+        self.name.with(at, |now, _| now.0)
+    }
+    /// For the next program, which has this name. The list was in the memory of the old one, so it goes: get_robust_list(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
         if !wrong!(ARobustListStays) {
             self.robust.with(at, |now, _| now.0 = Word::ZERO)
         }
+        if !wrong!(ANewProgramKeepsTheOldName) {
+            self.is_called(at, name)
+        }
     }
-    /// For the first thread of a child. It has no robust list, whatever its parent has. No man page says so, but real Linux does.
+    /// For the first thread of a child. It is called as whoever has forked, and it has no robust list, whatever its parent has. No man
+    /// page says so, but real Linux does.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
-        let mut robust = Robust(Word::ZERO);
+        let mut robust = Word::ZERO;
         if wrong!(AChildHasItsParentsRobustList) {
-            robust = Robust(self.robust.with(at, |now, _| now.0))
+            robust = self.robust.with(at, |now, _| now.0)
         }
-        OfThread {
-            robust: Locked::new(robust),
+        let mut name = self.name(at);
+        if wrong!(AChildHasNoName) {
+            name = ThreadName::new(&[])
         }
+        OfThread::new(robust, name)
+    }
+}
+impl<S: Sys> Default for OfThread<S> {
+    /// For a container's first thread. It gets its name with its program.
+    fn default() -> Self {
+        OfThread::new(Word::ZERO, ThreadName::new(&[]))
     }
 }
 
@@ -208,7 +234,7 @@ arguments! {
         value: Arg,
     }
 }
-/// prctl(2), so far only for whether the process may leave a core file.
+/// prctl(2), so far only for what the thread is called, and for whether the process may leave a core file.
 ///
 /// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
 /// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
@@ -225,8 +251,16 @@ pub(crate) fn prctl<S: Sys>(
             allowed.with(&mut cx.at, |may, _| may.dumpable = to);
             Ok(().into())
         }
-        // Whoever writes `PR_GET_NAME` also gives each program its name, in `exec.rs` and in `launch.rs`. A script has its own, and not
-        // its interpreter's.
+        Prctl::SetName => {
+            let name = name_at(cx, args.value.read().text())?;
+            me.start.is_called(&mut cx.at, name);
+            Ok(().into())
+        }
+        Prctl::Name => {
+            let name = me.start.name(&mut cx.at);
+            args.value.read().place().put(cx, name)?;
+            Ok(().into())
+        }
         Prctl::Another => {
             if !wrong!(AnotherOperationIsNoGap) {
                 S::count(Count::UnknownCall)
@@ -234,6 +268,19 @@ pub(crate) fn prctl<S: Sys>(
             Err(Errno::EINVAL.into())
         }
     }
+}
+/// Linux looks at no more bytes than a name can have. So what is behind them may be a hole.
+fn name_at<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ThreadName, NotCopied> {
+    let (mut all, mut len) = ([0; ThreadName::LONGEST], 0usize);
+    while let Some(into) = all.get_mut(len..).filter(|left| !left.is_empty()) {
+        let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
+        let come = come.map_err(|why| not_copied(cx, why))?;
+        if come.contains(&0) && !wrong!(ANameGoesOnBehindItsZero) {
+            break;
+        }
+        len = len.saturating_add(come.len())
+    }
+    Ok(ThreadName::new(&all))
 }
 arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }

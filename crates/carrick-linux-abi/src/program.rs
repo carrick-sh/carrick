@@ -13,8 +13,12 @@
 //! - One with addresses above 47 bits. Linux has them on arm64, and on x86-64 if the CPU has five levels of
 //!   page tables.
 //! - One with a part below 64 KiB. For Linux, that is a setting of the machine.
-//! - A part that goes on behind the end of the file, or a program that starts in the page of a part and
-//!   not in the part itself.
+//! - A part that goes on behind the end of the file.
+//! - One without any part, and one that starts outside the user half. Linux starts them, and SIGSEGV ends them before
+//!   their first instruction.
+//!
+//! A program may start where there is no code. As on Linux, it gets SIGSEGV then, or nobody ever comes there: with an
+//! interpreter, that one starts instead, and decides what to do with the address.
 //!
 //! A part is whole pages of the file, as on Linux: around its own bytes a program finds what the file has there. The
 //! specification leaves that open. Where a part has more in memory than in the file, it wants zeros. In the last page that
@@ -64,7 +68,7 @@ pub enum BadProgram {
     OutOfReach(Segment),
     /// It shares a page with a part before it.
     Overlaps(Segment),
-    /// It starts where there is no code.
+    /// It has no part, or it starts outside the user half.
     BadEntry(Address),
 }
 
@@ -330,32 +334,32 @@ fn moved(header: &FileHeader) -> Result<u64, BadProgram> {
         other => Err(BadProgram::NotAProgram(other)),
     }
 }
-/// Returns where it starts.
+/// Returns where it starts. Whether there is code, nobody asks: see above.
 fn check(file: &File<'_>, entry: Address) -> Result<UserVa, BadProgram> {
     let mut starts = false;
     for (n, segment) in loaded(file).enumerate() {
-        starts |= check_part(file, n, &segment, entry)?;
+        let part = check_part(file, n, &segment)?;
+        starts |= !wrong!(ItStartsInItsCode) || is_code(&segment, &part, entry);
     }
     let there = file.placed.place(entry).and_then(UserVa::new);
     let there = there.filter(|_| starts);
     there.ok_or(BadProgram::BadEntry(entry))
 }
-/// Whether the program starts in this part, before which there are `n` others.
+/// Whether this part, before which there are `n` others, is a good one.
 ///
 /// Bare: a count of parts.
-fn check_part(
-    file: &File<'_>,
-    n: usize,
-    segment: &Segment,
-    entry: Address,
-) -> Result<bool, BadProgram> {
+fn check_part(file: &File<'_>, n: usize, segment: &Segment) -> Result<Part, BadProgram> {
     let part = part(file.placed, segment)?;
     if meets_earlier(file, n, part.pages) {
         return Err(BadProgram::Overlaps(*segment));
     }
+    Ok(part)
+}
+/// For the planted mistake above.
+fn is_code(segment: &Segment, part: &Part, entry: Address) -> bool {
     let into = entry.0.checked_sub(segment.address.0);
     let here = into.is_some_and(|into| into < segment.memory_len);
-    Ok(here && part.rights.is_some_and(|rights| rights.execute))
+    here && part.rights.is_some_and(|rights| rights.execute)
 }
 /// Those that are good. [`Program::parse`] lets no others through.
 fn parts<'a>(file: &File<'a>) -> impl Iterator<Item = Part> + use<'a> {
