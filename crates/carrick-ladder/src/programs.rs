@@ -911,6 +911,11 @@ const SLICE_2: &[Case] = &[
     Case::plain("rt_sigprocmask"),
     Case::plain("sigaltstack"),
     Case::plain("vforks"),
+    Case {
+        name: "vforks-others",
+        args: &["others"],
+        ..Case::plain("vforks")
+    },
     Case::plain("wait4"),
     Case {
         name: "wait4-after-exec",

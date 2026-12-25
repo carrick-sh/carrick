@@ -6,6 +6,9 @@
 //!
 //! The page leaves open what a kill of the parent does, and what is still each one's own. Real Linux has answered that. `clone vfork`
 //! asks for more: who else has to wait.
+//!
+//! With `others`, a third process looks at the two. PR_SET_DUMPABLE(2const) says of a process whether one may, and on Linux it belongs to
+//! the memory, which no page says. Whoever has CAP_SYS_PTRACE may always look, so nobody may have that here.
 
 use core::arch::asm;
 use core::ffi::CStr;
@@ -164,7 +167,10 @@ fn what_is_whose() {
         i64::from(must(call(GETPGID, [0])) != group),
     );
     // PR_SET_DUMPABLE(2const) says it of the process, and on real Linux it goes with the memory.
-    say(b"  says that there may be no core file ", may_leave_a_core_is(0));
+    say(
+        b"  says that there may be no core file ",
+        may_leave_a_core_is(0),
+    );
     must(call(PRCTL, [SET_DUMPABLE, 1]));
 }
 
@@ -323,7 +329,10 @@ fn an_execve(path: &CStr) {
     say(b"  the parent goes on, and finds ", word());
     say(b"  its child hasn't ended ", call(WAIT4, [one, 0, WNOHANG]));
     // The next program has a memory of its own, and there it's 1 again.
-    say(b"  there may still be no core file ", may_leave_a_core_is(0));
+    say(
+        b"  there may still be no core file ",
+        may_leave_a_core_is(0),
+    );
     writer.close();
     ended(one, 0);
     must(call(PRCTL, [SET_DUMPABLE, 1]));
@@ -354,6 +363,217 @@ fn other_ends() {
     say(b"  if the child has forked, and finds ", word());
 }
 
+/// What a process does that obeys the first one. Each order comes through a pipe, and what became of it goes back through another.
+#[derive(Clone, Copy)]
+#[repr(i64)]
+enum Order {
+    SaysNo,
+    SaysYes,
+    SaysWhatItHas,
+    /// An `execve` that comes to nothing.
+    WantsNobodysProgram,
+    /// It goes on obeying then.
+    BecomesAnother,
+    /// Until its child has ended. It still leaves it there.
+    WaitsForItsChild,
+    Ends,
+}
+use Order::*;
+/// For the next program, which finds them at these numbers.
+const ORDERS: u64 = 100;
+const ANSWERS: u64 = 101;
+/// `child` is this one's own, if it has one.
+fn obeys(orders: Reader, answers: Writer, child: u64) -> ! {
+    loop {
+        let order = orders.take();
+        let is = |one: Order| one as i64 == order;
+        if is(Ends) {
+            exit(0)
+        }
+        if is(BecomesAnother) {
+            must(call(DUP_TO, [orders.0, ORDERS, 0]));
+            must(call(DUP_TO, [answers.0, ANSWERS, 0]));
+            // SAFETY: it's the program's own, which nobody changes.
+            let path = unsafe { CStr::from_ptr(PATH.load(SeqCst) as *const _) };
+            again(path, c"obeys")
+        }
+        answers.give(if is(SaysNo) {
+            call(PRCTL, [SET_DUMPABLE, 0])
+        } else if is(SaysYes) {
+            call(PRCTL, [SET_DUMPABLE, 1])
+        } else if is(WantsNobodysProgram) {
+            let nothing = [0u64; 1];
+            let list = nothing.as_ptr() as u64;
+            call(EXECVE, [c"/nobody/is/here".as_ptr() as u64, list, list])
+        } else if is(WaitsForItsChild) {
+            has_ended(child);
+            0
+        } else {
+            call(PRCTL, [GET_DUMPABLE])
+        })
+    }
+}
+/// Somebody who obeys, as the first process has them.
+struct Obeys {
+    number: u64,
+    orders: Writer,
+    answers: Reader,
+}
+impl Obeys {
+    fn does(&self, order: Order) -> i64 {
+        self.orders.give(order as i64);
+        self.answers.take()
+    }
+    /// It takes the order, and nobody hears more of that.
+    fn is_told(&self, order: Order) {
+        self.orders.give(order as i64)
+    }
+    /// Whether another process may look at this one: ptrace(2). Then get_robust_list(2) has an answer.
+    fn may_be_looked_at(&self) -> i64 {
+        let mut places = [0u64; 2];
+        let at = places.as_mut_ptr() as u64;
+        call(GET_ROBUST_LIST, [self.number, at, at + 8])
+    }
+    fn close(self) {
+        self.orders.close();
+        self.answers.close()
+    }
+}
+/// The pipes to both of them, and one for the child's number.
+struct Lines {
+    parent: [Pipe; 2],
+    child: [Pipe; 2],
+    number: Pipe,
+}
+extern "C" fn obeys_there(lines: u64) {
+    // SAFETY: its parent has them on its stack, and sleeps.
+    let lines = unsafe { &*(lines as *const Lines) };
+    lines.parent.iter().for_each(|pipe| pipe.close());
+    let [orders, answers] = lines.child;
+    let number = lines.number.writer();
+    number.give(must(call(GETPID, [])) as i64);
+    number.close();
+    obeys(orders.reader(), answers.writer(), 0)
+}
+/// A child of this process, and a child of that one in the same memory. Both obey: the parent as soon as it goes on.
+#[track_caller]
+fn two_who_obey() -> [Obeys; 2] {
+    let lines = Lines {
+        parent: [Pipe::new(), Pipe::new()],
+        child: [Pipe::new(), Pipe::new()],
+        number: Pipe::new(),
+    };
+    let parent = fork();
+    if parent == 0 {
+        let child = child(How::WithAStack, obeys_there, &raw const lines as u64);
+        lines.child.iter().for_each(|pipe| pipe.close());
+        lines.number.close();
+        let [orders, answers] = lines.parent;
+        obeys(orders.reader(), answers.writer(), child)
+    }
+    let number = lines.number.reader();
+    let child = number.take() as u64;
+    number.close();
+    let its = |number, [orders, answers]: [Pipe; 2]| Obeys {
+        number,
+        orders: orders.writer(),
+        answers: answers.reader(),
+    };
+    [its(parent, lines.parent), its(child, lines.child)]
+}
+/// Who may look at a process goes by the same value, also once that has ended: ptrace(2). So a third one sees whose it is.
+fn others_look(path: &CStr) {
+    PATH.store(path.as_ptr() as u64, SeqCst);
+    let looks = |parent: &Obeys, child: &Obeys| {
+        say(
+            b"    a third one looks at the parent ",
+            parent.may_be_looked_at(),
+        );
+        say(b"      and at the child ", child.may_be_looked_at())
+    };
+    title(b"a child has its parent's memory");
+    let [parent, child] = two_who_obey();
+    looks(&parent, &child);
+    say(
+        b"  it says that there may be no core file ",
+        child.does(SaysNo),
+    );
+    looks(&parent, &child);
+    say(
+        b"  it wants a program that isn't there ",
+        child.does(WantsNobodysProgram),
+    );
+    say(b"    and has ", child.does(SaysWhatItHas));
+    looks(&parent, &child);
+    title(b"  it becomes another program");
+    child.is_told(BecomesAnother);
+    say(b"    and has ", child.does(SaysWhatItHas));
+    say(b"    its parent has ", parent.does(SaysWhatItHas));
+    looks(&parent, &child);
+    say(
+        b"  the parent says that there may be one ",
+        parent.does(SaysYes),
+    );
+    say(
+        b"    and the child that there may be none ",
+        child.does(SaysNo),
+    );
+    say(b"    the parent has ", parent.does(SaysWhatItHas));
+    looks(&parent, &child);
+    child.is_told(Ends);
+    must(parent.does(WaitsForItsChild));
+    parent.is_told(Ends);
+    ended(parent.number, 0);
+    parent.close();
+    child.close();
+    for (words, its, parents) in [
+        (
+            &b"a child says that there may be none, and ends"[..],
+            SaysNo,
+            SaysYes,
+        ),
+        (
+            b"a child says that there may be one, and ends",
+            SaysYes,
+            SaysNo,
+        ),
+    ] {
+        title(words);
+        let [parent, child] = two_who_obey();
+        must(child.does(its));
+        child.is_told(Ends);
+        must(parent.does(WaitsForItsChild));
+        say(b"  its parent has ", parent.does(SaysWhatItHas));
+        looks(&parent, &child);
+        say(b"  its parent says the opposite ", parent.does(parents));
+        looks(&parent, &child);
+        parent.is_told(Ends);
+        ended(parent.number, 0);
+        parent.close();
+        child.close()
+    }
+    title(b"the parent is killed, and the child says that there may be none");
+    let [parent, child] = two_who_obey();
+    must(call(KILL, [parent.number, SIGKILL]));
+    has_ended(parent.number);
+    looks(&parent, &child);
+    must(child.does(SaysNo));
+    looks(&parent, &child);
+    say(b"  it becomes another program, which has ", {
+        child.is_told(BecomesAnother);
+        child.does(SaysWhatItHas)
+    });
+    looks(&parent, &child);
+    child.is_told(Ends);
+    end_of(parent.number);
+    parent.close();
+    child.close();
+    say(
+        b"the third one still has its own ",
+        call(PRCTL, [GET_DUMPABLE]),
+    )
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -367,8 +587,13 @@ fn main(start: Start) {
         b"later" => {
             let mut nothing = 0u64;
             must(call(READ, [FOR_LATER, &raw mut nothing as u64, 8]));
-            say(b"  the next program may leave a core file ", may_leave_a_core_is(1));
+            say(
+                b"  the next program may leave a core file ",
+                may_leave_a_core_is(1),
+            );
         }
+        b"others" => others_look(start.path),
+        b"obeys" => obeys(Reader(ORDERS), Writer(ANSWERS), 0),
         _ => no_such_part(),
     }
 }
