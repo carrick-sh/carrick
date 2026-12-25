@@ -489,12 +489,15 @@ impl<S: Sys> Wanted<S> {
     ///
     /// Linux's order *(asked on 6.12)*: `MAP_DROPPABLE`, or no kind (EINVAL), somebody who wants to write to a file that isn't
     /// open for that (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
-    fn source(
+    fn source<C: Cpu>(
         self,
-        kind: MapKind,
+        (flags, kind): (MapFlags<C>, MapKind),
         rights: Option<Rights>,
         first: PageNr,
     ) -> Result<Source<S>, Denied> {
+        if flags.is_special_for_a_file() {
+            return Err(Early::Unwritten.into());
+        }
         let access = self.file.access();
         let writes = rights.is_some_and(|rights| rights.write);
         let most = match kind {
@@ -513,6 +516,10 @@ impl<S: Sys> Wanted<S> {
             return Err(Errno::EACCES.into());
         }
         let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
+        if kind == MapKind::Shared && most.write {
+            // No file of an image is open for writing. Slice 6 has others.
+            return Err(Early::Unwritten.into());
+        }
         Ok(Source {
             object,
             first,
@@ -523,17 +530,25 @@ impl<S: Sys> Wanted<S> {
 /// Memory that programs share: whoever is forked after this, and whoever forked them.
 ///
 /// There has to be enough for all of it at once, whatever its rights are, and what it takes the place of doesn't count *(asked
-/// on Linux 6.12)*. Later nobody asks again, neither a fork nor `mprotect`, because it never becomes more.
+/// on Linux 6.12)*. If there isn't, that is gone all the same. Later nobody asks again, neither a fork nor `mprotect`, because it never
+/// becomes more.
 fn shared<S: Sys>(
+    all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
-    pages: Pages,
+    me: &Current<'_, S>,
+    range: VaRange,
     promise: Promise,
-) -> Result<Source<S>, Errno> {
-    if promise.opens::<S>(pages).is_none() && !wrong!(SharedMemoryPromisesNothing) {
-        return Err(Errno::ENOMEM);
-    }
+) -> Result<Source<S>, Early> {
+    let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
+    let made = enough.then(|| MemObject::zeros(at, range.pages));
+    let Some(Ok(object)) = made else {
+        if !wrong!(SharedMemoryTakesNothingAway) {
+            all.unmap(at, me, range).map_err(refused)?
+        }
+        return Err(Errno::ENOMEM.into());
+    };
     Ok(Source {
-        object: MemObject::zeros(at, pages).map_err(|_| Errno::ENOMEM)?,
+        object,
         first: PageNr(0),
         most: ALL,
     })
@@ -611,50 +626,33 @@ where
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
         let source = match file {
-            Some(_) if flags.is_special_for_a_file() => return Err(Early::Unwritten.into()),
-            Some(file) => {
-                let source = file.source(kind, rights, PageNr(offset.0.0 as u64))?;
-                if !is_private && source.most.write {
-                    // No file of an image is open for writing. Slice 6 has others.
-                    return Err(Early::Unwritten.into());
-                }
-                Some(source)
-            }
+            Some(file) => Some(file.source((flags, kind), rights, PageNr(offset.0.0 as u64))?),
             None if flags.is_special() || kind == MapKind::Droppable => {
                 return Err(Early::Unwritten.into());
             }
             None => None,
         };
-        let over_a_file = is_private && source.is_some();
-        let kept = |promise: Promise| Kept {
-            over_a_file,
-            is_shared: kind == MapKind::Shared && !wrong!(NobodyKeepsThatItIsShared),
+        let promise = if flags.is_unreserved() {
+            Promise::Waived
+        } else {
+            Promise::NotYet
+        };
+        let kept = Kept {
+            over_a_file: is_private && source.is_some(),
+            is_shared: !is_private && !wrong!(NobodyKeepsThatItIsShared),
             ..promise.into()
         };
         let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
-        if !is_too_late && !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
+        if !is_too_late && !may_map(all, at, who, most, range, rights, kept) {
             if wrong!(ALimitMakesRoomFirst) {
                 all.unmap(at, who, range).map_err(refused)?
             }
             return Err(Errno::ENOMEM.into());
         }
-        let mut promise = if flags.is_unreserved() {
-            Promise::Waived
-        } else {
-            Promise::NotYet
-        };
         let what = match source {
             source if is_private => Mapped::Private(source),
             Some(source) => Mapped::Shared(source),
-            None => match shared(at, pages, promise) {
-                Ok(source) => Mapped::Shared(source),
-                Err(why) => {
-                    if !wrong!(SharedMemoryTakesNothingAway) {
-                        all.unmap(at, who, range).map_err(refused)?
-                    }
-                    return Err(why.into());
-                }
-            },
+            None => Mapped::Shared(shared(all, at, who, range, promise)?),
         };
         if its_pages != Pages(1) {
             // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
@@ -674,17 +672,7 @@ where
             }
             .into());
         }
-        // Whoever shares a file never needs memory of its own, and shared memory has all that it needs.
-        if !is_private {
-            promise = Promise::Waived
-        }
-        if rights.is_some_and(|rights| rights.write) {
-            let more = not_yet_promised(all, at, who, range);
-            promise = promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
-        }
-        let mark = kept(promise).mark();
-        let new = NewMapping { rights, mark, what };
-        all.map(at, who, range, new).map_err(refused)?;
+        put(all, at, who, range, (rights, what), kept)?;
         Ok(range.start)
     });
     done.map_err(|why| match why {
@@ -692,6 +680,27 @@ where
         // It's a file, so it can't be of another kind.
         Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })
+}
+/// Maps it there, if there is a promise for all that the program may write to.
+fn put<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    (rights, what): (Option<Rights>, Mapped<S>),
+    mut kept: Kept,
+) -> Result<(), Early> {
+    // Whoever shares a file never needs memory of its own, and shared memory has all that it needs.
+    if matches!(what, Mapped::Shared(_)) {
+        kept.promise = Promise::Waived
+    }
+    if rights.is_some_and(|rights| rights.write) {
+        let more = not_yet_promised(all, at, me, range);
+        kept.promise = kept.promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
+    }
+    let mark = kept.mark();
+    all.map(at, me, range, NewMapping { rights, mark, what })
+        .map_err(refused)
 }
 /// Where a new mapping goes. EEXIST if somebody has the place, and the program only wants it if it's free. ENOMEM if there is no gap
 /// for it.
