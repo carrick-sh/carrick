@@ -42,7 +42,7 @@ pub enum CopyKind {
     OtherStack(SystemDirection),
     /// `MSR DAIFSet`. Whoever takes interrupts away has nothing to look at, unlike `DAIFClr`.
     MaskInterrupts(InterruptMasks),
-    /// Reads of `CNTVCT_EL0` at EL1, if the guest's counter is the host's. Otherwise the handler has it.
+    /// Reads of `CNTVCT_EL0` at EL1, if the guest's counter is the host's but for where it began. Otherwise the handler has it.
     Clock,
     /// ISB. While no CPU has new code, no block is out of date. If one has, or nobody can say, the handler goes on.
     Synchronize,
@@ -751,7 +751,7 @@ pub mod frame {
     pub const STACKS: u32 = 0x1e0;
     /// `PSTATE.DAIF`, as `DAIFSet` has it.
     pub const DAIF: u32 = 0x1f0;
-    /// Not 0 if the guest's counter is the host's.
+    /// How far the host's counter is ahead of the guest's, or 0 if the handler has to read it.
     pub const HOST_CLOCK: u32 = 0x1f8;
     /// Where the count of changes to code is, or 0, and what it was before the CPU looked for this block.
     pub const CODE_EPOCH: u32 = 0x200;
@@ -877,7 +877,7 @@ impl BlockFrame {
         self.slots[slot(frame::STACKS)] = cpu.sp_el0.0;
         self.slots[slot(frame::STACKS) + 1] = cpu.sp_el1.0;
         self.slots[slot(frame::DAIF)] = cpu.pstate.daif.0.into();
-        self.slots[slot(frame::HOST_CLOCK)] = cpu.counter.is_the_hosts().into();
+        self.slots[slot(frame::HOST_CLOCK)] = cpu.counter.hosts_offset();
         self.slots[slot(frame::SPINS)] = cpu.spins;
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
@@ -1429,16 +1429,20 @@ impl Emitter {
     }
 
     fn clock(&mut self, i: &GuestInstruction) {
-        use encode::{b, cbz, ldr, mrs_cntvct};
-        let rt = i.word & 31;
-        // Whichever way it goes, `rt` gets a new value. As XZR it is always 0 here, and takes the handler.
-        self.words.extend([
-            ldr(rt, SP, frame::HOST_CLOCK),
-            cbz(rt, false, 3),
-            mrs_cntvct(rt),
-        ]);
-        let done = self.words.len();
-        self.words.push(0);
+        use encode::{b, cbz, ldr, mrs_cntvct, str, sub};
+        let (rt, s) = (i.word & 31, scratch_for(i.word));
+        let words = &mut self.words;
+        words.extend([str(s, SP, frame::SCRATCH), ldr(s, SP, frame::HOST_CLOCK)]);
+        let handler = words.len();
+        words.extend([0, mrs_cntvct(rt)]);
+        if !wrong!(TranslatedCodeReadsTheHostsClock) {
+            words.push(sub(rt, rt, s))
+        }
+        words.push(ldr(s, SP, frame::SCRATCH));
+        let done = words.len();
+        words.push(0);
+        words[handler] = cbz(s, false, words.len() - handler);
+        words.push(ldr(s, SP, frame::SCRATCH));
         self.exit(BlockExit::Handler(*i));
         self.words[done] = b(4 * (self.words.len() - done) as i64);
     }
@@ -2356,6 +2360,82 @@ mod inline_pair_tests {
 
     fn emitted(word: u32) -> Vec<u32> {
         emitted_with(word, POLICY_UNALIGNED_DZE)
+    }
+
+    /// What each register has after `MRS Xt, CNTVCT_EL0`, and how the block ended. The host's counter says `HOSTS`, and `ahead` is in
+    /// the frame. It goes through the few words that such a block has, as a CPU would.
+    fn reads_the_clock(rt: u32, ahead: u64) -> ([u64; 32], BlockExit) {
+        let block = split_block_for_run(
+            ProgramCounter(0x1000),
+            BlockLimits::default(),
+            ExceptionLevel::El1,
+            POLICY_UNALIGNED_DZE,
+            |pc| (pc.0 == 0x1000).then_some(encode::mrs_cntvct(rt)),
+        );
+        let block = emit_block_for_run(&block, None).unwrap();
+        let mut registers = BEFORE;
+        let mut frame = std::collections::BTreeMap::from([(frame::HOST_CLOCK, ahead)]);
+        // Before that, the block saves what is the host's.
+        let saves = |word: &u32| word & !31 == encode::str(0, SP, frame::SCRATCH);
+        let begins = block.words().iter().position(saves);
+        let mut at = begins.expect("it needs a register");
+        loop {
+            let word = block.words()[at];
+            let [to, first, second] = [0, 5, 16].map(|bit| (word >> bit & 31) as usize);
+            let place = (word >> 10 & 0xfff) * 8;
+            at += 1;
+            if word & 0xffc0_03e0 == encode::str(0, SP, 0) {
+                frame.insert(place, registers[to]);
+            } else if word & 0xffc0_03e0 == encode::ldr(0, SP, 0) {
+                registers[to] = frame[&place];
+            } else if word & !31 == encode::mrs_cntvct(0) {
+                registers[to] = HOSTS;
+            } else if word & 0xffe0_fc00 == encode::sub(0, 0, 0) {
+                registers[to] = registers[first].wrapping_sub(registers[second]);
+            } else if word & 0xff00_0000 == encode::cbz(0, false, 0) {
+                if registers[to] == 0 {
+                    at += (word >> 5 & 0x7_ffff) as usize - 1
+                }
+            } else if word & 0xfc00_0000 == encode::b(0) {
+                at += (word & 0x3ff_ffff) as usize - 1
+            } else if word == encode::stp(0, 1, SP, 0) {
+                let exit = block.words()[at] >> 5 & 0xffff;
+                return (registers, block.exits()[exit as usize]);
+            } else {
+                panic!("no clock needs {word:#010x}, at {at}")
+            }
+            // XZR.
+            registers[31] = 0
+        }
+    }
+    const HOSTS: u64 = 1 << 40;
+    const BEFORE: [u64; 32] = {
+        let mut all = [0; 32];
+        let mut n = 0;
+        while n < 31 {
+            all[n] = 1000 + n as u64;
+            n += 1
+        }
+        all
+    };
+    /// The guest's counter begins with its machine. Any register may take it, also one that the block would like to use meanwhile.
+    #[test]
+    fn a_read_of_the_clock_takes_off_what_was_before() {
+        const AHEAD: u64 = 12_345;
+        for rt in 0..32 {
+            let (registers, exit) = reads_the_clock(rt, AHEAD);
+            let mut after = BEFORE;
+            if rt < 31 {
+                after[rt as usize] = HOSTS - AHEAD
+            }
+            assert_eq!(registers, after, "what it reads into x{rt}");
+            let on = matches!(exit, BlockExit::Continue(ProgramCounter(0x1004)));
+            assert!(on, "it goes on: {exit:?}");
+            // The handler has to do it, and finds everything as it was.
+            let (registers, exit) = reads_the_clock(rt, 0);
+            assert_eq!(registers, BEFORE, "what the handler finds");
+            assert!(matches!(exit, BlockExit::Handler(_)), "{exit:?}");
+        }
     }
 
     /// A post-index pair on a general base advances that register by the

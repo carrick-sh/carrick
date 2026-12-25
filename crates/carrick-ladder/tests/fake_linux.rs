@@ -1,5 +1,5 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
-use carrick_arch::{Arch, UserVa};
+use carrick_arch::{Arch, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
@@ -19,18 +19,22 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX,
-    MoreRights, OpenFlag, OpenFlags, Pid, Resource, Signal, Umask, X86_64,
+    MoreRights, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{
-    Count, End, HostError, How, News, PersonalityName, Request, StartError, bytes_of,
+    Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
+    bytes_of,
 };
 use std::{
     hint::spin_loop,
     mem,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
@@ -218,8 +222,13 @@ const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
 const SCHED_GETAFFINITY: u64 = 204;
+const SYSINFO: u64 = 99;
 const SETUID: u64 = 105;
 const SETGID: u64 = 106;
+const CLOCK_GETTIME: u64 = 228;
+const CLOCK_GETRES: u64 = 229;
+const GETTIMEOFDAY: u64 = 96;
+const TIME: u64 = 201;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -924,6 +933,105 @@ fn a_program_hears_of_the_only_cpu() {
 fn a_program_hears_of_each_cpu() {
     alone("a_program_hears_of_each_cpu", || hears_of(5))
 }
+/// sysinfo(2). `sysinfo.rs` runs on real Linux too, where nobody knows what the machine has. So it only compares the numbers with
+/// each other, and these are from the kernel's own lists.
+#[test]
+fn a_program_hears_what_its_machine_has() {
+    /// [`THEN`] is 41 ns later than a second, and the one that has begun counts.
+    const UP: u64 = 100_001;
+    const WORDS: usize = 14;
+    const LEN: u32 = 8 * WORDS as u32;
+    /// Nothing else is there.
+    const NEW: u32 = 0x5000_0000;
+    const TOUCHED: u32 = 64;
+    let asks = |all: &mut Family| {
+        all.empties(WORDS);
+        all.does([SYSINFO, GIVES.into(), 0]);
+        all.moves(
+            WRITE,
+            [1, LEN],
+            GIVES.into(),
+            ByteCount::capped(LEN as usize).into(),
+        )
+    };
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    asks(&mut all);
+    // More pages, which it uses.
+    all.maps([NEW, TOUCHED * PAGE as u32], 3, 0, true);
+    let pages = (0..TOUCHED).map(|page| NEW + page * PAGE as u32);
+    let pages = pages.map(|page| Step::Store(page.into(), 1));
+    all.0.extend(pages);
+    asks(&mut all);
+    // A child that runs. And then it has ended, and nobody has waited for it: Linux would still count it (`docs/linux.md`).
+    all.forks(child, 2);
+    asks(&mut all);
+    all.comes_to(SECOND);
+    asks(&mut all);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_program_hears_what_its_machine_has", || {
+        // Only a CPU of the machine can look at its memory.
+        static HAS: AtomicU64 = AtomicU64::new(0);
+        let host = boot_with(2, RAM, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
+                kinds.add(at, Linux::default())
+            })
+        });
+        let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
+        // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for (at, held) in [(FIRST, 2), (SECOND, 1)] {
+            assert_eq!(host.held().len(), held, "whoever has come so far");
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
+        let has = HAS.load(Relaxed);
+        let said = slow.closed.concat();
+        let mut said = Cursor::new(&said);
+        let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
+        for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
+            assert_eq!(up, UP, "how long it's up");
+            assert_eq!(loads, [0; 3], "nobody counts it");
+        }
+        let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
+            assert_eq!(all, has, "how much memory it has");
+            assert!(free < all, "what is free: {free} of {all}");
+            (free, rest)
+        });
+        // Beside the pages there are tables for them.
+        let used = rest[0].0 - rest[1].0;
+        let may = Pages(TOUCHED as usize).bytes()..=Pages(TOUCHED as usize + 3).bytes();
+        assert!(
+            may.contains(&used),
+            "what is free: {used} less, and not {may:?}"
+        );
+        for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
+            let [
+                shared,
+                buffers,
+                swap,
+                free_swap,
+                count,
+                high,
+                free_high,
+                unit,
+            ] = rest;
+            assert_eq!(count, processes, "how many processes");
+            assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
+            assert_eq!(unit, 1, "it counts bytes");
+        }
+        stop(host)
+    })
+}
 /// PR_SET_NO_NEW_PRIVS(2const): a container's first program may get new rights until it says otherwise. So it is under Docker unless
 /// somebody asks for `no-new-privileges`. `no_new_privs.rs` can't ask that, because whoever starts it may have said so before.
 #[test]
@@ -1626,33 +1734,234 @@ fn linux_ends_the_highest_number_first() {
         }
     })
 }
-/// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. One of the lowest is a pipe's, and
-/// its parent waits for that. The end closes them in several stretches, the highest first, and it looks at the clock after each. So the sleeper is
-/// ready first, and its program loads before the parent goes on. If the end looked only once all are closed, the parent would come
-/// first.
+/// clock_gettime(2) has their names. The coarse ones are 5 and 6.
+const MONOTONIC: [u64; 5] = [1, 4, 6, 7, 9];
+const REALTIME: [u64; 4] = [0, 5, 8, 11];
+/// When the clock stands still: after a day and some hours, and a tick.
+const THEN: Ticks = Ticks(100_000 * FakeCpu::HZ + 1);
+/// The same as seconds and nanoseconds. The tick is 41 2/3 ns, and nobody has reached the 42nd yet.
+const SINCE_ZERO: [u64; 2] = [100_000, 41];
+/// The same since 1970: `FakeCpu::WALL` is 1,600,000,000 s and 123,456,789 ns.
+const SINCE_1970: [u64; 2] = [1_600_100_000, 123_456_830];
+impl Family {
+    /// This clock has to show that.
+    fn sees(&mut self, clock: u64, time: [u64; 2]) {
+        self.does([CLOCK_GETTIME, clock, GIVES.into()]);
+        self.finds(&time)
+    }
+    /// So many words get [`NOT_YET`], where a call will write its record.
+    fn empties(&mut self, words: usize) {
+        let places = (GIVES.into()..).step_by(8).take(words);
+        self.0.extend(places.map(|at| Step::Store(at, NOT_YET)))
+    }
+}
+/// No clock shows this.
+const NOT_YET: u64 = u64::MAX;
+/// On this machine the clock stands at [`THEN`].
+fn linux_then(cpus: u32) -> Host {
+    at_that_time(linux_with(cpus))
+}
+fn at_that_time(mut host: Host) -> Host {
+    let Ticks(now) = host.stop_the_clock();
+    host.time_passes(Ticks(THEN.0 - now));
+    host
+}
+/// Runs it on such a machine. Returns what was counted.
+fn gaps_then(all: &Family, begins: Begin) -> Gaps {
+    let mut one = OneByOne::on(linux_then(2));
+    let gaps = one.gaps_of(all, begins);
+    stop(one.host);
+    gaps
+}
+/// There are two clocks, and all others are one of them. `clocks` compares them with each other on real Linux too, but it can't
+/// know what time it is.
 #[test]
-fn an_end_with_many_files_looks_at_the_clock() {
-    const ENDS: u64 = SECOND + 8;
-    let [reads, writes] = [3, 4];
+fn each_clock_shows_its_time() {
+    let mut all = Family::new();
+    let begins = all.here();
+    MONOTONIC
+        .iter()
+        .for_each(|&clock| all.sees(clock, SINCE_ZERO));
+    REALTIME
+        .iter()
+        .for_each(|&clock| all.sees(clock, SINCE_1970));
+    all.ends();
+    alone("each_clock_shows_its_time", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// A program can go on at another CPU at any time. So all of them show the same time, and here it stands still: a parent on one CPU
+/// and its child on the other one see the same.
+#[test]
+fn a_clock_never_goes_back() {
+    let look = |all: &mut Family| {
+        all.sees(MONOTONIC[0], SINCE_ZERO);
+        all.sees(REALTIME[0], SINCE_1970)
+    };
     let mut all = Family::new();
     let child = all.here();
-    // Both places are in one page, and with the first one it has that. So from the second one to its end nothing takes it into the
-    // kernel, where it might look at the clock too.
-    all.comes_to(FIRST);
-    all.comes_to(ENDS);
+    all.comes_to(SECOND);
+    look(&mut all);
     all.ends();
     let begins = all.here();
-    all.pipes(OWN + 16, 0, [reads, writes]);
-    all.fills(5, 304);
-    // If it were interrupted before it sleeps at the pipe, it would stand in the queue before the sleeper.
-    alone_with_its_cpu(&mut all);
     all.forks(child, 2);
-    all.asks([CLOSE, writes.into(), 0], ().into());
-    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
-    all.comes_to(SECOND);
+    all.comes_to(FIRST);
+    look(&mut all);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("an_end_with_many_files_looks_at_the_clock", || {
+    alone("a_clock_never_goes_back", || {
+        let mut host = linux_then(2);
+        let mut slow = Slow::new(PAGE);
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let [(one, _), (other, _)] = held[..] else {
+            panic!("both are there: {held:?}")
+        };
+        assert_ne!(one, other, "each has a CPU of its own");
+        for at in [FIRST, SECOND] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// clock_getres(2). For the coarse ones it says what Debian's kernel says.
+#[test]
+fn a_clock_says_how_fine_it_is() {
+    let mut all = Family::new();
+    let begins = all.here();
+    for clock in MONOTONIC.into_iter().chain(REALTIME) {
+        let step = if matches!(clock, 5 | 6) { 4_000_000 } else { 1 };
+        all.does([CLOCK_GETRES, clock, GIVES.into()]);
+        all.finds(&[0, step])
+    }
+    all.ends();
+    alone("a_clock_says_how_fine_it_is", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// EINVAL for the clock, and EFAULT for the place only if there is such a clock. `clock_getres` needs no place.
+#[test]
+fn a_bad_clock_comes_before_a_bad_place() {
+    /// A user address, and nothing is there.
+    const NOWHERE: u64 = 0x1000;
+    let mut all = Family::new();
+    let begins = all.here();
+    for (call, without) in [
+        (CLOCK_GETTIME, Errno::EFAULT.into()),
+        (CLOCK_GETRES, ().into()),
+    ] {
+        for clock in [10, 12, 15, 1000] {
+            for at in [0, NOWHERE, GIVES.into()] {
+                all.asks([call, clock, at], Errno::EINVAL.into())
+            }
+        }
+        all.asks([call, MONOTONIC[0], NOWHERE], Errno::EFAULT.into());
+        all.asks([call, MONOTONIC[0], 0], without)
+    }
+    all.ends();
+    alone("a_bad_clock_comes_before_a_bad_place", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// gettimeofday(2) and time(2) round down what the wall clock shows, and leave alone what is behind their records. Nobody is in any
+/// time zone here.
+#[test]
+fn the_older_calls_show_the_wall_clock() {
+    const ZONE: u64 = GIVES as u64 + 16;
+    let [seconds, nanoseconds] = SINCE_1970;
+    let answer = Seconds::from(WallTime(0).saturating_add(Duration::from_secs(seconds)));
+    let mut all = Family::new();
+    let begins = all.here();
+    all.empties(4);
+    all.does([GETTIMEOFDAY, GIVES.into(), ZONE]);
+    all.finds(&[seconds, nanoseconds / 1_000, 0, NOT_YET]);
+    all.empties(2);
+    all.asks([TIME, GIVES.into(), 0], answer.into());
+    all.finds(&[seconds, NOT_YET]);
+    // Without a place too.
+    all.asks([TIME, 0, 0], answer.into());
+    all.does([GETTIMEOFDAY, 0, 0]);
+    all.ends();
+    alone("the_older_calls_show_the_wall_clock", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// The time comes first. So a program has it even if the zone finds no place, and has no zone if the time finds none.
+#[test]
+fn a_bad_place_for_the_zone_keeps_the_time() {
+    /// A user address, and nothing is there.
+    const NOWHERE: u64 = 0x1000;
+    let [seconds, nanoseconds] = SINCE_1970;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.empties(2);
+    all.asks([GETTIMEOFDAY, GIVES.into(), NOWHERE], Errno::EFAULT.into());
+    all.finds(&[seconds, nanoseconds / 1_000]);
+    all.empties(2);
+    all.asks([GETTIMEOFDAY, NOWHERE, GIVES.into()], Errno::EFAULT.into());
+    all.finds(&[NOT_YET]);
+    all.asks([GETTIMEOFDAY, 0, NOWHERE], Errno::EFAULT.into());
+    all.asks([TIME, NOWHERE, 0], Errno::EFAULT.into());
+    all.ends();
+    alone("a_bad_place_for_the_zone_keeps_the_time", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// Nobody counts yet how long a thread has worked. So a program that asks for that hears that nobody has written it, and we do
+/// too: for its own two clocks, and for that of process 1 by its number.
+#[test]
+fn a_clock_that_nobody_counts_is_unwritten() {
+    const OF_PROCESS_1: u64 = (-6i32 - 8).cast_unsigned() as u64;
+    let clocks = [2, 3, OF_PROCESS_1];
+    let mut all = Family::new();
+    let begins = all.here();
+    for clock in clocks {
+        for call in [CLOCK_GETTIME, CLOCK_GETRES] {
+            all.asks([call, clock, GIVES.into()], Errno::ENOSYS.into())
+        }
+    }
+    all.ends();
+    alone("a_clock_that_nobody_counts_is_unwritten", || {
+        let each = 2 * clocks.len() as u64;
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::unwritten(each),
+            "calls that nobody has written"
+        )
+    })
+}
+/// Where a process is about to end, which has something in the page there. So nothing takes it into the kernel in between, where it
+/// might look at the clock too.
+const ENDS: u64 = SECOND + 8;
+/// One CPU, and no alarm rings. A sleeper's time has come when process 2 comes to [`ENDS`] and ends. That takes a while, and the end
+/// looks at the clock in the middle of it. So the sleeper is ready first, and its program loads before that one's parent comes to
+/// [`SECOND`]. If the end looked only once it's over, the parent would come first.
+fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
+    alone(name, || {
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Linux::default())?;
@@ -1686,6 +1995,54 @@ fn an_end_with_many_files_looks_at_the_clock() {
         }
         stop(host)
     })
+}
+/// The child has 304 descriptors. One of the lowest is a pipe's, and its parent waits for that. The end closes them in several
+/// stretches, the highest first.
+#[test]
+fn an_end_with_many_files_looks_at_the_clock() {
+    let [reads, writes] = [3, 4];
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.comes_to(ENDS);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN + 16, 0, [reads, writes]);
+    all.fills(5, 304);
+    // If it were interrupted before it sleeps at the pipe, it would stand in the queue before the sleeper.
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
+    all.comes_to(SECOND);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    a_sleeper_comes_before_the_parent("an_end_with_many_files_looks_at_the_clock", &all, begins)
+}
+/// The child has children of its own, more than change their parent in one hold. All of them have ended. Its parent waits for its end,
+/// and hears of that in the last hold.
+#[test]
+fn an_end_with_many_children_looks_at_the_clock() {
+    let [reads, writes] = [3, 4];
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
+    let child = all.here();
+    all.pipes(OWN + 16, 0, [reads, writes]);
+    (3..3 + 20).for_each(|number| all.forks(grandchild, number));
+    // The pipe ends with the last of them.
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
+    all.comes_to(FIRST);
+    all.comes_to(ENDS);
+    all.ends();
+    let begins = all.here();
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.comes_to(SECOND);
+    all.ends();
+    a_sleeper_comes_before_the_parent("an_end_with_many_children_looks_at_the_clock", &all, begins)
 }
 /// A child becomes another program while its parent sleeps in a wait for it. It stays the same process: it has its number, its
 /// parent and its own child, which the new program waits for. So its parent goes on sleeping until the new program ends:
@@ -2750,6 +3107,311 @@ fn who_breathes_goes_behind_the_others() {
     all.ends();
     alone("who_breathes_goes_behind_the_others", || {
         in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
+/// What a program has so much of that a fork takes more than one piece.
+#[derive(Clone, Copy, Debug)]
+enum Much {
+    Files,
+    Mappings,
+    /// One in each 2 MiB. A fork goes over all places of such a block.
+    Pages,
+}
+const EACH: [Much; 3] = [Much::Files, Much::Mappings, Much::Pages];
+/// Where they are.
+const MANY_PAGES: u32 = 0x9000_0000;
+const BLOCK: u32 = 2 << 20;
+const READ_AND_WRITE: u32 = 3;
+impl Much {
+    fn comes(self, all: &mut Family) {
+        const AT: u32 = MANY_PAGES;
+        match self {
+            Much::Files => {
+                all.0.push(Step::Call([DUP, 0, 0]));
+                let last = Fd::new(100).expect("a descriptor");
+                let n = Answer::from(last).register();
+                all.0.push(Step::Until { back: 1, n })
+            }
+            // With a hole between any two, or they would be one.
+            Much::Mappings => {
+                let page = PAGE as u32;
+                (0..66).for_each(|n| {
+                    all.maps([AT + 2 * n * page, page], READ_AND_WRITE, 0, true);
+                    // It would be too long with a look at each answer.
+                    all.0.pop();
+                });
+                let last = u64::from(AT + 2 * 65 * page);
+                all.0.push(Step::Store(last, 1))
+            }
+            Much::Pages => {
+                all.maps([AT, 10 * BLOCK], READ_AND_WRITE, 0, true);
+                let each = (0..10).map(|n| Step::Store((AT + n * BLOCK).into(), 1));
+                all.0.extend(each)
+            }
+        }
+    }
+}
+/// There is one CPU. A program with much of something has a child that waits for the CPU, and makes a call that takes long. The child
+/// writes a byte into a pipe that nobody ever waits at, and then it comes to a place where a test can hold it. If the call gives way,
+/// the byte is there right after it.
+fn a_long_call(
+    comes: impl FnOnce(&mut Family),
+    calls: impl FnOnce(&mut Family, Begin),
+) -> (Family, Begin) {
+    let mut all = Family::new();
+    let child = all.here();
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    comes(&mut all);
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    calls(&mut all, child);
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.ends();
+    (all, begins)
+}
+/// It forks once more, with so much of each.
+fn long_forks() -> [(String, (Family, Begin)); 3] {
+    EACH.map(|much| {
+        let forks = a_long_call(|all| much.comes(all), |all, child| all.forks(child, 3));
+        (format!("a long fork gives way: {much:?}"), forks)
+    })
+}
+/// What a program does with much memory, or with very many mappings.
+#[derive(Clone, Copy, Debug)]
+enum Changes {
+    Unmaps,
+    MapsOver,
+    Closes,
+    /// The kernel goes over all mappings, to count what the program has: `RLIMIT_AS`.
+    CountsAll,
+}
+impl Changes {
+    fn comes(self, all: &mut Family) {
+        if !matches!(self, Changes::CountsAll) {
+            return Much::Pages.comes(all);
+        }
+        const LIMIT: u32 = OWN as u32 + 16;
+        all.0.push(Step::Store(LIMIT.into(), 1 << 40));
+        all.0.push(Step::Store(u64::from(LIMIT) + 8, u64::MAX));
+        all.does(limit(Resource::AddressSpace.number(), LIMIT, 0));
+        very_many_mappings(all, 200)
+    }
+    fn does(self, all: &mut Family) {
+        const NOTHING: u32 = 0;
+        let place = [MANY_PAGES, 10 * BLOCK];
+        match self {
+            Changes::Unmaps => all.does([MUNMAP, place[0].into(), place[1].into()]),
+            Changes::MapsOver => all.maps(place, READ_AND_WRITE, 0, true),
+            Changes::Closes => all.allows(place, NOTHING, true),
+            Changes::CountsAll => all.maps([MANY_PAGES, PAGE as u32], READ_AND_WRITE, 0, true),
+        }
+    }
+}
+/// It changes its memory.
+fn long_changes(all: &[Changes]) -> Vec<(String, (Family, Begin))> {
+    let each = all.iter().map(|how| {
+        let changes = a_long_call(|all| how.comes(all), |all, _| how.does(all));
+        (format!("a long change gives way: {how:?}"), changes)
+    });
+    each.collect()
+}
+/// Twice as many mappings, anywhere, and each with other rights than its neighbours, or they would be one.
+fn very_many_mappings(all: &mut Family, pairs: u64) {
+    for may in [1, 3] {
+        const PRIVATE_ANONYMOUS: u32 = 0x22;
+        let len = with_a_fourth(PAGE as u32, PRIVATE_ANONYMOUS);
+        all.0.push(Step::Call([MMAP, with_a_third(0, may), len]))
+    }
+    let times = pairs - 1;
+    all.0.push(Step::Repeat { back: 2, times })
+}
+/// Runs each of them on a machine with one CPU. `in_the_middle` comes when the first child has got the CPU, if it's held there.
+fn long_calls(
+    host: &mut Host,
+    each: impl IntoIterator<Item = (String, (Family, Begin))>,
+    held: &[u64],
+    end: News,
+    mut in_the_middle: impl FnMut(&mut Host, &mut Slow, u32),
+) {
+    for (job, (what, (all, begins))) in (1..).zip(each) {
+        let mut slow = Slow::new(PAGE);
+        held.iter().for_each(|&at| host.hold(at));
+        launch_as(host, LINUX, job, [0; 3], &program(&all.0, begins.0));
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(host, |_, _| ());
+        in_the_middle(host, &mut slow, job);
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(job, end)), "{what}")
+    }
+}
+#[test]
+fn a_long_fork_gives_way() {
+    alone("a_long_fork_gives_way", || {
+        let mut host = linux_with(1);
+        long_calls(&mut host, long_forks(), &[FIRST], EXITED, |_, _, _| ());
+        stop(host)
+    })
+}
+/// A change of much memory does so too, and so does a call that only looks at very many mappings.
+#[test]
+fn a_long_change_gives_way() {
+    use Changes::*;
+    let each = long_changes(&[Unmaps, MapsOver, Closes, CountsAll]);
+    alone("a_long_change_gives_way", || {
+        let mut host = linux_with(1);
+        long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
+        stop(host)
+    })
+}
+/// With one CPU nobody can kill a program that keeps it. Here somebody can, and what is left of the change isn't done any more. Each
+/// piece has a flush of its own, and there are ten.
+#[test]
+fn a_kill_ends_a_long_change() {
+    const MOST_AFTER: u64 = 2;
+    let each = long_changes(&[Changes::Unmaps, Changes::MapsOver]);
+    alone("a_kill_ends_a_long_change", || {
+        let mut host = linux_with(1);
+        let flushes = |host: &Host| host.counts()[Count::Flush as usize];
+        long_calls(
+            &mut host,
+            each,
+            &[FIRST, SECOND],
+            KILLED,
+            |host, slow, job| {
+                only_one_is_at(host, SECOND);
+                kill(host, job);
+                let before = flushes(host);
+                host.let_go(SECOND);
+                slow.serve(host, |_, _| ());
+                let after = flushes(host) - before;
+                println!("{after} flushes after the kill of job {job}");
+                assert!(
+                    after <= MOST_AFTER,
+                    "a change goes on after a kill: {after} flushes"
+                )
+            },
+        );
+        stop(host)
+    })
+}
+/// The first child has the CPU in the middle of a fork, as the test above shows. There all of them are killed. So the fork
+/// breaks off, and nothing is left of its copy.
+#[test]
+fn a_kill_ends_a_long_fork() {
+    alone("a_kill_ends_a_long_fork", || {
+        let mut host = linux_with(1);
+        long_calls(
+            &mut host,
+            long_forks(),
+            &[FIRST, SECOND],
+            KILLED,
+            |host, slow, job| {
+                only_one_is_at(host, SECOND);
+                kill(host, job);
+                host.let_go(SECOND);
+                slow.serve(host, |_, _| ())
+            },
+        );
+        stop(host)
+    })
+}
+/// The same with very many mappings, and the count of what is still copied after the kill: hardly anything. If the fork went on
+/// to its end, a program with 524,288 mappings couldn't be stopped for most of a second.
+#[test]
+fn a_kill_stops_a_fork_of_very_many_mappings() {
+    const PAIRS: u64 = 2_000;
+    const THIRD: u64 = SECOND + 8;
+    /// A piece has 64 steps.
+    const MOST_BEFORE: u64 = 200;
+    /// What the kill itself may take.
+    const MOST_AFTER: u64 = 20;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    very_many_mappings(&mut all, PAIRS);
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.comes_to(THIRD);
+    all.forks(child, 3);
+    all.ends();
+    alone("a_kill_stops_a_fork_of_very_many_mappings", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        for at in [FIRST, SECOND, THIRD] {
+            host.hold(at)
+        }
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let has = host.out().pieces;
+        assert!(
+            has > 2 * PAIRS,
+            "so many mappings: {has} pieces of the heap"
+        );
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        // The first child is there, and waits for the CPU that its parent has.
+        only_one_is_at(&host, THIRD);
+        let taken = |host: &Host| host.counts()[Count::PieceOut as usize];
+        let before = taken(&host);
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        let in_the_middle = taken(&host);
+        kill(&mut host, 1);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let copied = [in_the_middle - before, taken(&host) - in_the_middle];
+        println!("{copied:?} pieces of the heap before the kill and after it, of {has}");
+        assert!(copied[0] < MOST_BEFORE, "the child came late: {copied:?}");
+        assert!(
+            copied[1] < MOST_AFTER,
+            "a fork goes on after a kill: {copied:?} pieces of the heap before it and after it"
+        );
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// SIGQUIT may leave a core, so the process takes it itself. It comes from the first child, in the middle of a fork that copies
+/// very many files. The fork breaks off, and there never is a second child.
+#[test]
+fn a_signal_ends_a_long_fork() {
+    let mut all = Family::new();
+    let first = all.here();
+    all.asks([KILL, 2, SIGQUIT], ().into());
+    all.ends();
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let forks = all.here();
+    Much::Files.comes(&mut all);
+    // If the host's last answer interrupted it, it would hear of the signal there, and not in its fork.
+    alone_with_its_cpu(&mut all);
+    all.forks(first, 3);
+    all.forks(second, 4);
+    all.ends();
+    let begins = all.here();
+    all.forks(forks, 2);
+    all.waits_for_one_that(2, SIGQUIT);
+    all.ends();
+    alone("a_signal_ends_a_long_fork", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held(), [], "it went on to the end");
+        assert!(slow.news.contains(&(1, EXITED)), "{:?}", slow.news);
+        stop(host)
     })
 }
 /// A child writes over 2 MiB, so it breathes twice, and both times in the middle of a piece. Its parent prints what it reads,

@@ -530,7 +530,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        // So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
+        // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -538,7 +538,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Waitid
         | Call::Pipe
         | Call::Pipe2
-        | Call::SchedGetaffinity => {
+        | Call::ArchPrctl
+        | Call::GetRobustList
+        | Call::Getrandom
+        | Call::Uname
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::Gettimeofday
+        | Call::Time
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -595,22 +604,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The mask and the actions are its own, and it never asks for them.
         Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // It makes no files, has one thread, and leaves no core. Nor does it open anything, and only the fourth argument of `prlimit64`
+        // is a place to write to. It passes three.
+        Call::Umask | Call::Prctl | Call::SetRobustList | Call::Prlimit64 => false,
         // Nobody has written these.
-        Call::Umask
-        | Call::ArchPrctl
-        | Call::Prctl
-        | Call::SetRobustList
-        | Call::GetRobustList
-        | Call::Rseq
-        | Call::Prlimit64
-        | Call::Getrandom
-        | Call::Uname
-        | Call::Mremap
-        | Call::Madvise
-        | Call::ClockGettime
-        | Call::ClockGetres
-        | Call::Sysinfo
-        | Call::Unknown(_) => false,
+        Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before

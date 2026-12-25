@@ -20,6 +20,7 @@
 mod machine;
 mod native;
 
+use carrick_machine::Ticks;
 use carrick_soft_arm64::{
     cpu::{Cpu, WINDOW_BLOCKS},
     dispatch::Stop,
@@ -674,9 +675,15 @@ fn a_mere_value_stays_in_translated_code() {
 #[test]
 fn the_clock_is_read_in_translated_code() {
     let _one = one();
-    let (cpu, dispatches) = Machine::new().alone(at!(clock));
+    let machine = Machine::new();
+    let (cpu, dispatches) = machine.alone(at!(clock));
+    let Ticks(latest) = machine.counter.now();
     let [first, second] = [9, 10].map(|number| cpu.read_operand(machine::register(number)).0);
     assert!(0 < first && first <= second, "{first} and then {second}");
+    assert!(
+        second <= latest,
+        "its counter says {second}, and only {latest} have gone by"
+    );
     // As in the test above.
     assert!(
         dispatches <= 3,

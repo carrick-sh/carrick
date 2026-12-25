@@ -2,6 +2,7 @@
 mod about;
 mod args;
 mod attributes;
+mod clock;
 mod descriptors;
 mod door;
 mod exec;
@@ -26,6 +27,7 @@ carrick_wire::mistakes_of!(
     about,
     args,
     attributes,
+    clock,
     descriptors,
     door,
     exec,

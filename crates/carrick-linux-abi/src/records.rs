@@ -316,8 +316,8 @@ record! {
     ///
     /// Bare: `secs` and `nanos` are as the program wrote them, until somebody asks for the duration.
     pub struct TimeSpec {
-        secs: u64,
-        nanos: u64,
+        pub(crate) secs: u64,
+        pub(crate) nanos: u64,
     }
 }
 flags! {
@@ -417,12 +417,26 @@ impl Device {
     pub const fn unnamed(nr: u64) -> Device {
         Device(nr & 0xff | (nr & 0xf_ff00) << 12)
     }
-    fn parts(self) -> DeviceParts {
+    /// The first number says what kind of device it is, and has 12 bits. The second one says which of them, and has 20.
+    /// `None` if one of them has more.
+    ///
+    /// Bare: the two numbers of a device, as an image names them.
+    pub const fn new(major: u32, minor: u32) -> Option<Device> {
+        if major >= 1 << 12 || minor >= 1 << 20 {
+            return None;
+        }
+        let (major, minor) = (major as u64, minor as u64);
+        Some(Device(major << 8 | minor & 0xff | (minor & 0xf_ff00) << 12))
+    }
+    /// Both of its numbers, as `ls` shows them.
+    ///
+    /// Bare: the two numbers of a device, for a list.
+    pub fn numbers(self) -> [u32; 2] {
         let Device(all) = self;
-        DeviceParts([
+        [
             low_half(all >> 8 & 0xfff),
             low_half(all & 0xff | all >> 12 & 0xf_ff00),
-        ])
+        ]
     }
     /// What a file has that is no device.
     pub const NONE: Device = Device(0);
@@ -689,8 +703,8 @@ impl From<FileInfo> for Statx {
             born: TimeSpec { secs: 0, nanos: 0 }.into(),
             changed: file.changed.into(),
             modified: file.modified.into(),
-            is: file.is.parts(),
-            device: file.device.parts(),
+            is: DeviceParts(file.is.numbers()),
+            device: DeviceParts(file.device.numbers()),
             _rest: [0; 14],
         }
     }

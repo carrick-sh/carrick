@@ -27,6 +27,9 @@ carrick_wire::mistakes! {
         says "a list, Only("];
     /// A program gives advice about less than nothing, and doesn't hear that this is a mistake.
     AnyLengthWillDo => ["carrick-guest-linux files::tests::advice_is_taken_or_refused" says "less than nothing"];
+    /// A fork copies a long table of descriptors without a break, and nobody else gets its CPU meanwhile.
+    ALongForkNeverBreathes => ["carrick-ladder a_long_fork_gives_way"
+        says "a long fork gives way"];
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];

@@ -1,6 +1,6 @@
 //! What a row needs around the engine: memory with the guest in it, a thread for each CPU, and somebody who watches them.
 use crate::{BLOB, at};
-use carrick_machine::{CpuCount, CpuId, GuestRam, Images};
+use carrick_machine::{Counter, CpuCount, CpuId, GuestRam, HostTicks, Images};
 use carrick_soft::budget::TranslationBudget;
 use carrick_soft_arm64::{
     Gpr, Immediate16, OperandRegister,
@@ -16,6 +16,7 @@ use carrick_soft_arm64::{
 };
 use carrick_wire::{Gpa, Racy};
 use std::{
+    arch::asm,
     fmt::Write as _,
     hint,
     ptr::NonNull,
@@ -80,6 +81,7 @@ pub struct Machine {
     pub ram: Arc<GuestRam>,
     /// Where the guest sees its RAM.
     base: u64,
+    pub counter: Counter,
 }
 
 /// How one CPU ended.
@@ -92,6 +94,12 @@ pub struct Said {
     pub cut_short: u64,
 }
 
+fn host_ticks() -> HostTicks {
+    let now;
+    // SAFETY: Linux lets every program read it. The barrier keeps the read from moving before earlier work.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) now, options(nostack)) };
+    HostTicks(now)
+}
 /// A page that EL1 may write and run, and that every CPU shares.
 fn leaf(at: u64) -> u64 {
     at | (1 << 10) | (0b11 << 8) | 0b11
@@ -165,7 +173,11 @@ impl Machine {
         }
         let ram = Arc::new(GuestRam::new(Gpa(BASE), RAM).unwrap());
         let base = base(&ram);
-        let machine = Machine { ram, base };
+        let machine = Machine {
+            ram,
+            base,
+            counter: Counter::begin(host_ticks),
+        };
         let len = at!(guest_end) - BLOB;
         assert!(len <= SH - BLOB, "the guest runs into what comes after it");
         // SAFETY: these bytes are the guest's code in this program. Nobody writes there.
@@ -238,7 +250,7 @@ impl Machine {
         cpu.el1.tcr = SystemValue(TCR);
         cpu.el1.sctlr = Sctlr(SCTLR);
         cpu.named.ttbr0 = SystemValue(BASE);
-        cpu.counter = CounterSource::host();
+        cpu.counter = CounterSource::host(self.counter.began());
         for (number, value) in self.registers(id, rounds) {
             cpu.write_operand(register(number), RegisterValue(value));
         }
