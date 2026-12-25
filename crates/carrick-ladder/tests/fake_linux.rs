@@ -151,6 +151,7 @@ const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
 const MPROTECT: u64 = 10;
+const MADVISE: u64 = 28;
 const MUNMAP: u64 = 11;
 const MREMAP: u64 = 25;
 const BRK: u64 = 12;
@@ -404,6 +405,10 @@ impl Family {
             Errno::ENOMEM.into()
         };
         self.asks([MPROTECT, with_a_third(at, may), len.into()], answer)
+    }
+    /// madvise(2), for all of it.
+    fn advises(&mut self, [at, len]: [u32; 2], advice: u32) {
+        self.asks([MADVISE, with_a_third(at, advice), len.into()], ().into())
     }
     /// What is in the first place gets that length, or is in the second one then, however `flags` say it.
     fn moves_it(&mut self, [from, to]: [[u32; 2]; 2], flags: u32, answer: Result<u32, Errno>) {
@@ -3099,14 +3104,25 @@ fn a_promise_is_for_one_mapping() {
     has_no_child(&mut all);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
+    // What a child doesn't get needs no promise for it. And whoever throws the pages away keeps their promise.
+    let (dont_need, dont_fork, do_fork) = (4, 10, 11);
+    all.advises(both, dont_fork);
+    all.forks(child, 3);
+    all.waits_for_one_that(3, (CHILD << 8).into());
+    all.advises(both, do_fork);
+    has_no_child(&mut all);
+    all.advises(both, dont_need);
+    all.allows(both, READ, true);
+    has_no_child(&mut all);
+    all.allows(both, WRITE, true);
     // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
     all.maps(both, WRITE, 0, true);
     has_no_child(&mut all);
     all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
     all.maps(both, WRITE, 0, false);
     all.maps(both, WRITE, NORESERVE, true);
-    all.forks(child, 3);
-    all.waits_for_one_that(3, (CHILD << 8).into());
+    all.forks(child, 4);
+    all.waits_for_one_that(4, (CHILD << 8).into());
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
     // When one gets longer, only what is new counts. When it's at two places, all of it does.

@@ -48,6 +48,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "a_moved_page_is_gone_everywhere" => a_moved_page_is_gone_everywhere(cx),
+        "a_forgotten_page_is_gone_everywhere" => a_forgotten_page_is_gone_everywhere(cx),
         "the_heap_grows_and_shrinks" => the_heap_grows_and_shrinks(cx),
         "a_heap_that_meets_a_mapping" => a_heap_that_meets_a_mapping(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
@@ -1085,6 +1086,10 @@ pub fn unmap(cx: &mut Cx, space: &Space, range: VaRange) -> Result<(), MapError>
     let me = &cx.me;
     space.change(&mut cx.at, me, |all, at| all.unmap(at, me, range))
 }
+pub fn forget(cx: &mut Cx, space: &Space, range: VaRange) -> Result<(), MapError> {
+    let me = &cx.me;
+    space.change(&mut cx.at, me, |all, at| all.forget(at, me, range))
+}
 pub fn relocate(
     cx: &mut Cx,
     space: &Space,
@@ -1112,6 +1117,60 @@ pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
 /// The same once a move returns.
 pub fn a_moved_page_is_gone_everywhere(cx: &mut Cx) {
     change_rights(cx, &[Away::Moved], false)
+}
+/// Once `forget` returns, every CPU finds zeros there, whatever it still remembers. And all of them have the same new pages then.
+pub fn a_forgotten_page_is_gone_everywhere(cx: &mut Cx) {
+    let space = Active::shared(cx);
+    let at = |page: usize| va((1 << 21) + (page * PAGE) as u64);
+    let is_first = cx.cpu.0 == 0;
+    if is_first {
+        map(cx, &space, Some(at(0)), MANY, WRITE).expect("room");
+    }
+    cx.meet();
+    for round in 0..cx.rounds() as usize {
+        let pages = [1, MANY][round % 2];
+        let [old, new] = [1, 2].map(|n| (round % 100) as u8 * 2 + n);
+        let all_are = |cx: &mut Cx, byte: u8| {
+            for page in 0..pages {
+                let mut is = [0];
+                get(cx, &space, at(page).get(), &mut is).expect("it may be read");
+                assert_eq!(is, [byte], "page {page} of {pages} in round {round}")
+            }
+        };
+        let fill = |cx: &mut Cx, byte: u8| {
+            for page in 0..pages {
+                put(cx, &space, at(page).get(), &mut [byte]).expect("it may be written")
+            }
+        };
+        if is_first {
+            fill(cx, old)
+        }
+        cx.meet();
+        all_are(cx, old);
+        cx.meet();
+        if is_first {
+            forget(cx, &space, range(at(0), pages)).expect("nobody else has these pages")
+        }
+        cx.meet();
+        for page in 0..pages {
+            // By what this CPU remembers, if it does. Nobody asks the kernel.
+            let was = shared_tests::glances(at(page)).unwrap_or(0);
+            assert_eq!(
+                was, 0,
+                "a CPU still has page {page} of {pages}, which is forgotten"
+            )
+        }
+        all_are(cx, 0);
+        cx.meet();
+        if cx.cpu.0 + 1 == cx.cpus {
+            fill(cx, new)
+        }
+        cx.meet();
+        all_are(cx, new);
+        cx.meet();
+        cx.drain();
+        cx.round_done()
+    }
 }
 /// Three pages with a letter each, and the middle one goes. The last still has its own letter, and may get other rights.
 fn a_hole_in_the_middle(cx: &mut Cx) {

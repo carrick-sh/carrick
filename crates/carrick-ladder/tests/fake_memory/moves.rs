@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     move_tests::{BLOCK, byte as numbered, fill, moved},
-    space_tests::{extend, relocate},
+    space_tests::{extend, forget, relocate},
 };
 use carrick_mem::Leaves;
 
@@ -43,7 +43,7 @@ fn any_step(cx: &mut Cx, space: &Space, has: &mut [Page], new: u8) -> Option<Ref
     // Sometimes there is none at all, and sometimes it runs out later.
     let refuses = [Refuse::From(cx.below(5) as u32), Refuse::From(u32::MAX)];
     let refuses = refuses[cx.below(3).min(1)];
-    let what = cx.below(20);
+    let what = cx.below(22);
     // Where a mapping began or ended just now.
     let mut ends = vec![first, first + n];
     let mut child = None;
@@ -118,6 +118,13 @@ fn any_step(cx: &mut Cx, space: &Space, has: &mut [Page], new: u8) -> Option<Ref
                 Err(MapError::Killed(_)) => panic!("nobody kills it"),
             }
         }
+        15 | 16 => match refuses.during(|| forget(cx, space, here(some))).0 {
+            Ok(()) => {
+                let these = has[these].iter_mut().flatten();
+                these.for_each(|(_, byte)| *byte = 0)
+            }
+            Err(why) => assert_eq!(why, MapError::NoMemory),
+        },
         _ => {
             for _ in 0..1 + cx.below(6) {
                 let page = some_page(cx);

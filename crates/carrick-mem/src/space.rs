@@ -1195,6 +1195,7 @@ impl<S: Sys> Space<S> {
                 }
             }
             Becomes::Forgotten => {
+                self.own_lists(at, layout, now, rooms);
                 self.pages_go(at, layout, now, rooms, old);
                 if now.is_whole {
                     self.block_goes(at, layout, BlockNr::of(piece.start), old)
@@ -1273,10 +1274,31 @@ impl<S: Sys> Space<S> {
         rooms: &mut Rooms<S>,
         old: &mut Shootdown<'_, S>,
     ) {
-        let is_free = wrong!(WhatStayedIsSeenAgain) && layout.first_in(piece.range).is_none();
+        self.own_lists(at, layout, piece, rooms);
+        if wrong!(WhatStayedIsSeenAgain) && layout.first_in(piece.range).is_none() {
+            return;
+        }
         while layout.take_from(piece.range, rooms).is_some() {}
-        if !is_free {
-            self.pages_go(at, layout, piece, rooms, old)
+        self.pages_go(at, layout, piece, rooms, old)
+    }
+    /// The blocks that lose pages in this piece get lists of their own, as far as there are some. All that is mapped is still there,
+    /// so [each page that is about to go](Layout::own) is counted once more.
+    fn own_lists(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        piece: Piece,
+        rooms: &mut Rooms<S>,
+    ) {
+        let mut blocks = Turns(Some(piece.range), SLOTS);
+        while let Some(part) = blocks.next(&layout.front) {
+            let nr = BlockNr::of(part.start);
+            if !piece.is_whole
+                && layout.loses(nr, part)
+                && let Some(list) = rooms.lists.iter_mut().find_map(Option::take)
+            {
+                self.own_list(at, layout, nr, list)
+            }
         }
     }
     /// All pages in this piece go, also those that no mapping has reached for a while. Those of a block that goes whole stay in
@@ -1290,16 +1312,6 @@ impl<S: Sys> Space<S> {
         old: &mut Shootdown<'_, S>,
     ) {
         let Piece { range, is_whole } = piece;
-        let mut blocks = Turns(Some(range), SLOTS);
-        while let Some(part) = blocks.next(&layout.front) {
-            let nr = BlockNr::of(part.start);
-            if !is_whole
-                && layout.loses(nr, part)
-                && let Some(list) = rooms.lists.iter_mut().find_map(Option::take)
-            {
-                self.own_list(at, layout, nr, list)
-            }
-        }
         let mut turns = Turns(Some(range), AT_ONCE);
         while let Some(turn) = turns.next(&layout.front) {
             self.tables.with(at, |tables, _| {

@@ -92,6 +92,29 @@ impl Program {
         there[cx.below(there.len())]
     }
 }
+/// Which mappings a child has too.
+#[derive(Clone, Copy, Debug)]
+enum Gets {
+    All,
+    WhatItMayWrite,
+    WhatIsPrivate,
+}
+impl Gets {
+    fn part(self, part: &Part) -> bool {
+        match self {
+            Gets::All => true,
+            Gets::WhatItMayWrite => part.rights.is_some_and(|rights| rights.write),
+            Gets::WhatIsPrivate => part.shows != Shows::Shared,
+        }
+    }
+    fn page(self, page: &Page) -> bool {
+        match self {
+            Gets::All => true,
+            Gets::WhatItMayWrite => page.rights.is_some_and(|rights| rights.write),
+            Gets::WhatIsPrivate => !page.is_shared(),
+        }
+    }
+}
 /// How often each thing happened that makes a difference.
 #[derive(Debug, Default)]
 struct Met {
@@ -109,6 +132,10 @@ struct Met {
     grown: usize,
     /// The same shared pages at a second place.
     twice: usize,
+    /// A page of the program's own is thrown away, and its mapping stays.
+    forgotten: usize,
+    /// A child hasn't got all of it.
+    kept_back: usize,
 }
 
 /// Up to four programs of one family do anything: they map zeros, files and shared memory over each other, unmap, move, change rights,
@@ -178,6 +205,8 @@ fn random_programs() {
             left,
             grown,
             twice,
+            forgotten,
+            kept_back,
         } = met;
         for n in [
             forks,
@@ -191,6 +220,8 @@ fn random_programs() {
             left,
             grown,
             twice,
+            forgotten,
+            kept_back,
         ] {
             assert!(n > 20, "some of that has hardly happened")
         }
@@ -212,7 +243,7 @@ fn a_step(
         0 => Refuse::Only(cx.below(2) as u32),
         _ => Refuse::Only(u32::MAX),
     };
-    let kind = cx.below(20);
+    let kind = cx.below(22);
     let name = format!("{name}, kind {kind}, {len} pages from {from} on, {refuse:?}");
     let count = all.len();
     let Program { space, has } = &mut all[who];
@@ -268,12 +299,17 @@ fn a_step(
             assert_eq!(was, want, "{name}")
         }
         6 | 7 if count < SPACES => {
-            let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
+            let gets = [Gets::WhatItMayWrite, Gets::WhatIsPrivate, Gets::All][cx.below(6).min(2)];
+            let goes = |part: &Part| gets.part(part);
+            let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, goes));
             assert_eq!(no, new.is_err(), "a fork: {name}");
             met.refused += usize::from(no);
             if let Ok(new) = new {
                 met.forks += 1;
-                let has = *has;
+                let was = *has;
+                let has = was.map(|page| page.filter(|page| gets.page(page)));
+                let count = |has: &[Option<Page>]| has.iter().flatten().count();
+                met.kept_back += usize::from(count(&has) < count(&was));
                 all.push(Program { space: new, has });
                 // Now both have the same lists. So this one needs lists of its own, or finds no memory for them.
                 if cx.below(2) == 0 {
@@ -286,6 +322,17 @@ fn a_step(
         16 | 17 => a_move(cx, &mut all[who], (from, len), refuse, met, &name),
         18 => it_grows(cx, &mut all[who], len, refuse, met, &name),
         19 => a_second_place(cx, &mut all[who], (from, len), refuse, met, &name),
+        20 | 21 => {
+            let (done, no) = refuse.during(|| forget(cx, space, here));
+            if no {
+                met.refused += 1;
+                return assert_eq!(done, Err(MapError::NoMemory), "it forgets: {name}");
+            }
+            assert_eq!(done, Ok(()), "it forgets: {name}");
+            for page in has[from..][..len].iter_mut().flatten() {
+                met.forgotten += usize::from(page.own.take().is_some())
+            }
+        }
         _ => {
             for _ in 0..1 + cx.below(6) {
                 a_touch(cx, &mut all[who], objects, refuse, met, &name)

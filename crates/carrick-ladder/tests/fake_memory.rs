@@ -2,6 +2,8 @@
 //! only a fake one can force.
 #[path = "../kernel/cx.rs"]
 mod cx;
+#[path = "fake_memory/forgets.rs"]
+mod forgets;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
 #[path = "../kernel/move_tests.rs"]
@@ -145,6 +147,7 @@ mod rows {
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         a_moved_page_is_gone_everywhere: 1_000;
+        a_forgotten_page_is_gone_everywhere: 1_000;
         a_move_costs_exactly_this: 5;
         a_child_keeps_what_its_parent_moves: 5;
         a_move_to_the_next_pages: 5;
