@@ -248,6 +248,7 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
+    use carrick_ladder::run::watched;
     use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
@@ -289,10 +290,8 @@ mod carrick {
             Some(seed) => machine.seed(seed),
             None => machine,
         };
-        machine
-            .memory(64 << 20)
-            .start(LIMIT.time() / 2)
-            .expect("a machine")
+        let machine = machine.memory(64 << 20);
+        watched(machine.start(LIMIT.time() / 2).expect("a machine"))
     }
     pub fn machine() -> Machine {
         start(&BOTH, None)
@@ -349,7 +348,7 @@ mod carrick {
             for case in &cases {
                 let kernel = System::from_kernel_file(BOTH.clone());
                 let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
+                let machine = watched(machine.start(LIMIT.time() / 2).expect("a machine"));
                 runs(&machine, case);
                 stop(machine);
             }
