@@ -145,3 +145,23 @@ fn three_generations_in_any_order() {
 fn a_family_does_anything() {
     passes("a_family_does_anything", 200);
 }
+#[test]
+fn a_read_brings_what_is_there() {
+    passes("a_read_brings_what_is_there", 100);
+}
+#[test]
+fn nobody_writes_through_what_a_read_brought() {
+    passes("nobody_writes_through_what_a_read_brought", 500);
+}
+#[test]
+fn a_fork_finds_what_a_read_brought() {
+    passes("a_fork_finds_what_a_read_brought", 1000);
+}
+#[test]
+fn a_read_stays_in_its_mapping() {
+    passes("a_read_stays_in_its_mapping", 1000);
+}
+#[test]
+fn a_read_beside_a_read() {
+    passes("a_read_beside_a_read", 1000);
+}

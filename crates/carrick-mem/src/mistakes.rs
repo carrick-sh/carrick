@@ -229,6 +229,26 @@ carrick_wire::mistakes! {
     /// The same for a mapping that had no rights at all.
     ShowOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
+    /// A new child that reads what its parent has takes a fault for each page.
+    ReadBringsOnlyItself => ["carrick-ladder rows::a_read_brings_what_is_there" says "all others there"];
+    /// A read brings the pages around it, and those that others have too may be written.
+    ABroughtPageMayBeWritten => ["carrick-ladder rows::nobody_writes_through_what_a_read_brought"
+        says "a read opened somebody else's page"];
+    /// A read brings a page that may be written, and the next fork doesn't hear of it.
+    ABroughtEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_what_a_read_brought"
+        says "PAGE: a shared page may still be written"];
+    /// A read brings all pages of its 2 MiB with the rights of its own mapping, though other mappings have some of them.
+    ReadGoesPastTheMapping => ["carrick-ladder rows::a_read_stays_in_its_mapping"
+        says "a read went past its mapping"];
+    /// A write brings the pages around it too. So each one after it has to flush.
+    AWriteBringsToo => ["carrick-ladder rows::each_step_costs_what_it_must"
+        says "the child's first touch is a write",
+        "carrick-ladder rows::a_read_brings_what_is_there" says "a write brings its own page only"];
+    /// What a read brings is written, but no barrier follows before the lock opens.
+    BroughtEntriesArentPublished => ["carrick-ladder rows::a_read_beside_a_read"
+        says "new entries weren't published"];
+    /// Somebody is killed while its read brings 2 MiB, and goes on to the last page.
+    AReadIsDeaf => ["carrick-ladder a_kill_ends_a_read_within_a_turn" says "a read went on"];
     /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
     AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "every table was made"];
