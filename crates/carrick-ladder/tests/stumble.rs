@@ -15,8 +15,9 @@
 //! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
 //!
 //! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
-//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. A call says ENOMEM, if it's one that
-//! may, and has done nothing. How the program goes on after that is in [`AFTER`].
+//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. If a signal has ended it just before, the
+//! kernel says that too, and then the run is as on Linux. A call says ENOMEM, if it's one that may, and has done nothing. How the
+//! program goes on after that is in [`AFTER`].
 //!
 //! **More than once in one run.** Each program also runs with memory that is missing for good, from one place on. And with
 //! waits that take a while at every place, and at one of 8, of 64 or of 512. A long program has time for only one of these, by
@@ -263,7 +264,7 @@ impl Stumbles {
         let is_lost = |note: Note| match note.what {
             Noted::Ended | Noted::Refused => true,
             Noted::Answered => does_a_part(note.doing),
-            Noted::Stumbled | Noted::NoPage | Noted::Queued => false,
+            Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
@@ -371,7 +372,9 @@ impl Stumbles {
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
         let came = match (what, place) {
-            (_, Spots::At(place) | Spots::From(place)) if ran.notes.is_empty() => {
+            (_, Spots::At(place) | Spots::Late(place) | Spots::From(place))
+                if ran.notes.is_empty() =>
+            {
                 if ran.got_there {
                     return Err("it got there, and nothing has happened".into());
                 }
@@ -381,7 +384,9 @@ impl Stumbles {
                 ran.is_as_on_linux(program)?;
                 Came::Missed
             }
-            (Stumble::NoMemory, Spots::At(place)) => ran.follows_from(program, place)?,
+            (Stumble::NoMemory, Spots::At(place) | Spots::Late(place)) => {
+                ran.follows_from(program, place)?
+            }
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
                 Came::Often
@@ -394,8 +399,10 @@ impl Stumbles {
                         return Err("nobody has queued for what was there".into());
                     }
                     Spots::Often { .. } | Spots::From(_) => Came::Often,
-                    Spots::At(_) | Spots::Nowhere { .. } if ran.queued == 0 => Came::Anyway,
-                    Spots::At(_) | Spots::Nowhere { .. } => Came::Queued,
+                    Spots::At(_) | Spots::Late(_) | Spots::Nowhere { .. } if ran.queued == 0 => {
+                        Came::Anyway
+                    }
+                    Spots::At(_) | Spots::Late(_) | Spots::Nowhere { .. } => Came::Queued,
                 }
             }
         };
@@ -421,6 +428,8 @@ enum Came {
     NotStarted,
     /// A program needed the page, so it was ended.
     Ended,
+    /// A program needed the page, and somebody else had just ended it. So that's an end which it has on Linux too.
+    EndedBefore,
     /// A call has said ENOMEM.
     Refused,
     /// The call answers what it always does. It had asked for memory in case it needs some.
@@ -596,6 +605,8 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        // Without the last word, a program goes on without its page.
+        let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
         let of_the_new_one =
             is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
@@ -607,6 +618,7 @@ impl Ran {
                 Came::NotStarted
             }
             Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
@@ -615,6 +627,7 @@ impl Ran {
                     Came::Nothing | Came::Part => answers,
                     Came::NotStarted
                     | Came::Ended
+                    | Came::EndedBefore
                     | Came::Queued
                     | Came::Anyway
                     | Came::Missed
@@ -647,7 +660,7 @@ impl Ran {
         };
         let is_right = match came {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
-            Came::Nothing => return self.is_as_on_linux(program),
+            Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
@@ -835,6 +848,7 @@ impl Places {
         match place {
             Spots::Nowhere { .. } => "no place".into(),
             Spots::At(place) => its(place),
+            Spots::Late(place) => format!("{}, just after somebody has ended it", its(place)),
             Spots::From(place) => format!("{}, and at all that come after it", its(place)),
             Spots::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
         }
@@ -1098,6 +1112,42 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// There is no memory for a page of a child, and before the child can end for that, its parent's signal has ended it. The parent
+/// can't tell. `carries` kills its last 400 children one after another at some moment, so that happens to them by chance too.
+///
+/// Each of these children has a while before its signal comes, but a slow one may never get to its place.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_signal_may_come_before_the_end() {
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "carries");
+        let [program] = &all[..] else {
+            panic!("there is one `carries`")
+        };
+        let mut test = Stumbles::new(2);
+        let mut came_of_it = BTreeMap::new();
+        // SIGTERM ends the even ones, and SIGKILL the odd ones. The first thing that any of them does is a write to its stack.
+        for who in (300..=409).step_by(9) {
+            let place = Spots::Late(Place {
+                who,
+                errand: 1,
+                step: 0,
+            });
+            let budget = &mut Budget::of_one_in(1);
+            let came = test.stumble(program, Stumble::NoMemory, place, budget);
+            let came = came.unwrap_or_else(|why| panic!("thread {who}: {why}"));
+            *came_of_it.entry((came, who % 2)).or_insert(0) += 1
+        }
+        println!("{came_of_it:?}");
+        for (signal, odd) in [("SIGTERM", 0), ("SIGKILL", 1)] {
+            let has_come = came_of_it.contains_key(&(Came::EndedBefore, odd));
+            assert!(has_come, "{signal} never came first: {came_of_it:?}")
+        }
+    })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
 ///
