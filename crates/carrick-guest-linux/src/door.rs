@@ -177,7 +177,8 @@ where
         _ => Err(Early::Unwritten),
     }
 }
-/// The calls of `open.rs` and `read.rs`.
+/// The calls of `open.rs` and `read.rs`. They aren't in [`go`] for the same reason as those of [`before_main`], and the same test
+/// notices one that is missing.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "`go` names every call, and sends only these"

@@ -170,7 +170,8 @@ const FILE: u32 = 3;
 const NOWHERE: u32 = 8;
 
 /// Each case has two mistakes, or something that would be one elsewhere. The one that open(2) looks for first is the answer:
-/// its flags, its path's text, a free number, where it begins, each name, and what is there.
+/// its flags, its path's text, a free number, where it begins, each name, and what is there. That is Linux 6.12's order, and
+/// 6.12.115 has said so. 7.0.14 looks for the number before the text. Carrick does as 6.12 for now.
 #[test]
 fn the_first_mistake_wins() {
     const CREAT: u32 = 0o100;
@@ -196,9 +197,18 @@ fn the_first_mistake_wins() {
             "nothing/x",
             "folder/new",
             "folder/",
+            "../numbers",
         ];
-        let [empty, file, rooted, in_a_file, in_nothing, new, folder] =
-            paths.map(|path| texts.at(path));
+        let [
+            empty,
+            file,
+            rooted,
+            in_a_file,
+            in_nothing,
+            new,
+            folder,
+            beside,
+        ] = paths.map(|path| texts.at(path));
         let name = "x".repeat(256);
         let longest_name = texts.at(&name);
         let long_folder = texts.at(&(name + "/"));
@@ -284,6 +294,8 @@ fn the_first_mistake_wins() {
                 open(HERE, file, 0),
                 Ok(FILE + 3),
             ),
+            ("a folder", open(HERE, folder, 0), Ok(FILE + 4)),
+            ("begin in a folder", open(FILE + 4, beside, 0), Ok(FILE + 5)),
         ];
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);
@@ -444,14 +456,18 @@ fn without_an_image_no_path_leads_anywhere() {
             let (root, file) = (texts.at("/"), texts.at("file"));
             let steps = [
                 call(SYS_OPEN, [root, 0]),
-                call(SYS_OPENAT, [NOBODY, file, 0]),
+                call(SYS_OPENAT, [HERE, file, 0]),
                 call(SYS_CHDIR, [root]),
                 call(SYS_GETCWD, [DATA, 100]),
                 call(SYS_READLINK, [file, DATA, 100]),
+                // No descriptor, and one that is no folder.
+                call(SYS_OPENAT, [NOBODY, file, 0]),
+                call(SYS_OPENAT, [1, file, 0]),
             ];
             let mut host = boot_on(1);
             let (_, answers) = runs_in(&mut host, None, 1, &program(&steps, &texts.0));
-            assert_eq!(answers, [no(Errno::ENOENT); 5]);
+            assert_eq!(answers[..5], [no(Errno::ENOENT); 5]);
+            assert_eq!(answers[5..], [Errno::EBADF, Errno::ENOTDIR].map(no));
             stop(host)
         },
     )

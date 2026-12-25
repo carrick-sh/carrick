@@ -11,10 +11,10 @@ use crate::{
     exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
-    write,
+    signal,
 };
 use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
-use carrick_kernel::{Cx, StreamEnd};
+use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, Owner, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
 use carrick_sync::{At, Current, Killed, Law, Level, Locked, ObjectL, Top, Until};
@@ -157,25 +157,26 @@ fn begin<S: Sys>(
     to: RelativeTo,
     path: &Path<S>,
 ) -> Result<Place<S>, Errno> {
-    // Without an image nothing is there.
-    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+    // Without an image nothing is there. But a descriptor that is none is heard of first.
+    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT);
     if path.is_absolute() && !wrong!(TheDescriptorIsAlwaysAsked) {
-        return Ok(place);
+        return place;
     }
     let fd = match to {
-        RelativeTo::WorkingFolder => return Ok(place),
+        RelativeTo::WorkingFolder => return place,
         RelativeTo::Descriptor(fd) => fd,
         RelativeTo::Nothing => return Err(Errno::EBADF),
     };
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     let folder = match file.what() {
+        What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => return Err(Errno::ENOTDIR),
         // The walk says ENOTDIR if it's no folder.
         What::File(node, _) | What::Folder(node, _) | What::Place(node) => node.clone(),
         What::Null | What::Stream(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ENOTDIR);
         }
     };
-    Ok(Place { folder, ..place })
+    Ok(Place { folder, ..place? })
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
 pub(crate) fn early<S: Sys>(
@@ -185,7 +186,7 @@ pub(crate) fn early<S: Sys>(
     other_kind: Errno,
 ) -> Early {
     match why {
-        FileEnd::Ended(why) => write::early(cx, me, StreamEnd::Ended(why)),
+        FileEnd::Ended(why) => signal::ended(cx, me, why),
         FileEnd::NoMemory => Errno::ENOMEM.into(),
         FileEnd::Damaged => Errno::EIO.into(),
         FileEnd::OtherKind => other_kind.into(),
