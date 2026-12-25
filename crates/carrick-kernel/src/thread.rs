@@ -274,6 +274,10 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
+    ///
+    /// A function of its own, because they are on the stack meanwhile, and there twice if all of them change. `execve` changes them last,
+    /// and what it does before goes deep.
+    #[inline(never)]
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
         let mut extra = Default::default();
         S::A::save_extra(&mut extra);

@@ -156,7 +156,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | 2 | #4772, the soft arm64 CPU | Pull requests can try arm64 without a Mac. Its `map_image`, and its list `NOT_YET` | each new test file |
 | 3 | #4761, the comparison with Docker | How two programs are timed in turns | 3.13 |
 | 4 | #4771, the storm | nothing | |
-| 5 | #4743, F5, `execve` | `all_that_can_fail`, then `narrow`, `commit_space`, `begin_again`, `reopen`; `Loader` and `Steps`, which hear a kill in a long load; `place`; `Launch::payload` as a `Ref<Bytes>`; `Case::brings` as a list | 3.1, 3.6 |
+| 5 | #4743, F5, `execve` | `new_program_for`, then `narrow`, `commit_space`, `begin_again`, `reopen`; `Loader` and `Steps`, which hear a kill in a long load; `place`; `Launch::payload` as a `Ref<Bytes>`; `Case::brings` as a list | 3.1, 3.6 |
 | 6 | #4775, families | `Member::begins_again`: a parent can't move a child into another group after its `execve`, and the end of the new program sends SIGCHLD | 3.6, 3.11 |
 | 7 | #4756, signals | `until_a_signal`, `breathe`, SIGPIPE, and what an `execve` makes of handlers | 3.5, 3.6, 3.10, 3.13 |
 | 8 | #4710, memory calls | One set of pages for each space, by address, in blocks of 512; `Space::change`, which lends out `Mappings`: whoever has them looks, chooses a place and maps, and nobody else changes anything meanwhile; `NewMapping`, with a `Mark` that only Linux's side understands; `Promise` and `begin_heap`, which are Linux's and in its `memory.rs`; `with_page`, which looks, lets go, takes what is missing, and looks again; the first stack of 8 MiB | 3.4, 3.6, 3.9 |

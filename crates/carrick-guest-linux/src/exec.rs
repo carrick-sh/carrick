@@ -101,7 +101,10 @@ pub(crate) fn execve<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let (space, start) = all_that_can_fail(cx, me, args)?;
+    let (space, start) = new_program_for(cx, me, args)?;
+    if !memory::has_only_old_code(&space, cx, me)? {
+        return Err(Errno::EACCES.into());
+    }
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -127,7 +130,7 @@ where
     close_for_exec(cx, me)
 }
 /// Up to the new program in its own space. The old one doesn't change.
-fn all_that_can_fail<S: Sys>(
+fn new_program_for<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: ExecveArgs,
@@ -157,11 +160,7 @@ where
         close_for_exec(by.cx, me)?
     }
     let most = Most::for_the_caller(by.cx, me);
-    let new = new_program(&mut by, &file, &lists, told, most)?;
-    if !memory::has_only_old_code(&new.0, cx, me)? {
-        return Err(Errno::EACCES.into());
-    }
-    Ok(new)
+    new_program(&mut by, &file, &lists, told, most)
 }
 /// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
 /// all.
