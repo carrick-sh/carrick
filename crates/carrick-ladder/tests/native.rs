@@ -1006,6 +1006,35 @@ fn a_programs_own_sendmsg_is_refused() {
     }
 }
 
+/// Whoever listens can refuse one call, and knows whether anybody made it. `sends` calls `sendmsg` and never `wait4`.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn who_listens_can_refuse_a_call() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, SENDS, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let [sendmsg, wait4] = match arch {
+            TargetArch::X86_64 => [46, 61],
+            TargetArch::Aarch64 => [211, 260],
+        };
+        let without = |call| {
+            let most = std::time::Duration::from_secs(60);
+            let case = Case::plain(SENDS.name);
+            let (run, heard) = linux.run_but(&case, Some(call), most).expect("it ends");
+            (run.stdout.expect("it's short"), heard.refused)
+        };
+        let refused = ("sendmsg answers -38\n".to_owned(), true);
+        assert_eq!(without(sendmsg), refused, "it was refused");
+        let never_came = ("sendmsg answers -88\n".to_owned(), false);
+        assert_eq!(without(wait4), never_came);
+    }
+}
+
 /// `edges` tries four numbers that no call has, and `write`. Linux refuses the four itself, so they say nothing about the program.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]

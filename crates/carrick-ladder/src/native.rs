@@ -785,8 +785,13 @@ impl Linux {
             list.push(call)
         }
         for &call in &refused.sometimes {
-            // It has to end. What it says depends on whether it made the call this time.
-            end_without(call)?;
+            if !comes(|| self.ends_without(case, record, call))? {
+                eprintln!(
+                    "{}: NOT CHECKED without {}: it is on the list, but in {LISTENS} more runs it never came",
+                    case.name,
+                    refused::name(call, arch)
+                )
+            }
         }
         eprintln!(
             "{}: one run took {:.1} s, and asking about its {} calls {:.1} s",
@@ -798,6 +803,29 @@ impl Linux {
         Ok(refused)
     }
 
+    /// Runs it once and refuses it this call, if it makes it. Says whether it did. It has to end, and what it says then is its own
+    /// business. If it didn't make the call, nothing was refused, and it has to say the same as ever.
+    #[cfg(target_os = "linux")]
+    fn ends_without(
+        &self,
+        case: &Case,
+        record: &NativeRecord,
+        call: u32,
+    ) -> Result<bool, RecordError> {
+        let hangs = |why| RecordError::HangsWithout { call, why };
+        let (run, heard) = self
+            .run_but(case, Some(call), REFUSED_TIMEOUT)
+            .map_err(hangs)?;
+        if heard.late {
+            return Err(hangs(io::ErrorKind::TimedOut.into()));
+        }
+        if !heard.refused {
+            compare_run(record, &record.kernel, &run)
+                .map_err(|why| RecordError::HeardOtherwise(Box::new(why)))?
+        }
+        Ok(heard.refused)
+    }
+
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
         self.run_by(&[START.name], case, most)
@@ -805,15 +833,25 @@ impl Linux {
     /// Once, and somebody hears of each call. If it still makes some when nobody listens any more, it is ended.
     #[cfg(target_os = "linux")]
     pub fn run_heard(&self, case: &Case) -> io::Result<(RunDigest, Heard)> {
-        let name = container(case);
         let most = if refused::MILLIONS.contains(&case.name) {
             listen::A_WHILE
         } else {
             listen::TO_THE_END
         };
+        self.run_but(case, None, most)
+    }
+    /// The same, and whoever listens refuses this call.
+    #[cfg(target_os = "linux")]
+    pub fn run_but(
+        &self,
+        case: &Case,
+        without: Option<u32>,
+        most: Duration,
+    ) -> io::Result<(RunDigest, Heard)> {
+        let name = container(case);
         // If it has ended by itself, there is nothing to end.
         let end = || _ = docker(Command::new("docker").args(["kill", &name]));
-        let (run, heard) = listen::while_it_runs(most, end, |socket| {
+        let (run, heard) = listen::while_it_runs(most, without, end, |socket| {
             let socket = format!(
                 "type=bind,source={},target={}",
                 socket.display(),
@@ -899,6 +937,17 @@ fn killed(case: &Case) -> io::Error {
 }
 /// So often somebody listens to a program before its list of calls is written down.
 const LISTENS: usize = 5;
+/// Whether a call that comes only sometimes came in one of these runs, so that it could be refused. The first such run is the last.
+/// This repeats no run that went wrong: that is an error at once.
+#[cfg(target_os = "linux")]
+fn comes(mut run: impl FnMut() -> Result<bool, RecordError>) -> Result<bool, RecordError> {
+    for _ in 0..LISTENS {
+        if run()? || wrong!(OneRefusalIsEnough) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// The calls that came each time that somebody listened, and those that came only sometimes. Both are in order.
 #[cfg(target_os = "linux")]
 fn listened(
@@ -1380,6 +1429,26 @@ mod tests {
         assert!(matches!(why, Err(RecordError::TooManyCalls)), "{why:?}");
     }
 
+    /// If the program doesn't make the call this time, nobody knows yet whether it ends without it.
+    #[test]
+    fn a_call_that_comes_only_sometimes_is_really_refused() {
+        let tries = |answers: &[Option<bool>]| {
+            let mut runs = 0;
+            let came = comes(|| {
+                runs += 1;
+                answers[runs - 1].ok_or(RecordError::TooManyCalls)
+            });
+            (came.ok(), runs)
+        };
+        let (yes, no, wrong) = (Some(true), Some(false), None);
+        assert_eq!(tries(&[yes]), (Some(true), 1));
+        assert_eq!(tries(&[no, no, yes]), (Some(true), 3), "it came late");
+        assert_eq!(tries(&[no; LISTENS]), (Some(false), LISTENS));
+        // Nobody tries again after a run that went wrong.
+        assert_eq!(tries(&[wrong, yes]), (None, 1));
+        assert_eq!(tries(&[no, wrong, yes]), (None, 2));
+    }
+
     /// A signal can end the wait for the listener. Then a call says EINTR that never does so otherwise, and the program may go another way.
     #[test]
     fn only_who_said_the_same_was_heard() {
@@ -1390,6 +1459,7 @@ mod tests {
         let heard = |calls: &[u32], late| Heard {
             calls: calls.to_vec(),
             late,
+            refused: false,
         };
         let all = |case, run: &RunDigest, heard| all_calls(case, arch, record, run, heard);
 

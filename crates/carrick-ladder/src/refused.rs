@@ -252,6 +252,12 @@ pub const EXCEPTIONS: &[Exception] = &[
         whose: Cases(&["exitgroupmainthreads", "exitgroupthreads"]),
     },
 ];
+/// What a call is called, if an exception names it. Otherwise it is its number.
+pub fn name(call: u32, arch: TargetArch) -> String {
+    let mut all = EXCEPTIONS.iter();
+    let one = all.find(|one| one.call.on(arch) == Some(call));
+    one.map_or_else(|| format!("call {call}"), |one| one.name.to_owned())
+}
 /// Whether this case may print its record on a Linux without this call.
 pub fn needs_no_notice(case: &Case, call: u32, arch: TargetArch) -> io::Result<bool> {
     for one in EXCEPTIONS {

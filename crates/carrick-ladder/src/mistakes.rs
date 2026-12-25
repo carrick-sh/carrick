@@ -263,6 +263,11 @@ carrick_wire::mistakes! {
     /// Somebody listens to a program only once, and what a thread did in that run is taken for what it always does.
     OneRunSaysAllCalls => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_marked"
         says "somebody listened once"] only_on "x86_64";
+    /// A program didn't make the call this time that somebody wanted to refuse, and counts as one that ends without it.
+    OneRefusalIsEnough => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_really_refused"
+        says "it came late"] only_on "x86_64";
+    /// Whoever listens lets the call through that he has to refuse.
+    NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
     /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
     ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
         says "nobody saw the new call"];
