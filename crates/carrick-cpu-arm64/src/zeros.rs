@@ -1,5 +1,6 @@
 //! How much memory this CPU clears with one instruction.
 use carrick_arch::PAGE;
+use carrick_wire::wrong;
 
 /// So many bytes `DC ZVA` clears at once, wherever in them its address is. A power of two, and at most a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +13,9 @@ impl ZeroBlock {
     /// What `DCZID_EL0` says. None if the kernel may not use it, or if whole pages can't be made of such blocks.
     pub fn of(id: u64) -> Option<ZeroBlock> {
         let block = ZeroBlock(4 << (id & Self::SIZE));
-        (id & Self::PROHIBITED == 0 && block.0 <= PAGE).then_some(block)
+        let allowed = id & Self::PROHIBITED == 0 || wrong!(NobodyAsksWhetherItMay);
+        let fits = block.0 <= PAGE || wrong!(ABlockMayBeTwoPages);
+        (allowed && fits).then_some(block)
     }
     pub fn bytes(self) -> usize {
         self.0

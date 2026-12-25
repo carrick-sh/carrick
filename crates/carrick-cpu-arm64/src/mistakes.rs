@@ -24,6 +24,12 @@ carrick_wire::mistakes! {
     /// One wake reaches a group of 16 CPUs, and the one for CPU 16 goes to CPU 0.
     AWakeStaysInTheFirst16 => ["carrick-ladder a_storm_on_more_cpus_than_the_host_has"
         says "it is still waiting for the kernel"] only_on "aarch64";
+    /// The kernel clears with an instruction that this CPU doesn't let it use.
+    NobodyAsksWhetherItMay => ["carrick-cpu-arm64 zeros::tests::a_block_is_used_only_where_it_may_be"
+        says "`DCZID_EL0` is 0b10100"];
+    /// It clears one page, and the CPU clears two at once.
+    ABlockMayBeTwoPages => ["carrick-cpu-arm64 zeros::tests::a_block_is_used_only_where_it_may_be"
+        says "`DCZID_EL0` is 0b1011"];
     /// Whole frames are cleared in steps of two blocks, so every second block keeps what was there.
     ABlockIsTakenForTwo => ["carrick-bare cleared_frames_are_zeros"
         says "isn't zero"] only_on "aarch64";
