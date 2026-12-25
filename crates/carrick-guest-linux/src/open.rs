@@ -76,7 +76,7 @@ where
     )
 }
 /// The flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads. That is Linux
-/// 6.12's order. 7.0 looks for the number before the text, and carrick does as 6.12 for now.
+/// 6.12's order. 7.0 looks for the number before the text, and carrick does as 6.12 for now: #4936.
 fn open_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
