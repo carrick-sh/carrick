@@ -19,6 +19,11 @@ fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
 
+/// Only for the study of #4821, never for `main`: where the last machine's RAM is in this process, and how long it is.
+pub static STUDY: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+/// Also only for the study: this process writes to so many bytes of new RAM before the hypervisor hears of it.
+pub static STUDY_TOUCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Where every machine's RAM starts. The interrupt controllers are below.
 pub const RAM_BASE: Gpa = Gpa(4 << 30);
 /// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
@@ -71,6 +76,14 @@ impl GuestRam {
             listener: OnceLock::new(),
         };
         keep_from_children(&ram).map_err(CreateError::Host)?;
+        *STUDY.lock().expect("nobody panics here") = (ram.host.as_ptr().expose_provenance(), len);
+        let touches = STUDY_TOUCHES
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .min(len);
+        for at in (0..touches).step_by(4096) {
+            // SAFETY: it's in the new mapping, which is all zeros.
+            unsafe { ram.host.as_ptr().add(at).write_volatile(0) }
+        }
         Ok(ram)
     }
     /// For the hypervisor. Whoever hands it over keeps the `GuestRam` for as long.
