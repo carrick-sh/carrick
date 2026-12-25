@@ -1,0 +1,36 @@
+{
+  "program": "robust_list",
+  "arch": "aarch64",
+  "program_sha256": "6939997faa652564c9ee92a54b4c9957f571e73fdb00c0e4a61300a601f810d5",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1179,
+  "stdout_sha256": "46958ca3e281cc84c6fcdc8c7d1b468d33b45b7eeb9a3c6031880f6581c06102",
+  "stdout": "a new child, about its parent 0\n  it is the parent's list 1\n  its length 24\nit sets one 0\nthe parent, about its child 0\n  it is the child's list 1\n  its length 24\n  about itself 0\n  its own list is as before 1\n  about its child, which has ended 0\n    the list 0\n    its length 24\n  about its child, which is gone -3\n    the list 1515870810\n    its length 1515870810\na child leaves no core dump, and asks about itself 0\n    the list 0\n    its length 24\n  by its number 0\n    the list 0\n    its length 24\n  about its parent, which leaves one 0\n    the list 0\n    its length 24\n  its parent, about the child -1\n    the list 1515870810\n    its length 1515870810\n    and no place to write to -1\n  when the child leaves one 0\n    the list 0\n    its length 24\n  when it leaves none, and has ended -1\n    the list 1515870810\n    its length 1515870810\na thread that isn't there -3\n    the list 1515870810\n    its length 1515870810\nthe largest number for a thread -3\n    the list 1515870810\n    its length 1515870810\na negative number -3\n    the list 1515870810\n    its length 1515870810\nthe lowest number -3\n    the list 1515870810\n    its length 1515870810\n  and no place to write to -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      99,
+      100,
+      167,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
