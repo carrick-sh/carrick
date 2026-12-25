@@ -137,6 +137,18 @@ fn put(layer: &Layer, below: &Layer, one: &One, number: usize) -> Option<Layer> 
 fn is_folder(thing: Option<&(Thing, u32)>) -> bool {
     matches!(thing, Some((Thing::Folder(_), _)))
 }
+/// Who may do what in the folder that this way has led to until now, if the layer doesn't remove anything on it.
+fn rights(below: &Layer, layer: &Layer, way: &[String]) -> Option<u32> {
+    let removed = (1..=way.len())
+        .any(|n| layer.gone.contains(&way[..n]) || layer.emptied.contains(&way[..n - 1]));
+    // A way to something in it follows the last link too.
+    let mut inside = real(below, &[way, &["x".to_owned()]].concat())?;
+    inside.pop();
+    match below.things.get(&inside)? {
+        (Thing::Folder(_), mode) if !removed => Some(*mode),
+        _ => None,
+    }
+}
 /// What stays of `below` under this layer, and then the layer's own.
 fn over(below: &Layer, layer: &Layer) -> Layer {
     let goes = |way: &Way| {
@@ -152,8 +164,11 @@ fn over(below: &Layer, layer: &Layer) -> Layer {
         all.things.insert(way.clone(), thing.clone());
     }
     for (way, (thing, mode)) in &layer.things {
-        if *thing != Thing::Folder(false) || !all.things.contains_key(way) {
+        if *thing != Thing::Folder(false) {
             all.things.insert(way.clone(), (thing.clone(), *mode));
+        } else if !all.things.contains_key(way) {
+            let mode = rights(below, layer, way).unwrap_or(*mode);
+            all.things.insert(way.clone(), (thing.clone(), mode));
         }
     }
     all.modes = below.modes.clone();

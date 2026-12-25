@@ -1,0 +1,28 @@
+{
+  "program": "openat",
+  "arch": "x86_64",
+  "program_sha256": "6b45185fb1eb2e0d9d7d58d52c526ccd1cf3ed628c481608c98bb274f2384344",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 511,
+  "stdout_sha256": "219f05e44e4b0b412564c59c1f20d8ea7d86372eca87e7cfe328b1f3a6b7b41e",
+  "stdout": "there is a number\n  an address with nothing at it -14\n  an empty path -2\n  a path that is too long -36\n  flags -22\n  flags, and the path -22\n  nothing there -2\n  no such beginning -9\nthere is none\n  another descriptor -24\n  flags -22\n  flags, and the path -22\n  nothing there -24\n  no such beginning -24\nthere is none, and the path is wrong: 1 if the answer is what this version of Linux says\n  an address with nothing at it 1\n  an empty path 1\n  a path that is too long 1\nthere is one again\n  nothing there -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      32,
+      63,
+      257,
+      302
+    ],
+    "unnoticed": []
+  }
+}

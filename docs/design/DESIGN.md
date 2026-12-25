@@ -183,8 +183,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 18], _room: [AtomicU64; 13], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 20], _room: [AtomicU64; 11], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -374,7 +374,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too. So one that nobody shows is missed silently only if another one is shown twice.
 
-**Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
+**Drain points:** before user mode, before every switch away, when idle, in `breathe()`, and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
 **What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order that the copy tries. A scenario with too many has a limit on forced switches beside it, from 2 to 5, and every mistake is caught within the limit. What the copy leaves out is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
@@ -565,8 +565,9 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, p
 ```rust
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
-    Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
+    Open { stream: StreamId, offer: Offer },          Close { stream: StreamId, after: u32 },
+    Recv { stream: StreamId, ring: Span, first: u64, room: u32 },
+    Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped

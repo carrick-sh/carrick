@@ -84,9 +84,7 @@ mod libcs {
             SYS_MMAP SYS_mmap, SYS_MPROTECT SYS_mprotect, SYS_MUNMAP SYS_munmap, SYS_BRK SYS_brk,
             SYS_RT_SIGACTION SYS_rt_sigaction, SYS_RT_SIGPROCMASK SYS_rt_sigprocmask,
             SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_CHDIR SYS_chdir,
-            SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat, SYS_IOCTL SYS_ioctl,
-            SYS_FADVISE64 SYS_fadvise64, SYS_NEWFSTATAT SYS_newfstatat, SYS_STATX SYS_statx,
-            SYS_FACCESSAT SYS_faccessat, SYS_FACCESSAT2 SYS_faccessat2, SYS_GETDENTS64 SYS_getdents64,
+            SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
             SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
             SYS_WAIT4 SYS_wait4,
@@ -98,6 +96,13 @@ mod libcs {
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
             SYS_DUP3 SYS_dup3, SYS_PIPE2 SYS_pipe2, SYS_PRLIMIT64 SYS_prlimit64,
             SYS_GETRANDOM SYS_getrandom, SYS_RSEQ SYS_rseq, SYS_CLOSE_RANGE SYS_close_range,
+            SYS_CLOCK_GETRES SYS_clock_getres, SYS_CLOCK_GETTIME SYS_clock_gettime,
+            SYS_FACCESSAT SYS_faccessat, SYS_FACCESSAT2 SYS_faccessat2, SYS_FADVISE64 SYS_fadvise64,
+            SYS_GETDENTS64 SYS_getdents64, SYS_GETEGID SYS_getegid, SYS_GETEUID SYS_geteuid, SYS_GETGID SYS_getgid,
+            SYS_GETUID SYS_getuid, SYS_IOCTL SYS_ioctl, SYS_MADVISE SYS_madvise, SYS_MREMAP SYS_mremap,
+            SYS_NEWFSTATAT SYS_newfstatat,
+            SYS_SCHED_GETAFFINITY SYS_sched_getaffinity, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
+            SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo,
         };
         // On arm64 the crate hasn't got these either.
         #[cfg(target_arch = "aarch64")]

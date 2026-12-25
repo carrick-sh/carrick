@@ -35,6 +35,8 @@ mod guest {
     static DONE: AtomicU32 = AtomicU32::new(0);
     /// How many CPUs have finished the script.
     static FINISHED: AtomicU32 = AtomicU32::new(0);
+    /// How often the last [`Step::REPEAT`] has sent its slot.
+    static REPEATS: AtomicU32 = AtomicU32::new(0);
     /// Slots that we have sent, and that no reply has come for.
     static OUT: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
     /// Each CPU that waits for replies, and has found too few of them.
@@ -200,7 +202,8 @@ mod guest {
                     seed.move_to(&self.ram(at, 32));
                 }
                 Step::REPEAT => {
-                    let refused = (0..1000).any(|_| {
+                    let refused = (1..=1000).any(|times| {
+                        REPEATS.store(times, Relaxed);
                         self.push(n);
                         A::doorbell();
                         self.wait_for(1);
@@ -208,6 +211,14 @@ mod guest {
                         reply.expect("a good reply").error.is_some()
                     });
                     assert!(refused, "a thousand times, and nobody has refused it");
+                }
+                Step::REPEATED => {
+                    let slot = &self.table().slots[n as usize];
+                    let Ok(Request::Close { stream, after }) = slot.asked() else {
+                        panic!("slot {n} closes nothing")
+                    };
+                    let after = after + REPEATS.load(Relaxed);
+                    slot.ask(&Request::Close { stream, after })
                 }
                 Step::FLOOD => assert_ne!(self.cpu, CpuId(0), "nobody would ring"),
                 Step::SLEEP => {

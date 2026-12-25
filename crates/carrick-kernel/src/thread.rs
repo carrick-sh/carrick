@@ -1,6 +1,8 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
+    drain::catch_up,
+    drain_here,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -281,12 +283,10 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at)
     }
-    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
-    /// also not for anybody who has a turn that others wait for.
+    /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
+    /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        if !wrong!(LongLoopKeepsErrands) {
-            drain_here::<S>(&mut self.at.lend())
-        }
+        catch_up::<S>(&mut self.at);
         if !wrong!(LongLoopKeepsItsCpu) {
             self.give_way()
         }
@@ -314,8 +314,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Says whether the new program may run.
     fn load(&mut self, what: Launch<S>) -> bool {
-        self.program.role.begins(self);
+        let is_late = wrong!(LoadsBeforeItBegins);
+        if !is_late {
+            self.program.role.begins(self)
+        }
         let loaded = self.program.role.load(self, &what);
+        if is_late {
+            self.program.role.begins(self)
+        }
         let Launch { payload, stdio, .. } = what;
         drop(stdio);
         if wrong!(APayloadIsKept) {
@@ -413,8 +419,11 @@ impl<'a, S: Sys> Cx<'a, S> {
                     Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
+                    Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(TouchError::NoMemory) => {
+                        // Only a test wants that. Somebody else ends the process just before this thread can.
+                        while self.thread.errand.is_late() && self.breathe().is_ok() {}
                         let process = &self.program.process;
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);
