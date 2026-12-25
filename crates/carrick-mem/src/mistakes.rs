@@ -152,6 +152,9 @@ carrick_wire::mistakes! {
     AFailedChangeFlushesLater => [
         "carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends",
         "carrick-ladder a_killed_change_flushes_first" says "a fault that never ends"];
+    /// The same, and a test build finds it when the list is let go, before any program can.
+    NobodyMindsAnOldEntry => ["carrick-ladder rows::a_change_costs_one_flush"
+        says "PAGE: the list is let go, and a CPU may still use an old entry"];
     /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
     NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
         says "refusals of a write that is allowed"];

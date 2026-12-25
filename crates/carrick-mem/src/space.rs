@@ -10,17 +10,89 @@ use carrick_sync::{
     Mutex, PagesL, RwMutex, State, TablesL, Top, Until,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
-use core::{iter, marker::PhantomData, mem, ptr::null};
+use core::{iter, marker::PhantomData, mem, ptr::null, sync::atomic};
 
 pub struct Space<S: Sys> {
     /// Whoever changes what is mapped, or copies it, has this all the while. So nobody else changes it in between, though
     /// `layout` is let go now and then for those who only touch a page.
     change: Mutex<Notes, ChangeL, S>,
-    layout: RwMutex<Layout<S>, LayoutL, S>,
+    pub(crate) layout: LayoutLock<S>,
     /// The root of `tables`, which never changes. A CPU that switches to it needs no lock. It goes before them,
     /// because they have to live as long as it does.
     root: <S::A as Arch>::Root,
     tables: Locked<Tables<S>, TablesL, S>,
+}
+/// The lock on a [`Layout`], and the only way to one.
+///
+/// Whoever has the list goes by the page tables, and not by what a CPU remembers of them. So nobody lets go of it before every CPU has
+/// heard of the entries that changed. Only a longer change may leave that for later, and then the list [says so](Layout::is_halfway).
+/// A test build looks each time.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a count for a check. Whoever changes it has the list, and a shootdown can't show that"
+)]
+pub(crate) struct LayoutLock<S: Sys> {
+    layout: RwMutex<Layout<S>, LayoutL, S>,
+    /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them.
+    ///
+    /// Bare: a count of them.
+    unheard: atomic::AtomicUsize,
+}
+impl<S: Sys> LayoutLock<S> {
+    fn new() -> LayoutLock<S> {
+        LayoutLock {
+            layout: RwMutex::new(Layout::new()),
+            unheard: 0.into(),
+        }
+    }
+    fn read<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        f: impl FnOnce(&Layout<S>, &mut At<'_, LayoutL>) -> R,
+    ) -> R {
+        self.layout.read(at, me, f)
+    }
+    fn write<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        f: impl FnOnce(&mut Layout<S>, &mut At<'_, LayoutL>) -> R,
+    ) -> R {
+        self.layout.write(at, me, |layout, at| {
+            let done = f(layout, at);
+            if cfg!(debug_assertions) && !lets_go_too_early() {
+                check(
+                    self.unheard.load(atomic::Ordering::Relaxed) == 0 || layout.is_halfway(),
+                    "PAGE: the list is let go, and a CPU may still use an old entry",
+                )
+            }
+            done
+        })
+    }
+    /// A shootdown has its first change.
+    pub(crate) fn has_changed(&self) {
+        if cfg!(debug_assertions) {
+            self.unheard.fetch_add(1, atomic::Ordering::Relaxed);
+        }
+    }
+    /// Every CPU has heard of all that one has.
+    pub(crate) fn is_heard(&self) {
+        if cfg!(debug_assertions) {
+            self.unheard.fetch_sub(1, atomic::Ordering::Relaxed);
+        }
+    }
+}
+/// These mistakes let go of the list too early, and a test has to notice by what a program sees. So nobody looks before that.
+fn lets_go_too_early() -> bool {
+    let all = [
+        wrong!(AChangeFlushesLater),
+        wrong!(AFailedChangeFlushesLater),
+        wrong!(AForkFlushesAlone),
+        wrong!(ForksGoTogether),
+        wrong!(ShootdownIsDropped),
+    ];
+    all.contains(&true)
 }
 /// What is mapped where, and the pages there. No two mappings overlap.
 struct Layout<S: Sys> {
@@ -232,7 +304,7 @@ fn goes_on<S: Sys>(me: &Current<'_, S>) -> Result<(), Killed> {
 /// For the mistakes: whether a change that ends like this lets go of the list before every CPU has flushed.
 fn flushes_later<T>(done: &Result<T, MapError>) -> bool {
     match done {
-        Ok(_) => wrong!(AChangeFlushesLater),
+        Ok(_) => [wrong!(AChangeFlushesLater), wrong!(NobodyMindsAnOldEntry)].contains(&true),
         Err(_) => wrong!(AFailedChangeFlushesLater),
     }
 }
@@ -245,6 +317,11 @@ impl<S: Sys> Layout<S> {
             is_ahead: false,
             is_forking: false,
         }
+    }
+    /// Whoever has `change` isn't done, and has let go of the list all the same. Not every CPU may have heard of what has changed so far,
+    /// but whoever needs that to be over knows it, and [waits](Space::with_page).
+    fn is_halfway(&self) -> bool {
+        self.is_ahead || self.is_forking
     }
     /// All of them, from the lowest on, and where each starts.
     fn each(&self) -> impl Iterator<Item = (UserVa, &Mapping)> {
@@ -867,7 +944,7 @@ impl<S: Sys> Space<S> {
         S::A::publish_entries();
         let space = Space {
             change: Mutex::new(notes),
-            layout: RwMutex::new(Layout::new()),
+            layout: LayoutLock::new(),
             tables: Locked::new(Tables::new(table)),
             root,
         };

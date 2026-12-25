@@ -426,6 +426,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             pages: Pages(1),
         };
         let end = |r: VaRange| r.start.get() + (r.pages.0 * PAGE) as u64;
+        if self.range.is_none() {
+            self.space.layout.has_changed()
+        }
         self.range = Some(match self.range {
             None => page,
             Some(old) if wrong!(FlushesOnePage) => old,
@@ -449,7 +452,10 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     /// For the mistakes: it says that every CPU has flushed, and none has. Its pages never come back.
     pub(crate) fn pretend(&mut self) {
         S::count(Count::Flush);
-        (self.range, self.used) = (None, 0);
+        if self.range.take().is_some() {
+            self.space.layout.is_heard()
+        }
+        self.used = 0;
         for page in &mut self.pages {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(mem::replace(page, PageSlot::empty()))
@@ -467,6 +473,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             if !wrong!(ProtectDoesntFlush) {
                 S::A::flush(self.space.root(), range).wait()
             }
+            self.space.layout.is_heard()
         }
         let used = mem::take(&mut self.used);
         for page in self.pages.iter_mut().take(used) {
