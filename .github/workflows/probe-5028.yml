@@ -32,12 +32,12 @@ jobs:
       - name: the test, ten times beside 16 busy processes
         run: |
           bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
-          for i in $(seq 16); do timeout 100 sh -c 'while :; do :; done' & done
+          busy=; for i in $(seq 16); do sh -c 'while :; do :; done' & busy="$busy $!"; done
           for i in 1 2 3 4 5 6 7 8 9 10; do sudo "$bin" two_cpus_differ 2>&1 | grep -vE '^$|^running|^note' || true; done
+          kill $busy
       - name: the pairs
         run: |
           bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
-          sleep 60
           sudo "$bin" --ignored --nocapture probe_5028
           grep -m1 'model name' /proc/cpuinfo
       - name: a program
