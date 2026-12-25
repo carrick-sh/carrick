@@ -1787,7 +1787,7 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 | What | Issue | When |
 |---|---|---|
 | **New memory is slow.** The first touch of 64 MiB or more takes 4 to 9 times as long as in Docker. That's over our limit of twice, and whoever fills much memory notices it | #4821 | step 2, beside slice 3 |
-| When memory is completely full, whoever asks next dies, and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4967 | slice 5 chooses who dies |
+| When memory is completely full, whoever asks next dies, and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4980 | slice 5 chooses who dies |
 | The search for a free process number is one long hold of a lock when very many in a row are taken. It takes about four million forks to get there | #4962 | not decided |
 | A signal to a group or to everybody visits every process in one hold of a lock. That hold is what makes it complete beside a fork | #4763 | when a container can limit its processes, or the lock is split |
 | A long change of memory keeps its CPU until it's over. With one CPU, not even a kill comes in between | #4965 | beginning of slice 3 |
