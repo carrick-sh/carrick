@@ -544,6 +544,21 @@ const SLICE_3_DEBIAN: Early = Early {
             "usr/bin/find",
             &["/etc", "-maxdepth", "1", "-name", "passwd"],
         ),
+        // It goes back to where it was with `fchdir` before it starts somebody. Without that it prints a mistake and finds nothing.
+        theirs(
+            "debian-find_exec",
+            "usr/bin/find",
+            &[
+                "/usr/share/doc/base-files",
+                "-name",
+                "copyright",
+                "-exec",
+                "wc",
+                "-l",
+                "{}",
+                ";",
+            ],
+        ),
         // Two shells that start nobody else.
         shell("debian-sh", &["-c", "echo from dash; exit 3"]),
         theirs("debian-bash", "bin/bash", &["-c", "echo $((6 * 7))"]),

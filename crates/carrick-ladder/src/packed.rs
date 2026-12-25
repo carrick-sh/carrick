@@ -1,6 +1,6 @@
-//! The images of [`early`](crate::early)'s cases, packed for carrick. [`Linux::early`](crate::native::Linux::early) gives Docker the same.
+//! The images of [`early`](mod@crate::early)'s cases, packed for carrick. [`Linux::early`](crate::native::Linux::early) gives Docker the same.
 //!
-//! Each becomes one archive first, whoever has made it, and [`unpacked`] is the only one who reads it. **An official image goes that way
+//! Each becomes one archive first, whoever has made it, and `unpacked` is the only one who reads it. **An official image goes that way
 //! until carrick can put layers together by itself.**
 
 use crate::{
