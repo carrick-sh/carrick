@@ -26,7 +26,7 @@ use carrick_soft_arm64::{
     exception::Syndrome,
     state::{RegisterValue, Sctlr, StackSelect, VirtualAddress},
 };
-use machine::{BASE, Machine, NODES, SH};
+use machine::{BASE, Flushed, Found, Machine, NODES, SH};
 use std::{
     hint,
     io::Write as _,
@@ -411,6 +411,45 @@ fn a_space_flush_is_for_a_programs_data() {
     let answers = Machine::new().a_program_reads_its_own();
     assert_eq!(answers, [[1, 2]; 2], "it used a page that was gone");
 }
+/// A CPU's tables have few places for many pages. A loop that uses two pages with the same ones mustn't throw one of them out
+/// for the other each time: it would walk the tables at every turn. That is what a kernel did whose stack and data
+/// happened to be so (#4682). Translations have four places, and pages that translated code uses by itself have two.
+#[test]
+fn pages_with_the_same_places_stay() {
+    let _one = one();
+    let costs = |pages| [5, 55].map(|rounds| Machine::new().costs_of_going_round(pages, rounds));
+    let [[few, _], [many, _]] = costs(4);
+    assert_eq!(few, many, "it walked the tables for them again");
+    let [[_, few], [_, many]] = costs(2);
+    assert_eq!(few, many, "translated code asked for them again");
+}
+/// So a flush has to look at each of those places. This goes over what a CPU has for a program's loads, stores and calls.
+#[test]
+fn a_flush_reaches_every_place() {
+    every_place(false);
+}
+#[test]
+fn another_cpus_flush_reaches_every_place() {
+    every_place(true);
+}
+fn every_place(by_another: bool) {
+    let _one = one();
+    let mut wrong = String::new();
+    for (flushed, name) in [
+        (Flushed::Page, "a page"),
+        (Flushed::Space, "a space"),
+        (Flushed::Everything, "everything"),
+    ] {
+        // As many as there are places of either kind. With more pages than places, some have gone before the flush.
+        for pages in [2, 4] {
+            let found = Machine::new().finds(pages, flushed, by_another);
+            if found != Found::all_right(pages) {
+                wrong += &format!("a flush of {name} left some of {pages}: {found:?}\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
 /// The one that it waits for may have no core, if there are more CPUs than those.
 #[test]
 fn whoever_waits_gives_its_core_away() {
@@ -500,16 +539,25 @@ fn a_loop_in_one_block_counts_its_steps() {
 #[test]
 fn a_swapped_pair_stays_in_translated_code() {
     let _one = one();
-    let machine = Machine::new();
-    let mut cpu = machine.cpu(at!(add_casp));
-    cpu.state
-        .write_operand(machine::register(28), RegisterValue(1000));
-    let (_, stop) = cpu.run(100_000);
-    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
-    assert_eq!(machine.get(SH), 1000);
-    let times = cpu.work.memory_exits;
-    // The load at the start finds no page either.
-    assert!(times <= 1, "it left translated code {times} times");
+    // A lent page has its place by the last bits of its number. The two pairs differ in the bit that doesn't count, so a look
+    // at the wrong place finds one of them all the same.
+    for pair in [SH, SH + (2 << 20)] {
+        let machine = Machine::new();
+        let mut cpu = machine.cpu(at!(add_casp));
+        for (number, value) in [(0, machine.seen(pair)), (28, 1000)] {
+            cpu.state
+                .write_operand(machine::register(number), RegisterValue(value));
+        }
+        let (_, stop) = cpu.run(100_000);
+        assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+        assert_eq!(machine.get(pair), 1000);
+        let times = cpu.work.memory_exits;
+        // The load at the start finds no page either.
+        assert!(
+            times <= 1,
+            "it left translated code {times} times for {pair:#x}"
+        );
+    }
 }
 /// A `CASP` or a `CAS` isn't part of any exclusive that was there before it. It finishes, and stays in translated code. Only
 /// a load that nobody stored behind keeps the CPU out of it, and no longer than its window.

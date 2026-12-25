@@ -39,7 +39,7 @@ use carrick_wire::{Gpa, wrong};
 use core::fmt;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-/// Sealed, permission-checked direct-mapped inline TLB views, borrowed for one
+/// Sealed, permission-checked inline TLB views, borrowed for one
 /// native block launch inside an active dispatcher run.
 ///
 /// The read and write plane views have distinct types ([`ReadTlbView`] vs
@@ -99,13 +99,13 @@ impl<'a> BlockMemory<'a> {
         self.code
     }
 
-    /// Read-only direct-mapped inline TLB view for this launch, if active.
+    /// Read-only inline TLB view for this launch, if active.
     #[must_use]
     pub const fn read_tlb(&self) -> Option<ReadTlbView<'a>> {
         self.read_tlb
     }
 
-    /// Writable direct-mapped inline TLB view for this launch, if active.
+    /// Writable inline TLB view for this launch, if active.
     #[must_use]
     pub const fn write_tlb(&self) -> Option<WriteTlbView<'a>> {
         self.write_tlb
@@ -895,7 +895,7 @@ pub struct DispatchCache<C> {
     budget: CpuBudget,
     /// What the tables for translated code take of the host's memory, without the executor's. They never grow.
     tables: HostBytes,
-    /// Pooled `[regime_slot][el1]` direct-mapped inline RAM banks so up to 4
+    /// Pooled `[regime_slot][el1]` inline RAM banks so up to 4
     /// active ASIDs × EL0/EL1 (`SVC`/`ERET`) keep their hot pages resident.
     inline_banks: [[InlineBankStorage; 2]; A64_REGIME_SLOTS],
 }
@@ -1130,11 +1130,7 @@ impl MeasuredMemory<'_, '_, '_> {
         } else {
             lent.write_tlb()
         };
-        found.is_ok()
-            && lent.is_some_and(|lent| {
-                let entry = lent.entry(carrick_soft::SoftTlb::index_for(va));
-                entry.is_valid() && entry.va_page() == va.raw() & !(CODE_PAGE_BYTES - 1)
-            })
+        found.is_ok() && lent.is_some_and(|lent| lent.loan(va).is_valid())
     }
 
     fn translate_stage1_with_leaf_and_type(
@@ -2470,8 +2466,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_mapped_inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark() {
-        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb};
+    fn inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark() {
+        use carrick_soft::{InlineReadPage, InlineWritePage};
 
         let mut read_storage = InlineReadTlbStorage::new();
         let mut write_storage = InlineWriteTlbStorage::new();
@@ -2501,9 +2497,8 @@ mod tests {
             assert!(!write_lease.is_empty());
             for i in 0..6usize {
                 let va = GuestVa::new(0x6000_170000 + (i as u64) * CODE_PAGE_BYTES);
-                let idx = SoftTlb::index_for(va);
-                let r_entry = read_lease.view().entry(idx);
-                let w_entry = write_lease.view().entry(idx);
+                let r_entry = read_lease.view().loan(va);
+                let w_entry = write_lease.view().loan(va);
                 assert_eq!(r_entry.tag, va.raw());
                 assert_eq!(
                     r_entry.translate(GuestVa::new(va.raw() + 0x120)),
@@ -2521,12 +2516,12 @@ mod tests {
             assert!(write_lease.is_empty());
             for i in 0..6u64 {
                 let va = GuestVa::new(0x6000_170000 + i * CODE_PAGE_BYTES);
-                assert!(!write_lease.view().entry(SoftTlb::index_for(va)).is_valid());
+                assert!(!write_lease.view().loan(va).is_valid());
             }
             // Read plane remains intact until explicitly flushed.
             for i in 0..6u64 {
                 let va = GuestVa::new(0x6000_170000 + i * CODE_PAGE_BYTES);
-                assert!(read_lease.view().entry(SoftTlb::index_for(va)).is_valid());
+                assert!(read_lease.view().loan(va).is_valid());
             }
             assert_eq!(read_lease.flush(), 6);
             assert!(read_lease.is_empty());
@@ -2540,9 +2535,7 @@ mod tests {
     /// `InlineWriteLease`, leaving the write TLB slot `SoftTlbEntry::INVALID`.
     #[test]
     fn inline_ram_slots_refuses_write_pointer_for_read_only_page() {
-        use carrick_soft::{
-            InlinePage, InlineReadTlbStorage, InlineWriteTlbStorage, SoftTlb, SoftTlbEntry,
-        };
+        use carrick_soft::{InlinePage, InlineReadTlbStorage, InlineWriteTlbStorage, SoftTlbEntry};
 
         let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
         let mut rw_buf = [0x22u8; CODE_PAGE_BYTES as usize];
@@ -2556,10 +2549,7 @@ mod tests {
         let ro_loan = InlinePage::read(&ro_buf);
         assert!(read_lease.install_inline_page_4k(ro_va, &ro_loan).is_some());
         assert!(
-            read_lease
-                .view()
-                .entry(SoftTlb::index_for(ro_va))
-                .is_valid(),
+            read_lease.view().loan(ro_va).is_valid(),
             "read-only loan should populate read plane"
         );
         assert_eq!(
@@ -2568,7 +2558,7 @@ mod tests {
             "InlineWriteLease must refuse InlinePage::Read"
         );
         assert_eq!(
-            write_lease.view().entry(SoftTlb::index_for(ro_va)),
+            write_lease.view().loan(ro_va),
             SoftTlbEntry::INVALID,
             "read-only loan must never populate write plane"
         );
@@ -2579,17 +2569,12 @@ mod tests {
                 .install_inline_page_4k(rw_va, InlinePage::read_write(&mut rw_buf))
                 .is_some()
         );
-        assert!(
-            write_lease
-                .view()
-                .entry(SoftTlb::index_for(rw_va))
-                .is_valid()
-        );
+        assert!(write_lease.view().loan(rw_va).is_valid());
     }
 
     #[test]
     fn measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark() {
-        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb};
+        use carrick_soft::{InlineReadPage, InlineWritePage};
 
         struct CodeTrackMemory {
             code_frame: FrameGpa,
@@ -2665,18 +2650,8 @@ mod tests {
         assert!(stray.write_tlb().is_some() && stray.window_tlb().is_none());
         monitor.whole_window = false;
         let bm = mm.inline_ram(&cpu, true, &monitor, None);
-        assert!(
-            bm.write_tlb()
-                .unwrap()
-                .entry(SoftTlb::index_for(rw_va))
-                .is_valid()
-        );
-        assert!(
-            !bm.write_tlb()
-                .unwrap()
-                .entry(SoftTlb::index_for(ro_va))
-                .is_valid()
-        );
+        assert!(bm.write_tlb().unwrap().loan(rw_va).is_valid());
+        assert!(!bm.write_tlb().unwrap().loan(ro_va).is_valid());
         // Negative witness 1: open exclusive monitor (via real LDXR) suppresses write plane.
         let mut ldxr_cpu = el1();
         ldxr_cpu.write_operand(
@@ -2712,7 +2687,7 @@ mod tests {
     /// fails this test.
     #[test]
     fn inline_lease_drop_flushes_populated_read_and_write_planes() {
-        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb};
+        use carrick_soft::{InlineReadPage, InlineWritePage};
 
         let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
         let mut rw_buf0 = [0x22u8; CODE_PAGE_BYTES as usize];
@@ -2741,8 +2716,8 @@ mod tests {
                 .install_write_page_4k(rw_va, InlineWritePage::new(&mut rw_buf1))
                 .expect("populate EL1 write plane");
             for bank in &leases {
-                assert!(bank.read.entry(SoftTlb::index_for(ro_va)).is_valid());
-                assert!(bank.write.entry(SoftTlb::index_for(rw_va)).is_valid());
+                assert!(bank.read.lends(ro_va));
+                assert!(bank.write.lends(rw_va));
                 assert!(!bank.read.is_empty());
                 assert!(!bank.write.is_empty());
             }
@@ -2757,11 +2732,11 @@ mod tests {
         );
         for bank in &banks {
             assert!(
-                !bank.read.entry_is_valid(SoftTlb::index_for(ro_va)),
+                !bank.read.lends(ro_va),
                 "read entry must be INVALID after lease drop"
             );
             assert!(
-                !bank.write.entry_is_valid(SoftTlb::index_for(rw_va)),
+                !bank.write.lends(rw_va),
                 "write entry must be INVALID after lease drop"
             );
         }
@@ -2773,7 +2748,7 @@ mod tests {
     /// planes immediately before drop.
     #[test]
     fn inline_regime_switch_flushes_both_populated_read_and_write_planes() {
-        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
+        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlbEntry};
 
         let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
         let mut rw_bufs = [[0x22u8; CODE_PAGE_BYTES as usize]; 3];
@@ -2813,12 +2788,12 @@ mod tests {
             |mm: &mut MeasuredMemory<'_, '_, '_>, cpu: &CpuState, label: &str| {
                 let bm = mm.inline_ram(cpu, true, &monitor, None);
                 assert_eq!(
-                    bm.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
+                    bm.read_tlb().unwrap().loan(ro_va),
                     SoftTlbEntry::INVALID,
                     "{label}: regime switch must expose empty inline read plane"
                 );
                 assert_eq!(
-                    bm.write_tlb().unwrap().entry(SoftTlb::index_for(rw_va)),
+                    bm.write_tlb().unwrap().loan(rw_va),
                     SoftTlbEntry::INVALID,
                     "{label}: regime switch must expose empty inline write plane"
                 );
@@ -2844,28 +2819,18 @@ mod tests {
             .write
             .install_write_page_4k(rw_va, InlineWritePage::new(rw_iter.next().unwrap()))
             .expect("populate EL1 write");
-        assert!(
-            mm.inline_banks[slot0][1]
-                .read
-                .entry(SoftTlb::index_for(ro_va))
-                .is_valid()
-        );
-        assert!(
-            mm.inline_banks[slot0][1]
-                .write
-                .entry(SoftTlb::index_for(rw_va))
-                .is_valid()
-        );
+        assert!(mm.inline_banks[slot0][1].read.lends(ro_va));
+        assert!(mm.inline_banks[slot0][1].write.lends(rw_va));
         cpu.pstate.el = ExceptionLevel::El0;
         {
             let bm_el0 = mm.inline_ram(&cpu, true, &monitor, None);
             assert_eq!(
-                bm_el0.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
+                bm_el0.read_tlb().unwrap().loan(ro_va),
                 SoftTlbEntry::INVALID,
                 "EL0 must never observe EL1's read bank entries"
             );
             assert_eq!(
-                bm_el0.write_tlb().unwrap().entry(SoftTlb::index_for(rw_va)),
+                bm_el0.write_tlb().unwrap().loan(rw_va),
                 SoftTlbEntry::INVALID,
                 "EL0 must never observe EL1's write bank entries"
             );
@@ -2874,19 +2839,11 @@ mod tests {
         {
             let bm_el1 = mm.inline_ram(&cpu, true, &monitor, None);
             assert!(
-                bm_el1
-                    .read_tlb()
-                    .unwrap()
-                    .entry(SoftTlb::index_for(ro_va))
-                    .is_valid(),
+                bm_el1.read_tlb().unwrap().loan(ro_va).is_valid(),
                 "EL1 read bank must stay resident across EL1 -> EL0 -> EL1 transitions"
             );
             assert!(
-                bm_el1
-                    .write_tlb()
-                    .unwrap()
-                    .entry(SoftTlb::index_for(rw_va))
-                    .is_valid(),
+                bm_el1.write_tlb().unwrap().loan(rw_va).is_valid(),
                 "EL1 write bank must stay resident across EL1 -> EL0 -> EL1 transitions"
             );
         }
@@ -2903,19 +2860,11 @@ mod tests {
         {
             let bm_back = mm.inline_ram(&cpu, true, &monitor, None);
             assert!(
-                bm_back
-                    .read_tlb()
-                    .unwrap()
-                    .entry(SoftTlb::index_for(ro_va))
-                    .is_valid(),
+                bm_back.read_tlb().unwrap().loan(ro_va).is_valid(),
                 "returning to prior ASID must retain its warm pooled inline read plane"
             );
             assert!(
-                bm_back
-                    .write_tlb()
-                    .unwrap()
-                    .entry(SoftTlb::index_for(rw_va))
-                    .is_valid(),
+                bm_back.write_tlb().unwrap().loan(rw_va).is_valid(),
                 "returning to prior ASID must retain its warm pooled inline write plane"
             );
         }
@@ -2931,18 +2880,8 @@ mod tests {
             .write
             .install_write_page_4k(rw_va, InlineWritePage::new(rw_iter.next().unwrap()))
             .expect("populate EL1 write");
-        assert!(
-            mm.inline_banks[slot1][1]
-                .read
-                .entry(SoftTlb::index_for(ro_va))
-                .is_valid()
-        );
-        assert!(
-            mm.inline_banks[slot1][1]
-                .write
-                .entry(SoftTlb::index_for(rw_va))
-                .is_valid()
-        );
+        assert!(mm.inline_banks[slot1][1].read.lends(ro_va));
+        assert!(mm.inline_banks[slot1][1].write.lends(rw_va));
         cpu.pstate.pan = !cpu.pstate.pan;
         assert_el1_both_flushed(&mut mm, &cpu, "PAN");
     }
@@ -3742,7 +3681,7 @@ mod tests {
     ///   `PhysicalTlb` and flushes both `INLINE_READ_TLB` and `INLINE_WRITE_TLB`.
     #[test]
     fn measured_memory_refuses_device_inline_loans_and_flushes_on_mair_change() {
-        use carrick_soft::{InlineRamPage, InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
+        use carrick_soft::{InlineRamPage, InlineReadPage, InlineWritePage, SoftTlbEntry};
 
         const PAGE: u64 = CODE_PAGE_BYTES;
         const TABLES: u64 = 0x10_0000;
@@ -3933,16 +3872,12 @@ mod tests {
             {
                 let bm = mm.inline_ram(&cpu, true, &monitor, None);
                 assert_eq!(
-                    bm.read_tlb()
-                        .unwrap()
-                        .entry(SoftTlb::index_for(GuestVa::new(NORMAL_VA))),
+                    bm.read_tlb().unwrap().loan(GuestVa::new(NORMAL_VA)),
                     SoftTlbEntry::INVALID,
                     "MSR MAIR_EL1 change must flush stale Normal INLINE_READ_TLB loan"
                 );
                 assert_eq!(
-                    bm.write_tlb()
-                        .unwrap()
-                        .entry(SoftTlb::index_for(GuestVa::new(NORMAL_VA))),
+                    bm.write_tlb().unwrap().loan(GuestVa::new(NORMAL_VA)),
                     SoftTlbEntry::INVALID,
                     "MSR MAIR_EL1 change must flush stale Normal INLINE_WRITE_TLB loan"
                 );

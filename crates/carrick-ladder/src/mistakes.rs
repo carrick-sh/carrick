@@ -232,7 +232,7 @@ carrick_wire::mistakes! {
     AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
         says "hello lacks nothing"];
     /// Whoever builds carrick into a program of their own gets a kernel with their flags. `build.rs` of `carrick-linux` makes
-    /// it, and has this mistake and the next five.
+    /// it, and has this mistake and the next seven.
     TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
     /// And one with the profile from their Cargo config file, where a number may wrap without a word.
     TheirProfileGetsIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
@@ -243,6 +243,10 @@ carrick_wire::mistakes! {
     NobodyWatchesTheKernelsFiles => ["carrick-ladder a_changed_kernel_is_built_again" says "an old kernel"];
     /// Cargo looks for every crate that our tests use before it builds the kernel, which needs none of them.
     TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
+    /// A `.DS_Store` beside our crates is taken for one of them, and then nothing can be built.
+    EveryNameIsACrate => ["carrick-ladder what_isnt_a_crate_is_left_alone" says "a stray file stops the build"];
+    /// Somebody's folder has an accent that follows its letter, and Rust's way to write that isn't TOML's.
+    RustWritesTheFolder => ["carrick-ladder somebody_elses_crate" says "TOML parse error"];
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
