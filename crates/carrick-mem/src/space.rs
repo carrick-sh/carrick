@@ -1662,27 +1662,9 @@ impl<S: Sys> Space<S> {
             must(mapping, "it was there just now").is_touched = true
         }
         self.put_list(at, layout, page, &needs, has);
-        // Before any entry says that it may run.
-        let forgets = match &does {
-            Does::Keep => false,
-            Does::Show(_) => wrong!(ImageCodeNotPublished),
-            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
-            Does::Fill(None) => wrong!(ZerosNotPublished),
-        };
         let was_there = matches!(does, Does::Keep);
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
-        let new = does.page(&mut has.pages);
-        if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
-            #[expect(clippy::mem_forget, reason = "that's the mistake")]
-            mem::forget(layout.front.slot_mut(page).share());
-        }
-        if let Some(new) = &new
-            && rights.execute
-            && !forgets
-        {
-            S::A::publish_code(new.frame())
-        }
-        self.replace(at, &mut layout.front, page, new, Some(rights), has);
+        self.put_page(at, &mut layout.front, page, rights, does, has);
         if is_an_images {
             self.show_neighbours(at, me, layout, page, rights)
         }
@@ -1702,6 +1684,36 @@ impl<S: Sys> Space<S> {
             self.bring_neighbours(at, me, &mut layout.front, mapped, page, rights)
         }
         Ok(layout.front.frame(page))
+    }
+    /// The page is there after this, and has an entry with these rights.
+    fn put_page(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        front: &mut Front<S>,
+        page: UserVa,
+        rights: Rights,
+        does: Does<S>,
+        has: &mut Supplies<S>,
+    ) {
+        // Before any entry says that it may run.
+        let forgets = match &does {
+            Does::Keep => false,
+            Does::Show(_) => wrong!(ImageCodeNotPublished),
+            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) => wrong!(ZerosNotPublished),
+        };
+        if matches!(does, Does::Fill(Some(_))) && wrong!(ACopyKeepsTheOldPage) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            mem::forget(front.slot_mut(page).share());
+        }
+        let new = does.page(&mut has.pages);
+        if let Some(new) = &new
+            && rights.execute
+            && !forgets
+        {
+            S::A::publish_code(new.frame())
+        }
+        self.replace(at, front, page, new, Some(rights), has);
     }
     /// The page's block is there after this, and its list is the space's own, if the touch needs that.
     fn put_list(
