@@ -146,7 +146,7 @@ fn a_child_comes_before_its_signal() {
             it.wants(at, Signal::SIGCHLD, new);
             let known = Locked::<Nobody, FamilyL, Fake>::new(Nobody);
             let before = known.with(at, |_, at| {
-                it.hears_of_a_child(at, Some(Signal::SIGCHLD), |_, _| handlers())
+                it.hears_of_a_child(at, None, Signal::SIGCHLD.into(), |_, _| handlers())
             });
             assert_eq!(
                 [before, handlers()],

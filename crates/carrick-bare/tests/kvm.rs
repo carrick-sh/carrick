@@ -2,7 +2,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_bare::{
     End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, assert_passed, guest_file, passes,
-    passes_with, run, run_with,
+    passes_with, run, run_told, run_with,
     switch_cost::{self, SwitchCost},
 };
 use carrick_kvm::{Kvm, KvmOptions};
@@ -121,6 +121,19 @@ fn a_stack_that_has_gone_is_named() {
     let why = "a kernel stack was used that isn't there";
     assert_eq!(crash.why, why, "{end}");
     assert_eq!(crash.site[4], end.out[1], "{end}");
+}
+
+/// The boot record wants a mistake, and the kernel was built without any. If it went on, the test would pass, and look as if it didn't
+/// notice the mistake.
+#[test]
+fn a_kernel_without_mistakes_says_so() {
+    let test = "user_access_before_any_space_is_refused";
+    let end = run_told::<Kvm>(&guest(), opts(), test, 1, |record| record.planted = 1);
+    let says = end.crashes.first().map(|crash| crash.why.as_str());
+    // A planted build's kernel has mistakes, though none with this number.
+    let wants = (!cfg!(carrick_planted))
+        .then_some("a mistake is planted, and this kernel was built without any");
+    assert_eq!(says, wants, "{end}");
 }
 
 #[test]
@@ -313,9 +326,11 @@ fn flush_waits_for_readers() {
     let kernel = guest();
     for (cpus, rounds) in [(4, 1000), (8, 1000), (16, 400), (20, 200)] {
         let end = passes::<Kvm>(&kernel, opts(), "flush_waits_for_readers", cpus, rounds);
+        let meetings = u64::from(rounds) * u64::from(cpus - 1);
         assert!(
-            end.out[1] > 0,
-            "nobody copied the pages that go, on {cpus} CPUs"
+            end.out[1] >= meetings,
+            "each reader copies the pages as they go, in each of {rounds} rounds on {cpus} CPUs, and that's {meetings} times, not {}",
+            end.out[1]
         );
         println!(
             "{rounds} unmaps on {cpus} CPUs cut {} copies short",

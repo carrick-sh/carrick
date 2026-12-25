@@ -283,6 +283,11 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at)
     }
+    /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
+    #[cfg(carrick_planted)]
+    pub fn turns_for_nothing(&mut self, turns: u32) {
+        (self.kernel().sched.turns_for_nothing)(&mut self.at, turns)
+    }
     /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
     /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {

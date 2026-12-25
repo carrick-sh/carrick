@@ -189,6 +189,16 @@ impl<'a> FirstStack<'a> {
     pub fn len(&self) -> usize {
         self.len
     }
+    /// How many of these are strings, with what is behind them: the file's path and all that the program is [told](Told). They are at
+    /// the end.
+    ///
+    /// Bare: a count of bytes.
+    pub fn strings(&self) -> usize {
+        let path = self.path.to_bytes_with_nul().len();
+        [self.told.bytes, path]
+            .into_iter()
+            .fold(BEHIND, usize::saturating_add)
+    }
     /// Writes all of the [`len`](Self::len) bytes from `sp` on, which are in the user half.
     ///
     /// The strings may come from a program that changes them meanwhile. Whatever comes, this writes nowhere else, and
@@ -208,7 +218,7 @@ impl<'a> FirstStack<'a> {
 
         put_record(ends, sp, self.told.args as u64)?;
         let lists_at = after(sp, size_of::<u64>());
-        self.strings(ends, lists_at, strings_at)?;
+        self.write_strings(ends, lists_at, strings_at)?;
         for entry in self.can.entries() {
             put_record(ends, place.down(size_of::<Aux>()), entry)?;
         }
@@ -225,7 +235,12 @@ impl<'a> FirstStack<'a> {
         put_bytes(ends, behind, &[0; BEHIND])
     }
     /// The strings themselves, and the two lists of where each is.
-    fn strings<E: Ends>(&self, ends: &mut E, lists_at: UserVa, at: UserVa) -> Result<(), E::Error> {
+    fn write_strings<E: Ends>(
+        &self,
+        ends: &mut E,
+        lists_at: UserVa,
+        at: UserVa,
+    ) -> Result<(), E::Error> {
         let mut lists = Lists::new(lists_at, self.told);
         let mut piece = [0; PIECE];
         let mut left = self.told.bytes;
