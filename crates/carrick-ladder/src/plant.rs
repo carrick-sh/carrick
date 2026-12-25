@@ -1296,12 +1296,17 @@ pub fn listed(all: &[Planted]) -> String {
         tests,
         only_on,
         only_waits,
+        soft_misses,
     } in all
     {
         let only = only_on.map_or(String::new(), |only| format!(" (only on {only})"));
         let waits = only_waits.map_or(String::new(), |cores| {
             format!(" (only waits, {cores} busy)")
         });
+        let waits = match soft_misses {
+            Some(why) => format!("{waits} (only a Mac notices: {why})"),
+            None => waits,
+        };
         lines.extend(
             tests.iter().map(|Witness { test, says }| {
                 format!("{name}{only}{waits}: {test} says {says:?}\n")

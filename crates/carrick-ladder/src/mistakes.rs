@@ -135,6 +135,10 @@ carrick_wire::mistakes! {
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
+    /// Our own arm64 CPU misses a mistake that nobody has explained, and the night is green.
+    AnyMissIsFine => ["carrick-ladder what_our_own_cpu_misses_says_why" says "nobody has explained it"];
+    /// It notices by now what a list says that only a Mac does. So pull requests go on waiting for a Mac.
+    AnOldReasonStays => ["carrick-ladder what_our_own_cpu_misses_says_why" says "nobody takes the old reason away"];
     /// A test is ignored on arm64 Linux with no word about it, and the only job that has such a CPU is green.
     NobodySaysWhy => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says why"];
     /// That job is green whatever its tests ignore.

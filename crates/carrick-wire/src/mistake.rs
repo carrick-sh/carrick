@@ -21,6 +21,9 @@ pub struct Planted {
     /// The test only waits for a limit with this mistake, and keeps so many cores busy until then. The runner lets
     /// such runs wait beside each other. It takes nobody's word for it, and names those that don't wait.
     pub only_waits: Option<usize>,
+    /// Why our own arm64 CPU doesn't show it, so that only a Mac notices. The runner tries it there all the same, and an old reason
+    /// is an error.
+    pub soft_misses: Option<&'static str>,
 }
 impl Planted {
     /// What stands for it in a boot record.
@@ -150,7 +153,8 @@ fn a_build_without_mistakes_takes_none() {
 #[macro_export]
 macro_rules! mistakes {
     ($($(#[$about:meta])* $name:ident =>
-        [$($test:literal says $words:literal),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)?;)+) => {
+        [$($test:literal says $words:literal),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)?
+        $(soft_misses $why:literal)?;)+) => {
         $($($crate::mistakes!(@known $cpu);)?)+
         // What `wrong!` may name.
         $(
@@ -167,6 +171,7 @@ macro_rules! mistakes {
             tests: &[$($crate::Witness { test: $test, says: $words }),+],
             only_on: $crate::mistakes!(@cpu $($cpu)?),
             only_waits: $crate::mistakes!(@waits $($cores)?),
+            soft_misses: $crate::mistakes!(@misses $($why)?),
         }),+]];
     };
     (@name $name:ident) => { concat!(env!("CARGO_CRATE_NAME"), "::", stringify!($name)) };
@@ -174,6 +179,8 @@ macro_rules! mistakes {
     (@cpu $cpu:tt) => { Some($cpu) };
     (@waits) => { None };
     (@waits $cores:literal) => { Some($cores) };
+    (@misses) => { None };
+    (@misses $why:literal) => { Some($why) };
     (@known "aarch64") => {};
     (@known "aarch64-linux") => {};
     (@known "x86_64") => {};

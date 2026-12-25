@@ -8,7 +8,10 @@
 //! **What it can't see:** a change of what ships can make a test of another file notice less. Then the batch says so, and that the pull
 //! request had left the mistake out (#5011).
 
-use crate::sources::{Program, Test};
+use crate::{
+    part::Part,
+    sources::{Program, Test},
+};
 use carrick_wire::{Planted, wrong};
 use serde_json::Value;
 use std::{
@@ -864,11 +867,15 @@ pub fn left_alone(all: &[Planted], reached: &[Option<Why>], tests: &[Test]) -> V
         .collect()
 }
 
+/// What `scripts/mistakes.sh` is asked for if our own arm64 CPU shall try what a Mac tries.
+pub const SOFT: &str = "soft-arm64";
 /// What `scripts/mistakes.sh` is asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     /// A part, a lane, `list`, or nothing.
     pub what: Option<String>,
+    /// Behind `soft-arm64`, which has parts of its own.
+    pub part: Option<String>,
     /// Only what the change since then can reach.
     pub since: Option<String>,
     /// All of them, but for those that aren't noticed it says whether they could be reached.
@@ -888,6 +895,12 @@ impl Asked {
                 }
                 "--all" => asked.all = true,
                 _ if asked.what.is_none() && !arg.starts_with('-') => asked.what = Some(arg),
+                _ if asked.what.as_deref() == Some(SOFT)
+                    && asked.part.is_none()
+                    && matches!(Part::named(&arg), Some(Part::OneOf { .. })) =>
+                {
+                    asked.part = Some(arg)
+                }
                 _ => return Err(format!("what is {arg:?}?")),
             }
         }
@@ -914,6 +927,7 @@ mod tests {
             tests,
             only_on: None,
             only_waits: None,
+            soft_misses: None,
         }
     }
     const fn by(test: &'static str) -> Witness {
@@ -1442,6 +1456,7 @@ carrick_wire::mistakes! {
         assert_eq!(read(""), Ok(Asked::default()));
         let part = Asked {
             what: some("1/2"),
+            part: None,
             since: some("HEAD^1"),
             all: false,
         };
@@ -1450,7 +1465,23 @@ carrick_wire::mistakes! {
             read("--since HEAD^1 1/2 --all"),
             Ok(Asked { all: true, ..part })
         );
-        for wrong in ["--since", "--all", "1/2 2/2", "--sinc x", "miri --since x"] {
+        let soft = Asked {
+            what: some("soft-arm64"),
+            part: some("3/8"),
+            ..Asked::default()
+        };
+        assert_eq!(read("soft-arm64 3/8"), Ok(soft));
+        for wrong in [
+            "--since",
+            "--all",
+            "1/2 2/2",
+            "--sinc x",
+            "miri --since x",
+            "soft-arm64 9/8",
+            "soft-arm64 elsewhere",
+            "soft-arm64 1/8 2/8",
+            "core 1/8",
+        ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
         }
     }
