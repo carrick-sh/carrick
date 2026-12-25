@@ -598,13 +598,22 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
 }
 
 /// Where a record goes in the memory of the process that `clone` makes, and not in the caller's. After a `clone` without
-/// `CLONE_VM` the same address is another place there, so the caller can't write to it: there is no `put`.
+/// `CLONE_VM` the same address is another place there. So it goes to the child, which writes there itself: its number
+/// (`CLONE_CHILD_SETTID`).
 ///
-/// Whoever writes `clone` gives this what the new thread needs: it writes its number there itself (`CLONE_CHILD_SETTID`),
-/// and keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
+/// Slice 4: it also keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
 pub struct PlaceInTheChild<T> {
-    #[expect(dead_code, reason = "no thread writes there before clone is written")]
     place: Place<T>,
+}
+impl<T: Record> PlaceInTheChild<T> {
+    /// Only for the child itself. Anybody else would write into their own memory.
+    pub(crate) fn put_as_the_child<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        record: T,
+    ) -> Result<(), NotCopied> {
+        self.place.put(cx, record)
+    }
 }
 impl<T: Record> Argument<1> for PlaceInTheChild<T> {
     type Read = PlaceInTheChild<T>;

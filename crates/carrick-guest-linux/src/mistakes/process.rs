@@ -19,6 +19,26 @@ carrick_wire::mistakes! {
     /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
     AnyLastSignalWillDo => ["carrick-ladder a_child_with_another_last_signal_is_unwritten"
         says "how the parent ended"];
+    /// glibc's `fork` wants the child to find its number in its own memory. The parent writes it, and so it's in the parent's.
+    TheParentGetsTheNumber => [
+        "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// A child finds its number only after its first call. Whatever it does before that finds what its parent had there.
+    TheChildWritesTooLate => [
+        "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// A child's number is to go where nothing is, and that ends the child. On Linux nobody hears of it.
+    ABadPlaceEndsTheChild => [
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// The same place in the parent's memory. The parent hears EFAULT, and has a child all the same.
+    ABadPlaceRefusesTheFork => [
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// `clone` is to tell a parent its child's number in its memory too, and doesn't.
+    TheParentHearsNoNumber => [
+        "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
         "carrick-ladder storm" says "not how this one ended: 1",

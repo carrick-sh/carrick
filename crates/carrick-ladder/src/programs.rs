@@ -312,6 +312,7 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("forks_like_glibc"),
     linux("getppid"),
     linux("getrandom"),
     linux("kill"),
@@ -691,6 +692,7 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case::plain("forks_like_glibc"),
     Case::plain("getppid"),
     Case::plain("getrandom"),
     Case::plain("kill"),

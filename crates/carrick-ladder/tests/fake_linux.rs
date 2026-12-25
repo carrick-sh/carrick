@@ -963,6 +963,102 @@ fn a_child_with_another_last_signal_is_unwritten() {
         assert_eq!(gaps_of(&all, begins), 3, "clones were counted")
     })
 }
+/// What glibc's `fork` asks of `clone`, and that the parent is told the child's number as well: clone(2).
+const CLEARS: u32 = 0x20_0000;
+const TELLS_CHILD: u32 = 0x100_0000;
+const TELLS_PARENT: u32 = 0x10_0000;
+impl Family {
+    /// Its first two arguments and its last two.
+    fn forks_like_glibc(&mut self, child: Begin, number: u32, [parents, childs]: [u32; 2]) {
+        let mut flags = SIGCHLD as u32 | CLEARS | TELLS_CHILD;
+        if parents != 0 {
+            flags |= TELLS_PARENT
+        }
+        let (flags, childs) = (with_a_third(flags, parents), with_a_fourth(0, childs));
+        self.0.push(Step::Call([CLONE, flags, childs]));
+        self.back(child, number)
+    }
+}
+/// glibc's `fork`: the child's very first instruction reads the word where its number is to be, and finds it. It may run on another CPU
+/// while its parent is still in `clone`. The parent has a word of its own at the same place, and that stays as it was. If it asks
+/// for the number too, it has it once `clone` is back.
+#[test]
+fn the_child_knows_its_number_first() {
+    const CHILDREN: u32 = if cfg!(miri) { 3 } else { 50 };
+    const WAS: u64 = 7 << 32 | 7;
+    let (childs, parents) = (GIVES, GIVES + 8);
+    let of = |number: u32| u64::from(number) | 7 << 32;
+    let mut all = Family::new();
+    let numbers = 2..2 + CHILDREN;
+    let children: Vec<_> = numbers
+        .clone()
+        .map(|number| {
+            let child = all.here();
+            all.finds_at(childs.into(), of(number));
+            all.is_told(GETPID, number);
+            all.ends();
+            child
+        })
+        .collect();
+    let begins = all.here();
+    for (number, child) in numbers.zip(children) {
+        all.0.push(Step::Store(childs.into(), WAS));
+        all.0.push(Step::Store(parents.into(), WAS));
+        all.forks_like_glibc(child, number, [parents, childs]);
+        all.finds_at(parents.into(), of(number));
+        all.finds_at(childs.into(), WAS);
+        all.waits_for_a_good_one(number);
+    }
+    all.waits_for_nobody();
+    all.ends();
+    alone("the_child_knows_its_number_first", || {
+        for cpus in [1, 2, 4] {
+            let mut one = OneByOne::on(linux_with(cpus));
+            assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
+            stop(one.host)
+        }
+    })
+}
+/// The number has no place: at a null pointer, where nothing is, half behind the last page, and where one may only read. The child is
+/// there all the same, for both of them, and nobody hears of it: `forks_like_glibc` asks real Linux.
+#[test]
+fn a_bad_place_is_no_error() {
+    const HALF: u32 = (OWN + PAGE as u64 - 2) as u32;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    let mut number = 2;
+    for bad in [0, 8, HALF, AT as u32] {
+        for places in [[GIVES, bad], [bad, GIVES], [bad, bad]] {
+            all.forks_like_glibc(child, number, places);
+            all.waits_for_a_good_one(number);
+            number += 1
+        }
+    }
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_bad_place_is_no_error", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+    })
+}
+/// A child is killed before it has written its number, because its parent has the only CPU. It ends as any other, and its parent hears
+/// how. The place goes with it: the machine finds that nothing is left.
+#[test]
+fn a_child_is_killed_before_it_knows_its_number() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.forks_like_glibc(WRONG, 2, [0, GIVES]);
+    all.asks([KILL, 2, SIGKILL], ().into());
+    all.waits_for_one_that(2, SIGKILL);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_child_is_killed_before_it_knows_its_number", || {
+        let mut one = OneByOne::on(linux_with(1));
+        assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
 /// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
 /// sends none here, so that one can't be mistaken for it. `a_signal_reaches_whom_it_means` asks real Linux.
 #[test]
