@@ -1096,7 +1096,7 @@ impl Room {
 | `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
 | `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
+| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE` are there since slice 2. Any other is EINVAL and is counted, whether Linux knows it or not |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
