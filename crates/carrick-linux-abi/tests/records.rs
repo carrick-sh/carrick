@@ -9,7 +9,7 @@ use carrick_linux_abi::*;
 use carrick_linux_abi::{Aarch64 as Host, aarch64 as host};
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::{X86_64 as Host, x86_64 as host};
-use carrick_wire::{Cursor, Record, Writer, bytes_of};
+use carrick_wire::{Cursor, Record, WallTime, Writer, bytes_of};
 use std::{
     ffi::CStr,
     fs::File,
@@ -148,6 +148,7 @@ fn each_field_is_where_the_libc_crate_has_it() {
     });
     let [one, two, three] = [1, 2, 3].map(Word::from);
     places!(libc::timespec, TimeSpec::from(Duration::new(1, 2)), { tv_sec = 1, tv_nsec = 2, });
+    places!(libc::timeval, TimeVal::from(WallTime(1_000_002_999)), { tv_sec = 1, tv_usec = 2, });
     places!(libc::rlimit64, Rlimit { soft: Limit(1), hard: Limit(2) }, { rlim_cur = 1, rlim_max = 2, });
     places!(libc::iovec, Iovec { base: one, len: two }, { iov_base = 1, iov_len = 2, });
     places!(libc::stack_t, SigStack::new(one, SigStackFlag::DISABLE.into(), three), {
@@ -165,6 +166,22 @@ fn each_field_is_where_the_libc_crate_has_it() {
     let mut info = [0u8; size_of::<SigInfo>()];
     Writer::new(&mut info[at..]).put(&what).unwrap();
     places!(libc::siginfo_t, info, { si_signo = 17, si_errno = 0, si_code = 2, });
+}
+
+/// The `libc` crate hasn't got the first one. What it says is a setting of the machine: hwclock(8).
+#[test]
+fn the_older_calls_write_a_zone_and_a_number() {
+    let _: TimeZone = whole(|to| ask(host::SYS_GETTIMEOFDAY, [0, to]));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut answers = Vec::new();
+        let told: Seconds = whole(|to| {
+            answers.push(ask(host::SYS_TIME, [to]));
+            answers[answers.len() - 1]
+        });
+        // It has kept the first one.
+        assert_eq!(answers[0], Ok(Answer::from(told).register()));
+    }
 }
 
 #[test]

@@ -35,6 +35,10 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
+    AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
+    /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
+    MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];
@@ -135,6 +139,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// A file from before 1970 seems to be from after it, by a second or two.
+    TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
     /// The limit that holds can be above the one that it can't go over.
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.
@@ -150,4 +156,8 @@ carrick_wire::mistakes! {
     /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
     /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
     TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
+    /// A machine that has just started says that it's up for 0 seconds.
+    ASecondCountsOnceItIsOver => [
+        "carrick-linux-abi a_machine_says_what_it_is" says "how long it's up",
+        "carrick-ladder a_program_hears_what_its_machine_has" says "how long it's up"];
 }

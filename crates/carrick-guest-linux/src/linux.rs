@@ -86,7 +86,7 @@ impl<S: Sys> LinuxThread<S> {
             memory,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
-            Features::default()
+            Features::EVERYTHING
         } else {
             *features
         };

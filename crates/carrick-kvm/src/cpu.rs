@@ -5,8 +5,8 @@ use crate::{
     leave::{HostCpu, Stays, leave},
 };
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated,
-    Stop,
+    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, HostTicks, RegisterFile, Sealed,
+    Seat, Seated, Stop,
 };
 use carrick_wire::{
     Cursor, wrong,
@@ -19,7 +19,6 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use std::{
-    arch::x86_64::_rdtsc,
     io,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -150,16 +149,7 @@ impl KvmCpu {
         }
         cpu.set_cpuid2(&vm.leaves(id))?;
         set_registers(&cpu, id, entry)?;
-        // The guest's counter is the host's, so all CPUs agree and so does this process.
-        let zero = 0u64;
-        let offset = kvm_device_attr {
-            group: KVM_VCPU_TSC_CTRL,
-            attr: KVM_VCPU_TSC_OFFSET.into(),
-            addr: &raw const zero as u64,
-            flags: 0,
-        };
-        // SAFETY: KVM reads both during the call.
-        unsafe { ioctl(&cpu, request::SET_DEVICE_ATTR, &raw const offset) }?;
+        begin_counter(&cpu, id, vm.counter.began())?;
         // Every CPU starts at the entry. None waits for another to start it.
         cpu.set_mp_state(kvm_mp_state {
             mp_state: KVM_MP_STATE_RUNNABLE,
@@ -172,6 +162,32 @@ impl KvmCpu {
             seat: seat.sit(),
         })
     }
+}
+/// Makes the CPU's counter 0 for the moment when the host's said `began`. All CPUs get the same, and none has run yet.
+fn begin_counter(cpu: &VcpuFd, id: CpuId, began: HostTicks) -> io::Result<()> {
+    // KVM adds this to the host's, and what is over 64 bits is lost.
+    let mut offset = began.0.wrapping_neg();
+    if wrong!(OnlyTheFirstCpuBegins) && id != CpuId(0) {
+        offset = 0
+    }
+    let mut attribute = kvm_device_attr {
+        group: KVM_VCPU_TSC_CTRL,
+        attr: KVM_VCPU_TSC_OFFSET.into(),
+        addr: &raw const offset as u64,
+        flags: 0,
+    };
+    if wrong!(KvmRefusesTheBeginning) {
+        attribute.attr = u64::MAX
+    }
+    // SAFETY: KVM reads both during the call.
+    let set = unsafe { ioctl(cpu, request::SET_DEVICE_ATTR, &raw const attribute) };
+    if wrong!(ARefusedBeginningIsFine) {
+        return Ok(());
+    }
+    set.map(|_| ()).map_err(|why| {
+        let what = format!("KVM can't say when a CPU's counter begins: {why}");
+        io::Error::new(why.kind(), what)
+    })
 }
 /// `EFER.LMA`: the CPU is in 64-bit mode.
 const LONG_MODE_ACTIVE: u64 = 1 << 10;
@@ -307,8 +323,7 @@ impl KvmCpu {
             ("halted", u64::from(state == KVM_MP_STATE_HALTED)),
             ("irr_64_to_95", waiting),
             ("isr_64_to_95", word(IN_SERVICE)),
-            // SAFETY: every x86-64 CPU has it. The guest's counter is the host's.
-            ("TSC", unsafe { _rdtsc() }),
+            ("TSC", self.vm.counter.now().0),
         ])
     }
 }
