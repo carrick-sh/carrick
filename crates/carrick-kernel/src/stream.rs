@@ -374,8 +374,22 @@ impl<S: Sys> Stream<S> {
         self.channel.gate.with(at, |flow, _| {
             let inbox = &mut flow.incoming_mut().inbox;
             let found = inbox.found();
-            if found == Found::Nothing && !wrong!(ALookAsksForNothing) {
+            let wants = found == Found::Nothing || wrong!(ALookAsksForMore);
+            if wants && !wrong!(ALookAsksForNothing) {
                 inbox.want()
+            }
+            found
+        })
+    }
+    /// The same for somebody to whom it matters how many there are. They may ask until a whole message is there, and read nothing before
+    /// that. So the host hears each time that somebody wants more. A look for any bytes doesn't do that: it would fetch some that maybe
+    /// nobody wants.
+    pub fn count_bytes<H: Level>(&self, at: &mut At<'_, H>) -> Found {
+        self.channel.gate.with(at, |flow, _| {
+            let inbox = &mut flow.incoming_mut().inbox;
+            let found = inbox.found();
+            if found == Found::Nothing || !wrong!(OneByteIsEnoughToCount) {
+                inbox.want_more()
             }
             found
         })

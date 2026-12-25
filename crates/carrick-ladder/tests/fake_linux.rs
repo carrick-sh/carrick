@@ -3798,6 +3798,56 @@ fn a_program_counts_its_input() {
         stop(host)
     })
 }
+/// A program asks how much is there until a whole message is, and reads nothing before that. The message comes in pieces. So each time
+/// that it counts, the host hears that somebody wants more. A `poll` finds that something is there, and needs no more than that.
+#[test]
+fn the_count_goes_on_without_a_read() {
+    const TO: u64 = OWN + 0x100;
+    const THIRD: u64 = SECOND + 8;
+    const FOURTH: u64 = THIRD + 8;
+    let mut all = Family::new();
+    let begins = all.here();
+    // While a CPU is held, it hears no answer. So the first read waits until the stream is open.
+    all.moves(READ, [0, 100], TO, bytes(1));
+    all.counts(0, 0);
+    all.comes_to(FIRST);
+    all.polls(0, IN, IN);
+    all.comes_to(SECOND);
+    all.counts(0, 1);
+    all.comes_to(THIRD);
+    all.counts(0, 5);
+    all.comes_to(FOURTH);
+    all.counts(0, 5);
+    all.moves(READ, [0, 100], TO, bytes(5));
+    all.moves(READ, [0, 100], TO, bytes(0));
+    all.ends();
+    alone("the_count_goes_on_without_a_read", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program(&all.0, begins.0));
+        let recv = slow.keep_the_recv(&mut host);
+        for at in [FIRST, SECOND, THIRD, FOURTH] {
+            host.hold(at)
+        }
+        host.brings(recv, b"1");
+        let recv = slow.keep_the_recv(&mut host);
+        only_one_is_at(&host, FIRST);
+        host.brings(recv, b"a");
+        host.let_go(FIRST);
+        let recvs = slow.keep(&mut host, |_, asked| matches!(asked, Request::Recv { .. }));
+        assert_eq!(recvs.len(), 0, "a `poll` that found a byte asks for more");
+        only_one_is_at(&host, SECOND);
+        host.let_go(SECOND);
+        for (at, some) in [(THIRD, &b"bcde"[..]), (FOURTH, b"")] {
+            let recv = slow.keep_the_recv(&mut host);
+            only_one_is_at(&host, at);
+            host.brings(recv, some);
+            host.let_go(at)
+        }
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)], "how it ended");
+        stop(host)
+    })
+}
 /// The host doesn't open the input that it has offered. That is an error each time, and never the end. It isn't EPIPE either, which
 /// comes with a signal.
 #[test]

@@ -101,10 +101,10 @@ These work:
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
 | `stat` | x86-64 | All of it. "Different on purpose" has the few things that an image doesn't say |
 | `lstat` | x86-64 | The same |
-| `fstat` | both | The same. An input or an output is a pipe that belongs to root, or the null device if there is none, and their times are 1970 |
-| `newfstatat` | both | The same. An unknown flag is always EINVAL, as Linux 6.12 has it. With an empty or null path, `AT_EMPTY_PATH` and a descriptor, Linux 7.0 doesn't look at unknown flags, and answers. `statx` is the same. For now carrick does as 6.12 ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
+| `fstat` | both | The same. An input or an output is a pipe that belongs to root, or the null device if there is none. The times of these are 1970, and so are those of a pipe from `pipe2`. On Linux a pipe has the time when it was made |
+| `newfstatat` | both | The same. An unknown flag is always EINVAL, as Linux 6.12 has it. With an empty or null path, `AT_EMPTY_PATH` and a descriptor, Linux 7.0 doesn't look at unknown flags, and answers. `statx` is the same. For now carrick does as 6.12 ([#4936](https://github.com/carrick-sh/carrick/issues/4936)). But a null path with `AT_EMPTY_PATH` is an empty one, as Linux 7.0 has it. On 6.12 that is EFAULT for the working folder, and for a descriptor that isn't open ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
 | `statx` | both | What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so |
-| `access` | x86-64 | All of it. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux |
+| `access` | x86-64 | All of it. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0 |
 | `faccessat` | both | The same |
 | `faccessat2` | both | The same |
 | `getdents64` | both | All of it |
@@ -352,6 +352,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
 | **`FIONREAD` before the first `read` of an input** | It says 0, although somebody may have written already. From then on the bytes are on their way, and the next time it counts them. `poll` with time 0 is the same. On Linux both know at once what is in a pipe | Nobody asks the host for bytes before a program wants some |
+| **How far `FIONREAD` counts an input** | While nobody reads, the number grows until more than 60 KiB are there. A pipe of Linux holds 64 KiB, and it counts all of that | Whoever counts between small reads would otherwise make the host send a few bytes each time |
 | **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
 | **An input is always a pipe** | `fstat` says so also if `Stdin::Inherit` leads to a file or a terminal. After an end there is never more, where a terminal goes on after Ctrl-D | A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 5 |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
