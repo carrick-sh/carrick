@@ -1,23 +1,23 @@
 {
   "program": "new_code",
   "arch": "x86_64",
-  "program_sha256": "791649550d2976b38407e2cc71d9ccbcff1d0083d8b3c55ef1cc4c099e124e0b",
+  "program_sha256": "68844a703853e9e2f3a375db9d7da96305364832cdd97725ca79784a62cf716c",
   "brings": {
-    "new_code": "791649550d2976b38407e2cc71d9ccbcff1d0083d8b3c55ef1cc4c099e124e0b"
+    "new_code": "68844a703853e9e2f3a375db9d7da96305364832cdd97725ca79784a62cf716c"
   },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 2308,
-  "stdout_sha256": "2ef8761e4ca22a75b985a2b4e91b56155557b38446d9d315920aa23b70fbb31a",
-  "stdout": "what is behind the operation has to be 0\n  to say it, with a number in place \n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n  to ask, with a number in place \n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n  1, and more above the low half -22\n  now 0\na child that gets no new code in its own memory\n  says so 0\n  new memory for all three -13\n  the next program\n  gets new code 0\n    new memory for all three 0\n    says 0 0\n    says 1 0\n    says 3 -1\n    now 1\nno new code from now on 0\nnew memory\n  to read 0\n  to write 0\n  to run 0\n  to read and write 0\n  to read and run 0\n  to write and run -13\n  for all three -13\n  for all three, and a right that nobody knows -13\n  for all three, and\n    no length -22\n    too long -12\n    more than there is -13\n    neither private nor shared -22\n    no such descriptor -9\n    an offset inside a page -22\n    a place inside a page -22\n    a large page -13\n    more locked than it may have -11\n    more than it may have -13\n  where something is already\n    only if nothing is there -17\n    in its place -13\n    it is still there: x\na file\n  to run 0\n  for all three -13\n  its data becomes code -13\na pipe has no pages, for all three -19\nmemory that it shares, for all three -13\nother rights for code that was there before\n  to read and run 0\n  to run 0\n  for all three -13\n  to read 0\n  to read and run again -13\nfor a page that could be written and run\n  the same again -13\n  to run 0\n  to read and write 0\n  to run again -13\nfor data\n  to run -13\n  for all three -13\n  to run, and a right that nobody knows -22\n  to run, from the bottom of the stack -22\n  to run, up to the top -22\n  nothing 0\n  and then to run -13\n  to run, for no page 0\n  to run, from inside a page -22\na part of the stack for all three, and all below it -13\nbeside a hole\n  code \n    before the hole, to run -12\n    before the hole, for all three -13\n    behind the hole, to run -12\n    behind the hole, for all three -12\n  data \n    before the hole, to run -13\n    before the hole, for all three -13\n    behind the hole, to run -12\n    behind the hole, for all three -12\nwithout any data\n  new memory for all three -13\n  other rights, for all three -13\n  to read and write -12\nthe next program\n  gets no new code either 1\n  new memory for all three -13\n  data becomes code -13\n",
+  "stdout_bytes": 2242,
+  "stdout_sha256": "39f376089555abfdf8c3d6d67031c3c2c88c582aa2a1a06219710c18f5fbafcd",
+  "stdout": "what is behind the operation has to be 0\n  to say it, with a number in place \n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n  to ask, with a number in place \n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n  1, and more above the low half -22\n  now 0\na child that gets no new code in its own memory\n  says so 0\n  new memory for all three -13\n  the next program\n  gets new code 0\n    new memory for all three 0\n    says 0 0\n    says 1 0\n    says 3 -1\n    now 1\nno new code from now on 0\nnew memory\n  to read 0\n  to write 0\n  to run 0\n  to read and write 0\n  to read and run 0\n  to write and run -13\n  for all three -13\n  for all three, and a right that nobody knows -13\n  for all three, and\n    no length -22\n    too long -12\n    more than there is -13\n    neither private nor shared -22\n    no such descriptor -9\n    an offset inside a page -22\n    a place inside a page -22\n    a large page -13\n    more locked than it may have -11\n    more than it may have -13\n  where something is already\n    only if nothing is there -17\n    in its place -13\n    it is still there: x\na pipe has no pages, for all three -19\nmemory that it shares, for all three -13\nother rights for code that was there before\n  to read and run 0\n  to run 0\n  for all three -13\n  to read 0\n  to read and run again -13\nfor a page that could be written and run\n  the same again -13\n  to run 0\n  to read and write 0\n  to run again -13\nfor data\n  to run -13\n  for all three -13\n  to run, and a right that nobody knows -22\n  to run, from the bottom of the stack -22\n  to run, up to the top -22\n  nothing 0\n  and then to run -13\n  to run, for no page 0\n  to run, from inside a page -22\na part of the stack for all three, and all below it -13\nbeside a hole\n  code \n    before the hole, to run -12\n    before the hole, for all three -13\n    behind the hole, to run -12\n    behind the hole, for all three -12\n  data \n    before the hole, to run -13\n    before the hole, for all three -13\n    behind the hole, to run -12\n    behind the hole, for all three -12\nwithout any data\n  new memory for all three -13\n  other rights, for all three -13\n  to read and write -12\nthe next program\n  gets no new code either 1\n  new memory for all three -13\n  data becomes code -13\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a31c87bb7f2bd5a314cb7939734e116afe76e7b0fd0b88e8772affca7757d51e",
+    "by_sha256": "8852382f4a9a0eaf7b72eeddf4d0a2cd17fa1acf45b6db4c1a5874a8c3b690ff",
     "noticed": [
       1,
       3,
@@ -28,7 +28,6 @@
       59,
       61,
       157,
-      257,
       293,
       302
     ],
