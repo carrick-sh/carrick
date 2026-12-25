@@ -9,5 +9,5 @@ carrick_wire::mistakes! {
     /// The kernel takes the counter for twice as fast as it is. All its clocks still agree.
     EveryClockIsSlow => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",
-        "carrick-ladder the_wall_clock_is_the_hosts" says "the host's wall clock says"];
+        "carrick-ladder the_wall_clock_is_the_hosts" says "carrick's clock went on by"];
 }
