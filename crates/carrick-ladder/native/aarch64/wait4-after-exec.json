@@ -1,18 +1,14 @@
 {
   "program": "wait4",
   "arch": "aarch64",
-  "program_sha256": "b5f64e4edd4d0d09fb85df91396174580cee1996e3fbf3d2ade5c9b76643aa6c",
+  "program_sha256": "f7cdae4e379e0c626a59c471caf6cafe3679f33672121fc23bba2dbdebc3573c",
   "args": [
     "after-exec"
   ],
   "brings": {
-    "wait4": "b5f64e4edd4d0d09fb85df91396174580cee1996e3fbf3d2ade5c9b76643aa6c"
+    "wait4": "f7cdae4e379e0c626a59c471caf6cafe3679f33672121fc23bba2dbdebc3573c"
   },
   "kernel": "7.0.0-1020-azure",
-  "taken": {
-    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
-    "runs": 20
-  },
   "status": {
     "kind": "exited",
     "code": 0
@@ -24,7 +20,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b67937f7169bcfb0a0730599444501c6137b889eb9b2e0d98d74e199db75d16b",
+    "by_sha256": "861c7d6ca8efc79d1597acc8d5c6988820085e721e7fbb84128ce623c93eee93",
     "noticed": [
       57,
       59,

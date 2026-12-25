@@ -1,0 +1,40 @@
+{
+  "program": "fork_signals",
+  "arch": "aarch64",
+  "program_sha256": "a401bffac4aecef1cef6b0d61953613ebaf970e4036d851d9ed3f7c5f77aa298",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 859,
+  "stdout_sha256": "d1b8d1580a0f1caeed24df07310967b6c68a30dfc7f96a01507c6796f5ea935e",
+  "stdout": "a child has what its parent has set\n  the same handler, flags and mask 1\n  it ignores the same 1\n  it sends itself both, and has heard 1\n      10\nit has set others, and its parent has its own still\n  the first one 1\n  the second one 1\n  its parent has heard 0\nits parent sets others, and the child has the old ones\n  the first one 1\n  the second one 1\nsignals wait: one for the process, and one for its thread\n  before 2\n      10\n      12\n  for the child 0\n    it has heard 0\n  for its parent, afterwards 3\n      10\n      12\n      17\n    it has heard 2\n      12\n      10\na handler forks\n  the child goes on, and blocks 1\n      12\n  its parent goes on, and blocks 1\n      12\nthree children end while SIGCHLD is blocked\n  signals 1\n  somebody waits, and one has ended with 1\n  somebody waits, and one has ended with 2\n  somebody waits, and one has ended with 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c2aebe2a716a9d6a5baaaee40fc8b804a491cae41090db0d862ad456e839b016",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      129,
+      130,
+      134,
+      135,
+      136,
+      172,
+      178,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

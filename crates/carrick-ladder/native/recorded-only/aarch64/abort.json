@@ -1,0 +1,38 @@
+{
+  "program": "abort",
+  "arch": "aarch64",
+  "program_sha256": "8cc4607decf60a87cca6bebdb96c6bb26d0af44fecdcf24a8ee445db8dfee1ba",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 641,
+  "stdout_sha256": "668693112b5e9f2927914eb1409cd957569cc489598b28dc7961d18b8fd250e9",
+  "stdout": "SIGABRT, and how a child ends that aborts\n  by default 6\n  it's blocked 6\n  every signal is blocked 6\n  it's ignored 6\n  it's ignored and blocked 6\n  a handler comes back 6\n    its handler has run 1\n  a handler, and it's blocked 6\n    its handler has run 1\n  a handler with SA_RESETHAND 6\n    its handler has run 1\n  a handler ends the process with 5 1280\nwhat its parent hears\n  waitid 0\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 6\n  signals 1\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 6\n  wait4 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff0ac2963e0b019835764c9086f95db6702a8134e8ccaf603a3f996b874dee4a",
+    "noticed": [
+      64,
+      95,
+      131,
+      134,
+      135,
+      167,
+      172,
+      174,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

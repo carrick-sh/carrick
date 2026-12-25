@@ -1,7 +1,7 @@
 {
   "program": "rt_sigaction",
   "arch": "aarch64",
-  "program_sha256": "05b086bf140a29ee9e1e8a21bb379a8b79500acaa3b4c1c521078425497fdb4b",
+  "program_sha256": "98dca92b1a5d6c99b975af3340e8e28f21387a6d37eb46412c567cbf712906e3",
   "args": [
     "traps"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "25bd8bb2246cf5266320cefcd50c77ffc8e9bb1205fd6ab26c04de71612ed7d7",
+    "by_sha256": "3cf7a7c764b46a876b8b18575e61dee99654eb6760cdcf2f413677af052c4144",
     "noticed": [
       56,
       62,

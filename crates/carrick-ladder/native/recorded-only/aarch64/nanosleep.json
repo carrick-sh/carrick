@@ -1,0 +1,29 @@
+{
+  "program": "nanosleep",
+  "arch": "aarch64",
+  "program_sha256": "78bf43f63f2be102bb1c089fce2c0ee672a791267df9b229e8878ad868f6bb90",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 836,
+  "stdout_sha256": "dc79cf0213f6f52ebeacd935a0cdd54afdd2f1a8871e6edc241b8d7abc5ab917",
+  "stdout": "2 milliseconds 0\n  so much has passed 1\n  it says what is left 0\n  nobody wants to know what is left 0\n  what is left goes nowhere 0\nno time at all 0\ntimes that there aren't\n  -1 second -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  the smallest number of seconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  -1 nanosecond -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  10^9 nanoseconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  the largest number of nanoseconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  -1 second, and 10^9 nanoseconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\nwrong addresses for the time\n  where nothing is -14\n  no address -14\n  in the kernel's memory -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d3719c9fa8b029cdc3bea629f193bf5f2fc57e5c5a6e89c7429e59e5f1346952",
+    "noticed": [
+      64,
+      101,
+      113
+    ],
+    "unnoticed": []
+  }
+}
