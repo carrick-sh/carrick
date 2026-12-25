@@ -1110,7 +1110,7 @@ impl Room {
 - **`CLONE_PARENT_SETTID`:** the same number in the parent's memory, once the copy is made and before the child can run. So a child in the same memory, as threads will be in slice 4, finds it at its first look. Real Linux had it there 5,000 times of 5,000, and clone(2) only promises it before the call is back. glibc's `fork` doesn't ask for it, but its yardstick does. A bad place is no error here either.
 - Every other flag stays unwritten, but for `vfork`'s, which come next.
 
-*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; `a_child_is_killed_before_it_knows_its_number`. What is left in memory that both have is a case of its own, `forks_like_glibc-shared`, and waits for 3.4. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceEndsTheChild`, `ABadPlaceRefusesTheFork`, `TheParentHearsNoNumber`. The row of `clone` in `docs/linux.md` changes.
+*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; `a_child_is_killed_before_it_knows_its_number`; `a_parent_has_the_number_before_there_is_a_child`. What is left in memory that both have is a case of its own, `forks_like_glibc-shared`, and waits for 3.4. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceEndsTheChild`, `ABadPlaceRefusesTheFork`, `TheParentHearsNoNumber`, `TheParentHearsTooLate`. The row of `clone` in `docs/linux.md` changes.
 
 **`vfork` comes second,** as a pull request of its own, on top of the first. Without it no shell of Debian's runs `cat file`: dash asks for `vfork` for each simple command in the foreground *(traced)*. It was slice 4's.
 
