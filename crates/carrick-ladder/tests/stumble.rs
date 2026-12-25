@@ -31,7 +31,8 @@
 //! `carrick-guest-linux`.
 //!
 //! **Which programs.** All of the slice's that carrick can run. Those that it can't are in [`NOT_YET`], and
-//! `whoever_runs_stumbles_too` fails as soon as one of them does.
+//! `whoever_runs_stumbles_too` fails as soon as one of them does. Of slice 3 there are a few, each in the image that its record comes
+//! from: [`FROM_AN_IMAGE`] and [`SOMEBODY_ELSES`].
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -40,7 +41,9 @@
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    native::{NativeRecord, RunDigest, compare_run, record_of},
+    early::{RUN_ALREADY, SLICES},
+    native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of, record_of},
+    packed::ForCarrick,
     programs::{Case, LINUX, ProgramKind, TargetArch, slice_2},
     run::{launch, launch_case, status},
 };
@@ -101,7 +104,13 @@ const NOT_HERE: [(&str, &str); 3] = [
 const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take. The second one is there for `execve`: whatever that wants
 /// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
-const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
+///
+/// Of slice 3's, one opens a file and reads it, and the other is a whole start of a program with somebody else's loader.
+const EVERYWHERE: [&str; 4] = [AGAIN, "becomes", "first_file", "debian-true"];
+/// Two of slice 3's programs. `paths` makes every mistake that a path can have.
+const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
+/// Programs of Debian and Alpine. The last one is a shell that starts three others, and they write to each other.
+const SOMEBODY_ELSES: [&str; 3] = ["debian-true", "alpine-true", "alpine-demonstration"];
 /// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`]. `getrandom`
 /// fills 32 MiB, and that was a quarter of the time of all programs.
 const AT_NIGHT: &[&str] = &["getrandom"];
@@ -148,6 +157,29 @@ impl Program {
             launch: launch_case(case),
             linux: record_of(case, host()).expect("its record"),
         }
+    }
+    /// Cases of slice 3, each in the image that its record comes from.
+    fn in_their_images(names: &[&str]) -> Vec<Program> {
+        let mut all = Vec::new();
+        for early in SLICES.iter().filter(|early| early.slice == 3) {
+            let its = early
+                .cases(host())
+                .filter(|case| names.contains(&case.name));
+            let its: Vec<_> = its.collect();
+            if its.is_empty() {
+                continue;
+            }
+            let image = ForCarrick::new(early, host()).expect("its image");
+            let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
+            all.extend(its.into_iter().map(|case| Program {
+                name: case.name,
+                has_a_library: false,
+                launch: image.launch(case),
+                linux: early_record_of(case, host(), &now).expect("its record"),
+            }))
+        }
+        assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
+        all
     }
     /// All of the slice's that may be on one of these lists or not.
     fn all(may: impl Fn(&str) -> bool) -> Vec<Program> {
@@ -544,7 +576,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 57] = [
+const AFTER: [(&str, &[End]); 61] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -615,6 +647,24 @@ const AFTER: [(&str, &[End]); 57] = [
     // It goes on without a number for a file. Behind its `execve` is an instruction that no CPU has: signal 4 on x86-64, and 5 on
     // arm64.
     ("fresh", &[exits(0), exits(1), faults(4), faults(5)]),
+    // It says what each call has answered, and goes on.
+    ("paths", &[exits(0), exits(1)]),
+    // Programs from the images of Debian and Alpine. `strace` has refused one call after another of these too, in their own images on
+    // real Linux. A loader looks for a library elsewhere, or gives up with 127. The shell says 2 if it can't fork or has no pipe, 126 if
+    // it can't start `head`, 137 if `head` got no page and was ended, and otherwise what `head` said.
+    ("debian-true", &[exits(0), exits(127)]),
+    ("alpine-true", &[exits(0), exits(127)]),
+    (
+        "alpine-demonstration",
+        &[
+            exits(0),
+            exits(1),
+            exits(2),
+            exits(126),
+            exits(127),
+            exits(137),
+        ],
+    ),
     // A code for each thing that can go wrong: no number for a file, and no new program.
     ("often", &[exits(3), exits(4)]),
 ];
@@ -918,7 +968,8 @@ impl Together {
     /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
     /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
     /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
-    /// most. And if all names are out of date, it's every one (#4759).
+    /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
+    /// it's every one (#4759).
     const ONE_IN: u32 = 4;
     fn has_tried(&self, came: Came) -> Result<(), String> {
         let missed = u32::from(came == Came::Missed);
@@ -1076,17 +1127,24 @@ fn stumbles(
     }
     trial.wrong
 }
-/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
+/// All that slice 2 has and carrick can run.
 fn everywhere(what: Stumble) {
-    carrick_bare::alone(LIMIT * times(), move || {
-        let seed = seed();
-        println!("CARRICK_SEED={seed}");
+    each_stumbles(what, || {
         let is_night = times() > 1;
         let mut programs = Program::all(|name| {
             !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name))
         });
         // This one knows best what is wrong.
         programs.sort_by_key(|program| program.name != AGAIN);
+        programs
+    })
+}
+/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
+fn each_stumbles(what: Stumble, programs: impl FnOnce() -> Vec<Program> + Send + 'static) {
+    carrick_bare::alone(LIMIT * times(), move || {
+        let seed = seed();
+        println!("CARRICK_SEED={seed}");
+        let programs = programs();
         let each = programs.iter();
         let all: Vec<_> = each
             .flat_map(|program| [(program, 1), (program, 2)])
@@ -1148,6 +1206,40 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// A path wants a place, and so does each link, an open file, its number, and every part of a program that comes from a file.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_program_from_an_image_stumbles() {
+    for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+        each_stumbles(what, || Program::in_their_images(&FROM_AN_IMAGE))
+    }
+}
+/// It needs a build with planted mistakes too.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_program_of_an_official_image_stumbles() {
+    for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+        each_stumbles(what, || Program::in_their_images(&SOMEBODY_ELSES))
+    }
+}
+/// The shell of Debian can't start anything yet, for want of glibc's `fork` (3.11). As soon as it can, its demonstration runs, and
+/// then it has to stumble like Alpine's.
+#[test]
+fn whichever_demonstration_runs_stumbles_too() {
+    let of = |all: &[&'static str]| -> Vec<_> {
+        let all = all.iter().copied();
+        all.filter(|name| name.ends_with("-demonstration"))
+            .collect()
+    };
+    assert_eq!(
+        of(&SOMEBODY_ELSES),
+        of(RUN_ALREADY),
+        "`SOMEBODY_ELSES`, and what runs already"
+    )
 }
 /// There is no memory for a page of a child, and before the child can end for that, a signal has ended it. Its parent can't tell.
 /// In `carries` that happens by chance too (#4908).

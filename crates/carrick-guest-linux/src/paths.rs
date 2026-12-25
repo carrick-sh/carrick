@@ -172,6 +172,11 @@ pub(crate) fn find<S: Sys>(
 }
 pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: WalkEnd) -> Early {
     match why {
+        WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory)
+            if wrong!(NoMemoryIsNoFile) =>
+        {
+            Errno::ENOENT.into()
+        }
         WalkEnd::Refused(why) => why.into(),
         WalkEnd::File(why) => early(cx, me, why, Errno::ENOTDIR),
         WalkEnd::Killed => Early::Dying,
