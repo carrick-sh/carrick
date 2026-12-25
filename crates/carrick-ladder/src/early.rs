@@ -480,6 +480,11 @@ const SLICE_5: Early = Early {
         },
         Case::plain("epoll"),
         Case {
+            name: "epoll-nanoseconds",
+            args: &["nanoseconds"],
+            ..Case::plain("epoll")
+        },
+        Case {
             name: "epoll-old",
             args: &["old"],
             ..Case::plain("epoll")
