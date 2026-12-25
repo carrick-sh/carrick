@@ -137,6 +137,7 @@ mod libcs {
             EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL, EMFILE EMFILE, ENOTTY ENOTTY, EPIPE EPIPE,
             ENXIO ENXIO, ENOTDIR ENOTDIR, EISDIR EISDIR, ESPIPE ESPIPE, EROFS EROFS, ERANGE ERANGE,
             ELOOP ELOOP, ENAMETOOLONG ENAMETOOLONG, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
+            EOPNOTSUPP EOPNOTSUPP,
         } {
             let answer = Answer::from(ours).register();
             assert_eq!(answer, (-i64::from(theirs)) as u64, "{name}");

@@ -4,11 +4,14 @@
 use carrick_ladder::{
     early::{self, Early, Image, Later, SLICES, TRIED, Until},
     native::{
-        Linux, RecordError, Taken, compare_run, early_record_of, early_record_path, record_of,
-        refuses_sha256,
+        Linux, RecordError, Taken, compare_run, early_record_of, early_record_path, is_asked,
+        record_of,
     },
-    programs::{Case, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, slice_2},
-    refused::{NOT_ASKED_YET, lost_the_last, needs_no_notice, needs_nothing, not_asked_yet},
+    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, recorded, slice_2},
+    refused::{
+        UNHEARD, is_unheard, lost_the_last, needs_no_notice, needs_nothing, say_who_is_unheard,
+        unheard,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -220,30 +223,45 @@ fn the_early_programs_are_built_from_their_source() {
 #[test]
 fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
-    // The CPUs where nobody has refused a case of slice 2 its calls.
-    let mut lacking = BTreeMap::new();
+    // The slice of each early case, and whether a record of it has a list of its calls.
+    let mut heard = BTreeMap::new();
     for arch in TargetArch::ALL {
-        for case in slice_2(arch) {
-            let cpus: &mut Vec<_> = lacking.entry(case.name).or_default();
-            if record_of(case, arch).expect("its record").refused.is_none() {
-                cpus.push(arch.name())
+        let taken: BTreeMap<_, _> = all_cases(arch)
+            .into_iter()
+            .map(|(case, now)| (case.name, now))
+            .collect();
+        for early in SLICES {
+            for case in early.cases(arch) {
+                let record = early_record_of(case, arch, &taken[case.name]).expect("its record");
+                let one: &mut (u8, bool) = heard.entry(case.name).or_insert((early.slice, false));
+                one.1 |= record.refused.is_some()
             }
         }
-        let refuses = refuses_sha256(arch).expect("it is committed");
-        let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
+        // Slice 1's too. In a child nobody is refused anything.
+        let must: Vec<_> = recorded(arch)
+            .filter(|case| case.form == Form::First)
+            .collect();
+        let must = must.iter().map(|case| (case, record_of(case, arch)));
         let early = all_cases(arch).into_iter();
         let early = early.map(|(case, now)| (case, early_record_of(case, arch, &now)));
         for (case, record) in must.chain(early) {
             let (name, on) = (case.name, arch.name());
             let record = record.expect("its record");
+            if record.refused.is_some() && !is_asked(&record, arch).expect("`refuses` is committed")
+            {
+                wrong.push(format!(
+                    "{name} on {on}: its refused calls are another program's"
+                ));
+                continue;
+            }
             let Some(refused) = record.refused else {
-                if lacking.contains_key(name) {
+                // `unheard` below has something against a name there that isn't an early one.
+                if is_unheard(name) {
                     continue;
                 }
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
                 continue;
             };
-            assert_eq!(refused.by_sha256, refuses, "{name}: `refuses` is another");
             let nothing = refused.noticed.is_empty();
             if nothing != needs_nothing(name, arch) {
                 wrong.push(format!("{name} on {on} notices {:?}", refused.noticed))
@@ -254,16 +272,17 @@ fn a_program_without_its_calls_says_so() {
                     "{name} on {on} prints, and nobody heard it: {calls:?}"
                 ))
             }
-            for call in refused.unnoticed {
+            for call in [refused.unnoticed, refused.sometimes].concat() {
                 if !needs_no_notice(case, call, arch).expect("its source") {
                     wrong.push(format!(
-                        "{name} prints its record without call {call} of {on}"
+                        "{name} may print its record without call {call} of {on}"
                     ))
                 }
             }
         }
     }
-    wrong.extend(not_asked_yet(NOT_ASKED_YET, &lacking));
+    wrong.extend(unheard(UNHEARD, &heard));
+    eprintln!("{}", say_who_is_unheard());
     assert!(wrong.is_empty(), "{wrong:#?}");
     // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
     let fork = [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)];
@@ -278,8 +297,7 @@ fn a_program_without_its_calls_says_so() {
     }
 }
 
-/// `refuses` listens in a process of its own, and that one goes when the program ends. It once let each call go first, and
-/// wrote its number afterwards. So a program that ended at once sometimes took its last call with it.
+/// Who listens for `refuses` once let each call go first, and wrote its number afterwards. So a program that ended at once sometimes took its last call with it.
 #[test]
 fn a_lost_call_is_seen() {
     // `threadbarrier` prints once, at its very end. These are its calls on each CPU, without the last.
@@ -335,12 +353,18 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             .collect();
         let have_to = have_to_pass_now(SLICES, TRIED, arch, &ours, |case| {
             let record = early_record_of(case, arch, &taken[case.name]).expect("its record");
-            let refused = record.refused.expect("nobody has refused it anything");
-            match case.is_ours {
-                true => [refused.noticed, refused.unnoticed].concat(),
+            // Of a case that nobody hears no one knows the calls. The others of its slice decide then.
+            let refused = record.refused;
+            assert!(
+                refused.is_some() || is_unheard(case.name),
+                "nobody has refused {} anything",
+                case.name
+            );
+            refused.map_or(Vec::new(), |refused| match case.is_ours {
+                true => refused.calls(),
                 // It makes others too, and gets along without them.
                 false => refused.noticed,
-            }
+            })
         });
         assert!(
             have_to.is_empty(),
@@ -536,7 +560,13 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {
-                let old = early_record_of(case, arch, &now).ok();
+                let asked = |record: &NativeRecord| {
+                    if is_unheard(case.name) {
+                        return record.refused.is_none();
+                    }
+                    is_asked(record, arch).expect("`refuses` is committed")
+                };
+                let old = early_record_of(case, arch, &now).ok().filter(asked);
                 if let Some(record) = old.filter(|_| !again) {
                     let run = linux.run(case, Duration::from_secs(120));
                     let same = run
@@ -558,7 +588,11 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
                         taken: Some(now.clone()),
                         ..record_from_run(case, arch, kernel.clone(), &run)?
                     };
-                    let refused = Some(linux.refuse_each(case, arch, &record)?);
+                    let refused = if is_unheard(case.name) {
+                        None
+                    } else {
+                        Some(linux.refuse_each(case, arch, &record)?)
+                    };
                     Ok(NativeRecord { refused, ..record })
                 });
                 match record {
@@ -572,6 +606,7 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
             });
         }
         let compared = compared.into_inner();
+        native::say_now(&say_who_is_unheard());
         eprintln!(
             "real Linux {kernel} said what the record says in {compared} of {cases} early cases"
         );

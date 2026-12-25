@@ -107,10 +107,16 @@ fn fork() -> u64 {
     must(call(CLONE, [SIGCHLD]))
 }
 const ANY: u64 = u64::MAX;
-/// Which child that is, or an error. And how it ended: wait(2) has the bits.
+/// wait(2): there is no such child.
+const ECHILD: i64 = -10;
+/// Which child that is, or that there is none. And how it ended: wait(2) has the bits. Any other error ends this program, or it
+/// would go on to fork, and nobody would ever wait for all those children.
 fn wait(whom: u64) -> (i64, u32) {
     let mut status = 0u32;
     let child = call(WAIT4, [whom, &raw mut status as u64]);
+    if child != ECHILD {
+        must(child);
+    }
     (child, status)
 }
 

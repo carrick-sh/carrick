@@ -203,6 +203,9 @@ fn linux_said_it_of_each_file() {
                     said == bytes_of(&Statx::from(want))
                 };
                 assert!(same, "{way}({path}) isn't {want:?}: {said:?}");
+                // `Statx` says that itself, so the kernel and this test could be wrong together.
+                let promises = len == STAT || said.starts_with(bytes_of(&BASIC));
+                assert!(promises, "{way}({path}) has filled: {:?}", &said[..4]);
                 let through = if way.contains("itself") || !path.starts_with("/link") {
                     path
                 } else if ["stat", "newfstatat", "statx", "fstat"].contains(&way) {

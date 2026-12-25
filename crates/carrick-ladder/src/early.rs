@@ -83,6 +83,8 @@ pub const RUN_ALREADY: &[&str] = &[
     "forkserial-dirty",
     "mapfixed",
     "mapfixedfork",
+    "mapflags",
+    "mapflags-file",
     "mmap",
     "mmap-limits",
     "mmap-descriptors",
@@ -223,6 +225,7 @@ const SLICE_3: Early = Early {
         three("hugepage"),
         three("mapfixed"),
         three("mapfixedfork"),
+        linux("mapflags"),
         three("mmaptrimprotect"),
         linux("mmap"),
         three("mmapv8align"),
@@ -283,6 +286,12 @@ const SLICE_3: Early = Early {
         Case::plain("hugepage"),
         Case::plain("mapfixed"),
         Case::plain("mapfixedfork"),
+        Case::plain("mapflags"),
+        Case {
+            name: "mapflags-file",
+            args: &["file"],
+            ..Case::plain("mapflags")
+        },
         Case::plain("mmaptrimprotect"),
         Case::plain("mmap"),
         Case {

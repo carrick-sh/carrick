@@ -14,9 +14,9 @@ use crate::{
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
-    Access, Advice, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
-    Dup3Flags, Errno, Fd, FdRange, Feature, FileCommand, Limit, Offset, OpenFlag, OpenFlags,
-    Patience, PollEvent, PollEvents, PollFd, ReadyCount, SignalSet, TimeSpec, Umask,
+    Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
+    Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
+    OpenFlags, Patience, PollEvent, PollEvents, PollFd, ReadyCount, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::{NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -470,7 +470,7 @@ arguments! {
         #[expect(dead_code, reason = "any place will do")]
         from: Offset,
         len: Offset,
-        advice: Advice | EINVAL,
+        advice: FileAdvice | EINVAL,
     }
 }
 /// posix_fadvise(2). All of an image is in memory, so there is nothing to do for any advice. Linux's order: the descriptor (EBADF),
@@ -489,7 +489,7 @@ pub(crate) fn fadvise64<S: Sys>(
     if !wrong!(AnyLengthWillDo) {
         args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
     }
-    let _: Advice = args.advice.read()?;
+    let _: FileAdvice = args.advice.read()?;
     Ok(())
 }
 arguments! {

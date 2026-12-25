@@ -486,17 +486,14 @@ impl<S: Sys> Wanted<S> {
     }
     /// The object, and what anybody may do with it in a mapping of this kind.
     ///
-    /// Linux's order *(asked on 6.12)*: `MAP_DROPPABLE`, or no kind (EINVAL), somebody who wants to write to a file that isn't
-    /// open for that (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
-    fn source<C: Cpu>(
+    /// Linux's order *(asked on 6.12)*, once the kind is right: somebody who wants to write to a file that isn't open for that
+    /// (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
+    fn source(
         self,
-        (flags, kind): (MapFlags<C>, MapKind),
+        kind: MapKind,
         rights: Option<Rights>,
         first: PageNr,
     ) -> Result<Source<S>, Denied> {
-        if flags.is_special_for_a_file() {
-            return Err(Early::Unwritten.into());
-        }
         let access = self.file.access();
         let writes = rights.is_some_and(|rights| rights.write);
         let most = match kind {
@@ -509,16 +506,13 @@ impl<S: Sys> Wanted<S> {
                 write: access.writes(),
                 execute: true,
             },
+            // `MapFlags::kind` has refused it.
             MapKind::Droppable => return Err(Errno::EINVAL.into()),
         };
         if !access.reads() && !wrong!(AWriterMapsAFile) {
             return Err(Errno::EACCES.into());
         }
         let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
-        if kind == MapKind::Shared && most.write {
-            // No file of an image is open for writing. Slice 6 has others.
-            return Err(Early::Unwritten.into());
-        }
         Ok(Source {
             object,
             first,
@@ -527,17 +521,35 @@ impl<S: Sys> Wanted<S> {
     }
 }
 /// What a new mapping shows of its file, if it has one.
+///
+/// Only a program's own memory can grow downwards, and neither a file nor large pages can. Nor is there memory that is locked and may be
+/// dropped. Both are EINVAL, and come after what a file has against it *(records of `mapflags` and `mapflags-file`)*.
 fn source_of<S: Sys, C: Cpu>(
     file: Option<Wanted<S>>,
     (flags, kind): (MapFlags<C>, MapKind),
     rights: Option<Rights>,
     first: PageNr,
 ) -> Result<Option<Source<S>>, Denied> {
-    match file {
-        Some(file) => file.source((flags, kind), rights, first).map(Some),
-        None if flags.is_special() || kind == MapKind::Droppable => Err(Early::Unwritten.into()),
-        None => Ok(None),
+    let source = file.map(|file| file.source(kind, rights, first));
+    let source = source.transpose()?;
+    let is_large = flags.page_size() != PageSize::Ordinary;
+    let is_plain = source.is_none() && !is_large;
+    let may_grow = is_plain && kind == MapKind::Private || wrong!(AnyMemoryGrows);
+    let may_go = kind == MapKind::Droppable;
+    if flags.grows_down() && !may_grow || flags.is_locked() && may_go && !wrong!(WhatIsLockedMayGo)
+    {
+        return Err(Errno::EINVAL.into());
     }
+    // No file of an image is open for writing. Slice 6 has others.
+    let writes_to_a_file = source
+        .as_ref()
+        .is_some_and(|source| kind == MapKind::Shared && source.most.write);
+    // There are no large pages, low or not.
+    let has_to_be_low = flags.has_to_be_low() && !is_large;
+    if flags.grows_down() || may_go || has_to_be_low || writes_to_a_file {
+        return Err(Early::Unwritten.into());
+    }
+    Ok(source)
 }
 /// EOVERFLOW if a file can't be so long, or large pages, which are a file to Linux *(asked on 6.12)*.
 fn reaches<S: Sys>(
@@ -581,6 +593,35 @@ fn shared<S: Sys>(
         most: ALL,
     })
 }
+/// The pool of large pages is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping all the
+/// same, and each touch is a SIGBUS. It never asks for memory, so nobody looks whether there is enough for shared ones.
+fn no_large_pages<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    (offset, its_pages): (MapOffset, Pages),
+    (kind, promise): (MapKind, Promise),
+) -> Early {
+    if kind == MapKind::Shared
+        && wrong!(LargePagesArePromised)
+        && let Err(why) = shared(all, at, me, range, promise)
+    {
+        return why;
+    }
+    let is_theirs = offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
+    if is_theirs && promise == Promise::Waived {
+        return Early::Unwritten;
+    }
+    let gone = !wrong!(LargePagesTakeNothingAway);
+    if gone && let Err(why) = all.unmap(at, me, range) {
+        return refused(why);
+    }
+    match is_theirs {
+        true => Errno::ENOMEM.into(),
+        false => Errno::EINVAL.into(),
+    }
+}
 /// Why it can't be mapped.
 enum Denied {
     Early(Early),
@@ -598,8 +639,9 @@ impl<E: Into<Early>> From<E> for Denied {
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
 /// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
 /// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file or large
-/// pages that can't be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]),
-/// whether the process may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it
+/// pages that can't be so long (EOVERFLOW), neither private nor shared (EINVAL), a flag that `MAP_SHARED_VALIDATE` doesn't know
+/// (EOPNOTSUPP), what a file has against it ([`Wanted::source`]), something that can't grow downwards (EINVAL), whether the process
+/// may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it
 /// makes room between these two, and looks only then whether the offset of a large page is one of theirs (EINVAL). So what was at
 /// a fixed place is gone, although the call fails, unless a limit has stopped it *(record of `mmap-limits`)*. Shared memory takes
 /// any offset, and no notice of it.
@@ -648,15 +690,17 @@ where
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
-        reaches(file.as_ref(), its_pages, offset, pages)?;
-        let kind = flags.kind().ok_or(Errno::EINVAL)?;
-        let is_private = kind == MapKind::Private;
+        let is_too_early = match its_pages {
+            Pages(1) => wrong!(TheLimitsComeBeforeTheFile),
+            _ => wrong!(TheLimitsComeBeforeTheOffset),
+        };
         let nothing_is_promised = Promise::NotYet.into();
-        if wrong!(TheLimitsComeBeforeTheFile)
-            && !may_map(all, at, who, most, range, rights, nothing_is_promised)
-        {
+        if is_too_early && !may_map(all, at, who, most, range, rights, nothing_is_promised) {
             return Err(Errno::ENOMEM.into());
         }
+        reaches(file.as_ref(), its_pages, offset, pages)?;
+        let kind = flags.kind()?;
+        let is_private = kind == MapKind::Private;
         let source = source_of(file, (flags, kind), rights, PageNr(offset.0.0 as u64))?;
         let promise = if flags.is_unreserved() {
             Promise::Waived
@@ -675,29 +719,15 @@ where
             }
             return Err(Errno::ENOMEM.into());
         }
+        if its_pages != Pages(1) {
+            let why = no_large_pages(all, at, who, range, (offset, its_pages), (kind, promise));
+            return Err(why.into());
+        }
         let what = match source {
             source if is_private => Mapped::Private(source),
             Some(source) => Mapped::Shared(source),
             None => Mapped::Shared(shared(all, at, who, range, promise)?),
         };
-        if its_pages != Pages(1) {
-            // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
-            // all the same, and each touch is a SIGBUS.
-            let is_theirs =
-                offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
-            if is_theirs && flags.is_unreserved() {
-                return Err(Early::Unwritten.into());
-            }
-            if !wrong!(LargePagesTakeNothingAway) {
-                all.unmap(at, who, range).map_err(refused)?
-            }
-            return Err(if is_theirs {
-                Errno::ENOMEM
-            } else {
-                Errno::EINVAL
-            }
-            .into());
-        }
         put(all, at, who, range, (rights, what), kept)?;
         Ok(range.start)
     });
