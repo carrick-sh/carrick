@@ -725,8 +725,7 @@ impl Linux {
             .arg(format!("/{}", first[0]))
             .args(&first[1..])
             .args(case.env)
-            .arg(format!("/{}", case.program))
-            .args(case.args);
+            .args(case.started());
         // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
         // nothing to stop.
         docker(&mut create)?;
@@ -784,7 +783,8 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
 /// itself with 125 or more.
 ///
-/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended.
+/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended, and so does the program that starts
+/// the one of [`Form::Execed`](programs::Form::Execed).
 pub fn status(said: RecordStatus) -> Result<RecordStatus, String> {
     match said {
         RecordStatus::Exited(0..125) => Ok(said),

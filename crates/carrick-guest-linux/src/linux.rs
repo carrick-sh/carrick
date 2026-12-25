@@ -1,6 +1,7 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     Brought, LinuxRegs,
+    about::About,
     descriptors::{Closing, OpenFile},
     door, exec,
     family::{Families, Member},
@@ -10,7 +11,7 @@ use crate::{
     pipe::{self, Pipes},
     process,
     regs::Heard,
-    signal, start,
+    signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
@@ -57,6 +58,10 @@ impl<S: Sys> Linux<S> {
     }
 }
 impl<S: Sys> LinuxThread<S> {
+    /// What others can ask about its process.
+    pub(crate) fn about(&self) -> &About<S> {
+        &self.process.family.member.about
+    }
     /// Its process's, and its own among them.
     pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
         &self.process.family.member.signals
@@ -79,7 +84,6 @@ impl<S: Sys> LinuxThread<S> {
             files,
             pipe,
             memory,
-            start,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
             Features::default()
@@ -105,9 +109,8 @@ impl<S: Sys> LinuxThread<S> {
             files,
             pipe: pipe.clone(),
             memory: memory.clone(),
-            start: start.copy(at),
         };
-        let (signal, start) = (self.signal.copy(at), self.start.for_a_child(at));
+        let signal = self.signal.copy(at);
         let thread = |process| LinuxThread {
             process,
             family: self.family.clone(),
@@ -115,7 +118,6 @@ impl<S: Sys> LinuxThread<S> {
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
             signal,
-            start,
         };
         let process = Ref::new(at, &linux.processes, process)?;
         Ok(linux.roles(at, process, thread)?)
@@ -130,7 +132,6 @@ impl<S: Sys> LinuxThread<S> {
             pipe: _,
             memory: _,
             signal: its_signals,
-            start: its_start,
         } = self;
         let LinuxProcess {
             linux: _,
@@ -141,12 +142,13 @@ impl<S: Sys> LinuxThread<S> {
             files: _,
             pipe: _,
             memory: _,
-            start,
         } = &**process;
+        member.begins_again(at);
+        // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
+        // in 40,000 tries (6.12, x86-64).
         member.signals.begin_again(at);
-        start.begin_again(at);
         its_signals.begin_again(at);
-        its_start.begin_again(at)
+        member.about.begin_again(at)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
@@ -177,7 +179,6 @@ where
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
-            start: Default::default(),
         };
         let thread = |process| LinuxThread {
             process,
@@ -186,7 +187,6 @@ where
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
-            start: Default::default(),
         };
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
@@ -238,7 +238,6 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
     pub(crate) signal: signal::OfThread<S>,
-    pub(crate) start: start::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -302,7 +301,6 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
@@ -317,8 +315,20 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         );
         let member = &self.family.member;
         let somebody_hears = member.parent(&mut last.at()).is_some();
+        // Before its files are closed, or somebody could hear of that and still find the list.
+        if !wrong!(TheDeadKeepTheirList) {
+            member.about.has_no_list(&mut last.at())
+        }
+        // It may have had very many children, and they go a few at a time.
+        let leaves = |last: &mut LastOut<'_, S>| {
+            while !member.leaves(&mut last.at(), how) {
+                if !wrong!(AParentsEndNeverPauses) {
+                    last.pauses()
+                }
+            }
+        };
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut last.at(), how)
+            leaves(last)
         }
         // It may have half a million, and meanwhile an alarm rings, or somebody waits for a file that is closed already.
         let files = &self.files.open;
@@ -328,14 +338,13 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
                 last.pauses()
             }
         }
-        let mut at = last.at();
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
-            drain_here::<S>(&mut at)
+            drain_here::<S>(&mut last.at())
         }
         if !wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how)
+            leaves(last)
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]

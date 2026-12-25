@@ -53,6 +53,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         promises: impl FnMut(&Part) -> bool,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
+        #[cfg(carrick_planted)]
+        if wrong!(AForkTakesFiveMore) {
+            self.turns_for_nothing(5)
+        }
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
         let gives_way = |at: &mut At<'_, ChangeL>| {

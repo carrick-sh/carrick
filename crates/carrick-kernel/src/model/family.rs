@@ -238,7 +238,7 @@ impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
         let how = Status::try_from(end).expect("it ends as a Linux process does");
         let member = self.member.clone();
-        let leaves = move |at: &mut At<'_, Drain>| member.leaves(at, how);
+        let leaves = move |at: &mut At<'_, Drain>| while !member.leaves(at, how) {};
         let now = PUT_OFF.with_borrow_mut(|all| match all {
             Some(all) => {
                 all.push(Leaves {
