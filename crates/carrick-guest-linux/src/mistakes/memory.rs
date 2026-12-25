@@ -44,6 +44,8 @@ carrick_wire::mistakes! {
     NoDataIsNone => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The first stack counts as data, as every other private page does that can be written.
     AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// Memory that others see counts as data too.
+    SharedMemoryIsData => ["carrick-guest-linux only_private_memory_is_data" says "whether this is data"];
     /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A program begins with a long string, and its stack counts as if that were a short one.

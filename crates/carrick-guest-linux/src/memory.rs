@@ -28,6 +28,8 @@ pub(crate) struct Kept {
     pub promise: Promise,
     /// The first stack. mprotect(2) takes `PROT_GROWSDOWN` for nothing else.
     pub grows_down: bool,
+    /// `MAP_SHARED`. No mapping is that before 3.4 of slice 3: until then `mmap` leaves it unwritten.
+    pub is_shared: bool,
 }
 /// Whether there has to be memory for all of a mapping at once: `overcommit_memory` 0 in proc_sys_vm(5). Linux looks at each
 /// mapping by itself, so together they may want more than there is, and then a program can find none at a touch.
@@ -42,28 +44,32 @@ pub(crate) enum Promise {
 }
 impl Kept {
     const GROWS_DOWN: u8 = 4;
+    const IS_SHARED: u8 = 8;
     pub(crate) const fn mark(self) -> Mark {
         let promise = match self.promise {
             Promise::NotYet => 0,
             Promise::Given => 1,
             Promise::Waived => 2,
         };
-        Mark(if self.grows_down {
-            promise | Kept::GROWS_DOWN
-        } else {
-            promise
-        })
+        let grows = if self.grows_down { Kept::GROWS_DOWN } else { 0 };
+        let shared = if self.is_shared { Kept::IS_SHARED } else { 0 };
+        Mark(promise | grows | shared)
     }
     fn of(part: &Part) -> Kept {
-        let Mark(bits) = part.mark;
-        let promise = match bits & !Kept::GROWS_DOWN {
+        part.mark.into()
+    }
+}
+impl From<Mark> for Kept {
+    fn from(Mark(bits): Mark) -> Kept {
+        let promise = match bits & !(Kept::GROWS_DOWN | Kept::IS_SHARED) {
             1 => Promise::Given,
             2 => Promise::Waived,
             _ => Promise::NotYet,
         };
         Kept {
             promise,
-            grows_down: bits != bits & !Kept::GROWS_DOWN,
+            grows_down: bits & Kept::GROWS_DOWN != 0,
+            is_shared: bits & Kept::IS_SHARED != 0,
         }
     }
 }
@@ -72,6 +78,7 @@ impl From<Promise> for Kept {
         Kept {
             promise,
             grows_down: false,
+            is_shared: false,
         }
     }
 }
@@ -163,7 +170,9 @@ fn is_within(has: Pages, more: Pages, most: Limit) -> bool {
 }
 /// Whether these count as data: private pages that can be written, but not a stack.
 fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
-    rights.is_some_and(|rights| rights.write) && (!kept.grows_down || wrong!(AStackIsData))
+    rights.is_some_and(|rights| rights.write)
+        && (!kept.grows_down || wrong!(AStackIsData))
+        && (!kept.is_shared || wrong!(SharedMemoryIsData))
 }
 /// What a process has, as its limits count it.
 struct Has {
@@ -250,6 +259,7 @@ fn may_map<S: Sys>(
     most: Most,
     range: VaRange,
     rights: Option<Rights>,
+    kept: Kept,
 ) -> bool {
     if most.is_anything() {
         return true;
@@ -259,7 +269,7 @@ fn may_map<S: Sys>(
     if !wrong!(WhatGivesWayStillCounts) {
         more.0 = more.0.saturating_sub(has.there.0)
     }
-    let is_data = is_data(rights, Kept::from(Promise::NotYet));
+    let is_data = is_data(rights, kept);
     is_within(has.addresses, more, most.addresses)
         && (!is_data || is_within(has.data, more, most.data))
 }
@@ -369,7 +379,7 @@ fn fit_heap<S: Sys>(
         if free.end() > UserVa::END || all.first_in(at, me, free).is_some() {
             return Err(MapError::Refused);
         }
-        if !may_map(all, at, me, most, range, Some(HEAP)) {
+        if !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into()) {
             return Err(MapError::NoMemory);
         }
         let promise = Promise::NotYet.opens::<S>(range.pages);
@@ -380,7 +390,9 @@ fn fit_heap<S: Sys>(
         };
         all.map(at, me, range, new)
     } else if new < old {
-        if wrong!(ASmallerHeapIsNewData) && !may_map(all, at, me, most, range, Some(HEAP)) {
+        if wrong!(ASmallerHeapIsNewData)
+            && !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())
+        {
             return Err(MapError::NoMemory);
         }
         if all.first_in(at, me, range).is_none() && !wrong!(TheHeapGivesBackNothing) {
@@ -474,7 +486,8 @@ where
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
-        match flags.kind().ok_or(Errno::EINVAL)? {
+        let kind = flags.kind().ok_or(Errno::EINVAL)?;
+        match kind {
             MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
             MapKind::Private | MapKind::Shared | MapKind::Droppable => {
                 return Err(Early::Unwritten);
@@ -498,7 +511,11 @@ where
             }
             .into());
         }
-        if !may_map(all, at, who, most, range, rights) {
+        let kept = |promise: Promise| Kept {
+            is_shared: kind == MapKind::Shared,
+            ..promise.into()
+        };
+        if !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
             return Err(Errno::ENOMEM.into());
         }
         let mut promise = if flags.is_unreserved() {
@@ -512,7 +529,7 @@ where
         }
         let new = NewMapping {
             rights,
-            mark: Kept::from(promise).mark(),
+            mark: kept(promise).mark(),
             what: Mapped::Private(None),
         };
         all.map(at, who, range, new).map_err(refused)?;
@@ -699,4 +716,38 @@ fn and_all_below<S: Sys>(
     let its = |part: &Part| part.range.end() > first.range.start.get();
     let whole = must(all.find(at, me, its), "it was there just now");
     Ok(VaRange::up_to(whole.range.start, range.end()))
+}
+
+#[cfg(test)]
+mod what_is_data {
+    use super::{Kept, Promise, is_data};
+    use carrick_arch::Rights;
+
+    /// `RLIMIT_DATA` counts what a program may write to and nobody else sees: getrlimit(2). A mark tells which that is, whatever else is
+    /// kept with the mapping.
+    #[test]
+    fn only_private_memory_is_data() {
+        let may = |write| {
+            Some(Rights {
+                write,
+                execute: false,
+            })
+        };
+        for promise in [Promise::NotYet, Promise::Given, Promise::Waived] {
+            for (grows_down, is_shared) in [(false, false), (true, false), (false, true)] {
+                let kept = Kept {
+                    promise,
+                    grows_down,
+                    is_shared,
+                };
+                assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
+                let counts = !grows_down && !is_shared;
+                assert_eq!(is_data(may(true), kept), counts, "whether this is data");
+                assert!(
+                    !is_data(may(false), kept) && !is_data(None, kept),
+                    "nobody can write there"
+                )
+            }
+        }
+    }
 }

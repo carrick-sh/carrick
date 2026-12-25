@@ -226,6 +226,7 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     let kept = Kept {
         promise,
         grows_down: true,
+        is_shared: false,
     };
     map(space, by, range, kept)?;
     if !wrong!(NoGuardBelow) {
