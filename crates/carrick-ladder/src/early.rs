@@ -142,6 +142,7 @@ const SLICE_3: Early = Early {
         three("selfhostnameresolve"),
         linux("sigaltstack"),
         linux("sysinfo"),
+        linux("wait4"),
     ],
     cases: &[
         Case::plain("accessx"),
@@ -232,6 +233,13 @@ const SLICE_3: Early = Early {
             ..Case::plain("sigaltstack")
         },
         Case::plain("sysinfo"),
+        // Its calls are all here. It waits until an `execve` says that a child's last signal is SIGCHLD again, and then slice 2 has it.
+        Case {
+            name: "wait4-after-exec",
+            args: &["after-exec"],
+            brings: &["wait4"],
+            ..Case::plain("wait4")
+        },
     ],
     not_ready: &[],
     later: &[
