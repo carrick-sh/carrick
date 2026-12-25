@@ -28,6 +28,9 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
 
 pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Runs once, on the last thread out.
+    ///
+    /// The process's streams go here. The object may stay for a while, and as long as it has an input, that looks as if a program outside
+    /// of the job read from it. So the job would be over without a word of the host about its last `Recv`.
     fn ending(&self, cx: &mut LastOut<'_, S>, end: End);
     /// A polite request, from the embedder or from a process of another kind.
     fn ask(&self, at: &mut At<'_, Top>, what: Ask);

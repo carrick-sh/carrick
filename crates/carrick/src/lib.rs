@@ -32,6 +32,7 @@
 mod api;
 mod backend;
 mod images;
+mod input;
 mod jobs;
 mod link;
 #[cfg(carrick_planted)]
@@ -39,6 +40,7 @@ pub mod mistakes;
 mod question;
 mod reactor;
 mod stdio;
+mod tap;
 mod threads;
 
 pub use api::*;

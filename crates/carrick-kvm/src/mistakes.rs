@@ -32,4 +32,13 @@ carrick_wire::mistakes! {
     /// Whoever reads a wreck finds no interrupt for the CPU that nobody woke.
     WaitingInterruptsAreHidden => ["carrick-kvm a_dead_cpu_shows_its_interrupts"
         says "it never shows"] only_on "x86_64";
+    /// KVM doesn't know what it's asked for. So there is no CPU, and whoever wanted one hears why.
+    KvmRefusesTheBeginning => ["carrick-kvm a_counter_begins_with_its_machine"
+        says "KVM can't say when a CPU's counter begins"] only_on "x86_64";
+    /// KVM refuses to say when a CPU's counter begins, and the CPU is made all the same, with the host's.
+    ARefusedBeginningIsFine => ["carrick-kvm a_host_that_refuses_the_beginning_gets_no_cpu"
+        says "a CPU whose counter begins anywhere"] only_on "x86_64";
+    /// The counters of all other CPUs begin with the host's. A program goes on at another CPU, and time jumps.
+    OnlyTheFirstCpuBegins => ["carrick-kvm two_cpus_never_see_time_go_back"
+        says "time went back"] only_on "x86_64";
 }

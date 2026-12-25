@@ -530,14 +530,24 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        // So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
+        // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
         | Call::Wait4
         | Call::Waitid
         | Call::Pipe
-        | Call::Pipe2 => {
+        | Call::Pipe2
+        | Call::ArchPrctl
+        | Call::GetRobustList
+        | Call::Getrandom
+        | Call::Uname
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::Gettimeofday
+        | Call::Time
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -568,6 +578,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
         Call::SchedYield => false,
+        // Nobody becomes somebody else.
+        Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
@@ -576,16 +593,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The mask and the actions are its own, and it never asks for them.
         Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // It makes no files, has one thread, and leaves no core. Nor does it open anything, and only the fourth argument of `prlimit64`
+        // is a place to write to. It passes three.
+        Call::Umask | Call::Prctl | Call::SetRobustList | Call::Prlimit64 => false,
         // Nobody has written these.
-        Call::Umask
-        | Call::ArchPrctl
-        | Call::Prctl
-        | Call::SetRobustList
-        | Call::GetRobustList
-        | Call::Rseq
-        | Call::Prlimit64
-        | Call::Getrandom
-        | Call::Uname
+        Call::Rseq
         | Call::Stat
         | Call::Lstat
         | Call::Newfstatat
@@ -598,16 +610,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Ioctl
         | Call::Mremap
         | Call::Madvise
-        | Call::Getuid
-        | Call::Geteuid
-        | Call::Getgid
-        | Call::Getegid
-        | Call::Setuid
-        | Call::Setgid
-        | Call::ClockGettime
-        | Call::ClockGetres
-        | Call::SchedGetaffinity
-        | Call::Sysinfo
         | Call::Unknown(_) => false,
     }
 }

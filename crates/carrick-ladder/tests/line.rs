@@ -5,6 +5,11 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
+/// A registry of our own, as the tests of `carrick-oci` have it.
+#[path = "../../carrick-oci/tests/registry/mod.rs"]
+#[expect(dead_code, reason = "the tests of `carrick-oci` use the rest of it")]
+mod registry;
+
 use carrick::{Counts, Error, Kept, LaunchSpec, Machine, Running, StartError, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
@@ -15,12 +20,14 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
+use carrick_oci::{Digest, Limits, Platform, Reference, Step, Store, TreeLimits};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
+use registry::{Folder, Made, Registry, SETTINGS, blob, manifest};
 use std::{
     fs::File,
     io::{self, PipeReader, Read},
     num::NonZeroU64,
-    ops::Range,
+    ops::{ControlFlow, Range},
     os::fd::AsRawFd,
     sync::{
         Arc, LazyLock,
@@ -198,6 +205,80 @@ fn a_program_reads_its_image() {
             says(reads(&images[1]), second, 0);
             says(program("toy_image"), b"", 1);
         }
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// A layer with one file in its root folder.
+fn layer(name: &str, bytes: &[u8]) -> Vec<u8> {
+    fn put(head: &mut [u8; 512], at: usize, text: &str) {
+        head[at..at + text.len()].copy_from_slice(text.as_bytes());
+    }
+    let mut head = [0; 512];
+    let size = format!("{:011o}", bytes.len());
+    let fields = [
+        (0, name),
+        (100, "0000644"),
+        (108, "0000000"),
+        (116, "0000000"),
+    ];
+    let more = [
+        (124, &*size),
+        (136, "00000000000"),
+        (148, "        "),
+        (156, "0"),
+    ];
+    for (at, text) in fields.into_iter().chain(more).chain([(257, "ustar\x0000")]) {
+        put(&mut head, at, text);
+    }
+    let sum: u32 = head.iter().map(|&byte| u32::from(byte)).sum();
+    put(&mut head, 148, &format!("{sum:06o}\0 "));
+    let mut all = [&head[..], bytes].concat();
+    all.resize(all.len().next_multiple_of(512) + 1024, 0);
+    all
+}
+/// An image goes all the way: out of a registry, into a store, into one file, and into a machine. Then it loses its name,
+/// and a clean-up deletes the file. Nobody has read it until then, and a program still can.
+#[test]
+fn a_clean_up_leaves_a_machine_its_image() {
+    alone(|| {
+        let text = b"from a registry\n";
+        let layer = layer("greeting", text);
+        let settings = serde_json::json!({
+            "architecture": "arm64", "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": [Digest::of(&layer).to_string()]},
+        });
+        let settings = settings.to_string().into_bytes();
+        let tar = blob("application/vnd.oci.image.layer.v1.tar", &layer);
+        let (registry, folder) = (Registry::new(), Folder::new());
+        let made = Made {
+            manifest: manifest(&blob(SETTINGS, &settings), &[tar]),
+            blobs: vec![settings, layer],
+        };
+        registry.add("a", "1", &made);
+
+        let mut on = |_: Step<'_>| ControlFlow::Continue(());
+        let mut store = Store::open(folder.path()).expect("a store");
+        let name: Reference = registry.name("a:1").parse().expect("a name");
+        let image = store.pull(&name, Platform::Arm64, &Limits::default(), &mut on);
+        let image = image.expect("an image");
+        let packed = image.packed(&TreeLimits::default(), &mut on);
+        let packed = packed.expect("a packed file");
+        drop(image);
+        let file = Arc::new(packed.file().try_clone().expect("a descriptor"));
+        let machine = machine();
+        let hello = LaunchSpec {
+            image: Some(file.clone()),
+            ..program("toy_hello")
+        };
+        let output = machine.run(hello).expect("a launch").wait_with_output();
+        is(&output.expect("it ends").stdout.bytes, b"hello from toy\n");
+
+        store.remove(&registry.name("a:1")).expect("it had a name");
+        store.clean_up(&mut on).expect("nobody has it open");
+        assert_eq!(folder.files("packed"), [""; 0]);
+        let output = machine.run(reads(&file)).expect("a launch");
+        let output = output.wait_with_output().expect("it ends");
+        is(&output.stdout.bytes, text);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }

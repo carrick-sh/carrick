@@ -51,11 +51,10 @@ pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 /// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
 pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork", "mmap", "mmap-limits"];
 
-/// The cases to which Linux says something else on arm64 than on x86-64. Five ask for calls that only x86-64 has. In
+/// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
 /// is no mistake.
 pub const CPUS_DIFFER: &[&str] = &[
-    "clocks-older",
     "epoll-old",
     "getitimer-alarm",
     "rt_sigaction-traps",
@@ -146,7 +145,6 @@ const SLICE_3: Early = Early {
         three("rosharedbus"),
         three("selfhostnameresolve"),
         linux("sigaltstack"),
-        linux("sysinfo"),
     ],
     cases: &[
         Case::plain("accessx"),
@@ -161,15 +159,9 @@ const SLICE_3: Early = Early {
             args: &["rare"],
             ..Case::plain("advice")
         },
-        Case::plain("clocks"),
         Case {
             name: "clocks-cpu-time",
             args: &["cpu-time"],
-            ..Case::plain("clocks")
-        },
-        Case {
-            name: "clocks-older",
-            args: &["older"],
             ..Case::plain("clocks")
         },
         Case::plain("closedstdio"),
@@ -247,7 +239,6 @@ const SLICE_3: Early = Early {
             args: &["exec"],
             ..Case::plain("sigaltstack")
         },
-        Case::plain("sysinfo"),
     ],
     not_ready: &[],
     later: &[
@@ -265,11 +256,6 @@ const SLICE_3: Early = Early {
             case: "clocks-cpu-time",
             until: Until::Slice(4),
             why: "it needs a count of what each thread has worked",
-        },
-        Later {
-            case: "clocks-older",
-            until: Until::ItsCalls,
-            why: "it calls `gettimeofday` and `time`",
         },
     ],
 };

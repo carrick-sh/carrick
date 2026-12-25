@@ -5,7 +5,7 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    Kernel, Launch, OutWant, Process, Stream,
+    FlowWant, Kernel, Launch, OutWant, Process, Stream, Way,
     job::{Job, Stdio, report},
 };
 use carrick_arch::PAGE;
@@ -161,10 +161,15 @@ fn launch<S: Sys>(
     }
     if wrong!(WaitsForTheOpens) {
         for stream in stdio.iter().flatten() {
-            wait(at, me, &stream.channel().out, OutWant::Taken(0));
+            wait(
+                at,
+                me,
+                &stream.channel().gate,
+                FlowWant::Out(OutWant::Taken(0)),
+            );
         }
     }
-    Job::follow(&job, at, &stdio, started)
+    Job::follow(&job, at, stdio, started)
 }
 /// What it has opened, it leaves in `stdio`.
 fn try_to_launch<S: Sys>(
@@ -199,7 +204,8 @@ fn open<S: Sys>(
     offers: [Offer; 3],
     stdio: &mut Stdio<S>,
 ) -> Result<(), NoMemory> {
-    for (n, offer) in offers.into_iter().enumerate() {
+    let ways = [Way::In, Way::Out, Way::Out];
+    for (n, (offer, way)) in offers.into_iter().zip(ways).enumerate() {
         if offer == Offer::NONE {
             continue;
         }
@@ -208,7 +214,7 @@ fn open<S: Sys>(
         let same = same.filter(|_| !wrong!(SameOfferOpensTwice));
         let stream = match same {
             Some(stream) => stream,
-            None => Stream::open(at, kernel, offer)?,
+            None => Stream::open(at, kernel, offer, way)?,
         };
         if let Some(place) = stdio.get_mut(n) {
             *place = Some(stream)

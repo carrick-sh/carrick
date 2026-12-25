@@ -1,0 +1,31 @@
+{
+  "program": "users",
+  "arch": "aarch64",
+  "program_sha256": "019e3cf8779b94011f417ee223fb702deb5e85a65549f45a45de03cc6a24016c",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 772,
+  "stdout_sha256": "55707f3558306f15d9a72d6aa481e62e4c47870d785bde5c92a64c4762a29b02",
+  "stdout": "a program of root\n  its user 0\n  whose rights it has 0\n  its group 0\n  the group whose rights it has 0\n  the same with anything in the registers 1\nsetuid\n  root again 0\n  with anything in the other registers 0\n  only the low half counts 0\n  the largest number of 32 bits -22\n  the largest number -22\n  the largest number of 32 bits, and 1 above it -22\nsetgid\n  root again 0\n  with anything in the other registers 0\n  only the low half counts 0\n  the largest number of 32 bits -22\n  the largest number -22\n  the largest number of 32 bits, and 1 above it -22\nafter all that\n  its user 0\n  whose rights it has 0\n  its group 0\n  the group whose rights it has 0\na child\n  its user 0\n  whose rights it has 0\n  its group 0\n  the group whose rights it has 0\n  setuid 0\n  setgid 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "795eb3483a2e24dfb14c78bef5fe8e441fc801caddb2da35356070e293de81b1",
+    "noticed": [
+      64,
+      144,
+      146,
+      174,
+      175,
+      176,
+      177,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

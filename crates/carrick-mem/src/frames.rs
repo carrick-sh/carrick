@@ -624,8 +624,10 @@ impl<S: Sys> Frames<S> {
         let gives = || self.gives.load(Relaxed);
         let mut may_wait = !wrong!(NobodyWaitsForMemory);
         let mut before = 0;
+        // Not in the hold: a test may keep this CPU there until another one has done something, and that may want frames.
+        let may_allocate = S::may_allocate();
         let mut found = self.free.with(at, |free, _| {
-            if !S::may_allocate() {
+            if !may_allocate {
                 may_wait = false;
                 return None;
             }

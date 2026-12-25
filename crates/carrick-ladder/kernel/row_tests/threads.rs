@@ -1,10 +1,10 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
-    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, MOST_TURNS, Machine, NOBODY, OURS, ROW,
-    Row, last_event, late, left, record, ring_at, round_done, rounds, shared, spin_until,
-    takes_a_busy_lock, total, trace_of, turn,
+    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, IS_KEPT, MOST_TURNS, Machine,
+    NOBODY, OURS, ROW, Row, last_event, late, left, record, ring_at, round_done, rounds, shared,
+    spin_until, takes_a_busy_lock, total, trace_of, turn,
 };
-use carrick_arch::{Arch, KernelStack};
+use carrick_arch::{Arch, CpuId, KernelStack};
 use carrick_kernel::Launch;
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
@@ -48,32 +48,53 @@ impl Row<'_, '_, '_> {
         self.together([Does::Pass(0, times), Does::Pass(1, times)]);
     }
     /// We never sleep, and the other CPU has nothing but a program that waits for us. So each time that we let it go on, its CPU
-    /// sleeps, and it takes one wake. Nobody wakes anybody for us.
+    /// sleeps, and it takes one wake. While another program keeps that CPU, it takes none. Nobody wakes anybody for us.
     fn a_sleeping_cpu_is_woken_once(&mut self) {
-        // Those before it have gone, and the other CPU sleeps. So what it writes down next is about our program.
+        // Those before it have gone, and the other CPU sleeps.
         self.wait_for_stacks(OURS);
         let there = 1 - Cpu::cpu().id.0;
         let is_asleep = || last_event(there) == Event::Idle as u32;
-        spin_until(is_asleep);
         let written = || trace_of(there).next.load(Acquire);
-        let before = written();
+        // It wakes, finds nothing to do, and sleeps again. That also happens if it was woken for a thread, and another
+        // CPU has taken that one first.
+        let looks_again = || {
+            spin_until(is_asleep);
+            let before = written();
+            Cpu::wake(CpuId(there));
+            spin_until(|| written() != before && is_asleep())
+        };
         // The turn is ours at first. Or the program would take one that nobody has given it, and be gone before the last round.
         self.give_turn_to(1);
-        let other = self.launch(Does::Pass(0, rounds()));
-        // It waits for its turn before we give it one.
-        spin_until(|| written() != before && is_asleep());
-        for _ in 0..rounds() {
+        looks_again();
+        let other = self.launch(Does::Pass(0, rounds() + 1));
+        // It waits for its turn before we give it one. That its CPU sleeps doesn't say so: it may not have come yet.
+        spin_until(|| HAS_ASKED.load(Acquire));
+        for round in 0..rounds() {
+            if round % 2 == 1 {
+                looks_again()
+            }
             spin_until(is_asleep);
-            let before = total(Count::Wake);
-            self.give_turn_to(0);
-            spin_until(|| turn().try_now(self.at, &1).is_some());
-            let wakes = total(Count::Wake) - before;
+            let wakes = self.wakes_for_a_turn(|_| {});
             assert!(
                 wakes == 1,
                 "{wakes} wakes for one thread, and its CPU was asleep"
             )
         }
+        spin_until(is_asleep);
+        let keeper = self.keep_a_cpu();
+        spin_until(|| IS_KEPT.load(Acquire));
+        let wakes = self.wakes_for_a_turn(Self::let_go);
+        assert!(wakes == 0, "{wakes} wakes for one thread, and no CPU slept");
+        self.end_of(&keeper);
         self.end_of(&other);
+    }
+    /// Gives program 0 its turn, and waits until that is ours again. Says how many wakes there were meanwhile.
+    fn wakes_for_a_turn(&mut self, and_then: impl FnOnce(&mut Self)) -> u64 {
+        let before = total(Count::Wake);
+        self.give_turn_to(0);
+        and_then(self);
+        spin_until(|| turn().try_now(self.at, &1).is_some());
+        total(Count::Wake) - before
     }
     fn a_load_that_fails_ends_the_process(&mut self) {
         for _ in 0..rounds() {

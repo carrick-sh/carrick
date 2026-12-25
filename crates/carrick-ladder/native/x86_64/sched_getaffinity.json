@@ -1,0 +1,31 @@
+{
+  "program": "sched_getaffinity",
+  "arch": "x86_64",
+  "program_sha256": "ad7c9949789f3f22e4b456429bc7a87bd9eca658433f4d19b1948db5a10ce17b",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1332,
+  "stdout_sha256": "06abf8ec2757d625dfb04c697ef508758ac87a2ca42869e67081f8c29ccb6037",
+  "stdout": "how much room, and does it say how much of that it has filled?\n  just enough 1\n  much more 1\n    only whole words 1\n  none -22\n  1 byte -22\n  4 bytes -22\n  7 bytes -22\n  8 bytes too few -22\n  1 byte too few -22\n  1 byte more -22\n  4 bytes more -22\n  the largest number -22\n  nothing in the low half -22\n  nothing but 4 bytes there -22\n  2^32 bits -22\n  twice as many -22\n  enough, and more above the low half 1\n  2^32 bits, and enough 1\n  the most 1\n  8 below 0 1\nwhat it writes\n  at least one CPU 1\n  changed behind it 0\n  right before a hole 1\n    changed before it 0\n    the same CPUs 1\n  a byte too far -14\n  at an odd address 1\n    changed beside it 0\n    the same CPUs 1\n  with anything in the other registers 1\nwhose\n  its own, by its number 1\n  0 in the low half, and more above it 1\n  its number, and more above it 1\n  a child asks for its parent's 1\n  the child's 1\n  after it has ended 1\n  after its parent has waited for it -3\n  a number that nobody can have -3\n  -1 -3\n  the least number -3\na place that is none\n  address 0 -14\n  nothing is there -14\n  a hole -14\n  the last address -14\n  the kernel's memory -14\n  one may only read there -14\n  the program's code -14\n  changed where one may only read 0\ntwo mistakes at once\n  the room, and who -22\n  the room, and the place -22\n  who, and the place -3\n  all three -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "392d12298bd4323c03a6d6b1156a111ef8df1f974c5c017b7c04a41af77495b4",
+    "noticed": [
+      0,
+      1,
+      3,
+      39,
+      56,
+      61,
+      204,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

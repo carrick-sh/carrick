@@ -4,7 +4,7 @@ use carrick_ladder::native::{
     NativeRecord, RecordError, RecordStatus, compare_run, first_diff_line,
     parse_and_verify_program, sha256_hex,
 };
-use carrick_ladder::programs::recorded;
+use carrick_ladder::programs::{Input, recorded};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/c_library_clocks.rs"]
@@ -147,8 +147,8 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Linux says the same on both CPUs, but for these four. `O_LARGEFILE` has another number on each, only arm64 looks away
-/// from an address's top byte, and only x86-64 has `dup2` and `poll`. The lowest address that a program may map is 65536 on
+/// Linux says the same on both CPUs, but for these. `O_LARGEFILE` has another number on each, only arm64 looks away
+/// from an address's top byte, and only x86-64 has `dup2`, `poll` and time(2). The lowest address that a program may map is 65536 on
 /// x86-64 and 32768 on arm64: `mmap_min_addr` in proc_sys_vm(5), as Debian and Ubuntu build it.
 #[test]
 fn both_cpus_say_the_same() {
@@ -163,7 +163,8 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, ["maps", "mappings", "null", "descriptors"]);
+    let known = ["maps", "mappings", "null", "descriptors", "clocks-older"];
+    assert_eq!(differ, known);
 }
 
 /// The old carrick's programs that `docs/design/linux-tests.md` gives a slice.
@@ -652,6 +653,7 @@ fn a_record_for_another_program_is_refused() {
         args: Vec::new(),
         env: Vec::new(),
         brings: BTreeMap::new(),
+        input: Input::Nothing,
         kernel: "6.8.0".to_owned(),
         taken: None,
         status: RecordStatus::Exited(7),
@@ -731,7 +733,7 @@ fn a_record_for_another_program_is_refused() {
     ));
 }
 
-/// Every case has the arguments, the environment and the second program that its record was taken with.
+/// Every case has the arguments, the environment, the second program and the input that its record was taken with.
 #[test]
 fn a_record_of_another_case_is_refused() {
     use carrick_ladder::{
@@ -757,6 +759,10 @@ fn a_record_of_another_case_is_refused() {
             },
             Case {
                 brings: &["hello"],
+                ..second
+            },
+            Case {
+                input: Input::Counted(0),
                 ..second
             },
         ] {
@@ -1003,7 +1009,10 @@ fn who_is_heard_says_the_same() {
             "wait4",
             "regroup",
         ];
-        for case in names.map(Case::plain) {
+        // This one has an input, and whoever listens has to bring it.
+        let with_an_input = recorded(arch).find(|case| case.name == "reads_input");
+        let with_an_input = with_an_input.expect("it is recorded");
+        for case in names.map(Case::plain).into_iter().chain([with_an_input]) {
             let name = case.name;
             let plain = linux
                 .run(&case, std::time::Duration::from_secs(60))

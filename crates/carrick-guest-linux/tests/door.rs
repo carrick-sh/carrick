@@ -117,10 +117,10 @@ const SLICE: [&str; 8] = [
     "open openat lseek pread64 chdir getcwd readlink readlinkat",
     // The programs of slice 3 make these, and the table has some in later slices: SLICE3.md, 3.1.
     "stat lstat newfstatat statx access faccessat faccessat2 getdents64 fadvise64 ioctl madvise mremap getuid geteuid \
-     getgid getegid setuid setgid clock_gettime clock_getres sched_getaffinity sysinfo",
+     getgid getegid setuid setgid clock_gettime clock_getres gettimeofday time sched_getaffinity sysinfo",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 11] = [
+const ONLY_X86: [&str; 12] = [
     "access",
     "arch_prctl",
     "dup2",
@@ -132,6 +132,7 @@ const ONLY_X86: [&str; 11] = [
     "poll",
     "readlink",
     "stat",
+    "time",
 ];
 
 /// The names are ours, and the numbers are compared with the `libc` crate's in `carrick-linux-abi`.
@@ -150,7 +151,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (82, 71));
+    assert_eq!((slice.len(), on_arm.len()), (84, 72));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

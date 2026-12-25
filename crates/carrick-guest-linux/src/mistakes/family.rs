@@ -110,6 +110,12 @@ carrick_wire::mistakes! {
     /// A fork has got its child's number, and then there is no memory. Nobody else gets that number again.
     NoMemoryKeepsTheNumber => ["carrick-guest-linux family::tests::no_memory_for_a_child"
         says "a child that never was has a number"];
+    /// A fork has got its child's number, and then there is no memory. The next child gets a later one, and on Linux it gets this one.
+    AFailedForkUsesUpItsNumber => [
+        "carrick-ladder a_promise_is_for_one_mapping"
+            says "how a program that asks for much memory ended",
+        "carrick-guest-linux family::tests::each_number_is_the_next_that_is_free"
+            says "the next one after"];
     /// A process is killed in the middle of a fork, just before its child would be there. Nobody else gets that one's number
     /// again.
     KilledForkKeepsTheNumber => ["carrick-ladder a_kill_beside_a_fork"
@@ -211,6 +217,13 @@ carrick_wire::mistakes! {
     NobodyHearsOfADeadOrphan => [
         "carrick-guest-linux family::tests::leaving_is_one_step" says "whether SIGCHLD has come",
         "carrick-ladder an_orphan_that_had_ended_is_heard" says "how the parent ended"];
+    /// Process 1 has `SA_NOCLDWAIT`, and a parent leaves it children that have ended. No SIGCHLD comes for them, though it comes on Linux.
+    TheRestAreNeverHeard => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "whether SIGCHLD has come",
+        "carrick-ladder programs_from_the_manuals" says "after_echild: not as on Linux"];
+    /// The same, and each of them sends its own SIGCHLD as it goes, also after a wait has said that nobody is left. A program that has
+    /// waited for all of its children, and then waits for a signal, hears one that means nothing.
+    EachOfTheRestIsHeard => ["carrick-guest-linux family::tests::leaving_is_one_step" says "whether SIGCHLD has come after []"];
     /// Process 1 begins to ignore SIGCHLD while a parent is leaving it children that have ended. Those that it had by then stay.
     IgnoredHalfwayStays => ["carrick-guest-linux family::tests::leaving_is_one_step" says "whose number is taken"];
     /// Process 1 gets an orphan and SIGCHLD for it while its first parent is still leaving. There is nobody yet for whom it could wait.
@@ -268,5 +281,5 @@ carrick_wire::mistakes! {
         "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
     /// Process 1 gets an orphan that had ended, and hears the signal that its first parent had asked for, and no SIGCHLD.
-    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
+    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "after_echild: not as on Linux"];
 }

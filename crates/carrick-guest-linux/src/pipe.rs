@@ -641,7 +641,7 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&Pipe<S>, Early> {
         What::Reading(Reading(pipe)) | What::Writing(Writing(pipe)) => Ok(pipe),
         What::Null | What::File(..) | What::Folder(..) | What::Place(_) => Err(Errno::EBADF.into()),
         // To a program it's a pipe, and nobody has asked for its size yet.
-        What::Stream(_) => Err(Early::Unwritten),
+        What::Input(_) | What::Output(_) => Err(Early::Unwritten),
     }
 }
 

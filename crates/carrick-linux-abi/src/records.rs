@@ -6,8 +6,8 @@ use crate::{
     Answer, Cpu, Errno, FdWord, FromAnyArg, FromArg, Pid, Signal, SignalSet, Status,
     call::only_here::OnlyHere,
 };
-use carrick_arch::UserVa;
-use carrick_wire::{Record, Writer, check, low_half, must, record, wrong};
+use carrick_arch::{CpuId, UserVa};
+use carrick_wire::{MAX_CPUS, Record, WallTime, Writer, check, low_half, must, record, wrong};
 use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
@@ -167,6 +167,10 @@ pub enum Prctl {
     Dumpable,
     /// `PR_SET_DUMPABLE`
     SetDumpable,
+    /// `PR_SET_NO_NEW_PRIVS`
+    SetNoNewPrivs,
+    /// `PR_GET_NO_NEW_PRIVS`
+    NoNewPrivs,
     /// Nobody has written it, or Linux doesn't know it either.
     Another,
 }
@@ -176,6 +180,8 @@ impl FromAnyArg for Prctl {
         match low_half(raw) {
             3 => Prctl::Dumpable,
             4 => Prctl::SetDumpable,
+            38 => Prctl::SetNoNewPrivs,
+            39 => Prctl::NoNewPrivs,
             _ => Prctl::Another,
         }
     }
@@ -204,6 +210,75 @@ impl From<Dumpable> for Answer {
             Dumpable::No => 0,
             Dumpable::Yes => 1,
         })
+    }
+}
+/// Whether an `execve` may give a process more rights than it has: PR_SET_NO_NEW_PRIVS(2const).
+///
+/// A program can only say `Never`, with a 1 in all 64 bits. Anything else is EINVAL, 0 too, because there is no way back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoreRights {
+    Allowed,
+    Never,
+}
+impl OnlyHere for MoreRights {}
+impl FromArg for MoreRights {
+    fn from_arg(raw: u64) -> Option<MoreRights> {
+        match raw {
+            0 if wrong!(ThereIsAWayBack) => Some(MoreRights::Allowed),
+            1 => Some(MoreRights::Never),
+            _ => None,
+        }
+    }
+}
+impl From<MoreRights> for Answer {
+    fn from(more: MoreRights) -> Answer {
+        Answer::number(match more {
+            MoreRights::Allowed => 0,
+            MoreRights::Never => 1,
+        })
+    }
+}
+/// An argument that means nothing yet. prctl(2) wants a 0 in some of them, in all 64 bits, and anything else is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zero(());
+impl OnlyHere for Zero {}
+impl FromArg for Zero {
+    fn from_arg(raw: u64) -> Option<Zero> {
+        (raw == 0 || wrong!(NobodyWantsAZero)).then_some(Zero(()))
+    }
+}
+
+record! {
+    /// Some of a machine's CPUs, a bit for each, and the first one's is the lowest: sched_getaffinity(2).
+    pub struct CpuMask(u64);
+}
+const _: () = check(
+    MAX_CPUS <= u64::BITS as usize,
+    "a machine has more CPUs than a mask has bits",
+);
+impl FromIterator<CpuId> for CpuMask {
+    fn from_iter<T: IntoIterator<Item = CpuId>>(cpus: T) -> CpuMask {
+        let bits = cpus.into_iter().map(|cpu| 1u64.wrapping_shl(cpu.0));
+        CpuMask(bits.fold(0, |all, one| all | one))
+    }
+}
+/// How much room a program has for a [`CpuMask`]. It's EINVAL if that isn't in whole words of 8 bytes, or has fewer bits than the
+/// machine has CPUs. None of ours has more CPUs than one word has bits.
+///
+/// Linux looks at the low half, and counts the bits in 32 bits too. So 2^29 bytes are as good as none (Linux 6.12, x86-64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomForCpus(());
+impl OnlyHere for RoomForCpus {}
+impl FromArg for RoomForCpus {
+    fn from_arg(raw: u64) -> Option<RoomForCpus> {
+        let bytes = low_half(raw);
+        let words =
+            u64::from(bytes).is_multiple_of(size_of::<CpuMask>() as u64) || wrong!(HalfAWordWillDo);
+        let mut bits = bytes.wrapping_mul(u8::BITS);
+        if wrong!(NoBitIsTooMany) {
+            bits = bytes
+        }
+        (words && bits != 0).then_some(RoomForCpus(()))
     }
 }
 
@@ -239,8 +314,8 @@ record! {
     ///
     /// Bare: `secs` and `nanos` are as the program wrote them, until somebody asks for the duration.
     pub struct TimeSpec {
-        secs: u64,
-        nanos: u64,
+        pub(crate) secs: u64,
+        pub(crate) nanos: u64,
     }
 }
 flags! {
@@ -313,11 +388,48 @@ impl From<Duration> for TimeSpec {
     }
 }
 
+/// Nanoseconds never count backwards, so one before 1970 is that many whole seconds and a little more.
+impl From<WallTime> for TimeSpec {
+    fn from(at: WallTime) -> TimeSpec {
+        const SECOND: i64 = 1_000_000_000;
+        let (secs, nanos) = if wrong!(TimesBefore1970AreMirrored) {
+            (at.0 / SECOND, (at.0 % SECOND).abs())
+        } else {
+            (at.0.div_euclid(SECOND), at.0.rem_euclid(SECOND))
+        };
+        TimeSpec {
+            secs: secs.cast_unsigned(),
+            nanos: nanos.cast_unsigned(),
+        }
+    }
+}
+
 record! {
     /// Which device: makedev(3).
     pub struct Device(pub u64);
 }
 impl Device {
+    /// The first number says what kind of device it is, and has 12 bits. The second one says which of them, and has 20.
+    /// `None` if one of them has more.
+    ///
+    /// Bare: the two numbers of a device, as an image names them.
+    pub const fn new(major: u32, minor: u32) -> Option<Device> {
+        if major >= 1 << 12 || minor >= 1 << 20 {
+            return None;
+        }
+        let (major, minor) = (major as u64, minor as u64);
+        Some(Device(major << 8 | minor & 0xff | (minor & 0xf_ff00) << 12))
+    }
+    /// Both of its numbers, as `ls` shows them.
+    ///
+    /// Bare: the two numbers of a device, for a list.
+    pub fn numbers(self) -> [u32; 2] {
+        let Device(all) = self;
+        [
+            low_half(all >> 8 & 0xfff),
+            low_half(all & 0xff | all >> 12 & 0xf_ff00),
+        ]
+    }
     /// What a file has that is no device.
     pub const NONE: Device = Device(0);
     /// 1:3 in null(4).
@@ -334,6 +446,35 @@ record! {
     pub struct Gid(pub u32);
     /// Of 512 bytes, whatever the file system's own are.
     pub struct Blocks(pub u64);
+}
+/// Only the low half counts, and -1 there is nobody: setuid(2), setgid(2).
+///
+/// Bare: a register's low half, and this makes the type of it.
+fn somebody(raw: u64) -> Option<u32> {
+    let low = low_half(raw);
+    (low != u32::MAX || wrong!(MinusOneIsSomebody)).then_some(low)
+}
+impl OnlyHere for Uid {}
+impl FromArg for Uid {
+    fn from_arg(raw: u64) -> Option<Uid> {
+        somebody(raw).map(Uid)
+    }
+}
+impl From<Uid> for Answer {
+    fn from(user: Uid) -> Answer {
+        Answer::number(user.0)
+    }
+}
+impl OnlyHere for Gid {}
+impl FromArg for Gid {
+    fn from_arg(raw: u64) -> Option<Gid> {
+        somebody(raw).map(Gid)
+    }
+}
+impl From<Gid> for Answer {
+    fn from(group: Gid) -> Answer {
+        Answer::number(group.0)
+    }
 }
 /// Which rights a new file doesn't get, whatever its [`Mode`] says: umask(2). That takes only these nine bits, and answers
 /// the ones from before.

@@ -1,7 +1,7 @@
 //! Reading a kernel file and putting it into RAM. The files are made here, from typed headers.
 use carrick_elf::*;
 use carrick_machine::{
-    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LoadError, Loaded, Start, Ticks,
+    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LOOKS, LoadError, Loaded, Start, Ticks,
     WallTime, most_ram, wall_at_zero,
 };
 use carrick_wire::{
@@ -9,6 +9,7 @@ use carrick_wire::{
     REACH, RegisterValue, Seed, SlotTable, Stumbling, TraceRing, Writer, bytes_of,
 };
 use std::{
+    cell::Cell,
     num::NonZeroU64,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -217,7 +218,7 @@ fn the_wall_clock_when_the_counter_was_0() {
         (is_1970, 3_000_000_000 * 100, hz(3_000_000_000)),
         (is_1970 - years(1), 1 << 40, hz(1_000_000_000)),
     ] {
-        let then = wall_at_zero(now, Ticks(ticks), hz);
+        let then = wall_at_zero(hz, || Ticks(ticks), || now);
         let runs = i128::from(ticks) * NANOS / i128::from(hz.get());
         let says = i128::from(then.0) + runs;
         let is = match now.duration_since(is_1970) {
@@ -227,8 +228,55 @@ fn the_wall_clock_when_the_counter_was_0() {
         assert_eq!(says, is, "a guest that adds its counter is wrong");
     }
     // A counter that makes no sense is no reason to stop.
-    let long_ago = wall_at_zero(is_1970, Ticks(u64::MAX), hz(1));
+    let long_ago = wall_at_zero(hz(1), || Ticks(u64::MAX), || is_1970);
     assert_eq!(long_ago, WallTime(i64::MIN));
+}
+
+/// The host lets something else run between two reads, so most looks are bad. Whichever is the closest one counts, and there are always
+/// as many, also if none is good.
+#[test]
+fn the_closest_look_counts() {
+    // The counter is as fast as the wall clock here, and it's this late.
+    const LATE: u64 = 1_700_000_000_123_456_789;
+    const FAR: u64 = 1_000_000;
+    let hz = NonZeroU64::new(1_000_000_000).unwrap();
+    // How far the counter goes on during each look. The wall clock is read just after the first of the two, or in the middle of them
+    // if they are close together.
+    let looks_like = |far: [u64; LOOKS]| {
+        let (counted, told) = (Cell::new(0), Cell::new(0));
+        let start = |look: usize| 10 * FAR * (look as u64 + 1);
+        let counter = || {
+            let n = counted.replace(counted.get() + 1);
+            let look = n / 2;
+            Ticks(start(look).wrapping_add(if n % 2 == 0 { 0 } else { far[look] }))
+        };
+        let wall = || {
+            let look = told.replace(told.get() + 1);
+            assert_eq!(counted.get(), 2 * look + 1, "one look between two");
+            let into = if far[look] < FAR { far[look] / 2 } else { 0 };
+            SystemTime::UNIX_EPOCH + Duration::from_nanos(LATE + start(look) + into)
+        };
+        let WallTime(says) = wall_at_zero(hz, counter, wall);
+        assert_eq!(
+            (counted.get(), told.get()),
+            (2 * LOOKS, LOOKS),
+            "it looks as often as ever"
+        );
+        says - LATE as i64
+    };
+    for closest in 0..LOOKS {
+        let mut far = [FAR; LOOKS];
+        far[closest] = 10;
+        assert_eq!(looks_like(far), 0, "another look was closer than {closest}");
+    }
+    // None is close. It's off by half of the shortest, and no more.
+    let mut far = [4 * FAR; LOOKS];
+    far[5] = 2 * FAR;
+    assert_eq!(looks_like(far), -(FAR as i64), "another look was closer");
+    // A counter that has gone back says nothing.
+    let mut far = [FAR.wrapping_neg(); LOOKS];
+    far[2] = 10;
+    assert_eq!(looks_like(far), 0, "another look was closer");
 }
 
 /// A soft CPU has to hear of each byte, and once it is there. Otherwise it could go on with what was there before.

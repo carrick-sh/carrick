@@ -20,6 +20,7 @@
 //! For all that there's a copy of the tables beside RAM, which has what a CPU finds. And a program runs what was
 //! in its frame when somebody last published that as code.
 use super::{here, machine, place};
+use crate::one_each::{OneEach, Place};
 use carrick_arch::*;
 use carrick_machine::GuestRam;
 use carrick_wire::{Racy, check, index, wrong};
@@ -588,6 +589,7 @@ pub(super) fn write_user_bytes(to: UserVa, from: &[u8]) -> usize {
 /// each, and how many bytes came before.
 fn copy(program: UserVa, len: usize, access: Access, piece: impl Fn(&Racy<'_>, usize)) -> usize {
     const WORD: usize = size_of::<u64>();
+    OneEach::here_is(Place::Copies);
     let mut done = 0;
     while done < len {
         let at = program.get() + done as u64;

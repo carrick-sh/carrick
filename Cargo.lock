@@ -216,6 +216,7 @@ dependencies = [
  "carrick-arch",
  "carrick-bare",
  "carrick-cpu-arm64",
+ "carrick-cpu-model",
  "carrick-cpu-x86",
  "carrick-elf",
  "carrick-files",
@@ -290,6 +291,8 @@ dependencies = [
 name = "carrick-oci"
 version = "0.0.0"
 dependencies = [
+ "carrick-linux",
+ "carrick-linux-abi",
  "carrick-wire",
  "graviola",
  "miniz_oxide",
