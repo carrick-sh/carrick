@@ -634,7 +634,9 @@ type Change = fn(&mut Context, u64);
 fn a_child_with(value: u64, change: Change) {
     static CHANGE: AtomicU64 = AtomicU64::new(0);
     static VALUE: AtomicU64 = AtomicU64::new(0);
-    extern "C" fn changes(_: i32, _: &Info, context: &mut Context) {
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn changes(_: i32, info: &Info, context: &mut Context) {
+        FRAME.store(&raw const *info as u64, Ordering::SeqCst);
         // SAFETY: a `Change` has been put there.
         let change = unsafe { core::mem::transmute::<u64, Change>(CHANGE.load(Ordering::SeqCst)) };
         change(context, VALUE.load(Ordering::SeqCst))
@@ -643,7 +645,21 @@ fn a_child_with(value: u64, change: Change) {
         say(b"    signal ", signal.into());
         say(b"      code ", info.code.into());
         let address = info.pid as u32 as u64 | u64::from(info.uid) << 32;
-        say(b"      address ", address as i64);
+        // A stack is somewhere else in each run, and the program's code after each change. So for those two it says how far it is from
+        // something that it knows.
+        let from = |place: u64| address.wrapping_sub(place) as i64;
+        let near = |place: u64| (-4096..4096).contains(&from(place));
+        let [frame, code] = [FRAME.load(Ordering::SeqCst), rights as *const () as u64];
+        if near(frame) {
+            say(
+                b"      address, from the signal's information ",
+                from(frame),
+            )
+        } else if near(code) {
+            say(b"      address, from the function `rights` ", from(code))
+        } else {
+            say(b"      address ", address as i64)
+        }
         exit(5)
     }
     let child = fork();
