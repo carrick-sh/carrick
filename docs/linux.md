@@ -145,21 +145,50 @@ Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, own
 sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
 will show a difference.
 
-| A layer with | Docker 26.1.5 with overlay2 | carrick | Why |
+Docker itself has several ways to unpack a layer, and they don't agree. The table is about
+**containerd's store, which new installations use by default:** since Docker Engine 29.0.0
+(but not with `userns-remap`), and since Docker Desktop 4.34.0. Its answers are from Docker
+28.0.4 with that store switched on.
+
+| A layer with | Docker with containerd's store | carrick | Why |
 |---|---|---|---|
 | **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
 | **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
 | **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
-| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755 | The folder stays as the lower layers have it | The layer says nothing about it |
-| **folders that no layer names** | They were changed when Docker unpacked them | They were changed on 1 January 1970 | The same image always has the same files |
+| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
 | **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
-| **one name twice** | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
 | **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
-| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
 | **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
 | **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
 | **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
 | **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+
+**A file behind a link of a lower layer** is where Docker's ways differ most. Say `lib` is a link
+to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:
+
+| | What becomes of `lib` | Whose it is |
+|---|---|---|
+| **carrick** | A real folder with only `x`. `usr/lib` stays as it is | Its owner and mode are those of `usr/lib` |
+| Docker with containerd's store | The same | The same |
+| Docker with overlay2 that unpacks each layer alone | The same | Root's, with mode 755 |
+| Docker with overlay2 that unpacks over the older layers, as on GitHub's Ubuntu | It stays a link, and `x` is in `usr/lib` | |
+
+The specification says nothing about it. Carrick does what most authors of images see: an image
+that breaks this way breaks on a new Docker too. The owner and the mode are containerd's, so
+that a private folder's own mode isn't lost. Only the folder at the end of the link counts: if
+that one is open to everybody and is in a private one, the new folder is open to everybody.
+If the link led to no folder, the new one is root's, with mode 755.
+
+Docker gave the same answers for our small images, but by containerd's code the owner and the
+mode can differ if the link and its folder are in different layers, if the layer also empties the
+folder that the link is in, or after more than 40 links. The same code says that a link to a
+*private* file gives a folder of root's there too. Nobody has asked Docker about these four.
+
+The same happens if a link of the layer's own leads there. Say the layer brings `m`, a link to
+`lib`, and the file `m/x`. Then `lib` becomes a real folder too, and what was in `usr/lib` can't
+be reached through `lib` or `m` any more. Docker with containerd's store does the same.
 
 What else is refused, with an error that names the layer:
 
