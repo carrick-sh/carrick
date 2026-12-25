@@ -210,6 +210,19 @@ fn groups_and_sessions_as_on_linux() {
         }
     })
 }
+/// A wait for a group sleeps on when the last child in there goes, and it looks again only when somebody ends that it means.
+///
+/// Only on one CPU. There whoever tells the children what to do runs only once process 1 sleeps in its wait. On real Linux it asks
+/// `/proc` whether it does, and carrick has none yet. `what_a_sleeper_hears` in `family.rs` has far more cases.
+///
+/// Not here yet is `regroup-ignored`, where process 1 ignores SIGCHLD: 2.7 brings that. Nor is a wait that only a signal ends after
+/// the last child has gone, which says ECHILD on Linux and not EINTR.
+#[test]
+fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
+    alone(|| {
+        as_on_linux(1, case("regroup"));
+    })
+}
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
 /// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
 /// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.
