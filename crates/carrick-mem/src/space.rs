@@ -1,4 +1,8 @@
 //! Address spaces.
+#![expect(
+    clippy::disallowed_types,
+    reason = "a space's mark is one number of its own, and nothing else hangs on it"
+)]
 use crate::{
     About, Counted, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     list::{List, PageSlot, SLOTS, Turn},

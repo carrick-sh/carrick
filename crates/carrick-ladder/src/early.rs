@@ -11,7 +11,9 @@
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
 use crate::images::Official;
-use crate::programs::{Archive, Case, Input, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
+use crate::programs::{
+    Archive, Case, Input, MANUALS, Spec, TargetArch, in_archive, linux, slice_2,
+};
 use carrick_wire::wrong;
 
 /// What programs find beside themselves.

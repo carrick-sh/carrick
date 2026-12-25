@@ -44,6 +44,14 @@ pub struct Forked<S: Sys> {
     pub thread: Ref<Thread<S>>,
 }
 
+/// What a child has for its memory.
+enum Memory<Goes> {
+    /// A copy of each mapping that goes with it.
+    Copy(Goes),
+    /// Its parent's own.
+    Lent,
+}
+
 impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
@@ -59,7 +67,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(AForkTakesFiveMore) {
             self.turns_for_nothing(5)
         }
-        self.child_with(child, goes, change, false)
+        self.child_with(child, Memory::Copy(goes), change)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space.
@@ -71,21 +79,23 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, |_| false, change, true)
+        self.child_with(child, Memory::<fn(&Part) -> bool>::Lent, change)
     }
     fn child_with(
         &mut self,
         child: Roles<S>,
-        goes: impl Fn(&Part) -> bool,
+        memory: Memory<impl Fn(&Part) -> bool>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
-        borrows: bool,
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
-        let space = if borrows && !wrong!(ALentSpaceIsACopy) {
-            self.space.share()
-        } else {
-            self.space.duplicate(&mut self.at, &self.me, goes)?
+        let borrows = matches!(memory, Memory::Lent);
+        let space = match memory {
+            Memory::Copy(goes) => self.space.duplicate(&mut self.at, &self.me, goes)?,
+            Memory::Lent if wrong!(ALentSpaceIsACopy) => {
+                self.space.duplicate(&mut self.at, &self.me, |_| true)?
+            }
+            Memory::Lent => self.space.share(),
         };
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
