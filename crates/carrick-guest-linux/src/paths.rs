@@ -184,7 +184,6 @@ fn begin<S: Sys>(
     to: RelativeTo,
     path: &Path<S>,
 ) -> Result<Place<S>, Errno> {
-    // Without an image nothing is there.
     let place = me.process.paths.now(&mut cx.at);
     if path.is_absolute() && !wrong!(TheDescriptorIsAlwaysAsked) {
         return Ok(place);

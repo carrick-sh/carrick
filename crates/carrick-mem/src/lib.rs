@@ -8,6 +8,7 @@ mod frames;
 mod free_list;
 mod heap;
 mod image;
+mod list;
 mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -28,7 +29,7 @@ pub use stacks::*;
 pub use tables::*;
 pub use transfer::*;
 
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Pages};
 use carrick_sync::Platform;
 use carrick_wire::{Count, Doing, Noted};
 
@@ -44,6 +45,11 @@ pub trait Sys: Platform {
     /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {
         true
+    }
+    /// How many pages of an image one fault may bring: the one that somebody reads, and those around it. A power of two, and no
+    /// more than a page table has. 1 brings no other, until programs have been measured with more (SLICE3.md, section 4, item 1).
+    fn pages_at_once() -> Pages {
+        Pages(1)
     }
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).

@@ -7,9 +7,9 @@ use crate::{
     },
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
-use carrick_bare::Meeting;
+use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{NoFork, Ref, TouchError};
+use carrick_mem::{MapError, NoFork, Ref, TouchError};
 use carrick_wire::Count;
 use core::{
     array,
@@ -54,12 +54,19 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_fork_in_the_middle_of_a_touch" => a_fork_in_the_middle_of_a_touch(cx),
         "a_touch_waits_for_a_fork" => a_touch_waits_for_a_fork(cx),
         "a_touch_comes_between_two_pieces" => a_touch_comes_between_two_pieces(cx),
+        "a_fork_finds_each_open_page" => a_fork_finds_each_open_page(cx),
+        "what_goes_in_one_stays_in_the_other" => alone(cx, what_goes_in_one_stays_in_the_other),
+        "two_that_leave_one_list_at_once" => two_that_leave_one_list_at_once(cx),
+        "two_neighbours_change_one_list_at_once" => two_neighbours_change_one_list_at_once(cx),
+        "a_child_reads_before_it_has_flushed" => a_child_reads_before_it_has_flushed(cx),
+        "three_generations_in_any_order" => alone(cx, three_generations_in_any_order),
+        "a_family_does_anything" => a_family_does_anything(cx),
         _ => return false,
     }
     true
 }
 /// Only the first CPU does `test`, once in each round. So whatever is counted meanwhile is of its doing.
-fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
+pub fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
             test(cx)
@@ -122,14 +129,15 @@ fn see<const N: usize>(cx: &mut Cx, space: &Space, pages: [usize; N]) -> [u8; N]
     pages.map(|page| read(cx, space, place(page)).expect("it may be read").0)
 }
 
-/// In that order: faults, flushes, copied pages.
-type Cost = [u64; 3];
-fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
+/// In that order: faults, flushes, copied pages, copied lists.
+pub type Cost = [u64; 4];
+pub fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
     let before = OneEach::counts();
     let faults = step(cx);
     let after = OneEach::counts();
     let more = |what: Count| after[what as usize] - before[what as usize];
-    [faults, more(Count::Flush), more(Count::PageCopied)]
+    let copies = [Count::PageCopied, Count::ListCopied].map(more);
+    [faults, more(Count::Flush), copies[0], copies[1]]
 }
 
 /// Every page has the same bytes in both, and every mapping the same rights. What wasn't mapped isn't.
@@ -247,38 +255,51 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         map(cx, space, Some(place(0)), MANY, WRITE).expect("room")
     });
     for page in 0..MANY {
-        assert_eq!(on(cx, &parent, Write, page), [1, 0, 0], "a new page");
-        assert_eq!(on(cx, &parent, Write, page), [0, 0, 0], "it was there");
+        assert_eq!(on(cx, &parent, Write, page), [1, 0, 0, 0], "a new page");
+        assert_eq!(on(cx, &parent, Write, page), [0, 0, 0, 0], "it was there");
     }
     let (child, first) = fork(cx);
-    assert_eq!(first, [0, 1, 0], "a fork");
+    assert_eq!(first, [0, 1, 0, 0], "a fork");
     // Nobody can write any more, so nobody can remember that they could.
     let (other, second) = fork(cx);
-    assert_eq!(second, [0, 0, 0], "a second fork");
+    assert_eq!(second, [0, 0, 0, 0], "a second fork");
     drop(other);
     cx.drain();
+    // Every entry stays as it is.
+    let same = Active::with(cx, &parent, |cx, space| {
+        cost(cx, |cx| {
+            protect(cx, space, range(place(0), MANY), Some(WRITE)).expect("it's mapped");
+            0
+        })
+    });
+    assert_eq!(same, [0, 0, 0, 0], "a right that it has");
 
-    assert_eq!(on(cx, &parent, Read, 0), [0, 0, 0], "the parent reads");
-    assert_eq!(on(cx, &parent, Write, 0), [1, 1, 1], "the parent writes");
-    assert_eq!(on(cx, &parent, Write, 0), [0, 0, 0], "and once more");
+    assert_eq!(on(cx, &parent, Read, 0), [0, 0, 0, 0], "the parent reads");
+    // The first one that writes in these 2 MiB needs a list of its own for them, and then the child has the old one alone.
+    assert_eq!(on(cx, &parent, Write, 0), [1, 1, 1, 1], "the parent writes");
+    assert_eq!(on(cx, &parent, Write, 0), [0, 0, 0, 0], "and once more");
     let last = "the last one writes, and has no entry";
-    assert_eq!(on(cx, &child, Write, 0), [1, 0, 0], "{last}");
+    assert_eq!(on(cx, &child, Write, 0), [1, 0, 0, 0], "{last}");
 
     let first = "the child's first touch";
-    assert_eq!(on(cx, &child, Write, 1), [1, 0, 1], "{first} is a write");
+    assert_eq!(on(cx, &child, Write, 1), [1, 0, 1, 0], "{first} is a write");
     let last = "the last one writes, and has an entry only to read";
-    assert_eq!(on(cx, &parent, Write, 1), [1, 1, 0], "{last}");
-    assert_eq!(on(cx, &child, Read, 2), [1, 0, 0], "{first} is a read");
-    assert_eq!(on(cx, &child, Write, 2), [1, 1, 1], "then it writes");
+    assert_eq!(on(cx, &parent, Write, 1), [1, 1, 0, 0], "{last}");
+    assert_eq!(on(cx, &child, Read, 2), [1, 0, 0, 0], "{first} is a read");
+    assert_eq!(on(cx, &child, Write, 2), [1, 1, 1, 0], "then it writes");
 
     // Whoever is alone again keeps every page, and nobody copies.
     drop(child);
     cx.drain();
     for page in 3..MANY {
-        assert_eq!(on(cx, &parent, Write, page), [1, 1, 0], "{last}");
+        assert_eq!(on(cx, &parent, Write, page), [1, 1, 0, 0], "{last}");
     }
     let (_child, again) = fork(cx);
-    assert_eq!(again, [0, 1, 0], "a fork of pages that were written again");
+    assert_eq!(
+        again,
+        [0, 1, 0, 0],
+        "a fork of pages that were written again"
+    );
 }
 /// All CPUs run threads of the same program, and remember that they may only read. Its child has gone. Then all write
 /// at once. Each gets there, nobody copies, and it's flushed once.
@@ -429,10 +450,10 @@ fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     };
     let before = frames(cx);
     let child = fork(cx, &parent);
-    // Its first page table, and a block for its pages.
+    // Its first page table. The list of its pages is its parent's too.
     assert_eq!(
         frames(cx) - before,
-        2,
+        1,
         "frames for three parts of one mapping"
     );
     drop(parent);
@@ -442,7 +463,7 @@ fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
         let cost = cost(cx, |cx| {
             write(cx, &child, place(page), 1).expect("it may be written")
         });
-        assert_eq!(cost, [1, 0, 0], "it's the only one that has page {page}");
+        assert_eq!(cost, [1, 0, 0, 0], "it's the only one that has page {page}");
     }
 }
 /// The kernel picks the place, and that is right below the end of the user half, where a program has its stack too. The last
@@ -899,8 +920,8 @@ fn parent_and_child_write_at_once(cx: &mut Cx) {
                 assert_eq!(see(cx, space, [0]), [3])
             })
         }
-        // Each has a page now, and the child has three page tables.
-        assert_eq!(out(cx) - before, 1 + 3, "frames that are out");
+        // Each has a page and a list now, and the child has three page tables.
+        assert_eq!(out(cx) - before, 2 + 3, "frames that are out");
         drop(child);
         cx.drain();
         cx.meet();
@@ -914,17 +935,20 @@ enum Order {
     ParentFirst,
     /// The same for the parent.
     ChildFirst,
-    /// The child has seen that others have the page too, and has taken a frame for a copy. When it looks again, it's the last
-    /// one. So it keeps the page, and the frame goes back unused.
+    /// The child has seen that others have the page too, and has taken frames for a copy and for a list. When it looks again,
+    /// it's the last one that has either. So it keeps both, and the frames go back unused.
     ParentBetween,
-    /// The child has looked again, and copies. So the parent copies too, and the old page has nobody.
+    /// The child has a list of its own, and copies the page. So the parent keeps the old list, but copies the page too, and the
+    /// old page has nobody.
     BothCopy,
+    /// The child is still filling its list. So the parent needs one too, and the old list has nobody, nor has the page.
+    BothLists,
 }
-/// What one shared page costs depends on who comes when, and there are three costs. Each is exact, so whoever counts a
+/// What one shared page costs depends on who comes when, and there are four costs. Each is exact, so whoever counts a
 /// whole program on two CPUs can say what it may cost: `Work` in `tests/children.rs`.
 fn whoever_writes_first_copies(cx: &mut Cx) {
     static MIDDLE: Meeting = Meeting::new("the parent writes in the middle of the child's write");
-    const TIMES: u32 = 2;
+    const TIMES: u32 = 3;
     let space = Active::shared(cx).leave();
     let at = place(0);
     let is_child = cx.cpu.0 == 0;
@@ -932,11 +956,12 @@ fn whoever_writes_first_copies(cx: &mut Cx) {
     let mut comes = (!is_child).then(|| MIDDLE.comes(TIMES * cx.rounds()));
     for _ in 0..cx.rounds() {
         for (order, cost) in [
-            // The child needs three page tables too, whatever happens.
-            (Order::ParentFirst, [1 + 3, 0, 1]),
-            (Order::ChildFirst, [1 + 3, 0, 1]),
-            (Order::ParentBetween, [2 + 3, 1, 1]),
-            (Order::BothCopy, [2 + 3, 0, 2]),
+            // The child needs three page tables too, whatever happens. All else is pages and lists.
+            (Order::ParentFirst, [2 + 3, 0, 1, 1]),
+            (Order::ChildFirst, [2 + 3, 0, 1, 1]),
+            (Order::ParentBetween, [4 + 3, 2, 1, 1]),
+            (Order::BothCopy, [3 + 3, 0, 2, 1]),
+            (Order::BothLists, [4 + 3, 0, 2, 2]),
         ] {
             let made = is_child.then(|| shared_page(cx, &space, 1));
             let child = from_the_first(cx, made);
@@ -956,6 +981,7 @@ fn whoever_writes_first_copies(cx: &mut Cx) {
                     // Of all that it takes, the page comes first.
                     Order::ParentBetween => Some(Count::FrameOut),
                     Order::BothCopy => Some(Count::PageCopied),
+                    Order::BothLists => Some(Count::ListCopied),
                 };
                 Active::with(cx, &child, |cx, space| {
                     let wrote = match there {
@@ -971,7 +997,7 @@ fn whoever_writes_first_copies(cx: &mut Cx) {
                 })
             }
             if let Some(middle) = &mut comes {
-                let meets = matches!(order, Order::ParentBetween | Order::BothCopy);
+                let meets = !matches!(order, Order::ParentFirst | Order::ChildFirst);
                 if meets {
                     middle.wait()
                 }
@@ -992,9 +1018,14 @@ fn whoever_writes_first_copies(cx: &mut Cx) {
             cx.drain();
             cx.meet();
             let after = OneEach::counts();
-            let more = [Count::FrameOut, Count::FrameUnused, Count::PageCopied]
-                .map(|what| after[what as usize] - before[what as usize]);
-            assert_eq!(more, cost, "{order:?}: frames, unused ones, copies");
+            let more = [
+                Count::FrameOut,
+                Count::FrameUnused,
+                Count::PageCopied,
+                Count::ListCopied,
+            ]
+            .map(|what| after[what as usize] - before[what as usize]);
+            assert_eq!(more, cost, "{order:?}: frames, unused ones, copies, lists");
             cx.meet();
             drop(child);
             cx.drain();
@@ -1087,7 +1118,8 @@ fn a_copy_finds_what_another_cpu_has_mapped(cx: &mut Cx) {
 }
 
 /// Nobody has touched a page when somebody forks. So there is nothing to share, and from then on it's two pages. Each
-/// begins with zeros, whoever comes first, and whether anything near it was there or not. None is copied or flushed.
+/// begins with zeros, whoever comes first, and whether anything near it was there or not. None is copied or flushed. If something
+/// near it was there, they have that list together, and whoever comes first needs one of its own.
 fn a_child_touches_what_its_parent_never_had(cx: &mut Cx) {
     const NEW: usize = 1;
     for (near, child_first) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1103,7 +1135,7 @@ fn a_child_touches_what_its_parent_never_had(cx: &mut Cx) {
         if child_first {
             both.reverse()
         }
-        for (space, byte) in both {
+        for (n, (space, byte)) in both.into_iter().enumerate() {
             let cost = Active::with(cx, space, |cx, space| {
                 let mut was = [1; 8];
                 let cost = cost(cx, |cx| {
@@ -1113,7 +1145,8 @@ fn a_child_touches_what_its_parent_never_had(cx: &mut Cx) {
                 assert_eq!(was, [0; 8], "one of them sees what the other wrote");
                 cost
             });
-            assert_eq!(cost, [0, 0, 0], "a page that nobody had")
+            let list = u64::from(near && n == 0);
+            assert_eq!(cost, [0, 0, 0, list], "a page that nobody had")
         }
         for (space, byte) in both {
             let was = Active::with(cx, space, |cx, space| see(cx, space, [0, NEW, 2]));
@@ -1402,6 +1435,491 @@ fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
             assert_eq!(was, [new; 2], "what is there once all has changed")
         }
         cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+
+/// A page may be written since a first touch, since a repair, or since its mapping got the right, with an entry or without one.
+/// Each time a fork finds that, though it goes only over those 2 MiB in which it was told of a write. So the child never sees
+/// what its parent writes later, not even through what the parent's CPU remembers.
+pub fn a_fork_finds_each_open_page(cx: &mut Cx) {
+    /// How a page came to be written, in 2 MiB of its own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Since {
+        FirstTouch,
+        Repair,
+        Right,
+        RightWithoutAnEntry,
+    }
+    use Since::{FirstTouch, Repair, Right, RightWithoutAnEntry};
+    const ALL: [Since; 4] = [FirstTouch, Repair, Right, RightWithoutAnEntry];
+    let at = |n: usize| place(n * 512 + 3);
+    for round in 0..cx.rounds() {
+        let parent = Active::own(cx);
+        // Another mapping in the same 2 MiB, written to each time as well.
+        let beside = |n: usize| place(n * 512 + 400);
+        for (n, since) in ALL.into_iter().enumerate() {
+            map(cx, &parent, Some(beside(n)), 1, WRITE).expect("room");
+            write(cx, &parent, beside(n), 1).expect("it may be written");
+            map(cx, &parent, Some(at(n)), 2, WRITE).expect("room");
+            // So the list isn't empty before the first of them.
+            write(cx, &parent, va(at(n).get() + PAGE as u64), 1).expect("it may be written");
+            if since != FirstTouch {
+                write(cx, &parent, at(n), 1).expect("it may be written");
+            }
+        }
+        let first = fork(cx, &parent);
+        if round % 2 == 0 {
+            drop(first);
+            cx.drain()
+        }
+        for (n, since) in ALL.into_iter().enumerate() {
+            let one = range(at(n), 1);
+            match since {
+                FirstTouch | Repair => {}
+                Right => protect(cx, &parent, one, Some(READ)).expect("it's mapped"),
+                RightWithoutAnEntry => protect(cx, &parent, one, None).expect("it's mapped"),
+            }
+            if matches!(since, Right | RightWithoutAnEntry) {
+                protect(cx, &parent, one, Some(WRITE)).expect("it's mapped")
+            }
+            for at in [at(n), beside(n)] {
+                write(cx, &parent, at, 2).expect("it may be written");
+                assert!(dares(at, 3), "it remembers that it may")
+            }
+        }
+        let child = fork(cx, &parent);
+        for (n, since) in ALL.into_iter().enumerate() {
+            for at in [at(n), beside(n)] {
+                assert!(!dares(at, 4), "a fork has left a page open since {since:?}");
+                write(cx, &parent, at, 5).expect("it may be written");
+            }
+        }
+        drop(parent);
+        let child = Active::new(child);
+        for (n, since) in ALL.into_iter().enumerate() {
+            for at in [at(n), beside(n)] {
+                let was = read(cx, &child, at).expect("it may be read").0;
+                assert_eq!(was, 3, "what the child has since {since:?}")
+            }
+        }
+        drop(child);
+        cx.drain();
+        cx.round_done()
+    }
+}
+/// One of two spaces takes pages away that both have, and the other one keeps them, with what is in them. It takes them out, or
+/// maps something over them, in a part of 2 MiB, in all of it, or in more than that.
+///
+/// It needs a list of its own only where something stays beside them. What goes whole costs nothing, and gives back its page
+/// tables.
+fn what_goes_in_one_stays_in_the_other(cx: &mut Cx) {
+    #[derive(Debug)]
+    #[expect(dead_code, reason = "to say which it was")]
+    struct Way {
+        first: usize,
+        len: usize,
+        over: bool,
+        in_child: bool,
+    }
+    /// The first page and the last one of three lists.
+    const PAGES: [usize; 7] = [0, 1, 511, 512, 1023, 1024, 1535];
+    const ALL: usize = 1536;
+    let mark = |page: usize| (page % 251) as u8 | 1;
+    let frames = |cx: &mut Cx| {
+        cx.drain();
+        out(Count::FrameOut, Count::FrameBack)
+    };
+    let nothing = frames(cx);
+    // Where it begins, how long it is, how many lists of its own that takes, and how many page tables go if there are any.
+    for (first, len, lists, tables) in [
+        (0, 1, 1, 0),
+        (1, 511, 1, 0),
+        (511, 2, 2, 0),
+        (2, 509, 0, 0),
+        // A whole one, one with a page on either side, two and a part, and all of them with the tables above theirs.
+        (512, 512, 0, 1),
+        (511, 514, 2, 1),
+        (0, 1025, 1, 2),
+        (0, ALL, 0, 5),
+    ] {
+        for over in [false, true] {
+            for in_child in [false, true] {
+                let parent = Active::own(cx).leave();
+                let child = Active::with(cx, &parent, |cx, space| {
+                    map(cx, space, Some(place(0)), ALL, WRITE).expect("room");
+                    for page in PAGES {
+                        write(cx, space, place(page), mark(page)).expect("it may be written");
+                    }
+                    fork(cx, space)
+                });
+                let mut both = [&parent, &child];
+                if in_child {
+                    both.reverse()
+                }
+                let [changes, keeps] = both;
+                let goes = |page: usize| (first..first + len).contains(&page);
+                let name = Way {
+                    first,
+                    len,
+                    over,
+                    in_child,
+                };
+                Active::with(cx, changes, |cx, space| {
+                    let gone = range(place(first), len);
+                    let there = frames(cx);
+                    let copied = OneEach::counts()[Count::ListCopied as usize];
+                    if over {
+                        map(cx, space, Some(gone.start), len, WRITE).expect("room");
+                    } else {
+                        unmap(cx, space, gone).expect("room")
+                    }
+                    let copied = OneEach::counts()[Count::ListCopied as usize] - copied;
+                    assert_eq!(copied, lists, "lists of its own: {name:?}");
+                    // The child has touched nothing, so it has no tables. All pages are the other one's too.
+                    let less = if in_child { 0 } else { tables };
+                    assert_eq!(
+                        frames(cx) + less,
+                        there + lists,
+                        "frames for that: {name:?}"
+                    );
+                    for page in PAGES {
+                        let was = read(cx, space, place(page)).ok().map(|(byte, _)| byte);
+                        let want = match (goes(page), over) {
+                            (true, true) => Some(0),
+                            (true, false) => None,
+                            (false, _) => Some(mark(page)),
+                        };
+                        assert_eq!(was, want, "page {page} where it went: {name:?}");
+                        if want.is_some() {
+                            write(cx, space, place(page), 250).expect("it may be written");
+                        }
+                    }
+                });
+                Active::with(cx, keeps, |cx, space| {
+                    for page in PAGES {
+                        let was = read(cx, space, place(page)).expect("it may be read").0;
+                        assert_eq!(was, mark(page), "page {page} where it stayed: {name:?}")
+                    }
+                });
+                drop((parent, child));
+                assert_eq!(frames(cx), nothing, "frames once both are gone: {name:?}")
+            }
+        }
+    }
+}
+/// Parent and child have the same lists, and end at the same moment. For each list one of them is the last one that has it, and
+/// lets go of the pages. Neither may leave that to the other.
+///
+/// They go over the lists in the same order. So in each round they may meet at any of them.
+fn two_that_leave_one_list_at_once(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("two spaces with the same lists end at the same moment");
+    const LISTS: usize = 64;
+    assert_eq!(cx.cpus, 2, "each has a space");
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
+    for round in 0..cx.rounds() {
+        let made = (cx.cpu.0 == 0).then(|| {
+            let parent = Active::own(cx);
+            map(cx, &parent, Some(place(0)), LISTS * 512, WRITE).expect("room");
+            for n in 0..LISTS {
+                write(cx, &parent, place(n * 512), 1).expect("it may be written");
+            }
+            let child = fork(cx, &parent);
+            (parent.leave(), child)
+        });
+        let (parent, child) = made.unzip();
+        let child = from_the_first(cx, child);
+        // The first CPU has the parent, and the second one the child.
+        let mine = parent.unwrap_or(child);
+        cx.drain();
+        cx.meet();
+        stays.iter_mut().for_each(Stays::stay);
+        comes.iter_mut().for_each(Comes::come);
+        drop(mine);
+        cx.drain();
+        cx.meet();
+        let left = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(left, 0, "frames left in round {round}");
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// Parent and child write to two pages of one list. The child comes when its parent has filled a list of its own, and hasn't let
+/// go of the old one. So both get one, and the old one has nobody. Each has its own byte, and what the other one had there.
+fn two_neighbours_change_one_list_at_once(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("parent and child both copy one list");
+    let space = Active::shared(cx).leave();
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
+    for _ in 0..cx.rounds() {
+        let made = (cx.cpu.0 == 0).then(|| {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(place(0)), 3, WRITE).expect("room");
+                for page in 0..3 {
+                    write(cx, space, place(page), 1).expect("it may be written");
+                }
+                fork(cx, space)
+            })
+        });
+        let child = from_the_first(cx, made);
+        cx.drain();
+        cx.meet();
+        let before = OneEach::counts();
+        cx.meet();
+        if let Some(both) = &mut stays {
+            Active::with(cx, &space, |cx, space| {
+                let copied = Place::Counts(Count::ListCopied);
+                OneEach::during(copied, &mut || both.stay(), || {
+                    write(cx, space, place(0), 2)
+                })
+                .expect("it may be written");
+                assert_eq!(see(cx, space, [0, 1, 2]), [2, 1, 1], "what the parent has")
+            })
+        }
+        if let Some(both) = &mut comes {
+            both.wait();
+            Active::with(cx, &child, |cx, space| {
+                write(cx, space, place(1), 3).expect("it may be written");
+                both.come();
+                assert_eq!(see(cx, space, [0, 1, 2]), [1, 3, 1], "what the child has")
+            })
+        }
+        cx.drain();
+        cx.meet();
+        let after = OneEach::counts();
+        let more = |what: Count| after[what as usize] - before[what as usize];
+        // Each a page and a list, and the child three page tables. Nobody has the old list any more.
+        assert_eq!(more(Count::FrameOut), 2 * 2 + 3, "frames for both");
+        assert_eq!(more(Count::FrameBack), 1, "the old list");
+        assert_eq!([Count::PageCopied, Count::ListCopied].map(more), [2, 2]);
+        cx.meet();
+        for (space, want) in [(&space, [2, 1, 1]), (&child, [1, 3, 1])] {
+            let was = Active::with(cx, space, |cx, space| see(cx, space, [0, 1, 2]));
+            assert_eq!(was, want, "one of them sees what the other wrote")
+        }
+        cx.meet();
+        drop(child);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// The child copies a page that its parent has too, or gives back all of its 2 MiB, and is about to flush. The parent writes to
+/// the page at that moment, on another CPU. Then the child runs there too, and still remembers the old page. It may not see what
+/// its parent has written. So the parent may not find yet that it has the page alone.
+fn a_child_reads_before_it_has_flushed(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("a parent writes while its child is about to flush");
+    let space = Active::shared(cx).leave();
+    let at = place(0);
+    let mut stays = (cx.cpu.0 == 0).then(|| FLUSH.stays(2 * cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| FLUSH.comes(2 * cx.rounds()));
+    for round in 0..2 * cx.rounds() {
+        let gives_back = round % 2 == 1;
+        let made = (cx.cpu.0 == 0).then(|| shared_page(cx, &space, 1));
+        let child = from_the_first(cx, made);
+        // Both CPUs know the page as the child has it.
+        let was = Active::with(cx, &child, |cx, space| see(cx, space, [0]));
+        assert_eq!(was, [1]);
+        cx.meet();
+        if let Some(flush) = &mut stays {
+            let there = Place::Counts(Count::Flush);
+            Active::with(cx, &child, |cx, space| {
+                OneEach::during(there, &mut || flush.stay(), || {
+                    if gives_back {
+                        unmap(cx, space, range(at, 1)).expect("room")
+                    } else {
+                        write(cx, space, at, 3).expect("it may be written");
+                    }
+                })
+            })
+        }
+        if let Some(flush) = &mut comes {
+            flush.wait();
+            fence(Acquire);
+            Active::with(cx, &space, |cx, space| {
+                write(cx, space, at, 2).expect("it may be written")
+            });
+            let was = Active::with(cx, &child, |_, _| glances(at));
+            flush.come();
+            let old = was.is_none_or(|was| was == 1);
+            assert!(old, "the child reads what its parent wrote")
+        }
+        cx.meet();
+        for (space, want) in [(&space, Some(2)), (&child, (!gives_back).then_some(3))] {
+            let was = Active::with(cx, space, |cx, space| read(cx, space, at).ok());
+            assert_eq!(was.map(|(byte, _)| byte), want, "a write got lost")
+        }
+        cx.meet();
+        drop(child);
+        cx.drain();
+        cx.meet();
+        if gives_back {
+            cx.round_done()
+        }
+    }
+}
+/// Every order of three.
+pub const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+/// A parent, its child, and the child's child have one list. Each writes to a page that all have and to one that only it writes
+/// to, and then they end, in every order. Nobody sees what another one wrote, not even when others have ended, and nothing stays
+/// behind.
+fn three_generations_in_any_order(cx: &mut Cx) {
+    let frames = |cx: &mut Cx| {
+        cx.drain();
+        out(Count::FrameOut, Count::FrameBack)
+    };
+    let nothing = frames(cx);
+    for writes in ORDERS {
+        for ends in ORDERS {
+            let first = Active::own(cx).leave();
+            let second = Active::with(cx, &first, |cx, space| {
+                map(cx, space, Some(place(0)), 4, WRITE).expect("room");
+                for page in 0..4 {
+                    write(cx, space, place(page), 1).expect("it may be written");
+                }
+                fork(cx, space)
+            });
+            let third = Active::with(cx, &second, fork);
+            let mut all = [Some(first), Some(second), Some(third)];
+            // The first page is everybody's, and each has one of the other three.
+            let mut has = [[1; 4]; 3];
+            for who in writes {
+                let space = all[who].as_ref().expect("nobody has ended");
+                Active::with(cx, space, |cx, space| {
+                    for page in [0, who + 1] {
+                        has[who][page] = who as u8 + 2;
+                        write(cx, space, place(page), has[who][page]).expect("it may be written");
+                    }
+                })
+            }
+            for gone in ends {
+                for (space, has) in all.iter().zip(has) {
+                    let Some(space) = space else { continue };
+                    let was = Active::with(cx, space, |cx, space| see(cx, space, [0, 1, 2, 3]));
+                    assert_eq!(was, has, "written {writes:?}, ended {ends:?}");
+                }
+                all[gone] = None
+            }
+            assert_eq!(
+                frames(cx),
+                nothing,
+                "frames, written {writes:?}, ended {ends:?}"
+            )
+        }
+    }
+}
+/// Up to four spaces of one family, each beside a plain list of what it should have. Again and again one of them does something:
+/// it writes, forks, ends, or takes away, maps or closes any part of three times 2 MiB. In the end nothing is left.
+pub fn a_family_does_anything(cx: &mut Cx) {
+    family(cx, |cx, f| {
+        f(cx).expect("room");
+        true
+    })
+}
+/// Where `family` looks and writes: on both sides of each border that somebody may stop at.
+const LOOKS: [usize; 14] = [
+    0, 1, 63, 64, 300, 511, 512, 513, 700, 1023, 1024, 1025, 1500, 1535,
+];
+/// The same, and `during` says how each change is made, and whether it was. If there was no memory for one, nothing has changed.
+pub fn family(
+    cx: &mut Cx,
+    mut during: impl FnMut(&mut Cx, &mut dyn FnMut(&mut Cx) -> Result<(), MapError>) -> bool,
+) {
+    /// Whether it may be written, and what is in it. `None` if it isn't mapped.
+    type Has = [Option<(bool, u8)>; LOOKS.len()];
+    let steps = if cfg!(miri) { 12 } else { 60 };
+    for round in 0..cx.rounds() {
+        let first = Active::own(cx).leave();
+        let mut all: [Option<(Ref<Space>, Has)>; 4] =
+            [Some((first, [None; LOOKS.len()])), None, None, None];
+        for step in 1..=steps {
+            let who = cx.below(all.len());
+            let Some((space, mut has)) = all[who].take() else {
+                continue;
+            };
+            let new = cx.below(all.len());
+            let [one, other] = [(); 2].map(|()| cx.below(LOOKS.len()));
+            let (from, to) = (one.min(other), one.max(other));
+            // From one place that it looks at to behind another one, or all of it.
+            let (from, to) = if cx.below(4) == 0 {
+                (0, LOOKS.len() - 1)
+            } else {
+                (from, to)
+            };
+            let here = range(place(LOOKS[from]), LOOKS[to] + 1 - LOOKS[from]);
+            let what = cx.below(12);
+            let made = Active::with(cx, &space, |cx, space| {
+                match what {
+                    0..=2 => {
+                        let writes = cx.below(4) > 0;
+                        let rights = if writes { WRITE } else { READ };
+                        let done = during(cx, &mut |cx| {
+                            map(cx, space, Some(here.start), here.pages.0, rights).map(drop)
+                        });
+                        if done {
+                            has[from..=to].fill(Some((writes, 0)))
+                        }
+                    }
+                    3 | 4 => {
+                        if during(cx, &mut |cx| unmap(cx, space, here)) {
+                            has[from..=to].fill(None)
+                        }
+                    }
+                    // Only what is mapped as a whole, so that it doesn't stop in the middle.
+                    5 if has[from..=to].iter().all(Option::is_some) => {
+                        let writes = cx.below(2) == 0;
+                        let rights = if writes { WRITE } else { READ };
+                        // Between two of these places others may have cut a hole.
+                        let done = protect(cx, space, here, Some(rights));
+                        if done.is_ok() {
+                            let these = has[from..=to].iter_mut().flatten();
+                            these.for_each(|(may, _)| *may = writes)
+                        } else {
+                            // It has changed the first ones. What that is, `the_heap_grows_and_shrinks` asks.
+                            unmap(cx, space, range(place(0), 1536)).expect("room");
+                            has.fill(None)
+                        }
+                    }
+                    _ => {
+                        for _ in 0..1 + cx.below(4) {
+                            let n = cx.below(LOOKS.len());
+                            let wrote = write(cx, space, place(LOOKS[n]), step).is_ok();
+                            let may = has[n].is_some_and(|(may, _)| may);
+                            assert_eq!(wrote, may, "page {}, step {step} of {round}", LOOKS[n]);
+                            if let Some((true, byte)) = &mut has[n] {
+                                *byte = step
+                            }
+                        }
+                    }
+                }
+                for (n, page) in LOOKS.into_iter().enumerate() {
+                    let was = read(cx, space, place(page)).ok().map(|(byte, _)| byte);
+                    let want = has[n].map(|(_, byte)| byte);
+                    assert_eq!(was, want, "page {page} after step {step} of round {round}")
+                }
+                (new != who).then(|| fork(cx, space))
+            });
+            if let Some(made) = made {
+                all[new] = Some((made, has))
+            }
+            if cx.below(8) > 0 || all.iter().all(Option::is_none) {
+                all[who] = Some((space, has))
+            }
+        }
+        drop(all);
+        cx.drain();
+        cx.meet();
+        let left = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(left, 0, "a frame stayed behind in round {round}");
         cx.meet();
         cx.round_done()
     }

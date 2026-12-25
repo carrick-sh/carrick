@@ -115,7 +115,9 @@ const SLICE: [&str; 8] = [
     "prctl",
     // Slice 3: files by their paths.
     "open openat lseek pread64 chdir getcwd readlink readlinkat",
-    "stat lstat newfstatat statx access faccessat faccessat2 getdents64 ioctl fadvise64",
+    // The programs of slice 3 make these, and the table has some in later slices: SLICE3.md, 3.1.
+    "stat lstat newfstatat statx access faccessat faccessat2 getdents64 fadvise64 ioctl madvise mremap getuid geteuid \
+     getgid getegid setuid setgid clock_gettime clock_getres sched_getaffinity sysinfo",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 11] = [
@@ -148,7 +150,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (70, 59));
+    assert_eq!((slice.len(), on_arm.len()), (82, 71));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

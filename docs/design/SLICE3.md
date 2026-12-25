@@ -276,7 +276,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 ### 3.1 The signatures that several pieces share (C)
 
-**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls.
+**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls (#4862).
 
 *Files:* the new crate `carrick-files`; in `carrick-mem` the types of 3.4; `carrick-wire/src/{boot,command,slot,record,end}.rs`; `carrick-kernel/src/{control,role}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `signal.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,payload}.rs`; the ladder's `tests/interface/`, `tests/stumble.rs`; and the lines elsewhere that name `Recv` or `Close` and wouldn't build otherwise (`stream.rs`, `jobs.rs`, the tests' hosts).
 
@@ -446,8 +446,8 @@ pub struct First<'a> {
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
 
 1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise.
-2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. *If the thin version of handlers has landed by then,* those two places are gone, and so is this item.
-3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen as many. Until 3.10 it always has.
+2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
+3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen exactly as many. Until 3.10 it always has, and a kernel that says fewer or more is broken.
 4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
 
 *Tests:* `images.rs` and `line.rs` in the ladder take a launch with an image all the way to a program. 3.3 has a toy that opens a flat name, and 3.4 to 3.6 have the others: a Linux walk, and an `mmap` of a node.
@@ -603,20 +603,24 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 | The place is empty, and | Private | Shared |
 |---|---|---|
 | somebody reads, over an image | The place gets `PageRef::Image`, and the entry goes to the image's own page, without `write`. **No frame** | the same |
-| somebody writes, over an image | A frame, with a copy of the image's page | can't happen: `most` has no `write` |
+| somebody writes, over an image | A frame, with a copy of the image's page | can't happen: `carrick-mem` never gives `write` there, whatever `most` says |
 | somebody reads or writes, over zeros | as today: a frame of its own | The object's page, which all have. It's made at the first touch |
 | the page is behind the end of the object | the program did something wrong: SIGBUS | the same |
 
 - **The code is ready for the first two rows.** `PageSlot` can already hold an image's page, which is never counted or freed, and `is_shared` says that it's everybody's (`crates/carrick-mem/src/frames.rs`, #4710). So a later write finds `Found::Shared` and copies, a fork shares it for nothing, and `munmap` takes it out like any other *(code)*.
 - **Cutting and joining.** 2.2 joins two neighbours that are alike in rights, mark and kind (`is_like` in `space.rs`, #4710). Two mappings of a file are alike only if they are of the same object, and the second goes on in it where the first ends. A part that is cut off begins further on in the object, so its `first` moves with it.
-- **What is new is that "shared" no longer always means "copy at a write".** In a shared mapping, all have the same frame, and all may write. So `repair` and `rights_now` have to ask the mapping, and a fork must not take `write` away there. `mapfixedfork` needs that.
+- **What is new is that "shared" no longer always means "copy at a write".** In a shared mapping, all have the same frame, and all may write. A fork must not take `write` away there. `mapfixedfork` needs that.
+- **The place of a page says so, and not its mapping.** This plan wanted `repair` and `rights_now` to ask the mapping. Now there is a third kind of `PageRef` beside `Ram` and `Image`: `Everybodys`. The place is what a fork copies and what an entry is made from, so whoever has it needs nothing else, and no caller can forget to ask. That holds for a fork too: since #4915 it goes over blocks and not over mappings, and one block can have both kinds of pages. **They also share one list of places then.** So whoever asks if a page is only its own asks first if it's everybody's, and only then who else has the list.
 - **An empty file has a place, but maybe no page.** `/etc/resolv.conf` is empty and always the last. If the data fills its last block exactly, its place is the end of the image, and `ImageBytes::frame` finds nothing there. That isn't damage. Its object has no pages, and nobody asks for a frame.
-- **The object of zeros** is a `Gate<PageMap, PagesL>`. Whoever finds a page missing lets go, takes a frame, and looks again, exactly as `with_page` does already. Two CPUs that both bring one: the second finds the first's, and gives its own back (`Count::FrameUnused`).
+- **Nobody gets a private mapping of shared memory.** No program can ask for one yet, because that takes a file in memory: `memfd_create`, or `/dev/shm`. `map` refuses it until then, and whoever brings such a file also brings the copy at a write.
+- **The object of zeros** has its own pages in lists of the same kind as a space's, and never shares them. Whoever finds a page missing lets go, takes a frame, and looks again, exactly as `with_page` does already. Two CPUs that both bring one: the second finds the first's, and gives its own back (`Count::FrameUnused`). So a parent and a child have the same page, also if nobody had touched it before the fork. Linux does the same *(asked)*.
+- **Its lock is a `Locked` at `PagesL`, and no `Gate` yet.** Nobody waits for a page of zeros: whoever needs one brings it. Slice 9 has the first page that somebody else brings, and makes a `Gate` of it.
 - **Where slice 9's wait fits:** `NotYet::Lacks(needs)` gets a second reason beside missing memory, "the object hasn't got this page". `has.take` is where it waits, with nothing held. 3.12 tries it.
 - **`most`** answers `mprotect`. A shared mapping of a file that is open for reading can't be made writable: EACCES from `mmap`, and from `mprotect` later *(asked)*. A private one can, because it copies.
-- **SIGBUS.** `AccessError` has only `Fault` and `Trouble` only `Memory` *(code)*. Both get a second case, `PastTheEnd`. `rosharedbus` wants the signal. When the kernel itself copies there, it's EFAULT as before (mmap(2), and read(2) for the call).
+- **SIGBUS.** `Trouble` gets a second case, `PastTheEnd`. `rosharedbus` wants the signal. When the kernel itself copies there, it's EFAULT as before (mmap(2), and read(2) for the call). So `AccessError` stays as it is, and what a touch can end with is a type of its own, `TouchError`.
+- **The rest of a file's last page.** The packed file promises zeros there. If a damaged one has something else, the page isn't shown: the program gets a copy with the file's own bytes, and zeros behind them.
 
-**Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one constant, and 1 means none.
+**Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one number in one place, `Sys::pages_at_once`, and 1 means none. *Only a read brings them.* The first write to a page that is there already costs a flush, and to one that isn't it costs none. So a program that writes to its data gets only the page that it writes to. *A damaged last page doesn't come along* either: it's copied when somebody touches it.
 
 **Code on arm64.** `publish_code` has to run before a page is first mapped executable (`crates/carrick-arch/src/lib.rs:90`). For an image's page, that is before its first use by any program of the machine. The page never changes afterwards, so once is enough. *The first cut does it each time that an entry with `execute` is made,* like today. Section 4, item 2 decides whether a bit for each page of the image is worth it.
 
@@ -624,21 +628,27 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 | What | Answer |
 |---|---|
-| folder, pipe, `/dev/null` | ENODEV |
+| folder, pipe, `/dev/null` | ENODEV, but if it's to be shared and written, EACCES |
 | a descriptor that isn't open, or was opened with `O_PATH` | EBADF |
+| a descriptor that isn't open for reading, whatever it leads to | EACCES |
 | `MAP_SHARED` with `PROT_WRITE`, and the file is open for reading | EACCES |
 | offset not a multiple of a page | EINVAL |
-| offset and length together are too large | EOVERFLOW |
+| offset and length together are too large: more than 2⁶³ − 1 for a file, or 2⁶⁴ for anything else | EOVERFLOW |
 | offset behind the end of the file | works, and each touch is SIGBUS |
 | `MAP_PRIVATE` with `PROT_WRITE`, open for reading | works |
+| any of these mistakes, and too much memory as well | the mistake |
+
+The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs. **The limits on memory come next, and then the promise** that shared memory needs *(records: `mmap-limits`, `mmap`)*: if a limit says no, what was at a fixed place stays, and if there is no promise to be had, it's gone. So `may_map` of #4890 belongs between `Wanted::source` and `shared`. Shared memory counts for `RLIMIT_AS` and never for `RLIMIT_DATA`. A page of a file that is the program's own counts for both, once it may be written.
 
 `MAP_DENYWRITE` is ignored, as mmap(2) says. The loader of glibc sets it *(traced)*. `/dev/null` with ENODEV is what I saw, but not every device is like that.
 
-*Tests,* on the fake CPU: `a_page_that_is_only_read_takes_no_frame`; `a_write_copies_and_the_image_stays`, which compares the whole image afterwards; `a_child_shares_what_it_should`; `both_find_the_same_new_page` (two CPUs, one object); `the_rest_of_the_last_page_is_zero`; `behind_the_end_is_sigbus`; `protect_cant_give_more`; `neighbours_stop_at_the_mapping`, `…_at_the_end_of_the_file`, `…_at_a_page_of_its_own`. On KVM and a Mac: `different_code_at_one_address`, 100,000 times (section 5, row 2). And `a_cut_shows_the_same_bytes`, `strangers_stay_apart`. *Planted:* `ACutBeginsAnew`, `StrangersAreJoined`, `AnImagePageIsWritable`, `AnImagePageIsCounted`, `ASharedPageIsCopied`, `AForkTakesWriteAway`, `NeighboursGoTooFar`, `NeighboursCoverAnOwnPage`, `ImageCodeNotPublished`, `PastTheEndIsZeros`.
+*Tests,* on the fake CPU: `a_page_that_is_only_read_takes_no_frame`; `a_write_copies_and_the_image_stays`, which compares the whole image afterwards; `a_child_shares_what_it_should`; `both_find_the_same_new_page`; `two_bring_one_page_at_once` (two CPUs, one object); `a_fork_leaves_shared_memory_open`; `the_last_one_frees_it`; `the_rest_of_the_last_page_is_zero`; `behind_the_end_is_sigbus`; `protect_cant_give_more`; `nobody_shares_an_image_to_write`; `a_page_brings_its_neighbours`; `neighbours_stop_at_the_mapping`, `…_at_the_end_of_the_file`, `…_at_a_page_of_its_own`; `one_list_has_both`, for a program, its child and that one's child in every order, with the exact cost of each step; `shared_memory_comes_only_where_it_has_a_place`; `nobody_gets_a_copy_of_shared_memory`; and `random_programs`, up to four of one family against a plain model of what each should see. On KVM and a Mac: `different_code_at_one_address`, with more than 100,000 turns (section 5, row 2). And `a_cut_shows_the_same_bytes`, `strangers_stay_apart`, `two_images_stay_apart`, `limits_stay_apart`. *Planted:* `ACutBeginsAnew`, `StrangersAreJoined`, `TwoImagesAreOne`, `LimitsArentCompared`, `AnImagePageIsWritable`, `AnImagePageIsCounted`, `ASharedPageIsCopied`, `AForkTakesWriteAway`, `NeighboursGoTooFar`, `NeighboursCoverAnOwnPage`, `ImageCodeNotPublished`, `PastTheEndIsZeros`, `AProgramsPagesAreGlobal`, `AForkTakesSharedMemoryApart`, `OnlyAPageOfItsOwnChangesTheList`, `SharedMemoryOpensItsBlock`, `APrivateWriteIsEverybodys`, `ItComesWithoutAPlace`.
+
+*What `different_code_at_one_address` can't show:* that `publish_code` is needed for a page of an image. Such a page never changes, so no cache has older bytes of it. The fake CPU runs what a page had when somebody last published it, and that is how `an_images_code_runs` notices `ImageCodeNotPublished`. On real CPUs the test shows that each program runs its own code, also while the other CPU enters the same page in a new space.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` and `hugepage` pass.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork` and `mmap` pass. The last three need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmap limits` waits for #4890. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 
@@ -675,7 +685,7 @@ pub(crate) struct Wanted { pub read: bool, pub write: bool, pub run: bool }
 
 /// A root, and a folder to begin in.
 pub(crate) struct Place<S: Sys> { pub root: Node<S>, pub folder: Node<S> }
-/// The process's own `Place`, under one lock. `None` without an image, and then every path is ENOENT.
+/// The process's own `Place`, under one lock. `None` without an image, and then nothing is at any path (ENOENT).
 pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
 ```
 
@@ -909,8 +919,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 - **Two passes.** The first reads only the heads of the archives, and builds the tree. Each file remembers its layer and its place there. The second copies the bytes of those that are still there. So nothing of a removed file is in the pack.
 - **Some contents are never asked for.** Where carrick puts its own file, the image's file has lost its name, and the packer passes over it. Debian 13 and Alpine 3.22 have two such files each *(asked)*. The reader of layers gives one file after the other. So a closure that takes "the next one" gets the bytes of the wrong file. It has to go on until its own number comes.
-- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. A parent that is a link counts only if the *same layer* brings the link. Then it's followed inside the tree, and never leaves it. A link from a lower layer isn't followed: a layer that says `lib/x` has a folder `lib`, and that takes the place of the link, with nothing in it but `x`. Docker does both *(recorded: `in-its-own-link` and `in-a-lower-link` in `carrick-oci/tests/oci/rules.rs`)*.
-- **`src/layers.rs` has 33 layers and what Docker shows for each,** and a test asks Docker again. Docker has two ways to unpack a layer, and the machine's kernel decides which one: `docker info` calls it "Native Overlay Diff". They disagree about ten of the layers, so the list has an answer for each. Eight of those with a layer alone contradict the specification or make little sense, and are marked as strange. There Docker unpacks each layer without a view of the lower ones. So it refuses a hard link to a file of a lower layer, and a mark behind a name of its own layer. A folder that is removed and comes again in one layer has its old files back. And if a layer brings a file and doesn't name the folder above it, Docker makes that folder anew, so one that only its owner might enter is open to everybody. **There we follow the specification** (section 4), and `docs/linux.md` has a row for each difference
+- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. A parent that is a link counts only if the *same layer* brings the link. Then it's followed inside the tree, and never leaves it. A link from a lower layer isn't followed: a layer that says `lib/x` has a folder `lib`, and that takes the place of the link, with nothing in it but `x`. Its owner and its mode are those of the folder that the link led to. Docker does both with containerd's store, its default *(recorded: `in-its-own-link`, `in-a-lower-link` and `in-a-lower-link-to-a-private-folder` in `carrick-oci/tests/oci/rules.rs`)*. With overlay2 some machines follow the link (#4843).
 - **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits what all names together take: memory, and the work with them.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
@@ -955,13 +964,13 @@ pub enum Leaves { Nothing, Zeros }
 - **Over a hole** `madvise` says ENOMEM, and has done its work on both sides *(#4701)*.
 - **Neighbours that are alike are one mapping already.** 2.2 joins them at each change (`is_like` and `join` in `space.rs`, #4710), and 3.4 says when two over a file are alike. So `relocate` and `extend` take a range inside *one* mapping, and nothing here joins. A range over two, or over a hole, is EFAULT if it gets longer or goes to a place. As long as before, or shorter, it's fine: nothing moves, and the pages behind the new end go. If nothing is at the old place, the new one keeps what it has *(record: `moves`)*.
 - **Shared memory of zeros, over a fork:** 3.4 has the pages, and this piece the call, `MAP_SHARED | MAP_ANONYMOUS`.
-- **`RLIMIT_DATA` and `RLIMIT_AS`.** The space keeps two sums: pages that may be written, and all pages. `mmap`, `brk`, `mprotect` and `mremap` ask for them inside `Space::change`, before they change anything, so no sum is old. #4701 has what counts: `mprotect` too for the first, and reserved memory without rights for the second. The limits are Linux's, and so is the comparison. The space only says the sums.
+- **`RLIMIT_DATA` and `RLIMIT_AS`.** The space keeps two sums: pages that may be written, and all pages. `mmap`, `brk`, `mprotect` and `mremap` ask for them inside `Space::change`, before they change anything, so no sum is old. #4701 has what counts: `mprotect` too for the first, and reserved memory without rights for the second. Shared memory is never data *(record: `mmap-limits`)*. The limits are Linux's, and so is the comparison. The space only says the sums.
 
 *Tests:* #4701's list, one for each line. A model: random `map`, `unmap`, `protect`, `relocate`, `extend` and `forget` against a map from pages to bytes, on the fake CPU, with a second CPU that reads. *Planted:* `AMoveForgetsTheFlush`, `AMoveCopies`, `AGrownPartIsOld`, `DontneedForgetsTheFile`, `AHoleStopsTheRest`, `ProtectIsntCounted`.
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages.
 
-*Done when* `moves`, `advice`, `mremapgrow`, `rlimitasdata` and `recursionguard` pass.
+*Done when* `moves`, `advice`, `mremapgrow`, `rlimitasdata` and `recursionguard` pass, and the three that 3.4 leaves here because they call `madvise`: `mmaptrimprotect`, `mmapv8align` and `hugepage`.
 
 ---
 
@@ -1058,7 +1067,7 @@ CPU 0: puts it into its outbox, and rings a moment later         the host has se
 `slot.rs` warns of this ("If something is still in another CPU's outbox"), and an output can't get there, because its `Close` waits until the `Send` is back. An input's can't wait for that: the answer may never come. So the host has to know that something is still to come.
 
 - **A yes or no isn't enough.** The kernel only knows that the slot is away. Perhaps the host hasn't seen that `Recv` yet, and perhaps it has answered it, and the answer is still on its way. In the second case it would wait for ever for one that never comes.
-- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense.
+- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too.
 - **Slice 8 needs no more than this** for a `Connect` or a `Send` beside a `Close`.
 - **It mustn't block CPU 1's thread for that,** as `Board::close` does for a short copy *(code: `jobs.rs`)*. CPU 0 may be waiting for CPU 1 at that moment, for a flush, and would never get to its doorbell.
 
@@ -1174,7 +1183,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 - **The lines with one pipeline of row 25,** and row 8 without its threads (`DESIGN.md`, section 7, slice 3, "Must pass").
 - **Standard input:** `sort` from the image, with a megabyte from the embedder.
 - **Two containers on one image:** one is killed while the other runs. The other's output is the same, and the image's bytes too.
-- **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. This is the arm64 instruction cache's test.
+- **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. 3.4 has it as a test of the memory alone. Here they are Linux programs.
 - **CLEAN** after 2,000 starts from the image.
 - **The exact counts** of `DESIGN.md`, section 7, "Speed", and 3.6: no request to open and read a file; for an `execve`, the budget.
 - **Timed against Docker,** on the same host, taking turns, never at the same moment, with what #4761 built: `starts`, a short pipeline again and again, and Debian's `true` again and again. Each takes at most twice as long.
@@ -1242,10 +1251,10 @@ pub const HANDLERS_RUN: bool = false;
 |---|---|---|---|
 | **1** | Two programs touch the same page of an image for the first time | Nothing is shared but the page, and nobody counts or changes it. So there's no lock | `two_containers_one_image` |
 | **2** | arm64: one CPU publishes an image's page as code, another already runs it | The cache step ends before *this* CPU's entry is there. If a bit says "done", it's set after the step, so whoever doesn't see it does the step again | `different_code_at_one_address` |
-| **3** | Two processes touch the same new page of shared memory | Both bring a frame. `PagesL` lets one in, and the other takes that one and gives its own back | `both_find_the_same_new_page` |
-| **4** | One process unmaps shared memory while another writes there | Each has its own count of the frame. It goes with the last one, after that space's flush | `the_last_one_frees_it` |
-| **5** | A fork, beside another process that writes to the same shared page | The page stays writable for all three, and nobody gets a copy | `a_child_shares_what_it_should` |
-| **6** | Neighbours are entered while another thread of the space changes the list (from slice 4 on) | Both have the list alone (`LayoutL`), one after the other. Neighbours are chosen after it was taken | on the fake CPU, with two threads |
+| **3** | Two processes touch the same new page of shared memory | Both bring a frame. `PagesL` lets one in, and the other takes that one and gives its own back | `two_bring_one_page_at_once` |
+| **4** | One process unmaps shared memory while another writes there | Each has its own count of the frame. It goes with the last one, after that space's flush | `a_writer_of_shared_memory_goes_on`, `the_last_one_frees_it` |
+| **5** | A fork, beside another process that writes to the same shared page | The page stays writable for all three, and nobody gets a copy | `a_writer_of_shared_memory_goes_on` |
+| **6** | Neighbours are entered while another thread of the space changes the list (from slice 4 on) | Both have the list alone (`LayoutL`), one after the other. Neighbours are chosen after it was taken | `neighbours_are_what_is_mapped_by_then`, on the fake CPU |
 | **7** | A parent and its child read one open file | The position's lock (rank 8) is held from the look at the position until it has moved. Between two stretches of a long `read` it's free, and the reader goes on only if nobody has moved the position. Each byte is read once | `two_processes_share_a_position` |
 | **8** | One reads while the other seeks | The same lock. The seek comes before or after a stretch, and never inside one | `a_seek_beside_a_read` |
 | **9** | A process waits for the position and is killed | `Mutex::with` ends, and the one that reads doesn't notice | 3.12 |
@@ -1290,7 +1299,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 3. **All of arm64.** I have no trace from there. I expect other calls, but no other mechanism.
 4. **Where "shared" in `carrick-mem` silently means "copy at a write".** I found `repair` and `rights_now`. A fork, `protect` and `relocate` need the same look. Whoever builds 3.4 should search for each use of `is_shared` first.
 5. **That the packed file fits all images.** Extended attributes are dropped, and `security.capability` is one of them. A program that relies on it is one for slice 7. I haven't looked at how many images have any.
-6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 84 small images. `docs/linux.md` has every one where carrick does something else, and why. What is left to doubt: **that a parent which is a link in an older layer should be a real folder.** Docker's two ways disagree about it, nobody has asked containerd's store, and the specification doesn't say. I haven't looked at how many images have such a layer.
+6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 125 small images, in all three of its ways to unpack them (#4843). `docs/linux.md` has every one where carrick does something else, and why.
 7. **Whether slice 6's overlay fits `Node` as it is.** I think so: a node of scratch remembers which node of the image it covers. `critique.md`'s M20 asks what a mapping of a file sees after somebody writes to that file for the first time. On Linux's overlay it goes on seeing the old one, and I'd do the same. That's slice 6's to decide, and nothing here depends on it.
 8. **The wall clock on a Mac that sleeps.** Not looked at.
 9. **That a stream with one gate does all that it does with two.** I read `stream.rs` and its tests, and built nothing. That's why the output moves first, alone, with its tests unchanged (3.10).

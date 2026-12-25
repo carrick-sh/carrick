@@ -1,0 +1,38 @@
+{
+  "program": "mmap",
+  "arch": "aarch64",
+  "program_sha256": "d4e23e840a087e10dc9ff0cac427fd85b62f3d1583cc194d3d17578d0769a21d",
+  "args": [
+    "limits"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 541,
+  "stdout_sha256": "f78f0c2b6743e5ff2476e67b8047edf73e14c627b6b0949a1508de1c8a491216",
+  "stdout": "no page is left that could be written:\n  one of its own -12\n  a shared one 0\n  a shared one to read 0\n  and then to write 0\n  2 shared ones in place of 2 of its own 0\nthose 2 don't count any more:\n  2 of its own 0\n  and one more -12\n  2 of its own in place of 2 shared ones 0\nno address is left:\n  a shared page -12\n  one for nothing -12\n  one that is neither shared nor its own -22\n  none at all -22\n  at half a page -22\n  far more than there is, in place of 2 -12\n  what was there: a\n  2 shared ones in place of 2 0\n  what is there now: 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      64,
+      215,
+      220,
+      222,
+      226,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}

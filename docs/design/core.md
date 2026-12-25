@@ -412,9 +412,9 @@ Two more are looked at where they happen, because the check comes too late for t
 
 **Is 16 KiB enough?** The old ARM image had 16 KiB stacks and a checked limit of 12,288 bytes per registered call chain (`docs/el1-stack-budget.md`). I expect our chains to be about as deep. No recursion, no page-sized locals, and a test fails if any stack's high-water mark passes 12 KiB. *I'd change my mind* for a real workload with over about 20,000 blocked threads, or a mark that needs 32 KiB.
 
-**Interrupts while the kernel runs.** I adopted `machine.md`'s rule whole. Interrupts stay on in the kernel, and a handler only sets a bit in the CPU's pending word. It takes no lock and calls no core code. The core acts on the bits in three places: on the way to user mode, when idle, and in `cx.breathe()?`. So there is one kind of spinlock, nothing is interrupted into a deadlock, and a CPU spinning on a lock still answers a TLB flush, which is what S7 step 5 asks for. An earlier draft masked interrupts in the kernel. That conflict is closed, and `machine.md` section 12 can drop it.
+**Interrupts while the kernel runs.** I adopted `machine.md`'s rule whole. Interrupts stay on in the kernel, and a handler only sets a bit in the CPU's pending word. It takes no lock and calls no core code. The core acts on the bits in four places: on the way to user mode, when idle, in `cx.breathe()?`, and in `LastOut::pauses`, which is for the end of a process. So there is one kind of spinlock, nothing is interrupted into a deadlock, and a CPU spinning on a lock still answers a TLB flush, which is what S7 step 5 asks for. An earlier draft masked interrupts in the kernel. That conflict is closed, and `machine.md` section 12 can drop it.
 
-Loops that can run long call `breathe` every 512 pages or so. It handles pending work, gives up the CPU if someone else should run, and returns `Err(Killed)` if the thread has been killed. The kernel isn't preempted anywhere else. A wake can therefore wait for one stretch of kernel code, under 50 µs *(estimate)*. The known exception is waking thousands of waiters on one gate.
+Loops that can run long call `breathe` every 512 pages or so. It handles pending work and looks at the clock, so an alarm never waits for the end of the loop. Then it gives up the CPU if someone else should run, and returns `Err(Killed)` if the thread has been killed. The end of a process has long loops too. There `LastOut::pauses` does the first half of that: no kill ends them, and until programs have time slices the thread keeps its CPU, or its end could wait for ever behind a program that computes. The kernel isn't preempted anywhere else. A wake can therefore wait for one stretch of kernel code, under 50 µs *(estimate)*. The known exception is waking thousands of waiters on one gate.
 
 ---
 
@@ -528,12 +528,12 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
 
 - **`Page`**: one 4 KiB frame with a count and a dirty bit. `PageRef` owns one count.
 - **`PageMap`**: a radix tree from page index to `Slot { Absent, Busy, Present(PageRef) }`. `host.md` 3.5 gives the finer states of a file page. They live in the slot.
-- **`MemObject`**: a `Gate<PageMap, PagesL>`, a size, and an optional source (a host file). It is a file's page cache, and shared memory when it has no source.
+- **`MemObject`**: over an image it only says which pages are meant. Shared memory has a list of its own pages, at `PagesL`, and a size. Slice 9 adds a host's file, whose pages are kept in the same way.
 - **`Front`**: the private pages of one space, by address. It has no lock, because it belongs to the list of mappings, and whoever changes a page has that alone (SLICE2.md, section 4, item 1). With one for each mapping, as this plan had it at first, whoever cuts or joins mappings would have to move pages.
 - **`Mapping`**: `{ range, prot, max_prot, kind, tag: u64 }`. The tag belongs to the process's personality. The kind is one of:
   - `Reserved`
-  - `Shared(Ref<MemObject>, offset)`
-  - `Private(Option<(Ref<MemObject>, offset)>)`
+  - `Shared(Source)`
+  - `Private(Option<Source>)`, and a `Source` is an object, the first of its pages that is mapped, and the most rights that anybody can get there
 - **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are two addresses for the personality.
 
 A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.

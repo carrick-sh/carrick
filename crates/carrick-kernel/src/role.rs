@@ -7,7 +7,8 @@ use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
-    /// The first thread of a launch is there, and will load its program next. Whoever wants to reach it from elsewhere takes its
+    /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
+    /// may wait for the host, and this always comes before it. Whoever wants to reach the thread from elsewhere takes its
     /// [`process`](Cx::process) and its [`thread`](Cx::thread) here. For a copy, [`ForkReady::commit`](crate::ForkReady::commit)
     /// gives out both.
     fn begins(&self, _: &mut Cx<'_, S>) {}

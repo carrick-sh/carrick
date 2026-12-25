@@ -76,7 +76,8 @@ const JOIN_WAIT: HangLimit = HangLimit::secs(10);
 pub struct TestKernel {
     pub file: Vec<u8>,
     pub tests: &'static [TestSpec],
-    /// A packed image that each test finds at the start of the area for images.
+    /// An image in each of its machines, of whole blocks. It's the only one, so it begins where the boot record says that images
+    /// begin. Nothing else tells the guest of it.
     pub image: Option<File>,
 }
 /// Its place in the list is what the guest gets.
@@ -552,9 +553,10 @@ fn run_inner<B: Backend>(
     let rings = Arc::new(Rings(AtomicU64::new(0)));
     let (vm, facts) =
         B::create(&VmConfig { cpus, ram: RAM }, own, rings.clone()).expect("a machine");
-    if let Some(image) = image {
-        let image = ImageFile::open(image).expect("a packed image");
-        vm.map_image(image).expect("it's the first one");
+    if let Some(file) = image {
+        let image = ImageFile::open(file).expect("a file of whole blocks");
+        let at = vm.map_image(image).expect("room for one image");
+        assert_eq!(at, facts.images_base, "the guest looks there");
     }
     let vm = Arc::new(vm);
     let ram = vm.ram();
@@ -872,7 +874,7 @@ mod tests {
     use carrick_elf::*;
     use carrick_machine::{
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
-        Sealed, Seat, Seated,
+        Sealed, Seat, Seated, WallTime,
     };
     use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
@@ -945,6 +947,7 @@ mod tests {
             ram.listen(move |at, len| news.heard.lock().unwrap().push((at, len)));
             let facts = HostFacts {
                 counter_hz: NonZeroU64::new(1).unwrap(),
+                wall: WallTime(0),
                 max_ram: cfg.ram,
                 images_base: Gpa(0),
                 images_len: 0,

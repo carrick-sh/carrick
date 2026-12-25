@@ -336,6 +336,20 @@ pub fn see(words: &[u8], at: u64, pages: u64) {
     title(&line[..words.len() + pages as usize]);
 }
 
+/// Waits until this child has ended, and leaves it there: waitid(2). If this process doesn't want to hear of its children, there is
+/// none any more.
+pub fn has_ended(child: u64) {
+    const P_PID: u64 = 1;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 1 << 24;
+    const ECHILD: i64 = -10;
+    let mut info = [0u64; 16];
+    let at = info.as_mut_ptr() as u64;
+    let answer = call(WAITID, [P_PID, child, at, WEXITED | WNOWAIT]);
+    if answer != ECHILD {
+        must(answer);
+    }
+}
 /// prctl(2): whether a process leaves a core dump.
 pub const PR_SET_DUMPABLE: u64 = 4;
 /// For a program whose children end by a fault: there is no core dump of this process, nor of its children from now on. Whoever

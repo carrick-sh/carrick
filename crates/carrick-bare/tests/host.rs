@@ -9,7 +9,7 @@ use carrick_machine::{
 };
 use carrick_wire::{
     Atomics, BootRecord, CrashRecord, ElfNote, KernelNote, PROTOCOL, PersonalityName,
-    RegisterValue, bytes_of,
+    RegisterValue, WallTime, bytes_of,
 };
 use std::{
     io,
@@ -81,6 +81,7 @@ impl Backend for FakeVm {
             .collect();
         let facts = HostFacts {
             counter_hz: NonZeroU64::new(COUNTER_HZ).expect("non-zero"),
+            wall: WallTime(0),
             max_ram: cfg.ram,
             images_base: Gpa(IMAGES_BASE),
             images_len: IMAGES_LEN,
