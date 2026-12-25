@@ -1186,6 +1186,35 @@ fn a_child_is_killed_before_it_knows_its_number() {
         stop(one.host)
     })
 }
+/// The number is in the parent's memory before the child is there. The parent is held on its way to that word, and nobody comes to the
+/// child's first place, though a CPU is free. So a child in the same memory finds it at its first look.
+#[test]
+fn a_parent_has_the_number_before_there_is_a_child() {
+    const PLACE: u64 = GIVES as u64;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.forks_like_glibc(child, 2, [GIVES, 0]);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_parent_has_the_number_before_there_is_a_child", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        host.hold(PLACE);
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        assert_eq!(held, [PLACE], "the child is there before its number");
+        host.let_go(PLACE);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve_until(&mut host, 1, EXITED);
+        stop(host)
+    })
+}
 /// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
 /// sends none here, so that one can't be mistaken for it. `a_signal_reaches_whom_it_means` asks real Linux.
 #[test]
@@ -2845,7 +2874,7 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// Nobody has touched [`OWN`] yet: with that page there would be one more.
 const PLACES: u32 = 27;
 /// `vfork` copies no mapping and no page table.
-const PLACES_OF_A_VFORK: u32 = 20;
+const PLACES_OF_A_VFORK: u32 = 17;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
