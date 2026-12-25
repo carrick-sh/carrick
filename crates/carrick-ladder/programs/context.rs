@@ -645,17 +645,14 @@ fn a_child_with(value: u64, change: Change) {
         say(b"    signal ", signal.into());
         say(b"      code ", info.code.into());
         let address = info.pid as u32 as u64 | u64::from(info.uid) << 32;
-        // A stack is somewhere else in each run, and the program's code after each change. So for those two it says how far it is from
-        // something that it knows.
+        // A stack is somewhere else in each run, and how much a signal puts there is the CPU's business. The program's code is somewhere
+        // else after each change, so here it says how far that is from something that it knows.
         let from = |place: u64| address.wrapping_sub(place) as i64;
-        let near = |place: u64| (-4096..4096).contains(&from(place));
-        let [frame, code] = [FRAME.load(Ordering::SeqCst), rights as *const () as u64];
-        if near(frame) {
-            say(
-                b"      address, from the signal's information ",
-                from(frame),
-            )
-        } else if near(code) {
+        let code = rights as *const () as u64;
+        const NEAR_THE_FRAME: i64 = 1 << 20;
+        if (-NEAR_THE_FRAME..NEAR_THE_FRAME).contains(&from(FRAME.load(Ordering::SeqCst))) {
+            title(b"      address on its stack")
+        } else if (-4096..4096).contains(&from(code)) {
             say(b"      address, from the function `rights` ", from(code))
         } else {
             say(b"      address ", address as i64)
