@@ -14,7 +14,7 @@ use carrick::{Machine, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
-    programs::{Case, Did, Form, TargetArch, does_without, findings, slice_2, unfinished},
+    programs::{Case, Did, Form, ON_ONE, TargetArch, does_without, findings, slice_2, unfinished},
     run::{digest, launch_case},
     soft_arm64::too_slow_here,
 };
@@ -77,10 +77,11 @@ fn does(case: &Case) -> Result<Did, String> {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // In `init` and `kills` a child computes for ever, and there are no time slices yet. So on one CPU process 1 would never get a
     // turn again. `thousand` needs 84 MiB.
-    let machine = Machine::builder(kernel).cpus(2).memory(memory_for(case));
+    let cpus = if ON_ONE.contains(&case.name) { 1 } else { 2 };
+    let machine = Machine::builder(kernel).cpus(cpus).memory(memory_for(case));
     let machine = machine.start(HANGS.time()).map_err(says)?;
     let running = machine.run(launch_case(case)).map_err(says)?;
-    let without = does_without(case);
+    let without = does_without(case, host());
     let hangs = thread::scope(|all| {
         let (over, ended) = channel();
         let (machine, program) = (&machine, &running);
