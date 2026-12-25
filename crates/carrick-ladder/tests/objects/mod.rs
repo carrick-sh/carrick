@@ -336,6 +336,8 @@ fn a_cut_shows_the_same_bytes() {
     alone_with_files("objects::a_cut_shows_the_same_bytes", |cx| {
         let files = Files::new(&['a', 'b'].map(|name| (name, text(name, OF * PAGE))));
         for round in 0..6 {
+            // The same in every run, so that a planted mistake is always noticed at the same place.
+            cx.always_as(round as u32);
             // A page alone, or with its neighbours.
             Fake::brings(Pages([1, 16][round % 2]));
             let space = Active::own(cx);
