@@ -242,14 +242,6 @@ impl<S: Sys> Layout<S> {
             is_ahead: false,
         }
     }
-    /// Somebody has touched a page of the mapping that starts there.
-    fn is_touched_at(&mut self, start: UserVa, access: Access) {
-        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
-        if !unnoticed && !wrong!(ATouchLeavesNoTrace) {
-            let mapping = self.mappings.get_mut(&start);
-            must(mapping, "it was there just now").is_touched = true
-        }
-    }
     /// All of them, from the lowest on, and where each starts.
     fn each(&self) -> impl Iterator<Item = (UserVa, &Mapping<S>)> {
         let mut next = UserVa::new(0);
@@ -1592,33 +1584,36 @@ impl<S: Sys> Space<S> {
             return Err(NotYet::Lacks(needs));
         }
         // Nothing can fail from here on.
-        if !mapping.is_touched {
-            layout.is_touched_at(start, access)
+        let was_touched = mapping.is_touched;
+        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
+        if !was_touched && !unnoticed && !wrong!(ATouchLeavesNoTrace) {
+            let mapping = layout.mappings.get_mut(&start);
+            must(mapping, "it was there just now").is_touched = true
         }
-        if let Some(list) = has
-            .list
-            .take_if(|_| needs.room || (needs.list && !wrong!(ASharedListIsChanged)))
-        {
-            match has.room.take_if(|_| needs.room) {
-                Some(room) => layout.front.add(nr, room, list),
-                None => {
-                    self.own_list(at, layout, nr, list);
-                    if wrong!(TheNewListLeavesOneOut) && matches!(found, Found::Shared(_)) {
-                        *layout.front.slot_mut(page) = PageSlot::empty()
-                    }
-                }
-            }
-        }
-        let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
+        self.put_list(at, layout, page, &needs, has);
+        // Before any entry says that it may run.
+        let forgets = match &does {
+            Does::Keep => false,
+            Does::Show(_) => wrong!(ImageCodeNotPublished),
+            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) => wrong!(ZerosNotPublished),
+        };
         let was_there = matches!(does, Does::Keep);
-        let new = does.page(&mut has.page, rights);
+        let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
+        let new = does.page(&mut has.page);
         if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(layout.front.slot_mut(page).share());
         }
+        if let Some(new) = &new
+            && rights.execute
+            && !forgets
+        {
+            S::A::publish_code(new.frame())
+        }
         self.replace(at, &mut layout.front, page, new, Some(rights), has);
         if is_an_images {
-            self.show_more_of_the_image(at, layout, page, rights)
+            self.show_neighbours(at, me, layout, page, rights)
         }
         // The page was there, and only its entry wasn't. So it is with the others, if this is a new child.
         if was_there && (!writes || wrong!(AWriteBringsToo)) {
@@ -1627,15 +1622,39 @@ impl<S: Sys> Space<S> {
         }
         Ok(layout.front.frame(page))
     }
+    /// The page's block is there after this, and its list is the space's own, if the touch needs that.
+    fn put_list(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        page: UserVa,
+        needs: &Needs,
+        has: &mut Supplies<S>,
+    ) {
+        let takes = needs.room || (needs.list && !wrong!(ASharedListIsChanged));
+        let Some(list) = has.list.take_if(|_| takes) else {
+            return;
+        };
+        let nr = BlockNr::of(page);
+        if let Some(room) = has.room.take_if(|_| needs.room) {
+            return layout.front.add(nr, room, list);
+        }
+        let leaves_out =
+            wrong!(TheNewListLeavesOneOut) && matches!(layout.front.find(page), Found::Shared(_));
+        self.own_list(at, layout, nr, list);
+        if leaves_out {
+            *layout.front.slot_mut(page) = PageSlot::empty()
+        }
+    }
     /// Somebody reads a page of an image for the first time. The pages around it come too, as far as they are the same mapping's
     /// and the file's, and their places are empty.
     ///
-    /// It takes no memory: they have their block and their page table together with that page. And nobody flushes, because no CPU
-    /// remembers that there was nothing. Whoever writes brings only that one page: the first write to a page that is there
-    /// already is a flush.
-    fn show_more_of_the_image(
+    /// It takes no memory: they have their block together with that page. Whoever writes brings only that one page: the first write
+    /// to a page that is there already is a flush.
+    fn show_neighbours(
         &self,
         at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
         layout: &mut Layout<S>,
         page: UserVa,
         rights: Rights,
@@ -1656,7 +1675,8 @@ impl<S: Sys> Space<S> {
             end.min(end_of(*start, mapping.pages))
         };
         let first = UserVa::new(around).map_or(*start, |around| around.max(*start));
-        for va in each_page(VaRange::up_to(first, end)) {
+        let around = VaRange::up_to(first, end);
+        for va in each_page(around) {
             let is_free = matches!(layout.front.find(va), Found::Nothing);
             if va == page || !is_free && !wrong!(NeighboursCoverAnOwnPage) {
                 continue;
@@ -1672,18 +1692,14 @@ impl<S: Sys> Space<S> {
             if rights.execute && !wrong!(ANeighboursCodeNotPublished) {
                 S::A::publish_code(its)
             }
-            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its));
-            self.tables.with(at, |tables, _| {
-                tables.fill(layout.front.turn(one_page(va)), rights, Old::Gone, None);
-                tables.publish()
-            })
+            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its))
         }
+        self.enter(at, me, &mut layout.front, around, rights)
     }
     /// Somebody has read `page` or run it, and it was there without an entry. Now all others get one that are there too, in its
     /// block and in the same mapping. Otherwise a child that reads what its parent has would take a fault for each.
     ///
-    /// It takes no memory, because they have the page table of that page. And nobody flushes, because no CPU remembers that there was
-    /// nothing. A write brings its own page only: whoever writes to a page that has an entry already, and that others have
+    /// It takes no memory. A write brings its own page only: whoever writes to a page that has an entry already, and that others have
     /// too, has to flush.
     fn bring_neighbours(
         &self,
@@ -1705,6 +1721,18 @@ impl<S: Sys> Space<S> {
         } else {
             VaRange::up_to(first, end)
         };
+        self.enter(at, me, front, around, rights)
+    }
+    /// All pages of `around` that are there get an entry, if they have none. They are in one block, and somebody has just touched one
+    /// of them. So they have a page table. And nobody flushes, because no CPU remembers that there was nothing.
+    fn enter(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        front: &mut Front<S>,
+        around: VaRange,
+        rights: Rights,
+    ) {
         let mut turns = Turns(Some(around), AT_ONCE);
         while let Some(turn) = turns.next(front) {
             // Whoever is killed needs none of them, and has the page that it asked for.
@@ -1772,22 +1800,8 @@ enum Does<S: Sys> {
     Fill(Option<Copied>),
 }
 impl<S: Sys> Does<S> {
-    /// The page that goes there, with its bytes. If it's one of the space's own, that is `own`. A CPU can run what is in it, before any
-    /// entry says that it may.
-    fn page(self, own: &mut Option<Counted<S>>, rights: Rights) -> Option<PageRef<S>> {
-        let forgets = match &self {
-            Does::Keep => false,
-            Does::Show(_) => wrong!(ImageCodeNotPublished),
-            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
-            Does::Fill(None) => wrong!(ZerosNotPublished),
-        };
-        let new = self.bytes(own)?;
-        if rights.execute && !forgets {
-            S::A::publish_code(new.frame())
-        }
-        Some(new)
-    }
-    fn bytes(self, own: &mut Option<Counted<S>>) -> Option<PageRef<S>> {
+    /// The page that goes there, with its bytes. If it's one of the space's own, that is `own`.
+    fn page(self, own: &mut Option<Counted<S>>) -> Option<PageRef<S>> {
         match self {
             Does::Keep => None,
             Does::Show(its) => Some(its),
