@@ -388,7 +388,8 @@ impl<S: Sys> Stream<S> {
         self.channel.gate.with(at, |flow, _| {
             let inbox = &mut flow.incoming_mut().inbox;
             let found = inbox.found();
-            if found == Found::Nothing || !wrong!(OneByteIsEnoughToCount) {
+            let wants = found == Found::Nothing || !wrong!(OneByteIsEnoughToCount);
+            if wants && !wrong!(ALookAsksForNothing) {
                 inbox.want_more()
             }
             found
