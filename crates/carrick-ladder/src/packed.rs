@@ -18,7 +18,7 @@ use std::{
     io::{self, Read},
     iter,
 };
-use tar::{Archive, EntryType};
+use tar::Archive;
 
 /// What the cases of one entry find on carrick.
 pub struct ForCarrick {
@@ -103,19 +103,19 @@ fn unpacked(packer: &mut Packer<'_>, archive: impl Read) -> io::Result<()> {
         };
         let (kind, path) = (head.entry_type(), at(&entry.path_bytes())?);
         let leads_to = entry.link_name_bytes().unwrap_or_default().into_owned();
-        let packed = match kind {
-            EntryType::Directory => packer.folder(&path, about),
-            EntryType::Symlink => packer.link(&path, about, &leads_to),
-            EntryType::Link => {
-                names.push((path, at(&leads_to)?));
-                Ok(())
-            }
-            EntryType::Regular => {
-                let mut bytes = Vec::new();
-                entry.read_to_end(&mut bytes)?;
-                packer.file(&path, about, Contents::Here(bytes))
-            }
-            other => return Err(io::Error::other(format!("{path:?} is a {other:?}"))),
+        let packed = if kind.is_dir() {
+            packer.folder(&path, about)
+        } else if kind.is_symlink() {
+            packer.link(&path, about, &leads_to)
+        } else if kind.is_hard_link() {
+            names.push((path, at(&leads_to)?));
+            Ok(())
+        } else if kind.is_file() {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            packer.file(&path, about, Contents::Here(bytes))
+        } else {
+            return Err(io::Error::other(format!("{path:?} is a {kind:?}")));
         };
         packed.map_err(io::Error::other)?
     }
