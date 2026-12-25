@@ -36,6 +36,13 @@ fn letter(room: usize) -> i64 {
     }
 }
 
+/// Lets the others run for a while.
+fn give_way() {
+    for _ in 0..100 {
+        must(call(SCHED_YIELD, []));
+    }
+}
+
 fn main(_: Start) {
     // Mostly it says that there is no number 3.
     call(DUP3, [3, 0, 0]);
@@ -78,19 +85,25 @@ fn main(_: Start) {
     say(b"  its parent ", letter(1));
 
     title(b"a child waits, and is killed");
-    let ready = Pipe::new();
-    let child = fork();
-    if child == 0 {
-        ready.writer().give(1);
-        say(b"  this never comes ", letter(64));
-        exit(0)
+    // It can say that it's about to read, and nobody can ask whether it does. So the parent gives way before the kill, and there are a
+    // hundred of them: on Linux 1,000 of 1,000 waited by then, and without giving way 20 to 35 of 1,000.
+    let mut killed = 0;
+    for _ in 0..100 {
+        let ready = Pipe::new();
+        let child = fork();
+        if child == 0 {
+            ready.writer().give(1);
+            say(b"  this never comes ", letter(64));
+            exit(0)
+        }
+        let ready = ready.reader();
+        ready.take();
+        ready.close();
+        give_way();
+        must(call(KILL, [child, SIGKILL]));
+        killed += i64::from(end_of(child) & 0x7f == SIGKILL as u32);
     }
-    ready.reader().take();
-    must(call(KILL, [child, SIGKILL]));
-    say(
-        b"  the signal that has ended it ",
-        (end_of(child) & 0x7f).into(),
-    );
+    say(b"  of 100 the signal has ended ", killed);
     title(b"more 1");
     say(b"  the next letter ", letter(64));
 
@@ -109,6 +122,8 @@ fn main(_: Start) {
     let ready = ready.reader();
     ready.take();
     ready.take();
+    // Most likely both wait now.
+    give_way();
     title(b"more 2");
     let found = found.reader();
     let (one, two) = (found.take(), found.take());

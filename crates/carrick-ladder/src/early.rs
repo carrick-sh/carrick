@@ -50,6 +50,7 @@ pub struct Later {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Until {
     /// This slice brings what is missing. The case keeps it early, as its own do, and has to pass with them.
+    /// If the slice has no list here yet, whoever makes that finds the case by this.
     Slice(u8),
     /// No slice has its calls yet. Once carrick has all of them, it has to pass.
     ItsCalls,
@@ -333,7 +334,11 @@ const SLICE_3_FILES: Early = Early {
         part("whatfiles-others", "whatfiles", &["others"]),
     ],
     not_ready: &[],
-    later: &[],
+    later: &[Later {
+        case: "readonly-running",
+        until: Until::Slice(6),
+        why: "somebody runs that program, and Linux says ETXTBSY. Carrick says EROFS on purpose, until files can be written",
+    }],
 };
 
 /// A line for an image's own shell. It finds what Docker gives to a container's first program.

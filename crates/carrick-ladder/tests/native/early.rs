@@ -424,7 +424,9 @@ fn a_case_for_later_keeps_no_slice_early() {
             let its = TargetArch::ALL.into_iter().any(its);
             assert!(its, "slice {} has no case {case}: {why}", early.slice);
             if let Until::Slice(slice) = until {
-                let comes = SLICES.iter().any(|other| other.slice == *slice);
+                // A slice behind all of these has no list yet. Whoever makes that finds the case here.
+                let comes = SLICES.iter().any(|other| other.slice == *slice)
+                    || SLICES.iter().all(|other| other.slice < *slice);
                 assert!(
                     comes && *slice > early.slice,
                     "{case} has waited for slice {slice}, and that isn't early any more: {why}"

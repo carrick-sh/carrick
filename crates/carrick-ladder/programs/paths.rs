@@ -7,7 +7,7 @@
 //! The pages don't say in which order the mistakes are looked for, nor what a path means that goes on behind a file. Real Linux has
 //! answered that.
 //!
-//! `paths all` tries every path of up to four parts from nine names. `paths older` asks the calls that arm64 doesn't have, and the ones
+//! `paths all` tries every path of two to four parts from nine names. `paths older` asks the calls that arm64 doesn't have, and the ones
 //! that stand for them there.
 
 mod shared;
@@ -499,6 +499,8 @@ fn what_a_descriptor_remembers() {
     ] {
         let which = must(open(path, flags));
         say(words, still_has(which));
+        // `F_GETFL` never shows `O_CLOEXEC`.
+        say(b"    F_GETFD ", call(FCNTL, [which, F_GETFD]));
         must(call(CLOSE, [which]));
     }
     title(b"`fcntl` on O_PATH");
@@ -673,7 +675,7 @@ const PLACES: [&CStr; 15] = [
     c"/tree/folder/folder",
 ];
 /// For each first and second name it says two numbers. They stand for where all the paths lead that begin so: once with a link at the
-/// end followed, and once not. If one of them differs, one of its 92 paths leads elsewhere.
+/// end followed, and once not. If one of them differs, one of its 91 paths leads elsewhere, or one of them with a slash at its end.
 fn all() {
     let mut places = [0u64; PLACES.len()];
     for (place, path) in places.iter_mut().zip(PLACES) {
