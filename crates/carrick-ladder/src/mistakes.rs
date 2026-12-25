@@ -216,6 +216,14 @@ carrick_wire::mistakes! {
     /// Nobody names a program, one of the slice isn't timed yet, and the slice could close.
     NobodyMissesAProgram => ["carrick-ladder times::tests::only_all_of_them_close_a_slice"
         says "assertion `left == right` failed"];
+    /// `against-docker` should time a fork with 64 MiB in use, and tells the program nothing of that. It does so on both sides, so
+    /// they agree.
+    NobodyAsksForTheMemory => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
+    /// The time without a round has one. So a fork is taken for a part of the memory's first touch.
+    TheFirstTouchForksToo => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
+    /// What the first touch took is still in what is said to be the rounds alone.
+    TheFirstTouchStaysIn => ["carrick-ladder times::tests::the_first_touch_is_said_by_itself"
+        says "assertion `left == right` failed"];
     /// Carrick has all that a program asks for, and nobody hears that it should be timed now.
     AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
         says "hello lacks nothing"];

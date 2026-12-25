@@ -506,35 +506,90 @@ pub fn named(name: &str) -> &'static Spec {
 /// How often a timed program does what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rounds(pub u32);
-/// A program that `against-docker` times.
+/// A program that `against-docker` times, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timed {
+    /// Whoever wants only this one names it so. No two have the same.
+    pub name: &'static str,
     pub program: &'static str,
-    /// Its one argument. A program without one always does the same.
+    /// Its first argument. A program without one always does the same.
     pub rounds: Option<Rounds>,
+    /// What it has in use before its first round: its other arguments, and only `forks` takes them.
+    pub memory: Option<Memory>,
 }
-/// Two of slice 1, and three of slice 2. In Docker each of them has to take a second at least, on every machine that we time.
+/// Memory that a program writes to before its first round, once to each page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub mib: u32,
+    pub then: Then,
+}
+/// What the program does with it in each round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    Nothing,
+    /// It writes to one page after each fork.
+    Writes,
+}
+impl Timed {
+    const fn plain(program: &'static str, rounds: Option<Rounds>) -> Timed {
+        Timed {
+            name: program,
+            program,
+            rounds,
+            memory: None,
+        }
+    }
+    const fn forks_with(name: &'static str, mib: u32, then: Then, rounds: Rounds) -> Timed {
+        Timed {
+            name,
+            memory: Some(Memory { mib, then }),
+            ..Timed::plain("forks", Some(rounds))
+        }
+    }
+    /// What stands behind its name, in Docker and on carrick.
+    pub fn args(&self) -> Vec<String> {
+        let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
+        let memory = self.memory.filter(|_| !wrong!(NobodyAsksForTheMemory));
+        let mib = memory.map(|Memory { mib, .. }| mib.to_string());
+        let writes = memory.filter(|memory| memory.then == Then::Writes);
+        let writes = writes.map(|_| "written".to_owned());
+        rounds.into_iter().chain(mib).chain(writes).collect()
+    }
+    /// The same without a round, if it has memory: it starts, writes to all of that for the first time, and ends.
+    pub fn first_touch(&self) -> Option<Timed> {
+        let none = Rounds(if wrong!(TheFirstTouchForksToo) { 1 } else { 0 });
+        self.memory.map(|_| Timed {
+            rounds: Some(none),
+            ..*self
+        })
+    }
+}
+/// What `forks` writes if it has done all of this: so many forks, and so many writes to its memory.
+pub fn forks_says(rounds: u32, memory: Memory) -> String {
+    let Memory { mib, then } = memory;
+    let again = match then {
+        Then::Nothing => 0,
+        Then::Writes => rounds,
+    };
+    // A page has 4 KiB.
+    let writes = mib * 256 + again;
+    format!("children that came and went: {rounds}\nwrites that its pages have seen: {writes}\n")
+}
+/// Two of slice 1, and the others of slice 2. In Docker each of them has to take a second at least, on every machine that we time.
+///
+/// #4800 is about a fork of a program that has much memory in use, so `forks` is here with 1, 64 and 512 MiB too. How long one
+/// takes in Docker depends on whether its Linux uses huge pages: with 64 MiB it was 0.14 ms on one machine that does, and 5 ms on a
+/// busy one that hardly does. These rounds are for the first kind. On the other one, fewer are enough.
 pub const TIMED: &[Timed] = &[
-    Timed {
-        program: "calls",
-        rounds: None,
-    },
-    Timed {
-        program: "lines",
-        rounds: None,
-    },
-    Timed {
-        program: "forks",
-        rounds: Some(Rounds(45_000)),
-    },
-    Timed {
-        program: "pingpong",
-        rounds: Some(Rounds(300_000)),
-    },
-    Timed {
-        program: "rewrite",
-        rounds: Some(Rounds(100)),
-    },
+    Timed::plain("calls", None),
+    Timed::plain("lines", None),
+    Timed::plain("forks", Some(Rounds(45_000))),
+    Timed::forks_with("forks-1-mib", 1, Then::Nothing, Rounds(45_000)),
+    Timed::forks_with("forks-64-mib", 64, Then::Nothing, Rounds(10_000)),
+    Timed::forks_with("forks-64-mib-written", 64, Then::Writes, Rounds(10_000)),
+    Timed::forks_with("forks-512-mib", 512, Then::Nothing, Rounds(3_000)),
+    Timed::plain("pingpong", Some(Rounds(300_000))),
+    Timed::plain("rewrite", Some(Rounds(100))),
 ];
 /// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
@@ -635,9 +690,14 @@ const SLICE_2: &[Case] = &[
         args: &["exit", "orphan"],
         ..Case::plain("storm")
     },
-    // `against-docker` times these two, and `rewrite`. There they do far more: `programs::TIMED`.
+    // `against-docker` times `forks`, `pingpong` and `rewrite`. There they do far more: `programs::TIMED`.
     Case {
         args: &["1000"],
+        ..Case::plain("forks")
+    },
+    Case {
+        name: "forks-memory",
+        args: &["100", "1", "written"],
         ..Case::plain("forks")
     },
     Case {
@@ -1219,6 +1279,24 @@ mod tests {
             !cases.any(|case| case.name == *name) || !before.insert(*name)
         });
         wrong.map(|(name, _)| *name).collect()
+    }
+    /// These are the ones that #4800 wants. A program that is told less does less, and on both sides, so `against-docker` itself
+    /// wouldn't notice. `each_timed_fork_has_its_memory` shows that it does what it is told.
+    #[test]
+    fn a_timed_fork_is_told_all() {
+        let told = |timed: Timed| timed.args().join(" ");
+        let with_memory = TIMED.iter().filter_map(|timed| {
+            let touch = timed.first_touch()?;
+            Some([timed.name.to_owned(), told(*timed), told(touch)])
+        });
+        let all: Vec<_> = with_memory.collect();
+        let want = [
+            ["forks-1-mib", "45000 1", "0 1"],
+            ["forks-64-mib", "10000 64", "0 64"],
+            ["forks-64-mib-written", "10000 64 written", "0 64 written"],
+            ["forks-512-mib", "3000 512", "0 512"],
+        ];
+        assert_eq!(all, want, "what forks is told")
     }
     /// A name without a case would stay for ever, because nothing runs that could take it off.
     #[test]

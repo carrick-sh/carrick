@@ -1,7 +1,7 @@
 {
   "program": "forks",
   "arch": "aarch64",
-  "program_sha256": "c6f5af8ab9334d34f5b5c82768b574513b2cae8dd509ae4b38f541c400f3b87c",
+  "program_sha256": "f5e7b87d1de47aa66f77f6a5fb7e910a1c2f648db4d44646c96257cc2ca601ba",
   "args": [
     "1000"
   ],

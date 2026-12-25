@@ -944,6 +944,21 @@ On four CPUs, one storm begins after the other until two exits, two forks, a for
 
 **Timed against Docker:** `forks` with 45,000 children, `pingpong` with 300,000 bytes, and `rewrite` with 100 rounds. At most twice as long, each by itself, on bare-metal KVM and on the m4. A test of the same programs does far less.
 
+`forks` runs four more times, with memory in use that it has written to before its first fork (#4800):
+
+| `against-docker NAME` | In use | Forks | After each fork |
+|---|---|---|---|
+| `forks-1-mib` | 1 MiB | 45,000 | |
+| `forks-64-mib` | 64 MiB | 10,000 | |
+| `forks-64-mib-written` | 64 MiB | 10,000 | the parent writes to one page |
+| `forks-512-mib` | 512 MiB | 3,000 | |
+
+- *The first touch of that memory is in the time, and is also said by itself.* The more forks, the less of it shows, and it takes carrick 5 to 8 times as long as Docker (#4821). So each of the four runs once more without a fork, by turns too. The tool says how many times Docker's median that is, and what is left for the forks alone. That gets no answer of its own, because it ends within a second.
+- *The program counts its writes.* Without that, both sides could leave the memory out and agree. `a_timed_fork_is_told_all` has what each is told. `each_timed_fork_has_its_memory` runs all four on real Linux, and `each_timed_fork_fits` on carrick, in a machine as large as the tool's, each with five forks.
+- *How many forks are enough depends on Docker's Linux.* With huge pages 64 MiB took 0.14 ms for each fork, and 5 ms on a busy machine that hardly has any. The tool prints that setting, but not on a Mac. Where a turn takes minutes, start it with fewer: `forks-512-mib=300`. *(The cause is likely, not proven.)*
+
+*Planted:* `NobodyAsksForTheMemory`, `TheFirstTouchForksToo`, `TheFirstTouchStaysIn`.
+
 `against-docker` has three answers. If there are several programs, the worst one counts, and too slow is worse than no measure:
 
 | Answer | Ends with | When |
