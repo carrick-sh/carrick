@@ -3,7 +3,7 @@
   "arch": "x86_64",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "2de8c60567e018b273cbb7d2899e09084bb73ce417c1a2c8a2a415f6d46814c6",
+    "runner_sha256": "7614c8f2396fd498e2343de059ce441cbf24850be25b4b7bd0d97716bbe964af",
     "runs": 20
   },
   "status": {
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "7f9a8cd1c27424f5f942569f00adcedb93639358af77f2a7f9fdb10794ea8e50",
     "noticed": [
       158
     ],

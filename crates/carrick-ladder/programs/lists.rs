@@ -6,7 +6,8 @@
 //! the same image. It asks statx(2), getdents64(2), readlink(2) and read(2).
 //!
 //! **What depends on how somebody stores files is left out:** a folder's size, how many links it has and when it was written, and how
-//! many blocks a file takes. So is what isn't the image's: `/dev`, `/proc` and `/sys`, and what Docker puts beside it.
+//! many blocks a file takes. So is what isn't the image's: `/dev`, `/proc` and `/sys`, and what Docker and our listener
+//! put beside it.
 //!
 //! `lists FOLDER` begins there and not at the root. `lists ours` goes to what our own image has for every CPU, so not to its programs, and
 //! not to the folder with the same empty file some thousand times.
@@ -18,11 +19,13 @@ use shared::*;
 use shared_files::*;
 
 /// What Docker adds to an image, or mounts over it: `docker create`, and `docker export` of what it has made. And the folder that this
-/// program is in, if the image is somebody else's.
-const NOT_THE_IMAGES: [&[u8]; 9] = [
+/// program is in, if the image is somebody else's. While somebody listens to its calls, the listener's socket is there too:
+/// `src/listen.rs`.
+const NOT_THE_IMAGES: [&[u8]; 10] = [
     b"/.dockerenv",
     b"/carrick",
     b"/dev",
+    b"/listener",
     b"/proc",
     b"/sys",
     b"/etc/hostname",

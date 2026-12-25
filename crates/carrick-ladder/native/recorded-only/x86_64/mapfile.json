@@ -2,9 +2,9 @@
   "program": "mapfile",
   "arch": "x86_64",
   "program_sha256": "ad261fcbc49a131cb141215083abf6c5001961a17464f0a14b01ea2f09540a54",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "45e7fae1f2592ff963c8593d8e5b2d1cb40ab3fad765766108664ef3f526126c",
+    "runner_sha256": "b14420db05d3a325b7ae512979feb2475af5f753704c52e6d6c46c32d676c270",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "f350f3f74d53b70d6b11dd3268c03f931dfe9245ce78842f1276963cd31be988",
     "noticed": [
       0,
       1,

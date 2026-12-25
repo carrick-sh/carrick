@@ -5,7 +5,7 @@
   "args": [
     "pi-mistakes"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "51c61f4af454560b65eb698dba746069b1787c8d748731e87fe8c3f2916c61e4",
+    "by_sha256": "04d267bf93ab5719d977ffc8a41d2c189f4f51fb2758bcb09c4b318e80a4215a",
     "noticed": [
       1,
       9,

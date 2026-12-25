@@ -5,7 +5,7 @@
   "args": [
     "signals"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "82718b07ca58755ee6eb02ab6da1f1be79c6438f79f99caf2d384296894513e2",
+    "by_sha256": "a9933ef3d28bf37589a6d32b7fca4c4439d7876f674a20b581d556faf07ff577",
     "noticed": [
       1,
       9,
