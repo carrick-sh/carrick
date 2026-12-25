@@ -65,6 +65,15 @@ impl Host {
     pub fn let_go_waker(&mut self, cpu: CpuId) {
         self.let_go(Host::WAKES + u64::from(cpu.0))
     }
+    /// The same for a CPU that has slept and has just been woken, and this for each CPU.
+    pub const WOKEN: u64 = Host::WAKES + 64;
+    /// From now on this CPU stops once somebody has woken it, before it looks why. So whoever was to run there waits for another CPU.
+    pub fn hold_woken(&mut self, cpu: CpuId) {
+        self.hold(Host::WOKEN + u64::from(cpu.0))
+    }
+    pub fn let_go_woken(&mut self, cpu: CpuId) {
+        self.let_go(Host::WOKEN + u64::from(cpu.0))
+    }
     /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
     /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.
     pub fn hold(&mut self, at: u64) {
@@ -263,6 +272,12 @@ impl Host {
 /// How often that has happened, over all CPUs. For a test that is itself in the kernel, and [`Host::counts`] for one outside.
 pub fn total(what: Count) -> u64 {
     counts(&machine().ram, machine().record())[what as usize]
+}
+
+/// For a test that is itself in the kernel: it stops here if its other half [holds](Host::hold) this place, which is no address of a
+/// program. It may have no lock.
+pub fn stops_at(place: u64) {
+    machine().stop_if_held(place, 1)
 }
 
 /// All that this CPU has sent is the host's from here on.
