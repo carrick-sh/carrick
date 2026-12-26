@@ -317,12 +317,21 @@ esac
             let path = env::var("PATH").expect("where programs are");
             let path = format!("{}:{path}", root.join("bin").display());
             let mut sh = Command::new("sh");
-            sh.current_dir(&root).env("PATH", path).args(what);
+            sh.current_dir(&root).env("PATH", path);
+            sh.env("TMPDIR", root.join("tmp")).args(what);
             sh.output().expect("sh")
         };
-        assert!(run(&["-c", "chmod +x bin/cargo"]).status.success());
+        assert!(
+            run(&["-c", "chmod +x bin/cargo && mkdir tmp"])
+                .status
+                .success()
+        );
         let out = run(&[&["scripts/miri.sh"], asked].concat());
         let said = String::from_utf8([out.stdout, out.stderr].concat()).expect("text");
+        assert!(
+            run(&["-c", "rmdir tmp"]).status.success(),
+            "it leaves files behind: {asked:?}"
+        );
         let ran = fs::read_to_string(root.join("ran")).unwrap_or_default();
         (said, out.status.success(), ran)
     }

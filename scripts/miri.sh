@@ -65,6 +65,7 @@ measure() {
     [ "$share" -ge 1 ] 2>/dev/null && [ "$share" -le "$of" ] 2>/dev/null ||
         { echo "miri.sh times: which share is \"$1\"? 1/20 is the first of 20" >&2; exit 1; }
     all=$(mktemp) its=$(mktemp)
+    trap 'rm "$all" "$its"' EXIT
     # Each program whose tests have a name in the list, with the flags of its last part. The compiler says which tests it has. It's
     # asked without those flags: with several orders it would say each name once for each of them, and in another order each time.
     awk '/^\[/ { flags = $0; sub(/^[^]]*\]/, "", flags) }
@@ -102,7 +103,6 @@ measure() {
         esac
         echo "time $(($(date +%s) - begin)) $result $package $program $test"
     done <"$its"
-    rm "$all" "$its"
     exit $red
 }
 if [ "$asked" = times ]; then measure "$2"; fi
