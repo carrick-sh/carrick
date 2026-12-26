@@ -612,6 +612,113 @@ fn a_newcomer_may_be_faster_than_a_sleeper() {
         },
     )
 }
+/// Which end somebody polls.
+#[derive(Clone, Copy, Debug)]
+enum Polls {
+    Reading,
+    Writing,
+}
+/// CPU 0 polls one end of a pipe that has nothing for it, and is about to sleep. Then CPU 1 does something about it.
+#[test]
+fn what_comes_as_a_poller_falls_asleep() {
+    type Does = fn(&mut Program, &Shared);
+    let closes = |program: &mut Program, pipe: &Shared| {
+        pipe.forget();
+        program.drain()
+    };
+    let rows: [(_, Polls, PollEvents, Does, Option<PollEvents>); 6] = [
+        (
+            "a byte comes",
+            Polls::Reading,
+            PollEvent::IN.into(),
+            |program, pipe| assert_eq!(program.write(&pipe.writing(), b"a", WAITS), Bytes(1)),
+            Some(readable()),
+        ),
+        (
+            "the last writer goes",
+            Polls::Reading,
+            PollEvent::IN.into(),
+            closes,
+            Some(PollEvent::HUP.into()),
+        ),
+        (
+            "a page is read",
+            Polls::Writing,
+            PollEvent::OUT.into(),
+            |program, pipe| {
+                let page = program.read(&pipe.reading(), PAGE, WAITS);
+                assert_eq!(page.unwrap().len(), PAGE)
+            },
+            Some(writable()),
+        ),
+        (
+            "the last reader goes",
+            Polls::Writing,
+            PollEvent::OUT.into(),
+            closes,
+            Some(PollEvent::ERR.into()),
+        ),
+        (
+            "a byte comes for which nobody asks, and the last writer goes",
+            Polls::Reading,
+            PollEvents::NONE,
+            |program, pipe| {
+                assert_eq!(program.write(&pipe.writing(), b"a", WAITS), Bytes(1));
+                pipe.forget();
+                program.drain()
+            },
+            Some(readable().with(PollEvent::HUP)),
+        ),
+        (
+            "somebody kills it",
+            Polls::Reading,
+            PollEvent::IN.into(),
+            |program, _| Fake::kill(program.at, carrick_arch::CpuId(0)),
+            None,
+        ),
+    ];
+    alone("pipe::tests::what_comes_as_a_poller_falls_asleep", || {
+        let (shared, meeting) = (Shared::default(), Barrier::new());
+        on(2, |program| {
+            for (name, end, wanted, does, finds) in rows {
+                if program.cpu == 1 {
+                    program.come(&meeting, 2);
+                    does(program, &shared);
+                    shared.forget();
+                    program.come(&meeting, 2);
+                    program.come(&meeting, 2);
+                    continue;
+                }
+                let [reading, writing] = program.pipe();
+                if let Polls::Writing = end {
+                    program.write(&writing, &[b'-'; FULL], WAITS);
+                }
+                shared.put(&[reading.clone(), writing.clone()]);
+                // It has only its own end from here on.
+                let (its, other) = match end {
+                    Polls::Reading => (reading, writing),
+                    Polls::Writing => (writing, reading),
+                };
+                drop(other);
+                program.drain();
+                let polls = |program: &mut Program| {
+                    let until = Until::default();
+                    if let What::Reading(end) = its.what() {
+                        return end.polls(program.at, program.me, wanted, until);
+                    }
+                    let What::Writing(end) = its.what() else {
+                        panic!("not an end of a pipe")
+                    };
+                    end.polls(program.at, program.me, wanted, until)
+                };
+                let found = program.stops_at(ASLEEP, &meeting, 2, polls);
+                assert_eq!(found.ok(), finds, "{end:?}: {name}");
+                program.come(&meeting, 2);
+                drop(its)
+            }
+        })
+    })
+}
 /// CPUs 0 and 1 write `len` bytes each into a full pipe, and sleep in that order. Then CPU 2 reads one page, and may
 /// kill the first of them.
 fn two_sleep(
