@@ -24,6 +24,7 @@ The pieces of slice 2 are in `SLICE2.md`, and those of slice 3 in `SLICE3.md`. T
 - **There is no line count to hit or to stay under.** What counts is whether the piece keeps to the rules of D3.
 - **The interface has one keeper, builder C.** If a signature is wrong, open a pull request that changes both sides. Don't work round it.
 - **Run `scripts/lint.sh` before you push.** It's what CI runs. If a lint is wrong about a line, write `#[expect(.., reason = "..")]`. If it's often wrong, say so, and it goes.
+- **Run `scripts/ready.sh` before you ask for a review,** and put its text into the mail. It names what a review would find first: an old base, a missing record, a new test that no planted mistake can show to be useful, a red lint. It also says what nobody has checked, so the reviewer knows where to look. Its head stands in it with all its digits, so it says nothing about a later one (#4994).
 
 **What slice 0 taught us**
 
@@ -865,6 +866,7 @@ pub fn plant(id: u32) -> bool;                // for the CPU layers' first lines
   - The file is in no crate, as a script, a workflow or the lock file. Or it's part of the runner, or of `carrick-wire`. Then all are tried.
 
   The rule is in `carrick-ladder/src/reach.rs`, and `list --since COMMIT` says why each one is tried. **It has a gap that we know of:** a change of what ships can make a test of another file notice less. So a pull request tries only these, and a batch, the night and a Mac try them all. If a batch then finds one that a pull request had left out, or may have, the run says so, and that goes into #5011.
+- **A new program stumbles at all of its places,** in the pull request that brings it. So does one whose facts have changed. `memory_may_run_out_anywhere` and `every_wait_may_take_a_while` try only some places of each case, by chance. So #5055 was green alone, and red in its batch. With `--since` they run once more for each case of such a program, alone, and then at all its places. A batch has too many of them for that.
 - **Every test has somebody who runs it.** The runner runs only what a mistake names, and `checks` has no mistakes in its build. So a test that only a planted build runs, and that no mistake and no step of `checks.yml` names, is an error. So is a mistake that a Mac tries with a test that only Linux has. `carrick-ladder/src/sources.rs` reads the sources for both, and any machine says it for all of them, `mistakes.sh list` too. It doesn't see a test that a macro makes.
 - **A crate with many mistakes has a list for each source file,** `src/mistakes/sched.rs` for the hooks in `src/sched.rs`. `mistakes/mod.rs` puts them together. `wrong!` takes the name alone, whichever list it's in.
 - **A test that hangs has caught nothing.** It must end by its own limit, and say what it waited for.

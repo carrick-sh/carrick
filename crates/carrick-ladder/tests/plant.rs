@@ -591,6 +591,37 @@ fn a_test_that_a_mac_lacks_is_named() {
     }
 }
 
+/// A test of a reader has sources in its strings. Those aren't ours, and none of their braces ends a module of ours.
+#[test]
+fn what_a_string_says_is_no_test() {
+    let string = |begin: &str, end: &str| {
+        let words = "mod theirs {\n#[test]\nfn theirs() {}\n}\n}\n    }\n// \\\"";
+        [
+            "mod ours {",
+            "    #[test]",
+            "    fn first<'a>() {",
+            &format!("        let _ = ('\"', '\\'', b'\\\\', {begin}\\"),
+            &format!("{words}{end}); // it's \"done"),
+            "    }",
+            "    #[test]",
+            "    fn second() {}",
+            "}",
+            "#[test]",
+            "fn third() {}",
+        ]
+        .join("\n")
+    };
+    for (begin, end) in [("\"", "\""), ("r##\"\"#", "\"##"), ("br#\"", "\"#")] {
+        let tests = tests_in(&with_tests(&string(begin, end))).expect("one file");
+        let names: Vec<_> = tests.iter().map(|test| test.path()).collect();
+        let ours = ["ours::first", "ours::second", "third"];
+        assert_eq!(names, ours, "a string is code: {begin}");
+        // All of it belongs to the first one, so whoever changes a word there has changed that test.
+        assert!(tests[0].code.contains("fn theirs"), "{:?}", tests[0].code);
+        assert!(tests[0].code.ends_with("\n}\n"), "{:?}", tests[0].code);
+    }
+}
+
 /// Under Miri each program of carrick-ladder takes most of a second to say that it doesn't have the test, and there are dozens.
 #[test]
 fn only_the_program_with_the_test_starts() {
