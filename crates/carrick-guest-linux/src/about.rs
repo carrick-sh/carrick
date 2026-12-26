@@ -252,7 +252,9 @@ impl<S: Sys> About<S> {
             let behind = old.get().checked_sub(pages.start.get());
             let behind = behind.filter(|behind| *behind < pages.pages.bytes());
             match behind {
-                Some(behind) if !wrong!(AMovedWayBackIsForgotten) => UserVa::new(to.get() + behind),
+                Some(behind) if !wrong!(AMovedWayBackIsForgotten) => {
+                    to.get().checked_add(behind).and_then(UserVa::new)
+                }
                 Some(_) | None => Some(old),
             }
         };
