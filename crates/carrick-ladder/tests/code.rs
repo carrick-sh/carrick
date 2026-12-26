@@ -11,22 +11,26 @@ use carrick_arch::PAGE;
 use carrick_bare::{End, TestKernel};
 use carrick_ladder::kernels::{
     MEMORY,
-    code::{PAGES_OF_TEXT, TEXT, says},
+    code::{IMAGE, LONG, PAGES_OF_LONG, PAGES_OF_TEXT, TEXT, begins, says},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_wire::{bytes_of, image::BLOCK};
+use carrick_wire::bytes_of;
 use std::{fs::File, sync::LazyLock};
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| TestKernel {
     image: Some(image()),
     ..machine::kernel("memory", MEMORY)
 });
-/// Only `different_code_at_one_address` looks at it.
+/// Only `different_code_at_one_address` and `a_files_pages_stay_out_of_a_move` look at it.
 fn image() -> File {
     let mut text = vec![0; usize::from(PAGES_OF_TEXT) * PAGE];
     for (page, n) in text.chunks_exact_mut(PAGE).zip(0..) {
         let (code, _) = page.split_at_mut(size_of::<u64>());
         code.copy_from_slice(bytes_of(&says(n)))
+    }
+    let mut long = vec![0; PAGES_OF_LONG * PAGE];
+    for (page, bytes) in long.chunks_exact_mut(PAGE).enumerate() {
+        bytes[0] = begins(page)
     }
     let about = About {
         user: Uid(0),
@@ -35,13 +39,15 @@ fn image() -> File {
         modified: WallTime(0),
     };
     let mut packer = Packer::new();
-    let at = TreePath::new(format!("/{TEXT}")).expect("a path");
-    let file = packer.file(&at, about, Contents::Here(text));
-    file.expect("nobody has that name");
-    let image = Image::of(packer).expect("room for a small file");
+    for (name, bytes) in [(TEXT, text), (LONG, long)] {
+        let at = TreePath::new(format!("/{name}")).expect("a path");
+        let file = packer.file(&at, about, Contents::Here(bytes));
+        file.expect("nobody has that name");
+    }
+    let image = Image::of(packer).expect("room for two small files");
     let file = image.file().try_clone().expect("another handle");
     let len = file.metadata().expect("its length").len();
-    assert_eq!(len, BLOCK, "the guest takes it for one block");
+    assert_eq!(len, IMAGE, "the guest takes it to be so long");
     file
 }
 fn passes(test: &str, rounds: u32) -> End {
@@ -99,4 +105,9 @@ fn a_page_mapped_just_now() {
 #[test]
 fn different_code_at_one_address() {
     passes("different_code_at_one_address", 20_000);
+}
+/// Each kind of touch five times.
+#[test]
+fn a_files_pages_stay_out_of_a_move() {
+    passes("a_files_pages_stay_out_of_a_move", 240);
 }

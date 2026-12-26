@@ -1,6 +1,7 @@
 //! The tests of `kernel/memory.rs` that run a program's machine code. So only a real CPU can.
 use crate::{
     cx::Cx,
+    move_tests::{Around, beside_a_move},
     shared_tests::{self, dares, glances},
     space_tests::{
         self, ALL, Active, RUN, Space, WRITE, map, map_at, protect, put, range, relocate, touch,
@@ -8,19 +9,16 @@ use crate::{
     },
     start,
 };
-use carrick_arch::{Access, Arch, PAGE, Ticks, Trap, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Ticks, Trap, UserRegs, UserVa};
 use carrick_bare::Meeting;
 use carrick_files::Node;
 use carrick_ladder::{
-    kernels::code::{PAGES_OF_TEXT, TEXT, says},
+    kernels::code::{IMAGE, LONG, PAGES_OF_TEXT, TEXT, begins, says},
     one_each::{Cpu, OneEach},
 };
 use carrick_mem::{ImageBytes, Leaves, Mapped, Mark, NewMapping, PageNr, Ref, Source};
 use carrick_sync::Until;
-use carrick_wire::{
-    Count, bytes_of,
-    image::{BLOCK, Name},
-};
+use carrick_wire::{Count, bytes_of, image::Name};
 use core::sync::atomic::{
     AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -36,6 +34,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_big_space_is_written_again" => a_big_space_is_written_again(cx),
         "a_page_mapped_just_now" => a_page_mapped_just_now(cx),
         "different_code_at_one_address" => different_code_at_one_address(cx),
+        "a_files_pages_stay_out_of_a_move" => a_files_pages_stay_out_of_a_move(cx),
         _ => return false,
     }
     true
@@ -185,6 +184,49 @@ pub fn moved_code_runs(cx: &mut Cx) {
         cx.round_done();
     }
 }
+/// A file of the image that this machine has.
+fn file(cx: &mut Cx, name: &str) -> Node<OneEach> {
+    let images = start::record().images();
+    // SAFETY: `tests/code.rs` starts the rows that come here, and its machine has an image of this length.
+    let image = unsafe { ImageBytes::new::<OneEach>(images.start, IMAGE) };
+    let root = Node::root_of(image.expect("it's in the area for images")).expect("a good image");
+    let name = Name::new(name.as_bytes()).expect("a name");
+    let file = root.lookup(&mut cx.at, &cx.me, name, Until::default());
+    file.expect("it isn't damaged").expect("it's there")
+}
+/// Private pages over a file, from its page `first` on.
+fn private(
+    cx: &mut Cx,
+    file: &Node<OneEach>,
+    first: PageNr,
+    rights: Rights,
+) -> NewMapping<OneEach> {
+    let source = Source {
+        object: file.object(&mut cx.at).expect("it's a file"),
+        first,
+        most: ALL,
+    };
+    NewMapping {
+        rights: Some(rights),
+        mark: Mark::default(),
+        what: Mapped::Private(Some(source)),
+    }
+}
+/// The same as `new_pages_stay_out_of_a_move`, for pages of a file. They come from before the touched page too.
+fn a_files_pages_stay_out_of_a_move(cx: &mut Cx) {
+    static MET: Meeting = Meeting::new("a touch brings pages of a file beside a move");
+    let long = file(cx, LONG);
+    OneEach::brings(Pages(16));
+    let around = Around {
+        maps: &|cx, space, all| {
+            let new = private(cx, &long, PageNr(0), WRITE);
+            map_at(cx, space, Some(all.start), all.pages.0, new).expect("room");
+        },
+        begins: &begins,
+        reads: true,
+    };
+    beside_a_move(cx, &MET, &around)
+}
 /// Two programs of one CPU have code at the same address, from other pages of an image. They take turns, and each runs its own.
 ///
 /// And when one CPU touches such a page for the first time in a space, the other CPU runs it already. So the kernel tells the
@@ -193,28 +235,13 @@ fn different_code_at_one_address(cx: &mut Cx) {
     /// The round whose page both have.
     static BOTH_HAVE_IT: AtomicU32 = AtomicU32::new(0);
     assert_eq!(cx.cpus, 2, "each has a part of its own");
-    let images = start::record().images();
-    // SAFETY: `tests/code.rs` starts this row, and its machine has an image of one block.
-    let image = unsafe { ImageBytes::new::<OneEach>(images.start, BLOCK) };
-    let root = Node::root_of(image.expect("it's in the area for images")).expect("a good image");
-    let name = Name::new(TEXT.as_bytes()).expect("a name");
-    let text = root.lookup(&mut cx.at, &cx.me, name, Until::default());
-    let text = text.expect("it isn't damaged").expect("it's there");
+    let text = file(cx, TEXT);
     let at = va(1 << 21);
     for round in 1..=cx.rounds() {
         let page = |behind: u32| ((round + behind) % u32::from(PAGES_OF_TEXT)) as u16;
         let pages = [page(0), page(1)];
         let programs = pages.map(|page| {
-            let source = Source {
-                object: text.object(&mut cx.at).expect("it's a file"),
-                first: PageNr(page.into()),
-                most: ALL,
-            };
-            let new = NewMapping {
-                rights: Some(RUN),
-                mark: Mark::default(),
-                what: Mapped::Private(Some(source)),
-            };
+            let new = private(cx, &text, PageNr(page.into()), RUN);
             let space = Active::own(cx);
             map_at(cx, &space, Some(at), 1, new).expect("room");
             space.leave()

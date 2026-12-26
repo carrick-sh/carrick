@@ -614,6 +614,79 @@ fn pages_move_past_a_look() {
         })
     })
 }
+/// Somebody looks for unused pages, each time that a move gives way. Some of them are at the old place then, and others are at the new one or
+/// don't move at all. All of them go back, and the move goes on to its end. Every page that the program has used is at the new place.
+#[test]
+fn a_look_beside_a_move() {
+    const BLOCK: u64 = 512;
+    /// It begins in the first of three blocks and ends in the last one. Each of them has pages that came along.
+    const FROM: (u64, usize) = (6, 2 * BLOCK as usize + 12);
+    static BOTH: Meeting = Meeting::new("a look comes in the middle of a move");
+    // How many pages further on in its block the new place begins, and how often the move gives way before.
+    const WHEN: [(u64, u32); 3] = [(0, 0), (3, 0), (3, 1)];
+    alone("unused::a_look_beside_a_move", || {
+        on(2, 8 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 1).then(|| BOTH.stays(3));
+            let mut comes = (cx.cpu.0 == 0).then(|| BOTH.comes(3));
+            for (shift, before) in WHEN {
+                let to = 4 * BLOCK + FROM.0 + shift;
+                if let Some(both) = &mut stays {
+                    let space = Active::own(cx);
+                    map(cx, &space, Some(pages(0, 1).start), 3 * 512, WRITE).expect("room");
+                    let used =
+                        || (0..3).flat_map(|block| (0..BEGUN).map(move |n| block * BLOCK + n));
+                    for page in used() {
+                        write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+                    }
+                    cx.drain();
+                    cx.meet();
+                    let mut pauses = 0;
+                    let stay = || {
+                        if pauses == before {
+                            both.stay()
+                        }
+                        pauses += 1
+                    };
+                    let [old, new] = [FROM.0, to].map(|first| pages(first, FROM.1));
+                    let done =
+                        at_each_pause(stay, || relocate(cx, &space, old, new, Leaves::Nothing));
+                    assert_eq!(done, Ok(()));
+                    let moves = |page: &u64| (FROM.0..FROM.0 + FROM.1 as u64).contains(page);
+                    let is_at = |page: u64| {
+                        if moves(&page) {
+                            page - FROM.0 + to
+                        } else {
+                            page
+                        }
+                    };
+                    let mut wants: Vec<_> = used().map(is_at).collect();
+                    wants.sort_unstable();
+                    // A page without an entry comes back with a touch, and one that isn't there would be zeros.
+                    let there = |page: &u64| byte(cx, &space, *page).is_some_and(|byte| byte == 1);
+                    let there: Vec<_> = (0..8 * BLOCK).filter(there).collect();
+                    assert_eq!(there, wants, "what the program has used");
+                    drop(space);
+                    cx.drain();
+                    cx.meet()
+                } else if let Some(both) = &mut comes {
+                    cx.drain();
+                    cx.meet();
+                    both.wait();
+                    let others = all_frames(cx);
+                    let came = as_many_as_there_are(cx);
+                    let went = came.len();
+                    drop((others, came));
+                    cx.drain();
+                    both.come();
+                    assert_eq!(went, 3 * CAME_ALONG, "pages that came back");
+                    cx.meet();
+                    nothing_is_out(cx, "a look beside a move")
+                }
+                cx.meet()
+            }
+        })
+    })
+}
 /// A program and its child have the same pages, and some of them came along. The child has written to these pages. So for the blocks
 /// around those, each of the two has a list of its own.
 fn long_with_a_child(cx: &mut Cx, writes: &[u64]) -> (Active, Ref<Space>) {
