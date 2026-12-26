@@ -1092,7 +1092,7 @@ impl<S: Sys> HostPort<S> { pub fn new(requests: &'static Requests<S>, cpu: CpuId
 pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whole of drain.rs. Whoever implements `Platform` calls it
 ```
 
-- **One build script for every kernel file.** Each package says `build = "../../build/kernel-file.rs"`, which Cargo allows. If a kernel outgrows its 4 MiB of code, the link stops and names the two constants to raise.
+- **One build script for every kernel file.** Each package says `build = "../../build/kernel-file.rs"`, which Cargo allows. Each CPU leaf says where its linker script is, and Cargo hands that on (`build/cpu-leaf.rs`). So a kernel file may also lie in somebody else's repository, with a copy of our build script. If a kernel outgrows its 4 MiB of code, the link stops and names the two constants to raise.
 - **The order in RAM** is D4.1's: kernel, boot record, crash records, slot table, trace rings, `free_base`. `carrick-bare` stops carving a place at the top of RAM. Its own page is `Start::own`, just below `free_base`, so that a whole kernel can run under the same runner.
 - **A slot is parsed by writing it again.** `asked` copies the words, reads a `Request` out of them, and refuses it unless that request would be written as exactly these words. That covers every spare word in one line.
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.

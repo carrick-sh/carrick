@@ -556,7 +556,7 @@ fn times_says_what_a_program_did() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            cpus::{CpuNumber, Known, TwoCpus},
+            cpus::{CpuNumber, Known, SideCpus},
             programs::{self, TIMES, TargetArch, committed_path},
             times::InDocker,
         };
@@ -570,8 +570,8 @@ fn times_says_what_a_program_did() {
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         // Nobody is tied here. It only has to find two that Linux counts for.
-        let two = TwoCpus {
-            numbers: [0, 1].map(CpuNumber),
+        let two = SideCpus {
+            numbers: [0, 1].map(CpuNumber).into(),
             known: Known::ShareNothing,
         };
         let time = |starts: u64, program: &Path| {
@@ -688,6 +688,34 @@ fn each_timed_fork_has_its_memory() {
     }
 }
 
+/// The same for what it only measures, with threads too. So whoever has the first thread on carrick can measure at once.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn each_measured_program_does_its_share() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::programs::{self, MEASURED, Rounds, TargetArch, committed_path};
+        use std::process::Command;
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        for timed in MEASURED {
+            let name = timed.name;
+            let once = Rounds(1);
+            let few = programs::Timed {
+                rounds: Some(once),
+                ..*timed
+            };
+            let program = committed_path(timed.ours().expect("it's one of ours"), arch);
+            let output = Command::new(program).args(few.args()).output();
+            let output = output.expect("Linux runs it");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{name}: {} {said}", output.status);
+            let touches = timed.touches.expect("all of them touch pages");
+            assert_eq!(said, touches.says(once), "not what {name} asks for");
+        }
+    }
+}
+
 /// How `against-docker` runs this line, with three rounds: what it ends with, and what it writes. The shell and its programs are this
 /// host's.
 fn three_rounds(line: &'static str) -> (Option<i32>, String) {
@@ -701,6 +729,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         rounds: Some(Rounds(3)),
         memory: None,
         takes: 0,
+        touches: None,
         starts: Starts(1),
     }
     .words();

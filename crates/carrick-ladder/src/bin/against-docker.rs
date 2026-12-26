@@ -5,7 +5,13 @@
 //! cargo run --locked --release -p carrick-ladder --bin against-docker            # all of them
 //! cargo run --locked --release -p carrick-ladder --bin against-docker calls      # only these
 //! cargo run --locked --release -p carrick-ladder --bin against-docker forks=90000   # with so many rounds
+//! cargo run --locked --release -p carrick-ladder --bin against-docker --cpus=4 touches-1 touches-4    # what a new page costs
 //! ```
+//!
+//! Each side has two CPUs, unless whoever names the programs also says `--cpus=4`, or another number.
+//!
+//! **`touches-1` to `touches-8`** aren't judged, and run only for whoever names them: `programs::MEASURED`. They say how long one new
+//! page took on each side. `docs/design/SLICE4.md`, section 4, says what is good enough.
 //!
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
@@ -24,7 +30,7 @@
 //!
 //! | It ends with | which means |
 //! |---|---|
-//! | 0 | good: carrick took at most twice as long |
+//! | 0 | good: carrick took at most twice as long. Or nobody judges what was asked for |
 //! | 1 | too slow |
 //! | 2 | no measure: nobody knows, and it says why |
 //!
@@ -32,19 +38,19 @@
 use carrick::{Builder, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
-    cpus::{self, Counted, Known, TwoCpus},
+    cpus::{self, Counted, Known, SideCpus},
     images::Official,
     native::{Linux, RecordStatus},
-    programs::{self, Rounds, Runs, Spec, Starts, TIMED, TIMES, TargetArch, Timed},
+    programs::{self, MEASURED, Rounds, Runs, Spec, Starts, TIMED, TIMES, TargetArch, Timed},
     run::{launch, launch_timed, status},
     times::{
-        Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, Setting, TURNS, by_turns,
-        commit_of, has_small_pages, judge,
+        Alone, Answer, Asked, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting, TURNS,
+        by_turns, commit_of, has_small_pages, judge,
     },
 };
 use std::{
     env,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::Path,
     process::{Command, ExitCode, Stdio as Pipe, exit},
     sync::mpsc::{RecvTimeoutError, channel},
@@ -52,8 +58,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// On each side.
-const CPUS: u32 = 2;
+/// On each side, if nobody says something else.
+const CPUS: NonZeroUsize = NonZeroUsize::new(2).expect("it isn't 0");
 /// Whoever hasn't come back by then hangs. Every step needs far less.
 const LIMIT: Duration = Duration::from_secs(600);
 
@@ -78,8 +84,23 @@ fn times_them() -> Result<Answer, String> {
     } else {
         HasBeen::Used
     };
+    let (cpus, words): (Vec<_>, Vec<_>) =
+        (words.into_iter()).partition(|word| word.starts_with("--cpus="));
     let asked: Result<Vec<Timed>, String> = words.iter().map(|word| timed(word)).collect();
     let asked = Asked::new(asked?);
+    let cpus = match &cpus[..] {
+        [] => CPUS,
+        [word] => {
+            let count = word.trim_start_matches("--cpus=").parse();
+            count.map_err(|why| format!("{word}: {why}"))?
+        }
+        [..] => return Err(format!("{cpus:?}: how many does a side have?")),
+    };
+    if cpus != CPUS && matches!(asked, Asked::All) {
+        return Err(format!(
+            "a slice closes with {CPUS} CPUs on each side. Name the programs that should have {cpus}"
+        ));
+    }
     let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
     let others = docker(&["ps", "--quiet"]);
     if !others.is_empty() {
@@ -98,22 +119,22 @@ fn times_them() -> Result<Answer, String> {
     println!("{}", docker(&["info", "--format", about]).trim());
     let options = docker(&["info", "--format", "{{.SecurityOptions}}"]);
 
-    // Before anybody is tied to two CPUs, because it takes all that there are.
+    // Before anybody is tied to some of the CPUs, because it takes all that there are.
     let ships = "carrick-kernel-linux";
     let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
-    let two = two_cpus()?;
-    let what = match two.known {
-        Known::ShareACache => "two cores of this host with one cache",
-        Known::ShareNothing => "two cores of this host, and no two here share a cache",
-        Known::Virtual => "the first two of its virtual machine",
+    let side = side_cpus(cpus)?;
+    let what = match side.known {
+        Known::ShareACache => "cores of this host with one cache".to_owned(),
+        Known::ShareNothing => format!("cores of this host, and no {cpus} here share a cache"),
+        Known::Virtual => "the first ones of its virtual machine".to_owned(),
     };
-    println!("Each side has {CPUS} CPUs. Docker's are {two}: {what}.");
+    println!("Each side has {cpus} CPUs. Docker's are {side}: {what}.");
     println!(
         "{}",
-        if two.known == Known::Virtual {
+        if side.known == Known::Virtual {
             "The threads of that machine and of carrick's run wherever this host puts them."
         } else {
-            "carrick runs on the same two, with all threads of its own. So what else runs there slows both down."
+            "carrick runs on the same ones, with all threads of its own. So what else runs there slows both down."
         }
     );
     if let HasBeen::Used = has_been {
@@ -124,7 +145,7 @@ fn times_them() -> Result<Answer, String> {
         MEMORY >> 20,
         bytes(&docker(&["info", "--format", "{{.MemTotal}}"])) >> 20,
     );
-    if two.known == Known::Virtual {
+    if side.known == Known::Virtual {
         println!(
             "Nobody measures what this host takes from the virtual machine that Docker is in, nor from carrick. The first can make
 a slow carrick GOOD, and the second a good one TOO SLOW. So note the load yourself, before and after."
@@ -137,12 +158,12 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     );
 
     // Or somebody without KVM would hear of that only after Docker's first turn.
-    let first = machine(&kernel).start(LIMIT);
+    let first = machine(&kernel, &side).start(LIMIT);
     let first = first.map_err(|why| format!("carrick can't start a machine here: {why}"))?;
     let halted = first.shutdown(Duration::ZERO);
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
-    let images = Images::new(two, &asked.programs());
+    let images = Images::new(side.clone(), &asked.programs());
     let setting = images.setting();
     println!(
         "Docker's Linux gives huge pages: {setting:?}. Each turn says how many it handed out meanwhile, to anybody. If another program
@@ -153,7 +174,7 @@ got some of them, the timed one had fewer, and nobody can tell."
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
         by_turns(
             || images.run(timed, &right),
-            || on_carrick(&kernel, timed, &right, two, has_been),
+            || on_carrick(&kernel, timed, &right, &side, has_been),
             |turn| println!("  {turn}"),
         )
     };
@@ -168,6 +189,10 @@ got some of them, the timed one had fewer, and nobody can tell."
             continue;
         }
         let turns = time(&timed);
+        if let Some(measured) = Measured::new(&timed, &turns) {
+            println!("{measured}");
+            continue;
+        }
         let judged = judge(&turns, timed.rounds).beside_huge_pages(&timed, &turns);
         println!("{judged}");
         answers.push(judged.answer);
@@ -185,6 +210,10 @@ got some of them, the timed one had fewer, and nobody can tell."
     if let Asked::These(_) = asked {
         println!("\nThese are only some. A slice closes when all of them are good.")
     }
+    if answers.is_empty() {
+        println!("Nobody judges any of these.");
+        return Ok(Answer::Good);
+    }
     Ok(Answer::of_all(&answers))
 }
 
@@ -194,8 +223,9 @@ fn timed(word: &str) -> Result<Timed, String> {
         Some((name, rounds)) => (name, Some(rounds)),
         None => (word, None),
     };
-    let Some(&timed) = TIMED.iter().find(|timed| timed.name == name) else {
-        let all: Vec<_> = TIMED.iter().map(|timed| timed.name).collect();
+    let all = || TIMED.iter().chain(MEASURED);
+    let Some(&timed) = all().find(|timed| timed.name == name) else {
+        let all: Vec<_> = all().map(|timed| timed.name).collect();
         return Err(format!("{name} isn't one of the timed programs: {all:?}"));
     };
     let Some(rounds) = rounds else {
@@ -211,10 +241,14 @@ fn timed(word: &str) -> Result<Timed, String> {
     })
 }
 /// For both sides. On Linux this thread is tied to them, and with it all that it starts from here on, carrick's machines too.
-fn two_cpus() -> Result<TwoCpus, String> {
+fn side_cpus(count: NonZeroUsize) -> Result<SideCpus, String> {
     if cfg!(target_os = "macos") {
         // Docker's Linux is in a virtual machine of its own.
-        return Ok(TwoCpus::of_a_virtual_machine());
+        let has = bytes(&docker(&["info", "--format", "{{.NCPU}}"]));
+        if has < count.get() as u64 {
+            return Err(format!("Docker's Linux has only {has} CPUs"));
+        }
+        return Ok(SideCpus::of_a_virtual_machine(count));
     }
     let here = said(Command::new("uname").arg("-r"));
     let dockers = docker(&["info", "--format", "{{.KernelVersion}}"]);
@@ -225,10 +259,11 @@ fn two_cpus() -> Result<TwoCpus, String> {
         ));
     }
     let all = cpus::of_this_linux().map_err(|why| format!("Linux doesn't say its CPUs: {why}"))?;
-    let two = TwoCpus::of(&all).ok_or("this host has only one core")?;
-    let tied = two.tie();
-    tied.map_err(|why| format!("carrick may not run on CPUs {two}: {why}"))?;
-    Ok(two)
+    let side = SideCpus::of(&all, count);
+    let side = side.ok_or_else(|| format!("this host doesn't have {count} cores"))?;
+    let tied = side.tie();
+    tied.map_err(|why| format!("carrick may not run on CPUs {side}: {why}"))?;
+    Ok(side)
 }
 /// The same for people.
 fn said_as(timed: &Timed) -> String {
@@ -245,8 +280,9 @@ fn said_as(timed: &Timed) -> String {
     }
 }
 
-fn machine(kernel: &System) -> Builder {
-    Machine::builder(kernel.clone()).cpus(CPUS).memory(MEMORY)
+fn machine(kernel: &System, cpus: &SideCpus) -> Builder {
+    let count = u32::try_from(cpus.numbers.len()).expect("no host has so many");
+    Machine::builder(kernel.clone()).cpus(count).memory(MEMORY)
 }
 /// What a machine's memory was before a program is timed there.
 #[derive(Clone, Copy)]
@@ -275,14 +311,14 @@ fn on_carrick(
     kernel: &System,
     timed: &Timed,
     right: &Right,
-    two: TwoCpus,
+    side: &SideCpus,
     has_been: HasBeen,
 ) -> OnCarrick {
     let name = said_as(timed);
     within(&format!("carrick, with `{name}`,"), || {
-        let look = || (two.known != Known::Virtual).then(counted);
+        let look = || (side.known != Known::Virtual).then(counted);
         let (before, busy) = (look(), cpu_time());
-        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, two, has_been));
+        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, side, has_been));
         let runs: Vec<_> = runs.collect();
         let (after, busy) = (look(), cpu_time() - busy);
         for once in &runs {
@@ -292,7 +328,7 @@ fn on_carrick(
         }
         // Linux counts in tens of milliseconds, and a start may take less. So nobody can tell what was taken from one of them.
         let taken = before.zip(after).map(|(before, after)| {
-            let taken = two.taken(&before, &after, busy);
+            let taken = side.taken(&before, &after, busy);
             taken.expect("Linux counts for both CPUs")
         });
         let run = Run {
@@ -316,13 +352,13 @@ struct Once {
     output: Vec<u8>,
     refused: u64,
 }
-fn once_on_carrick(kernel: &System, timed: &Timed, two: TwoCpus, has_been: HasBeen) -> Once {
-    let machine = machine(kernel).start(LIMIT).expect("a machine");
-    if two.known != Known::Virtual {
+fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: HasBeen) -> Once {
+    let machine = machine(kernel, side).start(LIMIT).expect("a machine");
+    if side.known != Known::Virtual {
         // The one that watches for a machine that hangs is among them.
         let ours = cpus::of_our_threads().expect("Linux says where they may run");
         assert!(
-            two.have(&ours),
+            side.have(&ours),
             "a thread of carrick's isn't tied: {ours:?}"
         );
     }
@@ -371,11 +407,11 @@ struct Images {
     ours: Linux,
     others: Vec<(Official, Linux)>,
     /// All that a container of them may use.
-    cpus: TwoCpus,
+    cpus: SideCpus,
 }
 impl Images {
     /// `asked` needs no more than these. So whoever asks for one of our own programs needs nothing from the internet.
-    fn new(cpus: TwoCpus, asked: &[Timed]) -> Images {
+    fn new(cpus: SideCpus, asked: &[Timed]) -> Images {
         let arch = TargetArch::host().expect("one of our two CPUs");
         let image = |which, files: &[&'static Spec]| {
             let image = Linux::to_time(arch, which, files);

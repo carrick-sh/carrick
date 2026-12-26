@@ -1,7 +1,8 @@
-//! Which two CPUs each side gets, when `against-docker` times them. carrick's machine has two, so Docker's Linux mustn't choose
-//! among all that a host has. And if only Docker were tied to two, whatever else runs there would slow only Docker down.
+//! Which CPUs each side gets, when `against-docker` times them. carrick's machine has two, or as many as somebody wants, so Docker's
+//! Linux mustn't choose among all that a host has. And if only Docker were tied to them, whatever else runs there would slow only
+//! Docker down.
 use carrick_wire::wrong;
-use std::{fmt, fs, io, path::Path, time::Duration};
+use std::{fmt, fs, io, num::NonZeroUsize, path::Path, time::Duration};
 
 /// The number of a CPU, as Linux counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,49 +18,52 @@ pub struct HostCpu {
     pub cache: Vec<CpuNumber>,
 }
 
-/// Two CPUs, and what we know of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TwoCpus {
-    pub numbers: [CpuNumber; 2],
+/// The CPUs that each side has, one after the other, and what we know of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideCpus {
+    pub numbers: Vec<CpuNumber>,
     pub known: Known,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Known {
-    /// On two cores, with one cache.
+    /// Each on a core of its own, and all with one cache.
     ShareACache,
-    /// On two cores, and no two cores here share a cache.
+    /// Each on a core of its own, and no cache here has so many cores.
     ShareNothing,
     /// Docker's Linux is in a virtual machine, and its host moves those CPUs as it likes.
     Virtual,
 }
 /// As `docker run --cpuset-cpus` wants them.
-impl fmt::Display for TwoCpus {
+impl fmt::Display for SideCpus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [one, other] = self.numbers;
-        write!(f, "{},{}", one.0, other.0)
+        let numbers = self.numbers.iter().map(|number| number.0.to_string());
+        f.write_str(&numbers.collect::<Vec<_>>().join(","))
     }
 }
-impl TwoCpus {
-    /// The first two that are on two cores and share a cache, because a program with two processes is fastest there. Without such,
-    /// the first two on two cores. `None` if there is only one core.
-    pub fn of(all: &[HostCpu]) -> Option<TwoCpus> {
-        let pairs = || {
-            let others = |(n, one)| all.iter().skip(n + 1).map(move |other| (one, other));
-            let pairs = all.iter().enumerate().flat_map(others);
-            pairs.filter(|(one, other): &(&HostCpu, &HostCpu)| {
-                !one.core.contains(&other.number) || wrong!(TwoOnOneCoreWillDo)
-            })
+impl SideCpus {
+    /// The first so many that are on cores of their own and share a cache, because a program with several processes is fastest there.
+    /// Without such, the first on cores of their own. `None` if there aren't so many cores.
+    pub fn of(all: &[HostCpu], count: NonZeroUsize) -> Option<SideCpus> {
+        // The first one from there on, and each of `among` after it that is on no core of those before.
+        let from = |first: usize, among: &dyn Fn(&HostCpu) -> bool| {
+            let mut found: Vec<&HostCpu> = Vec::new();
+            for cpu in all.iter().skip(first).filter(|cpu| among(cpu)) {
+                let is_new = !found.iter().any(|one| one.core.contains(&cpu.number));
+                if found.len() < count.get() && (is_new || wrong!(TwoOnOneCoreWillDo)) {
+                    found.push(cpu)
+                }
+            }
+            (found.len() == count.get())
+                .then(|| found.iter().map(|cpu| cpu.number).collect::<Vec<_>>())
         };
-        let near = pairs().find(|(one, other)| one.cache.contains(&other.number));
-        let near = near.filter(|_| !wrong!(AnyTwoCoresWillDo));
-        let (known, (one, other)) = match near {
-            Some(pair) => (Known::ShareACache, pair),
-            None => (Known::ShareNothing, pairs().next()?),
+        let mut near = (all.iter().enumerate())
+            .filter_map(|(n, first)| from(n, &|cpu| first.cache.contains(&cpu.number)));
+        let near = near.next().filter(|_| !wrong!(AnyTwoCoresWillDo));
+        let (known, numbers) = match near {
+            Some(numbers) => (Known::ShareACache, numbers),
+            None => (Known::ShareNothing, from(0, &|_| true)?),
         };
-        Some(TwoCpus {
-            numbers: [one.number, other.number],
-            known,
-        })
+        Some(SideCpus { numbers, known })
     }
     /// From here on this thread runs on no others, and neither does any thread or process that it starts. Threads that are there
     /// already stay where they are: sched_setaffinity(2). Only Linux can do this.
@@ -69,7 +73,7 @@ impl TwoCpus {
             let most = 8 * size_of::<libc::cpu_set_t>();
             // SAFETY: it's a set of bits, and none is in it.
             let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            for CpuNumber(number) in self.numbers {
+            for &CpuNumber(number) in &self.numbers {
                 let number = number as usize;
                 assert!(number < most, "Linux has a set for {most} CPUs");
                 // SAFETY: the set is ours, and has a bit for this one.
@@ -98,14 +102,14 @@ impl TwoCpus {
         };
         !threads.is_empty() && threads.iter().all(is_ours)
     }
-    /// What was taken from somebody who had a CPU for `own` between these two looks. `None` if Linux didn't count one of the
-    /// two CPUs, or if the second look came before the first.
+    /// What was taken from somebody who had a CPU for `own` between these two looks. `None` if Linux didn't count one of
+    /// them, or if the second look came before the first.
     ///
     /// Some kernels count what was stolen from a program as its own time too. We don't know which one this is, so all of it
     /// goes off again. If that's wrong, it makes the others' time too long, and never too short.
     pub fn taken(&self, before: &[Counted], after: &[Counted], own: Duration) -> Option<Taken> {
         let (mut busy, mut stolen) = (Duration::ZERO, Duration::ZERO);
-        for number in self.numbers {
+        for &number in &self.numbers {
             let find = |all: &[Counted]| all.iter().copied().find(|cpu| cpu.number == number);
             let (before, after) = (find(before)?, find(after)?);
             busy += after.busy.checked_sub(before.busy)?;
@@ -117,10 +121,10 @@ impl TwoCpus {
             stolen,
         })
     }
-    /// The first two of a Linux that isn't this host.
-    pub fn of_a_virtual_machine() -> TwoCpus {
-        TwoCpus {
-            numbers: [0, 1].map(CpuNumber),
+    /// The first ones of a Linux that isn't this host.
+    pub fn of_a_virtual_machine(count: NonZeroUsize) -> SideCpus {
+        SideCpus {
+            numbers: (0..).map(CpuNumber).take(count.get()).collect(),
             known: Known::Virtual,
         }
     }
@@ -157,7 +161,7 @@ pub fn counted(text: &str) -> Option<Vec<Counted>> {
     let lines = lines.filter(|line| !line.starts_with(' '));
     lines.map(of_one).collect()
 }
-/// The time of two CPUs that somebody didn't get while they ran there.
+/// The time of its CPUs that somebody didn't get while they ran there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Taken {
     /// Others on this Linux had it, or Linux itself for others.
@@ -249,8 +253,12 @@ mod tests {
         };
         all.iter().enumerate().map(cpu).collect()
     }
+    fn some_of(count: usize, all: &[(&str, &str)]) -> Option<(String, Known)> {
+        let count = NonZeroUsize::new(count).expect("nobody has no CPU");
+        SideCpus::of(&host(all), count).map(|side| (side.to_string(), side.known))
+    }
     fn two_of(all: &[(&str, &str)]) -> Option<(String, Known)> {
-        TwoCpus::of(&host(all)).map(|two| (two.to_string(), two.known))
+        some_of(2, all)
     }
     #[test]
     fn a_list_as_linux_writes_it() {
@@ -278,8 +286,8 @@ cpu2 280 20 40 3005 10 1 2 8 270 0
 ";
         let [before, after] = [before, after].map(|text| counted(text).expect("Linux's words"));
         assert_eq!(before.len(), 3);
-        let two = |numbers: [u32; 2]| TwoCpus {
-            numbers: numbers.map(CpuNumber),
+        let two = |numbers: [u32; 2]| SideCpus {
+            numbers: numbers.map(CpuNumber).into(),
             known: Known::ShareACache,
         };
         let taken = |own| {
@@ -304,8 +312,8 @@ cpu2 280 20 40 3005 10 1 2 8 270 0
     }
     #[test]
     fn a_thread_that_leaves_a_cpu_is_still_tied() {
-        let two = TwoCpus {
-            numbers: [1, 3].map(CpuNumber),
+        let two = SideCpus {
+            numbers: [1, 3].map(CpuNumber).into(),
             known: Known::ShareACache,
         };
         let have = |threads: &[&[u32]]| {
@@ -353,6 +361,41 @@ cpu2 280 20 40 3005 10 1 2 8 270 0
         assert_eq!(two_of(&[("0-1", "0-1"), ("0-1", "0-1")]), None);
         assert_eq!(two_of(&[("0", "0")]), None)
     }
+    #[test]
+    fn as_many_cores_as_somebody_wants() {
+        // Two threads on each core, side by side, and two cores on each cache.
+        let host: Vec<_> = (0..16)
+            .map(|n| {
+                let (core, cache) = (n / 2 * 2, n / 4 * 4);
+                (
+                    format!("{core}-{}", core + 1),
+                    format!("{cache}-{}", cache + 3),
+                )
+            })
+            .collect();
+        let host: Vec<_> = (host.iter())
+            .map(|(core, cache)| (core.as_str(), cache.as_str()))
+            .collect();
+        let some = |count| some_of(count, &host);
+        assert_eq!(some(1), Some(("0".into(), Known::ShareACache)));
+        assert_eq!(some(2), Some(("0,2".into(), Known::ShareACache)));
+        assert_eq!(some(4), Some(("0,2,4,6".into(), Known::ShareNothing)));
+        let all = "0,2,4,6,8,10,12,14";
+        assert_eq!(some(8), Some((all.into(), Known::ShareNothing)));
+        assert_eq!(some(9), None, "there are only eight cores");
+        // CPU 0 is alone with its cache, and the others share one.
+        let others = [
+            ("0", "0"),
+            ("1", "1-4"),
+            ("2", "1-4"),
+            ("3", "1-4"),
+            ("4", "1-4"),
+        ];
+        assert_eq!(
+            some_of(4, &others),
+            Some(("1,2,3,4".into(), Known::ShareACache))
+        );
+    }
     /// carrick's machine starts its threads from the one that is tied.
     ///
     /// In a process of its own. If threads of other tests end while Linux lists all of them, the list may lack one that is there.
@@ -372,8 +415,8 @@ cpu2 280 20 40 3005 10 1 2 8 270 0
         let before = may();
         let (first, last) = (before[0], before[before.len() - 1]);
         assert_ne!(first, last, "with one CPU nobody can see this");
-        let two = TwoCpus {
-            numbers: [first, last],
+        let two = SideCpus {
+            numbers: vec![first, last],
             known: Known::ShareNothing,
         };
         // In a thread of its own, so no other test is tied.

@@ -16,8 +16,11 @@ carrick_wire::mistakes! {
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
     /// `close` takes the number away, but the file stays for ever.
-    CloseLeavesTheFile => ["carrick-guest-linux descriptors::tests::a_descriptor_outlives_its_number"
-        says "files that nobody has"];
+    CloseLeavesTheFile => [
+        "carrick-guest-linux descriptors::tests::a_descriptor_outlives_its_number"
+            says "files that nobody has",
+        "carrick-guest-linux read::tests::a_close_beside_a_read"
+            says "frames, pieces of the heap and kernel stacks never came back"];
     /// `dup2` looks up the old number, and puts it over the new one some time later.
     DupOverInTwoSteps => ["carrick-guest-linux descriptors::tests::two_that_dup_crosswise"
         says "one file twice"];

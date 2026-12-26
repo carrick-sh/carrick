@@ -463,7 +463,71 @@ pub struct Timed {
     pub memory: Option<Memory>,
     /// How many MiB it writes to without being told, by its own source. 0 if they are few.
     pub takes: u32,
+    /// Its pages in each round, and only `touches_beside` hears of them.
+    pub touches: Option<Touches>,
     pub starts: Starts,
+}
+/// New memory that several sides write to at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touches {
+    /// In each round, for all of them together.
+    pub mib: u32,
+    pub count: u32,
+    pub who: Who,
+    pub way: Way,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    Threads,
+    Processes,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// From the front, as most programs do. Linux gives huge pages then, if it's set so, and carrick brings many with one fault.
+    InOrder,
+    /// Each write is a fault of its own, on both sides.
+    Apart,
+}
+impl Touches {
+    /// Every one of them is new in each round.
+    pub const fn pages(self, Rounds(rounds): Rounds) -> u64 {
+        rounds as u64 * self.mib as u64 * 256
+    }
+    /// Whether carrick has all that it needs before slice 4. A single one is there from the start, so nobody makes a thread for it.
+    pub fn needs_no_thread(self) -> bool {
+        self.count == 1 || self.who == Who::Processes
+    }
+    /// What it writes if all of them have done this.
+    pub fn says(self, Rounds(rounds): Rounds) -> String {
+        let (pages, count) = (self.pages(Rounds(1)), self.count);
+        format!(
+            "new pages in each round: {pages}\nrounds: {rounds}\nso many have done their share of each: {count}\n"
+        )
+    }
+    /// All in one argument, with the rounds.
+    fn word(self, rounds: &str) -> String {
+        let Touches {
+            mib,
+            count,
+            who,
+            way,
+        } = self;
+        let mib = if wrong!(HalfOfThePagesWillDo) {
+            mib / 2
+        } else {
+            mib
+        };
+        let who = match who {
+            Who::Threads if wrong!(ThreadsAreTimedAsProcesses) => "processes",
+            Who::Threads => "threads",
+            Who::Processes => "processes",
+        };
+        let way = match way {
+            Way::InOrder => "in-order",
+            Way::Apart => "apart",
+        };
+        format!("{rounds} {mib} {count} {who} {way}")
+    }
 }
 /// What it runs, in Docker and on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,6 +584,7 @@ impl Timed {
             rounds,
             memory: None,
             takes: 0,
+            touches: None,
             starts: Starts(1),
         }
     }
@@ -535,6 +600,7 @@ impl Timed {
             rounds: Some(rounds),
             memory: None,
             takes: 0,
+            touches: None,
             starts: Starts(1),
         }
     }
@@ -543,6 +609,26 @@ impl Timed {
             name,
             memory: Some(Memory { mib, then }),
             ..Timed::plain("forks", Some(rounds))
+        }
+    }
+    /// The rounds are for a fast machine, as everywhere here. They are as many for each number of sides, because the pages are too.
+    const fn touches(name: &'static str, count: u32, who: Who, way: Way) -> Timed {
+        const MIB: u32 = 256;
+        let (rounds, takes) = match way {
+            Way::InOrder => (Rounds(100), MIB),
+            // They want no huge pages, so nobody has to give them any.
+            Way::Apart => (Rounds(60), 0),
+        };
+        Timed {
+            name,
+            takes,
+            touches: Some(Touches {
+                mib: MIB,
+                count,
+                who,
+                way,
+            }),
+            ..Timed::plain("touches_beside", Some(rounds))
         }
     }
     /// How many MiB it has in use, whoever has said so.
@@ -592,6 +678,10 @@ impl Timed {
     /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
+        let rounds = rounds.map(|rounds| match self.touches {
+            Some(touches) => touches.word(&rounds),
+            None => rounds,
+        });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
             Runs::Line(..) => &[],
@@ -689,6 +779,28 @@ pub const TIMED: &[Timed] = &[
         "seq 1000 | sort -rn | head -3",
         Rounds(1_000),
     ),
+];
+/// What `against-docker` times only for whoever names it: what a new page costs, with 1, 2, 4 and 8 sides at once. None of them says
+/// whether a slice may close, because no program only touches pages. `docs/design/SLICE4.md`, section 4, says which numbers are good
+/// enough, and said so before anybody had measured any.
+///
+/// Those with threads need slice 4. Processes stand in for them until then: they share the kernel's lock and its frames, and each has
+/// a list of mappings of its own.
+pub const MEASURED: &[Timed] = &[
+    Timed::touches("touches-1", 1, Who::Threads, Way::InOrder),
+    Timed::touches("touches-2", 2, Who::Threads, Way::InOrder),
+    Timed::touches("touches-4", 4, Who::Threads, Way::InOrder),
+    Timed::touches("touches-8", 8, Who::Threads, Way::InOrder),
+    Timed::touches("touches-1-apart", 1, Who::Threads, Way::Apart),
+    Timed::touches("touches-2-apart", 2, Who::Threads, Way::Apart),
+    Timed::touches("touches-4-apart", 4, Who::Threads, Way::Apart),
+    Timed::touches("touches-8-apart", 8, Who::Threads, Way::Apart),
+    Timed::touches("touches-2-processes", 2, Who::Processes, Way::InOrder),
+    Timed::touches("touches-4-processes", 4, Who::Processes, Way::InOrder),
+    Timed::touches("touches-8-processes", 8, Who::Processes, Way::InOrder),
+    Timed::touches("touches-2-processes-apart", 2, Who::Processes, Way::Apart),
+    Timed::touches("touches-4-processes-apart", 4, Who::Processes, Way::Apart),
+    Timed::touches("touches-8-processes-apart", 8, Who::Processes, Way::Apart),
 ];
 /// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
@@ -1147,6 +1259,33 @@ mod tests {
             !cases.any(|case| case.name == *name) || !before.insert(*name)
         });
         wrong.map(|(name, _)| *name).collect()
+    }
+    /// Whoever is told of processes where threads are meant writes the same in the end, on both sides.
+    #[test]
+    fn whoever_touches_is_told_all() {
+        let told = MEASURED.iter().map(|timed| {
+            let [word] = &timed.args()[..] else {
+                panic!("{} hears one word", timed.name)
+            };
+            format!("{}: {word}", timed.name)
+        });
+        let want = [
+            "touches-1: 100 256 1 threads in-order",
+            "touches-2: 100 256 2 threads in-order",
+            "touches-4: 100 256 4 threads in-order",
+            "touches-8: 100 256 8 threads in-order",
+            "touches-1-apart: 60 256 1 threads apart",
+            "touches-2-apart: 60 256 2 threads apart",
+            "touches-4-apart: 60 256 4 threads apart",
+            "touches-8-apart: 60 256 8 threads apart",
+            "touches-2-processes: 100 256 2 processes in-order",
+            "touches-4-processes: 100 256 4 processes in-order",
+            "touches-8-processes: 100 256 8 processes in-order",
+            "touches-2-processes-apart: 60 256 2 processes apart",
+            "touches-4-processes-apart: 60 256 4 processes apart",
+            "touches-8-processes-apart: 60 256 8 processes apart",
+        ];
+        assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }
     /// These are the ones that #4800 needs. A program that is told less does less, and on both sides, so `against-docker` itself
     /// wouldn't notice. `each_timed_fork_has_its_memory` shows that it does what it is told.
