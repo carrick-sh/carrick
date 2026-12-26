@@ -180,7 +180,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 
 ### The rule for what isn't written yet
 
-As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The door then answers ENOSYS and counts an `UnknownCall`. No program on the slice's list may cause one when the slice closes. The runner checks that of our own programs. Seven of Debian's still make some (`ls`, `sed`, `grep`, `find` twice, `id` and `bash`), though they answer as on Linux: `statfs`, `fstatfs`, `mincore`, `getgroups`, `socket` and `getpeername`. The pull request that writes these brings the check for the images too. **What changes nothing isn't unwritten.** So `O_CREAT` on a read-only root is written, because Linux says EROFS there too.
+As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The door then answers ENOSYS and counts an `UnknownCall`. No program on the slice's list may cause one when the slice closes. The runner checks that of the cases that must pass. Seven of Debian's still make some (`ls`, `sed`, `grep`, `find` twice, `id` and `bash`), though they answer as on Linux: `statfs`, `fstatfs`, `mincore`, `getgroups`, `socket` and `getpeername`. The pull request that writes these brings the check for the cases that run already, too. **What changes nothing isn't unwritten.** So `O_CREAT` on a read-only root is written, because Linux says EROFS there too.
 
 ### What must already fit the later slices
 
