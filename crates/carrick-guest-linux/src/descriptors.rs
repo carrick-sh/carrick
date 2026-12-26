@@ -676,8 +676,6 @@ impl<S: Sys> Files<S> {
                 drop(if wrong!(NoCopyHearsOfAnExec) {
                     table.mark_free(fd);
                     table.all.remove(&fd)
-                } else if wrong!(AClosedLowNumberSurvivesAnExec) {
-                    table.remove(fd)
                 } else {
                     table.remove_for_exec(fd)
                 })
@@ -928,6 +926,9 @@ impl<S: Sys> Table<S> {
     }
     /// Removes an open descriptor at `execve` without keeping a closed low slot behind.
     fn remove_for_exec(&mut self, fd: Fd) -> Option<Entry<S>> {
+        if wrong!(AClosedLowNumberSurvivesAnExec) {
+            return self.remove(fd);
+        }
         if self.descriptor(fd).is_err() {
             return None;
         }
