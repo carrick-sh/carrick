@@ -1,0 +1,26 @@
+{
+  "program": "last_memory",
+  "arch": "aarch64",
+  "program_sha256": "14488be93a8d42f561a0cc322dc7b541842d230b2693dbdf45ed9008e5619281",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 185,
+  "stdout_sha256": "5e16c10f8bce42ade8c69a5210deb4c63f33251be6f2a1fbcdcfd976c6b7b5d4",
+  "stdout": "a child needs nearly all memory, and its parent lives\n  new pages of the child 8000\n  and those of its parent 2700\n  the parent has its own 2700\n  and nothing in those behind them 2100\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0b2e29e43e1601ee0d681252dd9eedb15bb7d33e288374f34dee2b85a05934b8",
+    "noticed": [
+      64,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
