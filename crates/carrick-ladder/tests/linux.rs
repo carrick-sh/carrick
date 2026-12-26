@@ -358,15 +358,7 @@ mod carrick {
             );
             let thp_never = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
                 .is_ok_and(|s| s.contains("[never]"));
-            let min_growth = if cfg!(target_os = "macos")
-                || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && !thp_never)
-            {
-                24 << 20
-            } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-                6 << 20
-            } else {
-                1
-            };
+            let min_growth = if thp_never { 1 } else { 24 << 20 };
             let growth = def_res.saturating_sub(zero_res);
             assert!(
                 growth >= min_growth,
