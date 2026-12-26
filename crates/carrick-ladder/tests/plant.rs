@@ -867,7 +867,8 @@ fn a_case_that_somebody_left_behind_is_an_error() {
     assert!(left_behind.said.contains(why), "{}", left_behind.said);
     // `scripts/ready.sh` runs a new program like this, and knows that the others don't run.
     let alone = run(None, Some("heirs"));
-    assert_eq!(alone.how, How::Passed, "a case alone: {}", alone.said);
+    // In one line, because the runner of the mistakes reads this and counts results.
+    assert_eq!(alone.how, How::Passed, "a case alone: {:?}", alone.said);
     assert!(
         alone.said.contains("it has only some of its cases"),
         "{}",
