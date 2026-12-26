@@ -1,11 +1,11 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "eedad8b7ae9825a58b1e7542aa77bea1af12d9c32e80aa1ca17dc192678e2186",
+  "program_sha256": "be77810c89a08a128d57dfdf71da741f1ef86bade7bd1bd10276eaf8f5dee605",
   "args": [
     "old-signals"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e1223e5bd2d1c0bd2db45f416f9be99b5894aab2df1c7d79a0dd602fc8f97a21",
+    "by_sha256": "da6564620efcce0c51e76500407ff48f98111d1959f74bcc2455d07e4ebb6d8e",
     "noticed": [
       0,
       1,

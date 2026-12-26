@@ -246,10 +246,6 @@ carrick_wire::mistakes! {
     OnlyItsOwnPagesAreThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
     /// The same of a page of an image, which is always there.
     AnImagesPagesArentThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
-    /// Two programs wait for a number in memory that both have, and each is found by its own address only.
-    SharedMemoryIsItsOwn => ["carrick-ladder whose::two_programs_mean_one_place" says "is everybody's, and not Some(Own)"];
-    /// Shared memory has gone, and somebody still waits for a place in it. New memory is taken for the old one.
-    AllObjectsHaveOneNumber => ["carrick-ladder whose::two_programs_mean_one_place" says "another object's page"];
     /// Whoever looks for a mapping goes over all of them in one hold of the list.
     ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
         says "how often it gives way: Searched"];
@@ -378,6 +374,62 @@ carrick_wire::mistakes! {
     /// Whoever looks for unused pages waits for a space's list, and still has the space before it. Everybody in line for memory may wait for
     /// that one, and one of them may have the list.
     ALookKeepsTheSpaceBefore => ["carrick-ladder unused::a_look_has_one_space_at_a_time" says "a space that somebody has looked through keeps"];
+    /// Pages unmapped from a shared list while memory is short are never marked to be reclaimed once alone (#5045).
+    LeftBehindPagesStay => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back"];
+    /// A fork forgets the left-behind bits of a shared block, so the child never reclaims them when the parent ends.
+    AChildForgetsLeftBehind => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back: via_child=true"];
+    /// A left-behind scan does not treat `moves.to` as mapped while `move_pages` is halfway, and drops moved pages.
+    ALeftBehindScanIgnoresMoves => ["carrick-ladder unused::a_left_behind_search_beside_a_move" says "only left-behind page 1025 goes back while move is halfway"];
+    /// A reclaim scan skips a space while `layout.moves` is set, so `mremap` fails with `NoMemory` even when its own space has left-behind pages (#5045).
+    AMoveSkipsItsOwnLeftBehind => ["carrick-ladder unused::a_move_reclaims_its_own_left_behind_pages" says "mremap reclaims its own left-behind pages"];
+    /// A left-behind scan ignores current mappings and drops pages at a place that was mapped again or is still mapped.
+    ALeftBehindScanIgnoresMappings => [
+        "carrick-ladder unused::a_stale_left_behind_bit_keeps_new_pages"
+            says "PAGE: a page table goes, and something is in it",
+        "carrick-ladder unused::a_left_behind_search_beside_a_map"
+            says "PAGE: a page table goes, and something is in it",
+        "carrick-ladder unused::a_left_behind_search_beside_a_fork"
+            says "PAGE: a page table goes, and something is in it"];
+    /// A marked shared list drops from two owners to one without setting its CPU's alone bit, so an already-asleep waiter never hears of it.
+    AListAloneDoesntCount => [
+        "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+    /// A marked shared list drops from two owners to one and sets its alone bit, but omits the wake (`gives_soon`), so an already-asleep waiter never hears of it.
+    AListAloneDoesntWake => [
+        "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+    /// Marking a list ignores that the other owner already dropped to one, leaving a stale mark and sending no wake (#5045).
+    AMarkIgnoresAlone => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "either mark or drop-to-one notifies, exactly once"];
+    /// Dropping a marked list from two owners to one forgets to report `MarkedAlone`, so nobody hears of it (#5045).
+    ADropToOneIgnoresMark => [
+        "carrick-mem frames::model::holds::mark_beside_drop_to_one"
+            says "either mark or drop-to-one notifies, exactly once",
+        "carrick-ladder unused::pages_unmapped_without_memory_come_back"
+            says "left-behind pages that came back"];
+    /// Dropping a marked list from two owners to one leaves `MARKED` set on count 1 (#5045).
+    ADropToOneLeavesMark => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "an alone list carries no stale mark"];
+    /// Marking a list uses relaxed atomic ordering instead of `AcqRel`/`Acquire` (#5045).
+    AMarkIsRelaxed => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "Causality violation"];
+    /// Forking a shared marked block shares blindly without checking whether the other owner just dropped to one (#5045).
+    AShareDoesntCheckIfStillShared => ["carrick-mem frames::model::holds::fork_beside_drop_to_one"
+        says "a shared left-behind block lost its mark"];
+    /// `List::share_if_shared` builds and drops a `List` even when `share_if_shared` saw one owner left, freeing a live list (#5045).
+    AShareDropsOnMiss => [
+        "carrick-ladder unused::a_child_ends_as_its_parent_shares_what_was_left_behind"
+            says "PAGE: a frame's count is wrong",
+        "carrick-kernel model::memory::many::a_child_ends_beside_a_fork"
+            says "PAGE: a frame's count is wrong",
+        "carrick-kernel model::memory::one::a_child_ends_beside_a_fork"
+            says "PAGE: a frame's count is wrong"];
+    /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
+    AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
+        says "fork settles unshared left-behind pages before sharing"];
+    /// A fork settling left-behind turns ignores mapping lookups and shared-frame slot drops in its hold budget, doing all 8 turns in one hold (#5045).
+    ALeftBehindTurnCountsOnlyGone => ["carrick-ladder unused::a_fork_settles_shared_left_behind_in_turns"
+        says "holds of a fork settling shared left-behind turns"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
         "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
@@ -439,6 +491,8 @@ carrick_wire::mistakes! {
     ATouchKeepsWhatItMayNotNeed => ["carrick-ladder unused::a_touch_gives_back_what_it_may_not_need" says "it has the memory itself"];
     /// A block whose list has become empty keeps its empty list frame and page tables until the space ends.
     EmptyBlocksStay => [
+        "carrick-ladder unused::empty_blocks_go_after_left_behind_reclaim"
+            says "reclaiming empty blocks gives back data, lists, and page tables",
         "carrick-ladder unused::empty_blocks_go_after_unused_reclaim"
             says "reclaiming empty blocks gives back unused pages, lists, and page tables",
         "carrick-ladder unused::an_unmap_gives_back_an_empty_block"
@@ -448,6 +502,9 @@ carrick_wire::mistakes! {
     /// `move_step` allocates spare page tables for a slice whose unused pages were reclaimed during `make_ready`.
     AMoveTablesAnEmptySlice => ["carrick-ladder unused::a_move_with_only_unused_pages_leaves_no_empty_block"
         says "move_step allocates no page table for an empty slice"];
+    /// A look during a move's pause removes a destination block whose unused pages it reclaimed, ignoring `Moves::keeps_empty`.
+    ALookDropsAMovesTargetBlock => ["carrick-ladder unused::a_look_beside_a_move_keeps_its_block"
+        says "PAGE: nobody has touched this block"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
     NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
     /// Pages that came for nothing are free only after the next drain point.
@@ -544,7 +601,7 @@ carrick_wire::mistakes! {
             says "a fault that never ends"];
     /// A list of one's own names all pages of the old one, and doesn't count them.
     ACopiedListCountsNothing => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "bytes of page 0 got lost"];
+        says "PAGE: a frame's count is wrong"];
     /// The old list goes before the new one has counted its pages. So for a moment the other space finds that it has them alone.
     TheOldListGoesFirst => ["carrick-ladder a_parent_comes_in_at_any_look_of_its_child"
         says "what the child has: Writes(0) at look",
@@ -819,7 +876,8 @@ carrick_wire::mistakes! {
     /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.
     StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
     /// Files that lie at the same place in two images become one mapping.
-    TwoImagesAreOne => ["carrick-ladder objects::two_images_stay_apart" says "a page of another image"];
+    TwoImagesAreOne => ["carrick-ladder objects::two_images_stay_apart" says "a page of another image",
+        "carrick-ladder objects::whose_a_place_in_a_file_is" says "a file of another image"];
     /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
     LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
     /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
@@ -869,6 +927,29 @@ carrick_wire::mistakes! {
     MoreOfTheKernelIsBehind => ["carrick-ladder a_program_reads_a_page_of_the_kernel" says "the page behind it"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
+    /// Shared memory has ended, and the next piece gets its address. Whoever still means the old one finds the new one.
+    AnObjectsAddressIsItsName => [
+        "carrick-ladder rows::nobody_gets_a_number_twice" says "one name for two objects",
+        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects"];
+    /// The same for a program's memory.
+    ASpacesAddressIsItsNumber => ["carrick-ladder rows::nobody_gets_a_number_twice" says "one number for two spaces"];
+    /// Two programs have mapped other parts of the same memory, and whoever asks counts from where each mapping begins. So they don't
+    /// find each other, or find somebody else.
+    APlaceCountsFromTheMapping => [
+        "carrick-ladder rows::whose_a_place_is" says "the same byte at another address",
+        "carrick-ladder objects::whose_a_place_in_a_file_is" says "the same byte at another address"];
+    /// All of a page counts as one place.
+    APageIsOnePlace => [
+        "carrick-ladder rows::whose_a_place_is" says "the byte behind it",
+        "carrick-ladder whose_a_place_is" says "the byte behind it"];
+    /// A place in shared memory looks like one that only this program has.
+    ASharedPlaceIsACopy => ["carrick-ladder rows::whose_a_place_is" says "everybody has it"];
+    /// Somebody owns a place where nobody may do anything.
+    WhatIsShutIsSomebodys => ["carrick-ladder rows::whose_a_place_is" says "nobody may read there"];
+    /// And one behind the end of what is mapped.
+    ThereIsNoEnd => [
+        "carrick-ladder rows::whose_a_place_is" says "behind the object",
+        "carrick-ladder objects::whose_a_place_in_a_file_is" says "behind the file"];
     /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
     NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
     /// A page comes with its neighbour, and nobody looks whether all of it is the file's.

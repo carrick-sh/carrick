@@ -2,7 +2,7 @@
 //!
 //! The list of the mutexes that it holds comes before this, and nobody has written that yet: `start.rs` only keeps where the list is.
 use crate::{futex::Key, linux::LinuxThread};
-use carrick_arch::{Access, UserOp, UserVa};
+use carrick_arch::{UserOp, UserVa};
 use carrick_kernel::Exiting;
 use carrick_linux_abi::FutexCount;
 use carrick_mem::{AccessError, Sys};
@@ -35,7 +35,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, exiting: &mut Exiting<'
     if !place.get().is_multiple_of(4) {
         return;
     }
-    if let Some(whose) = exiting.whose(place, Access::Read) {
+    if let Some(whose) = exiting.whose(place) {
         let key = Key::of_all(exiting.space(), place, whose);
         let futexes = &me.process.linux.futexes;
         let _nobody_asks = futexes.wake(&mut exiting.at(), key, FutexCount::ONE);

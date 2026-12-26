@@ -20,7 +20,7 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Errno, FutexBits, FutexCount, FutexNumber, FutexOf, FutexOperation, Woken, Word,
 };
-use carrick_mem::{AccessError, SharedPlace, SpaceNr, Sys, TouchError, Whose};
+use carrick_mem::{AccessError, ObjectPlace, SpaceNr, Sys, TouchError, Whose};
 use carrick_sync::{At, Ended, Gate, Level, ObjectL, State};
 use carrick_wire::wrong;
 use core::mem;
@@ -34,13 +34,13 @@ pub(crate) enum Key {
     Private(SpaceNr, UserVa),
     /// Without it, though nobody else has that memory.
     Own(SpaceNr, UserVa),
-    Shared(SharedPlace),
+    Shared(ObjectPlace),
 }
 impl Key {
     /// Without `FUTEX_PRIVATE_FLAG`, for whoever knows whose that place is.
     pub(crate) fn of_all(space: SpaceNr, at: UserVa, whose: Whose) -> Key {
         match whose {
-            Whose::Own => Key::Own(space, at),
+            Whose::Own | Whose::CopyOf(_) => Key::Own(space, at),
             Whose::Shared(place) => Key::Shared(place),
         }
     }
@@ -165,8 +165,8 @@ fn key<S: Sys>(cx: &mut Cx<'_, S>, number: FutexPlace, of: FutexOf) -> Result<Ke
         FutexOf::ThisProcess if !wrong!(PrivateFindsAll) => Ok(Key::Private(space, at)),
         FutexOf::All if wrong!(NobodyLooksForTheNumber) => Ok(Key::Private(space, at)),
         FutexOf::ThisProcess | FutexOf::All => {
-            let whose = cx.space.whose(&mut cx.at, &cx.me, at, Access::Read);
-            Ok(Key::of_all(space, at, whose.ok_or(Errno::EFAULT)?))
+            let (whose, _) = cx.space.whose(&mut cx.at, &cx.me, at).ok_or(Errno::EFAULT)?;
+            Ok(Key::of_all(space, at, whose))
         }
     }
 }

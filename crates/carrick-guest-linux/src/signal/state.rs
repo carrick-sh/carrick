@@ -73,8 +73,8 @@ struct Signals<S: Sys> {
     for_process: SignalSet,
     /// A signal already taken (by a wait or a bad `rt_sigreturn`) waiting to be delivered on the way out.
     taken: Option<Taken>,
-    /// What the thread held back before its call began to sleep with another mask: rt_sigsuspend(2). The next handler's frame gets it,
-    /// and then it's gone.
+    /// What the thread held back before its call began to sleep with another mask: rt_sigsuspend(2), ppoll(2). The next handler's frame
+    /// gets it, or [`wakes`](OfProcess::wakes) puts it back, and then it's gone.
     before: Option<SignalSet>,
     sent_to_many: SentToMany,
     /// What the SIGCHLD among [`for_process`](Signals::for_process) is about. `None` if a program has sent that, or if none waits.
@@ -607,8 +607,8 @@ impl<S: Sys> OfProcess<S> {
             before.unwrap_or(all.held_back)
         })
     }
-    /// The thread is about to sleep until a handler runs, and holds back only `these` until then: rt_sigsuspend(2). If one waits
-    /// already that it no longer holds back, it takes that before it sleeps. All of that is one hold, so no signal falls in between.
+    /// The thread is about to sleep, and holds back only `these` until it wakes: rt_sigsuspend(2), ppoll(2). If one waits already that it
+    /// no longer holds back, it takes that before it sleeps. All of that is one hold, so no signal falls in between.
     ///
     /// Until each thread has a mask of its own (4.8), only one of a process's can sleep like that. The next one hears that nobody has
     /// written it, and nothing has changed.
@@ -632,6 +632,24 @@ impl<S: Sys> OfProcess<S> {
                 thread.post(at, SIGNAL)
             }
             Ok(())
+        })
+    }
+    /// The sleep is over. If no handler has ended it, the thread holds back again what it did before: a signal that only the sleep let
+    /// through goes on waiting, and one that only the sleep held back comes now. A handler's frame has that mask already.
+    pub(crate) fn wakes(&self, at: &mut At<'_, Top>, thread: &Thread<S>) {
+        self.all.with(at, |all, at| {
+            if all.taken.is_some() {
+                return;
+            }
+            let Some(before) = all.before.take() else {
+                return;
+            };
+            if wrong!(ASleepKeepsItsMask) {
+                return;
+            }
+            if all.changes_mask(MaskChange::Set, before) == Now::TakeIt {
+                thread.post(at, SIGNAL)
+            }
         })
     }
     /// The thread takes the next signal that waits for it and does something. The rest go on waiting.

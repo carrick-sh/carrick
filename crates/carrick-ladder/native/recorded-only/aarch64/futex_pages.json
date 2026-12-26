@@ -1,7 +1,7 @@
 {
   "program": "futex_pages",
   "arch": "aarch64",
-  "program_sha256": "e0193f16b1205787f1e3f7515fee3893a138bf568149ffb623f372a32a5f0379",
+  "program_sha256": "f2a65f5fee7d7856def46d9bcefc887d62cd37a3678dce29dfcfda0c89ed93a0",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d3000609fa6d452be3d81221010a99a0389e1b3aaf248bcbc2fe18092ac6aab8",
+    "by_sha256": "2c00430fb04f443949cc37fb880ffaf1dc38d124641fa55a14127cef9ef2d1f2",
     "noticed": [
       57,
       59,

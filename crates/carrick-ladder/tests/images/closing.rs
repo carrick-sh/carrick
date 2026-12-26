@@ -137,10 +137,10 @@ fn says(output: &Output, want: &Said, what: &str) {
     let end = status(output.end);
     assert_eq!(Said { end, out, err }, *want, "{what}")
 }
-/// Waits for its end, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program that
-/// asks for something that nobody has written may ask for it again and again, so that one is over at once.
+/// Waits until it is `over`, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program
+/// that asks for something that nobody has written may ask for it again and again, so that one is over at once.
 #[track_caller]
-fn ends(machine: &Machine, running: Running) -> Output {
+fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
     let work = || {
         let all = [Count::Call, Count::Fault].map(|what| machine.count_so_far(what));
         Work(all.iter().sum())
@@ -150,12 +150,7 @@ fn ends(machine: &Machine, running: Running) -> Output {
         at_all: FOR_EVER.time(),
     };
     let mut gets_on = GetsOn::new(limits, Instant::now(), work());
-    let (tell, over) = channel::<()>();
-    let waits = thread::spawn(move || {
-        let _tell = tell;
-        running.wait_with_output()
-    });
-    while over.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout) {
+    while !over() {
         if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
             let why = last_words(machine.give_up());
             panic!("the machine still ran {stuck}. {why}")
@@ -165,7 +160,19 @@ fn ends(machine: &Machine, running: Running) -> Output {
             panic!("a program makes a call that nobody has written. {why}")
         }
     }
-    let output = waits.join().unwrap_or_else(|panic| resume_unwind(panic));
+}
+/// Waits for its end.
+#[track_caller]
+fn ends(machine: &Machine, running: Running) -> Output {
+    let (tell, over) = channel::<()>();
+    let its = thread::spawn(move || {
+        let _tell = tell;
+        running.wait_with_output()
+    });
+    waits(machine, || {
+        over.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout)
+    });
+    let output = its.join().unwrap_or_else(|panic| resume_unwind(panic));
     step();
     output.expect("it runs")
 }
@@ -259,6 +266,107 @@ fn lines_that_need_a_handler() {
                     says(&does(&machine, run(&packed, &words)), &right, &what)
                 }
                 stop(machine);
+            }
+        }
+    })
+}
+
+/// The loop at the end of a pipeline reads all that the others write, each time, whoever is faster. `seq` and `tail` are slow, `sort`
+/// says nothing before it has all, and `find` has thousands of lines. Alpine's shell asks `ppoll` before each byte, and takes an error
+/// for the end. It once read nothing in half of these loops, and said so to nobody (#5169).
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_loop_reads_all_of_a_pipeline() {
+    const LOOP: &str = "while read x; do echo $x; done";
+    alone(|| {
+        for image in Official::ALL {
+            let packed = packed(image);
+            // Thousands of lines. Alpine has only 500 files, so there it goes past all of them again and again.
+            let find = match image {
+                Official::Debian => "find /usr",
+                Official::Alpine => "find / / / / / /",
+            };
+            for cpus in [1, 2] {
+                let machine = machine(cpus);
+                let says_well = |line: &str| {
+                    let output = does(&machine, sh(&packed, line));
+                    let what = format!("{line} in {image:?} on {cpus} CPUs: {output:?}");
+                    assert_eq!(status(output.end), RecordStatus::Exited(0), "{what}");
+                    assert!(output.stderr.bytes.is_empty(), "{what}");
+                    assert!(!output.stdout.cut, "{line} wrote more than {ALL:?}");
+                    output.stdout.bytes
+                };
+                // A folder's names have an order of their own in each image, and `find` says it.
+                let names = says_well(find);
+                assert!(names.iter().filter(|&&byte| byte == b'\n').count() > 3_000);
+                for (line, times, want) in [
+                    ("seq 300000 | tail -3", 10, &b"299998\n299999\n300000\n"[..]),
+                    ("seq 3 | sort", 200, b"1\n2\n3\n"),
+                    (find, 5, &names),
+                ] {
+                    for n in 1..=times {
+                        let got = says_well(&format!("{line} | {LOOP}"));
+                        // Nobody wants to see thousands of lines.
+                        let differs = got.iter().zip(want).position(|(got, want)| got != want);
+                        assert_eq!(
+                            (got.len(), differs),
+                            (want.len(), None),
+                            "`{line} | {LOOP}`, number {n} in {image:?} on {cpus} CPUs: its length, and where it's wrong"
+                        )
+                    }
+                }
+                stop(machine);
+            }
+        }
+    })
+}
+/// An embedder hands in one line after another, and each only once the shell has asked for it. Nobody tells the host what a request is
+/// for, but their number is exact. [`BEFORE_IT_RUNS`] of them have nothing to do with the shell. Then there are two for each line: what the
+/// shell has said last, and that it wants more. While it waits for that, there is no other.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_loop_waits_for_the_embedder() {
+    const LOOP: &str = "echo ready; while read x; do echo \"<$x>\"; done; echo over";
+    /// Two ask what there is to do, three open the shell's streams, and one says that it's loaded. `hello_makes_exactly_these_requests`
+    /// has them too.
+    const BEFORE_IT_RUNS: u64 = 6;
+    /// The last word, the shell's end, and its three streams close.
+    const AT_THE_END: u64 = 5;
+    alone(|| {
+        for image in Official::ALL {
+            let packed = packed(image);
+            for cpus in [1, 2] {
+                let machine = machine(cpus);
+                let mut running = machine
+                    .run(LaunchSpec {
+                        stdin: Stdin::Piped,
+                        ..sh(&packed, LOOP)
+                    })
+                    .expect("a launch");
+                let mut into = running.take_stdin().expect("nobody has it yet");
+                let has_asked = |times: u64| {
+                    waits(&machine, || {
+                        thread::yield_now();
+                        machine.count_so_far(Count::Request) >= BEFORE_IT_RUNS + 2 * times
+                    })
+                };
+                // Each with one write. If its end came later, the shell would ask once more for that.
+                for (n, line) in (1..).zip([b"one\n".as_slice(), b"two\n", b"three\n"]) {
+                    has_asked(n);
+                    into.write_all(line).expect("the shell still reads")
+                }
+                has_asked(4);
+                drop(into);
+                let want = Said {
+                    end: RecordStatus::Exited(0),
+                    out: "ready\n<one>\n<two>\n<three>\nover\n".to_owned(),
+                    err: String::new(),
+                };
+                let what = format!("{image:?} on {cpus} CPUs");
+                says(&ends(&machine, running), &want, &what);
+                // One more somewhere, and a line could go in before the shell has asked.
+                let requests = stop(machine).kernel[Count::Request as usize];
+                assert_eq!(requests, BEFORE_IT_RUNS + 2 * 4 + AT_THE_END, "{what}");
             }
         }
     })

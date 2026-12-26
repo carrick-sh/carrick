@@ -9,10 +9,11 @@ const PAUSE: u64 = 34;
 pub(super) const RT_SIGSUSPEND: u64 = 130;
 const SA_SIGINFO: u64 = 4;
 /// The two sorts of handlers, for the messages.
-const SORTS: [(&str, u64); 2] = [("with SA_RESTART", SA_RESTART), ("without SA_RESTART", 0)];
-const HUP: Signal = Signal::SIGHUP;
+pub(super) const SORTS: [(&str, u64); 2] =
+    [("with SA_RESTART", SA_RESTART), ("without SA_RESTART", 0)];
+pub(super) const HUP: Signal = Signal::SIGHUP;
 const INT: Signal = Signal::SIGINT;
-const USR1: Signal = Signal::SIGUSR1;
+pub(super) const USR1: Signal = Signal::SIGUSR1;
 const USR2: Signal = Signal::SIGUSR2;
 const CHLD: Signal = Signal::SIGCHLD;
 /// The handlers' pipe. Whoever has it opens it first.
@@ -26,20 +27,20 @@ const FRAMES_INFO: u64 = ALT_AT as u64 + 6840 + 312;
 const MASK: u64 = OWN + 0x600;
 const NEWS: u64 = OWN + 0x700;
 
-fn set(all: &[Signal]) -> u64 {
+pub(super) fn set(all: &[Signal]) -> u64 {
     all.iter().map(|one| 1 << (one.get() - 1)).sum()
 }
-fn number(signal: Signal) -> u64 {
+pub(super) fn number(signal: Signal) -> u64 {
     signal.get().into()
 }
 impl Family {
     /// The handlers' pipe. Nobody ever waits for what is in it.
-    fn has_a_pipe_for_handlers(&mut self) {
+    pub(super) fn has_a_pipe_for_handlers(&mut self) {
         self.pipes(OWN, 0, [TOLD, TELLS]);
         never_waits(self, TOLD)
     }
     /// A handler that says that it ran, after `first`.
-    fn handler(&mut self, first: impl FnOnce(&mut Family)) -> Begin {
+    pub(super) fn handler(&mut self, first: impl FnOnce(&mut Family)) -> Begin {
         let begins = self.here();
         first(self);
         self.moves(WRITE, [TELLS, 1], FAR, bytes(1));
@@ -47,19 +48,19 @@ impl Family {
         begins
     }
     /// So many have run since the last time.
-    fn heard_of(&mut self, handlers: usize) {
+    pub(super) fn heard_of(&mut self, handlers: usize) {
         let answer = match handlers {
             0 => Errno::EAGAIN.into(),
             some => bytes(some),
         };
         self.moves(READ, [TOLD, 64], FAR, answer)
     }
-    fn holds_back(&mut self, these: &[Signal]) {
+    pub(super) fn holds_back(&mut self, these: &[Signal]) {
         self.puts(&[set(these)]);
         self.does(hold_back(TAKES, 0))
     }
     /// It holds back these, and no others.
-    fn finds_held_back(&mut self, these: &[Signal]) {
+    pub(super) fn finds_held_back(&mut self, these: &[Signal]) {
         const ONLY_ASKS: u32 = 0;
         let place = u32::try_from(MASK).expect("half a register");
         self.does(hold_back(ONLY_ASKS, place));
@@ -275,8 +276,8 @@ struct Sleeps {
     helps: fn(&mut Family),
 }
 /// Whoever writes into the second pipe, and its reader.
-const OUT_OF: u32 = 5;
-const INTO: u32 = 6;
+pub(super) const OUT_OF: u32 = 5;
+pub(super) const INTO: u32 = 6;
 /// The sleeper's own child ends only once it has got a byte from the third pipe.
 const LAST_OUT: u32 = 7;
 const LAST_INTO: u32 = 8;

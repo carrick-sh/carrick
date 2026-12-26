@@ -18,7 +18,7 @@ use carrick_wire::{
     Gpa, HostError, News, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half,
     must, stop, wrong,
 };
-use core::hint::spin_loop;
+use core::{convert::Infallible, hint::spin_loop};
 pub use inbox::*;
 
 /// A program's end. When the last one goes, the channel sends what is queued, and closes.
@@ -238,7 +238,7 @@ impl<S: Sys> Stream<S> {
     ) -> Result<OutGot, Ended> {
         match self.channel.gate.wait(at, me, FlowWant::Out(want), until)? {
             FlowGot::Out(got) => Ok(got),
-            FlowGot::ToAsk(_) | FlowGot::In(_) | FlowGot::LetGo => stop(ANOTHER),
+            FlowGot::ToAsk(_) | FlowGot::In(_) | FlowGot::LetGo | FlowGot::Seen(_) => stop(ANOTHER),
         }
     }
     /// What a write would find now. It waits for nothing, and a moment later it may be otherwise.
@@ -384,7 +384,9 @@ impl<S: Sys> Stream<S> {
     ) -> Result<InGot, Ended> {
         match self.channel.gate.wait(at, me, FlowWant::In(want), until)? {
             FlowGot::In(got) => Ok(got),
-            FlowGot::ToAsk(_) | FlowGot::Out(_) | FlowGot::LetGo => stop(ANOTHER),
+            FlowGot::ToAsk(_) | FlowGot::Out(_) | FlowGot::LetGo | FlowGot::Seen(_) => {
+                stop(ANOTHER)
+            }
         }
     }
     /// What a read would find now. It waits for nothing. If there is nothing, the host hears that somebody wants bytes, as with
@@ -413,6 +415,31 @@ impl<S: Sys> Stream<S> {
             }
             found
         })
+    }
+    /// Sleeps until a read would find something: bytes, or that no more will come. It needs no turn and takes nothing, so it goes on beside
+    /// whoever reads those bytes.
+    ///
+    /// The host hears that somebody wants bytes in the lock hold in which this queues. A moment before, somebody may have read all that the
+    /// host was asked for, and then nobody else would ask.
+    pub fn wait_for_bytes<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Found, Ended> {
+        let wants = |flow: &mut Flow<S>, _: &mut At<'_, _>| {
+            let inbox = &mut flow.incoming_mut().inbox;
+            if inbox.found() == Found::Nothing && !wrong!(WhoeverWaitsHasAsked) {
+                inbox.want()
+            }
+            Ok::<_, Infallible>(())
+        };
+        let gate = &self.channel.gate;
+        let Ok(got) = gate.wait_unless(at, me, FlowWant::Look, until, wants);
+        match got? {
+            FlowGot::Seen(found) => Ok(found),
+            FlowGot::ToAsk(_) | FlowGot::Out(_) | FlowGot::In(_) | FlowGot::LetGo => stop(ANOTHER),
+        }
     }
 }
 /// How much room a write of so many bytes wants before it begins.
@@ -877,6 +904,8 @@ pub(crate) enum FlowWant {
     ToAsk,
     Out(OutWant),
     In(InWant),
+    /// Somebody who reads nothing: there are bytes, or there never will be.
+    Look,
     /// A job: the host has said whether it opens the stream, and has let go of it, too. If some program still has it, there is
     /// nothing more to wait for.
     LetGo,
@@ -887,6 +916,7 @@ pub(crate) enum FlowGot {
     ToAsk(ToAsk),
     Out(OutGot),
     In(InGot),
+    Seen(Found),
     LetGo,
 }
 /// What the channel does next.
@@ -973,6 +1003,7 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::ToAsk => self.may_send() || self.may_receive() || self.may_close(),
             FlowWant::Out(want) => self.ready_out(want),
             FlowWant::In(want) => self.ready_in(want),
+            FlowWant::Look => self.incoming().inbox.found() != Found::Nothing,
             FlowWant::LetGo => {
                 if !self.is_answered() && wrong!(FailsBeforeTheInputIsOpen) {
                     return true;
@@ -994,6 +1025,7 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::ToAsk => FlowGot::ToAsk(self.ask()),
             FlowWant::Out(want) => FlowGot::Out(self.take_out(want)),
             FlowWant::In(want) => FlowGot::In(self.take_in(want)),
+            FlowWant::Look => FlowGot::Seen(self.incoming().inbox.found()),
             FlowWant::LetGo | FlowWant::Freed => FlowGot::LetGo,
         }
     }

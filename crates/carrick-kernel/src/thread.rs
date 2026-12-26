@@ -642,8 +642,10 @@ impl<S: Sys> Exiting<'_, S> {
         self.space.number()
     }
     /// As [`Space::whose`].
-    pub fn whose(&mut self, at: UserVa, access: Access) -> Option<Whose> {
-        self.space.whose(&mut self.at, &self.me, at, access)
+    pub fn whose(&mut self, at: UserVa) -> Option<Whose> {
+        self.space
+            .whose(&mut self.at, &self.me, at)
+            .map(|(whose, _)| whose)
     }
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
