@@ -1097,6 +1097,7 @@ fn unblocking_finds_process_signals() {
 }
 /// `fork` looks only at its caller's own signals and unblocked process signals (N6): a sibling holding a pending signal does not
 /// block or livelock `fork`.
+/// No mistake: checks N6 (copy ignores a sibling's pending signal) alongside the per-thread queue mistakes.
 #[test]
 fn fork_beside_siblings_pending_signal() {
     let bit = |signal: Signal| 1u64 << (signal.get() - 1);
@@ -1142,6 +1143,7 @@ fn fork_beside_siblings_pending_signal() {
     })
 }
 /// Process-wide signal delivery and `SIG_IGN` `for_thread` clearing scan across >64 threads in 64-thread portions (N7, N9).
+/// No mistake: exercises 64-thread portioned delivery and SIG_IGN clearing across >64 threads (N7, N9).
 #[test]
 fn portioned_delivery_over_many_threads() {
     const WORKERS: u32 = 68;

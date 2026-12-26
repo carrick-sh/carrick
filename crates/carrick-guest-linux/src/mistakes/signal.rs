@@ -95,13 +95,20 @@ carrick_wire::mistakes! {
     EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
         says "it sends SIGCHLD to the thread: how the parent ended"];
     /// All threads of a process share one signal mask, so one thread blocking signals blocks them for its siblings too.
-    OneMaskForAll => ["carrick-ladder threads::a_glibc_thread_exit_does_not_block_siblings" says "all three children ended as expected"];
+    OneMaskForAll => [
+        "carrick-ladder threads::a_glibc_thread_exit_does_not_block_siblings" says "all three children ended as expected",
+        "carrick-ladder threads::two_threads_sleep_with_their_own_masks" says "one call sleeps in another",
+        "carrick-ladder a_thread_that_masks_all_and_exits_leaves_siblings_open" says "carrick's answers to"];
     /// A thread blocks or leaves while a process-directed signal waits, and nobody tells an eligible sibling.
-    NobodyPassesItOn => ["carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on"];
+    NobodyPassesItOn => [
+        "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on",
+        "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "exiting thread passed the signal to its sibling"];
     /// A thread-directed signal goes to the process queue instead of its target thread, so a sibling can steal it.
     ASignalGoesWithTheWrongThread => ["carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal"];
     /// Unblocking a signal forgets to check what waits for the process.
-    AMaskForgetsWhatWaits => ["carrick-ladder threads::unblocking_finds_process_signals" says "unblocking took the waiting signal"];
+    AMaskForgetsWhatWaits => [
+        "carrick-ladder threads::unblocking_finds_process_signals" says "unblocking took the waiting signal",
+        "carrick-ladder threads::a_signal_beside_a_new_thread" says "new thread inherited mask and took the signal"];
     /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
     ASleepOverWhatWaits => [
         "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",

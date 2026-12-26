@@ -254,6 +254,7 @@ fn random_steps_do_what_linux_says() {
 }
 /// With 200 threads in one process, process-wide delivery, `pass_on_signals`, and `SIG_IGN` `for_thread` clearing
 /// all run in 64-thread portions so no single `SignalsL` hold approaches the 6,000-step limit.
+/// No mistake: bounds spinlock hold length under 64-thread portioning on OneEach.
 #[test]
 fn portioned_delivery_keeps_holds_short() {
     const THREADS: u32 = 200;
