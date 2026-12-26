@@ -1,0 +1,23 @@
+{
+  "program": "cuts",
+  "arch": "x86_64",
+  "program_sha256": "907586d8852294ad373a6685655b41ac7c903c0738a2deaf5480d7733a8dc47a",
+  "args": [
+    "never"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 182,
+  "stdout_sha256": "e87b41c1d1554829bb1a71df6a6ac245ca495abd2b95c4b31bafae46921c572d",
+  "stdout": "signals come all the time, and their handler has no SA_RESTART\n  forks that have failed 0\n  lists of a folder that say less than before 0\n  reads of a folder that don't say EISDIR 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
