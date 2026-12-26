@@ -109,7 +109,6 @@ const fn planted(name: &'static str, tests: &'static [Witness]) -> Planted {
 const fn waiting(cores: usize, mistake: Planted) -> Planted {
     Planted {
         only_waits: Some(cores),
-        soft_misses: None,
         ..mistake
     }
 }
@@ -769,7 +768,6 @@ fn run_built_reports_every_failure_mode() {
     for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
         let all = all.map(|mistake| Planted {
             only_waits: waits,
-            soft_misses: None,
             ..mistake
         });
         let schedule = Schedule {
@@ -832,7 +830,6 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
         for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
             let one = Planted {
                 only_waits: waits,
-                soft_misses: None,
                 ..planted("m::Broken", tests)
             };
             let schedule = Schedule {
@@ -1075,7 +1072,6 @@ fn a_program_that_cant_be_started_ends_the_runner() {
     ] {
         let all = all.map(|mistake| Planted {
             only_waits: waits,
-            soft_misses: None,
             ..mistake
         });
         let started = Arc::new(AtomicUsize::new(0));
@@ -1573,7 +1569,6 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     let names = ["v::Quick", "v::Slow", "w::Quick", "w::Slow"];
     let all = names.map(|name| Planted {
         only_waits: name.starts_with("w::").then_some(1),
-        soft_misses: None,
         ..planted(name, test)
     });
     let (quick, slow) = (WAITS - Duration::from_millis(1), WAITS * 2);
