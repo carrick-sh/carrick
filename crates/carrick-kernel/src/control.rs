@@ -6,6 +6,7 @@
 )]
 use crate::{
     FlowWant, Kernel, Launch, OutWant, Process, Stream, Way,
+    drain::drain_quietly,
     job::{Job, Stdio, report},
 };
 use carrick_arch::PAGE;
@@ -146,7 +147,9 @@ fn launch<S: Sys>(
 ) {
     // First, or there might be a program that nobody follows.
     let Ok(job) = Job::new(at, kernel, command.job) else {
-        // Nobody else can say so.
+        // Nobody else can say so. Free the payload before reporting so an immediate retry sees it back.
+        drop(payload);
+        drain_quietly::<S>(&mut at.lend());
         let news = News::NotStarted(StartError::NoMemory);
         let slot = wait(at, me, &kernel.requests.reports, news);
         return report::<S, _>(at, command.job, slot);

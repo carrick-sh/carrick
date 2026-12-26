@@ -1,0 +1,35 @@
+{
+  "program": "same_page",
+  "arch": "aarch64",
+  "program_sha256": "1b71b545e7eefc7bf483db0b0d795f232ddeca9f874bda3d9b04e1f44e434b05",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 432,
+  "stdout_sha256": "e464b5b9bb7e1ba66dbcff111e56d6761d9f2e18fa8f632a1fac3da74533891b",
+  "stdout": "new pages\n  so many writes are lost 0\n  so many other numbers have changed 0\nnew pages that somebody has read before\n  so many writes are lost 0\n  so many other numbers have changed 0\nnew pages that processes can have together\n  so many writes are lost 0\n  so many other numbers have changed 0\na page of this program's file, MAP_PRIVATE\n  so many writes are lost 0\n  so many other numbers have changed 0\n  the file has none of it 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7de8912e3f2076bf617deb316ccf23e12d20f8d8cd47a6cd475e0ba497897a94",
+    "noticed": [
+      56,
+      64,
+      98,
+      113,
+      123,
+      124,
+      215,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

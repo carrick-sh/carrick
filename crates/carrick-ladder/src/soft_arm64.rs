@@ -40,6 +40,7 @@ pub const RUN: [Part; 7] = [
             ladder("kernel_exec"),
             ladder("line"),
             ladder("load"),
+            ladder("slice3"),
             ladder("stacks"),
         ],
         long: &[

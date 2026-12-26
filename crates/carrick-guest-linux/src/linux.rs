@@ -14,7 +14,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::Node;
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status, ThreadName};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -129,6 +129,7 @@ impl<S: Sys> LinuxThread<S> {
         &self,
         at: &mut At<'_, Top>,
         memory: Ref<OfTheMemory<S>>,
+        before: ItsMemory,
         name: ThreadName,
     ) {
         let LinuxThread {
@@ -155,7 +156,7 @@ impl<S: Sys> LinuxThread<S> {
         // in 40,000 tries (6.12, x86-64).
         member.signals.begin_again(at);
         its_signals.begin_again(at);
-        member.about.begin_again(at, memory, name)
+        member.about.begin_again(at, memory, before, name)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
