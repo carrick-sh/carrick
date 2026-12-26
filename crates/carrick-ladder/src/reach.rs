@@ -8,7 +8,10 @@
 //! **What it can't see:** a change of what ships can make a test of another file notice less. Then the batch says so, and that the pull
 //! request had left the mistake out (#5011).
 
-use crate::sources::{Program, Test};
+use crate::{
+    facts,
+    sources::{Program, Test},
+};
 use carrick_wire::{Planted, wrong};
 use serde_json::Value;
 use std::{
@@ -398,24 +401,30 @@ pub struct Change {
     pub entries: BTreeSet<String>,
 }
 
+/// What git says about the repository in this folder.
+///
+/// # Errors
+/// If git isn't there, or fails. The error has its words.
+pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let ran = Command::new("git").arg("-C").arg(root).args(args).output();
+    let ran = ran.map_err(|why| format!("git: {why}"))?;
+    match ran.status.success() {
+        true => Ok(String::from_utf8_lossy(&ran.stdout).into_owned()),
+        false => Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&ran.stderr)
+        )),
+    }
+}
+
 impl Change {
     /// What this tree has and `commit` hadn't when the two parted, committed or not.
     ///
     /// # Errors
     /// If git doesn't know that commit, or has too little of the history.
     pub fn since(commit: &str, root: &Path, all: &[Planted]) -> Result<Change, String> {
-        let git = |args: &[&str]| {
-            let ran = Command::new("git").arg("-C").arg(root).args(args).output();
-            let ran = ran.map_err(|why| format!("git: {why}"))?;
-            match ran.status.success() {
-                true => Ok(String::from_utf8_lossy(&ran.stdout).into_owned()),
-                false => Err(format!(
-                    "git {}: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&ran.stderr)
-                )),
-            }
-        };
+        let git = |args: &[&str]| git(root, args);
         let base = git(&["merge-base", "--end-of-options", commit, "HEAD"])?;
         let base = base.trim();
         let tracked = git(&["diff", "--name-only", "--no-renames", "-z", base])?;
@@ -445,6 +454,22 @@ impl Change {
             change.entries.append(&mut its)
         }
         Ok(change)
+    }
+    /// The programs of ours that are new, or whose source or facts have changed. One that was only built again is as it was.
+    pub fn programs(&self) -> Vec<&'static str> {
+        if wrong!(NobodyKnowsWhoIsNew) {
+            return Vec::new();
+        }
+        let has_changed = |name: &&str| {
+            let folder = "crates/carrick-ladder/programs";
+            let its = [
+                format!("{folder}/facts/{name}.rs"),
+                format!("{folder}/{name}.rs"),
+            ];
+            its.iter().any(|file| self.files.contains(file))
+        };
+        let all = facts::programs().map(|program| program.spec.name);
+        all.filter(has_changed).collect()
     }
 }
 
@@ -1400,6 +1425,28 @@ carrick_wire::mistakes! {
         for unknown in ["nobody", "--all"] {
             assert!(Change::since(unknown, &folder, &ALL).is_err(), "{unknown}");
         }
+    }
+
+    /// The runner says these names to a test that tries only some of each case, and all of a case that is alone.
+    #[test]
+    fn a_change_of_facts_names_its_program() {
+        let facts = "crates/carrick-ladder/programs/facts";
+        let change = change(&[
+            &format!("{facts}/one_position.rs"),
+            &format!("{facts}/again.rs"),
+            "crates/carrick-ladder/programs/wait4.rs",
+            "crates/carrick-ladder/programs/shared.rs",
+            "crates/carrick-ladder/programs/forks.x86_64",
+            "crates/carrick-ladder/src/facts.rs",
+            "docs/facts/hello.rs",
+        ]);
+        let mut programs = change.programs();
+        programs.sort();
+        assert_eq!(
+            programs,
+            ["again", "one_position", "wait4"],
+            "who has changed"
+        );
     }
 
     /// The runner runs a test only for its mistakes. If all of those are left out, one that runs nowhere else has to run all the same.

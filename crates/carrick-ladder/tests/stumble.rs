@@ -13,6 +13,9 @@
 //! **A planted mistake** may go wrong in several ways, and chance decided which one came first. So its list names a place, such as
 //! `again at Clone`, and with it the test goes only there: [`carrick_ladder::named`]. Each line that says what is wrong begins like that.
 //!
+//! **A program that runs alone stumbles at every place too.** So does each case of a new one in the pull request that brings it, or that
+//! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is, for you as well.
+//!
 //! The threads may come in another order each time, because one CPU is faster than the other, or the host than the last time. So
 //! it may be that a run never gets to its place. The kernel says whether it did. If it did, it has to stumble there. If not, it
 //! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
@@ -47,7 +50,7 @@ use carrick_ladder::mistakes;
 use carrick_ladder::{
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
-    named::{OF_ALL, Spot, asked_spot},
+    named::{CASE, OF_ALL, Spot, asked_spot, has_time_for_all},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{last_words, launch, launch_case, status, until, watched, within},
@@ -473,6 +476,11 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        // `clone` writes the child's number into its caller's memory once there is a child: `CLONE_PARENT_SETTID`. If that page is missing,
+        // the caller is ended, and the call has still answered.
+        let is_a_clone = matches!(doing, Doing::Call(number) if call(number) == Call::Clone);
+        let ended = [Noted::NoPage, Noted::Ended, Noted::Answered].map(same);
+        let is_ended = is_ended || (is_a_clone && came == ended);
         // Without the last word, a program goes on without its page.
         let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
@@ -618,8 +626,7 @@ impl Budget {
         self.0 = self.0.saturating_sub(work + Self::RUN)
     }
 }
-/// Another one each time. To try the same places again, set `CARRICK_SEED` to what the test has printed. `CARRICK_ONLY` is the
-/// name of a program, and then the others don't run.
+/// Another one each time. To try the same places again, set `CARRICK_SEED` to what the test has printed.
 fn seed() -> u64 {
     match env::var("CARRICK_SEED") {
         Ok(seed) => seed.parse().expect("a number"),
@@ -776,6 +783,8 @@ fn call(number: u32) -> Call {
 /// What all programs of a test have in common.
 #[derive(Default)]
 struct Together {
+    /// Only this case runs, and the test has time for all of its places.
+    only: Option<String>,
     /// Some program has gone wrong.
     is_wrong: Arc<AtomicBool>,
     /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
@@ -796,6 +805,9 @@ impl Together {
     /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
     /// most. And if all names are out of date, it's every one (#4759).
     const ONE_IN: u32 = 4;
+    fn runs(&self, case: &Case) -> bool {
+        self.only.as_ref().is_none_or(|only| only == case.name)
+    }
     /// Whatever goes wrong on another machine, this one hears of it.
     fn machine(&self, cpus: u32) -> Stumbles {
         let mut new = Stumbles::new(cpus);
@@ -875,7 +887,8 @@ impl Trial<'_> {
             Stumble::WaitOnce => &[Spots::At],
         };
         let has_all = its.list.is_some();
-        let must = has_all && EVERYWHERE.contains(&self.program.name);
+        let alone = has_time_for_all(self.together.only.as_deref());
+        let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
         loop {
@@ -1025,19 +1038,22 @@ fn everywhere(what: Stumble) {
                 !not_on.contains(&case.name)
             })
             .collect();
-        let together = Together::default();
-        let spot = asked_spot();
-        let only = spot.as_ref().map(|spot| spot.case.clone());
-        let only = only.or_else(|| env::var("CARRICK_ONLY").ok());
-        let is_there = |spot: &Spot| all.iter().any(|(case, _)| case.name == spot.case);
+        let (only, spot) = asked_spot();
+        let together = Together {
+            only,
+            ..Together::default()
+        };
+        if let Some(only) = &together.only {
+            println!("{CASE} is {only:?}, so no other case runs")
+        }
         assert!(
-            spot.as_ref().is_none_or(is_there),
-            "this test has no case for {spot:?}"
+            all.iter().any(|(case, _)| together.runs(case)),
+            "{CASE} is {:?}, and this test has no such case",
+            together.only
         );
         let wrong = side_by_side(&all, |i, &(case, cpus)| {
-            let is_another = only.as_ref().is_some_and(|only| only != case.name);
             // Once one program has gone wrong, nobody needs to hear of the others.
-            if is_another || together.is_wrong.load(Relaxed) {
+            if !together.runs(case) || together.is_wrong.load(Relaxed) {
                 return Vec::new();
             }
             // So the seed says it all, whoever comes first.
@@ -1268,6 +1284,46 @@ fn whatever_is_taken_has_a_place() {
                 "{what}: something was taken, and nobody had asked"
             );
         }
+    })
+}
+/// Chance may choose the places of a program among all the others. Of one that runs alone, all of them count.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_program_alone_stumbles_at_every_place() {
+    carrick_bare::alone(LIMIT, || {
+        let hello = Program::new(&Case::plain("hello"));
+        let [all, some] = [Some("hello".to_owned()), None].map(|only| {
+            let together = Together {
+                only,
+                ..Together::default()
+            };
+            let mut trial = Trial {
+                program: &hello,
+                what: Stumble::WaitOnce,
+                cpus: 1,
+                test: None,
+                // It has no time for more than what it must do.
+                budget: Budget(0),
+                chance: Chance(0),
+                all: BTreeMap::new(),
+                wrong: Vec::new(),
+                together: &together,
+            };
+            let ControlFlow::Continue(its) = trial.looks() else {
+                panic!("nothing happens to it: {:?}", trial.wrong)
+            };
+            let its_end = trial.goes_through(&its);
+            assert!(its_end.is_continue(), "{:?}", trial.wrong);
+            let often = trial.all.get(&Came::Often).copied().unwrap_or(0);
+            let runs = trial.all.values().sum::<u32>() - often;
+            println!("{runs} runs for {} places, {:?}", its.all, trial.all);
+            u64::from(runs) == its.all
+        });
+        assert!(all, "it has left some out");
+        assert!(!some, "without time, it should have");
     })
 }
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.
