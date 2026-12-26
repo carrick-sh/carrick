@@ -202,7 +202,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`kill`:** To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root.
 
-- **`tkill`:** The same, for one thread. What waits is kept for the whole process so far: below, "All threads of a process share one mask".
+- **`tkill`:** The same, for one thread. What waits for it is its own, and a deadly signal still ends the process.
 
 - **`tgkill`:** The same.
 
@@ -766,10 +766,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **A child in its parent's memory.**
   As nothing ever stops, a parent that sleeps in `vfork` can't be stopped either.
-
-- **All threads of a process share one mask,** and what waits for one of them waits for all.
-  On Linux each thread has a set of signals of its own that it holds back, and signals of its own that wait. Here `rt_sigprocmask` changes the set for the whole process, and `tkill` sends to the process. A signal wakes only the first thread. While one thread sleeps in `rt_sigsuspend`, that call answers ENOSYS to the others. Once a glibc thread has ended, its whole process holds back all signals, until each thread has a mask of its own.
-  *Why:* It isn't written yet. Slice 4 brings it, and until then programs whose threads only compute and wait for each other can run.
 
 - **The last word of a thread that is killed** can be missing.
   Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.
