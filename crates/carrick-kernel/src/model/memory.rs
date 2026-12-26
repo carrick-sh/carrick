@@ -4,22 +4,27 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, faults, have_pages, join_all, nothing_is_left, reach, runs, start_with, wait_for,
+        beside, faults, have_pages, join_all, nothing_is_left, on_count, on_pause, reach, runs,
+        start_with, wait_for,
     },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
-use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Access, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Bytes, Counted, Goes, MapError, Mapped, Mark, NewMapping, Note, Ref, Space, Sys, Transfer,
-    UserRange,
+    Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note, Ref, Space, Sys,
+    Transfer, UserRange,
 };
-use carrick_wire::Racy;
+use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{AtomicU32, Ordering::AcqRel};
 use std::iter;
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
 const FEW: usize = 64;
+const WRITE: Rights = Rights {
+    write: true,
+    execute: false,
+};
 
 // With the kernel's one lock, a fork and a touch take that dozens of times. A third forced switch would take a minute there.
 scenarios! {
@@ -31,6 +36,8 @@ scenarios! {
     two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3), Some(3);
     a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2), Some(2);
     a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
+    a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
+    a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -197,6 +204,154 @@ fn is_the_last<const ONE: bool>() {
     assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
     over(all)
+}
+
+fn va(page: u64) -> UserVa {
+    UserVa::new((1 << 21) + page * PAGE as u64).expect("user address")
+}
+fn range(first: u64, n: usize) -> VaRange {
+    VaRange {
+        start: va(first),
+        pages: Pages(n),
+    }
+}
+/// A shared list drops from 2 owners to 1 (`Layout::own` inside `mremap`) with no frame freed and no other
+/// `gives_soon` on that CPU, while another CPU is already asleep in `free.line` (or joining concurrently) waiting on
+/// a third CPU whose heap piece frees no frame (#5045).
+///
+/// With `ORDERED = true`, CPU 2 does not drain its heap piece until CPU 0 has woken from `free.line` and
+/// reclaimed the newly-alone left-behind page, proving CPU 1's list drop wakes an already-asleep waiter even when
+/// no frame comes free and another CPU is still giving.
+/// With `ORDERED = false`, all three CPUs run concurrently after setup, proving CPU 0 gets a frame or is refused cleanly
+/// and never sleeps for ever.
+fn list_alone<const ONE: bool, const ORDERED: bool>() {
+    start_with::<ONE>(64, |_, _| Ok(()));
+    have_pages();
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let me0 = world.me(0);
+    let rw = || NewMapping {
+        rights: Some(WRITE),
+        mark: Mark::default(),
+        what: Mapped::Private(None),
+    };
+
+    // Parent: page 0 (to be unmapped under OOM) and pages 1..1001 (for `child`'s move).
+    // Touch pages 1 and 0 in reverse order so `#4821` brings zero `unused` pages.
+    let parent = Space::<Loom<ONE>>::new(&mut top()).expect("parent");
+    parent
+        .change(&mut top(), &me0, |m, at| {
+            m.map(at, &me0, range(0, 1), rw())?;
+            m.map(at, &me0, range(1, 1000), rw())?;
+            Ok::<_, carrick_mem::MapError>(())
+        })
+        .expect("parent mapped");
+    parent
+        .resolve(&mut top(), &me0, va(1), Access::Write)
+        .expect("page 1");
+    parent
+        .resolve(&mut top(), &me0, va(0), Access::Write)
+        .expect("page 0");
+
+    // Child shares block 0 (`va(0)` and `va(1)`). Give child its own unshared block 1 (`va(1023)`,
+    // outside `moves.from = 1..1001`) and block 3 (`va(1536)`, outside `moves.to = 1600..2600`) so
+    // `relocate(1..1001 -> 1600..2600)` needs only 1 frame (block 0's `new_list`) and no shootdown
+    // before pausing in `make_step_ready` after step 3 (`512..961`, 960 pages >= 512, `961..1001` left).
+    let child = parent
+        .duplicate(&mut top(), &me0, |_| Goes::Too)
+        .expect("child");
+    child
+        .change(&mut top(), &me0, |m, at| {
+            m.map(at, &me0, range(1023, 1), rw())?;
+            m.map(at, &me0, range(1536, 1), rw())?;
+            // Warm the mapping heap size class with 2 spare nodes so `Rooms::new` needs no frame.
+            m.map(at, &me0, range(3072, 1), rw())?;
+            m.map(at, &me0, range(3074, 1), rw())?;
+            m.unmap(at, &me0, range(3072, 1))?;
+            m.unmap(at, &me0, range(3074, 1))?;
+            Ok::<_, carrick_mem::MapError>(())
+        })
+        .expect("child mapped");
+    child
+        .resolve(&mut top(), &me0, va(1023), Access::Write)
+        .expect("child own block 1");
+    child
+        .resolve(&mut top(), &me0, va(1536), Access::Write)
+        .expect("child own block 3");
+
+    // Two small heap pieces in the same heap page: dropping `piece` sets `gives |= cpu2` and frees 0 frames.
+    let keep_heap = Bytes::<Loom<ONE>>::new(&mut top(), &[0; 64]).expect("keep heap");
+    let piece = Bytes::<Loom<ONE>>::new(&mut top(), &[0; 64]).expect("piece");
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    // Exhaust every free frame, then unmap `va(0)` in BOTH parent and child so `va(0)` stays left behind in their
+    // shared list with frame count 1 and list count 2.
+    let mut all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    for space in [&parent, &child] {
+        space
+            .change(&mut top(), &me0, |m, at| m.unmap(at, &me0, range(0, 1)))
+            .expect("unmap under OOM succeeds");
+    }
+    // Re-collect any heap page freed by `unmap` so that exactly 1 free frame remains (for CPU 1's `new_list`).
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    all.extend(iter::from_fn(take::<ONE>));
+    drop(all.pop());
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    let child_for_cpu1 = child.clone();
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        let me1 = world.me(1);
+        on_count(Some(|what| {
+            if what == Count::FrameOut {
+                on_count(None);
+                reach::<ONE>(1);
+                wait_for::<ONE>(2);
+            }
+        }));
+        std::thread_local! {
+            static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        PAUSED.set(false);
+        on_pause(Some(|| {
+            on_pause(None);
+            PAUSED.set(true);
+            wait_for::<ONE>(3);
+        }));
+        child_for_cpu1
+            .change(&mut top(), &me1, |m, at| {
+                m.relocate(at, &me1, range(1, 1000), range(1600, 1000), Leaves::Nothing)
+            })
+            .expect("relocate succeeds");
+        assert!(PAUSED.get(), "CPU 1 must pause in make_step_ready");
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        wait_for::<ONE>(1);
+        // Sets `gives |= cpu2` without freeing any frame.
+        drop(piece);
+        reach::<ONE>(2);
+        if ORDERED {
+            wait_for::<ONE>(3);
+        }
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    wait_for::<ONE>(2);
+    let frame = take::<ONE>();
+    if ORDERED {
+        assert!(frame.is_some(), "no memory, and a list had become alone");
+    }
+    drop(frame);
+    drop(all);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    reach::<ONE>(3);
+    join_all::<ONE>();
+    drop((child, parent, keep_heap));
+    nothing_is_left::<ONE>()
 }
 
 /// Where the program has its memory.

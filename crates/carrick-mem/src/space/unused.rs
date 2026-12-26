@@ -70,8 +70,15 @@ struct Turn(
 struct Settles {
     /// So many pages had a note.
     had: Pages,
-    /// And so many of them go back, because nobody has used them.
+    /// And so many frames (pages, plus any emptied list/page tables) go back.
     gone: Pages,
+}
+/// What [`Space::reclaim_left_behind`] found in one turn.
+struct Reclaimed {
+    had: Pages,
+    gone: Pages,
+    /// Whether any slot in the block was cleared (including shared or image slots), so the block may now be empty.
+    dropped: bool,
 }
 impl Settles {
     /// For a page of zeros somebody reads all of it twice, and its entry goes. Most used ones say so in their first word.
@@ -164,7 +171,11 @@ impl<S: Sys> Space<S> {
                 goes_on(me)?
             }
             next = self.layout.write(at, me, |layout, at| {
-                Some(match layout.front.next_unused(from)? {
+                if layout.moves.is_some() && wrong!(AMoveSkipsItsOwnLeftBehind) {
+                    return None;
+                }
+                let found = layout.front.next_unused(from)?;
+                Some(match found {
                     Next::HasSome(found) => {
                         gone.0 += self.settles(at, layout, found).gone.0;
                         let Turn(nr, turn) = found;
@@ -183,7 +194,8 @@ impl<S: Sys> Space<S> {
         }
         Ok(())
     }
-    /// For a fork. A turn of this block may have such pages, and has none after this. Says how many steps that was.
+    /// For a fork. A turn of this block may have unused or unshared left-behind pages, and has none after this.
+    /// Says how many steps that was.
     ///
     /// Bare: a count of steps.
     pub(super) fn settles_one(
@@ -192,7 +204,7 @@ impl<S: Sys> Space<S> {
         layout: &mut Layout<S>,
         nr: BlockNr,
     ) -> usize {
-        let turn = must(layout.front.blocks.get(&nr), NO_SLOT).first_unused(0);
+        let turn = must(layout.front.blocks.get(&nr), NO_SLOT).first_candidate(0);
         let steps = turn.map_or(0, |turn| self.settles(at, layout, Turn(nr, turn)).steps());
         if wrong!(AForkSettlesInOneHold) {
             0
@@ -200,37 +212,126 @@ impl<S: Sys> Space<S> {
             steps
         }
     }
-    /// Which pages of this turn has nobody used? They go back, and the others lose their note.
+    /// Which pages of this turn are left behind (unmapped) or unused? They go back, and the others lose their note.
+    /// If clearing slots empties the block's list, its empty list frame and page tables go back too.
     fn settles(
         &self,
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         Turn(nr, turn): Turn,
     ) -> Settles {
+        let mut had = Pages(0);
+        let mut gone = Pages(0);
+        let mut dropped = false;
+        if layout.front.has_left_behind_at(nr, turn) {
+            let reclaimed = Self::reclaim_left_behind(layout, Turn(nr, turn));
+            had.0 += reclaimed.had.0;
+            gone.0 += reclaimed.gone.0;
+            dropped |= reclaimed.dropped;
+        }
+        if layout.front.has_unused_at(nr, turn) {
+            let pages = VaRange {
+                start: page_of(nr.range(), turn * AT_ONCE),
+                pages: Pages(AT_ONCE),
+            };
+            // While the program goes on. What has been used stays where it is, and nobody has to flush for it.
+            let (unused_had, zeros) = layout.front.first_look(pages);
+            had.0 += unused_had.0;
+            layout.front.settled(nr, turn);
+            if zeros.contains(&true) {
+                self.nobody_reaches(at, layout, pages, &zeros);
+                // From here on only we can reach them.
+                let places = layout.front.slots_mut(pages).iter_mut().zip(&zeros);
+                for (slot, _) in places.filter(|(_, zeros)| **zeros) {
+                    let is_still = slot.frame().is_some_and(is_zeros::<S>);
+                    if is_still || wrong!(OnlyTheFirstLookCounts) {
+                        *slot = PageSlot::empty();
+                        gone.0 += 1;
+                        dropped = true;
+                    } else {
+                        slot.is_used()
+                    }
+                }
+            }
+        }
+        if dropped {
+            gone.0 += self.empty_block_goes(at, layout, nr).0;
+        }
+        Settles { had, gone }
+    }
+    /// If reclaiming pages emptied block `nr`, gives back its empty list frame and page tables and flushes CPUs.
+    ///
+    /// Has a frame of its own because [`Shootdown`] is large.
+    #[inline(never)]
+    fn empty_block_goes(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        nr: BlockNr,
+    ) -> Pages {
+        let mut old = Shootdown::new(self);
+        let gone = self.give_back_if_empty(at, layout, nr, &mut old);
+        old.release(at);
+        gone
+    }
+    /// Drops every page in this unshared turn that no mapping reaches, and clears its `left_behind` bit.
+    /// Their PTEs were already cleared and flushed when unmapped, so no shootdown is needed.
+    fn reclaim_left_behind(layout: &mut Layout<S>, Turn(nr, turn): Turn) -> Reclaimed {
         let pages = VaRange {
             start: page_of(nr.range(), turn * AT_ONCE),
             pages: Pages(AT_ONCE),
         };
-        // While the program goes on. What has been used stays where it is, and nobody has to flush for it.
-        let (had, zeros) = layout.front.first_look(pages);
-        layout.front.settled(nr, turn);
-        let mut gone = Pages(0);
-        if !zeros.contains(&true) {
-            return Settles { had, gone };
+        let mut mapped = [false; AT_ONCE];
+        let end = pages.end();
+        let mut next = Some(pages.start);
+        while let Some(part) = next.and_then(|at| layout.part_in(VaRange::up_to(at, end))) {
+            let from = index((part.range.start.get() - pages.start.get()) / PAGE as u64);
+            for slot in mapped.iter_mut().skip(from).take(part.range.pages.0) {
+                *slot = true;
+            }
+            next = UserVa::new(part.range.end()).filter(|at| at.get() < end);
         }
-        self.nobody_reaches(at, layout, pages, &zeros);
-        // From here on only we can reach them.
-        let places = layout.front.slots_mut(pages).iter_mut().zip(&zeros);
-        for (slot, _) in places.filter(|(_, zeros)| **zeros) {
-            let is_still = slot.frame().is_some_and(is_zeros::<S>);
-            if is_still || wrong!(OnlyTheFirstLookCounts) {
-                *slot = PageSlot::empty();
-                gone.0 += 1
-            } else {
-                slot.is_used()
+        // Once `move_pages` starts moving slots into `moves.to`, `go_over(Becomes::Empty)` has already cleared
+        // all old slots in `moves.to`, so anything present there is a moved page waiting for `arrive`.
+        if let Some(moves) = layout.moves.filter(|moves| moves.is_moving())
+            && !wrong!(ALeftBehindScanIgnoresMoves)
+        {
+            let start = pages.start.get().max(moves.to.start.get());
+            let stop = end.min(moves.to.end());
+            if start < stop {
+                let from = index((start - pages.start.get()) / PAGE as u64);
+                let count = index((stop - start) / PAGE as u64);
+                for slot in mapped.iter_mut().skip(from).take(count) {
+                    *slot = true;
+                }
             }
         }
-        Settles { had, gone }
+        let frames = &S::memory().frames;
+        let mut gone = Pages(0);
+        let mut dropped = false;
+        for (slot, &is_mapped) in layout.front.slots_mut(pages).iter_mut().zip(&mapped) {
+            if is_mapped && !wrong!(ALeftBehindScanIgnoresMappings) {
+                continue;
+            }
+            let Some(frame) = slot.counted() else {
+                if slot.frame().is_some() {
+                    *slot = PageSlot::empty();
+                    dropped = true;
+                }
+                continue;
+            };
+            if !frames.is_shared(frame) {
+                gone.0 += 1;
+            }
+            *slot = PageSlot::empty();
+            dropped = true;
+        }
+        layout.front.settled_left_behind(nr, turn);
+        Reclaimed {
+            had: Pages(AT_ONCE),
+            gone,
+            dropped,
+        }
     }
     /// The entries of those pages go, and every CPU flushes. A look beside a change of rights flushes for itself.
     ///
@@ -288,17 +389,42 @@ impl<S: Sys> Block<S> {
             list,
             is_open: false,
             unused: 0,
+            left_behind: 0,
         }
+    }
+    /// Shares a block that has `left_behind` bits only if another space still has its list too (preserving `MARKED`
+    /// and copying `left_behind`). Returns `None` if this space is now alone so the fork settles `left_behind` first.
+    pub(super) fn share_if_shared(&self) -> Option<Block<S>> {
+        let settled = must(self.settled(), TWO_OWNERS);
+        let list = List::share_if_shared(&settled)?;
+        Some(Block {
+            list,
+            is_open: false,
+            unused: 0,
+            left_behind: if wrong!(AChildForgetsLeftBehind) {
+                0
+            } else {
+                self.left_behind
+            },
+        })
     }
     /// Bare: which of the turns of a block.
     pub(super) fn has_unused(&mut self, turn: usize) {
         self.unused |= 1 << turn
     }
+    /// Bare: one bit for each turn.
+    pub(super) fn note_left_behind(&mut self, bits: u8) {
+        self.left_behind |= bits
+    }
     /// Maybe: a look has gone by since, or they have moved away.
     pub(super) fn has_any_unused(&self) -> bool {
         self.unused != 0
     }
-    /// Its list, if nobody has to look at a page there any more.
+    /// Maybe: a look has gone by since, or something was mapped there again.
+    pub(super) fn has_any_left_behind(&self) -> bool {
+        self.left_behind != 0
+    }
+    /// Its list, if nobody has to look at an unused page there any more.
     pub(super) fn settled(&self) -> Option<Settled<'_, S>> {
         let anyway = [wrong!(AForkSharesUnusedPages), wrong!(AForkSettlesTooEarly)].contains(&true);
         (!self.has_any_unused() || anyway).then_some(Settled(&self.list))
@@ -312,11 +438,12 @@ impl<S: Sys> Block<S> {
             }
         }
     }
-    /// The first turn with such a page, from this one on.
+    /// The first turn with a candidate page (`unused` or `left_behind`), from this one on.
     ///
     /// Bare: which of the turns of a block.
-    fn first_unused(&self, from: usize) -> Option<usize> {
-        (from..SLOTS / AT_ONCE).find(|turn| self.unused & 1 << turn != 0)
+    fn first_candidate(&self, from: usize) -> Option<usize> {
+        let mask = self.unused | self.left_behind;
+        (from..SLOTS / AT_ONCE).find(|turn| mask & 1 << turn != 0)
     }
 }
 impl<S: Sys> Front<S> {
@@ -354,7 +481,9 @@ impl<S: Sys> Front<S> {
         };
         for _ in 0..most {
             let block = must(self.blocks.get(&next), NO_SLOT);
-            if let Some(turn) = block.first_unused(from) {
+            if let Some(turn) = block.first_candidate(from)
+                && !block.list.is_shared()
+            {
                 return Some(Next::HasSome(Turn(next, turn)));
             }
             (next, from) = (self.block_from(next.next())?, 0)
@@ -362,8 +491,20 @@ impl<S: Sys> Front<S> {
         Some(Next::GoesOn(Turn(next, 0)))
     }
     /// Bare: which of the turns of a block.
+    fn has_unused_at(&self, nr: BlockNr, turn: usize) -> bool {
+        must(self.blocks.get(&nr), NO_SLOT).unused & 1 << turn != 0
+    }
+    /// Bare: which of the turns of a block.
+    fn has_left_behind_at(&self, nr: BlockNr, turn: usize) -> bool {
+        must(self.blocks.get(&nr), NO_SLOT).left_behind & 1 << turn != 0
+    }
+    /// Bare: which of the turns of a block.
     fn settled(&mut self, nr: BlockNr, turn: usize) {
         must(self.blocks.get_mut(&nr), NO_SLOT).unused &= !(1 << turn)
+    }
+    /// Bare: which of the turns of a block.
+    fn settled_left_behind(&mut self, nr: BlockNr, turn: usize) {
+        must(self.blocks.get_mut(&nr), NO_SLOT).left_behind &= !(1 << turn)
     }
     /// All in one block, whose list no other space has.
     fn slots_mut(&mut self, turn: VaRange) -> &mut [PageSlot<S>] {
