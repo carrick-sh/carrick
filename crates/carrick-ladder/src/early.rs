@@ -50,10 +50,10 @@ pub enum Until {
 ///
 /// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
 /// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
-pub static SLICES: LazyLock<[Early; 3]> = LazyLock::new(|| [3, 4, 5].map(Early::from_the_facts));
+pub static SLICES: LazyLock<[Early; 2]> = LazyLock::new(|| [4, 5].map(Early::from_the_facts));
 
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
-/// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
+/// `tests/children.rs` holds it to that. **None now:** slice 3's all have to pass, and none of slice 4's does yet.
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
@@ -108,7 +108,7 @@ impl Early {
     }
     /// All its cases on this CPU.
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-        let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
+        let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "clockgetres";
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
         let must_pass = slice_2(arch).take(usize::from(wrong!(ACaseIsOnBothLists)));
         cases
@@ -144,7 +144,8 @@ impl Early {
 pub const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
 
-/// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
+/// The files of the image that these programs run in, beside the programs themselves. A case that must pass gets the same if it says
+/// so: `programs::Files`. Docker adds `/etc/hostname`,
 /// `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and `/sys`. Nobody can change any of it.
 pub const FOLDERS: &[&str] = &[
     "bin",

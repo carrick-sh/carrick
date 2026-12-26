@@ -213,6 +213,8 @@ where
 /// Why a call returned early.
 pub(crate) enum Early {
     Refused(Errno),
+    /// There was no memory for it, and this call has another word for that than ENOMEM, as madvise(2) says EAGAIN.
+    NoMemory(Errno),
     /// Nobody has written this call yet, or this case of it, such as a flag. The door counts it as an unknown call,
     /// and answers ENOSYS.
     Unwritten,

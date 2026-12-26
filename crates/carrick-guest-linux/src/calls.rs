@@ -779,7 +779,7 @@ pub(crate) fn names(said: &[u8]) -> Vec<String> {
     said.chunks(size_of::<ThreadName>()).map(name).collect()
 }
 /// Its zero may be the last byte before a hole, and nobody looks behind that. A name without a zero ends after 15 bytes. In
-/// `carrick-ladder`, `a_thread_is_called_as_on_linux` compares the rest with real Linux.
+/// `carrick-ladder`, `programs_from_the_manuals` compares the rest with real Linux.
 #[test]
 fn a_name_ends_at_its_zero() {
     alone("calls::a_name_ends_at_its_zero", || {

@@ -1,0 +1,43 @@
+{
+  "program": "set_tid_address",
+  "arch": "aarch64",
+  "program_sha256": "10993baaeb067ad58ead4e38959a0242ad773af2e590071f4f70f6d669d1fb88",
+  "args": [
+    "processes"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 768,
+  "stdout_sha256": "4eda81f1cda43bf6491ff5bcaa6c341ba92a5f2fd1b3387ea6d5d560c219ffe5",
+  "stdout": "a process with one thread has a place in a page that others have too, and ends\n  what is there 7\na thread ends, and a child has a copy of the page with its place\n  its parent has there 0\n  the child has there 7\na child in its parent's memory has three threads. What is at the place of each when all have gone\n  it ends with `exit_group`\n    its end 0\n    there 0\n    there 0\n    there 0\n  its parent kills it\n    its end 9\n    there 0\n    there 0\n    there 0\na process with three threads runs another program\n  the first thread does\n    at the first one's place 7\n    at that of one that sleeps 0\n    at that of another one that sleeps 0\n  another one does\n    at the first one's place 0\n    at that of one that sleeps 0\n    at that of the one that runs the program 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c0a5a5acfcacf87a471d74ab0f5a5b9a04f503a5b6bc6f15d2ba0cda7f9fb1fa",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      96,
+      98,
+      124,
+      129,
+      131,
+      172,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

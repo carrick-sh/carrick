@@ -696,9 +696,6 @@ Nobody has chosen these for good. Don't rely on them.
 - **How much a program may lock.**
   `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not.
 
-- **`MADV_DONTNEED` for the data in a program's file.**
-  The program finds zeros there. On Linux it finds what the file has. Here the kernel keeps no link from a program's data to its file yet.
-
 - **`mremap` over several mappings.**
   With `MREMAP_FIXED` and the same length it answers EFAULT, as Linux 6.12 does. Linux 7.0 moves them all.
 

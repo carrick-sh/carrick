@@ -21,7 +21,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
-    Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL,
+    Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Keep, Law, Level, Locked, Node, ObjectL,
     Observer, Platform, SpinLock, State, Ticks, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
@@ -33,7 +33,7 @@ use core::{
     fmt::Write as _,
     hint::{black_box, spin_loop},
     panic::PanicInfo,
-    ptr::{self, null_mut},
+    ptr::{self, NonNull, null_mut},
     sync::atomic::{
         AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
@@ -183,6 +183,16 @@ fn quiet(_: &mut AllIdle<'_, Machine>) {
     ] {
         let left = left(made, gone);
         assert!(left == 0, "{left} {what} never came back");
+    }
+    let (taken, nobodys) = (TAKEN_BACK.load(Relaxed), NOBODYS_TIME.load(Relaxed));
+    if nobodys != 0 {
+        // Not `nobodys` itself: on some hosts an alarm rings a moment too early, and the machine would have waited all the same.
+        let (stayed, whole) = (Cpu::now().0 - taken, nobodys - taken);
+        assert!(
+            stayed < whole / 2,
+            "the machine was over, and stayed until a time that nobody waits for"
+        );
+        shared().out[1].store(stayed * 1_000_000 / record().counter_hz, Relaxed);
     }
     shared().out[2].store(total(Count::Switch), Relaxed);
     shared().out[3].store(total(Count::Wake), Relaxed);
@@ -365,6 +375,10 @@ static HAS_SET: AtomicBool = AtomicBool::new(false);
 static RANG: AtomicBool = AtomicBool::new(false);
 /// For [`Does::SharesAClock`].
 static CLOCK: AtomicPtr<Timers<Machine>> = AtomicPtr::new(null_mut());
+/// For [`Does::LeavesATime`]: the bell, the time that it waits for, and when the first thread has taken it back. 0 is not yet.
+static NOBODYS_TIME: AtomicU64 = AtomicU64::new(0);
+static TAKEN_BACK: AtomicU64 = AtomicU64::new(0);
+static LEFT_BELL: AtomicPtr<Bell> = AtomicPtr::new(null_mut());
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
@@ -450,6 +464,8 @@ enum Does {
     KeepsACpu,
     /// Measures how long a copy takes.
     TimesCopies,
+    /// Has an object wait on its CPU's clock for a time that is far away, and ends.
+    LeavesATime,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -473,6 +489,7 @@ impl Does {
             Does::OutlastsTheBell => [16, 0, 0],
             Does::KeepsACpu => [18, 0, 0],
             Does::TimesCopies => [17, 0, 0],
+            Does::LeavesATime => [19, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -503,6 +520,7 @@ impl Does {
             Some([16, ..]) => Does::OutlastsTheBell,
             Some([18, ..]) => Does::KeepsACpu,
             Some([17, ..]) => Does::TimesCopies,
+            Some([19, ..]) => Does::LeavesATime,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -966,6 +984,14 @@ impl ThreadRole<Machine> for Role {
                 let clock = unsafe { &*CLOCK.load(Acquire) };
                 ring_at(&mut cx.at, &bell, clock, Cpu::now());
                 meet()
+            }
+            Does::LeavesATime => {
+                let bell = NonNull::new(LEFT_BELL.load(Acquire)).expect("a bell");
+                // SAFETY: the first thread has left it there for us, with a count.
+                let bell = unsafe { Ref::from_raw(bell) };
+                let far = Ticks(Cpu::now().0 + 30 * record().counter_hz);
+                ring_at(&mut cx.at, &bell, Machine::clock(), far);
+                NOBODYS_TIME.store(far.0, Release)
             }
             Does::TellsNobody => {
                 // SAFETY: the first thread has made it, and it stays.

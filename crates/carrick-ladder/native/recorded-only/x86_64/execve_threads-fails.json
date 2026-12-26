@@ -1,0 +1,45 @@
+{
+  "program": "execve_threads",
+  "arch": "x86_64",
+  "program_sha256": "4df9791101aa30e2083050760e85b41d978898be90201fcbe199d4b645e290d3",
+  "args": [
+    "fails"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1155,
+  "stdout_sha256": "43f0b8abe1ecbbf063781484889639e6c6336bd5f02c76c7873cb5fe7130cc22",
+  "stdout": "the first thread tries to run another program\n  there is no such program -2\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n  it is a folder -13\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n  its name is nowhere -14\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n  an argument is too long -7\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\nanother one does\n  there is no such program -2\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n  it is a folder -13\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n  its name is nowhere -14\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n  an argument is too long -7\n    this thread has its number still 1\n    so many of the others are there 6\n    so many sleep at the futex 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c90a8a893f2d26e66f88d019bc63335cc87b240012df8daabea3fd0f81556ec4",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      35,
+      39,
+      56,
+      59,
+      61,
+      72,
+      186,
+      202,
+      228,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}

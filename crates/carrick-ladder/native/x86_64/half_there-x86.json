@@ -1,23 +1,23 @@
 {
   "program": "half_there",
   "arch": "x86_64",
-  "program_sha256": "6fbd27438acd8c785545f45638e651ea0832030a4b3d08cced681694ae50651b",
+  "program_sha256": "e26250807f281c8eb4f92213be15afcf40d7ee4e40b7224323f5fc4d8ba9c293",
   "args": [
     "x86"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 615,
-  "stdout_sha256": "10d55b90e43c2519927ef9e9f1255311776408c92249d18e702d737a9deae929",
-  "stdout": "arm64 doesn't have these\n  time ....... -14\n  arch_prctl, where a segment begins ....... -14\nbyte by byte\n  gettimeofday, its zone ******* -14\n  clock_getres *************** -14\n  pipe2 ******* -14\n  rt_sigpending ******* -14\n  rt_sigprocmask ******* -14\n  rt_sigaction ******************************* -14\n  sigaltstack *********************** -14\n  prlimit64 *************** -14\n  sched_getaffinity ******* -14\n  fstat ************************************ -14\n  statx ************************************* -14\n  sysinfo ************************************* -14\n  uname *************************************** -14\n",
+  "stdout_bytes": 653,
+  "stdout_sha256": "2db109015e0d631f9c6cc2d19ab1af721d4a63c7edb6c5ade198acf02f62df5e",
+  "stdout": "arm64 doesn't have these\n  time ....... -14\n  arch_prctl, where a segment begins ....... -14\nbyte by byte\n  gettimeofday, its zone ******* -14\n  clock_getres *************** -14\n  pipe2 ******* -14\n  rt_sigpending ******* -14\n  rt_sigprocmask ******* -14\n  rt_sigaction ******************************* -14\n  sigaltstack *********************** -14\n  prlimit64 *************** -14\n  sched_getaffinity ******* -14\n  prctl, its name *************** -14\n  fstat ************************************ -14\n  statx ************************************* -14\n  sysinfo ************************************* -14\n  uname *************************************** -14\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "27d356d208e430c45eb7ab0504c76f975c1724257e071125f3a3750cae38c486",
+    "by_sha256": "84dd52315f1bcb1136232d189692fef216f9076e395d966c41658186fd60a5c3",
     "noticed": [
       1,
       5,
@@ -31,6 +31,7 @@
       99,
       127,
       131,
+      157,
       158,
       201,
       204,
