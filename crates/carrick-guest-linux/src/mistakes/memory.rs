@@ -144,7 +144,7 @@ carrick_wire::mistakes! {
     /// `mmap` makes shared memory, and doesn't keep that it is. So the next call counts it as data.
     NobodyKeepsThatItIsShared => ["carrick-ladder programs_from_the_manuals" says "mmap-limits: not as on Linux"];
     /// A limit refuses a mapping, and what was at that place is gone. On Linux it stays.
-    ALimitMakesRoomFirst => ["carrick-ladder programs_from_the_manuals" says "mmap-limits: not as on Linux"];
+    ALimitMakesRoomFirst => ["carrick-ladder programs_from_the_manuals" says "mapflags-file: not as on Linux"];
     /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A program begins with a long string, and its stack counts as if that were a short one.
