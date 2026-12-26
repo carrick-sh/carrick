@@ -11,8 +11,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
+mod shared_futex;
 mod shared_signals;
 use shared::*;
+use shared_futex::*;
 use shared_signals::*;
 
 const WAIT_BITSET: u64 = 9;
@@ -70,13 +72,13 @@ fn keeps_its_time() {
         let until = time_by(MONOTONIC) + limit;
         let time = [until / 1_000_000_000, until % 1_000_000_000];
         limit *= 4;
-        let answer = Together::new();
+        let answer = Place::new();
         // Its own number, so that nobody meets the last one.
         FIRST.store(0, Ordering::SeqCst);
         let what = (time, answer);
         extern "C" fn sleeps(what: u64) {
             // SAFETY: whoever has made this thread waits for its end.
-            let (time, answer) = unsafe { &*(what as *const ([i64; 2], Together)) };
+            let (time, answer) = unsafe { &*(what as *const ([i64; 2], Place)) };
             let time = &raw const *time as u64;
             let said = call(
                 FUTEX,

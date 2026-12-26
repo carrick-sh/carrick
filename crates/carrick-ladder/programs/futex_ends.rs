@@ -10,8 +10,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
+mod shared_futex;
 mod shared_signals;
 use shared::*;
+use shared_futex::*;
 use shared_signals::*;
 
 const REQUEUE: u64 = 3;
