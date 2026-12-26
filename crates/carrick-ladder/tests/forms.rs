@@ -15,7 +15,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
     programs::{Case, Did, Form, ON_ONE, TargetArch, does_without, findings, slice_2, unfinished},
-    run::{digest, launch_case},
+    run::{digest, launch_case_once},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
@@ -80,7 +80,7 @@ fn does(case: &Case) -> Result<Did, String> {
     let cpus = if ON_ONE.contains(&case.name) { 1 } else { 2 };
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory_for(case));
     let machine = machine.start(HANGS.time()).map_err(says)?;
-    let running = machine.run(launch_case(case)).map_err(says)?;
+    let running = machine.run(launch_case_once(case)).map_err(says)?;
     let without = does_without(case, host());
     let hangs = thread::scope(|all| {
         let (over, ended) = channel();
