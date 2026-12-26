@@ -1,16 +1,19 @@
 #!/bin/sh
 # What the ladder knows of each program and each call used to be in shared lists. Now each has a file of its own: carrick-ladder's
-# src/facts.rs (#4994). This brings a tree with the lists over.
+# src/facts.rs (#4994). And in docs/linux.md an empty line keeps the entries apart, where a table had them side by side. This brings
+# a tree with the old form of either over.
 #   run.sh lists          in this tree, for the one commit on main
-#   run.sh merge OTHER    merges OTHER, such as origin/main, if one of the two still has the lists
-#   run.sh same OLD NEW   says whether the compiler finds the same in both: each program, on which CPU, in which form, and what we
-#                         expect of it. Takes a few minutes
+#   run.sh merge OTHER    merges OTHER, such as origin/main, if one of the two still has an old form
+#   run.sh same OLD NEW   says whether the page has the same words in both, and the compiler finds the same: each program, on which
+#                         CPU, in which form, and what we expect of it. Takes a few minutes
+#   run.sh words OLD NEW  only the page
 # After the first two, look at what is staged and commit it. Once the last branch with lists has landed, this whole folder goes, with
 # carrick-ladder's tests/to_facts.rs.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
 ladder=crates/carrick-ladder
+page=docs/linux.md
 room=$(mktemp -d)
 # Only our own worktrees go. Somebody else's may have a folder that is away for now.
 trap 'for tree in old new; do git worktree remove --force "$room/$tree" 2>/dev/null || true; done; rm -rf "$room"' EXIT
@@ -30,19 +33,43 @@ build() {
 
 # A commit with the same tree as $1, but in the new form. $2 is its name here.
 new_form() {
-    if git cat-file -e "$1:$ladder/programs/facts" 2>/dev/null; then
-        git rev-parse "$1^{commit}"
-        return
-    fi
     mkdir "$room/$2"
-    git archive "$1" "$ladder" | tar x -C "$room/$2"
+    git archive "$1" "$ladder" "$page" | tar x -C "$room/$2"
     "$room/to-facts" "$room/$2" >"$room/$2.notes"
     export GIT_INDEX_FILE="$room/$2.index"
     git read-tree "$1"
-    git --work-tree="$room/$2" add "$ladder"
+    git --work-tree="$room/$2" add "$ladder" "$page"
     tree=$(git write-tree)
     unset GIT_INDEX_FILE
+    if [ "$tree" = "$(git rev-parse "$1^{tree}")" ]; then
+        git rev-parse "$1^{commit}"
+        return
+    fi
     git commit-tree "$tree" -p "$1" -m "$2 in the new form"
+}
+
+# Each word of the page in $1, in its order. A table says "both" for a call and has a head, a list says "Why", and the names of the
+# calls without code are gone, because they are all that the list of the others lacks.
+words() {
+    git show "$1:$page" | sed -E '
+        /^\| (Call \| CPU|Where \| What a program notices) \|/d
+        /^- (On both CPUs|Only on x86-64): `/d
+        /^code yet:$/d
+        s/ For these there is a place in the kernel, but no$//
+        s/^These work.*:$/These work/
+        s/^the (table|list) above\.$/the list above/
+        s/^(\| `[a-z0-9_]+` \|) both \|/\1/
+        s/^(\| `[a-z0-9_]+` \|) x86-64 \|/\1 only on x86-64/
+        s/^  \*Why:\* //' | tr -cs '[:alnum:]_`' '\n'
+}
+same_words() {
+    words "$1" >"$room/old.words"
+    words "$2" >"$room/new.words"
+    if ! diff "$room/old.words" "$room/new.words"; then
+        echo "run.sh: $page doesn't say the same" >&2
+        exit 1
+    fi
+    echo "$page says the same in both: $(wc -l <"$room/old.words") words"
 }
 
 # Everything that the compiler makes of the lists in $1. $2 is its name here.
@@ -82,7 +109,7 @@ case ${1-} in
 lists)
     build
     "$room/to-facts" .
-    git add "$ladder"
+    git add "$ladder" "$page"
     ;;
 merge)
     build
@@ -110,9 +137,11 @@ merge)
         exit 1
     fi
     ;;
-same)
-    old=$(git rev-parse --verify "${2:?the tree with the lists}^{commit}")
-    new=$(git rev-parse --verify "${3:?the tree with the files}^{commit}")
+same | words)
+    old=$(git rev-parse --verify "${2:?the tree in the old form}^{commit}")
+    new=$(git rev-parse --verify "${3:?the tree in the new form}^{commit}")
+    same_words "$old" "$new"
+    if [ "$1" = words ]; then exit; fi
     print "$old" old &
     its=$!
     print "$new" new

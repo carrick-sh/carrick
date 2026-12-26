@@ -2966,7 +2966,7 @@ mod linux {
         use carrick_guest_linux::{STACK, first_limit};
         use carrick_kernel::{COMMAND_ROOM, WHOLE};
         use carrick_ladder::programs::WRITTEN;
-        use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, Resource, aarch64, x86_64};
+        use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, Resource, aarch64};
         let name = |call: &Call| {
             let mut name = String::new();
             for c in format!("{call:?}").chars() {
@@ -2980,33 +2980,34 @@ mod linux {
         let on_arm = |call: &Call| aarch64::CALLS.iter().any(|(_, one)| one == call);
         let mut wrong = Vec::new();
 
-        const WORK: &str = "| Call | CPU | What works, and with which limits |\n|---|---|---|\n";
-        let rows = page.split_once(WORK).map_or("", |(_, rows)| rows);
-        let mut rows: Vec<_> = rows.lines().take_while(|row| !row.is_empty()).collect();
+        const OTHERS: &str = "\n**Every other call answers ENOSYS.**\n";
+        let calls = page.split_once("\n## System calls\n");
+        let calls = calls.and_then(|(_, calls)| calls.split_once(OTHERS));
+        if calls.is_none() {
+            wrong.push(format!("behind the calls that work, say: {OTHERS}"));
+        }
+        let calls = calls.map_or("", |(calls, _)| calls);
+        let mut entries: Vec<_> = calls.lines().filter(|it| it.starts_with("- ")).collect();
         for call in WRITTEN.iter() {
-            let cpu = if on_arm(call) { "both" } else { "x86-64" };
-            let start = format!("| `{}` | {cpu} | ", name(call));
-            let says = |row: &&str| row.strip_prefix(&start).is_some_and(|it| it.len() > 2);
-            match rows.iter().position(says) {
-                Some(at) => drop(rows.remove(at)),
-                None => wrong.push(format!("add to the calls that work: {start}<its limits> |")),
+            let only = if on_arm(call) { "" } else { ", only on x86-64" };
+            let start = format!("- **`{}`{only}:** ", name(call));
+            let says = |entry: &&str| entry.strip_prefix(&start).is_some_and(|it| !it.is_empty());
+            match entries.iter().position(says) {
+                Some(at) => drop(entries.remove(at)),
+                None => wrong.push(format!(
+                    "add to the calls that work, beside its relatives: {start}<its limits>"
+                )),
             }
         }
-        wrong.extend(rows.iter().map(|row| format!("no such call works: {row}")));
-
-        let all = x86_64::CALLS.iter().chain(aarch64::CALLS);
-        let mut left: Vec<_> = all.map(|(_, call)| call).collect();
-        left.retain(|call| !WRITTEN.contains(call));
-        let (both, only): (Vec<_>, Vec<_>) = left.into_iter().partition(|c| on_arm(c));
-        for (cpu, calls) in [("On both CPUs", both), ("Only on x86-64", only)] {
-            let mut names: Vec<_> = calls.into_iter().map(name).collect();
-            names.sort();
-            names.dedup();
-            let line = format!("- {cpu}: {}\n", code_list(names.iter().map(String::as_str)));
-            if !names.is_empty() && !page.contains(&line) {
-                wrong.push(format!("of the calls without code, say: {line}"));
-            }
-        }
+        wrong.extend(
+            entries
+                .iter()
+                .map(|entry| format!("no such call works: {entry}")),
+        );
+        // Git takes two changes for a conflict if they touch. So the empty line is what lets two branches change two neighbours.
+        let touch = page.lines().zip(page.lines().skip(1));
+        let touch = touch.filter(|(before, entry)| !before.is_empty() && entry.starts_with("- **"));
+        wrong.extend(touch.map(|(_, entry)| format!("an empty line belongs before: {entry}")));
 
         const FEATURES: &str = "| Feature | What it is | Needs | Its calls |\n|---|---|---|---|\n";
         let table = page.split_once(FEATURES).map_or("", |(_, table)| table);
@@ -3067,8 +3068,8 @@ mod linux {
     #[cfg(test)]
     const LINUX: &str = include_str!("../../../../docs/linux.md");
 
-    /// The page for whoever runs programs has a line for each call and each feature. What a call can't do yet is for its
-    /// author to say, in the same line.
+    /// The page for whoever runs programs has an entry for each call and a row for each feature. What a call can't do yet is for its
+    /// author to say, in the same entry.
     #[test]
     fn the_page_has_every_call_and_every_feature() {
         let wrong = not_on_the_page(LINUX);
@@ -3080,32 +3081,37 @@ mod linux {
             let line = LINUX.lines().find(|line| line.starts_with(start));
             format!("{}\n", line.expect("the page has it"))
         };
-        let write = line("| `write` | both | ");
+        let write = line("- **`write`:** ");
         for (from, to, says) in [
             (
                 write.clone(),
                 String::new(),
-                "add to the calls that work: | `write` | both |",
+                "add to the calls that work, beside its relatives: - **`write`:** <its limits>",
             ),
             (
                 write.clone(),
-                "| `write` | both | |\n".into(),
-                "add to the calls that work: | `write`",
+                "- **`write`:** \n".into(),
+                "add to the calls that work, beside its relatives: - **`write`:**",
             ),
             (
                 write.clone(),
-                write.replace("both", "x86-64"),
-                "add to the calls that work: | `write`",
+                write.replace("`:**", "`, only on x86-64:**"),
+                "add to the calls that work, beside its relatives: - **`write`:**",
             ),
             (
                 write.clone(),
-                format!("{write}| `openat` | both | All |\n"),
-                "no such call works: | `openat`",
+                format!("{write}\n- **`ptrace`:** All of it.\n"),
+                "no such call works: - **`ptrace`:**",
             ),
             (
-                line("- On both CPUs: "),
+                format!("\n{write}"),
+                write.clone(),
+                "an empty line belongs before: - **`write`:**",
+            ),
+            (
+                line("**Every other call"),
                 String::new(),
-                "of the calls without code, say: - On both CPUs",
+                "behind the calls that work, say: ",
             ),
             (
                 line("| `epoll` | "),
