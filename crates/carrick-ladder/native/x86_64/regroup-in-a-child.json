@@ -1,7 +1,7 @@
 {
   "program": "regroup",
   "arch": "x86_64",
-  "program_sha256": "75d43089d02ce6343b3625f0f983a92d173cacf128453cc2b6fa7f2a6420c89d",
+  "program_sha256": "251433b2f1f744b87305c4bfa6ba334bef187e98ba1a06bc6c73eb8769d5caea",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

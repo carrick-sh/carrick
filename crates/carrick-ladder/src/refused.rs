@@ -216,11 +216,6 @@ pub const PRCTL: Miss = Miss {
     call: both(157, 167),
     why: "prctl: without it the machine may make core dumps, and nobody reads them",
 };
-pub const OPENAT: Miss = Miss {
-    name: "openat",
-    call: both(257, 56),
-    why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these off",
-};
 pub const PIPE2: Miss = Miss {
     name: "pipe2",
     call: Number {

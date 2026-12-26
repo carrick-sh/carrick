@@ -180,6 +180,8 @@ fn an_interval() {
         set.say(b"  for ever ", 8, FOR_EVER);
         say(b"    it has expired ", (number_in(timer.0) > 0).into());
     }
+    // If it expires just as this changes, real Linux may tell of it twice (#5121). So it has expired before that.
+    until(|| poll(timer.0) != 0);
     must(set.control(MOD, timer.0, EPOLLIN | EPOLLET, TIMER));
     title(b"  EPOLLET");
     set.say(b"  for ever ", 8, FOR_EVER);
