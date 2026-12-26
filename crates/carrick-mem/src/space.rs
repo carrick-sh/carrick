@@ -1284,9 +1284,15 @@ impl<S: Sys> Front<S> {
     }
     /// Another page is there from now on. No entry has the old one any more, but a CPU may still use it, so
     /// `out` keeps it until every CPU has flushed. This is the only way to a page's end while its space lives (PAGE).
+    ///
+    /// If nobody had touched the place, nothing leaves it. Then `out` hears nothing, and this CPU doesn't tell those who wait for memory
+    /// that some is on its way.
     fn replace(slot: &mut PageSlot<S>, new: PageSlot<S>, out: &mut Shootdown<'_, S>) {
         let old = mem::replace(slot, new);
         if wrong!(CountGoesBeforeTheFlush) {
+            return;
+        }
+        if old.frame().is_none() && !wrong!(AnEmptyPlaceIsOnItsWay) {
             return;
         }
         check(out.add(old).is_ok(), "there is room for this part")

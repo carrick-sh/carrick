@@ -224,6 +224,7 @@ mod rows {
         a_read_beside_a_read: 50;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;
+        a_new_page_takes_few_holds: 2;
         new_pages_stay_in_their_place: 5;
         new_code_comes_page_by_page: 5;
         new_pages_go_back_one_by_one: 5;
