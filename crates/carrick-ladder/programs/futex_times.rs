@@ -5,9 +5,10 @@
 //! sleeper hears whose number is another one when its time has passed too, nor how long the longest time is.
 //!
 //! - `futex_times` asks each question once.
-//! - `futex_times race` wakes a sleeper just when its time is over. Which of the two comes first is open. Both sides have to say the same.
+//! - `futex_times race` wakes a sleeper just when its time is over. Which of the two comes first is open, so it goes on until each has come
+//!   first many times. Both sides have to say the same.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 mod shared;
 mod shared_futex;
@@ -84,105 +85,161 @@ fn far_away() {
 }
 /// Nobody comes back before its own time, whoever sleeps beside it.
 fn each_in_its_time() {
-    title(b"three sleep 6, 2 and 4 milliseconds");
+    title(b"three sleep at the same time, for 6, 2 and 4 milliseconds");
+    static BEGIN: AtomicU32 = AtomicU32::new(0);
+    static HAVE_ENDED: AtomicU32 = AtomicU32::new(0);
     static TIMES: [Sleeper; 3] = [const { Sleeper::new() }; 3];
     extern "C" fn sleeps(which: u64) {
         let of = &TIMES[which as usize];
+        let long = of.long.load(Ordering::SeqCst);
+        until(|| BEGIN.load(Ordering::SeqCst) == 1);
         let begin = time_by(MONOTONIC);
-        let long = i64::from(of.long.load(Ordering::SeqCst));
-        of.answer
-            .store(wait(WAIT, 5, &time(long)) as u32, Ordering::SeqCst);
+        let answer = wait(WAIT, 5, &time(long));
         let late = time_by(MONOTONIC) - begin >= long;
+        of.answer.store(answer, Ordering::SeqCst);
         of.late.store(late.into(), Ordering::SeqCst);
+        HAVE_ENDED.fetch_add(1, Ordering::SeqCst);
     }
     struct Sleeper {
-        long: AtomicU32,
-        answer: AtomicU32,
-        late: AtomicU32,
+        long: AtomicI64,
+        answer: AtomicI64,
+        late: AtomicI64,
     }
     impl Sleeper {
         const fn new() -> Sleeper {
-            Sleeper {
-                long: AtomicU32::new(0),
-                answer: AtomicU32::new(0),
-                late: AtomicU32::new(0),
-            }
+            let [long, answer, late] = [const { AtomicI64::new(0) }; 3];
+            Sleeper { long, answer, late }
         }
     }
-    let threads = [6, 2, 4].into_iter().zip(&TIMES).enumerate();
-    let mut all = [const { None }; 3];
-    for (which, (long, of)) in threads {
-        of.long.store(long * 1_000_000, Ordering::SeqCst);
-        all[which] = Some(Thread::new(sleeps, which as u64));
+    let at = WORD.as_ptr() as u64;
+    let mut unit = 1_000_000;
+    // Linux says when all three sleep. If the first one's time is over before the last one has begun, they need more of it.
+    loop {
+        BEGIN.store(0, Ordering::SeqCst);
+        HAVE_ENDED.store(0, Ordering::SeqCst);
+        let threads = [(6, 0), (2, 1), (4, 2)].map(|(long, which)| {
+            TIMES[which as usize]
+                .long
+                .store(long * unit, Ordering::SeqCst);
+            Thread::new(sleeps, which)
+        });
+        BEGIN.store(1, Ordering::SeqCst);
+        let together = until_some(|| match must(sleep_at(at, PRIVATE)) {
+            3 => Some(true),
+            _ => (HAVE_ENDED.load(Ordering::SeqCst) == 3).then_some(false),
+        });
+        threads.into_iter().for_each(Thread::join);
+        if together {
+            break;
+        }
+        unit *= 2;
+        if unit > SECOND / 4 {
+            stop(b"  they never sleep at the same time ", 0)
+        }
     }
-    all.into_iter().flatten().for_each(Thread::join);
     for of in &TIMES {
-        say(
-            b"  its call says ",
-            (of.answer.load(Ordering::SeqCst) as i32).into(),
-        );
-        say(
-            b"    its time was over ",
-            of.late.load(Ordering::SeqCst).into(),
-        );
+        say(b"  its call says ", of.answer.load(Ordering::SeqCst));
+        say(b"    its time was over ", of.late.load(Ordering::SeqCst));
     }
-    say(
-        b"  so many sleep still ",
-        sleep_at(WORD.as_ptr() as u64, PRIVATE),
-    );
+    say(b"  so many sleep still ", sleep_at(at, PRIVATE));
 }
 
-/// A sleeper has very little time, and is woken or moved around its end. If the waker says that it has woken one, the sleeper says 0. If
-/// not, its time was over.
+/// A sleeper has very little time, and is woken around its end. If the waker says that it has woken one, the sleeper says 0. If not, its
+/// time was over.
 fn race() {
-    const ROUNDS: u32 = 500;
     static OTHER: AtomicU32 = AtomicU32::new(5);
+    let [at, other] = [&WORD, &OTHER].map(|word| word.as_ptr() as u64);
+    title(b"woken when its time is over");
+    meet(at, |_| true);
+    title(b"moved, and woken there when its time is over");
+    meet(other, |has_ended| {
+        const REQUEUE: u64 = 3;
+        until_some(|| {
+            let moved = must(call(FUTEX, [at, REQUEUE | PRIVATE, 0, 1, other]));
+            (moved == 1 || has_ended()).then_some(moved == 1)
+        })
+    });
+}
+/// Rounds with one sleeper each, whom somebody wakes at this address. `is_there` comes back when the sleeper is there, or says that its
+/// time was over before that. Then the round doesn't count.
+///
+/// Nobody hopes that the two meet. If the sleeper was woken, the waker comes later the next time. If its time was over, the waker comes
+/// earlier. So each of them comes first again and again, however slow the machine is.
+fn meet(at: u64, is_there: impl Fn(&dyn Fn() -> bool) -> bool) {
+    /// So many times each.
+    const ENOUGH: u32 = 20;
+    /// The sleeper has so many nanoseconds. 0 is for no more rounds.
+    static LONG: AtomicI64 = AtomicI64::new(0);
     static ROUND: AtomicU32 = AtomicU32::new(0);
     static DONE: AtomicU32 = AtomicU32::new(0);
-    static ANSWER: AtomicU32 = AtomicU32::new(0);
+    static ANSWER: AtomicI64 = AtomicI64::new(0);
     extern "C" fn sleeps(_: u64) {
-        for round in 1..=ROUNDS {
+        for round in 1.. {
             until(|| ROUND.load(Ordering::SeqCst) == round);
-            // From 1 to 64 microseconds.
-            let long = time(i64::from(round % 64 + 1) * 1000);
-            ANSWER.store(wait(WAIT, 5, &long) as u32, Ordering::SeqCst);
+            let long = LONG.load(Ordering::SeqCst);
+            if long == 0 {
+                break;
+            }
+            ANSWER.store(wait(WAIT, 5, &time(long)), Ordering::SeqCst);
             DONE.store(round, Ordering::SeqCst);
         }
     }
-    for (words, moves) in [
-        (&b"woken when its time is over"[..], false),
-        (b"moved then, and woken there", true),
-    ] {
-        title(words);
-        ROUND.store(0, Ordering::SeqCst);
-        DONE.store(0, Ordering::SeqCst);
-        let thread = Thread::new(sleeps, 0);
-        let (mut wrong, mut neither) = (0, 0);
-        for round in 1..=ROUNDS {
-            ROUND.store(round, Ordering::SeqCst);
-            let mut woken = 0;
-            let [at, other] = [&WORD, &OTHER].map(|word| word.as_ptr() as u64);
-            while DONE.load(Ordering::SeqCst) != round {
-                // With one CPU, the sleeper needs a turn too.
-                must(call(SCHED_YIELD, []));
-                if moves {
-                    const REQUEUE: u64 = 3;
-                    must(call(FUTEX, [at, REQUEUE | PRIVATE, 0, 1, other]));
-                    woken += must(wake(other, PRIVATE, 1));
-                } else {
-                    woken += must(wake(at, PRIVATE, 1));
-                }
-            }
-            match (woken, (ANSWER.load(Ordering::SeqCst) as i32).into()) {
-                (1, 0) | (0, TIMED_OUT) => {}
-                (0 | 1, 0 | TIMED_OUT) => wrong += 1,
-                _ => neither += 1,
-            }
+    /// So many nanoseconds. It gets twice as long each time that the same one comes first again.
+    const SMALL_STEP: i64 = 1000;
+    let (mut long, mut waker_waits, mut step) = (20_000, 20_000, SMALL_STEP);
+    let mut last_was_woken = false;
+    let (mut woken, mut over, mut wrong, mut neither) = (0, 0, 0, 0);
+    ROUND.store(0, Ordering::SeqCst);
+    DONE.store(0, Ordering::SeqCst);
+    let thread = Thread::new(sleeps, 0);
+    let mut round = 0;
+    let mut next = |long| {
+        round += 1;
+        LONG.store(long, Ordering::SeqCst);
+        ROUND.store(round, Ordering::SeqCst);
+        round
+    };
+    while woken < ENOUGH || over < ENOUGH {
+        let begin = time_by(MONOTONIC);
+        let round = next(long);
+        let has_ended = || DONE.load(Ordering::SeqCst) == round;
+        let counts = is_there(&has_ended);
+        until(|| has_ended() || time_by(MONOTONIC) - begin >= waker_waits);
+        let mut reached = 0;
+        while !has_ended() {
+            reached += must(wake(at, PRIVATE, 1));
+            // With one CPU, the sleeper needs a turn too.
+            must(call(SCHED_YIELD, []));
         }
-        thread.join();
-        say(b"  the two don't say the same, so many times ", wrong);
-        say(b"  other answers ", neither);
+        match (reached, ANSWER.load(Ordering::SeqCst)) {
+            (1, 0) => woken += 1,
+            (0, TIMED_OUT) => over += u32::from(counts),
+            (0 | 1, 0 | TIMED_OUT) => wrong += 1,
+            _ => neither += 1,
+        }
+        let was_woken = reached > 0;
+        step = if was_woken == last_was_woken {
+            step * 2
+        } else {
+            SMALL_STEP
+        };
+        last_was_woken = was_woken;
+        if was_woken {
+            waker_waits += step
+        } else if counts && waker_waits >= step {
+            waker_waits -= step
+        } else {
+            long += step
+        }
+        if long.max(waker_waits) > 2 * SECOND {
+            stop(b"  one of the two never comes first. Woken: ", woken.into())
+        }
     }
+    next(0);
+    thread.join();
+    say(b"  each came first, at least so many times ", ENOUGH.into());
+    say(b"  the two don't say the same, so many times ", wrong);
+    say(b"  other answers ", neither);
 }
 
 fn main(start: Start) {

@@ -20,6 +20,19 @@ pub fn wake(address: u64, private: u64, count: u64) -> i64 {
     const WAKE: u64 = 1;
     call(FUTEX, [address, WAKE | private, count])
 }
+/// Whoever waits for something from this child asks this too. If the child has ended, nothing comes any more, and this program can't go on.
+#[track_caller]
+pub fn still_runs(child: u64) {
+    const WNOHANG: u64 = 1;
+    let mut status = 0u32;
+    let ended = must(call(WAIT4, [child, &raw mut status as u64, WNOHANG]));
+    if ended != 0 {
+        stop(
+            b"  a child has ended too early, with the status ",
+            status.into(),
+        )
+    }
+}
 /// Somebody who sleeps in `futex`, and what the call has said in the end.
 pub struct Asleep {
     who: Who,
@@ -72,6 +85,9 @@ impl Asleep {
         until(|| {
             if let Some(answer) = one.said() {
                 stop(b"  it should sleep, and its call has said ", answer)
+            }
+            if let Who::Process(child) = one.who {
+                still_runs(child)
             }
             sleep_there() > before
         });

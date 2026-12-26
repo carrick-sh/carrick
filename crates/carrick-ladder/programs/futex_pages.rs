@@ -65,7 +65,8 @@ fn number_at(at: u64) -> u64 {
 /// What happens to the page. The answer is where somebody else might look for the sleeper.
 type Event = fn(u64) -> u64;
 
-/// With the flag and without: somebody sleeps in such a page, and then this happens to it. Who finds the sleeper?
+/// With the flag and without: somebody sleeps in such a page, and then this happens to it. Who finds the sleeper? If there is a second
+/// address, another child asks there, because the first one's sleeper is awake by then.
 fn ask(words: &[u8], makes: impl Fn() -> u64, event: Event) {
     title(words);
     for (words, private) in [
@@ -73,30 +74,43 @@ fn ask(words: &[u8], makes: impl Fn() -> u64, event: Event) {
         (b"  without", 0),
     ] {
         title(words);
-        let child = fork();
-        if child == 0 {
-            let at = makes();
-            let sleeper = Asleep::thread([at, private, number_at(at), 0, 0, 0]);
-            let other = event(at);
-            say(b"    so many sleep at its address ", sleep_at(at, private));
-            if other != at {
-                say(b"    at the other one ", sleep_at(other, private));
+        let looks = |there: fn([u64; 2]) -> u64| {
+            let child = fork();
+            if child == 0 {
+                let at = makes();
+                let sleeper = Asleep::thread([at, private, number_at(at), 0, 0, 0]);
+                let both = [at, event(at)];
+                look(there(both), private, sleeper);
+                exit(if both[0] == both[1] { ONE } else { TWO })
             }
-            let woken = [at, other].iter().any(|&at| wake(at, private, ALL) > 0);
-            if woken {
-                say(
-                    b"    somebody wakes it, and its call says ",
-                    sleeper.answer(),
-                )
-            } else {
-                say(
-                    b"    nobody can wake it. Its call has come back ",
-                    sleeper.said().is_some().into(),
-                )
+            end_of(child) >> 8
+        };
+        // How many addresses there are. 1 is the end of a program that can't go on.
+        const ONE: u64 = 3;
+        const TWO: u64 = 4;
+        match looks(|[at, _]| at).into() {
+            ONE => {}
+            TWO => {
+                title(b"    from the other address");
+                if u64::from(looks(|[_, other]| other)) != TWO {
+                    stop(b"  the other address has gone ", 0)
+                }
             }
-            exit(0)
+            other => stop(b"  a child has ended with ", other as i64),
         }
-        ended(child, 0)
+    }
+}
+fn look(there: u64, private: u64, sleeper: Asleep) {
+    say(b"    so many sleep there ", sleep_at(there, private));
+    let woken = wake(there, private, ALL);
+    say(b"    a wake says ", woken);
+    if woken > 0 {
+        say(b"    the sleeper's call says ", sleeper.answer())
+    } else {
+        say(
+            b"    the sleeper's call has come back ",
+            sleeper.said().is_some().into(),
+        )
     }
 }
 
@@ -214,7 +228,10 @@ fn of_several() {
             answer.add();
             exit(sleeper.answer().unsigned_abs())
         }
-        until(|| answer.get() == 1);
+        until(|| {
+            still_runs(child);
+            answer.get() == 1
+        });
         say(b"    its parent finds so many ", sleep_at(at, 0));
         say(b"    and wakes ", wake(at, 0, ALL));
         say(b"    the child's end ", end_of(child).into());

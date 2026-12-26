@@ -58,10 +58,9 @@ fn killed() {
     say(b"    the other one's call says ", second.answer());
 }
 
-/// A child with three threads that sleep, each at the first number. Then its first thread does this.
-fn with_threads(words: &[u8], does: impl Fn()) {
-    title(words);
-    let [at, _] = numbers();
+/// A child with three threads that sleep there. Then its first thread does this.
+#[track_caller]
+fn three_sleep(at: u64, does: impl Fn()) -> u64 {
     let child = fork();
     if child == 0 {
         let threads = [0; 3].map(|_| Asleep::thread([at, 0, 0, 0, 0, 0]));
@@ -72,16 +71,42 @@ fn with_threads(words: &[u8], does: impl Fn()) {
         does();
         exit(97)
     }
+    child
+}
+fn end_together(start: &Start) {
+    title(b"a child with three threads that sleep ends with `exit_group`");
+    let [at, _] = numbers();
+    let child = three_sleep(at, || exit(3));
     say(b"  its end ", end_of(child).into());
     say_there(at);
     say(b"  a wake reaches ", wake(at, 0, ALL));
+
+    title(b"it runs another program, which waits");
+    let (is_there, may_end) = (Pipe::new(), Pipe::new());
+    let child = three_sleep(at, || {
+        const DUP3: u64 = number(292, 24);
+        for (from, to) in [
+            (is_there.writer().0, IS_THERE.0),
+            (may_end.reader().0, MAY_END.0),
+        ] {
+            must(call(DUP3, [from, to]));
+        }
+        again(start.path, c"after")
+    });
+    // It says so itself. So its threads have gone at `execve`, and not when their process ends.
+    is_there.reader().take();
+    say_there(at);
+    say(b"  a wake reaches ", wake(at, 0, ALL));
+    may_end.writer().give(1);
+    say(b"  its end ", end_of(child).into());
 }
-fn end_together(start: &Start) {
-    with_threads(
-        b"a child with three threads that sleep ends with `exit_group`",
-        || exit(3),
-    );
-    with_threads(b"it runs another program", || again(start.path, c"after"));
+/// Where the other program finds its two pipes.
+const IS_THERE: Writer = Writer(10);
+const MAY_END: Reader = Reader(11);
+fn after() -> ! {
+    IS_THERE.give(1);
+    MAY_END.take();
+    exit(4)
 }
 
 /// A stop ends the sleep. Once the child goes on, it makes the call again.
@@ -121,7 +146,7 @@ fn main(start: Start) {
             killed();
             end_together(&start);
         }
-        b"after" => exit(4),
+        b"after" => after(),
         b"stopped" => stopped(),
         _ => no_such_part(),
     }
