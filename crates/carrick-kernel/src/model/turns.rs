@@ -18,11 +18,18 @@ carrick_model::scenarios! {
     a_thread_is_woken_beside_its_move = woken_beside_its_move, Some(2);
     a_bound_thread_ends_the_turn_of_a_common_one = bound_beside_common, Some(2);
     two_bound_threads_share_their_cpu = two_bound, Some(2);
+    an_arrival_beside_a_slices_end = arrival_beside_slices_end, Some(2);
+    a_kill_beside_a_move = kill_beside_move, Some(2);
+    an_idle_cpu_beside_two_of_three = idle_beside_two_of_three, Some(2);
+    a_late_interrupt = late_interrupt, Some(2);
+    a_new_thread_beside_a_move = new_thread_beside_move, Some(2);
 }
 
-const CPUS: usize = 2;
 const BOTH: u64 = 0b11;
+const ONLY_0: u64 = 0b01;
 const ONLY_1: u64 = 0b10;
+const ZERO_AND_ONE: u64 = 0b011;
+const ALL_THREE: u64 = 0b111;
 
 /// A program that computes, and ends by itself only once this is so.
 #[derive(Clone, Copy)]
@@ -31,16 +38,19 @@ enum Until {
     Moved,
     /// So many programs have had a turn.
     HadATurn(usize),
+    /// It runs once and never gives way before ending (checks that a late interrupt doesn't end its turn).
+    NoSpuriousYield,
 }
 struct Program {
     seat: Seat,
     until: Until,
     runs: AtomicBool,
     had_a_turn: AtomicBool,
+    killed: AtomicBool,
     /// Used wherever the seat's own CPU number is, which isn't loom's. Without it loom doesn't try both orders.
     has_come: AtomicBool,
 }
-struct Machine {
+struct Machine<const CPUS: usize> {
     queue: Mutex<RunQueue>,
     /// [`CpuHead::pending`](carrick_arch::CpuHead::pending).
     pending: [AtomicBool; CPUS],
@@ -53,15 +63,17 @@ struct Seen {
     moved: bool,
     had_a_turn: usize,
     left: usize,
+    spurious_yields: usize,
 }
-impl Machine {
-    fn new(programs: &[(u64, Until)]) -> Arc<Machine> {
+impl<const CPUS: usize> Machine<CPUS> {
+    fn new(programs: &[(u64, Until)]) -> Arc<Machine<CPUS>> {
         let programs: Vec<_> = (programs.iter())
             .map(|(may_run_on, until)| Program {
                 seat: Seat::saved(*may_run_on),
                 until: *until,
                 runs: AtomicBool::new(false),
                 had_a_turn: AtomicBool::new(false),
+                killed: AtomicBool::new(false),
                 has_come: AtomicBool::new(false),
             })
             .collect();
@@ -73,6 +85,7 @@ impl Machine {
                 moved: false,
                 had_a_turn: 0,
                 left: programs.len(),
+                spurious_yields: 0,
             }),
             programs,
         })
@@ -105,8 +118,13 @@ impl Machine {
     }
     fn queue(&self, n: usize) {
         let seat = NonNull::from(&self.programs[n].seat);
+        let joins = if self.programs[n].killed.load(SeqCst) {
+            Joins::AtTheFront
+        } else {
+            Joins::AtTheEnd
+        };
         // SAFETY: it is saved, and only this puts it there.
-        let wakes = unsafe { self.queue.lock().unwrap().put(seat, Joins::AtTheEnd) };
+        let wakes = unsafe { self.queue.lock().unwrap().put(seat, joins) };
         wakes.into_iter().for_each(|cpu| self.wake(cpu))
     }
     fn restrict(&self, n: usize, to: u64) {
@@ -121,6 +139,22 @@ impl Machine {
         self.memory.lock().unwrap().moved = true;
         self.memory_changed()
     }
+    fn kill(&self, n: usize) {
+        self.programs[n].killed.store(true, SeqCst);
+        let seat = NonNull::from(&self.programs[n].seat);
+        let looks = {
+            let mut queue = self.queue.lock().unwrap();
+            // SAFETY: the machine keeps its programs.
+            unsafe { queue.hurry(seat) }
+        };
+        if looks {
+            // In the real kernel, `hurry` sets `came` on the calling CPU or wakes an allowed CPU.
+            for cpu in 0..CPUS {
+                self.wake(CpuId(cpu as u32));
+            }
+        }
+        self.memory_changed()
+    }
     /// `Desk::turn` and `Desk::next`.
     fn cpu(&self, id: usize) {
         let cpu = CpuId(id as u32);
@@ -132,7 +166,13 @@ impl Machine {
                 if let Some(seat) = seat {
                     // SAFETY: the machine keeps its programs.
                     let may = queue.may_run_on(unsafe { seat.as_ref() }, cpu);
-                    assert!(may, "a CPU takes a thread that may not run there");
+                    let n = (self.programs.iter())
+                        .position(|program| seat == NonNull::from(&program.seat))
+                        .expect("one of ours");
+                    // Killed threads go to the common line regardless of their mask (point 7).
+                    if !self.programs[n].killed.load(SeqCst) {
+                        assert!(may, "a CPU takes a thread that may not run there");
+                    }
                 }
                 (seat, queue.needs_alarm(cpu))
             };
@@ -169,14 +209,34 @@ impl Machine {
         }
         let gives_way = loop {
             // Each turn has at least one step, however short a slice is.
-            let ends = match program.until {
-                Until::Moved => {
-                    // In this order, or it would be asked about a place that it had before.
-                    let moved = self.memory.lock().unwrap().moved;
-                    let queue = self.queue.lock().unwrap();
-                    moved && queue.may_run_on(&program.seat, CpuId(id as u32))
+            let ends = if program.killed.load(SeqCst) {
+                true
+            } else {
+                match program.until {
+                    Until::Moved => {
+                        // In this order, or it would be asked about a place that it had before.
+                        let moved = self.memory.lock().unwrap().moved;
+                        let queue = self.queue.lock().unwrap();
+                        moved && queue.may_run_on(&program.seat, CpuId(id as u32))
+                    }
+                    Until::HadATurn(all) => self.memory.lock().unwrap().had_a_turn == all,
+                    Until::NoSpuriousYield => {
+                        // Must finish its turn even if a late interrupt arrives while nobody waits.
+                        let moved = self.memory.lock().unwrap().moved;
+                        if moved {
+                            let cpu = CpuId(id as u32);
+                            if self.pending[id].swap(false, SeqCst) {
+                                if self.queue.lock().unwrap().goes(cpu, &program.seat) {
+                                    self.memory.lock().unwrap().spurious_yields += 1;
+                                    break true;
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
-                Until::HadATurn(all) => self.memory.lock().unwrap().had_a_turn == all,
             };
             if ends {
                 break false;
@@ -204,7 +264,7 @@ impl Machine {
 
 /// It is on its way to a CPU, waits for one, has just been taken, or runs. It ends only on CPU 1.
 fn moved_wherever_it_is() {
-    let machine = Machine::new(&[(BOTH, Until::Moved)]);
+    let machine = Machine::<2>::new(&[(BOTH, Until::Moved)]);
     // So whoever asks where it was last hears of a CPU that it may keep.
     machine.programs[0].seat.is_on(CpuId(1));
     machine.whole(|| {
@@ -214,7 +274,7 @@ fn moved_wherever_it_is() {
 }
 /// It sleeps, and somebody wakes it just then.
 fn woken_beside_its_move() {
-    let machine = Machine::new(&[(BOTH, Until::Moved)]);
+    let machine = Machine::<2>::new(&[(BOTH, Until::Moved)]);
     machine.whole(|| {
         let waker = machine.clone();
         let waker = spawn(move || waker.queue(0));
@@ -224,7 +284,7 @@ fn woken_beside_its_move() {
 }
 /// The common one may have CPU 1, and computes until the other has had a turn. Only CPU 1 may give it one.
 fn bound_beside_common() {
-    let machine = Machine::new(&[(BOTH, Until::HadATurn(2)), (ONLY_1, Until::HadATurn(2))]);
+    let machine = Machine::<2>::new(&[(BOTH, Until::HadATurn(2)), (ONLY_1, Until::HadATurn(2))]);
     machine.whole(|| {
         machine.queue(0);
         machine.queue(1)
@@ -232,9 +292,86 @@ fn bound_beside_common() {
 }
 /// Both may come while CPU 1 is on its way for the first. Whoever takes that one sets the alarm for the other.
 fn two_bound() {
-    let machine = Machine::new(&[(ONLY_1, Until::HadATurn(2)), (ONLY_1, Until::HadATurn(2))]);
+    let machine = Machine::<2>::new(&[(ONLY_1, Until::HadATurn(2)), (ONLY_1, Until::HadATurn(2))]);
     machine.whole(|| {
         machine.queue(0);
         machine.queue(1)
     })
+}
+/// CPU 0's slice alarm rings and finds nobody waiting, concurrently with another thread arriving for CPU 0.
+fn arrival_beside_slices_end() {
+    let machine = Machine::<2>::new(&[
+        (ONLY_0, Until::HadATurn(2)),
+        (ONLY_0, Until::HadATurn(2)),
+    ]);
+    machine.whole(|| {
+        machine.queue(0);
+        // Simulate CPU 0's slice alarm ringing while the second thread arrives concurrently.
+        let trigger = machine.clone();
+        let alarm_thread = spawn(move || trigger.wake(CpuId(0)));
+        machine.queue(1);
+        alarm_thread.join().unwrap()
+    })
+}
+/// A thread bound to CPU 1 is killed concurrently with being moved to CPU 0 while a program computes on CPU 1.
+fn kill_beside_move() {
+    let machine = Machine::<2>::new(&[
+        (ONLY_1, Until::HadATurn(2)),
+        (ONLY_1, Until::HadATurn(2)),
+    ]);
+    machine.whole(|| {
+        machine.queue(0);
+        machine.queue(1);
+        let killer = machine.clone();
+        let kill_thread = spawn(move || killer.kill(1));
+        machine.restrict(1, ONLY_0);
+        kill_thread.join().unwrap()
+    })
+}
+/// On 3 CPUs, T may use CPUs 0 and 1 (not 2). Both 0 and 1 are busy, then 1 becomes idle and steals T's front.
+fn idle_beside_two_of_three() {
+    let machine = Machine::<3>::new(&[
+        (ONLY_0, Until::HadATurn(2)),
+        (ZERO_AND_ONE, Until::HadATurn(2)),
+        (ALL_THREE, Until::HadATurn(2)),
+    ]);
+    machine.whole(|| {
+        machine.queue(0);
+        machine.queue(1);
+        machine.queue(2);
+    })
+}
+/// A late interrupt arrives on CPU 0 after the moved thread already left; CPU 0's next thread keeps its turn if nobody waits.
+fn late_interrupt() {
+    let machine = Machine::<2>::new(&[
+        (ONLY_0, Until::Moved),
+        (ONLY_0, Until::NoSpuriousYield),
+    ]);
+    machine.whole(|| {
+        machine.queue(0);
+        machine.restrict(0, ONLY_1);
+        machine.queue(1);
+    });
+    assert_eq!(
+        machine.memory.lock().unwrap().spurious_yields,
+        0,
+        "a late interrupt must not end a turn when nobody waits"
+    );
+}
+/// A new thread inherits its maker's mask BEFORE it is published, so a concurrent move of the new thread wins.
+fn new_thread_beside_move() {
+    let machine = Machine::<2>::new(&[(BOTH, Until::Moved)]);
+    machine.whole(|| {
+        // Maker copies its mask (`BOTH`) before publishing (queuing) the thread; mover then restricts it to `ONLY_1`.
+        let mover = machine.clone();
+        let move_thread = spawn(move || mover.restrict(0, ONLY_1));
+        machine.queue(0);
+        move_thread.join().unwrap();
+    });
+    let queue = machine.queue.lock().unwrap();
+    assert!(
+        queue.may_run_on(&machine.programs[0].seat, CpuId(1))
+            && !queue.may_run_on(&machine.programs[0].seat, CpuId(0)),
+        "the move's mask must win over the maker's mask"
+    );
 }

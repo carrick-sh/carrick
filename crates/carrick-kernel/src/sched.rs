@@ -715,7 +715,7 @@ impl RunQueue {
     ///
     /// # Safety
     /// `seat` is that of a thread, which stays until this returns.
-    unsafe fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
+    pub(crate) unsafe fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
         if self.first != Some(seat) {
             // SAFETY: the caller's. Its CPU may change the rest of it just now, and these two are the queue's.
             let this = unsafe { seat.as_ref() };
