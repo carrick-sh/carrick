@@ -1,12 +1,14 @@
 //! prctl(2): what a program says about itself, and what it asks. Each operation has a man page of its own.
 use crate::{
-    Arg, arguments,
+    Arg, Text,
+    args::{NotCopied, not_copied},
+    arguments,
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Ambient, Answer, BrokenMemory, Capabilities, Capability, Errno, FromArg, InAnInt, IsIn,
-    KeepsRights, MceKill, MoreRights, NoWayBack, Prctl, Zero,
+    KeepsRights, MceKill, MoreRights, NoWayBack, Prctl, ThreadName, Zero,
 };
 use carrick_mem::Sys;
 use carrick_wire::{Count, wrong};
@@ -68,6 +70,8 @@ pub(crate) fn prctl<S: Sys>(
             done()
         }
         Prctl::Dumpable => about.its_memory(at, |its| its.dumpable).into(),
+        Prctl::SetName => return sets_name(cx, me, value),
+        Prctl::Name => return name(cx, me, value),
         Prctl::SetKeepsRights => {
             let keeps: KeepsRights = one_of(value)?;
             about.itself(at, |itself| itself.keeps_rights = keeps);
@@ -150,6 +154,31 @@ fn unwritten<S: Sys>() -> Early {
 }
 fn one_of<T: FromArg>(value: Arg) -> Result<T, Errno> {
     value.read(Errno::EINVAL)
+}
+/// PR_SET_NAME(2const). Neither this nor [`name`] is an arm above: they would be too much for its stack.
+fn sets_name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, at: Arg) -> Result<Answer, Early> {
+    let name = name_at(cx, at.text())?;
+    me.about().is_called(&mut cx.at, name);
+    Ok(done())
+}
+/// PR_GET_NAME(2const).
+fn name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, to: Arg) -> Result<Answer, Early> {
+    let name = me.about().name(&mut cx.at);
+    to.place().put(cx, name)?;
+    Ok(done())
+}
+/// Linux looks at no more bytes than a name can have. So what is behind them may be a hole.
+fn name_at<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ThreadName, NotCopied> {
+    let (mut all, mut len) = ([0; ThreadName::LONGEST], 0usize);
+    while let Some(into) = all.get_mut(len..).filter(|left| !left.is_empty()) {
+        let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
+        let come = come.map_err(|why| not_copied(cx, why))?;
+        if come.contains(&0) && !wrong!(ANameGoesOnBehindItsZero) {
+            break;
+        }
+        len = len.saturating_add(come.len())
+    }
+    Ok(ThreadName::new(&all))
 }
 /// They mean nothing yet.
 ///

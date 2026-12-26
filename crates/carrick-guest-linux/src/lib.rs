@@ -36,6 +36,7 @@ mod args;
 mod attributes;
 #[cfg(test)]
 mod calls;
+mod chain;
 mod clock;
 mod descriptors;
 mod door;
@@ -43,6 +44,8 @@ mod exec;
 mod family;
 mod files;
 mod folders;
+mod futex;
+mod launch;
 mod linux;
 mod load;
 mod long_list;
@@ -73,7 +76,7 @@ pub use args::{
 #[doc(hidden)]
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
-pub use load::{Brought, Loader, STACK, Start, Strings, parse, place};
+pub use load::{Brought, Loader, Opened, STACK, Start, Strings, place};
 pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{Base, Heard, LinuxRegs};

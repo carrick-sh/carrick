@@ -40,11 +40,22 @@ carrick_wire::mistakes! {
         "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on",
         "carrick-guest-linux exec::tests::a_kill_ends_a_long_load" says "loading: it goes on and on"];
     /// However many strings there are, all of them are copied before anybody else gets a turn or a kill is heard.
-    StringsAreOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "copying: it goes on and on"];
-    /// However large a program is, all of it is copied before anybody else gets a turn or a kill is heard.
-    AProgramIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_load"
-        says "loading: it goes on and on"];
+    StringsAreOneStretch => [
+        "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "copying: it goes on and on",
+        "carrick-guest-linux exec::tests::a_kill_ends_a_long_load" says "loading: it goes on and on"];
+    /// However many parts a program has, all of them are there before anybody else gets a turn or a kill is heard.
+    AProgramIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_program_of_many_parts" says "mapping: it goes on and on"];
+    /// Each page of a program is copied when it's loaded, whether or not anybody ever writes to it.
+    TextIsCopied => ["carrick-guest-linux load::tests::a_long_program_costs_what_a_short_one_does" says "a launch"];
+    /// A program may write behind the bytes that its file has for a part, and wants zeros there. It finds what is next in the file.
+    TheRestOfAPageStays => ["carrick-guest-linux load::tests::a_part_shows_its_file" says "one zero is wanted"];
     /// `AT_HWCAP` says that the CPU can do nothing, and the CPU itself says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
         says "what carrick says that the CPU can do"];
+    /// An interpreter isn't told where it is, so it can't mend its own addresses.
+    BaseIsForgotten => ["carrick-guest-linux chain::tests::an_interpreter_gets_its_base" says "one that goes anywhere: 0x0"];
+    /// An interpreter starts so far behind its parts that this is outside the user half, and its caller hears that there's no memory.
+    AnOddFileIsNoMemory => ["carrick-guest-linux chain::tests::a_mistake_on_the_way_leaves_the_old_program" says "/wants_one_far_off, which is"];
+    /// A program's heap begins behind its interpreter, which is close below the stack. So it can hardly grow.
+    TheHeapIsBehindTheInterpreter => ["carrick-guest-linux chain::tests::an_interpreter_gets_its_base" says ": its heap"];
 }
