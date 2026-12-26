@@ -1778,18 +1778,6 @@ mod tests {
             drop(std::fs::remove_file(&self.0));
         }
     }
-    /// Whether `poll` currently reports `fd` ready for reading or hangup without waiting.
-    fn poll_ready_now(fd: RawFd) -> bool {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to one valid `pollfd` for an open descriptor.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-        assert!(rc >= 0, "poll: {}", io::Error::last_os_error());
-        pfd.revents != 0
-    }
     /// Clears `O_NONBLOCK` on an open descriptor so tests can cover blocking FIFO readers too.
     fn clear_nonblock(file: &File) {
         let fd = file.as_raw_fd();
@@ -1831,9 +1819,15 @@ mod tests {
         drop(w1);
         let r2 = open_ro(&fifo.0);
 
-        assert!(poll_ready_now(r1_a.as_raw_fd()), "r1_a must see POLLHUP");
-        assert!(poll_ready_now(r1_b.as_raw_fd()), "r1_b must see POLLHUP");
-        let r2_ready = poll_ready_now(r2.as_raw_fd());
+        assert!(
+            crate::reactor::is_readable_now(r1_a.as_raw_fd()),
+            "r1_a must see a named pipe's end"
+        );
+        assert!(
+            crate::reactor::is_readable_now(r1_b.as_raw_fd()),
+            "r1_b must see a named pipe's end"
+        );
+        let r2_ready = crate::reactor::is_readable_now(r2.as_raw_fd());
 
         let (tap, mut woken) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
@@ -1885,7 +1879,7 @@ mod tests {
             lending.recv(1, &loan_r2);
             assert_eq!(lending.kernel.hears(), (1, 0, None));
         } else {
-            // Platforms where `poll` reports `POLLHUP` on the later open too: all three hear EOF in order.
+            // Platforms where the later open also reports EOF immediately: all three hear EOF in order.
             assert_eq!(
                 lending.kernel.hears(),
                 (1, 0, None),

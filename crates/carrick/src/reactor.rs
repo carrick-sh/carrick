@@ -17,6 +17,8 @@ use crate::{
     threads::{self, Alarm},
 };
 use carrick_wire::{HostError, Reply, wrong};
+#[cfg(target_os = "macos")]
+use std::ptr;
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
@@ -514,9 +516,98 @@ pub(crate) fn dont_block(file: &impl AsRawFd) -> io::Result<()> {
     }
     Ok(())
 }
+/// Heap-allocated descriptor bitset for macOS `select$DARWIN_EXTSN`, sized in 32-bit words (`__int32_t` in Darwin's
+/// `fd_set`) with no 1,024-descriptor cap.
+#[cfg(any(test, target_os = "macos"))]
+struct FdSet {
+    words: Vec<u32>,
+}
+#[cfg(any(test, target_os = "macos"))]
+impl FdSet {
+    /// Minimum number of 32-bit words (`FD_SETSIZE / 32`, matching `size_of::<libc::fd_set>()`).
+    const MIN_WORDS: usize = 32;
+
+    fn for_nfds(nfds: usize) -> FdSet {
+        let words = nfds.div_ceil(32).max(Self::MIN_WORDS);
+        FdSet {
+            words: vec![0; words],
+        }
+    }
+    fn bit_position(fd: RawFd) -> Option<(usize, u32)> {
+        let fd = u32::try_from(fd).ok()?;
+        let index = usize::try_from(fd.checked_shr(5)?).ok()?;
+        let mask = 1u32.checked_shl(fd & 31)?;
+        Some((index, mask))
+    }
+    fn set(&mut self, fd: RawFd) {
+        if let Some((index, mask)) = Self::bit_position(fd)
+            && let Some(word) = self.words.get_mut(index)
+        {
+            *word |= mask;
+        }
+    }
+    fn contains(&self, fd: RawFd) -> bool {
+        Self::bit_position(fd)
+            .and_then(|(index, mask)| self.words.get(index).map(|&word| (word & mask) != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    fn as_mut_ptr(&mut self) -> *mut libc::fd_set {
+        self.words.as_mut_ptr().cast()
+    }
+}
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(align_of::<libc::fd_set>() == align_of::<u32>());
+    assert!(size_of::<libc::fd_set>() == 128);
+};
+/// Highest non-negative descriptor in `room` and `bytes` plus one, or `0` if none; `None` if `max_fd + 1` overflows.
+#[cfg(any(test, target_os = "macos"))]
+fn nfds_of(room: &[RawFd], bytes: &[RawFd]) -> Option<libc::c_int> {
+    let highest = room
+        .iter()
+        .chain(bytes.iter())
+        .copied()
+        .filter(|&fd| fd >= 0)
+        .max();
+    match highest {
+        Some(fd) => fd.checked_add(1),
+        None => Some(0),
+    }
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// Darwin's `_DARWIN_UNLIMITED_SELECT` entry point (`__DARWIN_EXTSN_C(select)` in `<sys/_select.h>`), which lifts
+    /// the 1,024-descriptor `FD_SETSIZE` cap when callers pass heap-allocated bitsets sized for `nfds`.
+    #[link_name = "select$DARWIN_EXTSN"]
+    fn darwin_select(
+        nfds: libc::c_int,
+        readfds: *mut libc::fd_set,
+        writefds: *mut libc::fd_set,
+        errorfds: *mut libc::fd_set,
+        timeout: *mut libc::timeval,
+    ) -> libc::c_int;
+}
 /// Until one of these has room, or one of those has something to read. Or its other end has gone. Says of each whether
 /// it's so, in this order.
+///
+/// On macOS, `poll(2)` (and `kqueue(2)`) never report EOF when the last writer of a named pipe closes, whereas
+/// `select(2)` reports it immediately, both before and while waiting (#5112). So macOS waits with
+/// `select$DARWIN_EXTSN` and heap-allocated bitsets so more than 1,024 open descriptors don't fail with `EINVAL`.
 pub(crate) fn until_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+) -> Vec<bool> {
+    #[cfg(target_os = "macos")]
+    if !wrong!(MacUsesPoll) {
+        until_ready_select(room, bytes)
+    } else {
+        until_ready_poll(room, bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    until_ready_poll(room, bytes)
+}
+fn until_ready_poll(
     room: impl IntoIterator<Item = RawFd>,
     bytes: impl IntoIterator<Item = RawFd>,
 ) -> Vec<bool> {
@@ -537,6 +628,92 @@ pub(crate) fn until_ready(
     // Then nobody knows, and the caller has to try each.
     let is_ready = |one: &libc::pollfd| failed || one.revents != 0;
     all.iter().map(is_ready).collect()
+}
+#[cfg(target_os = "macos")]
+fn until_ready_select(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+) -> Vec<bool> {
+    let room: Vec<RawFd> = room.into_iter().collect();
+    let bytes: Vec<RawFd> = bytes.into_iter().collect();
+    let total = room.len().saturating_add(bytes.len());
+    let Some(nfds) = nfds_of(&room, &bytes) else {
+        return vec![true; total];
+    };
+    let Ok(nfds_usize) = usize::try_from(nfds) else {
+        return vec![true; total];
+    };
+    let mut write_set = (!room.is_empty()).then(|| {
+        let mut set = FdSet::for_nfds(nfds_usize);
+        for &fd in &room {
+            set.set(fd);
+        }
+        set
+    });
+    let mut read_set = (!bytes.is_empty()).then(|| {
+        let mut set = FdSet::for_nfds(nfds_usize);
+        for &fd in &bytes {
+            set.set(fd);
+        }
+        set
+    });
+    let read_ptr = read_set.as_mut().map_or(ptr::null_mut(), FdSet::as_mut_ptr);
+    let write_ptr = write_set
+        .as_mut()
+        .map_or(ptr::null_mut(), FdSet::as_mut_ptr);
+    let rc = if wrong!(MacSelectStopsAt1024) {
+        // SAFETY: `read_ptr` and `write_ptr` are either null or heap-allocated bitsets of at least
+        // `size_of::<libc::fd_set>()` bytes covering `0..nfds`; `errorfds` and `timeout` are null.
+        unsafe { libc::select(nfds, read_ptr, write_ptr, ptr::null_mut(), ptr::null_mut()) }
+    } else {
+        // SAFETY: `read_ptr` and `write_ptr` are either null or heap-allocated bitsets sized for `nfds`
+        // (and at least `size_of::<libc::fd_set>()` bytes); `errorfds` and `timeout` are null.
+        unsafe { darwin_select(nfds, read_ptr, write_ptr, ptr::null_mut(), ptr::null_mut()) }
+    };
+    let failed = rc < 0;
+    let mut ready = Vec::with_capacity(total);
+    for &fd in &room {
+        ready.push(failed || write_set.as_ref().is_some_and(|set| set.contains(fd)));
+    }
+    for &fd in &bytes {
+        ready.push(failed || read_set.as_ref().is_some_and(|set| set.contains(fd)));
+    }
+    ready
+}
+/// Whether `fd` is currently ready for reading or hangup without waiting.
+#[cfg(test)]
+pub(crate) fn is_readable_now(fd: RawFd) -> bool {
+    #[cfg(target_os = "macos")]
+    if !wrong!(MacUsesPoll) {
+        let nfds = fd.checked_add(1).expect("descriptor number");
+        let mut read_set = FdSet::for_nfds(usize::try_from(nfds).expect("non-negative descriptor"));
+        read_set.set(fd);
+        let mut zero = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        // SAFETY: `read_set` is heap-allocated and sized for `nfds`; `zero` is a valid zero timeout.
+        let rc = unsafe {
+            darwin_select(
+                nfds,
+                read_set.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut zero,
+            )
+        };
+        assert!(rc >= 0, "select: {}", io::Error::last_os_error());
+        return read_set.contains(fd);
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to one valid `pollfd` for an open descriptor.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    assert!(rc >= 0, "poll: {}", io::Error::last_os_error());
+    pfd.revents != 0
 }
 
 #[cfg(test)]
@@ -1595,5 +1772,36 @@ mod tests {
                 "a named pipe output's closed reader past 1024 wasn't heard"
             );
         }
+    }
+
+    /// `FdSet` and `nfds_of` handle word boundaries, negative descriptors, and descriptors past 1,024 cleanly.
+    #[test]
+    fn fd_set_handles_boundaries_and_descriptors_past_1024() {
+        assert_eq!(nfds_of(&[], &[]), Some(0));
+        assert_eq!(nfds_of(&[-1, -5], &[-2]), Some(0));
+        assert_eq!(nfds_of(&[0], &[]), Some(1));
+        assert_eq!(nfds_of(&[3, 1024], &[7]), Some(1025));
+        assert_eq!(nfds_of(&[RawFd::MAX], &[]), None);
+
+        let fds = [0, 1, 31, 32, 63, 64, 1023, 1024, 1050, 4095];
+        let mut set = FdSet::for_nfds(4096);
+        assert_eq!(set.words.len(), 128);
+        for &fd in &fds {
+            assert!(!set.contains(fd));
+            set.set(fd);
+            assert!(set.contains(fd));
+        }
+        set.set(-1);
+        set.set(4096);
+        assert!(!set.contains(-1));
+        assert!(!set.contains(4096));
+        assert!(!set.contains(2));
+        assert!(!set.contains(1025));
+        for &fd in &fds {
+            assert!(set.contains(fd));
+        }
+
+        let small = FdSet::for_nfds(1);
+        assert_eq!(small.words.len(), FdSet::MIN_WORDS);
     }
 }
