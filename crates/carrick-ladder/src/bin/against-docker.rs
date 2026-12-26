@@ -80,6 +80,7 @@ fn times_them() -> Result<Answer, String> {
     } else {
         HasBeen::Used
     };
+    let (rested, words): (Vec<_>, Vec<_>) = (words.into_iter()).partition(|word| word == "rested");
     let asked: Result<Vec<Timed>, String> = words.iter().map(|word| timed(word)).collect();
     let asked = Asked::new(asked?);
     let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
@@ -159,6 +160,10 @@ got some of them, the timed one had fewer, and nobody can tell."
             |turn| println!("  {turn}"),
         )
     };
+    if !rested.is_empty() {
+        study(&kernel, &image, two);
+        return Ok(Answer::NoMeasure);
+    }
     let mut answers = Vec::new();
     for timed in asked.programs() {
         if let Some(why) = has_small_pages(&timed, setting)
@@ -194,6 +199,46 @@ got some of them, the timed one had fewer, and nobody can tell."
         println!("\nThese are only some. A slice closes when all of them are good.")
     }
     Ok(Answer::of_all(&answers))
+}
+
+/// Only for the study of #4821: both sides rest before each start, by turns.
+fn study(kernel: &System, image: &Image, two: TwoCpus) {
+    let mut file = build_kernel_as("release", "carrick-kernel-linux", "carrick-kernel-linux");
+    let mark: Vec<u8> = [0x7374_756b_2d34_3821u64, 0x5374_6f63_6b21_2126].iter().flat_map(|word| word.to_le_bytes()).collect();
+    let at = file.windows(16).position(|b| b == mark).expect("the mark") + 16;
+    file[at..at + 8].copy_from_slice(&(64u64 * 256).to_le_bytes());
+    let full = System::from_kernel_file(file);
+    let median = |all: &mut Vec<f64>| {
+        all.sort_by(f64::total_cmp);
+        format!("{:.3} ms ({:.2} to {:.2})", all[all.len() / 2], all[0], all[all.len() - 1])
+    };
+    for name in ["forks-64-mib", "forks-512-mib"] {
+        let timed = TIMED.iter().find(|timed| timed.name == name).expect("it is timed");
+        let touch = timed.first_touch().expect("it touches");
+        let one = Timed { starts: Starts(1), ..touch };
+        let mut all: [Vec<f64>; 6] = Default::default();
+        for turn in 0..21 {
+            let docker = |rest| image.time(Starts(1), rest, programs::named(one.program), &one.args()).run.took.as_secs_f64() * 1e3;
+            let ours = |kernel, when| once_on_carrick(kernel, &one, two, HasBeen::New, when).took.as_secs_f64() * 1e3;
+            let took = [
+                docker(LATER_REST),
+                docker(Duration::ZERO),
+                ours(kernel, When::AfterRest(LATER_REST)),
+                ours(&full, When::AfterRest(LATER_REST)),
+                ours(kernel, When::AtOnce),
+                {
+                    let many = Starts(20);
+                    image.time(many, Duration::ZERO, programs::named(one.program), &one.args()).run.took.as_secs_f64() * 1e3 / 20.0
+                },
+            ];
+            if turn > 0 {
+                all.iter_mut().zip(took).for_each(|(all, took)| all.push(took))
+            }
+        }
+        for (what, all) in ["Docker, a rest before each start", "Docker, one start and no rest", "carrick, a rest, 32 MiB", "carrick, a rest, 64 MiB", "carrick, one start and no rest, 32 MiB", "Docker, each of 20 in a row"].iter().zip(&mut all) {
+            println!("good {name}: {what}: {}", median(all))
+        }
+    }
 }
 
 /// `forks`, or `forks=90000`.
