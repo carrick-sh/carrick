@@ -543,6 +543,8 @@ unsafe impl Arch for Arm64 {
     fn publish_code(frame: Frame) {
         arm::publish_code(frame)
     }
+    // The kernel needs this for every table and page that it touches, and a call took longer than the addition.
+    #[inline]
     fn window(frame: Frame) -> NonNull<u8> {
         window(frame.start())
     }
