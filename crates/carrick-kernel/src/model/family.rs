@@ -9,9 +9,11 @@ use super::{
     signal::To,
 };
 use crate::*;
-use carrick_linux_abi::{ExitCode, FromArg, Pid, Signal, Status, WaitOptions, WaitidOptions, Whom};
+use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_sync::{
+    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
+};
 use carrick_wire::{End, PersonalityName, StartError};
 use std::{any::Any, cell::RefCell};
 
@@ -57,7 +59,24 @@ pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
 
 pub struct Kin<S: Sys> {
     families: Families<S>,
+    /// A new thread is committed under this. No scenario about threads asks for their numbers.
+    threads: Locked<Nothing, FamilyL, S>,
+    never: Gate<Nothing, ObjectL, S>,
     roles: Pool<Its<S>>,
+}
+struct Nothing;
+impl State for Nothing {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "what never comes";
+    fn ready(&self, (): &()) -> bool {
+        false
+    }
+    fn take(&mut self, (): &()) {}
+}
+impl Law for Nothing {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// What the personality keeps for a process, and for its thread.
 pub struct Its<S: Sys> {
@@ -74,6 +93,8 @@ impl<S: Sys> Pooled for Its<S> {
 pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
     let kin = Kin {
         families: Families::new(),
+        threads: Locked::new(Nothing),
+        never: Gate::new(Nothing),
         roles: Pool::new::<S>(),
     };
     kinds.add(at, kin)
@@ -136,15 +157,35 @@ impl<S: Sys> Its<S> {
         let child = self.fork(cx, program);
         self.commit(&mut cx.at, child).expect("nobody ends it")
     }
+    /// Another thread with all that its commit needs.
+    pub fn sibling<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> SiblingReady<'a, S> {
+        let roles = self.kin.roles(&mut cx.at, self.member.clone(), program);
+        let role = roles.expect("there is memory").thread;
+        let ready = cx.sibling(role, |_, _| ());
+        ready.expect("there is memory")
+    }
+    pub fn adds(
+        &self,
+        cx: &mut Cx<'_, S>,
+        ready: SiblingReady<'_, S>,
+    ) -> Result<Ref<Thread<S>>, Killed> {
+        let threads = &self.kin.threads;
+        threads.with(&mut cx.at, |_, at| ready.commit(at, |_| Ok(())))
+    }
+    /// Both at once, for whoever is alone.
+    pub fn gets_a_sibling(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Ref<Thread<S>> {
+        let ready = self.sibling(cx, program);
+        self.adds(cx, ready).expect("nobody ends it")
+    }
+    /// Only a kill ends this.
+    pub fn sleeps(&self, cx: &mut Cx<'_, S>) {
+        let never = &self.kin.never;
+        let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
+        assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
+    }
     /// As `wait4` and `waitid` wait.
     pub fn waits(&self, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
         waits_as(&self.member, cx, whom, how)
-    }
-    /// Is that child still there? It stays as it is.
-    pub fn sees(&self, cx: &mut Cx<'_, S>, child: Pid) -> Got {
-        let how = WaitidOptions::from_arg(1 << 24 | 4 | 1);
-        let WaitidOptions(how) = how.expect("WNOWAIT, WEXITED and WNOHANG");
-        self.waits(cx, Whom::One(child), how)
     }
 }
 /// The same for another process of the family. The thread that asks does it for that one.

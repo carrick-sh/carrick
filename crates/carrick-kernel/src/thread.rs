@@ -1,16 +1,16 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
-    process::Lent,
+    process::{Goes, Lent},
     trace::{count, trace},
 };
-use carrick_arch::{Arch, Trap, UserRegs, UserVa};
-use carrick_mem::{NoMemory, Note, Pooled, Ref, Space, Sys, TouchError, UserRange};
+use carrick_arch::{Access, Arch, Trap, UserOp, UserRegs, UserVa};
+use carrick_mem::{AccessError, NoMemory, Note, Pooled, Ref, Space, Sys, TouchError};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Stumble, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -22,6 +22,14 @@ use core::{
 /// The core's own number for a thread. A program never sees it. The first is 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThreadId(pub u64);
+impl ThreadId {
+    /// Lower than any.
+    pub(crate) const NONE: ThreadId = ThreadId(0);
+    /// Nobody is between the two.
+    pub(crate) fn next(self) -> ThreadId {
+        ThreadId(self.0 + 1)
+    }
+}
 
 /// Its stack belongs to the scheduler, which takes it back once the thread has left it for good.
 pub struct Thread<S: Sys> {
@@ -66,11 +74,23 @@ impl<S: Sys> Copied<S> {
     /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
     #[inline(never)]
     pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
+        Copied::with(at, kernel, |_| {})
+    }
+    /// The same, and `change` says what is different in them.
+    #[inline(never)]
+    pub(crate) fn with(
+        at: &mut At<'_, Top>,
+        kernel: &Kernel<S>,
+        change: impl FnOnce(&mut <S::A as Arch>::Extra),
+    ) -> Result<Ref<Self>, NoMemory> {
         Ref::made(
             at,
             kernel.copies,
             || Copied(Default::default()),
-            |copied| S::A::save_extra(&mut copied.0),
+            |copied| {
+                S::A::save_extra(&mut copied.0);
+                change(&mut copied.0)
+            },
         )
     }
 }
@@ -147,13 +167,19 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }
-    /// For its process, which has ended. It leaves as soon as it has a CPU.
-    pub(crate) fn kill(&self, at: &mut At<'_, MembersL>) {
-        self.word.kill(at)
+    /// For its process: this thread has to go. It leaves as soon as it has a CPU, and if it waits for one just now, nobody goes before it.
+    /// Says whether that was news.
+    pub(crate) fn hears(&self, at: &mut At<'_, MembersL>) -> bool {
+        let is_news = self.word.alive().is_ok();
+        if is_news {
+            self.word.kill(at);
+            (self.kernel.sched.hurry)(self.seat(), at)
+        }
+        is_news
     }
-    /// It has been killed by somebody else, and may wait for a CPU. Nobody goes before it.
-    pub(crate) fn hurry(&self, at: &mut At<'_, MembersL>) {
-        (self.kernel.sched.hurry)(self.seat(), at)
+    /// Which thread this CPU runs just now, whoever that is.
+    pub(crate) fn runs_here(&self) -> Option<ThreadId> {
+        (self.kernel.sched.runs_here)()
     }
     /// It never keeps a CPU for long: it is the kernel's own, or on its way out. So the scheduler lets it go
     /// first. Whoever runs programs that only compute can still end them.
@@ -203,6 +229,7 @@ impl<S: Sys> Thread<S> {
             thread: this,
             program,
             regs,
+            goes: None,
         };
         if begin(&mut cx) {
             cx.run()
@@ -269,6 +296,8 @@ pub struct Cx<'a, S: Sys> {
     thread: &'a Ref<Thread<S>>,
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
+    /// The thread has said that it wants to go, and how its process has ended if it's the last one.
+    goes: Option<End>,
 }
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
@@ -289,6 +318,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// now on, so until then each wait that a kill can end does so with [`Killed`], in this call too.
     pub fn end_process(&mut self, end: End) {
         self.program.process.ends_itself(&mut self.at, end)
+    }
+    /// Only this thread ends, when it next leaves the kernel. `own` is how its process has ended if nobody else is left in there by then,
+    /// and nobody has ended it. Unlike after [`end_process`](Cx::end_process), the rest of this call can still wait.
+    pub fn end_thread(&mut self, own: End) {
+        if wrong!(ExitEndsAll) {
+            return self.end_process(own);
+        }
+        self.goes = Some(own)
     }
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
@@ -419,7 +456,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                 cpu.came.set(false)
             }
             let word = self.me.word();
-            if early.unwrap_or_else(|| word.alive()).is_err() {
+            if early.unwrap_or_else(|| word.alive()).is_err() || self.goes.is_some() {
                 return false;
             }
             let alerts = word.take_attention();
@@ -496,7 +533,8 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
         }
     }
-    /// How a thread goes (LEAVE). In slice 1 every thread is its process's last.
+    /// How a thread goes (LEAVE). Its role says farewell to the program, while the thread still has the memory. Then it lets go of that, and
+    /// its CPU does too. After that it retires, and only the last one of its process does the rest.
     fn leave(self) {
         S::is_about(Doing::Leaves);
         let Cx {
@@ -505,32 +543,87 @@ impl<'a, S: Sys> Cx<'a, S> {
             space,
             thread,
             program,
+            goes,
             ..
         } = self;
-        let mut exiting = Exiting { at, me, thread };
+        let mut exiting = Exiting {
+            at,
+            me,
+            space,
+            thread,
+            process: &program.process,
+        };
         program.role.ending(&mut exiting);
-        let Exiting { mut at, .. } = exiting;
+        let Exiting { mut at, space, .. } = exiting;
+        if wrong!(RetiresWithTheMemory) {
+            let goes = program.process.retires(&mut at, thread.id(), goes);
+            space.leave(thread, &mut at);
+            if let Goes::Last(end) = goes {
+                program.process.last_out(at, thread, end)
+            }
+            return;
+        }
         space.leave(thread, &mut at);
-        program.process.last_out(at, thread);
+        match program.process.retires(&mut at, thread.id(), goes) {
+            Goes::Others => {}
+            Goes::Last(end) => program.process.last_out(at, thread, end),
+        }
     }
 }
 
-/// A thread on its way out. It has already obeyed its kill, so nothing here can be cut short, and
-/// nothing can wait for what may never come.
+/// A thread on its way out, which still has the program's memory. It has obeyed its kill, or has said that it wants to go. So nothing
+/// here can wait for what may never come.
 pub struct Exiting<'a, S: Sys> {
     at: At<'a, Top>,
     me: Current<'a, S>,
-    thread: &'a Thread<S>,
+    space: ActiveSpace<S>,
+    thread: &'a Ref<Thread<S>>,
+    process: &'a Ref<Process<S>>,
 }
 impl<S: Sys> Exiting<'_, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
-    /// Uses a reserve of frames that nothing else can. Returns how many bytes were *not* written.
+    /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
+    /// If not, nobody can read there any more what this thread would still write.
     ///
-    /// Bare: a count of bytes.
-    pub fn put(&mut self, to: UserRange, from: &Racy<'_>) -> usize {
-        todo!("slice 4: exit's reserve")
+    /// Another thread may be on its way out too, and somebody may just be about to have the memory. So whoever needs an exact answer
+    /// has to know that nobody comes or goes.
+    pub fn others_have_this_memory(&mut self) -> bool {
+        self.process
+            .has_another(&mut self.at.lend(), self.thread.id())
+            || self.space.others_have_it(&mut self.at)
+    }
+    /// One word of the program's memory, in one step. If its page is missing, that comes first. Says what was there.
+    ///
+    /// It takes memory as any program does, and has no reserve. A thread whose program was [refused a page](Note) asks for no more:
+    /// it hears [`AccessError::NoMemory`] at once.
+    ///
+    /// Bare: a word of the program's, that means something only to its personality.
+    pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
+        let access = match op {
+            UserOp::Load => Access::Read,
+            UserOp::CompareAndSwap { .. } => Access::Write,
+        };
+        // Each round but the first comes after a repair that has worked. Only another thread can undo that.
+        loop {
+            if let Ok(before) = S::A::user_u32(at, op) {
+                return Ok(before);
+            }
+            if self.thread.note.is_here() {
+                return Err(AccessError::NoMemory);
+            }
+            let done = self.space.resolve(&mut self.at, &self.me, at, access);
+            done.map_err(|why| match why {
+                TouchError::Killed(why) => AccessError::Killed(why),
+                TouchError::NoMemory => AccessError::NoMemory,
+                TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+            })?
+        }
+    }
+    /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
+    pub fn has_no_memory(&mut self) {
+        self.process.end(&mut self.at, Kill::OutOfMemory)
     }
 }

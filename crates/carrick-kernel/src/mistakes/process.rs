@@ -112,4 +112,40 @@ carrick_wire::mistakes! {
         "carrick-guest-linux calls::a_closed_output_is_heard_beside_a_busy_program" says "nobody rings",
         "carrick-guest-linux calls::a_closed_output_is_heard_before_the_cpu_sleeps" says "nobody rings",
         "carrick-ladder a_childs_close_is_heard_while_its_parent_sleeps" says "nobody rings"];
+    /// A thread makes another one, and the process has ended by then.
+    AThreadJoinsAnEnd => ["carrick-kernel model::threads::one::a_thread_joins_beside_an_end"
+        says "a thread comes after its process has ended"];
+    /// Two threads leave at the same moment, and each sees that the other one is still there. So nobody ends the process.
+    NobodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
+        says "all threads have gone, and the process hasn't ended"];
+    /// The first thread that leaves takes all with it that the process has.
+    EverybodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
+        says "a process whose thread runs has a space"];
+    /// An end tells only a few threads, and nobody tells the others.
+    WhoLeavesTellsNobody => ["carrick-kernel model::threads::one::an_end_in_portions"
+        says "a process ends, and its thread goes on"];
+    /// A thread ends its process, and nobody has told it by the time it goes back to its program.
+    WhoeverEndsItGoesOn => ["carrick-kernel model::threads::one::an_end_in_portions"
+        says "a process was ended, and its thread hasn't heard of it"];
+    /// The last thread leaves by itself, and what it says counts, though somebody has ended the process before.
+    APlainEndWins => ["carrick-kernel model::threads::one::the_last_one_and_an_end"
+        says "how it ended   left: End { how: Exited, code: 2 }"];
+    /// The container looks for a process by the number of the thread that was its last. That may be another than its first.
+    TheFirstNumberGoesWithItsThread => [
+        "carrick-kernel model::threads::one::two_last_ones"
+        says "a process leaves a container that it isn't in",
+        "carrick-ladder the_last_thread_says_how_its_process_has_ended"
+        says "a process leaves a container that it isn't in"];
+    /// A thread wants to be the only one, and the others never hear of it.
+    NarrowTellsNobody => ["carrick-kernel model::threads::one::a_thread_joins_beside_one_who_wants_to_be_alone"
+        says "a thread sleeps for ever"];
+    /// A thread is the only one, and others are still there.
+    AloneTooSoon => ["carrick-kernel model::threads::one::alone_beside_one_who_goes"
+        says "a thread is alone, and another is still there"];
+    /// Somebody ends a process while one thread waits to be the only one. That one was left out before, and nobody tells it now.
+    TheLoneOneIsForgotten => ["carrick-kernel model::threads::one::alone_and_a_kill"
+        says "a thread sleeps for ever"];
+    /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
+    AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
+        says "a process ends, and its thread hasn't heard of it"];
 }

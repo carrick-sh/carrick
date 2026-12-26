@@ -1333,6 +1333,10 @@ impl<S: Sys> Space<S> {
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {
         self.last.one_more(at)
     }
+    /// Whether more than one program has it. That may change as soon as this has answered.
+    pub fn others_have_it<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.last.has_several(at)
+    }
     /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
     /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.
     pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {

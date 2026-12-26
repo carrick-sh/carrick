@@ -1,0 +1,53 @@
+//! Processes with several threads, on this machine's real CPUs: `kernel/row_tests/members.rs` says what each test does.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[expect(dead_code, reason = "none of these stops")]
+mod machine;
+
+use carrick_bare::TestKernel;
+use carrick_ladder::kernels::ROWS;
+use std::sync::LazyLock;
+
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
+
+#[test]
+fn a_new_thread_has_what_its_maker_gives_it() {
+    machine::passes(&KERNEL, "a_new_thread_has_what_its_maker_gives_it", 200);
+}
+#[test]
+fn the_last_thread_says_how_its_process_has_ended() {
+    let test = "the_last_thread_says_how_its_process_has_ended";
+    machine::passes(&KERNEL, test, 200);
+}
+#[test]
+fn each_thread_hears_of_an_end() {
+    machine::passes(&KERNEL, "each_thread_hears_of_an_end", 60);
+}
+/// More CPUs than one end and one program need.
+#[test]
+fn each_thread_hears_of_an_end_on_four_cpus() {
+    machine::passes_with(&KERNEL, "each_thread_hears_of_an_end", 4, 60);
+}
+#[test]
+fn a_container_ends_in_small_holds() {
+    machine::passes(&KERNEL, "a_container_ends_in_small_holds", 50);
+}
+#[test]
+fn a_thread_is_alone_and_makes_others_again() {
+    machine::passes(&KERNEL, "a_thread_is_alone_and_makes_others_again", 60);
+}
+#[test]
+fn an_abandoned_thread_leaves_nothing() {
+    machine::passes(&KERNEL, "an_abandoned_thread_leaves_nothing", 200);
+}
+#[test]
+fn a_thread_without_memory_leaves_nothing() {
+    let end = machine::passes(&KERNEL, "a_thread_without_memory_leaves_nothing", 1);
+    let places = end.out[1];
+    println!("a new thread can fail at {places} places");
+    // Its role, its vector state, its place in the process, and its record. Its stack comes last of all, and has none of its own here.
+    assert_eq!(places, 4, "at so many places a new thread can fail")
+}

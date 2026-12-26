@@ -1402,6 +1402,9 @@ impl<S: Sys> Last<S> {
             self.programs.store(all, Relaxed)
         })
     }
+    pub(crate) fn has_several<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        (S::memory().frames.free).with(at, |_, _| self.programs.load(Relaxed) > 1)
+    }
     /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
     /// moment, exactly one of them was the last.
     pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {

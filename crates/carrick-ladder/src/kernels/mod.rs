@@ -7,6 +7,7 @@ mod exec;
 mod family;
 mod idle_check;
 pub mod load;
+mod members;
 mod memory;
 mod moves;
 mod programs;
@@ -24,6 +25,7 @@ const OF_ROWS: &[&[TestSpec]] = &[
     family::ROWS,
     times::ROWS,
     exec::ROWS,
+    members::ROWS,
 ];
 /// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,moves,code,load}.rs`.
 pub const MEMORY: &[TestSpec] = &joined::<{ all_of(OF_MEMORY) }>(OF_MEMORY);
