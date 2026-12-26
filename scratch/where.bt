@@ -1,0 +1,20 @@
+// Where the CPUs of carrick's machine are, for $1 seconds. x86-64 with AMD's KVM.
+//   sudo bpftrace where.bt SECONDS
+// A timer tick takes a CPU out of the guest. Its `guest_rip` is where the program or our kernel was just then.
+profile:hz:997 { @ticks = count(); }
+tracepoint:kvm:kvm_exit
+{
+  @exits[args.exit_reason] = count();
+  // 0x60: an interrupt of the host. 0x61: an NMI.
+  if (args.exit_reason == 0x60 || args.exit_reason == 0x61) {
+    if (args.guest_rip >= 0x800000000000) { @kernel[args.guest_rip] = count(); }
+    else { @program[args.guest_rip] = count(); }
+  }
+  @left[tid] = nsecs; @why[tid] = args.exit_reason;
+}
+tracepoint:kvm:kvm_entry /@left[tid]/
+{
+  @outside_ns[@why[tid]] = sum(nsecs - @left[tid]);
+  delete(@left[tid]); delete(@why[tid]);
+}
+interval:s:$1 { clear(@left); clear(@why); exit(); }
