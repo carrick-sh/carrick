@@ -18,6 +18,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "who_gives_way_goes_last" => who_gives_way_goes_last(row),
         "a_long_loop_breathes" => a_long_loop_breathes(row),
         "a_personality_changes_a_thread_pointer" => a_personality_changes_a_thread_pointer(row),
+        "a_load_sets_a_thread_pointer" => a_load_sets_a_thread_pointer(row),
         "a_copy_goes_on_where_it_was" => a_copy_goes_on_where_it_was(row),
         "a_parent_killed_before_the_commit_has_no_child" => {
             a_parent_killed_before_the_commit_has_no_child(row)
@@ -94,6 +95,31 @@ fn a_personality_changes_a_thread_pointer(row: &mut Row<'_, '_, '_>) {
             changed, lost,
             "how the program with another thread pointer left"
         );
+        round_done()
+    }
+}
+
+/// As a program loads, its role gives it a thread pointer and a vector register, and then sleeps. Meanwhile another program has
+/// the CPU, and leaves its own numbers in both. The first one begins with what its role has given it: the kernel looks at its
+/// first call, and it says itself that they weren't zero.
+fn a_load_sets_a_thread_pointer(row: &mut Row<'_, '_, '_>) {
+    let began_with_something = End {
+        how: How::Exited,
+        code: 3,
+    };
+    for _ in 0..rounds() {
+        let keeper = keep_the_other_cpu(row);
+        let loads = launch(row, Kins::SetsAsItLoads);
+        row.wait_for_turn(FIRST);
+        let other = launch(row, Kins::Keeps);
+        assert_eq!(row.end_of(&other), WELL, "how the other program left");
+        row.give_turn_to(LOADER);
+        assert_eq!(
+            row.end_of(&loads),
+            began_with_something,
+            "how the program left that was given something"
+        );
+        let_go(row, &keeper);
         round_done()
     }
 }
@@ -210,6 +236,10 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
 
 /// The turn of a first process that leaves its crowd.
 const LEAVERS: u32 = 4;
+/// The turn of a program that sleeps as it loads.
+const LOADER: u32 = 5;
+/// What [`Kins::SetsAsItLoads`] gives its program. No other program gets such a number.
+const GIVEN: u64 = 0x1234_5670;
 const OUT_OF_MEMORY: End = End {
     how: How::OutOfMemory,
     code: 0,
@@ -255,6 +285,8 @@ enum Kins {
     Keeps,
     /// The same, and once its role changes it.
     Changes,
+    /// The same as `Keeps`. Before that, as it loads, its role gives it a thread pointer and a vector register.
+    SetsAsItLoads,
     /// These load `toy_keeps` too, and do something else at a call. This one is a parent once, in the middle.
     Forks,
     IsKilledAsItForks,
@@ -281,6 +313,7 @@ impl Kins {
             Kins::Loops,
             Kins::Keeps,
             Kins::Changes,
+            Kins::SetsAsItLoads,
             Kins::Forks,
             Kins::IsKilledAsItForks,
             Kins::KillsItsChild,
@@ -410,6 +443,16 @@ impl KinThread {
     fn answers(&self, cx: &mut Cx<'_, Machine>) {
         let calls = self.calls.fetch_add(1, Relaxed);
         let number = u64::from(calls / 2) << 32 | 0x5a5a;
+        if self.does == Kins::SetsAsItLoads && calls == 0 {
+            // The program hasn't touched either of them yet.
+            cx.extra(|extra| {
+                let found = [*thread_pointer(extra), a_vector(extra)];
+                assert_eq!(
+                    found, [GIVEN; 2],
+                    "a program begins without what its load has set"
+                )
+            })
+        }
         if calls % 2 == 1 {
             let changes = self.does == Kins::Changes && calls == 99;
             cx.extra(|extra| {
@@ -427,6 +470,17 @@ impl KinThread {
             self.compares(cx)
         }
         cx.regs().answer(number)
+    }
+    fn sets_as_it_loads(&self, cx: &mut Cx<'_, Machine>) -> Result<(), StartError> {
+        load_code(cx, toy!("toy_keeps"))?;
+        cx.extra(|extra| {
+            *thread_pointer(extra) = GIVEN;
+            set_a_vector(extra, GIVEN)
+        });
+        turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
+        let ours = turn().wait(&mut cx.at, &cx.me, LOADER, Until::default());
+        ours.expect("nobody kills it");
+        Ok(())
     }
     /// The child does all that its parent would have done next.
     fn forks(&self, cx: &mut Cx<'_, Machine>, number: u64) {
@@ -666,6 +720,28 @@ fn thread_pointer(extra: &mut <Cpu as Arch>::Extra) -> &mut u64 {
 fn thread_pointer(extra: &mut <Cpu as Arch>::Extra) -> &mut u64 {
     &mut extra.tpidr
 }
+/// The one that `toy_keeps` looks at.
+#[cfg(target_arch = "x86_64")]
+fn a_vector(extra: &<Cpu as Arch>::Extra) -> u64 {
+    extra.vectors().xmm[15][0]
+}
+#[cfg(target_arch = "aarch64")]
+fn a_vector(extra: &<Cpu as Arch>::Extra) -> u64 {
+    extra.vectors[15] as u64
+}
+#[cfg(target_arch = "x86_64")]
+fn set_a_vector(extra: &mut <Cpu as Arch>::Extra, to: u64) {
+    // The CPU takes these registers from the picture only if it says that they are in it.
+    const SSE: u64 = 1 << 1;
+    extra.set_vectors_with(|all| {
+        all.xmm[15][0] = to;
+        all.xstate_bv |= SSE
+    })
+}
+#[cfg(target_arch = "aarch64")]
+fn set_a_vector(extra: &mut <Cpu as Arch>::Extra, to: u64) {
+    extra.vectors[15] = to.into()
+}
 impl Pooled for KinThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {
         if self.does == Kins::IsKilled {
@@ -685,6 +761,7 @@ impl ThreadRole<Machine> for KinThread {
             Kins::Second => self.kin.takes_turns(cx, 2),
             Kins::Third => self.kin.takes_turns(cx, 3),
             Kins::Loops => self.kin.loops(cx),
+            Kins::SetsAsItLoads => return self.sets_as_it_loads(cx),
             Kins::Keeps
             | Kins::Changes
             | Kins::Forks
@@ -719,7 +796,7 @@ impl ThreadRole<Machine> for KinThread {
                 Kins::Sleeps => self.sleeps(cx),
                 Kins::Leaves => cx.end_process(WELL),
                 Kins::IsKilled => panic!("a killed child runs its program"),
-                Kins::Keeps | Kins::Changes | Kins::Forks => self.answers(cx),
+                Kins::Keeps | Kins::Changes | Kins::SetsAsItLoads | Kins::Forks => self.answers(cx),
                 Kins::KeepsItsCpu | Kins::First | Kins::Second | Kins::Third | Kins::Loops => {
                     unreachable!("they do all they do as they load")
                 }

@@ -3,7 +3,7 @@ extern crate std;
 
 use crate::{
     calls::{
-        ANSWERS, DATA, ENDED, F_SETFL, PAGE, Texts, boot_on, call, far, file_with, forks, no,
+        ANSWERS, DATA, ENDED, F_SETFL, PAGE, Texts, boot_on, call, far, file_with, forks, maps, no,
         program, runs_in, with_handler,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
@@ -11,11 +11,13 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{File, ROOM, Slow, launch_linux_in, linux_files, only_one_is_at, stop},
+    hosted::{
+        File, ROOM, Slow, launch_in, launch_linux_in, linux_files, linux_path, only_one_is_at, stop,
+    },
 };
-use carrick_linux::{About, Contents, Packer, TreePath};
-use carrick_linux_abi::{Errno, Features, Gid, Iovec, Mode, Uid, Word, x86_64::*};
-use carrick_wire::{Cursor, News, WallTime, bytes_of};
+use carrick_linux::{About, Contents, Image, Packer, TreePath};
+use carrick_linux_abi::{Errno, Features, Gid, Iovec, LINUX, Mode, Uid, Word, x86_64::*};
+use carrick_wire::{Count, Cursor, News, WallTime, bytes_of};
 use core::{iter, mem};
 use std::vec::Vec;
 
@@ -567,4 +569,203 @@ fn an_open_file_asks_its_attributes_each_time() {
             stop(host)
         },
     )
+}
+
+/// Two programs in two containers on one mapped image meet right before touching the same page of
+/// `/numbers` for the first time. Both first reads share the image frame with zero copies; a private
+/// write in the first container copies only once and leaves the second container's view unchanged.
+#[test]
+fn two_containers_touch_one_image_page_together() {
+    const PROT_READ: u32 = 1;
+    const PROT_WRITE: u32 = 2;
+    const MAP_PRIVATE: u32 = 2;
+    const MAP_FIXED: u32 = 0x10;
+    const FREE: u32 = 0x1000_0000;
+    const AFTER_READ: u32 = DATA + 1024;
+    const WRITTEN: u64 = 0xaa;
+    alone(
+        "read::tests::two_containers_touch_one_image_page_together",
+        || {
+            let mut texts = Texts::default();
+            let path = texts.at("/numbers");
+            let first_steps = [
+                call(SYS_OPEN, [path, 0]),
+                maps(
+                    FREE,
+                    PAGE as u32,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_FIXED,
+                    FILE,
+                    0,
+                ),
+                Step::Load(FREE.into()),
+                Step::Load(AFTER_READ.into()),
+                Step::Store(FREE.into(), WRITTEN),
+                call(SYS_WRITE, [1, FREE, 16]),
+            ];
+            let second_steps = [
+                call(SYS_OPEN, [path, 0]),
+                maps(
+                    FREE,
+                    PAGE as u32,
+                    PROT_READ,
+                    MAP_PRIVATE | MAP_FIXED,
+                    FILE,
+                    0,
+                ),
+                Step::Load(FREE.into()),
+                Step::Load(AFTER_READ.into()),
+                call(SYS_WRITE, [1, FREE, 16]),
+            ];
+            let first_elf = file_with(&first_steps, &texts.0, 2 * PAGE);
+            let second_elf = file_with(&second_steps, &texts.0, 2 * PAGE);
+            let mut packer = numbers(512);
+            let exec = About {
+                user: Uid(0),
+                group: Gid(0),
+                mode: Mode(0o755),
+                modified: WallTime(0),
+            };
+            packer
+                .file(
+                    &TreePath::new("/first").expect("a path"),
+                    exec,
+                    Contents::Here(first_elf),
+                )
+                .expect("it's new");
+            packer
+                .file(
+                    &TreePath::new("/second").expect("a path"),
+                    exec,
+                    Contents::Here(second_elf),
+                )
+                .expect("it's new");
+            let image = Image::of(packer).expect("room for image");
+            let mut host = boot_on(2);
+            let there = host.map_image(image.file());
+            host.hold(FREE.into());
+            host.hold(AFTER_READ.into());
+            let mut slow = Slow::new(ROOM);
+            launch_in(
+                &mut host,
+                LINUX,
+                Some(&there),
+                1,
+                [0, 1, 0],
+                &linux_path(c"/first").payload,
+            );
+            launch_in(
+                &mut host,
+                LINUX,
+                Some(&there),
+                2,
+                [0, 2, 0],
+                &linux_path(c"/second").payload,
+            );
+            slow.serve(&mut host, |_, _| ());
+            both_are_at(&host, [FREE, FREE]);
+            let copied_before = host.counts()[Count::PageCopied as usize];
+            host.let_go(FREE.into());
+            slow.serve(&mut host, |_, _| ());
+            both_are_at(&host, [AFTER_READ, AFTER_READ]);
+            assert_eq!(
+                host.counts()[Count::PageCopied as usize],
+                copied_before,
+                "two containers share the image page with zero copies on read"
+            );
+            host.let_go(AFTER_READ.into());
+            slow.serve(&mut host, |_, _| ());
+            assert!(
+                slow.news.contains(&(1, ENDED)) && slow.news.contains(&(2, ENDED)),
+                "both containers ended cleanly: {:?}",
+                slow.news
+            );
+            assert_eq!(
+                host.counts()[Count::PageCopied as usize],
+                copied_before + 1,
+                "only the first container's private write copies the page"
+            );
+            let mut outs: Vec<Vec<u64>> = slow.closed.iter().map(|bytes| words(bytes)).collect();
+            outs.sort();
+            assert_eq!(
+                outs,
+                [&[0, 1][..], &[WRITTEN, 1][..]],
+                "second container sees untouched image bytes while first sees its private write"
+            );
+            stop(host);
+            drop(image)
+        },
+    )
+}
+
+/// One process closes an open file while a forked child sharing that open file is held in the middle of a
+/// multi-stretch read. The parent's close succeeds and makes its own descriptor EBADF, while the child
+/// finishes the read, reads the next word from the same open file, closes its descriptor, and every kernel
+/// resource comes back at the end.
+#[test]
+fn a_close_beside_a_read() {
+    const LEN: u32 = 3 << 20;
+    const WORDS: u64 = LEN as u64 / 8;
+    const CHILD: u32 = 2;
+    alone("read::tests::a_close_beside_a_read", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let (parent, pbuf, status, tail) = (DATA + 512, DATA + 520, DATA + 528, DATA + 536);
+        let to = DATA + PAGE as u32;
+        texts.0.resize(1024, 0);
+        let word = |at: u32| Iovec {
+            base: Word::from(u64::from(at)),
+            len: Word::from(8),
+        };
+        texts.0.extend(bytes_of(&[word(to), word(to + LEN - 8)]));
+        let child_steps = [
+            call(SYS_READ, [FILE, to, LEN]),
+            call(SYS_WRITEV, [1, DATA + 1024, 2]),
+            call(SYS_READ, [FILE, tail, 8]),
+            call(SYS_WRITE, [1, tail, 8]),
+            call(SYS_CLOSE, [FILE]),
+        ];
+        let parent_steps = [
+            Step::Load(parent.into()),
+            call(SYS_CLOSE, [FILE]),
+            call(SYS_READ, [FILE, pbuf, 8]),
+            call(SYS_WAIT4, [CHILD, status, 0, 0]),
+        ];
+        let steps = [
+            &[call(SYS_OPEN, [path, 0])][..],
+            &forks(&child_steps, &parent_steps),
+        ]
+        .concat();
+        let program = file_with(&steps, &texts.0, PAGE + LEN as usize);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let image = numbers(WORDS as usize + 1);
+        host.hold(parent.into());
+        host.hold(to.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [parent, to]);
+        host.let_go(parent.into());
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, to.into());
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        assert_eq!(
+            words(&slow.closed[0]),
+            [0, WORDS - 1, WORDS],
+            "child finished its read and kept the shared open file after parent closed"
+        );
+        let answers = mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+        assert!(
+            answers.contains(&no(Errno::EBADF)),
+            "parent's descriptor is closed: {answers:?}"
+        );
+        assert!(
+            answers.contains(&i64::from(LEN)),
+            "child read the whole 3 MiB stretch: {answers:?}"
+        );
+        stop(host)
+    })
 }
