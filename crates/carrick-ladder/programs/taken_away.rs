@@ -15,9 +15,11 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
+mod shared_cpus;
 mod shared_meet;
 mod shared_signals;
 use shared::*;
+use shared_cpus::*;
 use shared_meet::*;
 use shared_signals::*;
 
@@ -65,6 +67,7 @@ fn look(at: u64) -> u64 {
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicU64 = AtomicU64::new(0);
 extern "C" fn writes(at: u64) {
+    takes_cpu(1);
     let mut number = 0;
     while STOP.load(Ordering::SeqCst) == 0 {
         number += 1;
@@ -89,7 +92,7 @@ fn somebody(does: extern "C" fn(u64), at: u64, round: u64) -> u64 {
     WRITTEN.store(0, Ordering::SeqCst);
     let id = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], does, at));
     until(|| done() > round % OFTEN * 7);
-    // It goes on while this one looks. So it has a CPU of its own right now, and the call that comes next meets it. Where there's only
+    // It goes on while this one looks. So both are at work right now, and the call that comes next meets it. Where there's only
     // one CPU, nobody ever sees that, and so this gives up soon.
     for _ in 0..5 {
         let so_far = done();
@@ -101,6 +104,12 @@ fn somebody(does: extern "C" fn(u64), at: u64, round: u64) -> u64 {
     id
 }
 
+/// Asks until this one and the other one have met often enough. Each has a CPU of its own.
+#[track_caller]
+fn until_both_meet(mut ask: impl FnMut(u64) -> bool) {
+    until_met(OFTEN, ALONE, |round| on_its_cpu(|| ask(round)).into())
+}
+
 /// What can happen to the page at an address. The answer is where one can still see it.
 type Takes = fn(u64) -> u64;
 
@@ -108,7 +117,7 @@ type Takes = fn(u64) -> u64;
 fn ends_the_writer(words: &[u8], kind: u64, takes: Takes) {
     title(words);
     let (mut after, mut lost, mut otherwise) = (0, 0, 0);
-    until_met(OFTEN, ALONE, |round| {
+    until_both_meet(|round| {
         let at = page(kind);
         let writer = somebody(writes, at, round);
         let (there, has_met) = meanwhile(|| takes(at));
@@ -117,7 +126,7 @@ fn ends_the_writer(words: &[u8], kind: u64, takes: Takes) {
         after += i64::from(look(there) != seen);
         lost += i64::from(look(there) != done());
         must(call(MUNMAP, [there, LEN]));
-        has_met.into()
+        has_met
     });
     say(b"  so often a number has come after the call ", after);
     say(b"  so often one was lost ", lost);
@@ -127,7 +136,7 @@ fn ends_the_writer(words: &[u8], kind: u64, takes: Takes) {
 fn new_page(words: &[u8], kind: u64, takes: Takes) {
     title(words);
     let (mut after, mut lost) = (0, 0);
-    until_met(OFTEN, ALONE, |round| {
+    until_both_meet(|round| {
         let at = page(kind);
         let old = if kind == SHARED {
             second_address(at)
@@ -148,7 +157,7 @@ fn new_page(words: &[u8], kind: u64, takes: Takes) {
         }
         lost += i64::from(look(at) != done());
         must(call(MUNMAP, [at, LEN]));
-        has_met.into()
+        has_met
     });
     if kind == SHARED {
         say(b"  so often a number has come to the old page ", after);
@@ -204,6 +213,7 @@ static IS_NEW: AtomicU64 = AtomicU64::new(0);
 /// How often the reader has seen something else than the new number, though that was there before it looked.
 static STALE: AtomicU64 = AtomicU64::new(0);
 extern "C" fn reads(at: u64) {
+    takes_cpu(1);
     let mut looks = 0;
     loop {
         let is_new = IS_NEW.load(Ordering::SeqCst) != 0;
@@ -240,7 +250,7 @@ fn a_reader() {
     for (words, takes) in ways {
         title(words);
         STALE.store(0, Ordering::SeqCst);
-        until_met(OFTEN, ALONE, |round| {
+        until_both_meet(|round| {
             let at = page(PRIVATE);
             number_at(at).store(OLD_ONE, Ordering::SeqCst);
             IS_NEW.store(0, Ordering::SeqCst);
@@ -249,7 +259,7 @@ fn a_reader() {
             IS_NEW.store(1, Ordering::SeqCst);
             ended(reader, 0);
             must(call(MUNMAP, [at, LEN]));
-            has_met.into()
+            has_met
         });
         say(
             b"  so often the reader has seen the old one after that ",
@@ -258,7 +268,7 @@ fn a_reader() {
     }
     title(b"a child has the page too since a fork, and this process writes to it");
     STALE.store(0, Ordering::SeqCst);
-    until_met(OFTEN, ALONE, |round| {
+    until_both_meet(|round| {
         let at = page(PRIVATE);
         number_at(at).store(OLD_ONE, Ordering::SeqCst);
         let may_end = Pipe::new();
@@ -281,7 +291,7 @@ fn a_reader() {
         writer.close();
         ended(child, OLD_ONE as u32 + 10);
         must(call(MUNMAP, [at, LEN]));
-        has_met.into()
+        has_met
     });
     say(
         b"  so often the reader has seen the old one after that ",

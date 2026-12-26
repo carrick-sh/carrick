@@ -1,6 +1,8 @@
 use crate::facts::*;
 
 // It counts a call that has begun while another one had begun and wasn't done. That is near each other, and no more.
+// Each of its threads has a CPU of its own, if there are enough. With only one CPU nothing can meet: then it asks once, says the same and
+// ends the same.
 pub const PROGRAM: Program = Program::manual(
     "maps_beside",
     &[

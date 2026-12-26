@@ -1,5 +1,6 @@
 use crate::facts::*;
 
+// Each of its sides has a CPU of its own. With only one CPU nothing can meet: then it asks a few times, says the same and ends the same.
 pub const PROGRAM: Program = Program::manual(
     "taken_away",
     &[

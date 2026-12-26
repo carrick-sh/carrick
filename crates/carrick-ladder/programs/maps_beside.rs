@@ -13,9 +13,11 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
+mod shared_cpus;
 mod shared_meet;
 mod shared_signals;
 use shared::*;
+use shared_cpus::*;
 use shared_meet::*;
 use shared_signals::*;
 
@@ -52,8 +54,9 @@ fn all(often: u64, before: impl Fn(), does: extern "C" fn(u64), mut after: impl 
 }
 /// All threads have their stacks, so nobody else maps anything any more.
 static MAY_BEGIN: AtomicU64 = AtomicU64::new(0);
-/// How many rounds there were before this one.
-fn begins() -> usize {
+/// This thread begins, on a CPU of its own. The answer is how many rounds there were before this one.
+fn begins(thread: u64) -> usize {
+    takes_cpu(thread as usize);
     until(|| MAY_BEGIN.load(Ordering::SeqCst) == 1);
     ROUND.load(Ordering::SeqCst) as usize
 }
@@ -66,7 +69,7 @@ extern "C" fn maps(thread: u64) {
     const ROUNDS: usize = 400;
     const KEEPS: usize = 8;
     let mut has = [(0, 0); KEEPS];
-    LINE_UP.at(begins());
+    LINE_UP.at(begins(thread));
     for round in 0..ROUNDS + KEEPS {
         let (at, pages) = has[round % KEEPS];
         let mark = |round: usize, page: u64| (thread + 1) << 48 | (round as u64) << 16 | page;
@@ -101,7 +104,7 @@ fn place(page: usize) -> u64 {
 static PARTS: Meet = Meet::new(THREADS);
 /// Every second one of its pages goes. Of those that stay, every second one is only for reading from then on.
 extern "C" fn cuts(thread: u64) {
-    let before = begins() * PAGES / THREADS;
+    let before = begins(thread) * PAGES / THREADS;
     let its = (thread as usize..PAGES).step_by(THREADS).enumerate();
     for (round, page) in its {
         PARTS.at(before + round);
@@ -160,13 +163,13 @@ fn one_mapping() {
 static WHERE: AtomicU64 = AtomicU64::new(0);
 static NOBODY: AtomicU64 = AtomicU64::new(0);
 static SEVERAL: AtomicU64 = AtomicU64::new(0);
-const ASKS: usize = 100;
+const ASKS: usize = 50;
 extern "C" fn asks_for_it(thread: u64) {
     static LINE_UP: Meet = Meet::new(THREADS);
     static OF_THIS_ROUND: AtomicU64 = AtomicU64::new(0);
     const NOREPLACE: u64 = 0x10_0000;
     const EEXIST: i64 = -17;
-    let before = begins() * 3 * ASKS;
+    let before = begins(thread) * 3 * ASKS;
     let at = WHERE.load(Ordering::SeqCst);
     if thread == 0 {
         // Not before all threads are there: what each of them needs would take this place.

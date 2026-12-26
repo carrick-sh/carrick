@@ -14,9 +14,11 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
+mod shared_cpus;
 mod shared_meet;
 mod shared_signals;
 use shared::*;
+use shared_cpus::*;
 use shared_meet::*;
 use shared_signals::*;
 
@@ -40,6 +42,7 @@ static STOP: AtomicU64 = AtomicU64::new(0);
 /// Adds one to each of its numbers, again and again. It knows itself how often it has done that.
 extern "C" fn adds(thread: u64) {
     let thread = thread as usize;
+    takes_cpu(1 + thread);
     let mut rounds = 0;
     while STOP.load(Ordering::SeqCst) == 0 {
         for page in 0..PAGES {
@@ -69,7 +72,7 @@ fn main(start: Start) {
     let (mut moves, mut back) = (0, 0);
     let mut before = [0; THREADS * PAGES];
     let rounds = || ROUNDS.each_ref().map(|one| one.load(Ordering::SeqCst));
-    until_met(FORKS, 5, |_| {
+    let mut forks = || {
         // Everybody has gone round since the last fork, so each page is written to, and has to be copied again.
         let so_far = rounds();
         until(|| {
@@ -107,7 +110,9 @@ fn main(start: Start) {
         moves += i64::from(says & 1 != 0);
         back += i64::from(says & 2 != 0);
         has_met.into()
-    });
+    };
+    // Whoever forks has a CPU of its own, as each of the threads has.
+    until_met(FORKS, 5, |_| on_its_cpu(&mut forks));
     STOP.store(1, Ordering::SeqCst);
     threads.into_iter().for_each(Thread::join);
     say(b"  so many children saw a number change ", moves);
