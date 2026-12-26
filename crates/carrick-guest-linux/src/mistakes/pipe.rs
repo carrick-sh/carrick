@@ -44,7 +44,7 @@ carrick_wire::mistakes! {
     ASmallPipeLosesPages => ["carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
-        "carrick-ladder storm" says "lines of children: 0"];
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0"];
     /// The last writer goes, and no reader hears of it.
     HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];

@@ -55,7 +55,7 @@ carrick_wire::mistakes! {
         says "one of these has another answer"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
-        "carrick-ladder storm" says "not how this one ended: 1",
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "not how this one ended: 1",
         "carrick-ladder thousand" says "children that ended with their own code: 0"];
     /// A child asks for its parent's number, and hears that this is outside its container.
     NobodyHasAParent => [

@@ -308,8 +308,54 @@ pub fn tests_in(root: &Path) -> io::Result<Vec<Test>> {
     }
     Ok(all)
 }
+/// Each file of a package's tests by its name, and its text with that of its modules, also of those that it shares with others.
+/// `package` is where the package is.
+///
+/// # Errors
+/// If a file can't be read.
+pub fn files_of_tests(package: &Path) -> io::Result<Vec<(String, String)>> {
+    let mut all = Vec::new();
+    for path in entries(&package.join("tests"))? {
+        // Cargo takes `name.rs` for a file of tests, and `name/main.rs` too.
+        let is_folder = path.join("main.rs").exists();
+        if !is_folder && path.extension().is_none_or(|it| it != "rs") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let mut text = String::new();
+        if !is_folder {
+            text += &fs::read_to_string(&path)?
+        }
+        text += &text_below(&path.with_extension(""))?;
+        let shared = text.split("\nmod ").skip(1);
+        let shared = shared.filter_map(|it| Some(it.split_once(';')?.0));
+        let shared = shared.map(|module| path.with_file_name(module).join("mod.rs"));
+        let shared: Vec<_> = shared.filter(|file| file.exists()).collect();
+        for file in shared {
+            if !wrong!(ASharedModuleIsNobodys) {
+                text += &fs::read_to_string(file)?
+            }
+        }
+        all.push((name.to_owned(), text))
+    }
+    Ok(all)
+}
+/// The text of all files in this folder, and in those in it.
+pub(crate) fn text_below(folder: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    for path in entries(folder)? {
+        text += &if path.is_dir() {
+            text_below(&path)?
+        } else {
+            fs::read_to_string(&path)?
+        }
+    }
+    Ok(text)
+}
 /// What is in this folder, if there is one. Always in the same order.
-fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
     if !folder.is_dir() {
         return Ok(Vec::new());
     }
