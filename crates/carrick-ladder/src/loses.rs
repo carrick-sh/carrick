@@ -1,0 +1,304 @@
+//! How a case ends on real Linux once one of its calls has had no memory, or one of its children has gone.
+//!
+//! Carrick can't run the cases of a later slice yet. As soon as it can, `tests/stumble.rs` takes their memory away at one place after
+//! another, and then their [facts](Facts::after) have to say how they may end. #5055 brought five programs whose facts didn't, and nobody
+//! noticed before they ran on carrick. Real Linux can say it at once.
+//!
+//! **What a case loses isn't chance.** Whoever listens to its calls ([`crate::listen`]) counts them, and does something about one:
+//! - A call that may say ENOMEM says so once, at one of the times when it comes.
+//! - A child is killed before one of the calls that it makes.
+//!
+//! A small program loses each of its calls like this, and any other as many as [`MOST`] runs have room for.
+//!
+//! **What this can't see:** a child that dies while it computes, or that makes no call but its last one. And memory that is missing for
+//! good.
+use crate::{
+    facts::{self, Came, Facts},
+    listen::{self, Does, Heard},
+    native::{Linux, RecordStatus},
+    programs::TargetArch,
+};
+use carrick_linux_abi::{aarch64, x86_64};
+use carrick_wire::{End, wrong};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Calls of later slices with ENOMEM on their manual pages, in section 2. A call that carrick has says it in `calls/NAME.rs`.
+const LATER: &[(libc::c_long, &str)] = &[
+    (libc::SYS_accept, "accept"),
+    (libc::SYS_accept4, "accept4"),
+    (libc::SYS_bind, "bind"),
+    (libc::SYS_chroot, "chroot"),
+    (libc::SYS_clone3, "clone3"),
+    (libc::SYS_copy_file_range, "copy_file_range"),
+    (libc::SYS_epoll_create1, "epoll_create1"),
+    (libc::SYS_epoll_ctl, "epoll_ctl"),
+    (libc::SYS_eventfd2, "eventfd2"),
+    (libc::SYS_fchmodat, "fchmodat"),
+    (libc::SYS_fchownat, "fchownat"),
+    (libc::SYS_inotify_add_watch, "inotify_add_watch"),
+    (libc::SYS_inotify_init1, "inotify_init1"),
+    (libc::SYS_linkat, "linkat"),
+    (libc::SYS_memfd_create, "memfd_create"),
+    (libc::SYS_mincore, "mincore"),
+    (libc::SYS_mkdirat, "mkdirat"),
+    (libc::SYS_mknodat, "mknodat"),
+    (libc::SYS_mlock, "mlock"),
+    (libc::SYS_mlock2, "mlock2"),
+    (libc::SYS_mlockall, "mlockall"),
+    (libc::SYS_mount, "mount"),
+    (libc::SYS_msgget, "msgget"),
+    (libc::SYS_msgsnd, "msgsnd"),
+    (libc::SYS_msync, "msync"),
+    (libc::SYS_pidfd_open, "pidfd_open"),
+    (libc::SYS_process_vm_readv, "process_vm_readv"),
+    (libc::SYS_process_vm_writev, "process_vm_writev"),
+    (libc::SYS_pselect6, "pselect6"),
+    (libc::SYS_recvfrom, "recvfrom"),
+    (libc::SYS_recvmsg, "recvmsg"),
+    (libc::SYS_renameat, "renameat"),
+    (libc::SYS_renameat2, "renameat2"),
+    (libc::SYS_semget, "semget"),
+    (libc::SYS_semop, "semop"),
+    (libc::SYS_sendfile, "sendfile"),
+    (libc::SYS_sendmsg, "sendmsg"),
+    (libc::SYS_sendto, "sendto"),
+    (libc::SYS_setns, "setns"),
+    (libc::SYS_shmat, "shmat"),
+    (libc::SYS_shmget, "shmget"),
+    (libc::SYS_signalfd4, "signalfd4"),
+    (libc::SYS_socket, "socket"),
+    (libc::SYS_splice, "splice"),
+    (libc::SYS_statfs, "statfs"),
+    (libc::SYS_symlinkat, "symlinkat"),
+    (libc::SYS_sync_file_range, "sync_file_range"),
+    (libc::SYS_tee, "tee"),
+    (libc::SYS_timer_create, "timer_create"),
+    (libc::SYS_timerfd_create, "timerfd_create"),
+    (libc::SYS_umount2, "umount2"),
+    (libc::SYS_unlinkat, "unlinkat"),
+    (libc::SYS_unshare, "unshare"),
+    (libc::SYS_vmsplice, "vmsplice"),
+];
+/// Only x86-64 has these.
+#[cfg(target_arch = "x86_64")]
+const LATER_ON_X86: &[(libc::c_long, &str)] = &[
+    (libc::SYS_chmod, "chmod"),
+    (libc::SYS_chown, "chown"),
+    (libc::SYS_epoll_create, "epoll_create"),
+    (libc::SYS_eventfd, "eventfd"),
+    (libc::SYS_inotify_init, "inotify_init"),
+    (libc::SYS_lchown, "lchown"),
+    (libc::SYS_link, "link"),
+    (libc::SYS_mkdir, "mkdir"),
+    (libc::SYS_mknod, "mknod"),
+    (libc::SYS_rename, "rename"),
+    (libc::SYS_rmdir, "rmdir"),
+    (libc::SYS_select, "select"),
+    (libc::SYS_signalfd, "signalfd"),
+    (libc::SYS_symlink, "symlink"),
+    (libc::SYS_unlink, "unlink"),
+];
+#[cfg(not(target_arch = "x86_64"))]
+const LATER_ON_X86: &[(libc::c_long, &str)] = &[];
+
+/// The calls of this machine that may say ENOMEM, by their numbers.
+fn may_have_no_memory(arch: TargetArch) -> BTreeMap<u32, String> {
+    let numbers = match arch {
+        TargetArch::X86_64 => x86_64::CALLS,
+        TargetArch::Aarch64 => aarch64::CALLS,
+    };
+    let mut all = BTreeMap::new();
+    for works in facts::calls().filter(|works| works.without_memory.contains(&Came::Refused)) {
+        let its = numbers.iter().filter(|(_, call)| *call == works.call);
+        all.extend(its.map(|(number, call)| (*number, format!("{call:?}").to_lowercase())))
+    }
+    let later = LATER.iter().chain(LATER_ON_X86);
+    all.extend(later.map(|(number, name)| (*number as u32, (*name).to_owned())));
+    all
+}
+
+/// So many runs a case gets at most. One takes about half a second, and four go on at once.
+const MOST: u32 = 60;
+/// All that a case can lose that made these calls, or as much as `most` runs have room for. Each kind of call gets the same share, and
+/// what one doesn't need goes to the others.
+fn losses(heard: &Heard, no_memory: &BTreeMap<u32, String>, most: u32) -> Vec<Does> {
+    let its = (heard.calls.iter()).filter(|(call, _)| no_memory.contains_key(call));
+    // How often each kind comes, and whose it is. None is the children's.
+    let mut kinds: Vec<_> = its.map(|(&call, &often)| (often, Some(call))).collect();
+    kinds.push((heard.of_others, None));
+    kinds.sort();
+    let (mut room, mut left) = (most, kinds.len() as u32);
+    let mut all = Vec::new();
+    for (often, call) in kinds {
+        let some = often.min(room / left);
+        (room, left) = (room - some, left - 1);
+        all.extend(spread(often, some).into_iter().map(|time| match call {
+            Some(call) => Does::NoMemory { call, time },
+            None => Does::Kills { time },
+        }))
+    }
+    all
+}
+/// So many of these times, the first one and the last one among them.
+fn spread(often: u32, some: u32) -> Vec<u32> {
+    let last = some.saturating_sub(1).max(1);
+    let times = (0..some).map(|n| 1 + n * (often - 1) / last);
+    match wrong!(TheFirstTimeIsEnough) {
+        true => times.take(1).collect(),
+        false => times.collect(),
+    }
+}
+
+/// How a run has ended. None if it still ran when the time was over.
+type Ended = Option<RecordStatus>;
+/// Do its facts say that it may end like this once it has lost something?
+fn may_end(facts: &Facts, ended: &Ended) -> bool {
+    match ended {
+        None => facts.may_never_end.is_some(),
+        Some(status) => {
+            let end = match *status {
+                RecordStatus::Exited(code) => facts::exits(code.into()),
+                RecordStatus::Signalled(signal) => facts::faults(signal.unsigned_abs()),
+            };
+            let ends: &[End] = facts.ends_after();
+            ends.contains(&end) || wrong!(AnyEndWillDo)
+        }
+    }
+}
+
+/// What has come of all the runs of one case.
+#[derive(Debug, Default)]
+pub struct Losses {
+    /// How many runs have lost something.
+    pub lost: usize,
+    /// How many of them ended in each way.
+    pub ended: BTreeMap<String, usize>,
+    /// The runs in which that call never came, so nothing was lost.
+    pub missed: usize,
+    /// The ends that its facts don't have, each with what was lost.
+    pub wrong: Vec<String>,
+}
+impl Linux {
+    /// Takes one thing after another away from this case, each time in a run of its own. This needs the container of
+    /// [`Linux::that_kills`].
+    ///
+    /// # Errors
+    /// If it can't be run at all, or nobody can listen to it.
+    pub fn takes_from(&self, facts: &Facts, arch: TargetArch) -> io::Result<Losses> {
+        let begins = Instant::now();
+        let counts = Does::Kills { time: 0 };
+        let (_, heard) = self.run_but(&facts.case, counts, listen::TO_THE_END)?;
+        if heard.late {
+            return Err(io::Error::other("it makes too many calls to listen to"));
+        }
+        // It may wait for ever, and then nobody has to wait for that. But it gets far longer than it ever needs.
+        let most = match facts.may_never_end {
+            Some(_) => (begins.elapsed() * 3).max(Duration::from_secs(5)),
+            None => listen::TO_THE_END,
+        };
+        let names = may_have_no_memory(arch);
+        let all = losses(&heard, &names, MOST);
+        let next = AtomicUsize::new(0);
+        let losses = Mutex::new(Losses::default());
+        let runs = || -> io::Result<()> {
+            while let Some(&does) = all.get(next.fetch_add(1, Relaxed)) {
+                let (run, heard) = self.run_but(&facts.case, does, most)?;
+                let ended = (!heard.late).then_some(run.status);
+                let mut losses = losses.lock().expect("nobody panics with it");
+                let Some(at) = heard.hit else {
+                    losses.missed += 1;
+                    continue;
+                };
+                losses.lost += 1;
+                let how = match &ended {
+                    None => "never ends".to_owned(),
+                    Some(how) => format!("{how:?}"),
+                };
+                if !may_end(facts, &ended) {
+                    let at = names.get(&at).cloned().unwrap_or(format!("call {at}"));
+                    let lost = match does {
+                        Does::Kills { time } => {
+                            format!("a child was killed before call {time} of all children, {at}")
+                        }
+                        Does::NoMemory { time, .. } => format!("{at} had no memory, time {time}"),
+                        Does::Nothing | Does::Without(_) => "nothing".to_owned(),
+                    };
+                    losses.wrong.push(format!("{how}, after {lost}"));
+                    if ended.is_none() {
+                        // Whoever may never end, and doesn't say so, takes two minutes each time. One such run is enough.
+                        next.store(all.len(), Relaxed)
+                    }
+                }
+                *losses.ended.entry(how).or_insert(0) += 1
+            }
+            Ok(())
+        };
+        thread::scope(|scope| {
+            let all = [(); 4].map(|()| scope.spawn(runs));
+            all.into_iter().try_for_each(|one| {
+                one.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("panicked")))
+            })
+        })?;
+        Ok(losses.into_inner().expect("nobody panics with it"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_program_loses_each_of_its_calls() {
+        let heard = |write, fork, of_others| Heard {
+            calls: [(1, write), (39, 5), (57, fork)].into_iter().collect(),
+            of_others,
+            late: false,
+            hit: None,
+        };
+        let names = [(1, "write"), (57, "fork")];
+        let names = names.map(|(call, name)| (call, name.to_owned()));
+        let names = names.into_iter().collect();
+        let times = |heard: Heard, most| {
+            let (mut of_write, mut of_fork, mut kills) = (Vec::new(), Vec::new(), Vec::new());
+            for does in losses(&heard, &names, most) {
+                match does {
+                    Does::NoMemory { call: 1, time } => of_write.push(time),
+                    Does::NoMemory { call: 57, time } => of_fork.push(time),
+                    Does::Kills { time } => kills.push(time),
+                    other => panic!("nobody asked for that: {other:?}"),
+                }
+            }
+            (of_write, of_fork, kills)
+        };
+        let all = (vec![1, 2, 3, 4], vec![1, 2], vec![1]);
+        assert_eq!(times(heard(4, 2, 1), 60), all, "it was lost only once");
+        assert_eq!(times(heard(4, 2, 1), 7), all);
+        // `write` gets what the others leave, and its last time is always among that.
+        let some = (vec![1, 50, 100], vec![1, 2], vec![]);
+        assert_eq!(times(heard(100, 2, 0), 5), some);
+        let none = (vec![], vec![], vec![]);
+        assert_eq!(times(heard(0, 0, 0), 60), none);
+        assert_eq!(times(heard(u32::MAX / 60, 0, 0), 60).0.len(), 60);
+    }
+
+    #[test]
+    fn calls_of_later_slices_can_have_no_memory_too() {
+        let arch = TargetArch::host().expect("our programs run on this CPU");
+        let names = may_have_no_memory(arch);
+        // Nobody has written `calls/epoll_ctl.rs` yet.
+        for name in ["mmap", "clone", "epoll_ctl"] {
+            assert!(names.values().any(|its| its == name), "{name}: {names:?}");
+        }
+        assert!(!names.values().any(|its| its == "getpid"), "{names:?}");
+    }
+}

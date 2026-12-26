@@ -4,11 +4,13 @@ use crate::{
     ask, crash,
     early::{self, Early},
     folder::Folder,
-    programs::{self, Case, Files, Form, Input, ProgramKind, REFUSES, START, Spec, TargetArch},
+    programs::{
+        self, Case, Files, Form, Input, KILLS_ONE, ProgramKind, REFUSES, START, Spec, TargetArch,
+    },
 };
 #[cfg(target_os = "linux")]
 use crate::{
-    listen::{self, Ear, Heard},
+    listen::{self, Does, Ear, Heard, Whom},
     refused,
 };
 use carrick_wire::wrong;
@@ -733,6 +735,13 @@ impl Linux {
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
         Linux::in_an_image(arch, early.programs.iter(), |_| Ok(()))
     }
+    /// For any case, with [`KILLS_ONE`], so that whoever listens can also kill. Nobody takes a record there.
+    pub fn that_kills(arch: TargetArch) -> io::Result<Linux> {
+        Linux::in_an_image(arch, runnable().chain(early::all()), |root| {
+            put(root, KILLS_ONE.name, &KILLS_ONE, arch)?;
+            plain_files(root)
+        })
+    }
     /// These programs and nobody else's, with the files of [`early`], and then what `more` writes.
     fn in_an_image<'a>(
         arch: TargetArch,
@@ -864,7 +873,7 @@ impl Linux {
                 return self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
             }
             // Only whoever listens can bring its input: without it the program would always say something else.
-            let (run, heard) = self.run_but(case, Some(call), REFUSED_TIMEOUT)?;
+            let (run, heard) = self.run_but(case, Does::Without(call), REFUSED_TIMEOUT)?;
             if heard.late {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -930,16 +939,16 @@ impl Linux {
     ) -> Result<bool, RecordError> {
         let hangs = |why| RecordError::HangsWithout { call, why };
         let (run, heard) = self
-            .run_but(case, Some(call), REFUSED_TIMEOUT)
+            .run_but(case, Does::Without(call), REFUSED_TIMEOUT)
             .map_err(hangs)?;
         if heard.late {
             return Err(hangs(io::ErrorKind::TimedOut.into()));
         }
-        if !heard.refused {
+        if heard.hit.is_none() {
             compare_run(record, &record.kernel, &run)
                 .map_err(|why| RecordError::HeardOtherwise(Box::new(why)))?
         }
-        Ok(heard.refused)
+        Ok(heard.hit.is_some())
     }
 
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
@@ -960,32 +969,40 @@ impl Linux {
         } else {
             listen::TO_THE_END
         };
-        self.run_but(case, None, most)
+        self.run_but(case, Does::Nothing, most)
     }
-    /// The same, and whoever listens refuses this call.
+    /// The same, and whoever listens does something about one of the calls.
     #[cfg(target_os = "linux")]
     pub fn run_but(
         &self,
         case: &Case,
-        without: Option<u32>,
+        does: Does,
         most: Duration,
     ) -> io::Result<(RunDigest, Heard)> {
         let name = container(case);
-        // If it has ended by itself, there is nothing to end.
-        let end = || _ = docker(Command::new("docker").args(["kill", &name]));
+        let end = |whom| {
+            let mut command = Command::new("docker");
+            match whom {
+                Whom::All => command.args(["kill", &name]),
+                Whom::One(whom) => {
+                    let kills = format!("/{}", KILLS_ONE.name);
+                    command.args(["exec", &name, &kills, &whom.to_string()])
+                }
+            };
+            docker(&mut command).map(drop)
+        };
         // `refuses` puts the null device where Docker would have the input, so it's whoever listens that brings it.
         let input = case.input.bytes().map(through_a_pipe).transpose()?;
-        let (run, heard) =
-            listen::while_it_runs(Ear::new()?, most, without, input, end, |socket| {
-                let socket = format!(
-                    "type=bind,source={},target={}",
-                    socket.display(),
-                    listen::IN_THE_CONTAINER
-                );
-                let more = ["--mount", &socket];
-                let first = [REFUSES.name, "calls"];
-                self.run_in(&name, &more, &first, case, None, RUN_TIMEOUT)
-            })?;
+        let (run, heard) = listen::while_it_runs(Ear::new()?, most, does, input, end, |socket| {
+            let socket = format!(
+                "type=bind,source={},target={}",
+                socket.display(),
+                listen::IN_THE_CONTAINER
+            );
+            let more = ["--mount", &socket];
+            let first = [REFUSES.name, "calls"];
+            self.run_in(&name, &more, &first, case, None, RUN_TIMEOUT)
+        })?;
         // When the time is over, it is `end` that kills it.
         let run = if heard.late {
             run
@@ -1121,10 +1138,11 @@ fn all_calls(
         compare_run(record, &record.kernel, run)
             .map_err(|why| RecordError::HeardOtherwise(Box::new(why)))?
     }
-    if record.stdout_bytes > 0 && refused::lost_the_last(&heard.calls, arch) {
-        return Err(RecordError::LostCalls(heard.calls));
+    let calls: Vec<u32> = heard.calls.into_keys().collect();
+    if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
+        return Err(RecordError::LostCalls(calls));
     }
-    Ok(heard.calls)
+    Ok(calls)
 }
 /// A name that no other container has.
 fn container(case: &Case) -> String {
@@ -1621,9 +1639,10 @@ mod tests {
         let (calls, text) = (vec![1, 61], record.stdout.clone().expect("it's short"));
         let run = |text: &str| RunDigest::of(record.status, text.as_bytes(), b"");
         let heard = |calls: &[u32], late| Heard {
-            calls: calls.to_vec(),
+            calls: calls.iter().map(|&call| (call, 1)).collect(),
+            of_others: 0,
             late,
-            refused: false,
+            hit: None,
         };
         let all = |case, run: &RunDigest, heard| all_calls(case, arch, record, run, heard);
 

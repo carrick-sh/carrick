@@ -425,6 +425,14 @@ carrick_wire::mistakes! {
     /// A program didn't make the call this time that somebody wanted to refuse, and counts as one that ends without it.
     OneRefusalIsEnough => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_really_refused"
         says "it came late"] only_on "x86_64";
+    /// A case ends in a way that its facts don't have, and nobody says so. Then a batch finds it.
+    AnyEndWillDo => ["carrick-ladder early::facts_that_say_too_little_are_named" says "nobody misses `after`"] only_on "x86_64";
+    /// A program loses each kind of call only once, when it comes for the first time.
+    TheFirstTimeIsEnough => ["carrick-ladder loses::tests::a_small_program_loses_each_of_its_calls" says "it was lost only once"];
+    /// Whoever listens says that there is no memory, and lets the call through.
+    MemoryNeverRunsOut => ["carrick-ladder who_listens_can_take_something_away" says "it had no memory"] only_on "x86_64";
+    /// Whoever listens says that a child was killed, and it goes on.
+    NobodyIsKilled => ["carrick-ladder who_listens_can_take_something_away" says "it was killed"] only_on "x86_64";
     /// Whoever listens lets the call through that he has to refuse.
     NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
     /// Whoever listens keeps a program's input to himself. It finds the null device, and says something else than its record.
