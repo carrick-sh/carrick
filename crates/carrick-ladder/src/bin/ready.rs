@@ -108,7 +108,9 @@ fn is_ready() -> Result<bool, String> {
         "a new test that a macro makes: nobody asks for its mistake".to_owned(),
         "a test that is seldom red: one that fails 1 time in 20 passes ten runs 6 times in 10"
             .to_owned(),
-        "what only GitHub runs: Miri, and the tests on arm64".to_owned(),
+        "what only GitHub runs: Miri, the tests on arm64, and those that ask real Linux about every case"
+            .to_owned(),
+        "a test with `#[ignore]`: it says there what it needs".to_owned(),
     ];
     if base.starts_with("origin/")
         && let Err(why) = git(&root, &["fetch", "--quiet", "origin"])
@@ -125,6 +127,9 @@ fn is_ready() -> Result<bool, String> {
     // From here on by its hash. The name can move on while this runs, and then the steps would ask about different changes.
     let base = is.to_string();
     report.asks("each case has its record for both CPUs", records);
+    report.asks("cargo fmt --all --check", || {
+        runs("cargo", &["fmt", "--all", "--check"])
+    });
 
     let all = every_mistake();
     let here = tests_in(&root).map_err(|why| why.to_string())?;
@@ -150,6 +155,8 @@ fn is_ready() -> Result<bool, String> {
         let cargo = |args: &[&str]| {
             let mut command = Command::new("cargo");
             command.args(args).current_dir(&root);
+            // As in GitHub's job. Those that ask real Linux about every case take long, and say nothing about this change.
+            command.env("CARRICK_PART", "elsewhere");
             ends(command)
         };
         let Some(host) = TargetArch::host() else {
