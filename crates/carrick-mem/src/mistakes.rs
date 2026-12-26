@@ -939,7 +939,8 @@ carrick_wire::mistakes! {
     /// The same while it makes everything ready.
     AMoveGetsReadyInOneGo => [
         "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Moved"];
-    /// All entries of a move go in one hold of the lock on the page tables, however long it is. So every other CPU may wait for that.
+    /// All entries of a move go in one hold of the list, however long it is. So each thread of the program that touches a page waits for
+    /// all of that.
     AMoveKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a move"];
     /// The same for pages that are forgotten.
     AForgetKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a forget"];

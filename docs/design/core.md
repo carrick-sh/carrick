@@ -454,7 +454,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 0 | `Top` | — | nothing held | |
 | 10 | `ClaimL` | sleeping, wait forever | a file position, one name in one directory, one file's size | per object |
 | 15 | `ChangeL` | sleeping, wait forever | who may change what is mapped in a space, however long that takes | per space |
-| 20 | `LayoutL` | sleeping, prompt | an address space's mappings | per space |
+| 20 | `LayoutL` | sleeping, prompt | an address space's mappings, its pages and their entries in the page tables | per space |
 | 30 | `FamilyL` (Linux) | spin | parents, groups, sessions, pid tables | per Linux family |
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
 | 45 | `ContainerL` | spin gate | the processes of a container | per container |
@@ -462,7 +462,6 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
 | 65 | `ObserverL` | spin gate | epoll ready lists | per epoll |
 | 75 | `PagesL` | spin gate | pages of a memory object | per object |
-| 80 | `TablesL` | spin | page-table entries | per space |
 | 90 | `CpuL` | spin | run queue and timers | per CPU |
 | 95 | `HeapL` | spin | page allocator, behind per-CPU caches | global |
 
@@ -509,7 +508,7 @@ Two locks of one level are held together only by `requeue` and wait-for-all, whi
 > **Only `Tables` writes an entry. It adds a translation only while the lock of the page's owner is held. It returns every translation it removes as a `Shootdown`, which owns the page until no CPU can still be using it.**
 
 ```rust
-impl Tables {                                        // reachable only through Space, under TablesL
+impl Tables {                                        // reachable only through Space, for whoever has LayoutL alone
     fn fill(&mut self, va: Va, page: &PageRef, prot: Prot) -> Result<(), Occupied>; // absent -> present, or raise the same page
     fn restrict(&mut self, r: Range, to: Prot, out: &mut Shootdown);                // lower or remove
     fn with_page<R>(&mut self, va: Va, k: Access, f: impl FnOnce(&mut [u8]) -> R) -> Option<R>;
@@ -535,7 +534,7 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
   - `Reserved`
   - `Shared(Source)`
   - `Private(Option<Source>)`, and a `Source` is an object, the first of its pages that is mapped, and the most rights that anybody can get there
-- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are three addresses for the personality.
+- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL> }`. The `Layout` has the mappings, the front and the page tables. **So whoever changes an entry has all of that alone,** and needs no other lock. `change` is for whoever changes the mappings or copies them. The notes are three addresses for the personality.
 
 A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.
 
@@ -571,7 +570,7 @@ impl Transfer<'_> {
 
 Pipes, sockets, `epoll_wait`, `wait4`, file reads and signal frames all use it. In the old code each had its own "refused, park, come back", which is why one bug lived in three places (`handoffs/fork.md`). `f` only copies bytes, so nothing deep runs beneath the lock.
 
-**My rule: the copy happens in the lock hold that proves the page is there.** For each page, take `TablesL`. If the entry allows the access, copy up to 4 KiB in that hold, through the kernel's own map of RAM. If not, `resolve` makes the page present and does the copy *in the hold that fills the entry*. A fork can't get in between, so every fault delivers its page. Bytes leave a pipe or socket only after they are copied.
+**My rule: the copy happens in the lock hold that proves the page is there.** For each page, take `LayoutL`. If the entry allows the access, copy up to 4 KiB in that hold, through the kernel's own map of RAM. If not, `resolve` makes the page present and does the copy *in the hold that fills the entry*. A fork can't get in between, so every fault delivers its page. Bytes leave a pipe or socket only after they are copied.
 
 **`machine.md`'s rule (its K5): copy through the user address; on a fault, stop, repair the page in thread context, and try again.** It's faster when nothing faults. But nothing holds the page between the repair and the second try, so nothing bounds the tries. That is the shape of #4374.
 
@@ -607,7 +606,9 @@ If memory runs out, drop the half-made child. The parent needs no repair, becaus
 
 ### 6.6 Is one lock per address space too coarse?
 
-There are two, with different jobs:
+**There is one now (#5146).** The plan had the two below. But whoever changes an entry has the list of mappings alone in any case, because pages and entries change together. So the lock on the tables never kept anybody out, and all it did was to make each new page meet the other CPUs four times more. And a copy to or from a page that is there takes no lock at all: the CPU makes it by itself (6.4, the third way).
+
+What the plan said. There are two, with different jobs:
 
 | | Layout lock | Tables lock |
 |---|---|---|
