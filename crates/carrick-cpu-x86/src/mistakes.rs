@@ -59,6 +59,9 @@ carrick_wire::mistakes! {
     /// The same with DS, which a program can change.
     ASelectorStays => ["carrick-ladder what_a_new_program_finds"
         says "everything else is as at a start: no"] only_on "x86_64";
+    /// `load_extra` forgets to load the user GS base, so a program's GS base does not survive a switch.
+    GsBaseIsForgotten => ["carrick-bare x86_selectors"
+        says "saved segment bases did not survive switch"] only_on "x86_64";
     /// The CPU layer finds a boot record that can't be, and stops without saying what is wrong with it.
     LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "x86_64";
     /// A program's pages are marked as if every program had them. The CPU keeps them when another program runs, and that one

@@ -75,7 +75,11 @@ mod imp {
         let mut got = Extra::default();
         A::save_extra(&mut got);
         assert_eq!((got.ds, got.es, got.fs, got.gs), (0x2b, 0x2b, 0x2b, 0x33));
-        assert_eq!((got.fs_base, got.gs_base), (0x1234_5678, 0x8765_4321));
+        assert_eq!(
+            (got.fs_base, got.gs_base),
+            (0x1234_5678, 0x8765_4321),
+            "saved segment bases did not survive switch"
+        );
 
         // Null selectors with non-zero RPL (`3`) are normalized to `0` to match `iretq`.
         let mut null3 = Extra::default();
