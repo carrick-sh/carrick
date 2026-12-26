@@ -429,6 +429,8 @@ carrick_wire::mistakes! {
     AnyEndWillDo => ["carrick-ladder early::facts_that_say_too_little_are_named" says "nobody misses `after`"] only_on "x86_64";
     /// A program loses each kind of call only once, when it comes for the first time.
     TheFirstTimeIsEnough => ["carrick-ladder loses::tests::a_small_program_loses_each_of_its_calls" says "it was lost only once"];
+    /// A program that burns its CPU gets as many runs as any other, and a pull request waits for eight minutes.
+    ASlowProgramGetsThemAll => ["carrick-ladder loses::tests::a_slow_program_gets_fewer_runs" says "it takes many minutes"];
     /// Whoever listens says that there is no memory, and lets the call through.
     MemoryNeverRunsOut => ["carrick-ladder who_listens_can_take_something_away" says "it had no memory"] only_on "x86_64";
     /// Whoever listens says that a child was killed, and it goes on.

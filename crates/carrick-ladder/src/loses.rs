@@ -8,7 +8,7 @@
 //! - A call that may say ENOMEM says so once, at one of the times when it comes.
 //! - A child is killed before one of the calls that it makes.
 //!
-//! A small program loses each of its calls like this, and any other as many as [`MOST`] runs have room for.
+//! A small program loses each of its calls like this, and any other as many as there is [time](TIME) for.
 //!
 //! **What this can't see:** a child that dies while it computes, or that makes no call but its last one. And memory that is missing for
 //! good.
@@ -126,8 +126,22 @@ fn may_have_no_memory(arch: TargetArch) -> BTreeMap<u32, String> {
     all
 }
 
-/// So many runs a case gets at most. One takes about half a second, and four go on at once.
+/// So many runs a case gets at most.
 const MOST: u32 = 60;
+/// And so many at least, however long they take.
+const FEWEST: u32 = 8;
+/// So long all runs of a case may take together, and so many go on at once. Most programs are done long before.
+const TIME: Duration = Duration::from_secs(60);
+const AT_ONCE: usize = 4;
+/// How many runs fit into that, if one takes so long.
+fn room(one: Duration) -> u32 {
+    let all = TIME.as_millis() * AT_ONCE as u128 / one.as_millis().max(1);
+    let all = u32::try_from(all).unwrap_or(MOST);
+    match wrong!(ASlowProgramGetsThemAll) {
+        true => MOST,
+        false => all.clamp(FEWEST, MOST),
+    }
+}
 /// All that a case can lose that made these calls, or as much as `most` runs have room for. Each kind of call gets the same share, and
 /// what one doesn't need goes to the others.
 fn losses(heard: &Heard, no_memory: &BTreeMap<u32, String>, most: u32) -> Vec<Does> {
@@ -200,13 +214,14 @@ impl Linux {
         if heard.late {
             return Err(io::Error::other("it makes too many calls to listen to"));
         }
+        let one = begins.elapsed();
         // It may wait for ever, and then nobody has to wait for that. But it gets far longer than it ever needs.
         let most = match facts.may_never_end {
-            Some(_) => (begins.elapsed() * 3).max(Duration::from_secs(5)),
+            Some(_) => (one * 3).max(Duration::from_secs(5)),
             None => listen::TO_THE_END,
         };
         let names = may_have_no_memory(arch);
-        let all = losses(&heard, &names, MOST);
+        let all = losses(&heard, &names, room(one));
         let next = AtomicUsize::new(0);
         let losses = Mutex::new(Losses::default());
         let runs = || -> io::Result<()> {
@@ -243,7 +258,7 @@ impl Linux {
             Ok(())
         };
         thread::scope(|scope| {
-            let all = [(); 4].map(|()| scope.spawn(runs));
+            let all = [(); AT_ONCE].map(|()| scope.spawn(runs));
             all.into_iter().try_for_each(|one| {
                 one.join()
                     .unwrap_or_else(|_| Err(io::Error::other("panicked")))
@@ -289,6 +304,14 @@ mod tests {
         let none = (vec![], vec![], vec![]);
         assert_eq!(times(heard(0, 0, 0), 60), none);
         assert_eq!(times(heard(u32::MAX / 60, 0, 0), 60).0.len(), 60);
+    }
+
+    #[test]
+    fn a_slow_program_gets_fewer_runs() {
+        let room = |millis| room(Duration::from_millis(millis));
+        assert_eq!([0, 500, 4_000].map(room), [MOST; 3]);
+        assert_eq!(room(8_000), 30, "it takes many minutes");
+        assert_eq!([60_000, 600_000].map(room), [FEWEST; 2]);
     }
 
     #[test]
