@@ -126,7 +126,7 @@ const SLICE: [&str; 11] = [
     "rt_sigreturn rt_sigsuspend pause",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 13] = [
+const ONLY_X86: [&str; 14] = [
     "access",
     "arch_prctl",
     "dup2",
@@ -134,6 +134,7 @@ const ONLY_X86: [&str; 13] = [
     "getpgrp",
     "lstat",
     "open",
+    "pause",
     "pipe",
     "poll",
     "readlink",
@@ -158,7 +159,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (87, 74));
+    assert_eq!((slice.len(), on_arm.len()), (89, 75));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();
