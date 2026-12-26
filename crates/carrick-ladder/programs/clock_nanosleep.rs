@@ -9,7 +9,7 @@
 //! - `clock_nanosleep signals` asks what a handler makes of a sleep, and what the time that is left is.
 //!
 //! How long a sleep has been is only asked against the least: nobody knows how much longer it takes. The clocks that wake a machine
-//! up are for those who may do that, so nobody asks for them.
+//! up are for those who may do that, so somebody else only asks how it is told no.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
@@ -27,6 +27,10 @@ const PROCESS: u64 = 2;
 const THREAD: u64 = 3;
 const BOOTTIME: u64 = 7;
 const TAI: u64 = 11;
+const REALTIME_ALARM: u64 = 8;
+const BOOTTIME_ALARM: u64 = 9;
+const EPERM: i64 = -1;
+const EOPNOTSUPP: i64 = -95;
 const ABSOLUTE: u64 = 1;
 /// The clock of a process, as clock_getcpuclockid(3) gives it. The pages don't say what is in the number. Real Linux with glibc does.
 const fn of_process(process: u64) -> u64 {
@@ -110,16 +114,24 @@ fn clocks() {
         (b"  CLOCK_MONOTONIC_RAW ", 4),
         (b"  CLOCK_REALTIME_COARSE ", 5),
         (b"  CLOCK_MONOTONIC_COARSE ", 6),
-        // They wake a machine that sleeps, so whoever asks needs CAP_WAKE_ALARM.
-        (b"  CLOCK_REALTIME_ALARM ", 8),
-        (b"  CLOCK_BOOTTIME_ALARM ", 9),
+        (b"  CLOCK_REALTIME_ALARM ", REALTIME_ALARM),
+        (b"  CLOCK_BOOTTIME_ALARM ", BOOTTIME_ALARM),
         (b"  10 ", 10),
         (b"  1000 ", 1000),
         (b"  2^31 - 1 ", i32::MAX as u64),
         // It's an int.
         (b"  2^32 + 1 ", HIGH | MONOTONIC),
     ] {
-        say(words, sleep(clock, ABSOLUTE, &[0, 0], 0));
+        let answer = sleep(clock, ABSOLUTE, &[0, 0], 0);
+        if [REALTIME_ALARM, BOOTTIME_ALARM].contains(&clock) {
+            // They wake a machine that sleeps. Whoever asks needs CAP_WAKE_ALARM for that, or it's EPERM. Where no clock can wake the
+            // machine, it's EOPNOTSUPP. A record says nothing about the machine it was taken on, so it doesn't say which of the two.
+            title(words);
+            let refused = [EPERM, EOPNOTSUPP].contains(&answer);
+            say(b"    it's EPERM or EOPNOTSUPP ", refused.into());
+        } else {
+            say(words, answer);
+        }
         say(
             b"    a time that there isn't ",
             sleep(clock, ABSOLUTE, &[-1, 0], 0),

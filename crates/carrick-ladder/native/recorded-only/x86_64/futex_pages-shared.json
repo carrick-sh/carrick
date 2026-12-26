@@ -1,7 +1,7 @@
 {
   "program": "futex_pages",
   "arch": "x86_64",
-  "program_sha256": "06a9dbc3195a2d871469e54bf0ebe82c31c4e216036ff6e9707a7958086fc2b1",
+  "program_sha256": "a41cb94baa714c79ba14cd7548632dfc748709a72a73995ebf287dae02801cad",
   "args": [
     "shared"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 2024,
-  "stdout_sha256": "6445e0b5a743c9ae1931845adc8f461d94b1c61e02b94a1d80a63391a9b97a9e",
-  "stdout": "a shared page is at a second address: mremap\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  and the first one goes\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\na shared page moves\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\nnobody may use the first address\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\na child sleeps on a shared page, which it has at another address\n  it gives the page back meanwhile\n    its parent finds so many 1\n    and wakes 1\n    the child's end 0\n  it has moved it before, and gives it back\n    its parent finds so many 1\n    and wakes 1\n    the child's end 0\n",
+  "stdout_bytes": 2174,
+  "stdout_sha256": "0cbb681733e34b8dabe1b49bd22a7c5ff0c43731f0e0319ac628b39a57c549f6",
+  "stdout": "a shared page is at a second address: mremap\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  and the first one goes\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\na shared page moves\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\nnobody may use the first address\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\none may only read a shared page\n  with FUTEX_PRIVATE_FLAG\n    a wait for no time -110\n    a wake 0\n  without\n    a wait for no time -110\n    a wake 0\na child sleeps on a shared page, which it has at another address\n  it gives the page back meanwhile\n    its parent finds so many 1\n    and wakes 1\n    the child's end 0\n  it has moved it before, and gives it back\n    its parent finds so many 1\n    and wakes 1\n    the child's end 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "836610eaf710e8fba84b43c7440f49292a9d988fbab9ba38144d21b7c3e2f78c",
+    "by_sha256": "a3bdd35a4cd16404480e457411ed891b4e92d6c75ed0d48c3471bb9560bf4580",
     "noticed": [
       1,
       9,

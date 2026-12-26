@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "aarch64",
-  "program_sha256": "08b6b0aee54a93ba3c35e664c1a93e36152ce3ea0310fc12d835f82094e70644",
+  "program_sha256": "2abdae96bf8aec34134023b9187937f627c6d3ed3094350bc86398bc47639b09",
   "args": [
     "threads"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 925,
-  "stdout_sha256": "c5891750f492dce89884b635e54ac936413035834957f50b6767cf0188d139f7",
-  "stdout": "a thread\n  its process is this one 1\n  its parent is this one's 1\n  the answer is its number 1\n  the first thread has this number too 0\n  its thread register is the same 1\n  with CLONE_SETTLS, it's what one asks for 1\n    and this one's is still the old one 1\n  one that says SIGCHLD has another process 0\n    a wait for it -10\na thread asks for a child\n  the child's parent is the process 1\n  it has one thread, and that has its number 1\n  the first thread waits for its own children only -10\n  it waits for this child 1\nhow a process with threads ends, and its code\n  another thread says 7 with `exit_group` 7\n    signal 0\n  the first one says it, and the others sleep 7\n    signal 0\n  the first one has said 3 with `exit`. The process has ended 0\n    the last one says 5, and that is the end. Its code 5\n    signal 0\n  another one writes nowhere 0\n    signal 11\na thread runs another program\n  it's the first thread now 1\n",
+  "stdout_bytes": 1192,
+  "stdout_sha256": "ee1a4ecf6c9d7c188b9a13bc241fc26a73022fd063c683a3e1cbe0283a6ca6ac",
+  "stdout": "a thread\n  its process is this one 1\n  its parent is this one's 1\n  the answer is its number 1\n  the first thread has this number too 0\n  its thread register is the same 1\n  with CLONE_SETTLS, it's what one asks for 1\n    and this one's is still the old one 1\n  an address that no program can have 1\n  one that says SIGCHLD has another process 0\n    a wait for it -10\ncalls that want a process, or a thread, and get the number of one that isn't its process's first\n  getpgid 1\n  getsid 1\n  setpgid -22\n    into the group with this number -1\n  prlimit64 0\n  get_robust_list 0\n  a wait for it -10\na thread asks for a child\n  the child's parent is the process 1\n  it has one thread, and that has its number 1\n  the first thread waits for its own children only -10\n  it waits for this child 1\nhow a process with threads ends, and its code\n  another thread says 7 with `exit_group` 7\n    signal 0\n  the first one says it, and the others sleep 7\n    signal 0\n  the first one has said 3 with `exit`. The process has ended 0\n    the last one says 5, and that is the end. Its code 5\n    signal 0\n  another one writes nowhere 0\n    signal 11\na thread runs another program\n  it's the first thread now 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "6917dac3bb638ac4ce6e5a75bb4a4238c4a2ed78636256fbf6b794abdadc4996",
+    "by_sha256": "3c80ea79211e07e3c583fd03170b8de4e0122e2d9efef24222018761f8f962b7",
     "noticed": [
       57,
       59,
@@ -29,7 +29,11 @@
       64,
       96,
       98,
+      100,
       124,
+      154,
+      155,
+      156,
       167,
       172,
       173,
@@ -37,7 +41,8 @@
       220,
       221,
       222,
-      260
+      260,
+      261
     ],
     "unnoticed": []
   }
