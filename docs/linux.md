@@ -504,6 +504,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here.
   *Why:* A pipe that has nothing in it isn't readable.
 
+- **An answer whose end is in a bad address, on arm64.**
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl` and `FIONREAD` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
+
 - **A child gets both ends of a new pipe, or neither.**
   On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads.
   *Why:* Both files get their numbers in one step.
@@ -735,9 +739,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **`poll` on an output that nobody reads.**
   If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits.
-
-- **An answer that is half in a bad address.**
-  `wait4` with its status, `time`, `gettimeofday` with its seconds, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)).
 
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
