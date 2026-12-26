@@ -24,10 +24,13 @@ pub enum Docker {
     Starts(&'static str),
     /// There is no container, and `docker run` ends with this.
     Ends(u8),
+    /// The same with 125, which stands for any trouble that Docker has. So these words are in its reason.
+    Refuses(&'static str),
     /// There was a container, and it has ended at once: with 1 in Docker 26, and with 255 in newer ones.
     Fails,
 }
-use Docker::{Ends, Fails, Starts};
+use Docker::{Ends, Fails, Refuses, Starts};
+const FROM_HERE: &str = "cannot run executable found relative to current directory";
 #[derive(Clone, Copy, Debug)]
 pub struct First {
     pub command: &'static str,
@@ -73,8 +76,14 @@ pub const ASKED: &[First] = &[
         &["--env=PATH=/nowhere:/bin"],
         first("both", Starts("/bin/both")),
     ),
-    with(&["--env=PATH=folder"], first("in_a_folder", Ends(125))),
-    with(&["--env=PATH=:/bin"], first("interprets", Ends(125))),
+    with(
+        &["--env=PATH=folder"],
+        first("in_a_folder", Refuses(FROM_HERE)),
+    ),
+    with(
+        &["--env=PATH=:/bin"],
+        first("interprets", Refuses(FROM_HERE)),
+    ),
     // The working folder.
     with(
         &["--workdir=/folder"],
@@ -84,7 +93,10 @@ pub const ASKED: &[First] = &[
         &["--workdir=/not/there"],
         first("../../interprets", Starts("../../interprets")),
     ),
-    with(&["--workdir=/interprets"], first("/interprets", Ends(125))),
+    with(
+        &["--workdir=/interprets"],
+        first("/interprets", Refuses("not a directory")),
+    ),
 ];
 
 /// Its image: [`INTERPRETS`] in several places, and what is in the way.

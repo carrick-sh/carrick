@@ -169,6 +169,12 @@ fn access() {
     ] {
         say(words, flags(path, mode, more));
     }
+    // access(2): it has three arguments. Whatever a program has left behind them doesn't count.
+    let greeting = c"/greeting".as_ptr() as u64;
+    say(
+        b"`faccessat` with an unknown flag, for which it has no place ",
+        call(FACCESSAT, [AT_FDCWD, greeting, 0, 1]),
+    );
     let from = |folder, path: &CStr| call(FACCESSAT, [folder, path.as_ptr() as u64, 0]);
     title(b"from a descriptor");
     let folder = must(open(c"/same", 0));

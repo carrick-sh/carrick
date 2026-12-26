@@ -5,7 +5,8 @@
 //! don't say which of two mistakes comes first, nor what a list does if its buffer is too small or has a hole in it.
 //!
 //! **What depends on how somebody stores files isn't here:** a folder's size and how many links it has, how many blocks a file takes, and
-//! two of the three times. Docker answers those in its own way.
+//! two of the three times. Docker answers those in its own way. On ZFS `statx` also has no time of the last read, and `fadvise64` minds a
+//! place below 0. So nobody asks for these two.
 //!
 //! `whatfiles lists` asks `getdents64`, and `whatfiles others` asks the last three.
 
@@ -91,6 +92,15 @@ fn agree(stat: &Stat, all: &Statx) -> bool {
         && (stat.read, stat.written, stat.changed)
             == (time(&all.read), time(&all.written), time(&all.changed))
 }
+/// Asks `statx`, and whether it says the same as another call has said.
+fn statx_says(words: &[u8], [folder, path, flags]: [u64; 3], other: Result<Stat, i64>) {
+    // SAFETY: any bytes are numbers.
+    let mut all = unsafe { core::mem::zeroed::<Statx>() };
+    let answer = statx(folder, path, flags, BASIC, &raw mut all as u64);
+    say(words, answer);
+    let same = answer == 0 && other.is_ok_and(|other| agree(&other, &all));
+    say(b"    the same as `stat` says ", same.into());
+}
 /// Five ways to ask about one thing: `stat`, `lstat`, `fstat`, `newfstatat` and `statx`. arm64 has only the last three, and there
 /// `newfstatat` stands for the first two.
 fn five_ways(path: &CStr) -> Result<bool, i64> {
@@ -117,6 +127,17 @@ fn five_ways(path: &CStr) -> Result<bool, i64> {
         must(call(CLOSE, [file]));
     }
     Ok(all)
+}
+
+/// What is there, without following a link. It is there, or the program ends.
+fn known(path: &CStr) -> Stat {
+    match Stat::of(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(error) => {
+            must(error);
+            exit(1)
+        }
+    }
 }
 
 fn things() {
@@ -167,7 +188,7 @@ fn things() {
             agree.unwrap_or_else(|error| error),
         );
     }
-    let inode = |path| Stat::of(AT_FDCWD, path, 0).map_or(0, |stat| (stat.device, stat.inode).1);
+    let inode = |path| known(path).inode;
     title(b"which file it is");
     say(
         b"  three names, one file ",
@@ -179,7 +200,7 @@ fn things() {
         b"  two empty files are two ",
         (inode(c"/empty") != inode(c"/many/0000")).into(),
     );
-    let device = |path| Stat::of(AT_FDCWD, path, 0).map_or(0, |stat| stat.device);
+    let device = |path| known(path).device;
     say(
         b"  a file, a folder and the root are on one device ",
         (device(c"/same/one") == device(c"/") && device(c"/same") == device(c"/")).into(),
@@ -194,9 +215,15 @@ fn statx_itself() {
     match statx_of(c"/greeting", 0) {
         Err(error) => say(b"  an error ", error),
         Ok(all) => {
+            const LAST_READ: u64 = 0x20;
+            const BORN: u32 = 0x800;
             say(
-                b"  everything that was asked for ",
-                (u64::from(all.mask) & BASIC) as i64,
+                b"  everything that was asked for, but for when it was last read ",
+                (u64::from(all.mask) & BASIC & !LAST_READ) as i64,
+            );
+            say(
+                b"  if it says when it was made, that isn't in 1970 ",
+                (all.mask & BORN == 0 || all.born.seconds != 0).into(),
             );
             say(
                 b"  nothing in the gaps ",
@@ -209,7 +236,11 @@ fn statx_itself() {
         (&b"  AT_NO_AUTOMOUNT "[..], 0x800),
         (b"  AT_STATX_FORCE_SYNC ", 0x2000),
         (b"  AT_STATX_DONT_SYNC ", 0x4000),
-        (b"  both ", 0x6000),
+    ] {
+        statx_says(words, [AT_FDCWD, path, flags], Ok(known(c"/greeting")));
+    }
+    for (words, flags) in [
+        (&b"  both of these "[..], 0x6000),
         (b"  a flag that nobody knows ", 1),
         (b"  AT_SYMLINK_FOLLOW, which is another call's ", 0x400),
     ] {
@@ -246,21 +277,24 @@ fn statx_itself() {
     title(b"statx: an empty path");
     let file = must(open(c"/greeting", 0));
     say(b"  without a flag ", statx(file, empty, 0, BASIC, place));
-    say(
+    statx_says(
         b"  AT_EMPTY_PATH ",
-        statx(file, empty, AT_EMPTY_PATH, BASIC, place),
+        [file, empty, AT_EMPTY_PATH],
+        Stat::opened(file),
     );
-    say(
+    statx_says(
         b"  and the folder where it is ",
-        statx(AT_FDCWD, empty, AT_EMPTY_PATH, BASIC, place),
+        [AT_FDCWD, empty, AT_EMPTY_PATH],
+        Stat::of(AT_FDCWD, c".", 0),
     );
     say(
         b"  and not open ",
         statx(MISSING, empty, AT_EMPTY_PATH, BASIC, place),
     );
-    say(
+    statx_says(
         b"  no text, and AT_EMPTY_PATH ",
-        statx(file, 0, AT_EMPTY_PATH, BASIC, place),
+        [file, 0, AT_EMPTY_PATH],
+        Stat::opened(file),
     );
     must(call(CLOSE, [file]));
 }
@@ -340,11 +374,12 @@ fn sum(name: &[u8]) -> u64 {
     let step = |sum: u64, byte: &u8| (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
     name.iter().fold(0xcbf2_9ce4_8422_2325, step)
 }
-fn lists() {
-    title(b"which kind each thing is, in its folder and by itself");
-    let folder = must(open(c"/same", O_DIRECTORY));
+/// What a folder says of these names: the kind of each, and its number. The folder stays open, and is at its end.
+fn kinds(path: &CStr, names: &[(&[u8], &[u8], &CStr)]) -> u64 {
+    title(path.to_bytes());
+    let folder = must(open(path, O_DIRECTORY));
     let got = must(list(folder, memory().as_mut_ptr() as u64, 4096)) as usize;
-    let mut found = [(0, 0, 0u64); 5];
+    let mut found = [(0, 0, 0u64); 32];
     let mut at = 0;
     let mut count = 0;
     while at < got && count < found.len() {
@@ -355,24 +390,42 @@ fn lists() {
         at += one.len;
     }
     // Not the number of `..`: where a file system lies over another one, that may be the lower one's.
-    for (words, name, path) in [
-        (&b"  . "[..], &b"."[..], c"/same"),
-        (b"  .. ", b"..", c""),
-        (b"  one ", b"one", c"/same/one"),
-        (b"  two ", b"two", c"/same/two"),
-        (b"  deeper ", b"deeper", c"/same/deeper"),
-    ] {
+    for &(words, name, path) in names {
         let its = found.iter().find(|its| its.0 == sum(name));
         say(words, its.map_or(-1, |its| its.1.into()));
         if path.is_empty() {
             continue;
         }
-        let itself = Stat::of(AT_FDCWD, path, 0).map_or(0, |stat| stat.inode);
+        let itself = known(path).inode;
         say(
             b"    its number is the file's ",
             its.map_or(-1, |its| (its.2 == itself).into()),
         );
     }
+    folder
+}
+fn lists() {
+    title(b"which kind each thing is, in its folder and by itself");
+    let links = kinds(
+        c"/links",
+        &[
+            (b"  file ", b"file", c"/links/file"),
+            (b"  folder ", b"folder", c"/links/folder"),
+            (b"  nothing ", b"nothing", c"/links/nothing"),
+            (b"  chain ", b"chain", c"/links/chain"),
+        ],
+    );
+    must(call(CLOSE, [links]));
+    let folder = kinds(
+        c"/same",
+        &[
+            (b"  . ", b".", c"/same"),
+            (b"  .. ", b"..", c""),
+            (b"  one ", b"one", c"/same/one"),
+            (b"  two ", b"two", c"/same/two"),
+            (b"  deeper ", b"deeper", c"/same/deeper"),
+        ],
+    );
     title(b"at the end of a folder");
     say(
         b"  once more ",
@@ -490,14 +543,16 @@ fn others() {
     let place = memory().as_mut_ptr() as u64;
     let link = |path: &CStr, room| call(READLINKAT, [AT_FDCWD, path.as_ptr() as u64, place, room]);
     title(b"readlinkat");
-    say(b"  where it leads, in bytes ", link(c"/links/file", 4096));
-    say(b"  with room for just that ", link(c"/links/file", 11));
-    memory().fill(OLD);
-    say(
-        b"  a byte less, and nobody hears ",
-        link(c"/links/file", 10),
-    );
-    say(b"  bytes that it has written ", changed(memory()));
+    for (words, room) in [
+        (&b"  where it leads, in bytes "[..], 4096),
+        (b"  with room for just that ", 11),
+        (b"  a byte less, and nobody hears ", 10),
+    ] {
+        memory().fill(OLD);
+        say(words, link(c"/links/file", room));
+        // Not even a zero behind it.
+        say(b"    bytes that it has written ", changed(memory()));
+    }
     say(b"  no room ", link(c"/links/file", 0));
     say(
         b"  no room, and no such file ",
@@ -586,7 +641,6 @@ fn others() {
     }
     for (words, which, from, len, advice) in [
         (&b"  a length below 0 "[..], file, 0, u64::MAX, 0),
-        (b"  a place below 0 ", file, u64::MAX, 0, 0),
         (b"  behind the end ", file, 1 << 40, 1 << 40, 0),
         (b"  an unknown advice for a pipe ", pipe.out(), 0, 0, 77),
         (

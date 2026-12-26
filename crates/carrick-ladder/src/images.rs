@@ -12,7 +12,13 @@ use crate::{
 };
 use carrick_oci::{Image, Limits, Platform, Reference, Step, Store};
 use serde::Deserialize;
-use std::{env, fs, io, ops::ControlFlow, path::PathBuf, process};
+use std::{
+    env, fs, io,
+    ops::ControlFlow,
+    path::PathBuf,
+    process,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Official {
@@ -67,7 +73,9 @@ impl Official {
         if !archive.exists() {
             fs::create_dir_all(&folder)?;
             // Somebody else may be making it too. Each writes one of its own, and it only gets its name when it's whole.
-            let ours = folder.join(format!("{name}.{}", process::id()));
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let number = NEXT.fetch_add(1, Relaxed);
+            let ours = folder.join(format!("{name}.{}-{number}", process::id()));
             Linux::of_official(arch, self)?.export(&ours)?;
             fs::rename(ours, &archive)?
         }

@@ -6,11 +6,11 @@
 //! the same image. It asks statx(2), getdents64(2), readlink(2) and read(2).
 //!
 //! **What depends on how somebody stores files is left out:** a folder's size, how many links it has and when it was written, and how
-//! many blocks a file takes. So is what isn't the image's: `/dev`, `/proc` and `/sys`, and what Docker and our listener
-//! put beside it.
+//! many blocks a file takes. So are the parts of a second, and extended attributes. So is what isn't the image's: `/dev`, `/proc` and
+//! `/sys`, and what Docker and our listener put beside it.
 //!
 //! `lists FOLDER` begins there and not at the root. `lists ours` goes to what our own image has for every CPU, so not to its programs, and
-//! not to the folder with the same empty file some thousand times.
+//! not to the folder with the same empty file some thousand times. It also says whether a folder is there that a layer has taken away.
 
 mod shared;
 mod shared_files;
@@ -336,7 +336,11 @@ fn main(start: Start) {
     };
     match start.part {
         b"" => begin(b""),
-        b"ours" => OURS.iter().for_each(|name| begin(name)),
+        b"ours" => {
+            OURS.iter().for_each(|name| begin(name));
+            let gone = Stat::of(AT_FDCWD, c"/gone", AT_SYMLINK_NOFOLLOW);
+            say(b"/gone ", gone.map_or_else(|error| error, |_| 1));
+        }
         folder => begin(&folder[1..]),
     }
     say(b"so many things ", count);
