@@ -284,7 +284,8 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
 can map. It also takes along what the image says about how to start its program, and that is
 ["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
-tried so far, and most others still ask for something that is missing.
+tried so far, and most others still ask for something that is missing. On arm64 nobody has run a
+program of Debian's or Alpine's image on carrick yet.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
