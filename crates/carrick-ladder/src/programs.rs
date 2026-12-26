@@ -268,8 +268,18 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    pub files: Files,
     pub input: Input,
     pub form: Form,
+}
+/// What a program finds in its file system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Files {
+    /// It doesn't ask. On carrick it has no image, so it can't open anything. On Linux all our programs are there, and what Docker adds.
+    #[default]
+    NotAsked,
+    /// Those of [`early`]: itself, a few folders and files, a shell, and what Docker adds. The machine has a name too.
+    Image,
 }
 /// What a program finds on its descriptor 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +311,7 @@ impl Case {
             args: &[],
             env: &[],
             brings: &[],
+            files: Files::NotAsked,
             input: Input::Nothing,
             form: Form::First,
         }
@@ -528,7 +539,7 @@ pub const TIMED: &[Timed] = &[
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
 pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
-/// What carrick has to do on this CPU as real Linux does it, to close slice 2.
+/// What carrick has to do on this CPU as real Linux does it: the cases of slice 2, and since all of its calls are there, of slice 3.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let forgotten = |case: &Case| match case.program {
         "pidnsroot" => wrong!(ListForgetsOne),
@@ -585,9 +596,9 @@ impl Lacks {
         }
     }
 }
-/// Cases of slice 2 that ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
+/// Cases that must pass, and ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
 /// whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed. If it lacks
-/// something in one form or on one CPU only, it says so here. Slice 2 closes when nothing is left.
+/// something in one form or on one CPU only, it says so here. A slice closes when none of its own is left.
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
     let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
     let names = slice_2(arch).map(|case| case.name);
