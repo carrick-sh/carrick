@@ -669,7 +669,8 @@ fn each_timed_fork_has_its_memory() {
             };
             let first = format!("the first touch of {name}");
             for (what, timed, rounds) in [(name, few, 5), (&first, touch, 0)] {
-                let program = committed_path(programs::named(timed.program), arch);
+                let ours = timed.ours().expect("only ours have memory");
+                let program = committed_path(ours, arch);
                 let output = Command::new(program).args(timed.args()).output();
                 let output = output.expect("Linux runs it");
                 let said = String::from_utf8_lossy(&output.stdout);
@@ -679,6 +680,50 @@ fn each_timed_fork_has_its_memory() {
             ran += 1
         }
         assert_eq!(ran, 6, "the timed programs with memory in use");
+    }
+}
+
+/// A line that `against-docker` times runs as often as it is told, and one that fails ends the shell with it. Else a line that no side
+/// can run would be as fast on carrick as in Docker. The shell and its programs are this host's.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_timed_line_does_all_its_rounds() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            images::Official,
+            programs::{Rounds, Runs, TIMED, Timed},
+        };
+        use std::process::Command;
+
+        let runs = |timed: &Timed, runs| {
+            let few = Timed {
+                rounds: Some(Rounds(3)),
+                runs,
+                ..*timed
+            };
+            let words = few.words();
+            let (path, args) = words.split_first().expect("a program");
+            let output = Command::new(path).args(args).output();
+            let output = output.expect("Linux runs it");
+            let said = String::from_utf8(output.stdout).expect("text");
+            (output.status.code(), said)
+        };
+        let is_line = |timed: &&Timed| matches!(timed.runs, Runs::Line(..));
+        let lines: Vec<_> = TIMED.iter().filter(is_line).collect();
+        for timed in &lines {
+            let once = if timed.name.ends_with("-pipeline") {
+                "1000\n999\n998\n"
+            } else {
+                ""
+            };
+            let right = format!("{}3 rounds\n", once.repeat(3));
+            assert_eq!(runs(timed, timed.runs), (Some(0), right), "{}", timed.name);
+        }
+        assert_eq!(lines.len(), 3, "the timed lines");
+        let fails = Runs::Line(Official::Debian, "echo once; false");
+        let said = runs(lines[0], fails);
+        assert_eq!(said, (Some(1), "once\n".to_owned()), "a line that fails");
     }
 }
 

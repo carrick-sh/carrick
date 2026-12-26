@@ -14,6 +14,8 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// A line that ends badly is timed all the same. If it fails at once on both sides, carrick is as fast as Docker.
+    ABadRoundIsTimed => ["carrick-ladder a_timed_line_does_all_its_rounds" says "a line that fails"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];

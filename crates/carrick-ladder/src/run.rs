@@ -2,7 +2,10 @@
 use crate::{
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
     packed::tree,
-    programs::{Case, Files, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
+    programs::{
+        Case, Files, Form, ProgramKind, Runs, Spec, TargetArch, Timed, brought, committed_bytes,
+        named,
+    },
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
@@ -19,7 +22,7 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     fmt::Display,
-    iter,
+    io, iter,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -242,6 +245,27 @@ pub(crate) fn by_its_name(
         features,
     };
     start(image, &first, args, env)
+}
+
+/// What `against-docker` times. It finds the same in Docker, and is told the same there.
+pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
+    let words = timed.words();
+    if let Runs::Line(image, _) = timed.runs {
+        let container = Container::new(image.packed(host())?).command(words);
+        return container
+            .launch()
+            .map(with_output)
+            .map_err(io::Error::other);
+    }
+    let files = timed.files().into_iter();
+    let image = image_of(files.map(|spec| runs(spec.name, file(spec))).collect());
+    let words: Vec<_> = words.iter().map(|word| text(word)).collect();
+    Ok(with_output(by_its_name(
+        Features::default(),
+        image,
+        &words,
+        &[],
+    )))
 }
 
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name. Its image is kept for the next time.

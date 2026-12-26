@@ -10,8 +10,8 @@ use carrick_ladder::{
     gets_on::{GetsOn, Limits, Work},
     images::Official,
     native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
-    programs::{self, Case, HANDLERS_RUN, TargetArch},
-    run::{last_words, launch, launch_case, status, watched},
+    programs::{self, Case, HANDLERS_RUN, Rounds, Runs, TargetArch, Timed},
+    run::{last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
 use carrick_linux::{Container, Image};
@@ -257,6 +257,43 @@ fn lines_that_need_a_handler() {
                 stop(machine);
             }
         }
+    })
+}
+
+/// What `against-docker` times of a shell does its work here too, in fewer rounds: it says what the line says, once for each.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn each_timed_line_runs() {
+    alone(|| {
+        let mut all = Vec::new();
+        for timed in programs::TIMED {
+            let Runs::Line(image, line) = timed.runs else {
+                continue;
+            };
+            let few = Timed {
+                rounds: Some(Rounds(3)),
+                ..*timed
+            };
+            let (demonstration, says_once) = demonstration(image);
+            let once = match line {
+                "/bin/true" => String::new(),
+                _ => {
+                    assert_eq!(line, demonstration, "the slice's own line");
+                    says_once.out
+                }
+            };
+            let right = Said {
+                out: format!("{}3 rounds\n", once.repeat(3)),
+                ..says_once
+            };
+            let machine = machine(2);
+            let output = does(&machine, launch_timed(&few).expect("its image"));
+            says(&output, &right, few.name);
+            stop(machine);
+            all.push(few.name)
+        }
+        let lines = ["debian-true", "debian-pipeline", "alpine-pipeline"];
+        assert_eq!(all, lines)
     })
 }
 
