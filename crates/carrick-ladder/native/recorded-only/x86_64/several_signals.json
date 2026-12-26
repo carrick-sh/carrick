@@ -1,0 +1,41 @@
+{
+  "program": "several_signals",
+  "arch": "x86_64",
+  "program_sha256": "780bf18a9ac64792bd0b55756e25cd4652969dd6827ec264d8a40589da7527c7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2057,
+  "stdout_sha256": "f50545056b52545bfba069046ba3757c8157320eadacd24edc8b64ecc98c744c",
+  "stdout": "SIGUSR2 comes, and then SIGUSR1\n  neither has SA_RESTART\n    handlers, in this order 2\n      12\n      10\n    the call says -4\n  only SIGUSR1 has it\n    it waits still, and hears 33\n    handlers, in this order 2\n      12\n      10\n    the call says 33\n  only SIGUSR2 has it\n    handlers, in this order 2\n      12\n      10\n    the call says -4\n  both have it\n    it waits still, and hears 33\n    handlers, in this order 2\n      12\n      10\n    the call says 33\n  only SIGUSR1 has it, and each handler blocks all signals\n    it waits still, and hears 33\n    handlers, in this order 2\n      10\n      12\n    the call says 33\n  only SIGUSR2 has it, and each handler blocks all signals\n    handlers, in this order 2\n      10\n      12\n    the call says -4\n  SIGUSR1 is ignored, and SIGUSR2 has SA_RESTART\n    it waits still, and hears 33\n    handlers, in this order 1\n      12\n    the call says 33\n  SIGUSR1 is blocked, and SIGUSR2 has SA_RESTART\n    it waits still, and hears 33\n    handlers, in this order 1\n      12\n    the call says 33\nmore of them\n  SIGUSR1, three times\n    it waits still, and hears 33\n    handlers, in this order 1\n      10\n    the call says 33\n  the signals 41, 40, 40, 12 and 10\n    it waits still, and hears 33\n    handlers, in this order 5\n      41\n      40\n      40\n      12\n      10\n    the call says 33\n  the same, and each handler blocks all signals\n    it waits still, and hears 33\n    handlers, in this order 5\n      10\n      12\n      40\n      40\n      41\n    the call says 33\n  the signal 40 twice, with SA_NODEFER\n    it waits still, and hears 33\n    handlers, in this order 2\n      40\n      40\n    the call says 33\n  10 for the process, and 12 for its only thread\n    it waits still, and hears 33\n    handlers, in this order 2\n      10\n      12\n    the call says 33\nwhat the call waits for comes too\n  a number, and SIGUSR1\n    handlers, in this order 1\n      10\n    the call says -4\n  with SA_RESTART\n    handlers, in this order 1\n      10\n    the call says 11\n  only a number\n    handlers, in this order 0\n    the call says 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ac469473fd9363df21c2770419657b107eaaa6b28d41cd3f9a7f0c2167196a21",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      24,
+      56,
+      61,
+      62,
+      234,
+      247,
+      257,
+      293
+    ],
+    "unnoticed": [
+      3
+    ]
+  }
+}

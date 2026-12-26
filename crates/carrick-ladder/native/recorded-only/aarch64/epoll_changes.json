@@ -1,0 +1,42 @@
+{
+  "program": "epoll_changes",
+  "arch": "aarch64",
+  "program_sha256": "04a46c725620c9219ff4e8354a3e75942a8ceebf9aa025c7ab8ff7d6e96ed677",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1408,
+  "stdout_sha256": "f74404ad93016c524b74924987367b76804b489ff82a76232baf13a74039e9f6",
+  "stdout": "there is a number in the pipe, and nobody has asked for EPOLLIN\n  EPOLL_CTL_MOD to EPOLLIN 0\n  the thread hears of 1\n    events 1\nnobody asks for EPOLLIN any more\n  EPOLL_CTL_MOD to nothing 0\n  somebody writes. The thread waits still 1\n  EPOLL_CTL_MOD to EPOLLIN 0\n  the thread hears of 1\n    events 1\nit gets other data\n  EPOLL_CTL_MOD 0\n  the thread waits still 1\n  the thread hears of 2\n    events 1\nit's taken out\n  EPOLL_CTL_DEL 0\n  somebody writes. The thread waits still 1\n  EPOLL_CTL_ADD 0\n  the thread hears of 3\n    events 1\nEPOLLONESHOT\n  there is a number 1\n      for 1\n        events 1\n  a second one comes. The thread waits still 1\n  EPOLL_CTL_MOD 0\n  the thread hears of 2\n    events 1\n  somebody has read both. EPOLL_CTL_MOD 0\n  the thread waits still 1\n  the thread hears of 3\n    events 1\nEPOLLONESHOT and EPOLLET\n  there is a number 1\n      for 1\n        events 1\n  a second one comes. The thread waits still 1\n  EPOLL_CTL_MOD 0\n  the thread hears of 2\n    events 1\n  somebody has read both. EPOLL_CTL_MOD 0\n  the thread waits still 1\n  the thread hears of 3\n    events 1\ntwo threads wait, and somebody writes to two pipes. EPOLLONESHOT\n  one of them hears of 1\n  the other one of 2\na set in the set gets something that is there\n  the thread hears of 1\n    events 1\na timer in the set is set\n  its time comes in 1,000 seconds. The thread waits still 1\n  the thread hears of 3\n    events 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ec50f988cb4b45fb0ca4ad39dc440ffe138606aafab52fe3f8c901f503845d85",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      56,
+      57,
+      59,
+      63,
+      64,
+      85,
+      86,
+      98,
+      124,
+      172,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}
