@@ -13,6 +13,9 @@ use carrick_soft_x86::{
 use iced_x86::{Code, Encoder, Instruction, MemoryOperand, Register};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "support/memlock.rs"]
+mod memlock;
+
 /// Counts this thread's heap allocations, so a witness can bound what one
 /// guest instruction costs the host allocator (#3920).
 struct CountingAlloc;
@@ -1095,6 +1098,9 @@ impl NativeStub {
             )
         };
         assert_ne!(ptr, libc::MAP_FAILED);
+        let stub = Self { ptr, len };
+        // SAFETY: `ptr..ptr + len` is a fresh private mapping owned by `stub`.
+        unsafe { memlock::advise_private(ptr, len) };
         // SAFETY: the mapping is writable and at least `bytes.len()` long.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
@@ -1102,8 +1108,9 @@ impl NativeStub {
                 libc::mprotect(ptr, len, libc::PROT_READ | libc::PROT_EXEC),
                 0
             );
+            memlock::lock_pages(ptr.cast_const(), len);
         }
-        Self { ptr, len }
+        stub
     }
     fn run(&self, frame: &mut NativeFrame) {
         // SAFETY: the stub follows the SysV ABI, touches only the frame,
