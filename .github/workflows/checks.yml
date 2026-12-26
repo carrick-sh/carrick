@@ -176,12 +176,12 @@ jobs:
       - run: sudo sysctl -w kernel.core_pattern=core
       # A pull request tries what its change can reach, and a batch tries them all (#5011).
       - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}
-      # The product doesn't check whether a Shootdown was dropped. It flushes then. The test is ignored in any
-      # other build, so look that it ran.
+      # The product doesn't check whether a Shootdown was dropped: it flushes then. And it does check that a page
+      # table that goes is empty. Both tests are ignored in any other build, so look that they ran.
       - if: matrix.part == '2/3'
         run: >-
-          cargo test --locked --release -p carrick-ladder --test fake_memory a_dropped_shootdown_still_flushes
-          | tee /dev/stderr | grep 'test result: ok. 1 passed'
+          cargo test --locked --release -p carrick-ladder --test fake_memory product::
+          | tee /dev/stderr | grep 'test result: ok. 2 passed'
         env:
           RUSTFLAGS: --cfg carrick_planted
 
