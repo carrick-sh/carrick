@@ -580,6 +580,8 @@ pub(crate) struct Desk {
 #[derive(Default)]
 struct Now {
     line: VecDeque<Errand>,
+    /// The stream whose write is in hand, until its answer has gone out.
+    answering: Option<Arc<File>>,
     /// Who hears about the write that the thread is in. Nobody any more, if it was cut.
     writing: Option<ReplyTo>,
     /// The thread is in a write, whoever hears of it.
@@ -588,21 +590,74 @@ struct Now {
     cut: bool,
     over: bool,
 }
+impl Now {
+    /// Where a `Close` of `to` has to stand: behind the last write of `to` still here, or `None` if there is none.
+    fn close_place(&self, to: &Arc<File>) -> Option<usize> {
+        let in_line = self
+            .line
+            .iter()
+            .rposition(|errand| errand.from.is_some() && Arc::ptr_eq(&errand.to, to));
+        if let Some(last) = in_line {
+            return Some(last.saturating_add(1));
+        }
+        let in_hand = self
+            .answering
+            .as_ref()
+            .is_some_and(|one| Arc::ptr_eq(one, to));
+        in_hand.then_some(0)
+    }
+}
 struct Errand {
+    to: Arc<File>,
     /// Without them, the kernel uses this stream no more.
-    write: Option<(Arc<File>, GuestBuf)>,
+    from: Option<GuestBuf>,
     reply: ReplyTo,
 }
 
 impl Desk {
     pub fn send(&self, to: Arc<File>, from: GuestBuf, reply: ReplyTo) {
-        let write = Some((to, from));
-        self.put(Errand { write, reply });
+        self.put(Errand {
+            to,
+            from: Some(from),
+            reply,
+        });
     }
-    /// The answer comes after those to all that was sent before.
-    pub fn close(&self, reply: ReplyTo) {
-        let write = None;
-        self.put(Errand { write, reply });
+    /// Answered at once if nothing of `to` is in line, and otherwise after what `to` sent before.
+    pub fn close(&self, to: Arc<File>, reply: ReplyTo) {
+        let mut now = lock(&self.now);
+        if now.cut {
+            drop(now);
+            Errand {
+                to,
+                from: None,
+                reply,
+            }
+            .cut();
+            return;
+        }
+        let place = if wrong!(CloseStandsBehindOtherStreams) {
+            Some(now.line.len())
+        } else {
+            now.close_place(&to)
+        };
+        let place = place.filter(|_| !wrong!(CloseOvertakesOwnWrite));
+        match place {
+            Some(at) => {
+                now.line.insert(
+                    at,
+                    Errand {
+                        to,
+                        from: None,
+                        reply,
+                    },
+                );
+                self.changed.notify_all();
+            }
+            None => {
+                drop(now);
+                reply.send(went(Ok(0)));
+            }
+        }
     }
     fn put(&self, errand: Errand) {
         let mut now = lock(&self.now);
@@ -639,7 +694,10 @@ impl Desk {
         if wrong!(AnOrphanedLine) {
             return;
         }
-        lock(&self.now).busy = false;
+        let mut now = lock(&self.now);
+        now.busy = false;
+        now.answering = None;
+        drop(now);
         self.cut();
     }
     fn write(&self, to: &File, from: GuestBuf, bytes: &mut Vec<u8>) {
@@ -655,9 +713,13 @@ impl Desk {
         let mut now = lock(&self.now);
         now.busy = false;
         let reply = now.writing.take();
+        if reply.is_none() {
+            now.answering = None;
+        }
         drop(now);
         if let Some(reply) = reply {
             reply.send(went(done));
+            lock(&self.now).answering = None;
         }
     }
     /// What to write. None once the machine is over.
@@ -665,11 +727,12 @@ impl Desk {
         let mut now = lock(&self.now);
         loop {
             match now.line.pop_front() {
-                Some(Errand { write, reply }) => match write {
-                    Some(write) => {
+                Some(Errand { to, from, reply }) => match from {
+                    Some(from) => {
+                        now.answering = Some(to.clone());
                         now.writing = Some(reply);
                         now.busy = true;
-                        return Some(write);
+                        return Some((to, from));
                     }
                     None => reply.send(went(Ok(0))),
                 },
@@ -685,7 +748,7 @@ impl Desk {
 impl Errand {
     fn cut(self) {
         // To let go of a stream always works.
-        let done = self.write.map(|_| refused(HostError::Closed));
+        let done = self.from.map(|_| refused(HostError::Closed));
         let done = done.or_else(|| wrong!(CutRefusesAClose).then_some(refused(HostError::Closed)));
         self.reply.send(done.unwrap_or(went(Ok(0))));
     }
@@ -816,8 +879,10 @@ pub(crate) mod tests {
             let desk = &self.lender.desk;
             desk.send(to.clone(), from, self.kernel.reply_to(slot));
         }
-        fn close(&self, slot: u32) {
-            self.lender.desk.close(self.kernel.reply_to(slot));
+        fn close(&self, to: &Arc<File>, slot: u32) {
+            self.lender
+                .desk
+                .close(to.clone(), self.kernel.reply_to(slot));
         }
         /// The thread hangs in a write, because this has begun and can't end.
         fn hang(&self, to: &Arc<File>, reader: &mut PipeReader) {
@@ -833,7 +898,7 @@ pub(crate) mod tests {
         lending.hang(&file, &mut reader);
         lending.send(&file, 1, b"one ");
         lending.send(&other, 2, b"two");
-        lending.close(3);
+        lending.close(&other, 3);
         let mut all = vec![0; MUCH - 1 + 4];
         reader.read_exact(&mut all).unwrap();
         assert_eq!(all[MUCH - 1..], *b"one ");
@@ -847,6 +912,72 @@ pub(crate) mod tests {
         its.read_exact(&mut all[..3]).unwrap();
         assert_eq!(all[..3], *b"two");
     }
+    /// A failed start doesn't stand in line behind other streams.
+    #[test]
+    fn a_close_passes_another_streams_stuck_write() {
+        let lending = Lending::new();
+        let ((file, mut reader), (other, _), (third, _)) = (lent(), lent(), lent());
+        lending.hang(&file, &mut reader);
+        lending.close(&other, 1);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::ZERO),
+            Some((1, 0, None)),
+            "a close with nothing in line waits behind another stream"
+        );
+        lending.send(&file, 2, b"tail");
+        lending.close(&third, 3);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::ZERO),
+            Some((3, 0, None)),
+            "a close with nothing in line waits behind another stream"
+        );
+        let mut all = vec![0; MUCH - 1 + 4];
+        reader.read_exact(&mut all).unwrap();
+        assert_eq!(all[MUCH - 1..], *b"tail");
+        assert_eq!(lending.kernel.hears(), (0, MUCH as u64, None));
+        assert_eq!(lending.kernel.hears(), (2, 4, None));
+        assert!(lending.lender.end(), "it has nothing to do");
+    }
+    /// What a stream itself wrote still goes out before its `Close` is answered, in order.
+    #[test]
+    fn a_close_waits_for_its_own_stuck_write() {
+        let lending = Lending::new();
+        let ((file, mut reader), (other, mut other_reader), (third, mut third_reader)) =
+            (lent(), lent(), lent());
+        lending.hang(&file, &mut reader);
+        lending.send(&other, 1, &[b'y'; MUCH]);
+        lending.close(&file, 2);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::from_millis(200)),
+            None,
+            "a close passed its own stuck write"
+        );
+        let mut first = vec![0; MUCH - 1];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(lending.kernel.hears(), (0, MUCH as u64, None));
+        assert_eq!(
+            lending.kernel.hears(),
+            (2, 0, None),
+            "a close waited behind another stream once its own write ended"
+        );
+        // `other`'s write is now stuck in hand; queue `third`'s write and close behind it.
+        other_reader.read_exact(&mut [0]).unwrap();
+        lending.send(&third, 3, b"mine");
+        lending.close(&third, 4);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::from_millis(200)),
+            None,
+            "a close passed its own stuck write"
+        );
+        other_reader.read_exact(&mut first).unwrap();
+        assert_eq!(lending.kernel.hears(), (1, MUCH as u64, None));
+        assert_eq!(lending.kernel.hears(), (3, 4, None));
+        assert_eq!(lending.kernel.hears(), (4, 0, None));
+        let mut got = [0; 4];
+        third_reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"mine");
+        assert!(lending.lender.end(), "it has nothing to do");
+    }
     /// The kernel hears of all of it at once, though the write goes on.
     #[test]
     fn a_write_that_hangs_can_be_cut() {
@@ -854,7 +985,7 @@ pub(crate) mod tests {
         let (file, mut reader) = lent();
         lending.hang(&file, &mut reader);
         lending.send(&file, 1, b"behind it");
-        lending.close(2);
+        lending.close(&file, 2);
         lending.lender.desk.cut();
         assert_eq!(lending.kernel.hears(), (0, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
@@ -862,7 +993,7 @@ pub(crate) mod tests {
         assert_eq!(lending.kernel.hears(), (2, 0, None), "a close always works");
         // And so is everything that comes later.
         lending.send(&file, 3, b"too late");
-        lending.close(4);
+        lending.close(&file, 4);
         assert_eq!(lending.kernel.hears(), (3, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (4, 0, None));
 

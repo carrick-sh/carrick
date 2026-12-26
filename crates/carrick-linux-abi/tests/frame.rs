@@ -276,9 +276,10 @@ fn x86_frame_round_trip_and_modifications() {
         frame::x86_64::FpstateNeed::LegacyOnly => panic!("expected extended xsave"),
     };
     assert_eq!(tail_va.get(), fp_va.get() + 512);
-    let mode = frame::x86_64::validate_fpstate_tail(FrameView::new(
-        &fp_bytes[frame::x86_64::FXSAVE_LEN..],
-    ))
+    let mode = frame::x86_64::validate_fpstate_tail(
+        FrameView::new(&fp_bytes[frame::x86_64::FXSAVE_LEN..]),
+        fp_va,
+    )
     .unwrap();
     assert_eq!(mode, frame::x86_64::FpstateMode::Extended);
 
@@ -315,7 +316,7 @@ fn x86_frame_round_trip_and_modifications() {
     let mut bad_m2 = fp_bytes.to_vec();
     write_u32_at(&mut bad_m2, 832, 0xdead_beef);
     assert_eq!(
-        frame::x86_64::validate_fpstate_tail(FrameView::new(&bad_m2[512..])),
+        frame::x86_64::validate_fpstate_tail(FrameView::new(&bad_m2[512..]), fp_va),
         Ok(frame::x86_64::FpstateMode::LegacyOnly)
     );
 }
@@ -439,6 +440,109 @@ fn rt_sigreturn_filters_or_rejects_forbidden_flags() {
     }
 }
 
+/// Real Linux has said all of this: `loose_frames` in the ladder's programs.
+#[test]
+fn an_x86_frame_may_be_loose() {
+    use frame::x86_64::{
+        FXSAVE_LEN, FpstateMode, FpstateNeed, FpstatePlan, UC_FLAGS, UC_STRICT_RESTORE_SS,
+        inspect_fpstate_legacy, validate_fpstate_tail, validate_ucontext,
+    };
+    let regs = sample_x86_regs();
+    let xs = sample_xsave();
+    let chosen = choose_stack(regs.rsp.word(), SigStack::NONE, StackChoice::Current).unwrap();
+    let places = frame::x86_64::frame_below(chosen).unwrap();
+    let mut buf = vec![0u8; frame::x86_64::FRAME_LEN];
+    assert!(frame::x86_64::write_frame(
+        FrameBuf::new(&mut buf),
+        &frame::x86_64::FrameData {
+            places,
+            restorer: Word::from(0x40_1000),
+            regs: &regs,
+            stack: SigStack::NONE,
+            mask: SignalSet::EMPTY,
+            info: &SigInfo::EMPTY,
+            vectors: &xs,
+        },
+    ));
+    let base_uc = &buf[8..8 + frame::x86_64::UCONTEXT_LEN];
+    let base_fp = &buf[456..456 + frame::x86_64::FPSTATE_LEN];
+
+    // Its segments. Nobody looks at the last two bits of one, and at `ss` only if a flag wants that.
+    const LOOSE: u64 = UC_FLAGS & !UC_STRICT_RESTORE_SS;
+    for (flags, cs, ss, is_right) in [
+        (UC_FLAGS, 0x33u16, 0x2bu16, true),
+        (UC_FLAGS, 0x33, 0x28, true),
+        (UC_FLAGS, 0x33, 0, false),
+        (UC_FLAGS, 0x33, 0x18, false),
+        (UC_FLAGS, 0x33, 0x33, false),
+        (u64::MAX, 0x33, 0, false),
+        (LOOSE, 0x33, 0, true),
+        (LOOSE, 0x33, 0x18, true),
+        (LOOSE, 0x33, 0x33, true),
+        (0, 0x33, 0xffff, true),
+        (0, 0x30, 0, true),
+        (0, 0, 0x2b, false),
+        (0, 0x2b, 0x2b, false),
+    ] {
+        let mut uc = base_uc.to_vec();
+        write_u64_at(&mut uc, 0, flags);
+        Writer::new(&mut uc[184..186]).put(&cs).unwrap();
+        Writer::new(&mut uc[190..192]).put(&ss).unwrap();
+        let said = validate_ucontext(FrameView::new(&uc));
+        assert_eq!(
+            said.err(),
+            (!is_right).then_some(BadFrame::BadSegment),
+            "flags {flags:#x}, cs {cs:#x} and ss {ss:#x}"
+        );
+    }
+
+    // Where its vector registers lie. Whole ones need a multiple of 64, and all others one of 16.
+    let mut short = base_fp.to_vec();
+    write_u32_at(&mut short, 464, 0);
+    let mut without_end = base_fp.to_vec();
+    write_u32_at(&mut without_end, frame::x86_64::FPSTATE_LEN - 4, 0);
+    let refused = Err(BadFrame::BadFpstate);
+    for (what, fp, tells_mode) in [
+        ("whole registers", base_fp, FpstateMode::Extended),
+        ("short ones", &short, FpstateMode::LegacyOnly),
+        ("some without an end", &without_end, FpstateMode::LegacyOnly),
+    ] {
+        for behind in [0u64, 1, 8, 16, 32, 48] {
+            let mut uc = base_uc.to_vec();
+            write_u64_at(&mut uc, 224, places.extra.get() + behind);
+            let said = match validate_ucontext(FrameView::new(&uc)) {
+                Err(why) => Err(why),
+                Ok(FpstatePlan::Reset) => Ok(FpstateMode::Reset),
+                Ok(FpstatePlan::LegacyAt(at)) => {
+                    let (legacy, tail) = fp.split_at(FXSAVE_LEN);
+                    let bits = MxcsrBits::of(&xs);
+                    match inspect_fpstate_legacy(FrameView::new(legacy), at, bits) {
+                        Err(why) => Err(why),
+                        Ok(FpstateNeed::LegacyOnly) => Ok(FpstateMode::LegacyOnly),
+                        Ok(FpstateNeed::ExtendedAt(_)) => {
+                            validate_fpstate_tail(FrameView::new(tail), at)
+                        }
+                    }
+                }
+            };
+            let round = if tells_mode == FpstateMode::Extended {
+                64
+            } else {
+                16
+            };
+            let right = if behind % round == 0 {
+                Ok(tells_mode)
+            } else {
+                refused
+            };
+            assert_eq!(
+                said, right,
+                "{what}, {behind} bytes behind a multiple of 64"
+            );
+        }
+    }
+}
+
 #[test]
 fn forged_x86_and_arm64_frames_are_rejected() {
     // x86-64 forged segments, rip, fpstate.
@@ -529,7 +633,7 @@ fn forged_x86_and_arm64_frames_are_rejected() {
         let mut fp = base_fp.to_vec();
         write_u64_at(&mut fp, off, val);
         assert_eq!(
-            frame::x86_64::validate_fpstate_tail(FrameView::new(&fp[512..])),
+            frame::x86_64::validate_fpstate_tail(FrameView::new(&fp[512..]), places.extra),
             Err(BadFrame::BadFpstate)
         );
     }
@@ -652,9 +756,10 @@ fn random_byte_strings_never_panic_on_either_cpu() {
             dummy_va,
             MxcsrBits::of(&XSave::default()),
         ) && len_x86 >= frame::x86_64::FPSTATE_LEN
-            && let Ok(mode) = frame::x86_64::validate_fpstate_tail(FrameView::new(
-                &x86_buf[frame::x86_64::FXSAVE_LEN..len_x86],
-            ))
+            && let Ok(mode) = frame::x86_64::validate_fpstate_tail(
+                FrameView::new(&x86_buf[frame::x86_64::FXSAVE_LEN..len_x86]),
+                dummy_va,
+            )
         {
             let mut dst = XSave::default();
             frame::x86_64::apply_fpstate(mode, FrameView::new(&x86_buf[..len_x86]), &mut dst);
