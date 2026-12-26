@@ -4,7 +4,7 @@
 //! clock_nanosleep(2): a sleep that a clock ends. Real Linux says what the page leaves open: which mistake wins, and what it makes of
 //! other flags than TIMER_ABSTIME.
 //!
-//! - `clock_nanosleep` asks about sleeps that nobody disturbs.
+//! - `clock_nanosleep` asks about sleeps that nobody disturbs, by the clocks that always go on.
 //! - `clock_nanosleep threads` asks about the clocks of processes and threads, which only go on while somebody works.
 //! - `clock_nanosleep signals` asks what a handler makes of a sleep, and what the time that is left is.
 //!
@@ -97,10 +97,6 @@ fn each_clock() {
             sleep(clock, ABSOLUTE, &[0, 0], 0),
         );
     }
-    say(
-        b"  the clock of this process ",
-        sleep(PROCESS, ABSOLUTE, &[0, 0], 0),
-    );
     title(b"no time at all");
     for (words, clock) in EACH {
         say(words, sleep(clock, 0, &[0, 0], 0));
@@ -109,8 +105,7 @@ fn each_clock() {
 fn clocks() {
     title(b"other clocks, and no time");
     for (words, clock) in [
-        (&b"  CLOCK_PROCESS_CPUTIME_ID "[..], PROCESS),
-        (b"  CLOCK_THREAD_CPUTIME_ID ", THREAD),
+        (&b"  CLOCK_THREAD_CPUTIME_ID "[..], THREAD),
         (b"  CLOCK_MONOTONIC_RAW ", 4),
         (b"  CLOCK_REALTIME_COARSE ", 5),
         (b"  CLOCK_MONOTONIC_COARSE ", 6),
@@ -144,6 +139,18 @@ fn clocks() {
 }
 fn clocks_of_processes() {
     title(b"clocks of processes and threads, and no time");
+    say(
+        b"  CLOCK_PROCESS_CPUTIME_ID ",
+        sleep(PROCESS, ABSOLUTE, &[0, 0], 0),
+    );
+    say(
+        b"    a time that there isn't ",
+        sleep(PROCESS, ABSOLUTE, &[-1, 0], 0),
+    );
+    say(
+        b"    a time nowhere ",
+        call(CLOCK_NANOSLEEP, [PROCESS, ABSOLUTE, NOWHERE]),
+    );
     let (process, thread) = (must(call(GETPID, [])), must(call(GETTID, [])));
     let child = fork();
     if child == 0 {
@@ -212,6 +219,15 @@ fn mistakes() {
     say(
         b"  what is left goes nowhere, and nobody disturbs it ",
         sleep(MONOTONIC, 0, &time(MILLISECOND), NOWHERE),
+    );
+}
+
+/// restart_syscall(2). Linux itself makes a program call it, to go on with a sleep behind a stop. The page says that nobody else should.
+fn nothing_to_go_on_with() {
+    const RESTART_SYSCALL: u64 = number(219, 128);
+    say(
+        b"restart_syscall, and there is no sleep to go on with ",
+        call(RESTART_SYSCALL, []),
     );
 }
 
@@ -404,11 +420,14 @@ fn main(start: Start) {
         b"" => {
             each_clock();
             clocks();
-            clocks_of_processes();
             flags();
             mistakes();
+            nothing_to_go_on_with();
         }
-        b"threads" => threads(),
+        b"threads" => {
+            clocks_of_processes();
+            threads()
+        }
         b"signals" => signals(),
         _ => no_such_part(),
     }
