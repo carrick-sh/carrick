@@ -15,9 +15,9 @@ use crate::{
     job::{Job, Stdio},
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, Law, Level, Locked, ObjectL, Top};
+use carrick_sync::{Alerts, At, Drain, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
 use carrick_wire::{
-    End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError,
+    End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
 };
 use std::mem::take;
 
@@ -26,6 +26,9 @@ scenarios! {
     load_fails_output = load_fails::<false, false, ONE>, Some(2);
     open_refused_input = load_fails::<true, true, ONE>, Some(2);
     open_refused_output = load_fails::<false, true, ONE>, Some(2);
+    load_fails_two_streams = load_fails_two::<ONE>, Some(2);
+    kill_during_load_wait = kill_in_load::<ONE>, Some(2);
+    refused_open_frees_stream_before_report = refused_open_immediate_check::<ONE>, Some(3);
     admit_fails_input = follow_fails::<true, false, ONE>, None;
     admit_fails_output = follow_fails::<false, false, ONE>, None;
     launch_fails_after_admit_input = follow_fails::<true, true, ONE>, None;
@@ -35,6 +38,7 @@ scenarios! {
 const PROBE: PersonalityName = PersonalityName::of(b"probe");
 const ADMIT_FAILS: u8 = 0;
 const LOAD_FAILS: u8 = 1;
+const WAIT_IN_LOAD: u8 = 2;
 const DONE: Reply = Reply {
     count: 0,
     error: None,
@@ -44,14 +48,26 @@ const REFUSED: Reply = Reply {
     error: Some(HostError::Closed),
 };
 
+struct Never;
+impl State for Never {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a launch that waits";
+    fn ready(&self, (): &()) -> bool {
+        false
+    }
+    fn take(&mut self, (): &()) {}
+}
 struct Probe<S: Sys> {
     roles: Pool<ProbeRole<S>>,
+    never: Gate<Never, ObjectL, S>,
 }
 struct Held<S: Sys>(Stdio<S>);
 impl<S: Sys> Law for Held<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 struct ProbeRole<S: Sys> {
+    probe: &'static Probe<S>,
     stdio: Locked<Held<S>, ObjectL, S>,
 }
 impl<S: Sys> Pooled for ProbeRole<S> {
@@ -74,6 +90,7 @@ impl<S: Sys> Personality<S> for Probe<S> {
             at,
             &self.roles,
             ProbeRole {
+                probe: self,
                 stdio: Locked::new(Held(what.stdio.clone())),
             },
         )?;
@@ -101,7 +118,13 @@ impl<S: Sys> ProcessRole<S> for ProbeRole<S> {
     fn describe(&self, _: &mut StallReport) {}
 }
 impl<S: Sys> ThreadRole<S> for ProbeRole<S> {
-    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        if what.payload.first() == Some(&WAIT_IN_LOAD) {
+            let _ = self
+                .probe
+                .never
+                .wait(&mut cx.at, &cx.me, (), Until::default());
+        }
         Err(StartError::BadProgram)
     }
     fn syscall(&self, _: &mut Cx<'_, S>, _: u16) {
@@ -121,6 +144,7 @@ fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemor
         at,
         Probe {
             roles: Pool::new::<S>(),
+            never: Gate::new(Never),
         },
     )
 }
@@ -280,6 +304,260 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const ONE: bool>() {
         reach::<ONE>(4);
         drain_here::<Loom<ONE>>(&mut top().lend());
     }
+    join_all::<ONE>();
+    drop(job);
+    nothing_is_left::<ONE>()
+}
+
+/// Two streams (input and output) on a failing launch: `Report(NotStarted)` must wait until both
+/// `Close`s have been sent and answered, even while one `Close` is answered and the other isn't.
+fn load_fails_two<const ONE: bool>() {
+    start::<ONE>(add);
+    use_host();
+    let kernel = kernel::<ONE>();
+    let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
+    let stdin = Stream::open(&mut top(), kernel, Offer(1), Way::In).expect("stdin");
+    let stdout = Stream::open(&mut top(), kernel, Offer(2), Way::Out).expect("stdout");
+    let stdio = [Some(stdin), Some(stdout), None];
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let opened = take_requests();
+    assert_eq!(opened.len(), 2, "two Opens: {opened:?}");
+    let what = Launch {
+        personality: PROBE,
+        payload: payload::<ONE>(LOAD_FAILS),
+        stdio: stdio.clone(),
+        image: None,
+    };
+    let process = kernel.launch(&mut top(), what).expect("launch starts");
+
+    beside::<ONE>(|| {
+        run_the_first::<ONE>();
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<ONE>(3);
+        wait_for::<ONE>(4);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    Job::follow(&job, &mut top(), stdio, Ok(process));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    for (cpu, slot, req) in opened {
+        assert!(matches!(req, Request::Open { .. }), "got {req:?}");
+        reply(cpu, slot, DONE);
+    }
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    wait_for::<ONE>(1);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    let closes = take_requests();
+    assert_eq!(
+        closes.len(),
+        2,
+        "expected both Closes before Report (Report arrived too early): {closes:?}"
+    );
+    for (_, _, req) in &closes {
+        assert!(matches!(req, Request::Close { after: 1, .. }), "{req:?}");
+    }
+    // Answer only the first Close: Report must still wait for the second Close.
+    let (c0, s0, _) = closes[0];
+    let (c1, s1, _) = closes[1];
+    reply(c0, s0, DONE);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    assert_eq!(
+        take_requests(),
+        [],
+        "Report arrived while second Close was still unanswered"
+    );
+
+    reply(c1, s1, DONE);
+    reach::<ONE>(2);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    wait_for::<ONE>(3);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    let reported = take_requests();
+    assert_eq!(reported.len(), 1, "expected Report: {reported:?}");
+    let (rep_cpu, rep_slot, rep_req) = reported[0];
+    assert_eq!(
+        rep_req,
+        Request::Report {
+            job: JobId(1),
+            news: News::NotStarted(StartError::BadProgram),
+        }
+    );
+    assert_eq!(kernel.requests.streams.live(), 0);
+    assert_eq!(kernel.channels.live(), 0);
+    reply(rep_cpu, rep_slot, DONE);
+    reach::<ONE>(4);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    join_all::<ONE>();
+    drop(job);
+    nothing_is_left::<ONE>()
+}
+
+/// A launch waiting in `load` is killed from another CPU: its output stream must close and be
+/// answered before `Report(NotStarted(Killed))` goes out.
+fn kill_in_load<const ONE: bool>() {
+    start::<ONE>(add);
+    use_host();
+    let kernel = kernel::<ONE>();
+    let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
+    let stdio = open_one::<false, ONE>(kernel);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let opened = take_requests();
+    assert_eq!(opened.len(), 1, "one Open: {opened:?}");
+    let (open_cpu, open_slot, _) = opened[0];
+    let what = Launch {
+        personality: PROBE,
+        payload: payload::<ONE>(WAIT_IN_LOAD),
+        stdio: stdio.clone(),
+        image: None,
+    };
+    let process = kernel.launch(&mut top(), what).expect("launch starts");
+
+    beside::<ONE>(|| {
+        run_the_first::<ONE>();
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<ONE>(3);
+        wait_for::<ONE>(4);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    Job::follow(&job, &mut top(), stdio, Ok(process));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    reply(open_cpu, open_slot, DONE);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    Job::kill(&mut top(), kernel, JobId(1));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    wait_for::<ONE>(1);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    let closes = take_requests();
+    assert_eq!(
+        closes.len(),
+        1,
+        "expected only Close before it is answered (Report arrived too early): {closes:?}"
+    );
+    let (close_cpu, close_slot, close_req) = closes[0];
+    assert!(
+        matches!(close_req, Request::Close { after: 1, .. }),
+        "expected Close, got {close_req:?}"
+    );
+    reply(close_cpu, close_slot, DONE);
+    reach::<ONE>(2);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    wait_for::<ONE>(3);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    let reported = take_requests();
+    assert_eq!(reported.len(), 1, "expected Report: {reported:?}");
+    let (rep_cpu, rep_slot, rep_req) = reported[0];
+    assert_eq!(
+        rep_req,
+        Request::Report {
+            job: JobId(1),
+            news: News::NotStarted(StartError::Killed),
+        }
+    );
+    assert_eq!(kernel.requests.streams.live(), 0);
+    assert_eq!(kernel.channels.live(), 0);
+    reply(rep_cpu, rep_slot, DONE);
+    reach::<ONE>(4);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    join_all::<ONE>();
+    drop(job);
+    nothing_is_left::<ONE>()
+}
+
+/// On two CPUs, CPU 0 handles a refused `Open` while CPU 1 runs `Job::follow` for a failed launch
+/// and inspects requests directly without waiting for CPU 0 to finish draining. As soon as
+/// `Report(NotStarted)` is visible, stream 0's number must already be free so a relaunch at the
+/// stream limit succeeds.
+fn refused_open_immediate_check<const ONE: bool>() {
+    start::<ONE>(add);
+    use_host();
+    let kernel = kernel::<ONE>();
+    let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
+    let stdio = open_one::<false, ONE>(kernel);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let opened = take_requests();
+    assert_eq!(opened.len(), 1, "one Open: {opened:?}");
+    let (open_cpu, open_slot, _) = opened[0];
+    let what = Launch {
+        personality: PROBE,
+        payload: payload::<ONE>(ADMIT_FAILS),
+        stdio: stdio.clone(),
+        image: None,
+    };
+    let started = kernel.launch(&mut top(), what);
+    assert_eq!(started.as_ref().err(), Some(&StartError::BadProgram));
+    if ONE {
+        reply(open_cpu, open_slot, REFUSED);
+    }
+
+    let other_job = job.clone();
+    beside::<ONE>(move || {
+        Job::follow(&other_job, &mut top(), stdio, started);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        let seen = take_requests();
+        for (rep_cpu, rep_slot, req) in seen {
+            assert_eq!(
+                req,
+                Request::Report {
+                    job: JobId(1),
+                    news: News::NotStarted(StartError::BadProgram),
+                }
+            );
+            let (id, _slots) = kernel
+                .requests
+                .take_stream(&mut top())
+                .expect("stream id available");
+            assert_eq!(
+                id,
+                StreamId(0),
+                "stream 0 still in use when NotStarted arrived on the other CPU"
+            );
+            kernel.requests.give_stream(&mut top(), id);
+            reply(rep_cpu, rep_slot, DONE);
+        }
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    if ONE {
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    }
+    wait_for::<ONE>(1);
+    if !ONE {
+        reply(open_cpu, open_slot, REFUSED);
+    }
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    for (rep_cpu, rep_slot, req) in take_requests() {
+        assert_eq!(
+            req,
+            Request::Report {
+                job: JobId(1),
+                news: News::NotStarted(StartError::BadProgram),
+            }
+        );
+        let (id, _slots) = kernel
+            .requests
+            .take_stream(&mut top())
+            .expect("stream id available");
+        assert_eq!(
+            id,
+            StreamId(0),
+            "stream 0 still in use when NotStarted arrived"
+        );
+        kernel.requests.give_stream(&mut top(), id);
+        reply(rep_cpu, rep_slot, DONE);
+    }
+    reach::<ONE>(2);
+    drain_here::<Loom<ONE>>(&mut top().lend());
     join_all::<ONE>();
     drop(job);
     nothing_is_left::<ONE>()

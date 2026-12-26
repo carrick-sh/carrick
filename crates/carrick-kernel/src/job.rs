@@ -165,8 +165,10 @@ impl<S: Sys> Job<S> {
     }
     fn empty_the_next(this: &Ref<Self>, at: &mut At<'_, Drain>) {
         let (done, next, news) = this.now.with(at, |now, _| {
-            // Release the finished stream's channel before reporting so `Channel::last` frees its StreamId, slots,
-            // and buffer frames ahead of `Observer<Reports>::granted`.
+            // Drop the finished stream's channel before reporting. On a failed launch, `FlowWant::Freed`
+            // has already waited for `Channel::release` to return the stream's number, slots and ring
+            // buffer, so an immediate relaunch at the stream or memory limit succeeds even if another
+            // CPU still holds a reference to the empty `Channel` struct for a moment.
             let done = if wrong!(JobKeepsStreamsUntilReported) {
                 None
             } else {

@@ -60,6 +60,7 @@ impl<S: Sys> Stream<S> {
                 host: HostEnd::Asked,
                 hung_up: false,
                 over: false,
+                release: Release::Held,
                 asked: 0,
                 control: Some(control),
                 send: Some(send),
@@ -482,9 +483,13 @@ pub(crate) struct Channel<S: Sys> {
 }
 impl<S: Sys> Pooled for Channel<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        let back = self.gate.with(at, |flow, _| flow.has_its_slots());
+        let (back, released) = self.gate.with(at, |flow, _| {
+            (flow.has_its_slots(), flow.release != Release::Held)
+        });
         check(back, "SLOT: a stream went while a request was out for it");
-        self.requests.give_stream(at, self.id);
+        if !released {
+            self.requests.give_stream(at, self.id);
+        }
     }
 }
 impl<S: Sys> Channel<S> {
@@ -518,7 +523,26 @@ impl<S: Sys> Channel<S> {
             Half::Send => flow.sent(slot, reply),
             Half::Control => flow.opened_or_closed(slot, reply),
             Half::Receive => flow.received(slot, reply),
-        })
+        });
+        this.release(at);
+    }
+    /// Gives back the stream's buffer and stream number once the host is done with it and every slot is back.
+    fn release(&self, at: &mut At<'_, Drain>) {
+        let buffers = self.gate.with(at, |flow, _| {
+            if !flow.over || !flow.has_its_slots() || flow.release != Release::Held {
+                return None;
+            }
+            flow.release = Release::Giving;
+            let out = flow.out.as_mut().and_then(|out| out.buffer.take());
+            let incoming = flow.incoming.as_mut().and_then(|inc| inc.buffer.take());
+            Some((out, incoming))
+        });
+        let Some((out, incoming)) = buffers else {
+            return;
+        };
+        drop((out, incoming));
+        self.requests.give_stream(at, self.id);
+        self.gate.with(at, |flow, _| flow.release = Release::Freed);
     }
     /// For the idle check.
     pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -542,8 +566,8 @@ const FRAMES: u8 = 4;
 /// writable for poll(2).
 pub const WHOLE: usize = PAGE;
 pub(crate) struct Outgoing<S: Sys> {
-    /// A ring, as long as the run of frames that it got.
-    buffer: Buffer<S>,
+    /// A ring, as long as the run of frames that it got. `None` once released.
+    buffer: Option<Buffer<S>>,
     /// How many bytes were ever written.
     ///
     /// Bare until #4616: a position in the stream, in bytes.
@@ -554,6 +578,13 @@ pub(crate) struct Outgoing<S: Sys> {
     taken: u64,
     turn: Turn,
 }
+/// Whether a channel's stream number and ring buffer have been given back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Held,
+    Giving,
+    Freed,
+}
 /// What a stream is at the moment. All of it lies behind one gate, because the host's end and the programs' concern both
 /// directions: nothing may go out before the host has opened the stream, nor once its `Close` has.
 pub(crate) struct Flow<S: Sys> {
@@ -562,6 +593,8 @@ pub(crate) struct Flow<S: Sys> {
     hung_up: bool,
     /// And every byte has gone. The channel has heard of it, and has nothing more to ask.
     over: bool,
+    /// Whether the stream's number and buffer have been freed for reuse.
+    release: Release,
     /// How many requests about this stream have gone out, for its `Close`. It goes up in the same hold that gives a slot out,
     /// and may wrap.
     ///
@@ -579,8 +612,8 @@ pub(crate) struct Flow<S: Sys> {
 }
 /// The bytes that have come from the host.
 struct Incoming<S: Sys> {
-    /// A ring, as long as the run of frames that it got.
-    buffer: Buffer<S>,
+    /// A ring, as long as the run of frames that it got. `None` once released.
+    buffer: Option<Buffer<S>>,
     inbox: Inbox,
     turn: Turn,
 }
@@ -607,7 +640,7 @@ enum HostEnd {
 impl<S: Sys> Outgoing<S> {
     fn new(buffer: Buffer<S>) -> Self {
         Outgoing {
-            buffer,
+            buffer: Some(buffer),
             written: 0,
             taken: 0,
             turn: Turn::Free,
@@ -618,7 +651,8 @@ impl<S: Sys> Outgoing<S> {
         self.written - self.taken
     }
     fn ring(&self) -> Span {
-        let mut len = self.buffer.bytes();
+        let buffer = must(self.buffer.as_ref(), "a live stream has its buffer");
+        let mut len = buffer.bytes();
         if wrong!(ARingLongerThanItsBuffer) {
             len = PAGE << FRAMES
         }
@@ -626,7 +660,7 @@ impl<S: Sys> Outgoing<S> {
             len = PAGE << FRAMES
         }
         Span {
-            at: Gpa(self.buffer.start().0),
+            at: Gpa(buffer.start().0),
             len: low_half(len as u64),
         }
     }
@@ -641,15 +675,16 @@ impl<S: Sys> Incoming<S> {
     fn new(buffer: Buffer<S>) -> Self {
         let size = low_half(buffer.bytes() as u64);
         Incoming {
-            buffer,
+            buffer: Some(buffer),
             inbox: Inbox::new(size),
             turn: Turn::Free,
         }
     }
     fn ring(&self) -> Span {
+        let buffer = must(self.buffer.as_ref(), "a live stream has its buffer");
         Span {
-            at: Gpa(self.buffer.start().0),
-            len: low_half(self.buffer.bytes() as u64),
+            at: Gpa(buffer.start().0),
+            len: low_half(buffer.bytes() as u64),
         }
     }
     /// What a reader gets whose turn it is. With bytes it keeps the turn, and copies.
@@ -705,7 +740,14 @@ impl<S: Sys> Flow<S> {
     /// never started, the host must have answered `Open` and `Close` so no request, stream number or buffer is still in use.
     pub(crate) fn last_want(&self, news: News) -> FlowWant {
         let failed = matches!(news, News::NotStarted(_)) && !wrong!(FailedOutputReportsBeforeClose);
-        if failed || self.incoming.is_some() && !wrong!(TheEndLeavesARecvOut) {
+        if failed {
+            return if wrong!(FailedLaunchReportsBeforeStreamFreed) {
+                FlowWant::LetGo
+            } else {
+                FlowWant::Freed
+            };
+        }
+        if self.incoming.is_some() && !wrong!(TheEndLeavesARecvOut) {
             return FlowWant::LetGo;
         }
         let all = if wrong!(WaitsForTheLastEnd) {
@@ -838,6 +880,8 @@ pub(crate) enum FlowWant {
     /// A job: the host has said whether it opens the stream, and has let go of it, too. If some program still has it, there is
     /// nothing more to wait for.
     LetGo,
+    /// A failed launch's job: the host has let go of the stream, and its stream number and ring buffer are already free.
+    Freed,
 }
 pub(crate) enum FlowGot {
     ToAsk(ToAsk),
@@ -937,6 +981,12 @@ impl<S: Sys> State for Flow<S> {
                 // It answers all that it had for the stream before it answers the `Close`.
                 self.is_answered() && (!self.hung_up || self.over && self.control.is_some())
             }
+            FlowWant::Freed => {
+                if !self.is_answered() && wrong!(FailsBeforeTheInputIsOpen) {
+                    return true;
+                }
+                self.is_answered() && (!self.hung_up || self.release == Release::Freed)
+            }
         }
     }
     fn take(&mut self, want: &FlowWant) -> FlowGot {
@@ -944,7 +994,7 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::ToAsk => FlowGot::ToAsk(self.ask()),
             FlowWant::Out(want) => FlowGot::Out(self.take_out(want)),
             FlowWant::In(want) => FlowGot::In(self.take_in(want)),
-            FlowWant::LetGo => FlowGot::LetGo,
+            FlowWant::LetGo | FlowWant::Freed => FlowGot::LetGo,
         }
     }
 }
@@ -1085,9 +1135,12 @@ impl<S: Sys> Observer<Flow<S>> for Channel<S> {
                 (Half::Receive, slot, receive)
             }
             ToAsk::Close { slot, after } => {
-                if let Some(slot) = slot {
-                    let close = Request::Close { stream, after };
-                    Channel::start(this, at, Half::Control, slot, close)
+                match slot {
+                    Some(slot) => {
+                        let close = Request::Close { stream, after };
+                        Channel::start(this, at, Half::Control, slot, close)
+                    }
+                    None => this.release(at),
                 }
                 return;
             }

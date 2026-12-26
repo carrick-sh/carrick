@@ -174,6 +174,11 @@ carrick_wire::mistakes! {
             says "arrived before Close was answered",
         "carrick-ladder a_failed_launch_closes_its_streams_before_reporting_on_two_cpus"
             says "arrived before Close was answered"];
+    /// A failed launch reports `NotStarted` once `Close` (or a refused `Open`) is answered, before the
+    /// channel has given back its stream number and ring buffer.
+    FailedLaunchReportsBeforeStreamFreed => [
+        "carrick-kernel model::launches::one::refused_open_frees_stream_before_report"
+            says "stream 0 still in use when NotStarted arrived"];
     /// Nobody closes an input before the host has brought bytes, which may be never.
     ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
     /// Once a CPU has heard that a stream is closed, the kernel expects nothing more about it. But another CPU may still have the answer
