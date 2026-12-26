@@ -610,7 +610,7 @@ impl<S: Sys> OfProcess<S> {
     /// The thread is about to sleep, and holds back only `these` until it wakes: rt_sigsuspend(2), ppoll(2). If one waits already that it
     /// no longer holds back, it takes that before it sleeps. All of that is one hold, so no signal falls in between.
     pub(crate) fn suspends(&self, at: &mut At<'_, Top>, these: SignalSet, thread: &Thread<S>) {
-        let _ = self.try_suspends(at, these, thread);
+        let (Ok(()) | Err(Unwritten)) = self.try_suspends(at, these, thread);
     }
     /// As [`Self::suspends`], refusing a second concurrent mask until each thread has its own (4.8).
     pub(crate) fn try_suspends(
