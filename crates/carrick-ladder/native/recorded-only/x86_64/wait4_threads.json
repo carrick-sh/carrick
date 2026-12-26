@@ -1,0 +1,41 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "084c51433d5b437148291a6798de9ca2ae33f7139804746dfbe683edd440f102",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1357,
+  "stdout_sha256": "d7151829a4b4babba7022c3d8ee4fefd67076616a94e45c4f77a391cd5b02b6d",
+  "stdout": "another thread's child has ended\n  this thread, with __WNOTHREAD -10\n    for any child -10\n    and with WNOHANG -10\n    waitid -10\n  its own thread, with __WNOTHREAD 1\n  then there is none -10\n  this thread, without it 512\na child whose own thread has gone\n  the only thread left, with __WNOTHREAD 1\n    its end 768\na thread isn't a child\n  wait4 -10\n  with __WCLONE -10\n  with __WALL -10\ntwo threads wait for one child\n  by its number\n    have got one 1\n    heard that there is none 1\n    the ends together 256\n  for any\n    have got one 1\n    heard that there is none 1\n    the ends together 512\nthree threads wait for any, and two children end\n    have got one 2\n    heard that there is none 1\n    the ends together 768\ntwo threads look with WNOWAIT, and leave it there\n    have heard of it 2\n    its end 1024\na thread waits for any child. Another thread\n  makes one more, which ends first\n    have got one 1\n    heard that there is none 0\n    the ends together 512\n  ignores SIGCHLD, and then its last child ends\n    have got one 0\n    heard that there is none 1\n    the ends together 0\n  waits for that child by its number\n    one has got it 1\n    the other heard -10\n    the ends together 1024\na thread waits for a group. Another thread\n  moves a child there, and that ends\n    have got one 1\n    heard that there is none 0\n    the ends together 1792\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "828cc689847e1c2612eee6e9c05f614444165cf5bf6d0ab61803439adbe27652",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      24,
+      39,
+      56,
+      61,
+      109,
+      202,
+      228,
+      234,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}
