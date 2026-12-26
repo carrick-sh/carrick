@@ -1,4 +1,5 @@
-//! Hears of each call that a program in a container makes, and lets it through, or refuses it one: seccomp_unotify(2).
+//! Hears of each call that a program in a container makes, and lets it through: seccomp_unotify(2). Or it does something about one of
+//! them: [`Does`].
 //!
 //! **Nothing of ours is beside the program.** It is process 1, all others are its own, and its signals reach nobody else. So
 //! `refuses calls` makes the filter and sends its descriptor out here, through a Unix socket that only this container has.
@@ -10,8 +11,8 @@
 use crate::folder::Folder;
 use carrick_wire::wrong;
 use std::{
-    collections::BTreeSet,
-    io,
+    collections::BTreeMap,
+    fs, io,
     mem::zeroed,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -44,30 +45,58 @@ pub struct Ear {
     /// So long it waits for somebody to come.
     comes: Duration,
 }
-/// The numbers of the calls that somebody made, of those that Linux may have.
+/// The calls that somebody made, of those that Linux may have.
 #[derive(Debug)]
 pub struct Heard {
-    pub calls: Vec<u32>,
+    /// Each one's number, and how often it came.
+    pub calls: BTreeMap<u32, u32>,
+    /// How many came from another process than process 1. Only [`Does::Kills`] counts them.
+    pub of_others: u32,
     /// It still made calls when the time was over.
     pub late: bool,
-    /// Somebody made the call that was to be refused, and heard ENOSYS.
-    pub refused: bool,
+    /// The call that was refused, or before which somebody was killed. None if that one never came.
+    pub hit: Option<u32>,
+}
+/// What the listener does beside listening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Does {
+    Nothing,
+    /// Linux doesn't have this call: whoever makes it hears ENOSYS.
+    Without(u32),
+    /// There is no memory for this call when it comes for this time, the first being 1: ENOMEM.
+    NoMemory {
+        call: u32,
+        time: u32,
+    },
+    /// Whoever isn't process 1 and makes this one of all their calls is killed before it, with all its threads. The first is 1. With 0
+    /// nobody is, and their calls are only counted.
+    Kills {
+        time: u32,
+    },
+}
+/// Whom the listener wants to be ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whom {
+    /// All of the container.
+    All,
+    /// The process with this number in the container.
+    One(u32),
 }
 
-/// `ear` listens for so long to what `run` starts, which gets the path of the socket. The time begins when the program does. Linux answers
-/// ENOSYS to the call `without`. `run` comes back once nobody of the container is there any more. The program finds `input` on its
-/// descriptor 0, or the null device. `end` has to end the container, as in [`Ear::listen`].
+/// `ear` listens for so long to what `run` starts, which gets the path of the socket. The time begins when the program does. `run` comes
+/// back once nobody of the container is there any more. The program finds `input` on its descriptor 0, or the null device. `end` has to
+/// end the container, as in [`Ear::listen`], or one process of it.
 pub fn while_it_runs<T>(
     ear: Ear,
     most: Duration,
-    without: Option<u32>,
+    does: Does,
     input: Option<OwnedFd>,
-    end: impl Fn() + Send,
+    end: impl Fn(Whom) -> io::Result<()> + Send,
     run: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<(T, Heard)> {
     let socket = ear.path();
     thread::scope(|scope| {
-        let hears = scope.spawn(|| ear.listen(most, without, input, end));
+        let hears = scope.spawn(|| ear.listen(most, does, input, end));
         let ran = run(&socket);
         // If `refuses` never called, nobody will any more. This tells the listener, who would wait for the whole time otherwise. If it did
         // call, the socket is gone.
@@ -102,9 +131,9 @@ impl Ear {
     pub fn listen(
         self,
         most: Duration,
-        without: Option<u32>,
+        does: Does,
         input: Option<OwnedFd>,
-        end: impl Fn(),
+        end: impl Fn(Whom) -> io::Result<()>,
     ) -> io::Result<Heard> {
         let begins = Instant::now();
         let comes = if wrong!(DockersTimeCountsToo) {
@@ -112,17 +141,23 @@ impl Ear {
         } else {
             self.comes
         };
-        let filter = self.filter(begins + comes).inspect_err(|_| end())?;
+        let ends_all = || match end(Whom::All) {
+            // If it has ended by itself, there is nothing to end.
+            Ok(()) | Err(_) => {}
+        };
+        let filter = (self.filter(begins + comes)).inspect_err(|_| ends_all())?;
         let begins = if wrong!(DockersTimeCountsToo) {
             begins
         } else {
             Instant::now()
         };
-        let heard = hear(&filter, begins + most, without, input);
+        let heard = hear(&filter, begins + most, does, input, |whom| {
+            end(Whom::One(whom))
+        });
         if !matches!(&heard, Ok(heard) if !heard.late) {
             // Without it the program would hear ENOSYS.
             let still = Some(filter).filter(|_| !wrong!(TheListenerLetsGoFirst));
-            end();
+            ends_all();
             drop(still)
         }
         heard
@@ -204,15 +239,18 @@ fn a_descriptor(from: &UnixStream) -> io::Result<OwnedFd> {
     }
 }
 
-/// Lets every call through but this one, and notes its number.
+/// Lets every call through but those that it has to do something about, and counts them.
 fn hear(
     filter: &OwnedFd,
     until: Instant,
-    without: Option<u32>,
+    does: Does,
     mut input: Option<OwnedFd>,
+    kill: impl Fn(u32) -> io::Result<()>,
 ) -> io::Result<Heard> {
-    let mut refused = false;
-    let mut calls = BTreeSet::new();
+    let mut hit = None;
+    let mut calls = BTreeMap::new();
+    let mut of_others = 0;
+    let mut who = Who::default();
     // The first one is the `execveat` with which `refuses` becomes the program.
     let mut started = false;
     let late = loop {
@@ -229,9 +267,35 @@ fn hear(
         }
         let call = heard.data.nr as u32;
         if started && call < CALLS {
-            calls.insert(call);
+            *calls.entry(call).or_insert(0) += 1
         }
-        let refuse = started && Some(call) == without && !wrong!(NobodyIsRefused);
+        let refuses = match does {
+            _ if !started => None,
+            Does::Without(without) if call == without && !wrong!(NobodyIsRefused) => {
+                Some(libc::ENOSYS)
+            }
+            Does::NoMemory { call: its, time }
+                if call == its && calls.get(&its) == Some(&time) && !wrong!(MemoryNeverRunsOut) =>
+            {
+                Some(libc::ENOMEM)
+            }
+            Does::Nothing | Does::Without(_) | Does::NoMemory { .. } | Does::Kills { .. } => None,
+        };
+        if let Does::Kills { time } = does
+            && let Some(other) = who.is_not_the_first(filter, &heard)?
+        {
+            of_others += 1;
+            if of_others == time && !wrong!(NobodyIsKilled) {
+                match kill(other) {
+                    // It hears no answer any more.
+                    Ok(()) => hit = Some(call),
+                    Err(why) if still_waits(filter, &heard)? => return Err(why),
+                    // Somebody else had ended it before we came.
+                    Err(_) => {}
+                }
+                continue;
+            }
+        }
         started = true;
         // Nobody else keeps it, so whoever writes into it hears when the program has gone.
         if let Some(input) = input.take().filter(|_| !wrong!(WhoIsHeardHasNoInput)) {
@@ -243,19 +307,53 @@ fn hear(
             error: 0,
             flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32,
         };
-        if refuse {
-            (answer.error, answer.flags) = (-libc::ENOSYS, 0)
+        if let Some(why) = refuses {
+            (answer.error, answer.flags) = (-why, 0)
         }
         // Whoever was killed meanwhile has heard nothing.
         let hears = tell(filter, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut answer)?;
-        refused |= refuse && hears;
+        if refuses.is_some() && hears {
+            hit = Some(call)
+        }
     };
-    let calls = calls.into_iter().collect();
     Ok(Heard {
         calls,
+        of_others,
         late,
-        refused,
+        hit,
     })
+}
+/// Whether whoever made this call is still there, and hears its answer.
+fn still_waits(filter: &OwnedFd, heard: &libc::seccomp_notif) -> io::Result<bool> {
+    let mut id = heard.id;
+    tell(filter, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id)
+}
+/// Tells process 1 of the container from all others.
+#[derive(Default)]
+struct Who {
+    /// At which place of the line `NStgid` the container's numbers are, counted from 0. The first call says that: it is process 1's.
+    at: Option<usize>,
+}
+impl Who {
+    /// The number that a caller has in its container, if it isn't process 1 and still waits for its answer. A process has one number
+    /// in each namespace that it is in, and the innermost comes last: proc_pid_status(5).
+    fn is_not_the_first(
+        &mut self,
+        filter: &OwnedFd,
+        heard: &libc::seccomp_notif,
+    ) -> io::Result<Option<u32>> {
+        // If it isn't there any more, the check below says so.
+        let status = fs::read_to_string(format!("/proc/{}/status", heard.pid)).unwrap_or_default();
+        if !still_waits(filter, heard)? {
+            return Ok(None);
+        }
+        let numbers = status.lines().find_map(|line| line.strip_prefix("NStgid:"));
+        let numbers: Vec<_> = numbers.map_or(Vec::new(), |its| its.split_whitespace().collect());
+        let at = *self.at.get_or_insert(numbers.len().saturating_sub(1));
+        let its = numbers.get(at).and_then(|its| its.parse().ok());
+        let its = its.ok_or_else(|| io::Error::other(format!("whose call is it? {status}")))?;
+        Ok(Some(its).filter(|&its| its != 1))
+    }
 }
 /// Whoever waits with this call finds it on its descriptor 0, and not what was there: seccomp_unotify(2).
 fn becomes_its_input(filter: &OwnedFd, id: u64, input: &OwnedFd) -> io::Result<()> {
@@ -321,7 +419,7 @@ mod tests {
         let to = ear.path();
         let sends = thread::spawn(move || send(to, &filter));
         let ended = AtomicU32::new(0);
-        let heard = ear.listen(Duration::from_millis(most), None, None, || {
+        let heard = ear.listen(Duration::from_millis(most), Does::Nothing, None, |_| {
             ended.fetch_add(1, Relaxed);
             let mut poll = libc::pollfd {
                 fd: other.as_ref().expect("it stays").as_raw_fd(),
@@ -332,6 +430,7 @@ mod tests {
             unsafe { libc::poll(&raw mut poll, 1, 0) };
             // Linux tells whoever writes to a pipe that nobody can read it any more.
             assert_eq!(poll.revents, 0, "the filter went before the program");
+            Ok(())
         });
         sends.join().expect("it was sent");
         (heard, ended.into_inner())
@@ -356,8 +455,11 @@ mod tests {
         // It's there before anybody listens.
         send(ear.path(), &filter);
         let ended = AtomicU32::new(0);
-        let end = || _ = ended.fetch_add(1, Relaxed);
-        let heard = ear.listen(Duration::ZERO, None, None, end);
+        let end = |_| {
+            ended.fetch_add(1, Relaxed);
+            Ok(())
+        };
+        let heard = ear.listen(Duration::ZERO, Does::Nothing, None, end);
         let heard = heard.expect("it had all the time it needed to come");
         assert!(heard.late);
         assert_eq!(ended.into_inner(), 1);
@@ -375,7 +477,7 @@ mod tests {
         let why = |run: fn() -> io::Result<()>| {
             let mut ear = Ear::new().expect("a socket");
             ear.comes = Duration::from_secs(20);
-            while_it_runs(ear, COMES, None, None, || {}, |_| run())
+            while_it_runs(ear, COMES, Does::Nothing, None, |_| Ok(()), |_| run())
                 .expect_err("nobody has called")
                 .to_string()
         };
@@ -395,12 +497,15 @@ mod tests {
         let mut ear = Ear::new().expect("a socket");
         ear.comes = Duration::from_millis(50);
         let ended = AtomicU32::new(0);
-        let end = || _ = ended.fetch_add(1, Relaxed);
-        ear.listen(Duration::from_secs(60), None, None, end)
+        let end = |_| {
+            ended.fetch_add(1, Relaxed);
+            Ok(())
+        };
+        ear.listen(Duration::from_secs(60), Does::Nothing, None, end)
             .expect_err("nobody has called");
         let ear = Ear::new().expect("a socket");
         drop(UnixStream::connect(ear.path()).expect("somebody is there"));
-        ear.listen(Duration::from_secs(60), None, None, end)
+        ear.listen(Duration::from_secs(60), Does::Nothing, None, end)
             .expect_err("nothing was sent");
         assert_eq!(ended.into_inner(), 2);
     }

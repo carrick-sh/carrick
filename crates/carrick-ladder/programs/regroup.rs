@@ -52,6 +52,10 @@ const EXIT_GROUP: u64 = number(231, 94);
 const WAITID: u64 = number(247, 95);
 const OPENAT: u64 = number(257, 56);
 const PIPE2: u64 = number(293, 59);
+const PRCTL: u64 = number(157, 167);
+
+const PR_SET_PTRACER: u64 = 0x5961_6d61;
+const ANY_PROCESS: u64 = u64::MAX;
 
 /// Whom `wait4` waits for: its own group, or anybody.
 const OWN_GROUP: u64 = 0;
@@ -163,13 +167,8 @@ fn sigchld(handler: u64) {
     must(call(RT_SIGACTION, [SIGCHLD, action.as_ptr() as u64, 0, 8]));
 }
 
-/// Until this process is in this state, or has gone. proc_pid_stat(5) has the letters.
-///
-/// Carrick has no `/proc` yet, and with one CPU it doesn't need any here: a process runs until it sleeps or ends, and then the next one
-/// does, in the order in which they were woken. So process 1 sleeps in its wait as soon as anybody else runs.
-///
-/// `false` if there is no `/proc`.
-fn until(process: u64, is: impl Fn(u8, &[u8]) -> bool) -> bool {
+/// What `/proc` says of this process in a file, or the error.
+fn look<'a>(process: u64, file: &[u8], into: &'a mut [u8]) -> Result<&'a [u8], i64> {
     let mut path = [0; 32];
     let mut len = 0;
     let mut put = |byte| {
@@ -184,39 +183,79 @@ fn until(process: u64, is: impl Fn(u8, &[u8]) -> bool) -> bool {
         }
         unit /= 10
     }
-    b"/stat".iter().for_each(|&byte| put(byte));
-    loop {
-        let file = call(OPENAT, [0, path.as_ptr() as u64]);
-        if file < 0 {
-            return false;
-        }
-        let mut stat = [0u8; 512];
-        call(READ, [file as u64, stat.as_mut_ptr() as u64, 512]);
-        must(call(CLOSE, [file as u64]));
-        // Behind the name, which is in brackets.
-        let name = stat.iter().rposition(|&byte| byte == b')');
-        let mut its = stat[name.map_or(0, |name| name + 2)..].split(|&byte| byte == b' ');
-        let state = its.next().and_then(|state| state.first());
-        // The state is field 3, and this one field 35.
-        let place = its.nth(31).unwrap_or(b"");
-        if name.is_none() || state.is_none_or(|&state| is(state, place)) {
-            return true;
-        }
+    file.iter().for_each(|&byte| put(byte));
+    let file = call(OPENAT, [0, path.as_ptr() as u64]);
+    if file < 0 {
+        return Err(file);
     }
+    let said = call(
+        READ,
+        [file as u64, into.as_mut_ptr() as u64, into.len() as u64],
+    );
+    must(call(CLOSE, [file as u64]));
+    if said < 0 {
+        return Err(said);
+    }
+    Ok(&into[..said as usize])
 }
 
-/// Until process 1 sleeps in the call that it makes next, and has seen what there is to see before.
+/// Its letter in proc_pid_stat(5): `S` for one that sleeps, `Z` for one that has ended. `None` if it has gone, or if there is no `/proc`.
 ///
-/// The state alone doesn't say that. A process can have it a moment before it stops, while it still looks at its children. But field
-/// 35 is 0 until it has really stopped.
+/// Carrick has no `/proc` yet, and with one CPU it doesn't need any here: a process runs until it sleeps or ends, and then the next one
+/// does, in the order in which they were woken. So process 1 sleeps in its wait as soon as anybody else runs.
+fn letter(process: u64) -> Option<u8> {
+    let mut stat = [0u8; 512];
+    let stat = match look(process, b"/stat", &mut stat) {
+        Ok(stat) => stat,
+        Err(ENOENT | ESRCH) => return None,
+        Err(_) => exit(1),
+    };
+    // Behind the name, which is in brackets.
+    let name = stat.iter().rposition(|&byte| byte == b')')?;
+    stat.get(name + 2).copied()
+}
+fn until_it_has_ended(process: u64) {
+    while letter(process).is_some_and(|letter| letter != b'Z') {}
+}
+/// Has it stopped in a wait? proc_pid_syscall(5) names the call, or says "running". Nobody can tell without `/proc`, so then it has.
+fn is_in_a_wait(process: u64) -> bool {
+    let mut said = [0u8; 256];
+    let said = match look(process, b"/syscall", &mut said) {
+        Ok(said) => said,
+        Err(ENOENT) => return true,
+        Err(_) => exit(1),
+    };
+    let digits = said.iter().take_while(|byte| byte.is_ascii_digit());
+    let number = digits.fold(0, |number, digit| number * 10 + u64::from(digit - b'0'));
+    matches!(number, WAIT4 | WAITID)
+}
+
+/// Until process 1 sleeps in the wait that it makes next, and has seen what there is to see before.
 ///
-/// And on a Linux where somebody listens to our calls, process 1 may have stopped because its call hasn't been let through yet.
-/// Whoever listens answers them in the order in which they came, and each look makes calls of its own. So by the second look that
-/// one has been let through. If process 1 has stopped again, it is in there.
+/// The letter alone doesn't say that, and neither does field 35 of the same file: a process has both already while it still looks at its
+/// children. If it loses its CPU just then, it can have them for long. So this program once told A to go before process 1 had seen it
+/// (#5129). But its call has a name only once it has stopped in there.
+///
+/// On a Linux where somebody listens to our calls it stops more than once, and has the same name each time. First its call hasn't been let
+/// through yet. Whoever listens answers them in the order in which they came, and each look makes calls of its own. So by the second look
+/// that one has been let through. On its way from there it can stop again for a moment, but never with an `S`. So from an `S` on it's in the
+/// wait itself, and has stopped there once its call has the name again.
 fn until_it_sleeps(process: u64) {
-    let sleeps = |state, place: &[u8]| state == b'S' && place != b"0";
-    if until(process, sleeps) {
-        until(process, sleeps);
+    while !is_in_a_wait(process) {}
+    while letter(process).is_some_and(|letter| letter != b'S') {}
+    while !is_in_a_wait(process) {}
+}
+/// Lets its children see that. Where Linux has Yama, only a parent may, or whoever it has named: prctl(2). It is EINVAL elsewhere.
+///
+/// Process 1 looks at itself first. If it can't, no child could either, and then everybody would wait for ever.
+fn its_children_may_look() {
+    match look(1, b"/syscall", &mut [0u8; 256]) {
+        Ok(_) => {}
+        Err(ENOENT) => return,
+        Err(_) => exit(1),
+    }
+    if !matches!(call(PRCTL, [PR_SET_PTRACER, ANY_PROCESS]), 0 | EINVAL) {
+        exit(1)
     }
 }
 
@@ -230,8 +269,10 @@ const COMES: u8 = b'c';
 const BEGINS: u8 = b's';
 
 const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
 const ESRCH: i64 = -3;
 const ECHILD: i64 = -10;
+const EINVAL: i64 = -22;
 /// What only the others do later, process 1 has done before there are any. If one of them ended for want of it, everybody else would
 /// wait for that one.
 fn try_what_the_others_need() {
@@ -338,7 +379,7 @@ impl Row {
     fn tells(&self, which: usize, step: u8) {
         self.orders[which].put(step);
         if step == ENDS {
-            until(self.numbers[which], |state, _| state == b'Z');
+            until_it_has_ended(self.numbers[which]);
         } else {
             self.answers.take();
         }
@@ -383,7 +424,7 @@ enum Wait {
 }
 /// What the child has ended with, or else what the call says.
 ///
-/// It makes no other call before that one: `until` can't tell which one process 1 sleeps in.
+/// It makes no other wait before that one: `until_it_sleeps` can't tell them apart.
 fn waits(wait: Wait, group: u64) -> i64 {
     let mut news = [0u32; 32];
     let at = news.as_mut_ptr() as u64;
@@ -445,6 +486,7 @@ fn has_to_be_process_1() {
 
 extern "C" fn main(stack: *const u64) -> ! {
     has_to_be_process_1();
+    its_children_may_look();
     try_what_the_others_need();
     // SAFETY: how many arguments there are is the first word on the stack: execve(2).
     let arguments = unsafe { *stack };

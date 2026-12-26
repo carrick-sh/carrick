@@ -14,7 +14,7 @@ use carrick_ladder::{
         DONE, Dice, EXITED, File, HERE, HOUR, KILLED, LEAVE, LinuxLaunch, PAGE, Part, ROOM,
         SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, code, kill, launch, launch_as,
         launch_linux, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
-        with_a_fifth, with_a_fourth, with_a_third,
+        with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -6492,6 +6492,180 @@ fn ppoll_with_nonzero_time_writes_it_back() {
             assert!(slow.news.contains(&(thief_job, EXITED)));
             slow.news.clear();
         }
+        stop(host)
+    })
+}
+
+/// `gettimeofday` and `waitid` with a record that begins in the last page of the user half and reaches past `UserVa::END` (#5040).
+///
+/// On x86-64 Linux:
+/// - `gettimeofday` (`TimeVal`, `Whole = u64`) writes the first 8 bytes when 8..=15 bytes fit, then answers EFAULT; nothing for 1..=7.
+/// - `clock_getres` (`TimeSpec`, `Whole = u8`) and `gettimeofday`'s zone (`TimeZone`, `Whole = u8`) write nothing when crossing `UserVa::END`.
+/// - `waitid` (`SigInfo`, 128 bytes; 6 `u32` fields within the first 28 bytes) writes the whole `u32`s that fit for 4..=27 then answers
+///   EFAULT (child reaped), and answers 0 with all 6 fields written (leaving bytes 12..16 and 28.. untouched) for 28..=127.
+#[test]
+fn records_at_the_end_write_what_fits() {
+    const LAST: u64 = UserVa::END - PAGE as u64;
+    const FILL: u8 = 0xaa;
+    const FILL_WORD: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+    const P_ALL: u32 = 0;
+    const WEXITED: u32 = 4;
+    const CHILD_CODE: u64 = 0x47;
+    const CLD_EXITED: u32 = 1;
+
+    let [seconds, _] = SINCE_1970;
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Call([EXIT_GROUP, CHILD_CODE, 0]));
+    let begins = all.here();
+
+    let fill_tail = |all: &mut Family, bytes: u64| {
+        for off in (0..bytes).step_by(8) {
+            all.0
+                .push(Step::Store(UserVa::END - bytes + off, FILL_WORD));
+        }
+    };
+    let check_tail = |all: &mut Family, expected: &[u8]| {
+        let base = UserVa::END - expected.len() as u64;
+        for (i, chunk) in expected.chunks_exact(8).enumerate() {
+            let word: u64 = Cursor::new(chunk).take().expect("eight bytes");
+            all.finds_at(base + (i * 8) as u64, word);
+        }
+    };
+
+    // 1. gettimeofday(tv, NULL): 1..=15 bytes before UserVa::END.
+    for there in 1..=15usize {
+        fill_tail(&mut all, 16);
+        all.asks(
+            with_far_args(GETTIMEOFDAY, UserVa::END - there as u64, 0),
+            Errno::EFAULT.into(),
+        );
+        let mut want = [FILL; 16];
+        if there >= 8 {
+            want[16 - there..16 - there + 8].copy_from_slice(bytes_of(&seconds));
+        }
+        check_tail(&mut all, &want);
+    }
+
+    // 2. Whole = u8 records (copy_to_user) write nothing when crossing UserVa::END.
+    for there in [1usize, 8, 15] {
+        fill_tail(&mut all, 16);
+        all.asks(
+            with_far_args(CLOCK_GETRES, MONOTONIC[0], UserVa::END - there as u64),
+            Errno::EFAULT.into(),
+        );
+        check_tail(&mut all, &[FILL; 16]);
+    }
+    for there in [1usize, 4, 7] {
+        fill_tail(&mut all, 8);
+        all.asks(
+            with_far_args(GETTIMEOFDAY, 0, UserVa::END - there as u64),
+            Errno::EFAULT.into(),
+        );
+        check_tail(&mut all, &[FILL; 8]);
+    }
+
+    // 3. waitid with 1..=27 bytes before UserVa::END: whole u32 fields that fit, then EFAULT, child gone.
+    let mut next_pid = 2u32;
+    let waitid_fields = |pid: u32| -> [(usize, u32); 6] {
+        [
+            (0, SIGCHLD as u32),
+            (4, 0),
+            (8, CLD_EXITED),
+            (16, pid),
+            (20, 0),
+            (24, CHILD_CODE as u32),
+        ]
+    };
+    for there in 1..=27usize {
+        let pid = next_pid;
+        next_pid += 1;
+        all.forks(child, pid);
+        fill_tail(&mut all, 32);
+        all.asks(
+            with_a_far_third(WAITID, P_ALL, 0, UserVa::END - there as u64, WEXITED),
+            Errno::EFAULT.into(),
+        );
+        all.waits_for_nobody();
+        let mut want = [FILL; 32];
+        let base = 32 - there;
+        for (off, val) in waitid_fields(pid) {
+            if off + 4 <= there {
+                want[base + off..base + off + 4].copy_from_slice(bytes_of(&val));
+            } else {
+                break;
+            }
+        }
+        check_tail(&mut all, &want);
+    }
+
+    // 4. waitid with 28..=127 bytes before UserVa::END: 0, child gone, 6 fields written, nothing behind byte 28.
+    for there in [28usize, 29, 31, 32, 64, 127] {
+        let pid = next_pid;
+        next_pid += 1;
+        all.forks(child, pid);
+        fill_tail(&mut all, 128);
+        all.asks(
+            with_a_far_third(WAITID, P_ALL, 0, UserVa::END - there as u64, WEXITED),
+            ().into(),
+        );
+        all.waits_for_nobody();
+        let mut want = [FILL; 128];
+        let base = 128 - there;
+        for (off, val) in waitid_fields(pid) {
+            want[base + off..base + off + 4].copy_from_slice(bytes_of(&val));
+        }
+        check_tail(&mut all, &want);
+    }
+
+    // 5. waitid with no children (ECHILD): zeros written at 4..27 then EFAULT; all 6 zeroed at 28 then ECHILD.
+    fill_tail(&mut all, 32);
+    all.asks(
+        with_a_far_third(WAITID, P_ALL, 0, UserVa::END - 4, WEXITED),
+        Errno::EFAULT.into(),
+    );
+    let mut want4 = [FILL; 32];
+    want4[28..32].copy_from_slice(bytes_of(&0u32));
+    check_tail(&mut all, &want4);
+
+    fill_tail(&mut all, 32);
+    all.asks(
+        with_a_far_third(WAITID, P_ALL, 0, UserVa::END - 28, WEXITED),
+        Errno::ECHILD.into(),
+    );
+    let mut want28 = [FILL; 32];
+    for off in [0usize, 4, 8, 16, 20, 24] {
+        want28[4 + off..4 + off + 4].copy_from_slice(bytes_of(&0u32));
+    }
+    check_tail(&mut all, &want28);
+
+    all.ends();
+
+    let code = code(&all.0);
+    let parts = [
+        Part {
+            at: AT,
+            may: SegmentFlags::EXECUTE,
+            bytes: &code[..],
+            len: code.len().next_multiple_of(PAGE),
+        },
+        Part {
+            at: LAST,
+            may: SegmentFlags::WRITE,
+            bytes: &[],
+            len: PAGE,
+        },
+    ];
+    let program = linux_program(Features::default(), &parts, AT + begins.0 * Step::LEN);
+    alone("records_at_the_end_write_what_fits", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "records at the end of the user half didn't match x86-64 Linux"
+        );
         stop(host)
     })
 }
