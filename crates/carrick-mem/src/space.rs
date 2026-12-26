@@ -16,8 +16,10 @@ use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wro
 use core::{iter, mem, ops::ControlFlow, ptr::null, sync::atomic};
 
 mod nearby;
+mod there;
 mod unused;
 use nearby::Nearby;
+pub use there::{AreThere, Behind};
 pub(crate) use unused::{Looked, Settled};
 
 pub struct Space<S: Sys> {

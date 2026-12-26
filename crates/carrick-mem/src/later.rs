@@ -21,12 +21,12 @@ use core::{
 };
 
 /// How many distinct wait kinds one [`Later`] gate can count (`0..KINDS`).
-const KINDS: usize = 9;
+const KINDS: usize = 10;
 
 /// Which kind of wait a gate is closed for, or counted under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitKind(
-    /// Bare: small tag (`0..9`) chosen by the caller (`carrick-files` op, or 0 for an object page).
+    /// Bare: small tag (`0..KINDS`) chosen by the caller (`carrick-files` op, or 0 for an object page).
     pub u8,
 );
 

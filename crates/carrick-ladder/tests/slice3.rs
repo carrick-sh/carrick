@@ -1,6 +1,6 @@
 //! The programs of slices that aren't done, on carrick, each in the image that its record was taken in: `src/early.rs`.
 //!
-//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so. Of slice 3,
+//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so, without a call that carrick doesn't know. Of slice 3,
 //! everything else runs here too, and has to differ, and only because carrick was asked for
 //! something that nobody has written yet. So whoever writes that moves the case, and a case that differs for another reason is a
 //! mistake of ours.
@@ -94,6 +94,7 @@ fn looks_at(
     let same = compare_run(linux, &linux.kernel, &here);
     let missing = counts.kernel[Count::UnknownCall as usize];
     match (same, RUN_ALREADY.contains(&case.name)) {
+        (Ok(()), true) if missing != 0 => Err(format!("{missing} calls that carrick doesn't know")),
         (Ok(()), true) if left(&counts) == [0; 3] => Ok(()),
         (Ok(()), true) => Err(format!("{:?} frames, pieces and stacks", left(&counts))),
         (Ok(()), false) => Err(String::from("it runs already")),

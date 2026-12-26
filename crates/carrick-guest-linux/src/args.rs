@@ -21,8 +21,8 @@ use carrick_arch::{Arch, PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     ByteCount, ChildNews, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitidBounds,
-    WaitsFor, Word,
+    Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
+    WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -247,6 +247,43 @@ impl Argument<2> for RoomForNames {
     type Read = RoomForNames;
     fn read([at, len]: [Arg; 2]) -> RoomForNames {
         at.room_for_names(len)
+    }
+}
+/// Where mincore(2) says of each page whether it's in memory: a byte for each, one behind the other. Linux looks first whether this begins in
+/// the user half, and whether a byte has a place only once it's written.
+pub struct RoomForPages {
+    /// Where the next byte goes.
+    next: u64,
+}
+impl RoomForPages {
+    /// EFAULT if it doesn't begin in the user half.
+    pub fn begins(self) -> Result<RoomForPages, Errno> {
+        Arg(self.next).range(0).map(|_| self)
+    }
+    /// What it says of the next `n` pages, which are the first of these.
+    ///
+    /// Bare: a count of pages.
+    pub(crate) fn put_next<S: Sys, const N: usize>(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        all: [InMemory; N],
+        n: usize,
+    ) -> Result<(), NotCopied> {
+        const { check(size_of::<InMemory>() == 1, "each is one byte") };
+        let here = Arg(self.next).range(n as u64);
+        let mut to = Transfer::new(&cx.space, here.map_err(|_| NotCopied::Fault)?);
+        let done = sent(all, |from| {
+            let from = must(from.part(0, n), "at most all of them");
+            to.put(&mut cx.at, &cx.me, &from)
+        });
+        self.next = self.next.saturating_add(n as u64);
+        done.map_err(|why| not_copied(cx, why))
+    }
+}
+impl Argument<1> for RoomForPages {
+    type Read = RoomForPages;
+    fn read([next]: [Arg; 1]) -> RoomForPages {
+        RoomForPages { next: next.0 }
     }
 }
 /// Where the list of `readv` and `writev` is: [`Arg::pieces`].

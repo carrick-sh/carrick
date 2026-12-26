@@ -69,6 +69,7 @@ errors! {
     ELOOP = 40,
     EOVERFLOW = 75,
     ELIBBAD = 80,
+    ENOTSOCK = 88,
     EOPNOTSUPP = 95,
     EAFNOSUPPORT = 97,
 }

@@ -242,6 +242,10 @@ carrick_wire::mistakes! {
     AWalkKeepsItsCpu => [
         "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Walked",
         "carrick-ladder a_long_change_gives_way" says "a long change gives way: Advises"];
+    /// Somebody asks whether a page of shared memory is there, and hears only of those that this space has touched itself.
+    OnlyItsOwnPagesAreThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// The same of a page of an image, which is always there.
+    AnImagesPagesArentThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
     /// Whoever looks for a mapping goes over all of them in one hold of the list.
     ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
         says "how often it gives way: Searched"];

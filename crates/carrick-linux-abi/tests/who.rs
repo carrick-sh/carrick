@@ -30,6 +30,26 @@ fn whom_a_number_means() {
     }
     assert_eq!(Group::made_by(pid(7)).maker().get(), 7);
 }
+/// The room for getgroups(2) is an `int`. Without any the program only asks how many there are.
+#[test]
+fn how_much_room_there_is_for_groups() {
+    let count = GroupCount::of(&[Gid::from_arg(0).expect("root's")]).expect("one");
+    for (raw, room) in [
+        (0i64, Some((true, false))),
+        (1, Some((false, true))),
+        (2, Some((false, true))),
+        (i32::MAX.into(), Some((false, true))),
+        // What is above says nothing.
+        (1 << 32, Some((true, false))),
+        (1 << 32 | 1, Some((false, true))),
+        (-1, None),
+        (i32::MIN.into(), None),
+    ] {
+        let read = RoomForGroups::from_arg(raw as u64);
+        let read = read.map(|room| (room.only_asks(), room.is_enough_for(count)));
+        assert_eq!(read, room, "room for {raw} groups");
+    }
+}
 #[test]
 fn what_a_fork_asks_of_clone() {
     const SIGCHLD: u64 = 17;

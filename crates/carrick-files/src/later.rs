@@ -22,6 +22,7 @@ pub enum Op {
     Read = 6,
     LookAt = 7,
     Target = 8,
+    WholeTree = 9,
 }
 impl Op {
     fn kind(self) -> WaitKind {

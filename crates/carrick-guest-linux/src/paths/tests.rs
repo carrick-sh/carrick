@@ -587,6 +587,16 @@ fn a_fatal_signal_ends_every_file_wait() {
                 call(SYS_EXECVE, [file, empty_list, empty_list]),
             ),
             (
+                "statfs -> WholeTree",
+                Op::WholeTree,
+                call(SYS_STATFS, [file, buf]),
+            ),
+            (
+                "fstatfs -> WholeTree",
+                Op::WholeTree,
+                call(SYS_FSTATFS, [DIR_FD, buf]),
+            ),
+            (
                 "readlink -> Target",
                 Op::Target,
                 call(SYS_READLINK, [link, buf, 64]),

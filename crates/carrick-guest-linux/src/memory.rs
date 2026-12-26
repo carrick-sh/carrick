@@ -1351,6 +1351,7 @@ where
 }
 
 pub(crate) mod advice;
+pub(crate) mod mincore;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

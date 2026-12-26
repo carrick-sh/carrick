@@ -153,6 +153,22 @@ impl<S: Sys> MemObject<S> {
     }
 }
 
+impl<S: Sys> MemObject<S> {
+    /// An image lies in memory as a whole, and the kernel's own page too. Any other page is there once somebody has touched it.
+    fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
+        match &self.back {
+            Back::Image { .. } | Back::Kernels(_) => true,
+            Back::Zeros { touched, .. } => {
+                let (block, place) = BlockNr::of_page(nr);
+                touched.with(at, |Touched(all), _| {
+                    let slot = all.get(&block).and_then(|list| list.slots().get(place));
+                    slot.is_some_and(|slot| slot.frame().is_some())
+                })
+            }
+        }
+    }
+}
+
 /// Pages of an object, one after the other.
 pub struct Source<S: Sys> {
     pub object: Ref<MemObject<S>>,
@@ -179,6 +195,10 @@ impl<S: Sys> Source<S> {
             first: self.first.behind(skipped),
             most: self.most,
         }
+    }
+    /// Whether the page behind so many of these is in memory.
+    pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
+        self.object.is_there(at, self.first.behind(before))
     }
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first

@@ -535,7 +535,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
-        // `prctl` writes a name.
+        // `prctl` writes a name, and `mincore` a byte for each page up to the first hole, which is fewer than `poll`'s.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -553,6 +553,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Gettimeofday
         | Call::Time
         | Call::SchedGetaffinity
+        | Call::Fstatfs
+        | Call::Getgroups
+        | Call::Mincore
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
@@ -584,7 +587,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Statx
         | Call::Access
         | Call::Faccessat
-        | Call::Faccessat2 => true,
+        | Call::Faccessat2
+        | Call::Statfs => true,
         // Whether it has a terminal changes nothing, and whether 2 can wait does.
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
@@ -618,6 +622,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no handler, so nothing would ever wake it.
         Call::Pause => true,
         Call::RtSigsuspend => args[1] == 8,
+        // There are no sockets.
+        Call::Socket | Call::Getpeername => false,
         // It can only wake somebody so far, and nobody waits.
         Call::Futex => false,
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
