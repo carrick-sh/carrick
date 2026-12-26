@@ -1,9 +1,10 @@
-//! A second personality, with seventeen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
+//! A second personality, with few calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
 //! from the input to the output, or only if something is there, exit,
 //! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
-//! has in use, read a file of its image, and go down its kernel stack. It shows that nothing in the core belongs to Linux.
+//! has in use, read a file of its image, go down its kernel stack, and break up all free memory. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
+use crate::hoard::{Free, Hoard};
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_files::{FileEnd, Kind, Name, Node, ReadEnd};
 use carrick_kernel::*;
@@ -72,6 +73,13 @@ pub const COPY_NOW: u64 = 16;
 ///
 /// Nobody refuses too much. The thread runs over the end of its stack then, as with a mistake in the kernel.
 pub const GO_DOWN: u64 = 17;
+/// From now on [`APART`] frames of the whole machine are free, and no two of them are side by side. Then it writes the range to standard
+/// output, and copies its input there. At the end of that, all the other frames are free again. The answer is [`WAS_APART`], or 0 if two
+/// were side by side all the same.
+pub const HOARD: u64 = 18;
+pub const APART: usize = 4_000;
+/// Not a number that a refusal has.
+pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
 pub const MARK: u64 = 0x5bad_57ac_c0de_d017;
 /// The stack below begins 32 KiB below the top of this one, and has 16. So the lowest byte of such a frame would be in there.
@@ -476,6 +484,27 @@ impl<S: Sys> ToyThread<S> {
         let some = by.split_at(n).ok_or(Refusal::BadAddress)?.0;
         self.write_line(cx, out, some, 1)
     }
+    fn hoard(
+        &self,
+        cx: &mut Cx<'_, S>,
+        [input, out]: [&Option<Ref<Stream<S>>>; 2],
+        line: UserRange,
+    ) -> Result<u64, Early> {
+        /// Whoever wants more than a page in one piece finds nothing.
+        fn are_apart<S: Sys>(at: &mut At<'_, Top>) -> bool {
+            Array::<u8, S>::new().reserve(at, PAGE + 1).is_err()
+        }
+        let free = S::memory().frames.free(&mut cx.at.lend());
+        let mut hoard = Hoard::<S>::new(&mut cx.at, (free.0 * PAGE) as u64);
+        hoard.leave(&mut cx.at, Free::Apart(APART), None, None);
+        let before = are_apart::<S>(&mut cx.at);
+        self.write_line(cx, out, line, 1)?;
+        while self.copy(cx, [input, out], line, true)? > 0 {}
+        let after = are_apart::<S>(&mut cx.at);
+        hoard.give_back(&mut cx.at);
+        let were = before && after;
+        Ok(if were { WAS_APART.into() } else { 0 })
+    }
     /// Whoever else is about to go to sleep needs no word from us, and nobody tells us once all of them do. So this looks
     /// again and again, as `meet` does.
     fn count(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
@@ -702,6 +731,7 @@ where
             MEET => self.meet(cx),
             COUNT => range.and_then(|into| self.count(cx, into)),
             READ_FIRST => range.and_then(|into| self.read_first(cx, into)),
+            HOARD => range.and_then(|line| self.hoard(cx, [input, out], line)),
             FORK => self.fork(cx),
             GO_DOWN => {
                 match b {
