@@ -191,11 +191,53 @@ fn a_pipe() {
         b"  what this is written to is the same ",
         (pipe == output).into(),
     );
+    // Whoever starts it gives it no input, and then that is the null device.
+    let input = said(|to| fstatfs(0, to));
+    say(
+        b"  the input is of the same kind ",
+        (pipe[TYPE] == input[TYPE]).into(),
+    );
+}
+/// A link at the end is followed too, so it's as with stat(2) and not as with lstat(2).
+fn links() {
+    let root = said(|to| statfs(ROOT.as_ptr(), to));
+    let mut place = UNSAID;
+    let to = &raw mut place as u64;
+    title(b"links");
+    for (words, path) in [
+        (&b"  to a file "[..], &b"/links/file\0"[..]),
+        (b"  to a folder ", b"/links/folder\0"),
+        (b"  to a folder, and a slash ", b"/links/folder/\0"),
+    ] {
+        say(
+            words,
+            is_the_same(root, said(|to| statfs(path.as_ptr(), to))),
+        );
+    }
+    for (words, path) in [
+        (&b"  to nothing "[..], &b"/links/nothing\0"[..]),
+        (b"  to itself ", b"/links/itself\0"),
+        (b"  to a file, and a slash ", b"/links/file/\0"),
+    ] {
+        say(words, statfs(path.as_ptr(), to));
+    }
+    const NO_FOLLOW: u64 = number(0o400_000, 0o100_000);
+    let link = open(b"/links/nothing\0".as_ptr(), O_PATH | NO_FOLLOW);
+    say(
+        b"  the place of a link ",
+        is_the_same(root, said(|to| fstatfs(link, to))),
+    );
 }
 
 fn main(start: Start) {
     let own = start.path.as_ptr().cast();
-    mistakes(own);
-    the_root(own);
-    a_pipe();
+    match start.part {
+        b"" => {
+            mistakes(own);
+            the_root(own);
+            a_pipe();
+        }
+        b"links" => links(),
+        _ => no_such_part(),
+    }
 }
