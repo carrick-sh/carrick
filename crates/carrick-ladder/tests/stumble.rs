@@ -467,6 +467,11 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        // `clone` writes the child's number into its caller's memory once there is a child: `CLONE_PARENT_SETTID`. If that page is missing,
+        // the caller is ended, and the call has still answered.
+        let is_a_clone = matches!(doing, Doing::Call(number) if call(number) == Call::Clone);
+        let ended = [Noted::NoPage, Noted::Ended, Noted::Answered].map(same);
+        let is_ended = is_ended || (is_a_clone && came == ended);
         // Without the last word, a program goes on without its page.
         let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
