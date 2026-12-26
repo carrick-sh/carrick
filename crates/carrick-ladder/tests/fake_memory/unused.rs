@@ -1051,6 +1051,64 @@ fn nobody_looks_again_for_what_he_has_met_alone() {
         },
     )
 }
+/// A program with many blocks has pages in the first one that came along. A fork finds no memory for one of the later blocks, and gets those
+/// pages, as if they had been free all the time. So by then it hasn't shared them with its own child.
+#[test]
+fn a_fork_never_meets_its_own_half() {
+    /// So a child needs three pages of the heap for their places, and two others.
+    const BLOCKS: u64 = 130;
+    fn forks(cx: &mut Cx, came_along: bool, free: usize) -> bool {
+        let space = Active::own(cx);
+        map(
+            cx,
+            &space,
+            Some(pages(0, 1).start),
+            512 * BLOCKS as usize,
+            WRITE,
+        )
+        .expect("room");
+        for block in 1..BLOCKS {
+            write(cx, &space, pages(512 * block, 1).start, 1).expect("it may be written");
+        }
+        // From here on, whoever needs a piece of the heap needs a page for it.
+        let all = all_frames(cx);
+        let mut pieces = Vec::new();
+        for shift in 0..6 {
+            let bytes = &[0; PAGE][..64 << shift];
+            pieces.extend(iter::from_fn(|| Bytes::<Fake>::new(&mut cx.at, bytes).ok()));
+        }
+        drop(all);
+        cx.drain();
+        for page in 0..BEGUN {
+            write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+        }
+        let mut others = all_frames(cx);
+        others.truncate(others.len() - free);
+        cx.drain();
+        if !came_along {
+            space_tests::forget(cx, &space, pages(BEGUN, CAME_ALONG)).expect("it's mapped");
+            cx.drain()
+        }
+        let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+        let is_there = child.is_ok();
+        drop((child, others, pieces, space));
+        cx.drain();
+        is_there
+    }
+    alone("unused::a_fork_never_meets_its_own_half", || {
+        once(16 << 20, |cx| {
+            assert!(forks(cx, false, 0), "{CAME_ALONG} free ones are enough");
+            // It lacks the first one, the next one, and so on.
+            for free in 0..CAME_ALONG {
+                assert!(
+                    forks(cx, true, free),
+                    "a fork was refused, with {free} free pages and {CAME_ALONG} that nobody has used"
+                )
+            }
+            nothing_is_out(cx, "all those forks")
+        })
+    })
+}
 /// Nobody looks for memory. So a fork shares what came along like all other pages, and takes as many steps as if the program had used them.
 #[test]
 fn a_fork_leaves_unused_pages_alone() {

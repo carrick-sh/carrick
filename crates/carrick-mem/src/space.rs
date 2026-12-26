@@ -464,17 +464,18 @@ impl<E: From<Killed>> From<Killed> for Stops<E> {
 /// What a fork does next. It goes over all of the space once in each stage, and each is there for the first of its kind that is
 /// not below this place.
 ///
-/// All that needs memory comes before the first entry changes.
+/// All that needs memory comes before the child gets the first page, and before the first entry changes. A page that only one space has
+/// may go back if nobody has used it. If the child had some already, a fork that finds no memory couldn't get those of its own program.
 #[derive(Clone, Copy)]
 enum Next {
     /// The child gets this mapping. `None` is behind the last address.
     Mapping(Option<UserVa>),
-    /// It gets the list of this block, too, if it has any mapping there. Otherwise it would keep the pages in use for nothing. If it
+    /// It gets a place for this block, too, if it has any mapping there. Otherwise it would keep the pages in use for nothing. If it
     /// has some and others stay here, the pages of those come along. No mapping there reaches them, as after a [heap that
     /// shrinks](Rooms::lists).
+    Place(BlockNr),
+    /// It gets the list of this block, if it has a place for it. And no entry of the block allows a write any more.
     List(BlockNr),
-    /// No entry of this block allows a write any more.
-    Rights(BlockNr),
     /// A test build looks at each entry once more.
     Look(BlockNr),
 }
@@ -484,9 +485,9 @@ impl Next {
     fn stage_behind(self) -> Option<Next> {
         let first = BlockNr(0);
         match self {
-            Next::Mapping(_) => Some(Next::List(first)),
-            Next::List(_) => Some(Next::Rights(first)),
-            Next::Rights(_) => cfg!(debug_assertions).then_some(Next::Look(first)),
+            Next::Mapping(_) => Some(Next::Place(first)),
+            Next::Place(_) => Some(Next::List(first)),
+            Next::List(_) => cfg!(debug_assertions).then_some(Next::Look(first)),
             Next::Look(_) => None,
         }
     }
@@ -1190,6 +1191,7 @@ impl<S: Sys> Front<S> {
         must(self.blocks.get(&nr), NO_SLOT).list.is_shared()
     }
     /// Whether some entry of this space may allow a write in this block.
+    #[cfg(carrick_planted)]
     fn is_open(&self, nr: BlockNr) -> bool {
         must(self.blocks.get(&nr), NO_SLOT).is_open || wrong!(AForkLooksEverywhere)
     }
@@ -2213,7 +2215,9 @@ impl<S: Sys> Space<S> {
         self.layout.write(at, me, |layout, at| {
             let mut next = BlockNr(0);
             while let Some(nr) = layout.front.block_from(next) {
-                self.freeze(at, me, &mut layout.front, nr, old)?;
+                if layout.front.is_open(nr) {
+                    self.freeze(at, me, &mut layout.front, nr, old)?;
+                }
                 next = nr.next()
             }
             old.release(at);
@@ -2263,7 +2267,7 @@ impl<S: Sys> Space<S> {
                         None => None,
                     }
                 }
-                Next::List(from) => match ours.front.blocks.starting_at(&from) {
+                Next::Place(from) => match ours.front.blocks.starting_at(&from) {
                     Some((nr, block)) if !wrong!(ChildGetsEmptyPages) => {
                         let goes = theirs.first_in(nr.range()).is_some();
                         if goes || wrong!(ACopyHasEveryBlock) {
@@ -2271,21 +2275,33 @@ impl<S: Sys> Space<S> {
                                 Some(place) => place,
                                 None => Vacant::at_once(at).map_err(Lacks::List)?,
                             };
-                            half.shares_unused |= block.has_any_unused();
-                            theirs.front.add(*nr, place, block.share())
+                            let list = if wrong!(AForkSharesBeforeItHasAll) {
+                                block.list.share()
+                            } else {
+                                List::promised()
+                            };
+                            theirs.front.add(*nr, place, Block::new(list))
                         }
                         let mut next = nr.next();
                         if wrong!(AChildMissesABlock) {
                             next = next.next()
                         }
-                        Some(Next::List(next))
+                        Some(Next::Place(next))
                     }
                     _ => None,
                 },
-                Next::Rights(from) => match ours.front.block_from(from) {
-                    Some(nr) => {
-                        steps += self.freeze(at, me, &mut ours.front, nr, old)?;
-                        Some(Next::Rights(nr.next()))
+                Next::List(from) => match ours.front.blocks.starting_at(&from) {
+                    Some((&nr, block)) => {
+                        if let Some(theirs) = theirs.front.blocks.get_mut(&nr)
+                            && theirs.list.is_promised()
+                        {
+                            half.shares_unused |= block.has_any_unused();
+                            theirs.list = block.list.share()
+                        }
+                        if block.is_open || wrong!(AForkLooksEverywhere) {
+                            steps += self.freeze(at, me, &mut ours.front, nr, old)?
+                        }
+                        Some(Next::List(nr.next()))
                     }
                     None => None,
                 },
@@ -2340,8 +2356,8 @@ impl<S: Sys> Space<S> {
     /// Nobody may write to any page of this block that a child gets a copy of, once `old` is released. Shared memory stays open: one
     /// block can have both kinds of pages, so whoever goes over it looks at each ([`To::ReadOnly`]). Returns how many turns that took.
     ///
-    /// If nobody has opened the block since the last fork, it takes none: no entry there allows such a write, and every CPU has known
-    /// that since then. It goes over places and not over addresses, because the last block has a place behind the user half.
+    /// If nobody has opened the block since the last fork, nobody has to call this: no entry there allows such a write, and every CPU has
+    /// known that since then. It goes over places and not over addresses, because the last block has a place behind the user half.
     ///
     /// Bare: a count of turns.
     fn freeze(
@@ -2354,9 +2370,6 @@ impl<S: Sys> Space<S> {
     ) -> Result<usize, Killed> {
         if wrong!(AForkWalksAddresses) {
             each_page(nr.range()).for_each(drop)
-        }
-        if !front.is_open(nr) {
-            return Ok(0);
         }
         if wrong!(TheNoteGoesFirst) {
             front.close(nr)

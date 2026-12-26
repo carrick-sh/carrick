@@ -23,6 +23,8 @@ pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
 pub(crate) struct List<S: Sys> {
     /// The number of its frame, and in the lowest byte what this space knows of it: a bit for each turn in which a page may be
     /// [unused](PageSlot::unused). Others that have the list may know of more, or of fewer. In one word, because a program has many.
+    ///
+    /// 0 is a list that hasn't come yet: [`promised`](List::promised).
     word: u64,
     from: PhantomData<fn() -> S>,
 }
@@ -37,7 +39,18 @@ impl<S: Sys> List<S> {
             from: PhantomData,
         }
     }
+    /// For a child whose fork takes all its memory first. It gets the list in this place before anybody can use it.
+    pub(crate) fn promised() -> List<S> {
+        List {
+            word: 0,
+            from: PhantomData,
+        }
+    }
+    pub(crate) fn is_promised(&self) -> bool {
+        self.word == 0
+    }
     fn frame(&self) -> Frame {
+        check(!self.is_promised(), "PAGE: this list hasn't come yet");
         Frame(self.word >> NOTES)
     }
     /// Bare: one bit for each turn.
@@ -134,6 +147,9 @@ impl<S: Sys> Drop for List<S> {
     /// The count itself says who that is. Whoever looked first and let go after that could meet another one who does the same, and
     /// each would leave the pages to the other.
     fn drop(&mut self) {
+        if self.is_promised() {
+            return;
+        }
         #[cfg(carrick_planted)]
         self.goes_wrong();
         if !S::memory().frames.let_go(self.frame(), self.known()) {

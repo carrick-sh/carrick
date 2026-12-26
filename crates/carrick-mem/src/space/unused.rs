@@ -283,10 +283,6 @@ impl<S: Sys> Block<S> {
             is_open: false,
         }
     }
-    /// The same for a child, which has the same pages.
-    pub(super) fn share(&self) -> Block<S> {
-        Block::new(self.list.share())
-    }
     /// Bare: which of the turns of a block.
     pub(super) fn has_unused(&mut self, turn: usize) {
         self.list.has_unused(turn)
