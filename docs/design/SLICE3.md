@@ -658,7 +658,9 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 *Tests:* `a_block_goes_in_one` counts the flushes and how often the lock is taken, on real CPUs and on the fake one. `more_than_64_pages_go_in_turns` and `a_kill_ends_a_change_within_a_turn` have both ways, and `what_is_gone_costs_nothing` has blocks that become empty beside something that nobody has touched. On the fake one, `a_touch_waits_for_a_list_that_goes_at_a_copy` has the copy. *Planted:* `AListTellsNobody`, `OnlyASharedBlockGoesWhole`, `EachFrameGoesByItself`, `AllGoInOneHold`, `NeighboursLoseTheirRest`, `WhatOthersHaveGoesToo`, `AListGoesBeforeItsPages`.
 
-**Code on arm64.** `publish_code` has to run before a page is first mapped executable (`crates/carrick-arch/src/lib.rs:90`). For an image's page, that is before its first use by any program of the machine. The page never changes afterwards, so once is enough. *The first cut does it each time that an entry with `execute` is made,* like today. Section 4, item 2 decides whether a bit for each page of the image is worth it.
+**Code on arm64.** `publish_code` has to run before a page is first mapped executable (`crates/carrick-arch/src/lib.rs:90`). For an image's page, that is before its first use by any program of the machine. The page never changes afterwards, so once is enough. A bit for each page of the image says that it's done, and `ImagePage` is the only type that may look at it. Every other page is a `Frame`, and is published each time, because somebody may have written there. The bits are made at the image's first launch, and stay as long as the machine. Section 4, item 2 has the measurement.
+
+*The host may take a page of the image out of memory and bring it back in another place.* What the caches know of that place is the host's to clear, as for any page of the machine's RAM that it does that with *(inferred)*.
 
 **Linux's `mmap` of a descriptor,** in `memory.rs`. It gets the file with `Files::get`, asks its `Node` for `object`, both before any lock. Then it maps the object inside `Space::change`, as it does for memory without a file. A private mapping has its `Promise` as such memory has: `NotYet`, and what `opens` says once somebody may write there. A shared one is `Waived`. The order of mistakes for anonymous memory is in `SLICE2.md` 2.0. For files *(asked)*:
 
@@ -1451,10 +1453,10 @@ pub const HANDLERS_RUN: bool = false;
 
 ## 4. What must be decided or measured first
 
-| | Question | How it's decided | Until then |
+| | Question | How it's decided | Until then, or the answer |
 |---|---|---|---|
-| **1** | How many pages does one fault bring from an image? | The counts of 3.6's table on carrick itself, then `starts` with 1, 8, 16 and 32, interleaved, on KVM and on a Mac. The smallest number that is within the noise of the best | 1. The code takes the number as a constant from the start |
-| **2** | arm64: `publish_code` for each entry, or once for each page of an image? | `starts` on a Mac with and without the step. Without it, only as a measurement. If it costs more than the noise, a bit for each page, made at the launch | for each entry |
+| **1** | How many pages does one fault bring from an image? | The counts of 3.6's table on carrick itself, then `starts` with 1, 8, 16 and 32, interleaved, on KVM and on a Mac. The smallest number that is within the noise of the best | 1. **8** *(measured on KVM, x86-64, 12 turns, cycles by those with 1)*: `debian-true` 0.80, `debian-pipeline` 0.84, `alpine-pipeline` 0.94. With 16 and 32 it was no better beyond the noise. `starts` showed only noise, because its program has next to no code. Debian's `true` has 51 faults now, and had 135. On real Linux it has 56. On an M4 *(times Docker's, with item 2 and 1 page, and then with 8)*: 0.84 and 0.67, 1.09 and 0.87, 1.03 and 0.98 |
+| **2** | arm64: `publish_code` for each entry, or once for each page of an image? | The rows of 3.13 on a Mac, with and without a bit for each page, made at the launch | **Once.** On an M4, times Docker's: `debian-true` 0.84 and not 1.06, `debian-pipeline` 1.08 and not 1.40, in both of two runs. Each start of Debian's `true` published 69 pages. `starts` stayed at 0.55 |
 | **3** | Does the first container of a machine start too slowly? On KVM the first use of each 4 KiB of a mapped image costs about 2 µs, once (#4400) | Time from the launch to the first output, first and second container | nothing. If it matters, the host reads ahead |
 | **4** | How much of a shell's `fork` is copied for nothing? A shell has touched about 170 pages of files, and its child needs few before its `execve` | The count of places that a fork copies, and its time | a fork copies all places. The cheap change would be to leave out the image's, because the mapping finds them again |
 | **5** | How deep is the stack of an `execve` with an interpreter, inside a walk of 40 links? | The idle check's marks | the limit of 12 KiB holds |
@@ -1484,7 +1486,7 @@ pub const HANDLERS_RUN: bool = false;
 | | They meet | What must hold | Test |
 |---|---|---|---|
 | **1** | Two programs touch the same page of an image for the first time | Nothing is shared but the page, and nobody counts or changes it. So there's no lock | `two_containers_one_image` |
-| **2** | arm64: one CPU publishes an image's page as code, another already runs it | The cache step ends before *this* CPU's entry is there. If a bit says "done", it's set after the step, so whoever doesn't see it does the step again | `different_code_at_one_address` |
+| **2** | arm64: one CPU publishes an image's page as code, another already runs it | The cache step ends before *this* CPU's entry is there. The bit that says "done" is set after the step, so whoever doesn't see it does the step again | `two_publish_one_page_at_once` on the fake CPU, and `different_code_at_one_address` |
 | **3** | Two processes touch the same new page of shared memory | Both bring a frame. `PagesL` lets one in, and the other takes that one and gives its own back | `two_bring_one_page_at_once` |
 | **4** | One process unmaps shared memory while another writes there | Each has its own count of the frame. It goes with the last one, after that space's flush | `a_writer_of_shared_memory_goes_on`, `the_last_one_frees_it` |
 | **5** | A fork, beside another process that writes to the same shared page | The page stays writable for all three, and nobody gets a copy | `a_writer_of_shared_memory_goes_on` |
