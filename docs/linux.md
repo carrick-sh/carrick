@@ -161,7 +161,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
-- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, or for an output, a file, a folder or the null device that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
+- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, for room in an output that is full, or for a file, a folder, the null device or an output that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
 
 - **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. If it doesn't have to wait, that mask changes nothing yet: with a time of 0, Linux answers EINTR if the mask lets a signal through that was waiting.
 
