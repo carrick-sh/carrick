@@ -28,6 +28,8 @@ carrick_wire::mistakes! {
     ];
     /// `clone` for a fork, with something in the upper half of the register, is taken for another kind of `clone`.
     UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
+    /// Somebody asks for a thread that doesn't have its process's memory. That is no gap: Linux refuses it too.
+    NoTwoFlagsAreRefused => ["carrick-linux-abi flags_that_dont_go_together" says "0x800"];
     /// `waitid` with `WNOHANG` alone asks for nothing at all, and doesn't hear EINVAL.
     AWaitForNothing => ["carrick-linux-abi how_a_wait_goes" says "0x0 for waitid"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
@@ -331,4 +333,7 @@ carrick_wire::mistakes! {
     AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
     /// The size of a file system is in bytes, and Linux counts blocks.
     BlocksAreBytes => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 4096 bytes"];
+    /// Somebody asks futex(2) to wake 0, and nobody wakes. Linux wakes one.
+    NobodyIsWokenByZero => ["carrick-ladder threads::a_wake_finds_whom_it_means"
+        says "whom a wake finds"];
 }

@@ -20,8 +20,8 @@ use crate::{CpuOf, LinuxRegs, linux::Early};
 use carrick_arch::{Arch, PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
+    ByteCount, ChildNews, ChildTid, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg,
+    FutexNumber, Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
     WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
@@ -831,9 +831,7 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
 
 /// Where a record goes in the memory of the process that `clone` makes, and not in the caller's. After a `clone` without
 /// `CLONE_VM` the same address is another place there. So it goes to the child, which writes there itself: its number
-/// (`CLONE_CHILD_SETTID`).
-///
-/// Slice 4: it also keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
+/// (`CLONE_CHILD_SETTID`). It can also keep the place until it ends (`CLONE_CHILD_CLEARTID`).
 pub struct PlaceInTheChild<T> {
     place: Place<T>,
 }
@@ -847,10 +845,29 @@ impl<T: Gives> PlaceInTheChild<T> {
         self.place.put(cx, record)
     }
 }
+impl PlaceInTheChild<ChildTid> {
+    /// The same place, for a thread that puts a 0 there when it ends. `None` if there can be nothing.
+    pub(crate) fn to_clear(&self) -> Option<UserVa> {
+        self.place.at.filter(|at| at.get() != 0)
+    }
+}
 impl<T: Record> Argument<1> for PlaceInTheChild<T> {
     type Read = PlaceInTheChild<T>;
     fn read([at]: [Arg; 1]) -> PlaceInTheChild<T> {
         PlaceInTheChild { place: at.place() }
+    }
+}
+
+/// Where the number of a futex is: in the user half, and at a multiple of its size. Nobody has looked whether anything is there.
+#[derive(Clone, Copy)]
+pub(crate) struct FutexPlace(UserVa);
+impl FutexPlace {
+    pub(crate) fn address(self) -> UserVa {
+        self.0
+    }
+    pub(crate) fn place(self) -> Place<FutexNumber> {
+        let (at, what) = (Some(self.0), PhantomData);
+        Place { at, what }
     }
 }
 
@@ -937,16 +954,12 @@ impl Arg {
     }
     /// Where the number of futex(2) is. Not at a multiple of its size is EINVAL, and that comes before EFAULT, for one that isn't in the
     /// user half. Whether anything is there, nobody has asked then.
-    pub(crate) fn futex_number(self) -> Result<Place<FutexNumber>, Errno> {
+    pub(crate) fn futex_number(self) -> Result<FutexPlace, Errno> {
         const LEN: u64 = size_of::<FutexNumber>() as u64;
         if !self.0.is_multiple_of(LEN) && !wrong!(AFutexIsAnywhere) {
             return Err(Errno::EINVAL);
         }
-        let raw = self.0;
-        self.range(LEN)?;
-        let at = UserVa::new(raw);
-        let what = PhantomData;
-        Ok(Place { at, what })
+        self.address().map(FutexPlace).ok_or(Errno::EFAULT)
     }
     /// The same if null is how a program leaves the record out.
     pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {

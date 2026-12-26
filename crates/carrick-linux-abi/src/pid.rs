@@ -240,51 +240,104 @@ impl WaitsFor {
         children.map(WaitsFor::Children)
     }
 }
-/// What clone(2) is to make. Linux doesn't look at the upper half of the register: it made a child with bit 32 set, and with bit
-/// 63 (6.12, x86-64). Nobody reads more of it yet than what a fork needs, also that of a C library.
+/// What clone(2) is to make, as a program says it. Linux doesn't look at the upper half of the register: it made a child with bit 32
+/// set, and with bit 63 (6.12, x86-64). [`asked`](CloneFlags::asked) says what they mean together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloneFlags(u32);
+/// What somebody asks `clone` for, once its flags fit together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub makes: Makes,
+    /// Its number goes into its parent's memory: `CLONE_PARENT_SETTID`.
+    pub tells_the_parent: bool,
+    /// Its number goes into its own memory, before its first instruction: `CLONE_CHILD_SETTID`.
+    pub tells_the_child: bool,
+    /// When it ends, a 0 goes where its number is, for whoever else has that memory: `CLONE_CHILD_CLEARTID`, and set_tid_address(2).
+    pub clears_the_number: bool,
+    /// It begins with a thread pointer of its own: `CLONE_SETTLS`.
+    pub sets_the_thread_pointer: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Makes {
+    /// Another thread of the caller's process. It sends no signal when it ends, whatever the lowest byte says *(record: `clone-threads`)*.
+    Thread,
+    Process {
+        /// It's in its parent's memory: `CLONE_VM`.
+        shares_memory: bool,
+        /// Its parent waits until it lets go of that: `CLONE_VFORK`.
+        waits: bool,
+        /// What it sends its parent when it ends. `None` for 0, and for a number that no signal has: Linux makes that child too, up to
+        /// 7.0. 7.3 answers EINVAL. `fork` asks for SIGCHLD.
+        at_its_end: Option<Signal>,
+    },
+}
+/// Why nothing comes of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAsked {
+    /// Two of these flags don't go together: EINVAL.
+    Refused,
+    /// Linux makes something of it, and nobody here has written that.
+    Unwritten,
+}
 impl CloneFlags {
     /// `CSIGNAL`: the byte with the signal.
     const SIGNAL: u32 = 0xff;
-    /// `CLONE_VM`
-    const SAME_MEMORY: u32 = 0x100;
-    /// `CLONE_VFORK`
-    const PARENT_WAITS: u32 = 0x4000;
-    /// `CLONE_PARENT_SETTID`
-    const TELLS_THE_PARENT: u32 = 0x10_0000;
-    /// `CLONE_CHILD_CLEARTID`: when the child ends, its number is taken out of its memory, for whoever else has that.
-    const CLEARS_THE_NUMBER: u32 = 0x20_0000;
-    /// `CLONE_CHILD_SETTID`
-    const TELLS_THE_CHILD: u32 = 0x100_0000;
-    /// A process with a memory of its own, and nothing else but [`at_its_end`](CloneFlags::at_its_end) and who is told its
-    /// number. glibc's `fork` asks for that. The child has memory of its own, so nobody takes its number out of that when it
-    /// ends: set_tid_address(2).
-    pub const fn is_a_fork(self) -> bool {
-        const BESIDE: u32 = CloneFlags::SIGNAL
-            | CloneFlags::TELLS_THE_PARENT
-            | CloneFlags::CLEARS_THE_NUMBER
-            | CloneFlags::TELLS_THE_CHILD;
-        self.0 & !BESIDE == 0
+    const VM: u32 = 0x100;
+    const FS: u32 = 0x200;
+    const FILES: u32 = 0x400;
+    const SIGHAND: u32 = 0x800;
+    const PIDFD: u32 = 0x1000;
+    const VFORK: u32 = 0x4000;
+    const THREAD: u32 = 0x1_0000;
+    const SETTLS: u32 = 0x8_0000;
+    const PARENT_SETTID: u32 = 0x10_0000;
+    const CHILD_CLEARTID: u32 = 0x20_0000;
+    const DETACHED: u32 = 0x40_0000;
+    const CHILD_SETTID: u32 = 0x100_0000;
+    /// These change nothing here *(record: `clone`)*. `CLONE_PTRACE` and `CLONE_UNTRACED` are about a debugger, and there is none. For
+    /// `CLONE_SYSVSEM` there are no such semaphores. `CLONE_IO` is about the order in which a disk does its work, and `CLONE_DETACHED`
+    /// is an old one that musl still gives each thread.
+    const SAYS_NOTHING: u32 = 0x2000 | 0x4_0000 | Self::DETACHED | 0x80_0000 | 0x8000_0000;
+    const OF_A_THREAD: u32 = Self::VM | Self::FS | Self::FILES | Self::SIGHAND | Self::THREAD;
+    const THE_NUMBERS: u32 = Self::PARENT_SETTID | Self::CHILD_SETTID | Self::CHILD_CLEARTID;
+    /// What all of them mean together, for every call that makes something. The pairs that don't go together are the record `clone`'s.
+    ///
+    /// A thread has its process's memory, folder, files and handlers. Linux also makes one that has only the first and the last of
+    /// these, and nobody has written that. Nor a process that shares anything but its memory, or that somebody else is the parent of.
+    pub fn asked(self) -> Result<Asked, NotAsked> {
+        let is_lonely = self.has(Self::SIGHAND) && !self.has(Self::VM)
+            || self.has(Self::THREAD) && !self.has(Self::SIGHAND);
+        // `clone` has one place for a parent's number and for the descriptor.
+        let has_no_place = self.has(Self::PIDFD) && self.has(Self::DETACHED | Self::PARENT_SETTID);
+        if (is_lonely || has_no_place) && !wrong!(NoTwoFlagsAreRefused) {
+            return Err(NotAsked::Refused);
+        }
+        let beside = Self::SIGNAL | Self::SAYS_NOTHING | Self::THE_NUMBERS;
+        let shares = self.0 & !(beside | Self::SETTLS);
+        let makes = if shares == Self::OF_A_THREAD {
+            Makes::Thread
+        } else if shares & !(Self::VM | Self::VFORK) == 0 {
+            Makes::Process {
+                shares_memory: self.has(Self::VM),
+                waits: self.has(Self::VFORK),
+                at_its_end: Signal::new(self.0 & Self::SIGNAL),
+            }
+        } else {
+            return Err(NotAsked::Unwritten);
+        };
+        Ok(Asked {
+            makes,
+            tells_the_parent: self.has(Self::PARENT_SETTID),
+            tells_the_child: self.has(Self::CHILD_SETTID),
+            clears_the_number: self.has(Self::CHILD_CLEARTID),
+            sets_the_thread_pointer: self.has(Self::SETTLS),
+        })
     }
-    /// A process in its parent's memory, whose parent waits until it lets go of that, and nothing else but
-    /// [`at_its_end`](CloneFlags::at_its_end). vfork(2) says that it is this with SIGCHLD. glibc's `posix_spawn` asks for it too, with
-    /// a stack for the child.
-    pub const fn is_a_vfork(self) -> bool {
-        self.0 & !CloneFlags::SIGNAL == CloneFlags::SAME_MEMORY | CloneFlags::PARENT_WAITS
-    }
-    /// Its number goes into its parent's memory.
-    pub const fn tells_the_parent(self) -> bool {
-        self.0 & CloneFlags::TELLS_THE_PARENT != 0
-    }
-    /// Its number goes into its own memory, before its first instruction.
-    pub const fn tells_the_child(self) -> bool {
-        self.0 & CloneFlags::TELLS_THE_CHILD != 0
-    }
-    /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: Linux makes that child
-    /// too, up to 7.0. 7.3 answers EINVAL. `fork` asks for SIGCHLD.
-    pub const fn at_its_end(self) -> Option<Signal> {
-        Signal::new(self.0 & CloneFlags::SIGNAL)
+    /// Whether one of these is set.
+    ///
+    /// Bare: some of the flags above.
+    const fn has(self, flags: u32) -> bool {
+        self.0 & flags != 0
     }
 }
 impl OnlyHere for CloneFlags {}

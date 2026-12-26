@@ -3,46 +3,60 @@
 //! `family.rs` has who is whose child, and this what a program sees of it. Each declaration has its call's arguments in the
 //! order of its man page.
 use crate::{
-    LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
+    Arg, LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
     about::{EVERYBODY, Memory},
     arguments,
-    family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
+    family::{Begins, Belongs, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
     memory,
     signal::{self, Cut, waits},
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, ParentTid, Pid, Session,
-    SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus, WaitidOptions, WaitsFor, Whom,
-    Word,
+    Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, Makes, NotAsked,
+    ParentTid, Pid, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus,
+    WaitidOptions, WaitsFor, Whom, Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
-use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL};
+use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
 }
-/// Where a child is to find its own number, if whoever made it wants that. It's here until the child has begun.
 pub(crate) struct OfThread<S: Sys> {
-    number_goes: Locked<NumberGoes, ObjectL, S>,
+    /// The thread's own number, which nobody changes. The first one's is its process's.
+    pub(crate) tid: Tid,
+    places: Locked<Places, ObjectL, S>,
 }
-struct NumberGoes(Option<PlaceInTheChild<ChildTid>>);
-impl Law for NumberGoes {
-    /// Nobody waits for it. The child hears of it by an alert, `BEGINS`.
+/// Where the thread's number is to be in the program's memory, if anybody wants that.
+struct Places {
+    /// It writes it there itself as it begins, and nobody knows of this place afterwards.
+    begins: Option<PlaceInTheChild<ChildTid>>,
+    /// It puts a 0 there when it ends: set_tid_address(2).
+    ends: Option<UserVa>,
+}
+impl Law for Places {
+    /// Nobody waits for it. The thread hears of the first one by an alert, `BEGINS`.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfThread<S> {
-    fn new(number_goes: Option<PlaceInTheChild<ChildTid>>) -> Self {
-        let number_goes = Locked::new(NumberGoes(number_goes));
-        OfThread { number_goes }
+    fn new(tid: Tid, begins: Option<PlaceInTheChild<ChildTid>>, ends: Option<UserVa>) -> Self {
+        let places = Locked::new(Places { begins, ends });
+        OfThread { tid, places }
     }
-}
-impl<S: Sys> Default for OfThread<S> {
-    fn default() -> Self {
-        OfThread::new(None)
+    /// For the first thread of a container.
+    pub(crate) fn of_the_first(member: &Member<S>) -> Self {
+        OfThread::new(Tid::first_of(member.pid()), None, None)
+    }
+    /// The thread is on its way out. `None` if nobody wants to hear of that.
+    pub(crate) fn clears_at_its_end<H: Level>(&self, at: &mut At<'_, H>) -> Option<UserVa> {
+        self.places.with(at, |places, _| places.ends)
+    }
+    /// `None` for no place.
+    pub(crate) fn will_clear(&self, at: &mut At<'_, Top>, place: Option<UserVa>) {
+        self.places.with(at, |places, _| places.ends = place)
     }
 }
 
@@ -73,22 +87,29 @@ fn no_child<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NoChild) -> Ea
     }
 }
 
+impl From<NotAsked> for Early {
+    fn from(why: NotAsked) -> Self {
+        match why {
+            NotAsked::Refused => Errno::EINVAL.into(),
+            NotAsked::Unwritten => Early::Unwritten,
+        }
+    }
+}
 arguments! {
     pub(crate) struct CloneArgs {
         flags: CloneFlags,
         stack: ChildStack,
         parent_tid: Place<ParentTid>,
         child_tid: PlaceInTheChild<ChildTid>,
-        #[expect(dead_code, reason = "slice 4: CLONE_SETTLS")]
-        tls: Word,
+        tls: Arg,
     }
 }
-/// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
-/// it's [`Tid::first_of`] that. Only what `fork` and `vfork` do is written, also glibc's `fork`, with the parent's stack or another, and
-/// with any signal that the child sends when it ends, or none.
+/// clone(2), in x86-64's order on both CPUs. The caller hears which thread is new. If that is in a process of its own,
+/// it's [`Tid::first_of`] that. What `fork`, `vfork` and `pthread_create` ask for is written, with the caller's stack or another, and
+/// with any signal that a child sends when it ends, or none.
 ///
-/// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So nobody looks at what `put` says.
-/// The child writes `child_tid` itself, in its own memory: [`begins`].
+/// Bad places for the numbers are no error at all: the new one is there, and nobody hears of it. So nobody looks at what `put` says.
+/// The new one writes `child_tid` itself, in its own memory: [`begins`].
 ///
 /// With `CLONE_PIDFD` a descriptor goes where `parent_tid` would. There a bad place is EFAULT, and there is no child. This
 /// declaration has no room for that descriptor yet.
@@ -100,29 +121,48 @@ pub(crate) fn clone<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    let flags = args.flags.read();
-    let memory = if flags.is_a_vfork() {
-        Memory::Lent
-    } else {
-        Memory::Copied
-    };
-    if !(flags.is_a_fork() || memory == Memory::Lent) {
-        return Err(Early::Unwritten);
-    }
+    let Asked {
+        makes,
+        tells_the_parent,
+        tells_the_child,
+        clears_the_number,
+        sets_the_thread_pointer,
+    } = args.flags.read().asked()?;
     let mut regs = cx.regs().clone();
-    regs.moves_to(args.stack.read())?;
-    let at_its_end = if wrong!(EveryCloneIsAFork) {
-        Some(Signal::SIGCHLD)
-    } else {
-        flags.at_its_end()
-    };
+    let child_tid = args.child_tid.read();
+    let ends = child_tid.to_clear().filter(|_| clears_the_number);
     let mut told = Told {
-        to_its_parent: (flags.tells_the_parent()).then(|| args.parent_tid.read()),
-        to_itself: (flags.tells_the_child()).then(|| args.child_tid.read()),
+        to_its_parent: tells_the_parent.then(|| args.parent_tid.read()),
+        to_itself: tells_the_child.then_some(child_tid),
+        as_it_ends: ends,
     };
     if wrong!(TheParentHearsNoNumber) {
         told.to_its_parent = None
     }
+    let pointer = sets_the_thread_pointer.then(|| args.tls.read());
+    let (memory, at_its_end) = match makes {
+        Makes::Thread => {
+            regs.moves_to(args.stack.read())?;
+            return new_thread(cx, me, regs, pointer, told);
+        }
+        // Slice 4: a child with a thread pointer of its own, and one that has either of these alone.
+        Makes::Process { .. } if pointer.is_some() => return Err(Early::Unwritten),
+        Makes::Process {
+            shares_memory,
+            waits,
+            at_its_end,
+        } => match (shares_memory, waits) {
+            (false, false) => (Memory::Copied, at_its_end),
+            (true, true) if told.is_nowhere() => (Memory::Lent, at_its_end),
+            _ => return Err(Early::Unwritten),
+        },
+    };
+    regs.moves_to(args.stack.read())?;
+    let at_its_end = if wrong!(EveryCloneIsAFork) {
+        Some(Signal::SIGCHLD)
+    } else {
+        at_its_end
+    };
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
         let its_own = told.to_itself.take();
@@ -134,35 +174,117 @@ where
     }
     new_process(cx, me, regs, memory, at_its_end, told).map(Tid::first_of)
 }
+/// Another thread of this process. It goes on with `regs`, and the call answers 0 to it. Its thread pointer is `pointer`, or its maker's.
+///
+/// What others may see of it comes at the end, when nothing can fail any more: the number in its maker's memory, and then the thread. So
+/// whoever shares this memory finds the number there, also the thread itself.
+fn new_thread<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    mut regs: <S::A as Arch>::Regs,
+    pointer: Option<Arg>,
+    told: Told,
+) -> Result<Tid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let Told {
+        to_its_parent,
+        to_itself,
+        as_it_ends,
+    } = told;
+    regs.answer(().into());
+    let member = &me.process.family.member;
+    let begins = match to_itself {
+        Some(_) => Begins::WithAnAlert,
+        None => Begins::AtOnce,
+    };
+    let new = member.expects_a_thread(&mut cx.at, begins);
+    let new = new.map_err(|why| no_child(cx, me, why))?;
+    let its = OfThread::new(new.tid(), to_itself, as_it_ends);
+    let mut has_a_pointer = Ok(());
+    let ready = me.beside(&mut cx.at, its).and_then(|role| {
+        cx.sibling(role, |copy, extra| {
+            *copy = regs;
+            if let Some(to) = pointer
+                && !wrong!(ASiblingHasItsMakersThreadPointer)
+            {
+                has_a_pointer = <S::A as Arch>::Regs::thread_pointer(extra, to)
+            }
+        })
+    });
+    let ready = ready.map_err(Early::from);
+    let ready = ready.and_then(|ready| has_a_pointer.map(|()| ready).map_err(Early::from));
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(why) => {
+            member.never_comes_a_thread(&mut cx.at, new);
+            return Err(why);
+        }
+    };
+    let tid = new.tid();
+    if wrong!(ANumberIsWrittenTooLate) {
+        member.has_a_thread(&mut cx.at, ready, new)?;
+        return tells(cx, to_its_parent, tid).map(|()| tid);
+    }
+    if let Err(why) = tells(cx, to_its_parent, tid) {
+        drop(ready);
+        member.never_comes_a_thread(&mut cx.at, new);
+        return Err(why);
+    }
+    Ok(member.has_a_thread(&mut cx.at, ready, new)?)
+}
+/// Writes the number of a new thread or child into its maker's memory (`CLONE_PARENT_SETTID`). A bad place is no error on Linux, so only
+/// [`crate::args::NotCopied::Dying`] ends the call.
+fn tells<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    place: Option<Place<ParentTid>>,
+    who: Tid,
+) -> Result<(), Early> {
+    let Some(place) = place else {
+        return Ok(());
+    };
+    match place.put(cx, who.into()) {
+        Ok(()) => Ok(()),
+        Err(crate::args::NotCopied::Fault) if !wrong!(ABadPlaceRefusesTheFork) => Ok(()),
+        Err(crate::args::NotCopied::Dying) if wrong!(ADyingCloneStillAnswers) => Ok(()),
+        Err(why) => Err(why.into()),
+    }
+}
 /// Where a child's number goes, beside the answer to its parent. A bad place is no error.
 struct Told {
     /// Into its parent's memory: `CLONE_PARENT_SETTID`.
     to_its_parent: Option<Place<ParentTid>>,
     /// Into its own: `CLONE_CHILD_SETTID`.
     to_itself: Option<PlaceInTheChild<ChildTid>>,
+    /// A 0, when it ends: `CLONE_CHILD_CLEARTID`.
+    as_it_ends: Option<UserVa>,
 }
 impl Told {
     const NOWHERE: Told = Told {
         to_its_parent: None,
         to_itself: None,
+        as_it_ends: None,
     };
+    fn is_nowhere(&self) -> bool {
+        self.to_its_parent.is_none() && self.to_itself.is_none() && self.as_it_ends.is_none()
+    }
 }
-/// The first thing that a child does, before its program's first instruction, if somebody wants its number. It waits until its parent
-/// has that. Then it writes its own: it has a copy of its parent's memory by now, and only it writes there.
+/// The first thing that a child or a new thread does, before its program's first instruction, if somebody wants its number. A child waits
+/// until its parent has that. Then it writes its own: it has a copy of its parent's memory by now, and only it writes there.
 ///
-/// If the place is bad, the program goes on, and nobody hears of it. If there is no memory for the page, the child has been ended.
+/// If the place is bad, the program goes on, and nobody hears of it. If there is no memory for the page, the process has been ended.
 pub(crate) fn begins<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
     let member = &me.process.family.member;
     if member.waits_for_its_parent(&mut cx.at, &cx.me).is_err() {
         // It has been killed, and never comes to its program.
         return;
     }
-    let place = (me.family.number_goes).with(&mut cx.at, |place, _| place.0.take());
+    let place = (me.family.places).with(&mut cx.at, |places, _| places.begins.take());
     let Some(place) = place else {
         return;
     };
-    let number = Tid::first_of(member.pid());
-    let put = place.put_as_the_child(cx, number.into());
+    let put = place.put_as_the_child(cx, me.family.tid.into());
     if put.is_err() && wrong!(ABadPlaceEndsTheChild) {
         cx.end_process(Status::Signalled(Signal::SIGSEGV).into())
     }
@@ -197,21 +319,16 @@ fn new_process<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    regs.answer(().into());
+    let member = &me.process.family.member;
+    let child = expects(cx, me, memory, at_its_end, &told)?;
     let Told {
         to_its_parent,
         to_itself,
+        as_it_ends,
     } = told;
-    regs.answer(().into());
-    let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end, memory);
-    let mut child = child.map_err(|why| no_child(cx, me, why))?;
-    if to_itself.is_some() {
-        child.begins_with_an_alert()
-    }
-    if to_its_parent.is_some() {
-        child.begins_behind_its_parent(&mut cx.at)
-    }
-    let roles = me.copy(cx, child.member(), OfThread::new(to_itself));
+    let its = OfThread::new(Tid::first_of(child.member().pid()), to_itself, as_it_ends);
+    let roles = me.copy(cx, child.member(), its);
     let goes = memory::goes_to_a_child::<S>;
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {
@@ -262,25 +379,38 @@ where
     }
     Ok(child)
 }
-/// Writes the child's number into its parent's memory (`CLONE_PARENT_SETTID`) and lets the child begin. A bad place is no
-/// error on Linux, so only [`crate::args::NotCopied::Dying`] ends the call.
+/// All that the child needs of its family, and what the two have to do before its program begins.
+fn expects<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    memory: Memory,
+    at_its_end: Option<Signal>,
+    told: &Told,
+) -> Result<Unborn<S>, Early> {
+    let member = &me.process.family.member;
+    let child = member.expects(&mut cx.at, at_its_end, memory);
+    let mut child = child.map_err(|why| no_child(cx, me, why))?;
+    if told.to_itself.is_some() {
+        child.begins_with_an_alert()
+    }
+    if told.to_its_parent.is_some() {
+        child.begins_behind_its_parent(&mut cx.at)
+    }
+    Ok(child)
+}
+/// [`tells`] the parent of a child, and lets the child begin.
 fn tell_parent<S: Sys>(
     cx: &mut Cx<'_, S>,
     place: Place<ParentTid>,
     child: Pid,
     its_member: &Member<S>,
 ) -> Result<(), Early> {
-    let put = place.put(cx, Tid::first_of(child).into());
+    let told = tells(cx, Some(place), Tid::first_of(child));
     // Also if this one has been killed there.
-    if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
+    if told.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
         its_member.may_begin(&mut cx.at)
     }
-    match put {
-        Ok(()) => Ok(()),
-        Err(crate::args::NotCopied::Fault) if !wrong!(ABadPlaceRefusesTheFork) => Ok(()),
-        Err(crate::args::NotCopied::Dying) if wrong!(ADyingCloneStillAnswers) => Ok(()),
-        Err(why) => Err(why.into()),
-    }
+    told
 }
 arguments! {
     pub(crate) struct Wait4Args {
@@ -402,14 +532,14 @@ fn end_of_one<S: Sys>(
 arguments! {
     pub(crate) struct ExitArgs { code: ExitCode }
 }
-/// _exit(2), "C library/kernel differences": only this thread ends. Each process has just one before slice 4, so that is
-/// the whole process. Nobody reads an answer.
+/// _exit(2), "C library/kernel differences": only this thread ends. If it's the last one, so does the process, with this code. Nobody
+/// reads an answer.
 pub(crate) fn exit<S: Sys>(
     cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
     args: ExitArgs,
 ) -> Result<(), Early> {
-    cx.end_process(Status::Exited(args.code.read()).into());
+    cx.end_thread(Status::Exited(args.code.read()).into());
     Err(Early::Dying)
 }
 arguments! {
@@ -438,8 +568,10 @@ pub(crate) fn getppid<S: Sys>(
 }
 /// gettid(2)
 pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Tid, Early> {
-    // Each process has only its first thread before slice 4.
-    getpid(cx, me).map(Tid::first_of)
+    if wrong!(EveryThreadHasTheProcessesNumber) {
+        return getpid(cx, me).map(Tid::first_of);
+    }
+    Ok(me.family.tid)
 }
 impl From<Stays> for Early {
     fn from(why: Stays) -> Self {
@@ -448,6 +580,7 @@ impl From<Stays> for Early {
             Stays::NotMine => Errno::ESRCH.into(),
             Stays::IsAnother => Errno::EACCES.into(),
             Stays::NotAllowed => Errno::EPERM.into(),
+            Stays::IsAThread => Errno::EINVAL.into(),
         }
     }
 }

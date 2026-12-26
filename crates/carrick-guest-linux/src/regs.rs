@@ -143,6 +143,9 @@ pub trait LinuxRegs: UserRegs + Clone {
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
     /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
+    /// The thread finds its own data by this: `CLONE_SETTLS`. On x86-64 it's where FS begins, and EPERM for an address that no program can
+    /// have. On arm64 it can be any number.
+    fn thread_pointer(extra: &mut Self::Extra, to: Arg) -> Result<(), Errno>;
     /// Where the program's stack is now. It can be any number.
     fn sp(&self) -> Word;
 
@@ -336,6 +339,11 @@ mod x86_impl {
                 SegmentBase::Fs | SegmentBase::Gs => &mut extra.gs_base,
             }))
         }
+        fn thread_pointer(extra: &mut Self::Extra, to: Arg) -> Result<(), Errno> {
+            let to = to.address().ok_or(Errno::EPERM)?;
+            extra.fs_base = to.get();
+            Ok(())
+        }
         fn sp(&self) -> Word {
             Word::from(self.rsp)
         }
@@ -500,6 +508,10 @@ mod arm64_impl {
         }
         fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
             None
+        }
+        fn thread_pointer(extra: &mut Self::Extra, to: Arg) -> Result<(), Errno> {
+            extra.tpidr = to.any::<RegVal>().get();
+            Ok(())
         }
         fn sp(&self) -> Word {
             Word::from(self.sp)

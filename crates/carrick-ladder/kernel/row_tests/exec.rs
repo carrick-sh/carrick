@@ -150,6 +150,8 @@ impl Execs {
 }
 
 pub(super) struct Exec {
+    /// For the rows of `members.rs`. A kernel file has room for four personalities, so those have none of their own.
+    crew: members::Crew,
     threads: Pool<ExecThread>,
     processes: Pool<ExecProcess>,
 }
@@ -158,6 +160,7 @@ impl Exec {
         let lent = Machine::memory().keep(at, Gate::new(Lent(None)))?;
         LENT.store(ptr::from_ref(lent).cast_mut(), Relaxed);
         Ok(Exec {
+            crew: members::Crew::new(),
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
         })
@@ -172,6 +175,9 @@ impl Personality<Machine> for Exec {
         at: &mut At<'_, Top>,
         what: &Launch<Machine>,
     ) -> Result<Roles<Machine>, StartError> {
+        if let Some(roles) = self.crew.admit(at, &what.payload) {
+            return Ok(roles?);
+        }
         let (does, how) = Execs::read(&what.payload);
         let process = Ref::new(at, &self.processes, ExecProcess)?;
         let thread = ExecThread {

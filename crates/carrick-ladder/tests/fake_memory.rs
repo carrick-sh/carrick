@@ -21,6 +21,8 @@ mod shared_tests;
 mod space_tests;
 #[path = "fake_memory/unused.rs"]
 mod unused;
+#[path = "fake_memory/whose.rs"]
+mod whose;
 
 use carrick_arch::{Access, Arch, CpuId, KernelStack, PAGE, Pages, Trap, UserVa, VaRange};
 use carrick_bare::{Meeting, Shared, Stays};

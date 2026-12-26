@@ -1,0 +1,258 @@
+//! Several threads in one process: who may still come, who hears that it has to go, and who is the last (`SLICE4.md` 5, meetings 1
+//! to 9).
+//!
+//! Each thread lives its whole life here, from its first look to its last act, on a CPU of its own. That takes locks dozens of times, so
+//! nobody can try all orders. Each scenario tries those with a few forced switches: a CPU stops in the middle, though it could go on. If a
+//! thread sleeps or a CPU waits for a lock, the switch is free.
+//!
+//! An end tells [one thread at once](crate::process::AT_ONCE) here, and whoever leaves tells the next.
+use super::{
+    family::{Its, add, knows_of_its_end, launch},
+    machine::{
+        beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
+        start, wait_for,
+    },
+    platform::{Loom, top, whole},
+};
+use crate::{
+    Cx, Kill, Process, Thread,
+    process::{Got, Want},
+};
+use carrick_linux_abi::{ExitCode, Status};
+use carrick_mem::Ref;
+use carrick_sync::{At, Top};
+use carrick_wire::{End, How};
+use loom::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
+use std::{cell::Cell, sync::Arc};
+
+scenarios! {
+    two_last_ones = two_last_ones::<ONE>, Some(2);
+    the_last_one_and_an_end = the_last_one_and_an_end::<ONE>, Some(2);
+    an_end_in_portions = an_end_in_portions::<ONE>, Some(1);
+    a_thread_joins_beside_an_end = a_thread_joins_beside::<OfTheProcess, ONE>, Some(2);
+    a_thread_joins_beside_the_containers_end = a_thread_joins_beside::<OfTheContainer, ONE>, Some(2);
+    a_thread_joins_beside_one_who_wants_to_be_alone = a_thread_joins_beside_the_lone_one::<ONE>, Some(2);
+    alone_and_a_kill = alone_and_a_kill::<ONE>, Some(1);
+    two_want_to_be_alone = two_want_to_be_alone::<ONE>, Some(2);
+    alone_beside_one_who_goes = alone_beside_one_who_goes::<ONE>, Some(2);
+}
+
+type Machine<const ONE: bool> = Loom<ONE>;
+type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
+std::thread_local! {
+    /// How many threads were alone in this order.
+    static WAS_ALONE: Cell<u32> = const { Cell::new(0) };
+}
+fn exited(code: u32) -> End {
+    Status::Exited(ExitCode::new(code).expect("a small one")).into()
+}
+/// Its program goes by itself. If it's the last one, this is how the process has ended.
+fn goes<const CODE: u32, const ONE: bool>(cx: Cpu<'_, '_, ONE>, _: &Its<Machine<ONE>>) {
+    cx.end_thread(exited(CODE))
+}
+/// It sleeps until it has to go.
+fn sleeps<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Machine<ONE>>) {
+    its.sleeps(cx)
+}
+fn never_runs<const ONE: bool>(_: Cpu<'_, '_, ONE>, _: &Its<Machine<ONE>>) {
+    panic!("a thread runs its program, and its process had ended before it came")
+}
+fn code_of<const ONE: bool>(process: Ref<Process<Machine<ONE>>>) -> End {
+    let Some(Got::Closed(end)) = process.members.try_now(&mut top(), &Want::Closed) else {
+        panic!("all threads have gone, and the process hasn't ended")
+    };
+    drop(process);
+    nothing_is_left::<ONE>();
+    end
+}
+
+/// Two threads, and each goes by itself at the same moment. One of them is the last, and says how the process has ended.
+fn two_last_ones<const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, goes::<2, ONE>);
+        beside::<ONE>(run_the_last::<ONE>);
+        goes::<1, ONE>(cx, its)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    let end = code_of(process);
+    assert!([1, 2].map(exited).contains(&end), "how it ended: {end:?}")
+}
+/// One thread goes by itself, and the other ends the process. That one is still there, so nobody else has been the last.
+fn the_last_one_and_an_end<const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, goes::<2, ONE>);
+        beside::<ONE>(run_the_last::<ONE>);
+        cx.end_process(exited(7));
+        knows_of_its_end(cx)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    assert_eq!(code_of(process), exited(7), "how it ended")
+}
+/// The last of three threads ends the process, and the other two sleep, or are about to. The end tells only one of them.
+fn an_end_in_portions<const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, sleeps::<ONE>);
+        its.gets_a_sibling(cx, |cx, _| {
+            cx.end_process(exited(7));
+            knows_of_its_end(cx)
+        });
+        (0..2).for_each(|_| beside::<ONE>(run_the_last::<ONE>));
+        its.sleeps(cx)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    assert_eq!(code_of(process), exited(7), "how it ended")
+}
+
+/// Who ends the process.
+trait Ends {
+    fn end<const ONE: bool>(process: &Process<Machine<ONE>>, at: &mut At<'_, Top>);
+}
+struct OfTheProcess;
+impl Ends for OfTheProcess {
+    fn end<const ONE: bool>(process: &Process<Machine<ONE>>, at: &mut At<'_, Top>) {
+        process.end(at, Kill::Asked)
+    }
+}
+struct OfTheContainer;
+impl Ends for OfTheContainer {
+    fn end<const ONE: bool>(process: &Process<Machine<ONE>>, at: &mut At<'_, Top>) {
+        process.container().end(at, Kill::Asked)
+    }
+}
+/// A thread makes another one just as somebody ends the process. That one is there before the end and hears of it, or it never was.
+fn a_thread_joins_beside<W: Ends, const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        let ready = its.sibling(cx, never_runs::<ONE>);
+        let (process, ended) = (cx.process().clone(), Arc::new(AtomicBool::new(false)));
+        let says = ended.clone();
+        beside::<ONE>(move || {
+            W::end(&process, &mut top());
+            says.store(true, Release)
+        });
+        let was_ended = ended.load(Acquire);
+        if its.adds(cx, ready).is_ok() {
+            assert!(!was_ended, "a thread comes after its process has ended")
+        } else {
+            knows_of_its_end(cx)
+        }
+        join_all::<ONE>();
+        knows_of_its_end(cx)
+    });
+    // The new one last, if there is one. By then it has to go.
+    run_all::<ONE>();
+    let end = code_of(process);
+    assert_eq!(end.how, How::Killed, "how it ended")
+}
+
+/// This thread wants to be alone. It says whether it was, or its process had to go.
+fn is_alone<const ONE: bool>(cx: Cpu<'_, '_, ONE>) -> bool {
+    match cx.narrow() {
+        Ok(sole) => {
+            let us = cx.thread().id();
+            let has_another = cx.process().has_another(&mut cx.at.lend(), us);
+            assert!(
+                !has_another,
+                "a thread is alone, and another is still there"
+            );
+            WAS_ALONE.set(WAS_ALONE.get() + 1);
+            cx.reopen(sole);
+            true
+        }
+        Err(_) => {
+            knows_of_its_end(cx);
+            false
+        }
+    }
+}
+/// A thread makes another one just as the first wants to be alone. The new one goes too, or it never was.
+fn a_thread_joins_beside_the_lone_one<const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, |cx, its| {
+            let ready = its.sibling(cx, sleeps::<ONE>);
+            reach::<ONE>(1);
+            if its.adds(cx, ready).is_ok() {
+                its.sleeps(cx)
+            }
+            knows_of_its_end(cx)
+        });
+        // The new one too, once its maker has gone.
+        beside::<ONE>(run_all::<ONE>);
+        wait_for::<ONE>(1);
+        assert!(is_alone(cx), "nobody ends it");
+        goes::<1, ONE>(cx, its)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    assert_eq!(code_of(process), exited(1), "how it ended")
+}
+/// Somebody ends the process while its first thread wants to be alone. Whenever that comes, the thread hears of it.
+fn alone_and_a_kill<const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, sleeps::<ONE>);
+        beside::<ONE>(run_the_last::<ONE>);
+        let process = cx.process().clone();
+        beside::<ONE>(move || process.end(&mut top(), Kill::Asked));
+        is_alone(cx);
+        its.sleeps(cx);
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    assert_eq!(code_of(process).how, How::Killed, "how it ended")
+}
+/// Two threads want to be alone. One of them is, and the other one goes.
+fn two_want_to_be_alone<const ONE: bool>() {
+    WAS_ALONE.set(0);
+    start::<ONE>(add);
+    fn wants<const CODE: u32, const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Machine<ONE>>) {
+        if is_alone(cx) {
+            goes::<CODE, ONE>(cx, its)
+        }
+    }
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, wants::<2, ONE>);
+        beside::<ONE>(run_the_last::<ONE>);
+        wants::<1, ONE>(cx, its)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    assert_eq!(WAS_ALONE.get(), 1, "how many were alone");
+    let end = code_of(process);
+    assert!([1, 2].map(exited).contains(&end), "how it ended: {end:?}")
+}
+/// The other thread is on its way out by itself. The first is alone only once that one has let go of the memory, and its CPU too.
+fn alone_beside_one_who_goes<const ONE: bool>() {
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        let other = its.gets_a_sibling(cx, goes::<2, ONE>);
+        beside::<ONE>(run_the_last::<ONE>);
+        assert!(is_alone(cx), "nobody ends it");
+        assert!(
+            has_no_memory(&other),
+            "a thread is alone, and another still has its memory"
+        );
+        drop(other);
+        goes::<1, ONE>(cx, its)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    assert_eq!(code_of(process), exited(1), "how it ended")
+}
+fn has_no_memory<const ONE: bool>(thread: &Thread<Machine<ONE>>) -> bool {
+    use carrick_sync::AtomPtr;
+    thread
+        .space
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .is_null()
+}

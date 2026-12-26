@@ -8,7 +8,7 @@ use super::{
     fewer_in_the_model, signal, tests_beside, wrong,
 };
 use carrick_arch::UserVa;
-use carrick_kernel::{ForkReady, Forked};
+use carrick_kernel::{ForkReady, Forked, SiblingReady};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Group, Itself, Orphans, Pid, Sees, Session, Signal, SignalSet,
     Status, Tid, ToGroup, WaitOptions, Whom,
@@ -86,7 +86,12 @@ impl<S: Sys> Pooled for Family<S> {
             // Its launch has failed before it could begin, so nobody was there to forget its number.
             let never_began = match known.people.get(&Pid::FIRST).map(|number| &number.person) {
                 Some(Person::Comes) => !wrong!(WhoNeverBeganStays),
-                Some(Person::Lives { .. } | Person::Left { .. } | Person::OnlyAName(_)) => {
+                Some(
+                    Person::Thread { .. }
+                    | Person::Lives { .. }
+                    | Person::Left { .. }
+                    | Person::OnlyAName(_),
+                ) => {
                     wrong!(ALivingFirstJustGoes)
                 }
                 None => false,
@@ -123,8 +128,8 @@ impl<S: Sys> Law for Known<S> {
     /// Nobody waits for it: a parent waits for its own [`Children`].
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// What has a number that is taken: a process, and a group and a session that it has made. They can outlive it, and then nobody
-/// else may be called so (#4694, fact 9). credentials(7) has all three.
+/// What has a number that is taken: a process, or one of its other threads, and a group and a session that a process has made. They can
+/// outlive it, and then nobody else may be called so (#4694, fact 9). credentials(7) has all of them.
 struct Number<S: Sys> {
     person: Person<S>,
     /// So many are in the group with this number, those that have ended too. Without any there is no such group.
@@ -179,6 +184,9 @@ enum Person<S: Sys> {
         belongs: Belongs,
         about: Ref<About<S>>,
     },
+    /// A thread of this process that isn't its first. It has a number like anybody else, and nothing more here: whoever means it by that
+    /// number means its process, or a part of that.
+    Thread { of: Pid },
     /// Nobody is called so any more, but a group or a session still is. If it's a group, that is in this session: whoever has made
     /// it couldn't leave for another one while there was somebody in it.
     OnlyAName(Session),
@@ -187,7 +195,7 @@ impl<S: Sys> Person<S> {
     fn belongs(&self) -> Option<Belongs> {
         match self {
             Person::Lives { belongs, .. } | Person::Left { belongs, .. } => Some(*belongs),
-            Person::Comes | Person::OnlyAName(_) => None,
+            Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
         }
     }
     fn about(&self) -> Option<&Ref<About<S>>> {
@@ -195,7 +203,7 @@ impl<S: Sys> Person<S> {
             Person::Lives { member, .. } => Some(&member.about),
             Person::Left { .. } if wrong!(TheDeadHaveNoLimits) => None,
             Person::Left { about, .. } => Some(about),
-            Person::Comes | Person::OnlyAName(_) => None,
+            Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
         }
     }
 }
@@ -247,6 +255,8 @@ pub(crate) enum Stays {
     IsAnother,
     /// EPERM
     NotAllowed,
+    /// It's a thread, and not its process's first: EINVAL.
+    IsAThread,
 }
 /// One of those whom a call means, in the hold of the family's lock that has found it.
 pub(crate) enum Found<'a, S: Sys> {
@@ -314,17 +324,32 @@ impl<S: Sys> Known<S> {
         self.one_more(belongs);
         belongs
     }
+    /// The process that a thread belongs to, dead or alive. `None` if no thread has this number. Every call that takes the number of a
+    /// process or of a thread asks here (credentials(7)), but for those that want a process and nothing else.
+    fn process_of(&self, thread: Tid) -> Option<Pid> {
+        let number = Pid::new(thread.get())?;
+        match self.people.get(&number)?.person {
+            Person::Thread { .. } if wrong!(NobodyHasASecondThread) => None,
+            Person::Thread { of } => Some(of),
+            Person::Lives { .. } | Person::Left { .. } => Some(number),
+            Person::Comes | Person::OnlyAName(_) => None,
+        }
+    }
     fn living(&self, who: Pid) -> Option<&Ref<Member<S>>> {
         match &self.people.get(&who)?.person {
             Person::Lives { member, .. } => Some(member),
-            Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => None,
+            Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
+                None
+            }
         }
     }
     /// What it runs on, if it lives.
     fn runs(&self, who: Pid) -> Option<&Forked<S>> {
         match &self.people.get(&who)?.person {
             Person::Lives { runs, .. } => runs.as_ref(),
-            Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => None,
+            Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
+                None
+            }
         }
     }
     /// Also if it has ended, until somebody has waited for it.
@@ -336,7 +361,7 @@ impl<S: Sys> Known<S> {
         let number = self.people.get(&group.maker())?;
         let session = match &number.person {
             Person::OnlyAName(session) => Some(*session),
-            Person::Comes | Person::Lives { .. } | Person::Left { .. } => {
+            Person::Comes | Person::Thread { .. } | Person::Lives { .. } | Person::Left { .. } => {
                 number.person.belongs().map(|its| its.session)
             }
         };
@@ -378,8 +403,8 @@ impl<S: Sys> Known<S> {
             "nobody is called so, and somebody is forgotten",
         );
         let Some(belongs) = number.person.belongs() else {
-            let comes = matches!(number.person, Person::Comes);
-            check(comes, "somebody is forgotten twice");
+            let is_a_number = matches!(number.person, Person::Comes | Person::Thread { .. });
+            check(is_a_number, "somebody is forgotten twice");
             return self.people.remove(&pid).map(|number| number.person);
         };
         let gone = mem::replace(&mut number.person, Person::OnlyAName(belongs.session));
@@ -407,7 +432,7 @@ impl<S: Sys> Known<S> {
             Some(Person::Lives { belongs, .. } | Person::Left { belongs, .. }) => {
                 mem::replace(belongs, to)
             }
-            Some(Person::Comes | Person::OnlyAName(_)) | None => {
+            Some(Person::Comes | Person::Thread { .. } | Person::OnlyAName(_)) | None => {
                 stop("somebody moves who isn't there")
             }
         };
@@ -433,7 +458,9 @@ impl<S: Sys> Known<S> {
     fn stands_with(&self, who: Pid) -> Option<&Ref<Member<S>>> {
         match &self.people.get(&who)?.person {
             Person::Lives { parent, .. } => parent.and_then(|parent| self.living(parent)),
-            Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => None,
+            Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
+                None
+            }
         }
     }
     /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
@@ -458,7 +485,7 @@ impl<S: Sys> Known<S> {
                 let the_rest = (member.children).with(at, |all, _| all.news_of_the_first());
                 (*parent, *belongs, member.about.clone(), the_rest)
             }
-            Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => {
+            Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
                 stop("a process leaves that isn't there")
             }
         };
@@ -798,7 +825,7 @@ impl<S: Sys> Leaving<S> {
             match known.people.get_mut(&pid).map(|number| &mut number.person) {
                 Some(Person::Lives { parent, .. }) => *parent = heir.map(|heir| heir.pid),
                 Some(Person::Left { .. }) => {}
-                Some(Person::Comes | Person::OnlyAName(_)) | None => {
+                Some(Person::Comes | Person::Thread { .. } | Person::OnlyAName(_)) | None => {
                     stop("a child that nobody knows")
                 }
             }
@@ -899,9 +926,23 @@ impl State for MayBegin {
 /// What a child hears that has something to do before its program begins. It's told in the hold in which the child comes, so it
 /// can't be too late, whatever its parent does next. The other alert is that of `signal/state.rs`.
 pub(crate) const BEGINS: Alert = Alert::new(2);
-/// Whose thread that is, if there is one with this number. Before slice 4 a process has only its first thread.
-pub(crate) fn process_of(thread: Tid) -> Option<Pid> {
-    Pid::new(thread.get()).filter(|process| Tid::first_of(*process) == thread)
+/// A number that nobody else has, for another thread of a process. Nobody can find that yet.
+#[must_use = "its number is taken: it `has_a_thread`, or it `never_comes`"]
+pub(crate) struct Newcomer {
+    number: Pid,
+    begins: Begins,
+}
+/// How a new thread comes to its program's first instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Begins {
+    AtOnce,
+    /// It has something to do before that, and hears [`BEGINS`].
+    WithAnAlert,
+}
+impl Newcomer {
+    pub(crate) fn tid(&self) -> Tid {
+        Tid::first_of(self.number)
+    }
 }
 /// Why a fork comes to nothing in its last step.
 #[derive(Debug)]
@@ -1017,16 +1058,23 @@ impl<S: Sys> Member<S> {
     /// Somebody may wait for it before the caller has looked. Then that was still true when it asked, as on Linux.
     pub(crate) fn finds(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> Option<Ref<About<S>>> {
         let who = match who {
-            Some(who) if !wrong!(EverybodyIsTheCaller) => process_of(who)?,
+            Some(who) if !wrong!(EverybodyIsTheCaller) => who,
             _ => return Some(self.about.clone()),
         };
         (self.family.known).with(at, |known, _| {
-            known.people.get(&who)?.person.about().cloned()
+            let process = known.process_of(who)?;
+            known.people.get(&process)?.person.about().cloned()
         })
     }
-    /// Whether that is this process, by its number or as `None`.
-    pub(crate) fn is(&self, who: Option<Tid>) -> bool {
-        who.is_none_or(|who| process_of(who) == Some(self.pid) && !wrong!(ItsNumberIsAnother))
+    /// Whether that is this process, by the number of any of its threads or as `None`.
+    pub(crate) fn is(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> bool {
+        let Some(who) = who else { return true };
+        let process = self.process_of(at, who);
+        process == Some(self.pid) && !wrong!(ItsNumberIsAnother)
+    }
+    /// The process that this thread belongs to, dead or alive. `None` if nobody is called so.
+    pub(crate) fn process_of(&self, at: &mut At<'_, Top>, thread: Tid) -> Option<Pid> {
+        (self.family.known).with(at, |known, _| known.process_of(thread))
     }
     fn group_now(&self, known: &Known<S>) -> Group {
         must(known.belongs(self.pid), ASKS).group
@@ -1034,8 +1082,10 @@ impl<S: Sys> Member<S> {
     /// The group and the session of whoever has this number, dead or alive: getpgid(2), getsid(2). `who` is `None` for this process.
     /// `None` comes back if nobody is called so.
     pub(crate) fn belongs(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> Option<Belongs> {
-        let who = who.map_or(Some(self.pid), process_of)?;
-        (self.family.known).with(at, |known, _| known.belongs(who))
+        (self.family.known).with(at, |known, _| {
+            let who = who.map_or(Some(self.pid), |who| known.process_of(who));
+            known.belongs(who?)
+        })
     }
     /// setpgid(2). A process moves itself or a child, also one that has ended. Both are in one session, and so is the group. That is
     /// there already, or it's the one that has the number of whoever moves. Whoever leads a session never leaves its group.
@@ -1045,11 +1095,15 @@ impl<S: Sys> Member<S> {
     ///
     /// The page doesn't have these three, and Linux does (6.12, x86-64): whoever is no child is ESRCH even if the group is bad too. A
     /// leader hears EPERM even if it wouldn't move at all. And of two mistakes that a child makes, its session comes first, then
-    /// that it is another program, and then the group.
+    /// that it is another program, and then the group. The number of a thread that isn't its process's first is EINVAL, whoever has it.
     pub(crate) fn moves(&self, at: &mut At<'_, Top>, to: ToGroup) -> Result<(), Stays> {
-        let who = to.who.map_or(Some(self.pid), process_of);
-        let who = who.ok_or(Stays::NotMine)?;
         self.family.known.with(at, |known, at| {
+            let process_of = |thread| {
+                let process = known.process_of(thread).ok_or(Stays::NotMine)?;
+                let is_first = Tid::first_of(process) == thread;
+                is_first.then_some(process).ok_or(Stays::IsAThread)
+            };
+            let who = to.who.map_or(Ok(self.pid), process_of)?;
             let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.one(who, Sees::All).copied();
             let child = self.children.with(at, child);
             let parent = if who == self.pid {
@@ -1149,7 +1203,11 @@ impl<S: Sys> Member<S> {
             let mut anybody = false;
             let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
             let (first, last, group) = match Means::new(whom, || self.group_now(known)) {
-                Means::One(one) => (one, one, None),
+                // Any of its threads stands for it.
+                Means::One(one) => {
+                    let one = known.process_of(Tid::first_of(one)).unwrap_or(one);
+                    (one, one, None)
+                }
                 Means::Group(group) => (Pid::FIRST, highest, Some(group)),
                 Means::All => (Pid::FIRST, highest, None),
             };
@@ -1165,7 +1223,10 @@ impl<S: Sys> Member<S> {
                         Found::Lives { member, runs }
                     }
                     Person::Left { .. } if !wrong!(WhoeverIsOverIsNobody) => Found::Over,
-                    Person::Left { .. } | Person::Comes | Person::OnlyAName(_) => continue,
+                    Person::Left { .. }
+                    | Person::Comes
+                    | Person::Thread { .. }
+                    | Person::OnlyAName(_) => continue,
                 };
                 if (group.is_none() || its == group) && !left_out(pid) {
                     anybody = true;
@@ -1289,6 +1350,57 @@ impl<S: Sys> Member<S> {
             self.forgets(at, pid)
         }
         done.map(|_| pid)
+    }
+    /// A number for another thread of this process.
+    pub(crate) fn expects_a_thread(
+        &self,
+        at: &mut At<'_, Top>,
+        begins: Begins,
+    ) -> Result<Newcomer, NoChild> {
+        let place = Vacant::new(at)?;
+        let number = (self.family.known).with(at, |known, _| known.takes_a_number(place));
+        let number = number.ok_or(NoChild::NoNumber)?;
+        Ok(Newcomer { number, begins })
+    }
+    /// The rest of what it needs has failed.
+    pub(crate) fn never_comes_a_thread(&self, at: &mut At<'_, Top>, new: Newcomer) {
+        self.never_came(at, new.number)
+    }
+    /// The thread is there from now on, and whoever finds its number finds this process. That is one hold of the family's lock, so nobody
+    /// finds the one without the other. If this thread has to go, there never was another one.
+    pub(crate) fn has_a_thread(
+        &self,
+        at: &mut At<'_, Top>,
+        ready: SiblingReady<'_, S>,
+        new: Newcomer,
+    ) -> Result<Tid, Killed> {
+        let tid = new.tid();
+        let Newcomer { number, begins } = new;
+        let done = self.family.known.with(at, |known, at| {
+            let thread = ready.commit(at, |_| Ok::<_, Killed>(()))?;
+            match begins {
+                Begins::AtOnce => {}
+                Begins::WithAnAlert => thread.post(at, BEGINS),
+            }
+            let its = must(
+                known.people.get_mut(&number),
+                "a thread begins, and nobody has kept its number",
+            );
+            its.person = Person::Thread { of: self.pid };
+            Ok(())
+        });
+        if done.is_err() {
+            self.never_came(at, number)
+        }
+        done.map(|()| tid)
+    }
+    /// It's on its way out, and nobody finds it any more. Its number is free again. The first thread's stays with the process.
+    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid) {
+        if tid == Tid::first_of(self.pid) || wrong!(AThreadsNumberStaysTaken) {
+            return;
+        }
+        let number = must(Pid::new(tid.get()), IS_A_NUMBER);
+        drop((self.family.known).with(at, |known, _| known.forgets(number)))
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.
     ///

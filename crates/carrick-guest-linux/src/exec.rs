@@ -49,7 +49,7 @@ use crate::{
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Told,
+    BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Tid, Told,
 };
 use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
@@ -77,6 +77,10 @@ where
         return Err(Errno::EACCES.into());
     }
     let memory = new_memory(cx, me, &space)?;
+    // Slice 4: it takes the process's number then, and the first thread has to go like all others.
+    if me.family.tid != Tid::first_of(me.process.family.member.pid()) {
+        return Err(Early::Unwritten);
+    }
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]

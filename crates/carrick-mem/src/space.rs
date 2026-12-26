@@ -18,9 +18,11 @@ use core::{iter, mem, ops::ControlFlow, ptr::null, sync::atomic};
 mod nearby;
 mod there;
 mod unused;
+mod whose;
 use nearby::Nearby;
 pub use there::{AreThere, Behind};
 pub(crate) use unused::{Looked, Settled};
+pub use whose::{SharedPlace, SpaceNr, Whose};
 
 pub struct Space<S: Sys> {
     /// Whoever changes what is mapped, or copies it, has this all the while. So nobody else changes it in between, though
@@ -1332,6 +1334,10 @@ impl<S: Sys> Space<S> {
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {
         self.last.one_more(at)
+    }
+    /// Whether more than one program has it. That may change as soon as this has answered.
+    pub fn others_have_it<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.last.has_several(at)
     }
     /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
     /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.

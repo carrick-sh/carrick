@@ -36,7 +36,7 @@ use core::{
     ptr::{self, NonNull, null_mut},
     sync::atomic::{
         AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
-        Ordering::{Acquire, Relaxed, Release},
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
 
@@ -59,6 +59,7 @@ macro_rules! toy {
 mod exec;
 mod family;
 mod idle_check;
+mod members;
 mod programs;
 mod threads;
 mod times;
@@ -165,6 +166,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         family::row,
         times::row,
         exec::row,
+        members::row,
     ];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");

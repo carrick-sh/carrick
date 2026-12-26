@@ -4,7 +4,7 @@
     reason = "a late `nudge` reads a seat's CPU, and the rest is `Platform`'s own"
 )]
 use crate::{
-    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit,
+    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
     drain::catch_up,
     drain_here, last_words,
     trace::{count, noted, out, trace},
@@ -279,6 +279,12 @@ fn errand<'a, A: Arch>() -> Option<&'a Errand> {
     let seat = Desk::<A>::here().seat.get()?;
     // SAFETY: the thread runs here and asks for itself, so it is there until it has the answer.
     Some(unsafe { &seat.as_ref().thread::<A>().as_ref().errand })
+}
+/// The running thread. `None` if this CPU is on its own stack.
+pub(crate) fn runs_here<A: Arch>() -> Option<ThreadId> {
+    let seat = Desk::<A>::here().seat.get()?;
+    // SAFETY: as in `errand`.
+    Some(unsafe { seat.as_ref().thread::<A>().as_ref() }.id())
 }
 // SAFETY: the lock is one real spinlock. A thread's `park` runs once its CPU is off its stack, and
 // `queue` puts it into the run queue, which gives it to one CPU. A CPU's list and clock are in its own

@@ -6,7 +6,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{Found, Remains, process_of},
+    family::{Found, Remains},
     linux::{Early, LinuxThread},
     tests_beside,
 };
@@ -311,8 +311,7 @@ impl<'a, S: Sys> Writer<'a, S> {
     }
 }
 
-/// What a thread has said that nobody else ever asks for. Slice 4: a new thread begins with a copy too, but without the other
-/// stack, unless it was made as `vfork` does it: sigaltstack(2).
+/// What a thread has said that nobody else ever asks for.
 pub(crate) struct OfThread<S: Sys> {
     said: Locked<Said<S>, SignalsL, S>,
 }
@@ -363,6 +362,13 @@ impl<S: Sys> OfThread<S> {
             frame_room: None,
         });
         OfThread { said }
+    }
+    /// For another thread of the process. Two can't have one other stack, so it begins without: sigaltstack(2).
+    pub(crate) fn beside(&self, at: &mut At<'_, Top>) -> Self {
+        if wrong!(ANewThreadHasItsMakersStack) {
+            return self.copy(at);
+        }
+        OfThread::default()
     }
     pub(super) fn stack(&self, at: &mut At<'_, Top>) -> SigStack {
         self.said.with(at, |said, _| said.stack)
@@ -458,7 +464,8 @@ pub(crate) fn tkill<S: Sys>(
     args: TkillArgs,
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
-    let process = process_of(thread).ok_or(Errno::ESRCH)?;
+    let process = me.process.family.member.process_of(&mut cx.at, thread);
+    let process = process.ok_or(Errno::ESRCH)?;
     send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
 }
 arguments! {
@@ -477,7 +484,8 @@ pub(crate) fn tgkill<S: Sys>(
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
     let is_its = |process: &Pid| Tid::first_of(*process) == first || wrong!(AnyProcessHasTheThread);
-    let process = process_of(thread).filter(is_its);
+    let process = me.process.family.member.process_of(&mut cx.at, thread);
+    let process = process.filter(is_its);
     let process = process.ok_or(Errno::ESRCH)?;
     send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
 }
@@ -571,7 +579,7 @@ pub(crate) fn rt_sigsuspend<S: Sys>(
     args.mask_len.read()?;
     let these = args.mask.read().get(cx)?;
     let thread = cx.thread();
-    me.signals().suspends(&mut cx.at, these, thread);
+    me.signals().suspends(&mut cx.at, these, thread)?;
     pause(cx, me)
 }
 /// pause(2). Only x86-64 has it, and elsewhere the C library asks `rt_sigsuspend` or `ppoll`.

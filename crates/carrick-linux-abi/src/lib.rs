@@ -82,8 +82,8 @@ pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{First, Payload, Told};
 pub use pid::{
-    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
-    WaitOptions, WaitidOptions, WaitsFor, Whom,
+    Asked, ChildStack, ChildTid, CloneFlags, Group, Makes, NotAsked, ParentTid, Pid, Sees, Session,
+    Tid, ToGroup, WaitKind, WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
