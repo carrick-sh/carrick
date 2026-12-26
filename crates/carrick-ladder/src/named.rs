@@ -6,9 +6,11 @@
 //! a program, or changes its facts, runs each of its cases alone too: [`alone_too`]. Else chance would say whether that one is red, or
 //! somebody else's a week later.
 use crate::{
+    early::SLICES,
     facts::{self, Stumbles},
     plant::{How, Ran},
     programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
+    refused::{MILLIONS, is_unheard},
 };
 use carrick_wire::{Planted, Witness, wrong};
 use std::{env, ffi::OsStr};
@@ -31,7 +33,7 @@ enum Tries {
     /// Another part each time. Of a case that is alone it tries all.
     Some,
 }
-const BY_CASE: [ByCase; 4] = [
+const BY_CASE: [ByCase; 5] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -50,6 +52,11 @@ const BY_CASE: [ByCase; 4] = [
     ByCase {
         test: "carrick-ladder every_wait_may_take_a_while",
         cases: stumble,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder early::a_case_ends_as_its_facts_say",
+        cases: only_on_linux,
         tries: Tries::Some,
     },
 ];
@@ -93,9 +100,18 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     slice_2(arch).filter(its).collect()
 }
 
-/// The cases of these programs that stumble nowhere in a pull request. Most of them wait for a later slice.
+/// Carrick can't run them yet, so real Linux takes their memory and their children away: `src/loses.rs`. For that somebody has to hear
+/// each of their calls.
+pub fn only_on_linux(arch: TargetArch) -> Vec<&'static Case> {
+    let early = SLICES.iter().flat_map(|early| early.cases(arch));
+    let is_heard = |case: &&Case| !is_unheard(case.name) && !MILLIONS.contains(&case.name);
+    early.filter(is_heard).collect()
+}
+
+/// The cases of these programs that lose nothing in a pull request, neither on carrick nor on real Linux.
 pub fn waits(programs: &[&str], arch: TargetArch) -> Vec<&'static str> {
-    let stumble: Vec<_> = stumble(arch).iter().map(|case| case.name).collect();
+    let stumble = stumble(arch).into_iter().chain(only_on_linux(arch));
+    let stumble: Vec<_> = stumble.map(|case| case.name).collect();
     let its = facts::cases().filter(|its| programs.contains(&its.case.program));
     let its = its.map(|its| its.case.name);
     its.filter(|name| !stumble.contains(name) && !wrong!(NobodySaysWhoWaits))
@@ -287,11 +303,18 @@ mod tests {
     }
 
     #[test]
-    fn a_later_case_waits() {
+    fn a_case_that_nobody_can_hear_waits() {
         let arch = TargetArch::X86_64;
-        let new = ["forks_like_glibc", "stop_threads", "nobody"];
-        let later = ["stop_threads", "stop_threads-waits"];
-        assert_eq!(waits(&new, arch), later, "nobody hears of the later ones");
+        // Slice 4 brings `stop_threads`, and real Linux can say how it ends. Nobody hears `fork_signals`.
+        let new = ["forks_like_glibc", "stop_threads", "fork_signals", "nobody"];
+        assert_eq!(waits(&new, arch), ["fork_signals"], "nobody hears of it");
+        let on_linux = alone_too(
+            "carrick-ladder early::a_case_ends_as_its_facts_say",
+            &new,
+            arch,
+        );
+        let on_linux: Vec<_> = on_linux.iter().map(|case| case.name).collect();
+        assert_eq!(on_linux, ["stop_threads", "stop_threads-waits"]);
         let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
         let pass = pass.map(|case| (case, Some(MANUAL)));
         assert_eq!(have_to_pass(&new, arch), pass)

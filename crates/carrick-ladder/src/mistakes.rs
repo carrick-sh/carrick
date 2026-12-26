@@ -202,7 +202,7 @@ carrick_wire::mistakes! {
     /// A case without a record is ready for its review.
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
     /// The text says nothing of the cases that nobody can check yet.
-    NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
+    NobodySaysWhoWaits => ["carrick-ladder named::tests::a_case_that_nobody_can_hear_waits" says "nobody hears of it"];
     /// Nobody hears that a new test may notice nothing at all.
     NobodyAsksForItsMistake => ["carrick-ladder ready::tests::a_new_test_needs_a_mistake_or_a_reason" says "whom no mistake names"];
     /// Only new tests run beside busy processes, and not those with other lines.
