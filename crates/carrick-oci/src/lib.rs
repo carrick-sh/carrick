@@ -62,9 +62,13 @@ pub struct Limits {
     /// The most bytes that an image may have, as it is in the registry: the sum of the sizes of its settings and
     /// distinct layers, packed. Unpacked it can be larger (see [`TreeLimits::unpacked`]). A manifest or settings file
     /// never exceeds 4 MiB, and a token never exceeds 64 KiB, whatever this says.
+    ///
+    /// What has arrived whole stays in the store after a failed pull, until a clean-up.
     pub image: u64,
+    /// The most layers that an image may have. Refused from the manifest before any layer is requested.
+    pub layers: usize,
     /// How long a registry may say nothing at all, or take for one step of the transfer. After that the pull ends with
-    /// [`Error::Silent`].
+    /// [`Error::Silent`]. [`Duration::MAX`] switches this limit off.
     ///
     /// This covers name lookup, connecting (including any proxy `CONNECT` and the TLS handshake), and each whole
     /// manifest, manifest list, redirect response, or token exchange. For a blob (an image's settings or a layer), the
@@ -76,11 +80,20 @@ pub struct Limits {
     pub silence: Duration,
     /// How long one whole [`Store::pull`] may take from start to finish, including name lookup, connecting, the TLS
     /// handshake, redirects, token exchanges and retries, every manifest and blob, and any time spent waiting or inside
-    /// [`Watch`]. After that the pull ends with [`Error::TookTooLong`].
+    /// [`Watch`]. After that the pull ends with [`Error::TookTooLong`]. [`Duration::MAX`] switches this limit off.
     ///
-    /// A local store lock (`blobs.lock` or `names.lock`) has no OS timer of its own, so a pull blocked on another
-    /// process's clean-up or removal checks this limit as soon as the lock is free (and notifies [`Step::Waits`] before
-    /// blocking so the caller can stop immediately).
+    /// The default of 2 hours carries about 9 GB (8.4 GiB) on a 10 Mbit/s line (and over 80 GiB at 100 Mbit/s). When
+    /// the limit runs out, the layer under way is discarded and begins again from its first byte at the next pull,
+    /// while layers that already arrived whole stay in the store. A single layer larger than what fits into `pull` on
+    /// the current line needs a larger limit.
+    ///
+    /// This limit is checked between steps (requests, reads, and after `blobs.lock`), so a blob that is already in the
+    /// store is read and hashed whole before the next check.
+    ///
+    /// `blobs.lock` has no OS timer of its own: a pull blocked on another process's clean-up notifies [`Step::Waits`]
+    /// before blocking and checks this limit as soon as the lock is free. `names.lock` is taken only at the end, after
+    /// every blob has arrived and been synced (also notifying [`Step::Waits`] before blocking); once it is free the
+    /// pull finishes naming the image without failing with [`Error::TookTooLong`].
     pub pull: Duration,
 }
 
@@ -91,14 +104,14 @@ impl Limits {
 }
 
 impl Default for Limits {
-    /// 64 GiB packed, 60 seconds of silence (about 270 bytes a second for a 16 KiB TLS record), and 30 minutes for a
-    /// whole pull. Thirty minutes is long enough for a multi-gigabyte image on a modest 10 Mbps connection (about 2.2
-    /// GiB, or over 20 GiB at 100 Mbps), yet keeps a slow or hostile registry from holding a pull open for hours.
+    /// 64 GiB packed, at most 512 layers (Docker's own limit is 128), 60 seconds of silence (about 270 bytes a second
+    /// for a 16 KiB TLS record), and 2 hours for a whole pull (about 9 GB / 8.4 GiB at 10 Mbit/s).
     fn default() -> Limits {
         Limits {
             image: 64 << 30,
+            layers: 512,
             silence: Duration::from_secs(60),
-            pull: Duration::from_secs(30 * 60),
+            pull: Duration::from_secs(2 * 60 * 60),
         }
     }
 }

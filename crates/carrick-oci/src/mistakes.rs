@@ -70,6 +70,8 @@ carrick_wire::mistakes! {
     AnyLengthWillDo => ["carrick-oci hostile::a_document_that_is_too_long_is_refused" says "its bytes have another digest"];
     /// Nobody adds up what the layers have before the first one is asked for.
     ImageOfAnySize => ["carrick-oci hostile::an_image_that_is_too_large_is_refused" says "it should have been refused"];
+    /// Nobody counts the layers in a manifest before asking for them.
+    AnyNumberOfLayers => ["carrick-oci hostile::an_image_with_too_many_layers_is_refused" says "it should have been refused"];
     /// A registry may send us from https to http.
     LeavesHttps => ["carrick-oci registry::tests::an_address_is_looked_at_first" says "http://ghcr.io/x: Ok("];
     /// An image that has no list is taken for any CPU.
@@ -88,6 +90,12 @@ carrick_wire::mistakes! {
     /// A pull has no deadline of its own, so steady pieces, redirects or layers can keep it going for ever.
     APullHasNoDeadline => ["carrick-oci hostile::a_pull_has_a_time_limit"
         says "the pull went on past its limit"];
+    /// A pull that waited for `blobs.lock` doesn't check its time limit once the lock is free.
+    NoCheckAfterBlobsLock => ["carrick-oci locks::a_pull_checks_its_limit_after_blobs_lock"
+        says "the pull went on after blobs.lock"];
+    /// Each request rebuilds the TLS setup, so sessions are never resumed across connections.
+    NoTlsSessionResumption => ["carrick-oci secure::tls_sessions_are_resumed"
+        says "TLS sessions were not resumed"];
     /// Nobody looks at the certificate of a server. Then anybody on the way can be the registry.
     AnyCertificateWillDo => ["carrick-oci secure::only_the_right_certificate_will_do" says "wrong with these certificates"];
     /// A manifest is checked less strictly.

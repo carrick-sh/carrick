@@ -360,10 +360,64 @@ fn an_image_with_too_many_layers_is_refused() {
     let (registry, folder) = (Registry::new(), Folder::new());
     let names: Vec<String> = (0..513).map(|n| format!("layer-{n}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let made = image(CPU, &refs);
-    registry.add("a", "1", &made);
-    let _why = refused(&registry, &folder);
+    registry.add("a", "1", &image(CPU, &refs));
+    let why = refused(&registry, &folder);
+    assert!(
+        matches!(
+            why,
+            Error::TooManyLayers {
+                got: 513,
+                most: 512
+            }
+        ),
+        "{why}"
+    );
     assert_eq!(Registry::count(&registry.asked(), "/blobs/"), 0);
+
+    // An embedder can tighten the limit.
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["l1", "l2", "l3", "l4"]));
+    let tight = Limits {
+        layers: 3,
+        ..Limits::default()
+    };
+    let why = refused_with(&registry, &folder, &tight);
+    assert!(
+        matches!(why, Error::TooManyLayers { got: 4, most: 3 }),
+        "{why}"
+    );
+    assert_eq!(Registry::count(&registry.asked(), "/blobs/"), 0);
+
+    // Exactly 512 layers is accepted with the default limit.
+    let (registry, folder) = (Registry::new(), Folder::new());
+    let at_limit = vec!["one"; 512];
+    registry.add("a", "1", &image(CPU, &at_limit));
+    let store = Store::open(folder.path()).unwrap();
+    let pulled = store
+        .pull(&name(&registry, "a:1"), CPU, &Limits::default(), &mut on)
+        .unwrap();
+    assert_eq!(pulled.layers().len(), 512);
+
+    // Raising the limit pulls more than 512 layers, and the store still opens and lists the image later.
+    let (registry, folder) = (Registry::new(), Folder::new());
+    let over_default = vec!["one"; 513];
+    registry.add("a", "1", &image(CPU, &over_default));
+    let store = Store::open(folder.path()).unwrap();
+    let raised = Limits {
+        layers: 513,
+        ..Limits::default()
+    };
+    let target = name(&registry, "a:1");
+    let pulled = store.pull(&target, CPU, &raised, &mut on).unwrap();
+    assert_eq!(pulled.layers().len(), 513);
+    drop(pulled);
+    assert_eq!(
+        store.image(&target, CPU).unwrap().unwrap().layers().len(),
+        513
+    );
+    let listed = store.list().unwrap();
+    assert_eq!(listed.images.len(), 1);
+    assert!(listed.damaged.is_empty(), "{:?}", listed.damaged);
 }
 
 /// The only names that the store uses are digests, and these aren't.

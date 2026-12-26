@@ -204,7 +204,9 @@ impl Store {
         };
         // From before the first look at what is there already.
         let blobs_stay = Lock::take(&self.blobs_lock(), How::Shared, watch)?;
-        registry.check_time()?;
+        if !wrong!(NoCheckAfterBlobsLock) {
+            registry.check_time()?;
+        }
         self.keep(&itself, &mut &*bytes, &|why| registry.failed(why), watch)?;
         if wrong!(NameFirst) {
             self.give(&name, &id, watch)?;
@@ -436,6 +438,7 @@ impl Store {
         // It was small enough when it came, whatever the limit was then.
         let any = Limits {
             image: u64::MAX,
+            layers: usize::MAX,
             ..Limits::default()
         };
         match Document::read(&self.short(id)?, &any)? {

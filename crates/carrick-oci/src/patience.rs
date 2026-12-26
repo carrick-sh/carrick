@@ -38,14 +38,24 @@ enum Heard {
     Something,
 }
 
+/// Margin so `ureq`'s unchecked `Instant + Duration` cannot overflow right after our check.
+const OVERFLOW_MARGIN: Duration = Duration::from_secs(60);
+
+/// `None` if adding `limit` to `Instant::now()` would overflow (such as [`Duration::MAX`]), which switches the limit off.
+pub(crate) fn finite(limit: Duration) -> Option<Duration> {
+    Instant::now()
+        .checked_add(limit.saturating_add(OVERFLOW_MARGIN))
+        .map(|_| limit)
+}
+
 impl Patience {
     pub(crate) fn new(limits: Limits) -> Patience {
         let now = Instant::now();
         let clock = Clock {
             silence: limits.silence,
-            silence_until: now.checked_add(limits.silence),
+            silence_until: finite(limits.silence).and_then(|d| now.checked_add(d)),
             paused: None,
-            pull_until: now.checked_add(limits.pull),
+            pull_until: finite(limits.pull).and_then(|d| now.checked_add(d)),
             heard: Heard::Unasked,
         };
         Patience(Arc::new(Mutex::new(clock)))
@@ -56,7 +66,7 @@ impl Patience {
     /// From now on the registry has all of its `silence` time again.
     pub(crate) fn begins(&self) {
         let mut clock = self.clock();
-        clock.silence_until = Instant::now().checked_add(clock.silence);
+        clock.silence_until = finite(clock.silence).and_then(|d| Instant::now().checked_add(d));
         clock.paused = None;
         clock.heard = Heard::Unasked;
     }

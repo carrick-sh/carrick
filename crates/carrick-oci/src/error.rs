@@ -122,6 +122,13 @@ pub enum Error {
         /// The most bytes that we take.
         most: u64,
     },
+    /// The image has more layers than [`Limits::layers`](crate::Limits::layers) allows.
+    TooManyLayers {
+        /// How many layers the manifest lists.
+        got: usize,
+        /// The most layers that we take.
+        most: usize,
+    },
     /// What came is no image that we know how to read.
     NotAnImage(String),
     /// A layer is here as it came, and yet nobody can make files of it.
@@ -204,6 +211,9 @@ impl fmt::Display for Error {
             Error::WrongDigest { wanted, got } => write!(f, "asked for {wanted}, and got {got}"),
             Error::TooBig { what, most } => {
                 write!(f, "{what} is too big: we take {most} bytes at most")
+            }
+            Error::TooManyLayers { got, most } => {
+                write!(f, "the image has {got} layers: we take {most} at most")
             }
             Error::NotAnImage(why) => write!(f, "this is no image that we can read: {why}"),
             Error::BadLayer { layer, name, why } => {

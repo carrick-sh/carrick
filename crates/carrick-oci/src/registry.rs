@@ -6,7 +6,7 @@ use crate::{
     Digest, Error, Limits, Reference,
     error::excerpt,
     manifest,
-    patience::{Patience, Pieces},
+    patience::{Patience, Pieces, finite},
 };
 use carrick_wire::wrong;
 use serde::Deserialize;
@@ -25,7 +25,10 @@ use ureq::{
     tls::{Certificate, RootCerts, TlsConfig},
     unversioned::{
         resolver::DefaultResolver,
-        transport::{ConnectProxyConnector, Connector, RustlsConnector, TcpConnector},
+        transport::{
+            ConnectProxyConnector, ConnectionDetails, Connector, RustlsConnector, TcpConnector,
+            Transport,
+        },
     },
 };
 
@@ -286,7 +289,7 @@ impl Registry {
         if let Some(agent) = place {
             return Ok(agent);
         }
-        let silence = Some(self.limits.silence);
+        let silence = finite(self.limits.silence);
         let config = Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -299,14 +302,42 @@ impl Registry {
             // This is somebody on our own machine, and no proxy can reach them.
             config.proxy(None)
         };
-        // As the client would do it, but for our clock.
+        // As the client would do it, but for our clock and one shared TLS setup across requests.
         let connector =
             ().chain(ConnectProxyConnector::default())
                 .chain(TcpConnector::default())
                 .chain(self.patience.clone())
-                .chain(RustlsConnector::default());
+                .chain(SharedTls::default());
         let agent = Agent::with_parts(config.build(), connector, DefaultResolver::default());
         Ok(place.insert(agent))
+    }
+}
+
+/// Keeps one TLS setup (and its session cache) across all requests of an agent, even though each request sets its own
+/// `timeout_global`. Our TLS setup never differs between requests of one agent.
+#[derive(Debug, Default)]
+struct SharedTls(RustlsConnector);
+
+impl<In: Transport> Connector<In> for SharedTls {
+    type Out = <RustlsConnector as Connector<In>>::Out;
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let shared = ConnectionDetails {
+            uri: details.uri,
+            addrs: details.addrs.clone(),
+            config: details.config,
+            request_level: wrong!(NoTlsSessionResumption),
+            resolver: details.resolver,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: details.register_shutdown.clone(),
+        };
+        self.0.connect(&shared, chained)
     }
 }
 
