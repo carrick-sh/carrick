@@ -275,4 +275,7 @@ carrick_wire::mistakes! {
     /// AMD's CPUs have one bit more in `MXCSR`. A program has set it, and ends when its handler returns.
     EveryCpuHas16Bits => [
         "carrick-linux-abi forged_x86_and_arm64_frames_are_rejected" says "bit 17 of a CPU that has it"];
+    /// The room for a handler is that of a CPU with AVX and no more, whatever the CPU says.
+    EveryCpuHasJustAvx => [
+        "carrick-linux-abi x86_frame_and_minsigstksz_follow_cpuid_xsave_size" says "no AVX (x87+SSE)"];
 }
