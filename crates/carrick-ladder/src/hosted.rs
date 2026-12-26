@@ -4,17 +4,20 @@ use crate::{
     fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, Host, Setup, Step},
     toy::{EXIT, START_BESIDE, TOY, Toy, ToyRegs, WRITE_LINE},
 };
-use carrick_arch::{Arch, CpuId, Ticks};
+use carrick_arch::{Arch, CpuId, Ticks, UserVa};
 use carrick_cpu_x86::Regs;
 use carrick_elf::*;
-use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
+use carrick_guest_linux::{
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+};
 use carrick_kernel::{
     AllIdle, Cx, Exiting, Finding, Kinds, Launch, Personality, Real, Roles, ThreadRole, Trouble,
     drain_here, run,
 };
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, First, Payload, SegmentBase,
-    Word, X86_64,
+    Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, File, First, FrameBuf,
+    FramePlaces, FrameView, Payload, RegVal, SegmentBase, Word, X86_64, frame,
 };
 use carrick_mem::{Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
@@ -106,6 +109,110 @@ impl LinuxRegs for FakeRegs {
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
+    }
+    fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
+        frame::x86_64::frame_below(chosen)
+    }
+    fn write_frame(&self, extra: &FakeExtra, inputs: &FrameInputs<'_>, into: FrameBuf<'_>) -> bool {
+        let mut xsave = carrick_wire::x86::XSave {
+            xstate_bv: 7,
+            ..carrick_wire::x86::XSave::default()
+        };
+        xsave.xmm[0][0] = extra.0;
+        let regs = frame::x86_64::RegsImage {
+            r8: RegVal::ZERO,
+            r9: RegVal::ZERO,
+            r10: RegVal::ZERO,
+            r11: RegVal::ZERO,
+            r12: RegVal::new(self.turns),
+            r13: RegVal::ZERO,
+            r14: RegVal::ZERO,
+            r15: RegVal::ZERO,
+            rdi: RegVal::new(self.call[1]),
+            rsi: RegVal::new(self.call[2]),
+            rbp: RegVal::ZERO,
+            rbx: RegVal::ZERO,
+            rdx: RegVal::ZERO,
+            rax: RegVal::new(self.call[0]),
+            rcx: RegVal::ZERO,
+            rsp: RegVal::new(self.sp),
+            rip: RegVal::new(self.pc),
+            eflags: RegVal::ZERO,
+        };
+        frame::x86_64::write_frame(
+            into,
+            &frame::x86_64::FrameData {
+                places: inputs.places,
+                restorer: inputs.restorer,
+                regs: &regs,
+                stack: inputs.stack,
+                mask: inputs.mask,
+                info: inputs.info,
+                vectors: &xsave,
+            },
+        )
+    }
+    fn begin_handler(&mut self, how: &Begins) {
+        self.pc = how.handler.get();
+        self.sp = how.places.context.get();
+        self.call = [
+            u64::from(how.signal.get()),
+            how.places.info.get(),
+            how.places.context.get(),
+        ];
+        self.turns = 0;
+    }
+    fn reset_handler_extra(extra: &mut FakeExtra) {
+        extra.0 = 0;
+    }
+    fn sigreturn_context(&self) -> Option<SigreturnRead> {
+        let at = UserVa::new(self.sp)?;
+        let last = self
+            .sp
+            .checked_add((frame::x86_64::UCONTEXT_LEN - 1) as u64)?;
+        UserVa::new(last)?;
+        Some(SigreturnRead {
+            at,
+            len: frame::x86_64::UCONTEXT_LEN,
+        })
+    }
+    fn sigreturn_validate(
+        stage: SigreturnStage,
+        room: FrameView<'_>,
+    ) -> Result<SigreturnStep, SigreturnFailed> {
+        <Regs as LinuxRegs>::sigreturn_validate(stage, room)
+    }
+    fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady {
+        let uc = carrick_wire::must(frame::x86_64::read_ucontext(room), "validated ucontext");
+        self.pc = uc.regs.rip.get();
+        self.sp = uc.regs.rsp.get();
+        self.call = [uc.regs.rax.get(), uc.regs.rdi.get(), uc.regs.rsi.get()];
+        self.turns = uc.regs.r12.get();
+        SigreturnReady {
+            mask: uc.mask,
+            stack: uc.stack,
+            restored_sp: uc.regs.rsp.word(),
+        }
+    }
+    fn sigreturn_apply_extra(extra: &mut FakeExtra, room: FrameView<'_>, mode: RestoreVectors) {
+        let (fp_mode, slice_len) = match mode {
+            RestoreVectors::Reset => (frame::x86_64::FpstateMode::Reset, 0),
+            RestoreVectors::Legacy => (
+                frame::x86_64::FpstateMode::LegacyOnly,
+                frame::x86_64::FXSAVE_LEN,
+            ),
+            RestoreVectors::Extended => (
+                frame::x86_64::FpstateMode::Extended,
+                frame::x86_64::FPSTATE_LEN,
+            ),
+            RestoreVectors::Arm64(_) => return,
+        };
+        let mut xsave = carrick_wire::x86::XSave::default();
+        let view = room
+            .slice(frame::x86_64::UCONTEXT_LEN, slice_len)
+            .unwrap_or(room);
+        frame::x86_64::apply_fpstate(fp_mode, view, &mut xsave);
+        extra.0 = xsave.xmm[0][0];
     }
 }
 /// The first argument of a Linux call that has three. Neither of the two may need more than 32 bits.

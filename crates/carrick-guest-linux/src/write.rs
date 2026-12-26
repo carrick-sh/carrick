@@ -169,7 +169,7 @@ fn send_all<S: Sys>(
         let is_answered = match why {
             Early::Refused(_) => !wrong!(WhatWentInIsForgotten),
             Early::Again => !wrong!(WhatWentInGoesInTwice),
-            Early::Unwritten | Early::Dying => false,
+            Early::Unwritten | Early::Dying | Early::Moved => false,
         };
         if left < len && is_answered {
             break;

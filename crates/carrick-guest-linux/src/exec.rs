@@ -185,12 +185,24 @@ where
 {
     let program = parse::<S>(file.bytes).map_err(not_started)?;
     let stack = first_stack(by.cx, told, file.path, &program).map_err(not_started)?;
-    let asked = fits(&stack, most);
+    bring_checked(by, &stack, lists, told, most)
+}
+fn bring_checked<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    stack: &FirstStack<'_>,
+    lists: &Lists,
+    told: Told,
+    most: Most,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let asked = fits(stack, most);
     if wrong!(ItIsBroughtAllTheSame) {
-        let _too_early = bring(by, &stack, &mut Again::new(lists, told))?;
+        let _too_early = bring(by, stack, &mut Again::new(lists, told))?;
     }
     asked?;
-    bring(by, &stack, &mut Again::new(lists, told))
+    bring(by, stack, &mut Again::new(lists, told))
 }
 /// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
 fn fits(stack: &FirstStack<'_>, most: Most) -> Result<(), Early> {

@@ -70,7 +70,7 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
             Now::TakeIt => match all.takes() {
                 Next::Ends(signal) => Some(signal),
                 Next::Nothing => None,
-                Next::Runs => panic!("nobody has a handler"),
+                Next::Runs { .. } => panic!("nobody has a handler"),
             },
             Now::Stops => panic!("it stops"),
         }

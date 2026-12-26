@@ -2,7 +2,10 @@
 //! call's other answers are compared with real Linux: `descriptors` and `tests/linux.rs` in `carrick-ladder`.
 extern crate std;
 
-use crate::{Arg, Base, Linux, LinuxRegs};
+use crate::{
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+};
 use carrick_arch::{Arch, Gpa, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
@@ -15,8 +18,8 @@ use carrick_ladder::{
     },
 };
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase,
-    Word, X86_64, x86_64::*,
+    Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, File, FrameBuf,
+    FramePlaces, FrameView, Iovec, LINUX, RegVal, SegmentBase, Word, X86_64, frame, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -99,6 +102,110 @@ impl LinuxRegs for FakeRegs {
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }
+    fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
+        frame::x86_64::frame_below(chosen)
+    }
+    fn write_frame(&self, extra: &FakeExtra, inputs: &FrameInputs<'_>, into: FrameBuf<'_>) -> bool {
+        let mut xsave = carrick_wire::x86::XSave {
+            xstate_bv: 7,
+            ..carrick_wire::x86::XSave::default()
+        };
+        xsave.xmm[0][0] = extra.0;
+        let regs = frame::x86_64::RegsImage {
+            r8: RegVal::ZERO,
+            r9: RegVal::ZERO,
+            r10: RegVal::ZERO,
+            r11: RegVal::ZERO,
+            r12: RegVal::new(self.turns),
+            r13: RegVal::ZERO,
+            r14: RegVal::ZERO,
+            r15: RegVal::ZERO,
+            rdi: RegVal::new(self.call[1]),
+            rsi: RegVal::new(self.call[2]),
+            rbp: RegVal::ZERO,
+            rbx: RegVal::ZERO,
+            rdx: RegVal::ZERO,
+            rax: RegVal::new(self.call[0]),
+            rcx: RegVal::ZERO,
+            rsp: RegVal::new(self.sp),
+            rip: RegVal::new(self.pc),
+            eflags: RegVal::ZERO,
+        };
+        frame::x86_64::write_frame(
+            into,
+            &frame::x86_64::FrameData {
+                places: inputs.places,
+                restorer: inputs.restorer,
+                regs: &regs,
+                stack: inputs.stack,
+                mask: inputs.mask,
+                info: inputs.info,
+                vectors: &xsave,
+            },
+        )
+    }
+    fn begin_handler(&mut self, how: &Begins) {
+        self.pc = how.handler.get();
+        self.sp = how.places.context.get();
+        self.call = [
+            u64::from(how.signal.get()),
+            how.places.info.get(),
+            how.places.context.get(),
+        ];
+        self.turns = 0;
+    }
+    fn reset_handler_extra(extra: &mut FakeExtra) {
+        extra.0 = 0;
+    }
+    fn sigreturn_context(&self) -> Option<SigreturnRead> {
+        let at = UserVa::new(self.sp)?;
+        let last = self
+            .sp
+            .checked_add((frame::x86_64::UCONTEXT_LEN - 1) as u64)?;
+        UserVa::new(last)?;
+        Some(SigreturnRead {
+            at,
+            len: frame::x86_64::UCONTEXT_LEN,
+        })
+    }
+    fn sigreturn_validate(
+        stage: SigreturnStage,
+        room: FrameView<'_>,
+    ) -> Result<SigreturnStep, SigreturnFailed> {
+        <carrick_cpu_x86::Regs as LinuxRegs>::sigreturn_validate(stage, room)
+    }
+    fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady {
+        let uc = carrick_wire::must(frame::x86_64::read_ucontext(room), "validated ucontext");
+        self.pc = uc.regs.rip.get();
+        self.sp = uc.regs.rsp.get();
+        self.call = [uc.regs.rax.get(), uc.regs.rdi.get(), uc.regs.rsi.get()];
+        self.turns = uc.regs.r12.get();
+        SigreturnReady {
+            mask: uc.mask,
+            stack: uc.stack,
+            restored_sp: uc.regs.rsp.word(),
+        }
+    }
+    fn sigreturn_apply_extra(extra: &mut FakeExtra, room: FrameView<'_>, mode: RestoreVectors) {
+        let (fp_mode, slice_len) = match mode {
+            RestoreVectors::Reset => (frame::x86_64::FpstateMode::Reset, 0),
+            RestoreVectors::Legacy => (
+                frame::x86_64::FpstateMode::LegacyOnly,
+                frame::x86_64::FXSAVE_LEN,
+            ),
+            RestoreVectors::Extended => (
+                frame::x86_64::FpstateMode::Extended,
+                frame::x86_64::FPSTATE_LEN,
+            ),
+            RestoreVectors::Arm64(_) => return,
+        };
+        let mut xsave = carrick_wire::x86::XSave::default();
+        let view = room
+            .slice(frame::x86_64::UCONTEXT_LEN, slice_len)
+            .unwrap_or(room);
+        frame::x86_64::apply_fpstate(fp_mode, view, &mut xsave);
+        extra.0 = xsave.xmm[0][0];
+    }
 }
 const WHOLE: u64 = 1;
 /// posix_fadvise(2) from the start on, also about a length that has no 32 bits, or is less than 0.
@@ -125,6 +232,33 @@ pub(crate) fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
         unreachable!("a call is one")
     };
     Step::Call([number | one >> 32 << 32 | two >> 32 << 47, first, second])
+}
+
+/// Installs a handler for `signal` that stores `1` at `handled_at` and returns through `rt_sigreturn`.
+/// Wraps `body` by placing the 2-step handler behind an explicit `exit_group(0)` at the end.
+pub(crate) fn with_handler(
+    signal: u32,
+    action_at: u32,
+    handled_at: u32,
+    body: &[Step],
+) -> Vec<Step> {
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let setup_len = 6usize;
+    let handler_idx = setup_len + body.len() + 1;
+    let entry = u64::from(CODE) + handler_idx as u64 * Step::LEN;
+    let setup = [
+        Step::Store(handled_at.into(), 0),
+        Step::Store(action_at.into(), entry),
+        Step::Store((action_at + 8).into(), SA_RESTORER),
+        Step::Store((action_at + 16).into(), entry),
+        Step::Store((action_at + 24).into(), 0),
+        call(SYS_RT_SIGACTION, [signal, action_at, 0, 8]),
+    ];
+    let handler = [
+        Step::Store(handled_at.into(), 1),
+        call(SYS_RT_SIGRETURN, []),
+    ];
+    [&setup[..], body, &[call(SYS_EXIT_GROUP, [0])], &handler[..]].concat()
 }
 
 /// fork(2), and then the parent does something else than the child, which ends after that.

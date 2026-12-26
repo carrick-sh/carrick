@@ -82,11 +82,20 @@ impl Extra {
     /// load is cleared: unsupported `MXCSR` control bits, unknown `XSTATE_BV` bits, `XCOMP_BV`, and
     /// reserved header bytes.
     pub fn set_vectors(&mut self, from: &XSave) {
-        self.vectors = *from;
+        self.set_vectors_with(|dst| *dst = *from);
+    }
+    /// Populates the `XSave` image in place without placing an 832-byte `XSave` on the caller's stack,
+    /// then clears every bit that `XRSTOR` would refuse to load.
+    pub fn set_vectors_with(&mut self, write: impl FnOnce(&mut XSave)) {
+        write(&mut self.vectors);
         self.vectors.mxcsr &= 0xffff;
         self.vectors.xstate_bv &= u64::from(Self::PARTS);
         self.vectors.xcomp_bv = 0;
         self.vectors.header_reserved = [0; 48];
+    }
+    /// Resets x87, SSE and AVX registers to a fresh program's state while keeping segment bases and selectors.
+    pub fn reset_vectors(&mut self) {
+        self.vectors = XSave::default();
     }
 }
 #[cfg(test)]
@@ -115,5 +124,12 @@ mod tests {
         assert_eq!(got.header_reserved, [0; 48]);
         assert_eq!(got.xmm[3], [0x1122_3344, 0x5566_7788]);
         assert_eq!(got.ymm_hi[15], [0xdead_beef, 0xcafe_babe]);
+
+        extra.fs_base = 0x1234_5678;
+        extra.gs_base = 0x8765_4321;
+        extra.reset_vectors();
+        assert_eq!(*extra.vectors(), XSave::default());
+        assert_eq!(extra.fs_base, 0x1234_5678);
+        assert_eq!(extra.gs_base, 0x8765_4321);
     }
 }

@@ -13,6 +13,9 @@ carrick_wire::mistakes! {
         "carrick-ladder a_handler_cuts_a_wait_short" says "how the parent ended",
         "carrick-ladder a_handler_cuts_a_read_of_the_input_short" says "how the parent ended",
         "carrick-ladder a_handler_comes_before_a_fork" says "process 1 has heard of its child"];
+    /// A restarted call writes an answer over the syscall register before backing up over the call instruction.
+    ACallIsMadeAgainAfterItsAnswer => [
+        "carrick-ladder handlers::a_restarted_call_keeps_its_register" says "restarted rax"];
     /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
     /// refused.
     RseqStaysReachable => [

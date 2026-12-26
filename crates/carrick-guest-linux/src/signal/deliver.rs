@@ -1,0 +1,391 @@
+//! Signal handler delivery on the way out and `rt_sigreturn`.
+//!
+//! Each thread allocates at most one heap buffer (`FrameRoom`, sized to `Cpu::FRAME_ROOM`) when
+//! its first handler runs or it first calls `rt_sigreturn`, and keeps it until exit or `execve`
+//! (never copied on `fork`). No lock is held across user-memory access, and no full frame lives
+//! on the kernel stack.
+use super::{
+    leaves_no_core,
+    state::{Next, Taken},
+};
+use crate::{
+    Begins, CpuOf, FrameInputs, LinuxRegs, SigreturnFailed, SigreturnStage, SigreturnStep,
+    linux::{Early, LinuxThread},
+    regs::FrameSlice,
+};
+use carrick_arch::{Arch, UserVa};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{
+    AltstackRestoreCheck, Cpu, FrameBuf, FrameView, HandlerEntry, RestorerPolicy, SigActionFlag,
+    SigCode, Signal, StackChoice, Status, Word, choose_stack,
+};
+use carrick_mem::{AccessError, Array, NoMemory, Sys, Transfer, UserRange};
+use carrick_wire::{Count, Racy, check, must, wrong};
+
+/// Per-thread heap buffer holding one serialized signal frame.
+pub(super) struct FrameRoom<S: Sys>(Array<u8, S>);
+impl<S: Sys> FrameRoom<S> {
+    fn buf(&mut self) -> FrameBuf<'_> {
+        FrameBuf::new(&mut self.0)
+    }
+    fn view(&self) -> FrameView<'_> {
+        FrameView::new(&self.0)
+    }
+    /// Copies `slice.len` bytes from `room[slice.offset..]` into user memory at `at`.
+    fn write_to(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        at: UserVa,
+        slice: FrameSlice,
+    ) -> Result<(), AccessError> {
+        let end = must(
+            slice.offset.checked_add(slice.len),
+            "write fits in frame room",
+        );
+        let bytes = must(self.0.get_mut(slice.offset..end), "frame fits in room");
+        Transfer::new(&cx.space, frame_range(at, slice)).put(&mut cx.at, &cx.me, &Racy::of(bytes))
+    }
+    /// Copies `slice.len` bytes once from user memory at `at` into `room[slice.offset..]`.
+    fn read_from(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        at: UserVa,
+        slice: FrameSlice,
+    ) -> Result<(), AccessError> {
+        let end = must(
+            slice.offset.checked_add(slice.len),
+            "read fits in frame room",
+        );
+        let bytes = must(self.0.get_mut(slice.offset..end), "frame room holds stage");
+        Transfer::new(&cx.space, frame_range(at, slice)).get(&mut cx.at, &cx.me, &Racy::of(bytes))
+    }
+}
+
+/// Ends the process immediately with `SIGSEGV` (used on frame-buffer OOM or stack page OOM).
+fn end_with_sigsegv<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
+    leaves_no_core(cx, me, Signal::SIGSEGV);
+    cx.end_process(Status::Signalled(Signal::SIGSEGV).into());
+}
+
+/// Takes the thread's frame buffer, lazily allocating it on first use.
+fn take_room<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<FrameRoom<S>, NoMemory>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    if let Some(room) = me.signal.take_room(&mut cx.at) {
+        return Ok(room);
+    }
+    let len = CpuOf::<S>::FRAME_ROOM;
+    let mut room = Array::new();
+    room.reserve(&mut cx.at, len)?;
+    for _ in 0..len {
+        must(room.push(0).ok(), "reserved for a whole frame");
+    }
+    Ok(FrameRoom(room))
+}
+
+/// Builds a validated `UserRange` for signal frame delivery or `rt_sigreturn` (addresses come
+/// from CPU stack/frame registers validated by `carrick-linux-abi::frame`, not syscall arguments).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "signal frame and rt_sigreturn ranges come from validated CPU stack/frame registers, not syscall arguments"
+)]
+fn frame_range(at: UserVa, slice: FrameSlice) -> UserRange {
+    must(
+        UserRange::new(at.get(), slice.len),
+        "signal frame range validated in user half",
+    )
+}
+
+/// Delivers all pending unblocked signals on the way back to user mode (`ThreadRole::attention`).
+///
+/// Takes one signal after the other until none remains unblocked (or the process ends). If a
+/// frame cannot be built or written, delivers `SIGSEGV` (`SI_KERNEL`, address 0) keeping the
+/// pre-signal mask intact; if `SIGSEGV` itself fails or has no usable handler, ends the process.
+pub(crate) fn on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let process = cx.process();
+    loop {
+        match me.signals().takes(&mut cx.at, process) {
+            Next::Nothing => return,
+            Next::Ends(signal) => return leaves_no_core(cx, me, signal),
+            Next::Runs { taken, .. } if wrong!(AHandlerNeverRuns) => {
+                let _ = taken;
+                return;
+            }
+            Next::Runs { taken, .. } => {
+                if !deliver_one(cx, me, taken) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+enum DeliverOutcome {
+    Delivered,
+    Stop,
+    ForceSegv,
+}
+
+/// Serializes `current`'s frame into `room` and copies it to user memory with no lock held.
+fn write_signal_frame<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    current: &Taken,
+    places: carrick_linux_abi::FramePlaces,
+    uc_stack: carrick_linux_abi::SigStack,
+    frame_mask: carrick_linux_abi::SignalSet,
+    mut room: FrameRoom<S>,
+) -> DeliverOutcome
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let saved_regs = cx.regs().clone();
+    let siginfo = current.info.to_siginfo(current.signal);
+    let inputs = FrameInputs {
+        places,
+        restorer: current.action.restorer,
+        stack: uc_stack,
+        mask: frame_mask,
+        info: &siginfo,
+    };
+    let mut built = false;
+    cx.extra(|extra| {
+        built = saved_regs.write_frame(extra, &inputs, room.buf());
+    });
+    check(built, "frame room holds a complete frame");
+
+    let copied = room.write_to(
+        cx,
+        places.bottom,
+        FrameSlice {
+            offset: 0,
+            len: places.len,
+        },
+    );
+    me.signal.put_room(&mut cx.at, room);
+    match copied {
+        Ok(()) => DeliverOutcome::Delivered,
+        Err(AccessError::Killed(_)) => DeliverOutcome::Stop,
+        Err(AccessError::NoMemory) => {
+            end_with_sigsegv(cx, me);
+            DeliverOutcome::Stop
+        }
+        Err(AccessError::Fault { .. }) => DeliverOutcome::ForceSegv,
+    }
+}
+
+/// Attempts to deliver `current` once; returns `ForceSegv` if frame setup or user write faults.
+fn try_deliver_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    current: &Taken,
+) -> DeliverOutcome
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    if !current.action.flags.has(SigActionFlag::RESTORER) {
+        return match CpuOf::<S>::RESTORER_POLICY {
+            RestorerPolicy::FaultWithout => DeliverOutcome::ForceSegv,
+            RestorerPolicy::KernelTrampolineUnwritten => {
+                // #4825 step e adds the arm64 sigreturn page.
+                S::count(Count::UnknownCall);
+                DeliverOutcome::Stop
+            }
+        };
+    }
+    let Some(handler_va) = current.action.handler.user_va() else {
+        return DeliverOutcome::ForceSegv;
+    };
+    let Ok(room) = take_room(cx, me) else {
+        end_with_sigsegv(cx, me);
+        return DeliverOutcome::Stop;
+    };
+    let alt = me.signal.stack(&mut cx.at);
+    let current_sp = cx.regs().sp();
+    let stack_choice = if current.action.flags.has(SigActionFlag::ONSTACK) {
+        StackChoice::Alternate
+    } else {
+        StackChoice::Current
+    };
+    let places =
+        choose_stack(current_sp, alt, stack_choice).and_then(<S::A as Arch>::Regs::frame_below);
+    let Some(places) = places else {
+        me.signal.put_room(&mut cx.at, room);
+        return DeliverOutcome::ForceSegv;
+    };
+    let frame_mask = me.signals().mask(&mut cx.at);
+    if wrong!(TheMaskChangesBeforeTheFrame) {
+        me.signals()
+            .apply_handler_mask(&mut cx.at, current.signal, &current.action);
+    }
+    let outcome = write_signal_frame(
+        cx,
+        me,
+        current,
+        places,
+        alt.seen_from(current_sp),
+        frame_mask,
+        room,
+    );
+    if !matches!(outcome, DeliverOutcome::Delivered) {
+        return outcome;
+    }
+    if !wrong!(TheMaskChangesBeforeTheFrame) {
+        me.signals()
+            .apply_handler_mask(&mut cx.at, current.signal, &current.action);
+    }
+    if alt.is_autodisarm() && !alt.is_disabled() {
+        me.signal.disarm_stack(&mut cx.at);
+    }
+    let how = Begins {
+        signal: current.signal,
+        handler: handler_va,
+        restorer: current.action.restorer_reg(),
+        places,
+    };
+    cx.regs().begin_handler(&how);
+    if CpuOf::<S>::HANDLER_ENTRY == HandlerEntry::ResetVectorsAndDirection
+        && !wrong!(TheHandlerHasOldVectors)
+    {
+        cx.extra(<S::A as Arch>::Regs::reset_handler_extra);
+    }
+    DeliverOutcome::Delivered
+}
+
+/// Delivers one taken signal (falling back to a forced `SIGSEGV` handler if its frame fails).
+/// Returns `true` if the thread stays alive and may check for more signals, `false` if it ended
+/// or encountered an unwritten restorer policy.
+fn deliver_one<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, mut current: Taken) -> bool
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    loop {
+        match try_deliver_one(cx, me, &current) {
+            DeliverOutcome::Delivered => return true,
+            DeliverOutcome::Stop => return false,
+            DeliverOutcome::ForceSegv => {
+                let process = cx.process();
+                match me.signals().force_sigsegv(
+                    &mut cx.at,
+                    process,
+                    Some(current.signal),
+                    SigCode::KERNEL,
+                    Word::ZERO,
+                ) {
+                    Some(segv) => current = segv,
+                    None => {
+                        leaves_no_core(cx, me, Signal::SIGSEGV);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Queues `SIGSEGV` for a failed `rt_sigreturn` read or validation, or ends the process if none runs.
+fn sigreturn_fault<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, addr: Word) -> Early
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let code = CpuOf::<S>::SIGRETURN_FAULT_CODE;
+    let (process, thread) = (cx.process(), cx.thread());
+    if me
+        .signals()
+        .queue_sigsegv(&mut cx.at, process, thread, code, addr)
+    {
+        Early::Moved
+    } else {
+        leaves_no_core(cx, me, Signal::SIGSEGV);
+        Early::Dying
+    }
+}
+
+/// `rt_sigreturn(2)`. Copies each region of the signal frame into the thread's kernel buffer ONCE,
+/// validates every field before changing any state, and only then restores registers, vector state,
+/// alternate stack, and signal mask. Always returns `Early::Moved` or `Early::Dying`.
+pub(crate) fn rt_sigreturn<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let Ok(mut room) = take_room(cx, me) else {
+        end_with_sigsegv(cx, me);
+        return Early::Dying;
+    };
+    let old_sp = cx.regs().sp();
+    let Some(primary) = cx.regs().sigreturn_context() else {
+        me.signal.put_room(&mut cx.at, room);
+        return sigreturn_fault(cx, me, Word::ZERO);
+    };
+
+    // Single-copy + validate loop (1 stage on arm64; up to 3 non-overlapping stages on x86-64).
+    let mut stage = SigreturnStage::Context;
+    let mut read_at = primary.at;
+    let primary_slice = FrameSlice {
+        offset: 0,
+        len: primary.len,
+    };
+    let mut read_into = primary_slice;
+    let restore_vectors = loop {
+        match room.read_from(cx, read_at, read_into) {
+            Ok(()) => {}
+            Err(AccessError::Killed(_)) => {
+                me.signal.put_room(&mut cx.at, room);
+                return Early::Dying;
+            }
+            Err(AccessError::NoMemory) => {
+                me.signal.put_room(&mut cx.at, room);
+                end_with_sigsegv(cx, me);
+                return Early::Dying;
+            }
+            Err(AccessError::Fault { .. }) => {
+                me.signal.put_room(&mut cx.at, room);
+                return sigreturn_fault(cx, me, Word::ZERO);
+            }
+        }
+        match <S::A as Arch>::Regs::sigreturn_validate(stage, room.view()) {
+            Ok(SigreturnStep::Ready(vectors)) => break vectors,
+            Ok(SigreturnStep::ReadMore { at, into }) => {
+                let Some(next) = stage.next() else {
+                    me.signal.put_room(&mut cx.at, room);
+                    return sigreturn_fault(cx, me, Word::ZERO);
+                };
+                stage = next;
+                read_at = at;
+                read_into = into;
+            }
+            Err(SigreturnFailed { addr }) => {
+                me.signal.put_room(&mut cx.at, room);
+                return sigreturn_fault(cx, me, addr);
+            }
+        }
+    };
+
+    // Planted mistake: re-read the primary ucontext AFTER validating it, opening a TOCTOU window
+    // if another process shares the stack page.
+    if wrong!(TheFrameIsReadTwice) {
+        cx.give_way();
+        if room.read_from(cx, primary.at, primary_slice).is_err() {}
+    }
+
+    // All checks passed: infallibly commit registers, vector state, alternate stack, and mask.
+    let ready = cx.regs().sigreturn_apply_regs(room.view());
+    cx.extra(|extra| {
+        <S::A as Arch>::Regs::sigreturn_apply_extra(extra, room.view(), restore_vectors);
+    });
+    me.signal.put_room(&mut cx.at, room);
+
+    let check_sp = match CpuOf::<S>::ALTSTACK_ON_SIGRETURN {
+        AltstackRestoreCheck::BeforeRestore => old_sp,
+        AltstackRestoreCheck::AfterRestore => ready.restored_sp,
+    };
+    me.signal
+        .restore_stack::<CpuOf<S>>(&mut cx.at, check_sp, ready.stack);
+    let thread = cx.thread();
+    me.signals().restore_mask(&mut cx.at, ready.mask, thread);
+    Early::Moved
+}

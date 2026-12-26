@@ -236,6 +236,8 @@ pub(crate) enum Early {
     Dying,
     /// Something comes first, and then the program makes the same call once more. So nothing of it may have happened yet.
     Again,
+    /// The registers already say how the program goes on (e.g. `rt_sigreturn`). The door writes no answer over them.
+    Moved,
 }
 impl From<Errno> for Early {
     fn from(why: Errno) -> Self {
@@ -289,7 +291,7 @@ where
         if bits.has(BEGINS) {
             process::begins(cx, self)
         }
-        signal::look(cx, self)
+        signal::on_the_way_out(cx, self)
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }

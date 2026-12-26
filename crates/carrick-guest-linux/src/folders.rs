@@ -10,14 +10,14 @@ use crate::{
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     paths::early,
-    signal::{self, Cut, NotYet, until_a_signal},
+    signal::{self, NotYet},
 };
 use carrick_files::{FileEnd, Listed, Mark, Node};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, EntryHead, Errno, Fd, FileKind, Inode, Position};
 use carrick_mem::{AccessError, Space, Sys, Transfer};
 use carrick_sync::{At, Current, MayWaitForever, Mutex, PositionL, Until};
-use carrick_wire::{sent, wrong};
+use carrick_wire::{must, sent, wrong};
 use core::ops::ControlFlow::{self, Break, Continue};
 
 /// So many names go to the program before others get a turn, and a kill or another signal that ends the process is heard.
@@ -84,7 +84,9 @@ pub(crate) fn getdents64<S: Sys>(
         };
         return match why {
             Early::Refused(_) if done > 0 => Ok(ByteCount::capped(done)),
-            Early::Refused(_) | Early::Unwritten | Early::Dying | Early::Again => Err(why),
+            Early::Refused(_) | Early::Unwritten | Early::Dying | Early::Again | Early::Moved => {
+                Err(why)
+            }
         };
     }
 }
@@ -116,19 +118,20 @@ pub(crate) fn in_turn<S: Sys, R>(
     next: &Mutex<Next, PositionL, S>,
     does: impl FnOnce(&mut Next, Turn<'_, '_, S>) -> R,
 ) -> Result<R, Early> {
-    let until = if wrong!(AFolderIsWaitedForDeafly) {
-        Until::default()
-    } else {
-        until_a_signal()
-    };
-    let mut does = Some(does);
-    signal::waits(cx, me, Cut::Restarts, |cx| {
-        let done = next.with(&mut cx.at, &cx.me, until, |next, at| {
+    if wrong!(AFolderIsWaitedForDeafly) {
+        let done = next.with(&mut cx.at, &cx.me, Until::default(), |next, at| {
             let (me, space) = (&cx.me, &*cx.space);
-            let run = does.take().expect("runs once");
-            run(next, Turn { at, me, space })
+            does(next, Turn { at, me, space })
         });
-        done.map_err(NotYet::from)
+        return done.map_err(|why| NotYet::from(why).without_a_signal());
+    }
+    let mut does = Some(does);
+    signal::wait_until_fatal(cx, me, |cx, until| {
+        next.with(&mut cx.at, &cx.me, until, |next, at| {
+            let (me, space) = (&cx.me, &*cx.space);
+            let run = must(does.take(), "turn closure runs once");
+            run(next, Turn { at, me, space })
+        })
     })
 }
 /// What somebody has in his turn.

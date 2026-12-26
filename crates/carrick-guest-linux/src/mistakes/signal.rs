@@ -75,13 +75,8 @@ carrick_wire::mistakes! {
     /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
     AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
         says "handlers were counted"];
-    /// Somebody sends a signal for which the program has a handler. It doesn't run, and nobody hears of that, unless it's SIGCHLD.
-    OnlySigchldsHandlerCounts => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
-    /// A handler for a signal that may leave a core file counts when the signal is sent, and again when it's taken.
-    AHandlerCountsTwice => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
     /// A handler that should have run counts as a call that nobody has written.
     AMissedHandlerIsACall => [
-        "carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent",
         "carrick-ladder a_childs_handler_that_doesnt_run_is_counted" says "handlers were counted"];
     /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
     AStopDoesNothing => ["carrick-ladder a_signal_that_stops_is_unwritten" says "how the parent ended"];
@@ -127,4 +122,24 @@ carrick_wire::mistakes! {
     /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
     AnotherLastSignalIsUnheard => ["carrick-ladder a_childs_last_signal_does_what_a_kill_does"
         says "how the parent ended"];
+    /// A signal with a handler is taken on the way out, and the handler never runs.
+    AHandlerNeverRuns => [
+        "carrick-ladder cases_that_run_already" says "first_handler: not as on Linux",
+        "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran"];
+    /// `rt_sigreturn` reads the frame from user memory a second time after validating it.
+    TheFrameIsReadTwice => [
+        "carrick-ladder handlers::a_shared_frame_changes_while_it_is_read" says "second read"];
+    /// Handler delivery updates the thread's signal mask before writing the frame, corrupting the mask if the write fails.
+    TheMaskChangesBeforeTheFrame => [
+        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux"];
+    /// `rt_sigreturn` allows `SIGKILL` or `SIGSTOP` to be placed in the restored signal mask.
+    KillCanBeHeldBack => [
+        "carrick-ladder handlers::a_handler_cannot_block_sigkill_on_return" says "SIGKILL"];
+    /// Handler entry on x86-64 leaves the interrupted program's vector state in the handler instead of resetting it.
+    TheHandlerHasOldVectors => [
+        "carrick-ladder cases_that_run_already" says "frames: not as on Linux",
+        "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler extra"];
+    /// `signal::breathe` cuts a long non-waiting call short when a caught signal arrives instead of leaving it for the way out.
+    ABreathTakesAHandlersSignal => [
+        "carrick-ladder handlers::a_long_call_keeps_a_handlers_signal" says "answer"];
 }

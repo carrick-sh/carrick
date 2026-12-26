@@ -4,14 +4,14 @@ extern crate std;
 use crate::{
     calls::{
         ANSWERS, DATA, ENDED, F_SETFL, PAGE, Texts, boot_on, call, far, file_with, forks, no,
-        program, runs_in,
+        program, runs_in, with_handler,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
 };
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{ROOM, Slow, launch_in, linux_files, stop},
+    hosted::{ROOM, Slow, launch_in, linux_files, only_one_is_at, stop},
 };
 use carrick_linux::{About, Contents, Image, Packer, TreePath};
 use carrick_linux_abi::{Errno, Features, File, Gid, Iovec, LINUX, Mode, Uid, Word, x86_64::*};
@@ -295,6 +295,69 @@ fn a_signal_ends_a_long_read() {
         assert!(
             answers.ends_with(&[CHILD.into(), 1 << 20, 8]),
             "the next one begins where it stopped: {answers:?}"
+        );
+        stop(host)
+    })
+}
+
+/// A caught signal arrives while a child is halfway through an 8 MiB regular-file read.
+/// `signal::breathe` leaves the caught signal pending so the full read completes (never `EINTR`)
+/// and the handler runs on the way out.
+#[test]
+fn a_handler_keeps_a_long_read_whole() {
+    const LEN: u32 = 8 << 20;
+    const CHILD: u32 = 2;
+    const SIGUSR1: u32 = 10;
+    alone("read::tests::a_handler_keeps_a_long_read_whole", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let (action_at, handled_at, parent, status) =
+            (DATA + 512, DATA + 600, DATA + 1024, DATA + 2048);
+        let to = DATA + PAGE as u32;
+        let child = [
+            call(SYS_READ, [FILE, to, LEN]),
+            call(SYS_WRITE, [1, handled_at, 8]),
+        ];
+        let kills = [
+            Step::Load(parent.into()),
+            call(SYS_KILL, [CHILD, SIGUSR1]),
+            call(SYS_WAIT4, [CHILD, status, 0, 0]),
+            call(SYS_LSEEK, [FILE, 0, CUR]),
+            call(SYS_WRITE, [1, status, 4]),
+        ];
+        let body = [&[call(SYS_OPEN, [path, 0])], &forks(&child, &kills)[..]].concat();
+        let steps = with_handler(SIGUSR1, action_at, handled_at, &body);
+        let program = file_with(&steps, &texts.0, PAGE + LEN as usize);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let image = numbers(LEN as usize / 8);
+        let there = host.map_image(image.file());
+        let soon = to + (2 << 20);
+        for place in [parent, to, soon] {
+            host.hold(place.into())
+        }
+        let mut slow = Slow::new(ROOM);
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [parent, to]);
+        host.let_go(parent.into());
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, soon.into());
+        host.let_go(soon.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        let out: Vec<u8> = slow.closed.iter().flatten().copied().collect();
+        assert_eq!(out, [bytes_of(&1u64), bytes_of(&0u32)].concat());
+        let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+        assert!(
+            !answers.contains(&no(Errno::EINTR)),
+            "read on regular file must not answer EINTR: {answers:?}"
+        );
+        assert!(
+            answers.ends_with(&[CHILD.into(), i64::from(LEN), 4]),
+            "file position advanced through the whole 8 MiB read: {answers:?}"
         );
         stop(host)
     })

@@ -179,4 +179,12 @@ carrick_wire::mistakes! {
     ASecondCountsOnceItIsOver => [
         "carrick-linux-abi a_machine_says_what_it_is" says "how long it's up",
         "carrick-ladder a_program_hears_what_its_machine_has" says "how long it's up"];
+    /// An x86-64 signal frame is placed directly below `rsp`, overwriting the 128-byte leaf red zone.
+    TheRedZoneIsWrittenOver => [
+        "carrick-linux-abi x86_frame_leaves_red_zone_untouched" says "red zone",
+        "carrick-ladder cases_that_run_already" says "frames: not as on Linux"];
+    /// `rt_sigreturn` accepts forbidden processor flags (`RFLAGS` bits on x86-64, privilege/DAIF bits in `pstate` on arm64).
+    AFrameMaySetAnyFlag => [
+        "carrick-linux-abi rt_sigreturn_filters_or_rejects_forbidden_flags" says "forbidden",
+        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux"];
 }
