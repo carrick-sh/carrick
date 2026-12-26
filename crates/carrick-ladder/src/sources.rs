@@ -18,12 +18,18 @@ pub struct Build {
     pub planted: bool,
     /// It has `debug_assertions`, as every build of the tests has but one with `--release`.
     pub checked: bool,
+    /// Miri runs it.
+    pub miri: bool,
 }
 impl Build {
     pub const KVM: Build = Build::ordinary("linux", "x86_64");
     pub const MAC: Build = Build::ordinary("macos", "aarch64");
     /// Where our own arm64 CPU is the only one.
     pub const ARM_LINUX: Build = Build::ordinary("linux", "aarch64");
+    pub const MIRI: Build = Build {
+        miri: true,
+        ..Build::KVM
+    };
 
     const fn ordinary(os: &'static str, arch: &'static str) -> Build {
         Build {
@@ -31,6 +37,7 @@ impl Build {
             arch,
             planted: false,
             checked: true,
+            miri: false,
         }
     }
     const fn released(self) -> Build {
@@ -93,8 +100,7 @@ pub fn holds(what: &str, on: Build) -> bool {
             "unix" | "test" => true,
             "carrick_planted" => on.planted,
             "debug_assertions" => on.checked,
-            // None of these builds is for that.
-            "miri" => false,
+            "miri" => on.miri,
             _ => panic!("where does this hold? Add it to `holds`: {what}"),
         },
     }
@@ -123,6 +129,33 @@ pub enum Program {
     /// `tests/stumble.rs` is `stumble`, with all its modules.
     Tests(String),
 }
+impl Program {
+    /// Is it called that in `scripts/miri.list`?
+    pub fn is(&self, name: &str) -> bool {
+        match self {
+            Program::Library => name == "lib",
+            Program::Binary => false,
+            Program::Tests(its) => its == name,
+        }
+    }
+}
+/// What tells cargo to start the programs that have this test, and none beside them. Miri takes most of a second for each, and
+/// carrick-ladder has dozens.
+pub fn only_with(tests: &[Test], name: &str) -> Vec<String> {
+    let mut only: Vec<String> = Vec::new();
+    for test in tests.iter().filter(|test| test.name == name) {
+        let its = match &test.of {
+            _ if wrong!(EveryProgramStarts) => "--tests".to_owned(),
+            Program::Library => "--lib".to_owned(),
+            Program::Binary => "--bins".to_owned(),
+            Program::Tests(name) => format!("--test={name}"),
+        };
+        if !only.contains(&its) {
+            only.push(its)
+        }
+    }
+    only
+}
 /// Why a test is ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ignore {
@@ -147,7 +180,7 @@ impl Test {
     pub fn is_there(&self, on: Build) -> bool {
         self.there.iter().all(|it| holds(it, on))
     }
-    fn runs(&self, on: Build) -> bool {
+    pub fn runs(&self, on: Build) -> bool {
         self.is_there(on) && (self.ignored_on(on).is_none() || wrong!(AnIgnoredTestRuns))
     }
     /// Why this build has it and doesn't run it.
