@@ -813,3 +813,75 @@ fn the_first_mistake_counts() {
         stop(host)
     })
 }
+
+/// Real `dup2` and `dup3` syscalls over an already-open descriptor allocate no memory,
+/// close the old file (pipe write end -> EOF) exactly once, and apply `O_CLOEXEC`.
+#[test]
+fn dup2_and_dup3_over_an_open_descriptor_need_no_memory() {
+    const F_GETFD: u32 = 1;
+    const FD_CLOEXEC: i64 = 1;
+    const O_CLOEXEC: u32 = 0o2_000_000;
+    const PIPE_READ: u32 = 3;
+    const PIPE_WRITE: u32 = 4;
+    alone(
+        "calls::dup2_and_dup3_over_an_open_descriptor_need_no_memory",
+        || {
+            let mut host = boot();
+            let ends = DATA + 1024;
+            let buf = DATA + 1040;
+            let go = DATA + 1056;
+            let done = DATA + 1064;
+            let steps = [
+                call(SYS_PIPE, [ends]),
+                Step::Load(go.into()),
+                // Overwrite sole write end (fd 4) with fd 0 using dup2: clears cloexec, closes pipe write end.
+                call(SYS_DUP2, [0, PIPE_WRITE]),
+                call(SYS_FCNTL, [PIPE_WRITE, F_GETFD]),
+                // Reading from pipe read end must see EOF (0) immediately, proving old fd 4 was closed.
+                call(SYS_READ, [PIPE_READ, buf, 1]),
+                // Overwrite open fd 4 with dup3 + O_CLOEXEC.
+                call(SYS_DUP3, [0, PIPE_WRITE, O_CLOEXEC]),
+                call(SYS_FCNTL, [PIPE_WRITE, F_GETFD]),
+                // Overwrite open fd 4 with dup2: clears O_CLOEXEC.
+                call(SYS_DUP2, [0, PIPE_WRITE]),
+                call(SYS_FCNTL, [PIPE_WRITE, F_GETFD]),
+                // Same descriptor twice with dup2: no-op.
+                call(SYS_DUP2, [PIPE_WRITE, PIPE_WRITE]),
+                Step::Load(done.into()),
+            ];
+            let program = program(&steps, &[]);
+            host.hold(go.into());
+            host.hold(done.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux(&mut host, 1, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped before dup2");
+            let before = host.counts()[Count::PieceOut as usize];
+            host.let_go(go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped after dup2/dup3");
+            let after = host.counts()[Count::PieceOut as usize];
+            host.let_go(done.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+            assert_eq!(
+                after, before,
+                "dup2/dup3 over an open descriptor must take no heap pieces"
+            );
+            let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+            let want = [
+                0,
+                i64::from(PIPE_WRITE),
+                0,
+                0,
+                i64::from(PIPE_WRITE),
+                FD_CLOEXEC,
+                i64::from(PIPE_WRITE),
+                0,
+                i64::from(PIPE_WRITE),
+            ];
+            assert_eq!(answers, want, "dup2/dup3 without memory");
+            stop(host)
+        },
+    )
+}
