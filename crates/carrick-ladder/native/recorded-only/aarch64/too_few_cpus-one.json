@@ -1,0 +1,41 @@
+{
+  "program": "too_few_cpus",
+  "arch": "aarch64",
+  "program_sha256": "afab04f1b341b1f80de4bd3e59b6d78202be1dedd242f789086383d88ce31660",
+  "args": [
+    "one"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 340,
+  "stdout_sha256": "d7f4f15cabc57a26bb0155e11e138327d0846e7bec4fe045d32d220562a18066",
+  "stdout": "more threads only compute than there are CPUs\n  each has had a turn\n  and five more, one after the other\nmeanwhile\n  one that sleeps 20 times wakes up each time\n  two threads take 200 turns each\n  a child says a number and one more, up to 200\n  a child has as many such threads, and ends with them\nthen each of the first ones still goes on\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b9b1aa0420ef974e4d43bc231e78f46a33924e57b9f4fffb01e497aa954c7e06",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      101,
+      113,
+      122,
+      123,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
