@@ -47,4 +47,16 @@ carrick_wire::mistakes! {
     /// `ppoll` with a non-zero time skips the write-back when looking at the list fails with EINVAL or EFAULT.
     AnErrorKeepsTheTime => ["carrick-ladder ppoll_with_nonzero_time_writes_it_back"
         says "ppoll with 5s (too many descriptors)"];
+    /// `ioctl(FIOCLEX)` checks that the descriptor isn't `O_PATH` and sets close-on-exec in two separate holds.
+    IoctlLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::ioctl_cloexec_does_not_mark_replaced_opath"
+        says "O_PATH descriptor marked close-on-exec by ioctl"];
+    /// `fcntl(F_GETFD)` looks up the descriptor twice across two separate holds, holding the file open in between.
+    FcntlGetFdLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::fcntl_getfd_looks_up_once"
+        says "fcntl(F_GETFD) held file open after close"];
+    /// `fcntl(F_SETFD)` looks up the descriptor twice across two separate holds, holding the file open in between.
+    FcntlSetFdLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::fcntl_setfd_looks_up_once"
+        says "fcntl(F_SETFD) held file open after close"];
+    /// `fcntl(F_DUPFD*)` looks up the source descriptor in one hold and inserts the duplicate in a second hold.
+    FcntlDupLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::fcntl_dupfd_looks_up_once"
+        says "F_DUPFD returned EMFILE after fd was closed"];
 }

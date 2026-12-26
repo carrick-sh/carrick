@@ -396,6 +396,13 @@ fn is_below(fd: Fd, limit: Limit) -> bool {
     u64::from(fd.get()) < limit.0
 }
 
+/// Whether an `O_PATH` descriptor ([`What::Place`]) is accepted when marking close-on-exec.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceToo {
+    Yes,
+    No,
+}
+
 /// A process's descriptors.
 ///
 /// What a call drops here ends at this CPU's next drain point, so before the program goes on.
@@ -646,8 +653,30 @@ impl<S: Sys> Files<S> {
         fd: Fd,
         closes: CloseOnExec,
     ) -> Result<(), Errno> {
+        self.mark_closes_on_exec(at, fd, closes, PlaceToo::Yes)
+    }
+    /// `FIOCLEX` and `FIONCLEX`: refuses an `O_PATH` descriptor in the same hold so another thread
+    /// cannot swap one into `fd` between checking and marking.
+    pub(crate) fn set_closes_on_exec_of_file<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        fd: Fd,
+        closes: CloseOnExec,
+    ) -> Result<(), Errno> {
+        self.mark_closes_on_exec(at, fd, closes, PlaceToo::No)
+    }
+    fn mark_closes_on_exec<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        fd: Fd,
+        closes: CloseOnExec,
+        place: PlaceToo,
+    ) -> Result<(), Errno> {
         self.table.with(at, |table, _| {
-            table.descriptor(fd)?;
+            let descriptor = table.descriptor(fd)?;
+            if place == PlaceToo::No && matches!(descriptor.file.what(), What::Place(_)) {
+                return Err(Errno::EBADF);
+            }
             table.marks(fd, closes);
             Ok(())
         })

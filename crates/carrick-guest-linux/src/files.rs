@@ -327,6 +327,98 @@ arguments! {
         with: Arg,
     }
 }
+/// Commands of `fcntl` that act on the open file after looking up its descriptor once.
+enum FcntlFileCommand {
+    Flags,
+    SetFlags,
+    PipeSize,
+    SetPipeSize,
+    Lock,
+    Another,
+}
+/// What [`fcntl_one`] did: either the table command finished in one hold, or the caller goes on with the open file.
+enum FcntlOne<S: Sys> {
+    Done(Answer),
+    File(Ref<OpenFile<S>>, FcntlFileCommand, Arg),
+}
+/// `O_PATH` in open(2) refuses operations on the file itself with EBADF.
+fn not_a_place<S: Sys>(file: Ref<OpenFile<S>>) -> Result<Ref<OpenFile<S>>, Errno> {
+    if let What::Place(_) = file.what() {
+        return Err(Errno::EBADF);
+    }
+    Ok(file)
+}
+fn fcntl_dup<S: Sys>(
+    at: &mut At<'_, Top>,
+    open: &Files<S>,
+    fd: Fd,
+    closes: CloseOnExec,
+    with: Arg,
+    limit: impl FnOnce(&mut At<'_, Top>) -> Limit,
+) -> Result<FcntlOne<S>, Early> {
+    let numbers = with.read(Errno::EINVAL).and_then(|from| {
+        let numbers = Numbers {
+            from,
+            below: limit(at),
+        };
+        // From the limit on there is no number at all, and that isn't the same as none that is free (EMFILE).
+        if !numbers.any() && !wrong!(NoSuchNumberIsNoneFree) {
+            Err(Errno::EINVAL)
+        } else {
+            Ok(numbers)
+        }
+    });
+    match numbers {
+        Ok(numbers) if !wrong!(FcntlDupLooksUpTwice) => {
+            Ok(FcntlOne::Done(open.dup(at, fd, numbers, closes)?.into()))
+        }
+        Ok(numbers) => {
+            let file = open.get(at, fd)?;
+            Ok(FcntlOne::Done(open.open(at, file, numbers, closes)?.into()))
+        }
+        Err(why) => {
+            let _ = open.get(at, fd)?;
+            Err(why.into())
+        }
+    }
+}
+fn fcntl_one<S: Sys>(
+    at: &mut At<'_, Top>,
+    open: &Files<S>,
+    fd: Fd,
+    command: Result<FileCommand, Errno>,
+    with: Arg,
+    limit: impl FnOnce(&mut At<'_, Top>) -> Limit,
+) -> Result<FcntlOne<S>, Early> {
+    let command = match command {
+        Ok(FileCommand::Dup(closes)) => return fcntl_dup(at, open, fd, closes, with, limit),
+        Ok(FileCommand::CloseOnExec) => {
+            if wrong!(FcntlGetFdLooksUpTwice) {
+                let _ = open.get(at, fd)?;
+            }
+            return Ok(FcntlOne::Done(open.closes_on_exec(at, fd)?.into()));
+        }
+        Ok(FileCommand::SetCloseOnExec) => {
+            if wrong!(FcntlSetFdLooksUpTwice) {
+                let _ = open.get(at, fd)?;
+            }
+            open.set_closes_on_exec(at, fd, with.any())?;
+            return Ok(FcntlOne::Done(().into()));
+        }
+        Ok(FileCommand::Flags) => Ok(FcntlFileCommand::Flags),
+        Ok(FileCommand::SetFlags) => Ok(FcntlFileCommand::SetFlags),
+        Ok(FileCommand::PipeSize) => Ok(FcntlFileCommand::PipeSize),
+        Ok(FileCommand::SetPipeSize) => Ok(FcntlFileCommand::SetPipeSize),
+        Ok(FileCommand::Lock) => Ok(FcntlFileCommand::Lock),
+        Ok(FileCommand::Another) => Ok(FcntlFileCommand::Another),
+        Err(why) => Err(why),
+    };
+    let file = open.get(at, fd)?;
+    if matches!(file.what(), What::Place(_)) && !matches!(command, Ok(FcntlFileCommand::Flags)) {
+        return Err(Errno::EBADF.into());
+    }
+    Ok(FcntlOne::File(file, command?, with))
+}
 /// fcntl(2). The descriptor (EBADF) comes before the command (EINVAL). What it answers depends on the command: an `Fd`, a
 /// `CloseOnExec`, some `OpenFlags`, or nothing.
 pub(crate) fn fcntl<S: Sys>(
@@ -337,56 +429,35 @@ pub(crate) fn fcntl<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let (open, fd) = (&me.process.files.open, args.fd.read()?);
-    let file = open.get(&mut cx.at, fd)?;
+    let fd = args.fd.read()?;
     let command = args.command.read();
-    if let What::Place(_) = file.what()
-        && !command.is_ok_and(only_the_number)
-    {
-        return Err(Errno::EBADF.into());
-    }
-    Ok(match command? {
-        FileCommand::Dup(closes) => {
-            let numbers = from(cx, me, args.with.read().read(Errno::EINVAL)?);
-            // From the limit on there is no number at all, and that isn't the same as none that is free (EMFILE).
-            if !numbers.any() && !wrong!(NoSuchNumberIsNoneFree) {
-                return Err(Errno::EINVAL.into());
-            }
-            open.open(&mut cx.at, file, numbers, closes)?.into()
+    let with = args.with.read();
+    let (file, command, with) = match fcntl_one(
+        &mut cx.at,
+        &me.process.files.open,
+        fd,
+        command,
+        with,
+        |at| me.about().open_files(at).soft,
+    )? {
+        FcntlOne::Done(answer) => return Ok(answer),
+        FcntlOne::File(file, command, with) => (file, command, with),
+    };
+    Ok(match command {
+        FcntlFileCommand::Flags => flags_of::<S>(cx, &file).into(),
+        FcntlFileCommand::SetFlags => {
+            set_flags(cx, &file, with.any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::CloseOnExec => open.closes_on_exec(&mut cx.at, fd)?.into(),
-        FileCommand::SetCloseOnExec => {
-            open.set_closes_on_exec(&mut cx.at, fd, args.with.read().any())?;
-            ().into()
-        }
-        FileCommand::Flags => flags_of::<S>(cx, &file).into(),
-        FileCommand::SetFlags => {
-            set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
-        }
-        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
-        FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
+        FcntlFileCommand::PipeSize => pipe::size(cx, &file)?.into(),
+        FcntlFileCommand::SetPipeSize => pipe::set_size(cx, me, &file, with)?.into(),
         // Linux says that of any command that it doesn't know.
-        FileCommand::Lock
+        FcntlFileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
         {
             return Err(Errno::EINVAL.into());
         }
-        FileCommand::Lock | FileCommand::Another => return Err(Early::Unwritten),
+        FcntlFileCommand::Lock | FcntlFileCommand::Another => return Err(Early::Unwritten),
     })
-}
-/// `O_PATH` in open(2): what else can be asked of such a descriptor. Anything more is EBADF, also what nobody knows.
-fn only_the_number(command: FileCommand) -> bool {
-    match command {
-        FileCommand::Dup(_)
-        | FileCommand::CloseOnExec
-        | FileCommand::SetCloseOnExec
-        | FileCommand::Flags => true,
-        FileCommand::SetFlags
-        | FileCommand::PipeSize
-        | FileCommand::SetPipeSize
-        | FileCommand::Lock
-        | FileCommand::Another => false,
-    }
 }
 /// `F_GETFL`
 fn flags_of<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> OpenFlags<CpuOf<S>>
@@ -458,6 +529,44 @@ arguments! {
         with: Arg,
     }
 }
+enum IoctlFile {
+    Nonblocking,
+    Ready,
+    Another,
+}
+enum IoctlOne<S: Sys> {
+    Done,
+    Nonblocking(Ref<OpenFile<S>>),
+    Ready(Ref<OpenFile<S>>),
+}
+fn ioctl_one<S: Sys>(
+    at: &mut At<'_, Top>,
+    open: &Files<S>,
+    fd: Fd,
+    what: Result<Control, Errno>,
+) -> Result<IoctlOne<S>, Early> {
+    let what = match what {
+        Ok(Control::CloseOnExec(closes)) => {
+            if wrong!(IoctlLooksUpTwice) {
+                let _ = not_a_place(open.get(at, fd)?)?;
+                open.set_closes_on_exec(at, fd, closes)?;
+            } else {
+                open.set_closes_on_exec_of_file(at, fd, closes)?;
+            }
+            return Ok(IoctlOne::Done);
+        }
+        Ok(Control::Nonblocking) => Ok(IoctlFile::Nonblocking),
+        Ok(Control::Ready) => Ok(IoctlFile::Ready),
+        Ok(Control::Another) => Ok(IoctlFile::Another),
+        Err(why) => Err(why),
+    };
+    let file = not_a_place(open.get(at, fd)?)?;
+    match what? {
+        IoctlFile::Nonblocking => Ok(IoctlOne::Nonblocking(file)),
+        IoctlFile::Ready => Ok(IoctlOne::Ready(file)),
+        IoctlFile::Another => Err(Early::Unwritten),
+    }
+}
 /// ioctl(2), for what every file has. The descriptor (EBADF) comes before the question (ENOTTY), and that before where the answer
 /// goes (EFAULT). Nothing here is a terminal.
 pub(crate) fn ioctl<S: Sys>(
@@ -465,14 +574,10 @@ pub(crate) fn ioctl<S: Sys>(
     me: &LinuxThread<S>,
     args: IoctlArgs,
 ) -> Result<(), Early> {
-    let (open, fd) = (&me.process.files.open, args.fd.read()?);
-    let file = open.get(&mut cx.at, fd)?;
-    if let What::Place(_) = file.what() {
-        return Err(Errno::EBADF.into());
-    }
-    match args.what.read()? {
-        Control::CloseOnExec(closes) => open.set_closes_on_exec(&mut cx.at, fd, closes)?,
-        Control::Nonblocking => {
+    let fd = args.fd.read()?;
+    match ioctl_one(&mut cx.at, &me.process.files.open, fd, args.what.read())? {
+        IoctlOne::Done => {}
+        IoctlOne::Nonblocking(file) => {
             let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
             file.change_flags(&mut cx.at, |flags| {
                 if wrong!(FionbioForgetsTheRest) {
@@ -481,7 +586,7 @@ pub(crate) fn ioctl<S: Sys>(
                 flags.nonblocking = on
             })
         }
-        Control::Ready => {
+        IoctlOne::Ready(file) => {
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
                 What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
@@ -494,7 +599,6 @@ pub(crate) fn ioctl<S: Sys>(
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
-        Control::Another => return Err(Early::Unwritten),
     }
     Ok(())
 }
