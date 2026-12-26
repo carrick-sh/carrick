@@ -38,12 +38,6 @@ const ANONYMOUS: u64 = 0x20;
 const NO_RESERVE: u64 = 0x4000;
 /// No computer that runs this has so much memory. The user half has at least four times as much.
 const TOO_MUCH: u64 = 1 << 45;
-/// From here on no address is a program's, whatever CPU it has. An x86-64 CPU with five levels of page tables gives it 2^56 bytes, but for
-/// a page that Linux keeps free, and arm64 has up to 2^52. With four levels, or 48 bits, this is only further outside.
-///
-/// 2^47 and 2^48 aren't enough here. Linux gives out nothing above them by itself, but a program may name such an address, and this one does.
-/// On some of GitHub's machines a move to 2^47 worked, and then a shorter length took the program's own stack away (#5056).
-const END: u64 = number((1 << 56) - P, 1 << 52);
 
 /// Nothing is there, and there is room behind it for `TOO_MUCH`.
 const LOW: u64 = 1 << 40;
@@ -97,6 +91,29 @@ fn error(answer: i64) -> i64 {
     answer.min(0)
 }
 
+/// The first address that no program can have here. On x86-64, Linux keeps the page before that free too.
+///
+/// It depends on the CPU: 2^47, or 2^56 with five levels of page tables. On arm64 it's 2^48 or 2^52. Linux gives out nothing above the
+/// smaller one by itself, but a program that names such an address gets it. So this tries one.
+///
+/// This was 2^47 once. On some of GitHub's machines a move to that place worked, and then a shorter length took the program's own stack away
+/// (#5056). And the larger one can't stand for both: then lengths are more than any program can have, and 6.12 and 7.0 differ.
+#[track_caller]
+fn end() -> u64 {
+    const NO_REPLACE: u64 = 0x10_0000;
+    const ENOMEM: i64 = -12;
+    const LEVELS: [u64; 2] = [number(1 << 47, 1 << 48), number(1 << 56, 1 << 52)];
+    let [fewer, more] = LEVELS.map(|end| end - number(P, 0));
+    let flags = PRIVATE | ANONYMOUS | NO_REPLACE;
+    match call(MMAP, [LEVELS[0], P, NONE, flags, u64::MAX, 0]) {
+        ENOMEM => fewer,
+        there => {
+            unmap(must(there), P);
+            more
+        }
+    }
+}
+
 fn which_mistake_wins() {
     title(b"nothing is there, and the new place is wrong too");
     let nothing = room(2);
@@ -112,7 +129,7 @@ fn which_mistake_wins() {
         (b"  address 0 ", move_it(at, 2 * P, 2 * P, TO, 0)),
         (
             b"  its end is outside ",
-            move_it(at, 2 * P, 2 * P, TO, END - P),
+            move_it(at, 2 * P, 2 * P, TO, end() - P),
         ),
         (
             b"  it's over what is cut off ",
@@ -166,7 +183,7 @@ fn which_mistake_wins() {
 fn over_the_end() {
     title(b"from two pages to one page behind the user half");
     let at = area(2, b'a');
-    let all = END - at + P;
+    let all = end() - at + P;
     let to = room(2);
     for (words, new, flags) in [
         (&b"  as long "[..], all, 0),
