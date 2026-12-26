@@ -429,6 +429,8 @@ fn each_number_is_the_next_that_is_free() {
                         }
                     }
                 }
+                // As a CPU does on its way back to a program. Until then nobody gets the memory of what is over.
+                own_errands(&mut at.lend());
             }
             all.into_values()
                 .for_each(|child| first.never_comes(at, child));
