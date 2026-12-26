@@ -262,4 +262,5 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("soft_x86"),
     ladder("streams"),
     ladder("to_facts"),
+    ladder("workflows"),
 ];
