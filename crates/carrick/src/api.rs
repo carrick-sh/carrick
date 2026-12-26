@@ -424,12 +424,14 @@ pub enum Stdin {
     ///
     /// Two borrowed inputs count as the same only if carrick can tell for certain:
     ///
-    /// - **On Linux:** the same pipe or FIFO, the same terminal device, or descriptors the host confirms share one open file description
-    ///   (such as duplicates of an open regular file, socket, or pseudoterminal master).
+    /// - **On Linux:** the same pipe or FIFO, the same named terminal device, or descriptors the host confirms share one open file
+    ///   description (such as duplicates of an open regular file, socket, or pseudoterminal master).
     /// - **On a Mac:** the same pipe or FIFO, the same pseudoterminal master, or the same named terminal device when its device name
-    ///   identifies one terminal. Regular files, sockets, and other descriptors are not matched on a Mac.
+    ///   identifies one terminal. Regular files, Unix sockets, and other descriptors are not matched on a Mac, so if a program is
+    ///   stopped during a read of a regular file or a Unix socket, its leftover bytes are lost (as on real Linux).
     ///
-    /// If carrick can't tell for certain, the two descriptors are treated as separate inputs: each waits in its own line, and leftover
+    /// On both Linux and a Mac, `/dev/tty` and the same terminal opened by its own device name count as two inputs. Whenever
+    /// carrick can't tell for certain, the two descriptors are treated as separate inputs: each waits in its own line, and leftover
     /// bytes read for one are never handed to the other.
     ///
     /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
@@ -455,9 +457,9 @@ pub enum Stdio {
     /// keeps it, and whoever has taken it finds its end only once that process is over. As after a `fork`, nothing
     /// else waits for that ([`Machine`]).
     Piped,
-    /// Where this process's own goes, as it is when the program is launched. If standard output and error are known to go to the
-    /// same place, what the program writes to both keeps its order; otherwise they get separate streams and may overtake each other
-    /// (see [`Stdin::Inherit`] for which descriptors count as one on Linux and on a Mac). All programs share one thread for each of the
+    /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
+    /// same place (including `> log 2>&1` and `>> log 2>> log`, a pipe, a terminal, or a Unix socket), what the program writes
+    /// to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
     /// two. So while a write hangs in what was your standard output once, nothing goes to the new one.
     ///
     /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of

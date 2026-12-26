@@ -10,7 +10,7 @@ use crate::{
     lock,
     question::{Ended, Question},
     reactor::{Feed, Known, Near, Reactor, Wake, Woken, refused},
-    stdio::{Desk, Direction, Lenders, OwnOutput, Place as InputPlace, are_one, own_input},
+    stdio::{Desk, InputPlace, Lenders, OutputPlace, OwnOutput, own_input},
     threads::{Alarm, words},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
@@ -230,7 +230,7 @@ impl Fresh {
         Ok(match all {
             // One stream, so that what goes to either keeps its order.
             [Fresh::Lent(lent, out), Fresh::Lent(_, err)]
-                if are_one(&out, &err)? && !wrong!(OnePlaceTwoStreams) =>
+                if OutputPlace::same(&out, &err)? && !wrong!(OnePlaceTwoStreams) =>
             {
                 [Fresh::Lent(lent, out), Fresh::Same]
             }
@@ -256,7 +256,7 @@ impl FreshInput {
             }
             Stdin::Inherit => {
                 let file = own_input()?;
-                let place = InputPlace::of(&file, Direction::Read)?;
+                let place = InputPlace::of(&file)?;
                 FreshInput::Lent(file, place)
             }
         })
