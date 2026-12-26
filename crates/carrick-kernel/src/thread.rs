@@ -350,8 +350,14 @@ impl<'a, S: Sys> Cx<'a, S> {
         let checks = self.kernel().sched.checks.as_ref();
         (must(checks, "only a checked build counts").out_if_alone)(&mut self.at)
     }
-    /// Says whether the new program may run.
+    /// Says whether the new program may run. The CPU's other registers are reset first, because the personality may set some of
+    /// them for its program, such as the thread pointer. Those stay, also if it sleeps after that: the thread has a space by now, and
+    /// whoever has one keeps these registers over a sleep.
     fn load(&mut self, what: Launch<S>) -> bool {
+        let is_reset_late = wrong!(TheResetComesAfterTheLoad);
+        if !is_reset_late && !wrong!(NewProgramSeesOldVectors) {
+            fresh_extra::<S::A>()
+        }
         let is_late = wrong!(LoadsBeforeItBegins);
         if !is_late {
             self.program.role.begins(self)
@@ -367,7 +373,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         } else {
             drop(payload)
         }
-        if !wrong!(NewProgramSeesOldVectors) {
+        if is_reset_late {
             fresh_extra::<S::A>()
         }
         let process = self.process();
