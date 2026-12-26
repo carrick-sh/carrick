@@ -36,7 +36,8 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, exiting: &mut Exiting<'
         return;
     }
     if let Some((whose, rights)) = exiting.whose(place)
-        && let Some(key) = Key::from_whose(exiting.container(), exiting.space(), place, whose, rights)
+        && let Some(key) =
+            Key::from_whose(exiting.container(), exiting.space(), place, whose, rights)
     {
         let _nobody_asks = me.futexes().wake(&mut exiting.at(), key, FutexBits::ANY, 1);
     }

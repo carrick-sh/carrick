@@ -79,7 +79,10 @@ impl<const ONE: bool> Memory<ONE> {
         let look = || Ok::<_, Refused>(FutexNumber(self.number.load(Relaxed)));
         let whom = Sleeps { key: HERE, bits };
         let expected = FutexNumber(expected);
-        match self.table.sleep(&mut top(), &me, whom, until, expected, look) {
+        match self
+            .table
+            .sleep(&mut top(), &me, whom, until, expected, look)
+        {
             Ok(Ok(())) => Slept::Woken,
             Ok(Err(Ended::TimedOut)) => Slept::TooLong,
             Ok(Err(Ended::Killed(_))) => Slept::Killed,

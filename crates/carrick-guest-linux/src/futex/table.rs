@@ -79,7 +79,8 @@ const GATES: usize = 64;
 /// So many are made at once. All of them wouldn't fit on a kernel stack.
 const IN_A_RACK: usize = 4;
 pub(crate) type Rack<K, P> = [Futex<K, P>; IN_A_RACK];
-pub(crate) fn empty_rack<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>() -> Rack<K, P> {
+pub(crate) fn empty_rack<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>() -> Rack<K, P>
+{
     array::from_fn(|_| Futex::new(Bucket::NOTHING))
 }
 /// All who sleep at a number, in every container of the machine.
@@ -200,7 +201,8 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             };
             (it.key == how.from).then_some(Sleeps { key: how.to, bits })
         };
-        let (woken, moved) = from.pulse_and_requeue(to, at, how.moves, begins, goes, Bucket::ends)?;
+        let (woken, moved) =
+            from.pulse_and_requeue(to, at, how.moves, begins, goes, Bucket::ends)?;
         Ok(woken.saturating_add(moved))
     }
 }

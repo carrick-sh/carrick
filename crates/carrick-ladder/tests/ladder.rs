@@ -17,8 +17,7 @@ use carrick_ladder::{
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{
     Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, FutexCommand, FutexOperation,
-    Makes, aarch64,
-    x86_64,
+    Makes, aarch64, x86_64,
 };
 use carrick_wire::{Count, How, Out};
 use std::{

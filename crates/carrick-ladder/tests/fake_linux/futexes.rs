@@ -181,7 +181,10 @@ fn a_copied_file_page_answers_efault_when_read_only() {
     let begins = all.here();
     all.0.push(Step::Store(FAR, 1));
     all.asks([MPROTECT, with_a_third(written, 1), PAGE as u64], ().into());
-    all.asks([MPROTECT, with_a_third(untouched, 1), PAGE as u64], ().into());
+    all.asks(
+        [MPROTECT, with_a_third(untouched, 1), PAGE as u64],
+        ().into(),
+    );
     all.asks(
         [FUTEX, with_a_third(written, 1), with_a_fourth(WAIT, 0)],
         Errno::EFAULT.into(),
@@ -196,16 +199,19 @@ fn a_copied_file_page_answers_efault_when_read_only() {
     );
     all.ends();
     let prog = program_with(&[0; 2 * PAGE], &all.0, begins.0);
-    alone("futexes::a_copied_file_page_answers_efault_when_read_only", || {
-        let mut host = linux_with(1);
-        let mut slow = Slow::new(PAGE);
-        launch_linux(&mut host, 1, [0; 3], &prog);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(
-            slow.news.last(),
-            Some(&(1, EXITED)),
-            "written private file page made read-only answers EFAULT"
-        );
-        stop(host)
-    })
+    alone(
+        "futexes::a_copied_file_page_answers_efault_when_read_only",
+        || {
+            let mut host = linux_with(1);
+            let mut slow = Slow::new(PAGE);
+            launch_linux(&mut host, 1, [0; 3], &prog);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "written private file page made read-only answers EFAULT"
+            );
+            stop(host)
+        },
+    )
 }

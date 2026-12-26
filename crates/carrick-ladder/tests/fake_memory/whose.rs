@@ -51,11 +51,7 @@ fn two_programs_mean_one_place() {
             }
             assert_ne!(shared(cx, &one, 2, 12), place, "4 bytes further on");
             assert_ne!(shared(cx, &one, 3, 8), place, "the next page");
-            assert_eq!(
-                whose(cx, &two, 12, 8),
-                None,
-                "the object has no such page"
-            );
+            assert_eq!(whose(cx, &two, 12, 8), None, "the object has no such page");
             // What is left of the mapping begins at that page now.
             unmap(cx, &one, pages(0, 2)).expect("there is room");
             assert_eq!(shared(cx, &one, 2, 8), place, "behind a cut");
