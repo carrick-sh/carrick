@@ -560,3 +560,40 @@ fn an_open_file_knows_its_flags() {
         stop(host)
     })
 }
+/// `O_CLOEXEC` is the descriptor's own, and `F_GETFL` never shows it: open(2), fcntl(2). The program `paths` asks real Linux the same.
+#[test]
+fn a_descriptor_knows_whether_it_closes() {
+    const CLOSES: u32 = 0o2_000_000;
+    const PLACE: u32 = 0o10_000_000;
+    const LARGEFILE: u32 = 0o100_000;
+    const F_GETFD: u32 = 1;
+    const F_GETFL: u32 = 3;
+    alone("open::tests::a_descriptor_knows_whether_it_closes", || {
+        let mut texts = Texts::default();
+        let [file, folder] = ["numbers", "folder"].map(|path| texts.at(path));
+        let get = |n, what| call(SYS_FCNTL, [FILE + n, what, 0]);
+        let all = [
+            ("a file", call(SYS_OPEN, [file, 0]), FILE),
+            ("it stays", get(0, F_GETFD), 0),
+            ("one that closes", call(SYS_OPEN, [file, CLOSES]), FILE + 1),
+            ("it closes", get(1, F_GETFD), 1),
+            ("nobody sees that here", get(1, F_GETFL), LARGEFILE),
+            ("the first still stays", get(0, F_GETFD), 0),
+            (
+                "a folder's place",
+                call(SYS_OPENAT, [HERE, folder, PLACE | CLOSES]),
+                FILE + 2,
+            ),
+            ("it closes too", get(2, F_GETFD), 1),
+        ];
+        let steps = all.map(|(_, step, _)| step);
+        let mut host = boot_on(1);
+        let image = numbers(512);
+        let (_, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
+        assert_eq!(answers.len(), all.len());
+        for ((what, _, want), answer) in all.into_iter().zip(answers) {
+            assert_eq!(answer, i64::from(want), "{what}")
+        }
+        stop(host)
+    })
+}

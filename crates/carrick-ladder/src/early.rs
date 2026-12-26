@@ -1,5 +1,6 @@
 //! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass.** Of the others we have what real Linux says to
-//! each, so that a slice finds its yardstick ready. `tests/slice3.rs` runs those of slice 3 on carrick, and wants that they still differ.
+//! each, so that a slice finds its yardstick ready. `tests/slice3.rs` runs the known ones of every slice on carrick, and of slice 3 the others
+//! too: it wants that they still differ.
 //!
 //! Each program says in its [file](crate::facts) for which slice a case is: [`Due`]. When that slice begins, they become `Due::Now`,
 //! and must pass. Their records then move from `native/recorded-only` to the others. What is `Due::Later` stays only recorded, and gets
@@ -79,9 +80,19 @@ pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
 /// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
 pub const TRIED: &[u8] = &[3];
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
-/// of them in its image, and holds it to that. Of all others it wants that they still miss a call.
+/// of them in its image, whatever its slice, and holds it to that. Of the others in [`TRIED`] it wants that they still miss a call.
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
+
+/// Does `tests/slice3.rs` run this case? If it runs already, it has to stay so in any slice.
+pub fn is_run(facts: &Facts) -> bool {
+    match facts.due {
+        Due::AlreadyIn(slice) => TRIED.contains(&slice.0) || !wrong!(OnlyATriedSliceIsRun),
+        Due::With(slice) => TRIED.contains(&slice.0),
+        // Those that must pass have tests of their own.
+        Due::Now | Due::Later { .. } => false,
+    }
+}
 
 /// The cases to which Linux says something else on arm64 than on x86-64. The file of each says why.
 pub static CPUS_DIFFER: LazyLock<Vec<&str>> =
@@ -149,6 +160,12 @@ impl Early {
         cases
             .filter(move |case| case.ours().is_none_or(|spec| spec.is_for(arch)))
             .chain(must_pass)
+    }
+    /// Those of them that `tests/slice3.rs` runs: [`is_run`].
+    pub fn run(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
+        let run = facts::names(is_run);
+        self.cases(arch)
+            .filter(move |case| run.contains(&case.name))
     }
     /// Its cases that wait, for whom.
     fn waiting(&self, arch: TargetArch) -> impl Iterator<Item = (&'static Case, Until)> {

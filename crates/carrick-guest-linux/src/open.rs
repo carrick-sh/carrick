@@ -97,7 +97,7 @@ where
         }
     }
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
-    let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
+    let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC) && !wrong!(OpenatForgetsCloexec));
     let mut number = None;
     open.open_new(
         cx,

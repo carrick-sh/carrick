@@ -290,7 +290,8 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 can map. It also takes along what the image says about how to start its program, and that is
 ["How an image's program is started"](#how-an-images-program-is-started). The shells of
 Debian and Alpine and their small programs were tried so far, and many others still ask for something
-that is missing: ["Which programs start"](#which-programs-start) says more.
+that is missing: ["Which programs start"](#which-programs-start) says more. On arm64
+nobody has run a program of Debian's or Alpine's image on carrick yet.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -298,25 +299,41 @@ Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, own
 sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
 will show a difference.
 
-Docker itself has several ways to unpack a layer, and they don't agree. The table is about
+Docker itself has several ways to unpack a layer, and they don't agree. The first column is about
 **containerd's store, which new installations use by default:** since Docker Engine 29.0.0
 (but not with `userns-remap`), and since Docker Desktop 4.34.0. Its answers are from Docker
 28.0.4 with that store switched on.
 
-| A layer with | Docker with containerd's store | carrick | Why |
-|---|---|---|---|
-| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
-| **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
-| **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
-| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
-| **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
-| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
-| **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
-| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
-| **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
-| **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
-| **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
-| **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+**Docker's older store, overlay2, has two ways of its own.** It unpacks each layer *alone*, or *over*
+the older ones. The machine's kernel decides that: it's the second if overlays may rename
+folders, as on Ubuntu on GitHub's machines, and `docker info` says "Native Overlay Diff: false"
+then. "–" means that nobody has asked this way.
+
+A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`. `.wh..wh..opq` is a
+mark for all that the older layers have in a folder.
+
+| A layer with | Docker with containerd's store | Docker with overlay2, each layer alone | Docker with overlay2, over the older ones | carrick | Why |
+|---|---|---|---|---|---|
+| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The same | The new folder has only what this layer and later ones put in | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
+| **a mark that empties the image's root** | Nothing goes | The same | – | Everything from below goes | The specification makes no exception |
+| **a mark behind the file that it names** | Refuses the image | Refuses the image | The new file goes too | The new file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
+| **a mark behind the folder that it names** | – | Refuses the image | Refuses the image | The new folder stays, and has nothing from below | As for a file |
+| **files in new folders, and `.wh..wh..opq` behind them** | All of them are there | The same | A folder that had the name of an older one is gone, with the new file in it | All of them are there | As for a file |
+| **a file in a folder that the layer itself doesn't name** | The folder keeps its owner and mode | It becomes root's, with mode 755. So a private one is open to everybody | It keeps its owner and mode | It keeps its owner and mode | The layer says nothing about it |
+| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The same | – | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
+| **a device with the number 0:0** | It works as a mark, and the name goes | The same | – | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
+| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | – | – | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
+| **one name twice** | The last one counts | Refuses the image | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **another name for a file of a lower layer** | Refuses the image | Refuses the image | Both names have the file | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
+| **a mark for a file, and another name for it** | – | The new name is missing, and nobody hears of it | Refuses the image | The new name has the file | The mark is about the old name |
+| **a file under a name that is a file in a lower layer** | A folder takes that file's place | The same | Refuses the image | A folder takes that file's place | The layer says that there is a folder |
+| **a link to a folder that only a lower layer has, and files behind that link** | The files are in the folder where the link leads | Refuses the image | – | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **a link to a folder that isn't there, and files behind that link** | – | Refuses the image | Refuses the image | The folder is there, with the files. If the link leads out of the image, it's inside the image all the same | As for a folder that no layer names |
+| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | – | – | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
+| **`..` in a name** | Doesn't go further up than the root | The same | The same | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
+| **a file in a folder whose name begins with `.wh.`** | It is there | The same | – | Refuses the image | The specification keeps such names for marks |
+| **a file in the place of the root** | Goes on without it | The same | – | Refuses the image | It can't be what somebody meant |
+| **an owner with the number 2^32 - 1 or above** | It becomes root's | The same | – | Refuses the image | Nobody should become root by mistake |
 
 **A file behind a link of a lower layer** is where Docker's ways differ most. Say `lib` is a link
 to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:

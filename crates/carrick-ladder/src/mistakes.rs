@@ -3,6 +3,12 @@ carrick_wire::mistakes! {
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];
+    /// The same in the root. Of our programs, only `lists ours` asks for that name.
+    AMarkInTheRootIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
+        says "nobody has taken these away"];
+    /// Each file and folder in a folder of ours has every right.
+    EverybodyMayDoAll => ["carrick-ladder layers::a_folder_has_what_our_image_has"
+        says "has the rights 777"] only_on "x86_64";
     /// Two names of one file become two files.
     AHardLinkIsACopy => ["carrick-ladder yardstick::tests::two_names_are_one_file"
         says "two is another file"];
@@ -268,6 +274,8 @@ carrick_wire::mistakes! {
     NobodyAsksWhy => ["carrick-ladder the_compiler_looks_at_every_file" says "nobody asks: const _: () = assert!(check::says_why"];
     /// A case says which slice it's for, and that slice has no list.
     ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
+    /// A case runs already, and only slice 3's do so in a test. So nobody hears if carrick loses one of another slice.
+    OnlyATriedSliceIsRun => ["carrick-ladder every_case_is_on_a_list" says "of a slice that isn't done"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
     /// It loses the last row of each table of `docs/linux.md`.

@@ -4,13 +4,24 @@
 use carrick_ladder::{
     early::{Image, SLICES},
     folder::Folder,
-    layers::{BELOW, Docker, ODD, Odd, Unpacks, entries},
+    layers::Unpacks,
     native::{self, Linux},
     programs::{self, TargetArch},
     yardstick,
 };
+use carrick_ladder::{
+    layers::{BELOW, ODD, Odd, Outcome, entries},
+    yardstick::archive,
+};
+use carrick_oci::{Digest, Kind, Limits, Platform, Step, Store, TreeLimits};
+use serde_json::json;
+use std::{collections::BTreeMap, io::Read, ops::ControlFlow};
 #[cfg(target_os = "linux")]
-use std::{fs, io, io::Read, sync::Mutex};
+use std::{env, fs, io, sync::Mutex};
+
+#[path = "../../../carrick-oci/tests/registry/mod.rs"]
+#[expect(dead_code, reason = "the tests of `carrick-oci` use the rest of it")]
+mod registry;
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
@@ -19,6 +30,14 @@ fn docker_says_what_the_list_says() {
     {
         let arch = TargetArch::host().expect("supported Linux architecture");
         let unpacks = native::unpacks().expect("Docker says how it does that");
+        // A machine that is there to ask for one of the two says which.
+        if let Some(wanted) = env::var_os("CARRICK_UNPACKS") {
+            assert_eq!(
+                wanted.to_str(),
+                Some(unpacks.name()),
+                "this Docker unpacks in the other way"
+            )
+        }
         let wrong = Mutex::new(Vec::new());
         super::side_by_side(ODD, |odd| {
             if let Err(why) = asked(odd, unpacks, arch) {
@@ -36,15 +55,15 @@ fn docker_says_what_the_list_says() {
 fn asked(odd: &Odd, unpacks: Unpacks, arch: TargetArch) -> Result<(), String> {
     let docker = Linux::of_layers(arch, &[entries(BELOW), entries(odd.layer)]);
     match (docker, odd.docker(unpacks)) {
-        (Ok(image), Docker::Shows(want)) => {
+        (Ok(image), Outcome::Shows(want)) => {
             let got = shown(&image).map_err(|why| why.to_string())?;
             if got != want {
                 return Err(format!("it shows {got}"));
             }
         }
-        (Err(why), Docker::Refuses(want)) if why.to_string().contains(want) => {}
+        (Err(why), Outcome::Refuses(want)) if why.to_string().contains(want) => {}
         (Err(why), _) => return Err(why.to_string()),
-        (Ok(image), Docker::Refuses(_)) => {
+        (Ok(image), Outcome::Refuses(_)) => {
             let got = shown(&image).map_err(|why| why.to_string())?;
             return Err(format!("it takes that, and shows {got}"));
         }
@@ -52,7 +71,7 @@ fn asked(odd: &Odd, unpacks: Unpacks, arch: TargetArch) -> Result<(), String> {
     Ok(())
 }
 
-/// All that is in it but for Docker's own, as [`Docker::Shows`] has it.
+/// All that is in it but for Docker's own, as [`Outcome::Shows`] has it.
 #[cfg(target_os = "linux")]
 fn shown(image: &Linux) -> io::Result<String> {
     let folder = Folder::new("export")?;
@@ -93,6 +112,93 @@ fn text_of(all: &[String], name: &str) -> String {
         .iter()
         .filter_map(|one| one.strip_prefix(name)?.strip_prefix('='));
     texts.next().unwrap_or("nobody has this name").to_owned()
+}
+
+/// Carrick's own answers to the same list: `carrick-oci` pulls each image from a registry on this machine.
+#[test]
+fn carrick_does_what_the_list_says() {
+    let store = registry::Folder::new();
+    let store = Store::open(store.path()).expect("an empty store");
+    let ours = registry::Registry::new();
+    let mut wrong = Vec::new();
+    for (at, odd) in ODD.iter().enumerate() {
+        let name = format!("layers:{at}");
+        ours.add("layers", &at.to_string(), &made(odd));
+        let got = our_outcome(&store, &ours.name(&name));
+        let fits = match (&got, odd.carrick()) {
+            (Ok(got), Outcome::Shows(want)) => got == want,
+            (Err(why), Outcome::Refuses(want)) => odd.strange.is_none() || why.contains(want),
+            _ => false,
+        };
+        if !fits {
+            wrong.push(format!("{}: {got:?}", odd.name))
+        }
+        if odd.strange.is_some_and(|(_, ours)| ours == odd.alone) {
+            wrong.push(format!("{}: that isn't strange", odd.name))
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// The image that [`asked`] gives to Docker, as a registry has it.
+fn made(odd: &Odd) -> registry::Made {
+    const PLAIN: &str = "application/vnd.oci.image.layer.v1.tar";
+    let layers = [BELOW, odd.layer].map(|layer| archive(&entries(layer)).expect("a tar"));
+    let digests = layers.each_ref().map(|tar| Digest::of(tar).to_string());
+    let settings = json!({
+        "architecture": "arm64", "os": "linux", "config": {}, "rootfs": { "type": "layers", "diff_ids": digests },
+    });
+    let settings = settings.to_string().into_bytes();
+    let list = layers.each_ref().map(|tar| registry::blob(PLAIN, tar));
+    let manifest = registry::manifest(&registry::blob(registry::SETTINGS, &settings), &list);
+    let blobs = [settings].into_iter().chain(layers).collect();
+    registry::Made { manifest, blobs }
+}
+/// As [`Outcome::Shows`] has it, or why carrick refuses it.
+fn our_outcome(store: &Store, name: &str) -> Result<String, String> {
+    let mut go_on = |_: Step<'_>| ControlFlow::Continue(());
+    let name = name.parse().expect("a name");
+    let image = store.pull(&name, Platform::Arm64, &Limits::default(), &mut go_on);
+    let image = image.map_err(|why| why.to_string())?;
+    let mut go_on = |_: Step<'_>| ControlFlow::Continue(());
+    let tree = image.tree(&TreeLimits::default(), &mut go_on);
+    let tree = tree.map_err(|why| why.to_string())?;
+    let mut texts = BTreeMap::new();
+    let mut go_on = |_: Step<'_>| ControlFlow::Continue(());
+    let mut contents = tree.contents(&mut go_on);
+    while let Some(mut file) = contents.next().map_err(|why| why.to_string())? {
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("it's text");
+        texts.insert(file.id(), text);
+    }
+    let mut names = BTreeMap::<_, String>::new();
+    let mut all = Vec::new();
+    for entry in tree.walk() {
+        let above = names.get(&entry.folder()).cloned().unwrap_or_default();
+        let path = format!("{above}{}", String::from_utf8_lossy(entry.name()));
+        let (more, usual) = match entry.kind() {
+            Kind::Folder => ("/".to_owned(), 0o755),
+            Kind::File { .. } => {
+                let text = texts.get(&entry.id()).cloned().unwrap_or_default();
+                (format!("={text}"), 0o644)
+            }
+            Kind::Link(to) => (format!(">{}", String::from_utf8_lossy(to)), 0o777),
+            Kind::Characters(_) | Kind::Blocks(_) | Kind::Pipe => ("?".to_owned(), 0),
+        };
+        if entry.name().is_empty() {
+            continue;
+        }
+        if more == "/" {
+            names.insert(entry.id(), format!("{path}/"));
+        }
+        let mode = entry.attributes().mode.0;
+        let rights = match mode == usual {
+            true => String::new(),
+            false => format!("({mode:o})"),
+        };
+        all.push(format!("{path}{more}{rights}"))
+    }
+    all.sort();
+    Ok(all.join(" "))
 }
 
 /// The programs run in the one of layers. `lists` says the same of both.
@@ -136,7 +242,6 @@ fn a_folder_has_what_our_image_has() {
     #[cfg(target_os = "linux")]
     {
         use std::{
-            collections::BTreeMap,
             os::unix::{ffi::OsStrExt, fs::MetadataExt},
             path::Path,
         };
@@ -179,8 +284,17 @@ fn a_folder_has_what_our_image_has() {
                     assert_eq!(what, &entry.what, "{name}")
                 }
             }
-            let rights = mode & entry.mode.0;
-            assert_eq!(rights, entry.mode.0, "{name} has the rights {mode:o}");
+            // Whoever packs the folder has to read it.
+            let readable = match what {
+                What::Folder => 0o700,
+                What::File(_) => 0o400,
+                What::Link(_) | What::Same(_) => 0,
+            };
+            assert_eq!(
+                *mode,
+                entry.mode.0 | readable,
+                "{name} has the rights {mode:o}"
+            );
         }
     }
 }

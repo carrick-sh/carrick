@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     AFolderCanBeWritten => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "folder, set 0b00000000, access 1"];
     /// A program that asks how a file is open doesn't hear that each `write` goes to the disk.
     OpenForgetsItsFlags => ["carrick-guest-linux open::tests::an_open_file_knows_its_flags" says "as it was opened"];
+    /// A file that should close when another program begins stays open in that program.
+    OpenatForgetsCloexec => ["carrick-guest-linux open::tests::a_descriptor_knows_whether_it_closes" says "it closes"];
     /// `open` says that no number is free before it has read the path. Linux 7.0 does so, and 6.12 doesn't. Carrick does as 6.12 for
     /// now, and says in `uname` that it is one.
     ANumberComesFirst => [
