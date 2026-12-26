@@ -4893,7 +4893,7 @@ fn a_launch_without_memory_is_refused() {
 fn a_parent_without_memory_for_the_number_is_killed() {
     /// More than a fork takes here.
     const MOST: u32 = 16;
-    let lends = |frames: u32| {
+    let lends = |frames: u32, want: u64| {
         let mut all = Family::new();
         let child = all.here();
         all.is_told(GETPID, 3);
@@ -4902,10 +4902,10 @@ fn a_parent_without_memory_for_the_number_is_killed() {
         let parent = all.here();
         all.is_told(GETPID, 2);
         all.forks_like_glibc(child, 3, [GIVES, 0]);
-        all.0.push(Step::Call([EXIT_GROUP, 3, 0]));
+        all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
         let begins = all.here();
         all.lends([VFORK[0], frames.into(), 0], parent, 2);
-        all.waits_for_one_that(2, SIGKILL);
+        all.waits_for_one_that(2, want);
         // There may be no memory for this one either, once it begins.
         all.waits(3, 3);
         all.waits_for_nobody();
@@ -4914,17 +4914,19 @@ fn a_parent_without_memory_for_the_number_is_killed() {
     };
     alone("a_parent_without_memory_for_the_number_is_killed", || {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
-        let mut ends_the_parent = |frames: &u32| {
-            let job = frames + 1;
-            launch_as(&mut host, LINUX, job, [0; 3], &lends(*frames));
-            slow.serve(&mut host, |_, _| ());
-            match slow.news.last() {
-                Some(&(of, News::Ended(how))) if of == job => News::Ended(how) == EXITED,
-                _ => panic!("with {frames} frames a child waits for ever"),
-            }
-        };
-        let found: Vec<_> = (0..MOST).filter(&mut ends_the_parent).collect();
-        assert_eq!(found.len(), 1, "with so many frames: {found:?}");
+        let mut job = 0;
+        let mut said = String::new();
+        for frames in 0..14u32 {
+            let ends: Vec<_> = [SIGKILL, SIGKILL, 0x300, 0x300, 0x500, 0x500].iter().map(|want| {
+                job += 1;
+                let before = total(Count::FrameOut);
+                launch_as(&mut host, LINUX, job, [0; 3], &lends(frames, *want));
+                slow.serve(&mut host, |_, _| ());
+                (total(Count::FrameOut) - before, matches!(slow.news.last(), Some(&(of, News::Ended(how))) if of == job && News::Ended(how) == EXITED))
+            }).collect();
+            said += &format!("{frames}: {ends:x?}\n")
+        }
+        assert!(MOST == 0, "{said}");
         stop(host)
     })
 }
