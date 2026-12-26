@@ -173,11 +173,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`prctl`:** What a process says about itself, and what it asks: the operations in the table below. EINVAL for every other one. Those that Linux knows are counted, and so is every number below 1000, because a later Linux may know it.
 
-- **`rt_sigaction`:** It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
+- **`rt_sigaction`:** Remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. Sent signals with `SA_RESTORER` run their handlers (`SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND` work); see "Different for now" for what still isn't there. With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
 
 - **`rt_sigprocmask`:** All of it.
 
 - **`rt_sigpending`:** All of it for a whole set of 8 bytes. ENOSYS for less.
+
+- **`rt_sigreturn`:** Copies the signal frame once, checks every field before changing anything, and restores registers, vector state, alternate stack and mask. A bad or unreadable frame sends SIGSEGV.
 
 - **`kill`:** To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root.
 
@@ -185,7 +187,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`tgkill`:** The same.
 
-- **`sigaltstack`:** It remembers the stack, and gives it back. No handler runs on it yet.
+- **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 
 - **`futex`:** Only `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without. It answers 0, because nobody can wait yet. Any other operation is ENOSYS, and counted as unknown. The C library wakes others in programs with one thread too, and ends the program if it hears ENOSYS.
 
@@ -624,6 +626,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting.
   *Why:* Each number is closed once, and a file closes with the last of them.
 
+- **New memory comes in groups.**
+  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched. Before anybody is refused memory, all of them that nobody has used go back. Only those that a child has too stay, until one of the two has ended or has written there. Linux may bring 2 MiB at once, and splits them if memory gets short.
+  *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
+
 - **Two alike mappings side by side.**
   They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
@@ -672,6 +678,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It always opens. Linux opens it too, but now and then it says ELOOP, also if nobody changes anything there: 22 to 51 times in 400,000 with 21 and with 30 links, on Linux 6.12. With 20 links it never did. More than 40 are ELOOP on both.
   *Why:* A program shouldn't fail by chance.
 
+- **`rt_sigreturn` checks the whole frame before changing anything.**
+  If a forged selector, `rip`/`pc`, `pstate`, `fpstate`, or arm64 extension record is rejected, the signal mask, alternate stack, and registers stay untouched before SIGSEGV is sent, and a non-canonical `rsp` on x86-64 is left to fault when used rather than sending SIGBUS in `rt_sigreturn`. Linux may update the mask before failing and sends SIGBUS for a non-canonical `rsp`.
+  *Why:* No untrusted value from user memory may partially change thread state or reach the kernel.
+
+- **`AT_MINSIGSTKSZ` follows carrick's fixed CPU model.**
+  It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
+  *Why:* Signal frames have the same layout and size on every host of the same CPU.
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.
@@ -695,7 +709,7 @@ Nobody has chosen these for good. Don't rely on them.
   The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
 
 - **A signal with a handler.**
-  The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it. **So a shell that starts something in the background and waits for it, as `seq 3 & wait` does, may never go on.** In Debian's `sh` and in Alpine's, a handler has to tell them that a child has ended.
+  Sent signals with `SA_RESTORER` run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). Still missing for now: `SA_RESTART` vs EINTR on interrupted waits (all waits restart for now), `rt_sigsuspend` and `pause`, `SIGCHLD` handlers when a child ends, handlers for faults, arm64 actions without `SA_RESTORER` (counted as unwritten until the trampoline page lands), real sender info in `siginfo_t`, and real-time signal queues. **So a shell that starts something in the background and waits for it, as `seq 3 & wait` does, may never go on.** In Debian's `sh` and in Alpine's, a handler has to tell them that a child has ended.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -767,7 +781,7 @@ Nobody has chosen these for good. Don't rely on them.
   A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address.
 
 - **What a program can ask about its start.**
-  The auxiliary vector has no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
+  The auxiliary vector has nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
 
 - **`poll` on an output that nobody reads.**
   If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits.
@@ -818,8 +832,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Threads.** A program can fork, but it has only one thread.
 
-- **Signals.** A program can send them, hold them back and ignore them, but it can't catch
-  any.
+- **Signals.** A program can catch sent signals with a restorer, hold them back and ignore them;
+  `SA_RESTART`/EINTR, `rt_sigsuspend`, `SIGCHLD` handlers, fault handlers, stopping and real-time
+  queues are not there yet.
 
 - **Time.** A program can ask what time it is, but not how long it has worked, and it can't
   sleep.

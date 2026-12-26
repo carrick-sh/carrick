@@ -591,6 +591,52 @@ fn a_test_that_a_mac_lacks_is_named() {
     }
 }
 
+/// `OneMistakeIsntEnough` had a unit test too, and only a whole run said that this one has no machine (#5070).
+#[test]
+fn whoever_only_waits_has_a_machine() {
+    let root = Folder::new("sources").expect("a folder");
+    let test = |file: &str, name: &str| {
+        let file = root.join("crates").join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("a folder in it");
+        fs::write(file, format!("#[test]\nfn {name}() {{}}\n")).expect("a file in that");
+    };
+    test("carrick-ladder/src/lib.rs", "a_unit");
+    test("carrick-ladder/tests/plant.rs", "of_the_runner");
+    test("carrick-ladder/tests/stumble.rs", "with_a_machine");
+    test("carrick-sync/tests/storm.rs", "in_a_storm");
+    test("carrick/src/lib.rs", "a_unit");
+    test("carrick-bare/tests/kvm.rs", "a_row");
+    let tests = tests_in(&root).expect("our own files");
+    let errors = |only_waits, test| {
+        let mistake = Planted {
+            only_waits,
+            ..planted("a::B", vec![Witness { test, says: SAYS }].leak())
+        };
+        carrick_ladder::sources::waits_without_a_machine(&tests, &[mistake])
+    };
+    let without = [
+        "carrick-ladder a_unit",
+        "carrick-ladder of_the_runner",
+        "carrick-sync in_a_storm",
+    ];
+    for test in without {
+        let said = errors(Some(1), test);
+        assert_eq!(said.len(), 1, "nobody hears of it: {test}");
+        let what = format!("`{test}` has no machine to wait beside, and a::B says `only_waits`");
+        assert!(said[0].contains(&what), "{said:?}");
+        assert_eq!(errors(None, test), [""; 0], "it doesn't say so");
+    }
+    for test in [
+        "carrick-ladder with_a_machine",
+        "carrick a_unit",
+        "carrick-bare a_row",
+        // Nobody finds this one. The runner does.
+        "carrick-ladder made_by_a_macro",
+    ] {
+        assert_eq!(errors(Some(1), test), [""; 0], "{test}");
+    }
+}
+
 /// Under Miri each program of carrick-ladder takes most of a second to say that it doesn't have the test, and there are dozens.
 #[test]
 fn only_the_program_with_the_test_starts() {

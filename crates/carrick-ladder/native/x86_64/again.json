@@ -1,8 +1,8 @@
 {
   "program": "again",
   "arch": "x86_64",
-  "program_sha256": "aebb14bef7e00e07eb98fb3d6cf9584444ceede7d3ca6243dd9bfd2418bee9d3",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "ac225be62772f325cc7e167718030afdd8ce07f057b99bd425fbdc0e5de05db5",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4e9358ce5762575aa4644cb2e0b6b46080a0d894dc8f4b10cd549b6a2df0720e",
+    "by_sha256": "1454915f241b985ce7612db30b407b407f84c6d9543225e7b05634ceb057b28d",
     "noticed": [
       0,
       1,

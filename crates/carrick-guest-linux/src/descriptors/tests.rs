@@ -540,9 +540,26 @@ fn two_that_dup_crosswise() {
                     Ok(fd(new))
                 )
             };
-            let both = in_the_middle(cpu, &meeting, at, |at| over(at, 0, 1), |at| over(at, 1, 0));
-            if both.is_some() {
-                assert_eq!(names(at, &shared, &all), [(0, 1), (1, 1)], "one file twice");
+            let both = if cpu == 0 {
+                let mut met = false;
+                let meet = || {
+                    come(&meeting);
+                    come(&meeting);
+                    met = true;
+                    true
+                };
+                Fake::during_if(Place::Opens, meet, || over(at, 0, 1));
+                assert!(met, "nobody met");
+                true
+            } else {
+                come(&meeting);
+                over(at, 1, 0);
+                drain(at);
+                come(&meeting);
+                false
+            };
+            if both {
+                assert_eq!(names(at, &shared, &all), [(0, 0), (1, 0)], "one file twice");
                 drop(shared.close_all(at))
             }
         })
@@ -854,7 +871,7 @@ fn no_memory_for_a_descriptor() {
             with_rooms(at, 0, |at| {
                 assert_eq!(files.dup(at, fd(0), from(0), KEEPS), none);
                 assert_eq!(files.open(at, new.clone(), from(0), KEEPS), none);
-                assert_eq!(files.dup_over(at, fd(0), fd(1), LIMIT, KEEPS), none);
+                assert_eq!(files.dup_over(at, fd(0), fd(5), LIMIT, KEEPS), none);
                 assert_eq!(
                     names(at, &files, &all),
                     [(0, 0), (1, 1), (2, 2)],
@@ -866,7 +883,18 @@ fn no_memory_for_a_descriptor() {
                 let full = files.dup(at, fd(0), from(16), KEEPS);
                 assert_eq!(full, Err(Errno::EMFILE));
                 assert_eq!(files.dup_over(at, fd(1), fd(1), LIMIT, KEEPS), Ok(fd(1)));
+                // Overwriting an open descriptor needs no memory, and never closes it and fails.
+                let over = files.dup_over(at, fd(0), fd(1), LIMIT, KEEPS);
+                assert_eq!(
+                    names(at, &files, &all),
+                    [(0, 0), (1, 0), (2, 2)],
+                    "after ENOMEM"
+                );
+                assert_eq!(over, Ok(fd(1)));
             });
+            assert_eq!(files.close(at, fd(1)), Ok(()));
+            assert_eq!(files.open(at, all[1].clone(), from(0), KEEPS), Ok(fd(1)));
+            drain(at);
             // One for each descriptor, one for the list of them, and one for the copy while it isn't whole.
             for rooms in 0..=5 {
                 let copy = with_rooms(at, rooms, |at| copied(at, &files).ok());
@@ -876,24 +904,27 @@ fn no_memory_for_a_descriptor() {
                 drain(at);
                 assert_eq!(pieces(), before, "left behind, with {rooms} rooms");
             }
-            // A fork has copied the first two. So a new file for one of them goes to the child too: two rooms and a list.
+            // A fork has copied the first two. Closing fd(0) frees it in both, so inserting into it goes to the child too:
+            // two rooms and a list.
             let mut copying = Copying::new(&files, at).expect("memory");
             assert!(piece(at, &mut copying, 2).is_none());
+            assert_eq!(files.close(at, fd(0)), Ok(()));
             for rooms in 0..=3 {
                 let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(2), fd(0), LIMIT, KEEPS);
                 let got = with_rooms(at, rooms, over);
-                let (want, first) = if rooms == 3 {
-                    (Ok(fd(0)), 2)
+                if rooms == 3 {
+                    assert_eq!(got, Ok(fd(0)), "with {rooms} rooms, beside a fork");
+                    assert_eq!(names(at, &files, &all), [(0, 2), (1, 1), (2, 2)]);
                 } else {
-                    (none, 0)
-                };
-                assert_eq!(got, want, "with {rooms} rooms, beside a fork");
-                assert_eq!(names(at, &files, &all), [(0, first), (1, 1), (2, 2)]);
+                    assert_eq!(got, none, "with {rooms} rooms, beside a fork");
+                    assert_eq!(names(at, &files, &all), [(1, 1), (2, 2)]);
+                }
             }
             // Now that one runs out of memory, and nobody has to help it any more.
             copying.missing = 1;
             with_rooms(at, 0, |at| assert!(copying.goes_on(at).is_err()));
             drop(copying);
+            assert_eq!(files.close(at, fd(0)), Ok(()));
             let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(1), fd(0), LIMIT, KEEPS);
             let got = with_rooms(at, 1, over);
             assert_eq!(
@@ -1386,5 +1417,92 @@ fn row(at: &mut At<'_, Top>, many: u32, what: &str, each: impl Fn(&mut At<'_, To
     let ([first, .., last], middle) = (all, all[4]);
     println!(
         "{many:7} open, {what:35} {middle:9.1?} ({first:.1?} to {last:.1?}), longest hold: {steps} steps"
+    )
+}
+
+/// Overwriting an open descriptor with `dup2` or `dup3` replaces the slot in place and needs no
+/// memory — including beside an in-flight fork whose copy already has that number. The old file
+/// closes exactly once and `FD_CLOEXEC` is set or cleared as asked.
+#[test]
+fn dup_over_an_open_number_needs_no_memory() {
+    alone(
+        "descriptors::tests::dup_over_an_open_number_needs_no_memory",
+        || {
+            on(1, |_, at| {
+                let (files, mut all) = with_files(at, 3);
+                // Drop our extra reference to file 1 so fd(1) is its sole owner.
+                let _ = all.remove(1);
+                drain(at);
+                let live = pool().live();
+                assert_eq!(live, 3, "three open files before dup_over");
+                with_rooms(at, 0, |at| {
+                    // dup3(..., O_CLOEXEC) over an open number: right answer, old file closed once, cloexec set.
+                    assert_eq!(
+                        files.dup_over(at, fd(0), fd(1), LIMIT, CLOSES),
+                        Ok(fd(1)),
+                        "dup3 over an open number needs no memory"
+                    );
+                    assert_eq!(files.closes_on_exec(at, fd(1)), Ok(CLOSES));
+                    assert_eq!(files.closes_on_exec(at, fd(0)), Ok(KEEPS));
+                    drain(at);
+                    assert_eq!(pool().live(), 2, "old file closed exactly once");
+                    // dup2(...) over an open number: clears FD_CLOEXEC, keeps fd(0)'s file alive.
+                    assert_eq!(
+                        files.dup_over(at, fd(2), fd(1), LIMIT, KEEPS),
+                        Ok(fd(1)),
+                        "dup2 over an open number needs no memory"
+                    );
+                    assert_eq!(files.closes_on_exec(at, fd(1)), Ok(KEEPS));
+                    drain(at);
+                    assert_eq!(pool().live(), 2, "file 0 stays open on fd 0");
+                    // Same descriptor twice: no-op, leaves FD_CLOEXEC alone, needs no memory.
+                    assert_eq!(
+                        files.dup_over(at, fd(1), fd(1), LIMIT, CLOSES),
+                        Ok(fd(1)),
+                        "same descriptor twice needs no memory"
+                    );
+                    assert_eq!(files.closes_on_exec(at, fd(1)), Ok(KEEPS));
+                    // A free number still needs a map node and returns ENOMEM.
+                    assert_eq!(
+                        files.dup_over(at, fd(0), fd(5), LIMIT, KEEPS),
+                        Err(Errno::ENOMEM),
+                        "a free number still needs memory"
+                    );
+                });
+                assert_eq!(names(at, &files, &all), [(0, 0), (1, 1), (2, 1)]);
+
+                // Beside an in-flight fork that already copied 0 and 1: overwriting fd(0) updates
+                // both tables in place with zero memory.
+                let mut copying = Copying::new(&files, at).expect("memory");
+                assert!(piece(at, &mut copying, 2).is_none());
+                // Drop our extra reference to file 0 so only parent + copy hold it.
+                let _ = all.remove(0);
+                drain(at);
+                assert_eq!(pool().live(), 2);
+                with_rooms(at, 0, |at| {
+                    assert_eq!(
+                        files.dup_over(at, fd(2), fd(0), LIMIT, CLOSES),
+                        Ok(fd(0)),
+                        "dup_over beside a fork needs no memory for an open number"
+                    );
+                });
+                let child = loop {
+                    if let Some(child) = copying.goes_on(at).expect("memory again") {
+                        break child;
+                    }
+                };
+                drain(at);
+                assert_eq!(
+                    pool().live(),
+                    1,
+                    "old file 0 closed in parent and child copy"
+                );
+                for (whose, table) in [("parent", &files), ("child", &child)] {
+                    assert_eq!(names(at, table, &all), [(0, 0), (1, 0), (2, 0)], "{whose}");
+                    assert_eq!(table.closes_on_exec(at, fd(0)), Ok(CLOSES), "{whose} fd 0");
+                    assert_eq!(table.closes_on_exec(at, fd(1)), Ok(KEEPS), "{whose} fd 1");
+                }
+            })
+        },
     )
 }

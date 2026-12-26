@@ -40,6 +40,8 @@
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
 use carrick_ladder::{
     early::{RUN_ALREADY, SLICES},
     facts::{self, ABORTS, Came, exits},
@@ -52,6 +54,7 @@ use carrick_ladder::{
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
     Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
+    wrong,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,7 +62,7 @@ use std::{
     num::NonZeroU32,
     ops::{ControlFlow, Range},
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
         mpsc::{RecvTimeoutError, channel},
     },
@@ -78,6 +81,8 @@ const HANGS: Limits = Limits {
     silent: Duration::from_secs(30),
     at_all: Duration::from_secs(120),
 };
+/// Longer than most programs take. Once something is wrong, nobody waits longer than that for one.
+const IN_VAIN: Duration = Duration::from_secs(1);
 
 /// Each of these takes so long that one is enough.
 const HANGS_ON: &str = "it still ran";
@@ -133,32 +138,6 @@ static ON_TWO: LazyLock<Vec<&str>> =
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them then.
 static NEVER_END: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|facts| facts.may_never_end.is_some()));
-/// If there is never any memory again for these, they may ask for it for ever.
-static ASK_FOR_EVER: LazyLock<Vec<&str>> =
-    LazyLock::new(|| facts::names(|facts| facts.may_ask_for_ever.is_some()));
-/// Far more often than any of these asks for memory, unless it does so for ever.
-const TOO_OFTEN: u64 = 1_000;
-/// What this program may do as its facts say, and then the test has to end it.
-#[derive(Clone, Copy)]
-struct Never {
-    /// It waits for ever, once it has lost a child.
-    waits: bool,
-    /// It asks for memory for ever, and is refused each time.
-    asks: bool,
-}
-impl Never {
-    const NOTHING: Never = Never {
-        waits: false,
-        asks: false,
-    };
-    /// If it's refused once, and gets its memory at the next try, nobody asks for ever.
-    fn of(program: &Program, place: Spots) -> Never {
-        Never {
-            waits: NEVER_END.contains(&program.name),
-            asks: matches!(place, Spots::From(_)) && ASK_FOR_EVER.contains(&program.name),
-        }
-    }
-}
 /// Those that carrick can't run yet. Whoever builds what they lack takes that out of their facts.
 static NOT_YET: LazyLock<Vec<&str>> = LazyLock::new(|| unfinished(host(), Form::First).collect());
 
@@ -179,7 +158,7 @@ impl Program {
         }
     }
     /// Cases of slice 3, each in the image that its record comes from.
-    fn in_their_images(names: &[&str]) -> Vec<Program> {
+    fn in_their_images(names: &[&str]) -> Vec<Who> {
         let mut all = Vec::new();
         for early in SLICES.iter().filter(|early| early.slice == 3) {
             let its = early
@@ -191,11 +170,13 @@ impl Program {
             }
             let image = ForCarrick::new(early, host()).expect("its image");
             let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
-            all.extend(its.into_iter().map(|case| Program {
-                name: case.name,
-                has_a_library: false,
-                launch: image.launch(case),
-                linux: early_record_of(case, host(), &now).expect("its record"),
+            all.extend(its.into_iter().map(|case| {
+                Who::InAnImage(Box::new(Program {
+                    name: case.name,
+                    has_a_library: false,
+                    launch: image.launch(case),
+                    linux: early_record_of(case, host(), &now).expect("its record"),
+                }))
             }))
         }
         assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
@@ -203,12 +184,7 @@ impl Program {
     }
     /// All of the slice's that may be on one of these lists or not.
     fn all(may: impl Fn(&str) -> bool) -> Vec<Program> {
-        let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-        let all = first.chain(slice_2(host()).copied());
-        let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
-        here.filter(|case| may(case.name))
-            .map(|case| Program::new(&case))
-            .collect()
+        cases(may).iter().map(Program::new).collect()
     }
     fn runs_in(&self, machine: &Machine) -> Result<Running, Error> {
         machine.run(LaunchSpec {
@@ -225,6 +201,13 @@ impl Program {
             .map_err(|why| format!("not as on Linux: {why:?}\n{}", String::from_utf8_lossy(out)))
     }
 }
+/// The same, before anybody has unpacked their files.
+fn cases(may: impl Fn(&str) -> bool) -> Vec<Case> {
+    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+    let all = first.chain(slice_2(host()).copied());
+    let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
+    here.filter(|case| may(case.name)).collect()
+}
 fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // `touches` has 100 MiB of its own. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
@@ -240,8 +223,8 @@ struct Stumbles {
     launches: u32,
     had: [u64; HAS.len()],
     hello: Program,
-    /// A program has asked for memory for ever, as its facts say, and had to be ended.
-    asked_for_ever: bool,
+    /// Somebody has found something wrong, perhaps on another machine.
+    is_wrong: Arc<AtomicBool>,
 }
 /// One run of a program, and what the kernel says about it.
 struct Ran {
@@ -266,7 +249,7 @@ impl Stumbles {
             launches: 0,
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
-            asked_for_ever: false,
+            is_wrong: Arc::default(),
         };
         new.greets(Stumble::NoMemory)
             .expect("the first program runs");
@@ -300,14 +283,15 @@ impl Stumbles {
     /// The next program does what it always does.
     fn greets(&mut self, what: Stumble) -> Result<(), String> {
         self.test().begin(what, Spots::Nowhere { seed: 0 });
-        let ran = self.ends(self.hello.runs_in(&self.machine), Never::NOTHING)?;
+        let ran = self.ends(self.hello.runs_in(&self.machine), false)?;
         ran.is_as_on_linux(&self.hello)
     }
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Spots) -> Result<Ran, String> {
         self.test().begin(what, place);
         let before = self.unused();
-        let ran = self.ends(program.runs_in(&self.machine), Never::of(program, place))?;
+        let never_ends = NEVER_END.contains(&program.name);
+        let ran = self.ends(program.runs_in(&self.machine), never_ends)?;
         Ok(Ran {
             unused: self.unused() - before,
             ..ran
@@ -328,9 +312,6 @@ impl Stumbles {
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
     }
-    fn asks_for_ever(&self) -> bool {
-        self.test().noted(Noted::Refused) > TOO_OFTEN
-    }
     /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
@@ -340,7 +321,7 @@ impl Stumbles {
         until(&self.machine, is_stuck, || self.test().got_there())
             .map_err(|why| format!("it hasn't got there: {why}"))?;
         running.kill().map_err(last_words)?;
-        let ran = self.ends(Ok(running), Never::NOTHING)?;
+        let ran = self.ends(Ok(running), false)?;
         match ran.end {
             Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
             end => Err(format!("it was killed there, and its end is {end:?}")),
@@ -352,21 +333,20 @@ impl Stumbles {
         last_words(self.machine.give_up())
     }
     /// Its end, and whether we had to end it.
-    fn waits_for(&self, running: Running, never: Never) -> Result<(Output, bool), String> {
+    fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
         let (tell, hear) = channel();
         let mut machine = self.gets_on();
         let was_killed = thread::scope(|scope| {
             let running = &running;
             scope.spawn(move || tell.send(running.wait().map(drop)));
-            let may_go_on = never.waits || never.asks;
-            let now_and_then = Duration::from_millis(if may_go_on { 1 } else { 1_000 });
+            let now_and_then = Duration::from_millis(if never_ends { 1 } else { 1_000 });
             while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(now_and_then) {
+                if self.is_wrong.load(Relaxed) {
+                    machine.waits_in_vain(IN_VAIN)
+                }
                 let stuck = machine.looks(Instant::now(), Work(self.work()));
-                let asks = self.asks_for_ever();
-                if stuck.is_some() || never.waits && self.lost_a_child() || never.asks && asks {
-                    let lost = if asks {
-                        ". It was refused memory again and again. If it would ask for ever on Linux too, `may_ask_for_ever` has to say so"
-                    } else if self.lost_a_child() {
+                if stuck.is_some() || never_ends && self.lost_a_child() {
+                    let lost = if self.lost_a_child() {
                         ". A child of it is lost. If it waits for ever then on Linux too, `may_never_end` has to say so"
                     } else {
                         ""
@@ -384,14 +364,13 @@ impl Stumbles {
         Ok((running.wait_with_output().map_err(last_words)?, was_killed))
     }
     /// Returns once nothing of the program is left, and every CPU is idle again.
-    fn ends(&mut self, running: Result<Running, Error>, never: Never) -> Result<Ran, String> {
+    fn ends(&mut self, running: Result<Running, Error>, never_ends: bool) -> Result<Ran, String> {
         self.launches += 1;
         let running = running.map_err(last_words)?;
         let (end, was_killed) = match running.loaded() {
             Err(Error::NotStarted(why)) => (Err(why), false),
             _ => {
-                let (output, was_killed) = self.waits_for(running, never)?;
-                self.asked_for_ever |= was_killed && never.asks && self.asks_for_ever();
+                let (output, was_killed) = self.waits_for(running, never_ends)?;
                 (Ok(output), was_killed)
             }
         };
@@ -562,9 +541,10 @@ impl Ran {
         // A page can need more than its own frame: up to three tables, a block of its set, and two pieces of the heap for these.
         // What had come before the missing one has gone back. The kernel counts the frames among that.
         //
-        // The first page of 2 MiB of shared memory needs a block of the object's too. So of the first six things that come for
-        // it, three are pieces of the heap: a place for either block, and one for the tables. Only these are behind it.
-        let pieces = if place.step < 6 { 2 } else { 3 };
+        // The first page of 2 MiB of shared memory needs a block of the object's too. So of the first five things that come for
+        // it, three are pieces of the heap: a place for either block, and one for the tables. Only the tables and the page itself
+        // are behind these.
+        let pieces = if place.step < 5 { 2 } else { 3 };
         if doing == Doing::Fault && self.unused + pieces < place.step.into() {
             let (step, unused) = (place.step, self.unused);
             return Err(format!(
@@ -679,6 +659,18 @@ fn seed() -> u64 {
             now.expect("it's after 1970").as_nanos() as u64
         }
     }
+}
+/// `CARRICK_ONLY`. A name that nobody has would leave out every program, and all would be well.
+fn only() -> Option<String> {
+    let only = env::var("CARRICK_ONLY").ok()?;
+    let ours = cases(|name| name == only);
+    let has_it = !ours.is_empty()
+        || FROM_AN_IMAGE
+            .iter()
+            .chain(&SOMEBODY_ELSES)
+            .any(|name| *name == only);
+    assert!(has_it, "no program has the name in CARRICK_ONLY: {only}");
+    Some(only)
 }
 /// Knuth's, with a full period. Only its high bits are any good.
 struct Chance(u64);
@@ -796,7 +788,7 @@ fn call(number: u32) -> Call {
 #[derive(Default)]
 struct Together {
     /// Some program has gone wrong.
-    enough: AtomicBool,
+    is_wrong: Arc<AtomicBool>,
     /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
     tried: AtomicU32,
     missed: AtomicU32,
@@ -816,6 +808,14 @@ impl Together {
     /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
     /// it's every one (#4759).
     const ONE_IN: u32 = 4;
+    /// Whatever goes wrong on another machine, this one hears of it.
+    fn machine(&self, cpus: u32) -> Stumbles {
+        let mut new = Stumbles::new(cpus);
+        if !wrong!(ItKeepsItToItself) {
+            new.is_wrong = Arc::clone(&self.is_wrong)
+        }
+        new
+    }
     fn went(&self, deepest: u64, who: impl FnOnce() -> String) {
         let mut most = self.deepest.lock().expect("nobody panics with it");
         if deepest > most.0 {
@@ -889,20 +889,10 @@ impl Trial<'_> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
-    /// A fact that nobody needs any more would hide the next program that goes on for ever.
-    fn needs_its_facts(&mut self) {
-        let may_ask = ASK_FOR_EVER.contains(&self.program.name);
-        let has_asked = self.test.as_ref().is_some_and(|test| test.asked_for_ever);
-        if self.what == Stumble::NoMemory && may_ask && !has_asked {
-            self.goes_wrong(
-                " never asked for memory for ever. Take `may_ask_for_ever` out of its facts".into(),
-            )
-        }
-    }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
-        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
         match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
@@ -913,10 +903,10 @@ impl Trial<'_> {
     }
     fn stumbles(&mut self, its: &Places, place: Spots) -> ControlFlow<()> {
         // Once one program has gone wrong, the others needn't go on.
-        if self.wrong.is_empty() && self.together.enough.load(Relaxed) {
+        if self.wrong.is_empty() && self.together.is_wrong.load(Relaxed) {
             return ControlFlow::Break(());
         }
-        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
         let who = || format!("{} on {} CPUs", self.program.name, self.cpus);
         self.together.went(test.test().deepest(), who);
@@ -947,7 +937,7 @@ impl Trial<'_> {
         // At once, in case the rest takes too long.
         println!("{what}");
         self.wrong.push(what);
-        self.together.enough.store(true, Relaxed)
+        self.together.is_wrong.store(true, Relaxed)
     }
 }
 /// Says what is wrong with this program, for each place.
@@ -979,9 +969,7 @@ fn stumbles(
         };
         assert!(its.all > 0, "{name} {nowhere}");
         // Either way it has said what is wrong.
-        if let ControlFlow::Continue(()) = trial.goes_through(&its) {
-            trial.needs_its_facts()
-        }
+        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes_through(&its);
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
             its.all,
@@ -996,38 +984,59 @@ fn stumbles(
 fn everywhere(what: Stumble) {
     each_stumbles(what, || {
         let is_night = times() > 1;
-        let mut programs = Program::all(|name| {
-            !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name))
-        });
+        let mut cases =
+            cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
         // This one knows best what is wrong.
-        programs.sort_by_key(|program| program.name != AGAIN);
-        programs
+        cases.sort_by_key(|case| case.name != AGAIN);
+        cases.into_iter().map(Who::Ours).collect()
     })
 }
+/// Who stumbles.
+enum Who {
+    /// One of our own programs. It's read when its turn comes, and never if something has gone wrong before.
+    Ours(Case),
+    InAnImage(Box<Program>),
+}
+impl Who {
+    fn name(&self) -> &'static str {
+        match self {
+            Who::Ours(case) => case.name,
+            Who::InAnImage(program) => program.name,
+        }
+    }
+    fn with<R>(&self, does: impl FnOnce(&Program) -> R) -> R {
+        match self {
+            Who::Ours(case) => does(&Program::new(case)),
+            Who::InAnImage(program) => does(program),
+        }
+    }
+}
 /// Each program stumbles on one CPU and on two, or only on as many as it can run on.
-fn each_stumbles(what: Stumble, programs: impl FnOnce() -> Vec<Program> + Send + 'static) {
+fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
     carrick_bare::alone(LIMIT * times(), move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
-        let programs = programs();
-        let each = programs.iter();
+        let all = all();
+        let each = all.iter();
         let all: Vec<_> = each
-            .flat_map(|program| [(program, 1), (program, 2)])
-            .filter(|(program, cpus)| {
+            .flat_map(|who| [(who, 1), (who, 2)])
+            .filter(|(who, cpus)| {
                 let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
-                !not_on.contains(&program.name)
+                !not_on.contains(&who.name())
             })
             .collect();
         let together = Together::default();
-        let only = env::var("CARRICK_ONLY").ok();
-        let wrong = side_by_side(&all, |i, &(program, cpus)| {
-            if only.as_ref().is_some_and(|only| only != program.name) {
+        let only = only();
+        let wrong = side_by_side(&all, |i, &(who, cpus)| {
+            let is_another = only.as_ref().is_some_and(|only| only != who.name());
+            // Once one program has gone wrong, nobody needs to hear of the others.
+            if is_another || together.is_wrong.load(Relaxed) {
                 return Vec::new();
             }
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
             let budget = Budget::of_one_in(all.len());
-            stumbles(program, what, cpus, budget, chance, &together)
+            who.with(|program| stumbles(program, what, cpus, budget, chance, &together))
         });
         let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
         println!("{missed} of {tried} runs never got to their place");
@@ -1106,6 +1115,33 @@ fn whichever_demonstration_runs_stumbles_too() {
         of(&RUN_ALREADY),
         "`SOMEBODY_ELSES`, and what runs already"
     )
+}
+/// Once a program has gone wrong, nobody waits long for the others. A mistake can let one run for ever, and then this test would
+/// take minutes to say what it knows after a second.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn nobody_waits_beside_a_mistake() {
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == AGAIN);
+        let [program] = &all[..] else {
+            panic!("there is one `{AGAIN}`")
+        };
+        let together = Together::default();
+        let mut test = together.machine(1);
+        let its = test.looks_at(program, Stumble::NoMemory, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        let mut faults = (its.kinds.iter()).filter(|turns| turns.kind.doing == Doing::Fault);
+        let first = faults.next().expect("it touches a page").first;
+        together.is_wrong.store(true, Relaxed);
+        // It lacks a page and waits for somebody who ends it, and nobody will.
+        let place = Spots::Late(first);
+        let ran = test.stumble(program, Stumble::NoMemory, place, &mut Budget::of_one_in(1));
+        let why = ran.expect_err("it can't end").to_string();
+        assert!(why.contains("nobody waited for its end"), "{why}")
+    })
 }
 /// There is no memory for a page of a child, and before the child can end for that, a signal has ended it. Its parent can't tell.
 /// In `carries` that happens by chance too (#4908).

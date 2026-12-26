@@ -12,7 +12,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit
 # With these, a test could leave out what it is here for.
-unset CARRICK_PART CARRICK_ASK
+unset CARRICK_PART CARRICK_ASK CARRICK_ONLY CARRICK_CASE CARRICK_SEED CARRICK_STUMBLES
 red=
 # One program of tests in each, so that `run-test.sh` says if one of the names is wrong.
 its() {

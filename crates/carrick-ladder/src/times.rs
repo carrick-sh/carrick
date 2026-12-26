@@ -2,7 +2,7 @@
 use crate::{
     cpus::{Taken, TwoCpus, counted},
     native::RecordStatus,
-    programs::{NOT_TIMED_YET, Rounds, TIMED, Timed},
+    programs::{NOT_TIMED_YET, Rounds, Starts, TIMED, Timed},
 };
 use carrick_wire::wrong;
 use std::{
@@ -64,7 +64,8 @@ const LEAST: Duration = Duration::from_secs(1);
 /// So many times Docker's time may carrick take.
 const MOST: u32 = 2;
 
-/// One run of a program, from its start until all of its output was read and it had ended.
+/// One run of a program, from its start until all of its output was read and it had ended. Or as many as are in a turn, one after the
+/// other: what they took and wrote together, how the last one ended, and what was taken from the first start to the last end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run {
     pub took: Duration,
@@ -112,7 +113,7 @@ impl Setting {
 /// From so many MiB in use on, a program is judged only beside huge pages. They decide how long `forks` takes in Docker then.
 /// `rewrite` hardly gains by them, because its writes split them in the first round. It has the same rule, so that one setting holds
 /// for all.
-const HUGE_FROM: u32 = 64;
+pub const HUGE_FROM: u32 = 64;
 /// Why Docker's side is slower than it could be with this setting. Nothing, if the program has little memory in use.
 pub fn has_small_pages(timed: &Timed, setting: Setting) -> Option<String> {
     if timed.in_use() < HUGE_FROM {
@@ -141,10 +142,10 @@ fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
     // Each has 2 MiB. If the memory doesn't begin where one does, both ends of it have small pages, and one huge page fewer fits. More
     // may not be missing: with half of them, a fork with 64 MiB took ten times as long as with all.
     let all = Some(timed.in_use()).filter(|&mib| mib >= HUGE_FROM)? / 2;
-    let most = runs.iter().map(|run| run.given).max()?;
+    let most = runs.iter().map(|run| run.given).max()? / u64::from(timed.starts.0);
     (most + 1 < u64::from(all) && !wrong!(NobodyCountsTheHugePages)).then(|| {
         format!(
-            "Docker's Linux handed out {most} huge pages at most in a turn, and this memory fills {all}. No more than one may be missing"
+            "Docker's Linux handed out {most} huge pages at most for a start, and this memory fills {all}. No more than one may be missing"
         )
     })
 }
@@ -278,9 +279,9 @@ impl Right {
         ))
     }
     /// The same in Docker, whose Linux isn't in doubt. `times` has only counted the bytes there.
-    pub fn is_as_long(&self, InDocker { run, .. }: &InDocker) -> Result<(), String> {
+    pub fn is_as_long(&self, run: &Run, starts: Starts) -> Result<(), String> {
         ends_well(run.status)?;
-        let right = self.0.len() as u64;
+        let right = self.0.len() as u64 * u64::from(starts.0);
         let why = || format!("it writes {} bytes, and wrote {right} before", run.bytes);
         (run.bytes == right).then_some(()).ok_or_else(why)
     }
@@ -401,12 +402,10 @@ pub struct Judged {
 }
 /// What the first touch of a program's memory took on both sides, and what is left for its rounds.
 ///
-/// It is in the program's time, and that is what gets an answer: whoever runs the program waits for all of it. But the more
-/// rounds, the less of it shows there, and it takes carrick far longer than Docker (#4821). So it is said by itself. It gets no
-/// answer, because it ends too soon for one.
+/// It is in the program's time, which has an answer of its own, because whoever runs the program waits for all of it. But the more
+/// rounds, the less of it shows there. So it's judged by itself too (#4821).
 pub struct FirstTouch {
-    docker: Times,
-    carrick: Times,
+    judged: Judged,
     /// What the medians of the whole program have more: Docker's, and carrick's.
     rounds: [Duration; 2],
 }
@@ -423,43 +422,41 @@ impl Judged {
             _ => self,
         }
     }
-    /// These are the turns of [`Timed::first_touch`].
-    pub fn first_touch(&self, turns: &[Turn; TURNS]) -> FirstTouch {
-        let docker = Times::new(turns.map(|turn| turn.docker.run.took));
-        let carrick = Times::new(turns.map(|turn| turn.carrick.run.took));
-        let sides = [(&self.docker, &docker), (&self.carrick, &carrick)];
-        let rounds = sides.map(|(whole, touch)| {
+    /// These are the turns of its [`Timed::first_touch`], and in each of them it has started many times.
+    pub fn first_touch(&self, timed: &Timed, turns: &[Turn; TURNS]) -> FirstTouch {
+        let judged = judge(turns, None).beside_huge_pages(timed, turns);
+        let sides = [
+            (&self.docker, &judged.docker),
+            (&self.carrick, &judged.carrick),
+        ];
+        let rounds = sides.map(|(whole, all)| {
             let touch = if wrong!(TheFirstTouchStaysIn) {
                 Duration::ZERO
             } else {
-                touch.median()
+                all.took.median() / timed.starts.0
             };
             whole.took.median().saturating_sub(touch)
         });
-        FirstTouch {
-            docker,
-            carrick,
-            rounds,
-        }
+        FirstTouch { judged, rounds }
+    }
+}
+impl FirstTouch {
+    pub fn answer(&self) -> Answer {
+        self.judged.answer
     }
 }
 impl fmt::Display for FirstTouch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let times = |carrick: Duration, docker: Duration| {
-            if docker.is_zero() {
-                return "nobody knows how many".to_owned();
-            }
+        let [docker, carrick] = self.rounds;
+        let times = if docker.is_zero() {
+            "nobody knows how many".to_owned()
+        } else {
             format!("{:.2}", carrick.as_secs_f64() / docker.as_secs_f64())
         };
-        let touch = times(self.carrick.median(), self.docker.median());
-        let [docker, carrick] = self.rounds;
-        writeln!(f, "  Docker:  {}", self.docker)?;
-        writeln!(f, "  carrick: {}", self.carrick)?;
-        writeln!(f, "  {touch} times Docker's median. No answer: #4821")?;
+        writeln!(f, "{}", self.judged)?;
         write!(
             f,
-            "  The rounds alone, by the medians: {docker:.3?} in Docker and {carrick:.3?} on carrick, {} times",
-            times(carrick, docker)
+            "  The rounds alone, by the medians: {docker:.3?} in Docker and {carrick:.3?} on carrick, {times} times"
         )
     }
 }
@@ -868,6 +865,7 @@ mod tests {
                 rounds: None,
                 memory: None,
                 takes: mib,
+                starts: Starts(1),
             };
             let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
             (judged.answer, judged.why)
@@ -894,26 +892,41 @@ mod tests {
             assert_eq!(answer(1, setting, [0, 0], 500), Answer::Good);
         }
     }
-    /// 10,000 forks with 512 MiB, as they might go in a virtual machine.
+    /// 10,000 forks with 64 MiB. All starts of a turn together take this many milliseconds in Docker and on carrick.
     #[test]
     fn the_first_touch_is_said_by_itself() {
         let turns = |docker, carrick| {
+            let mut docker = in_docker(run(docker));
+            docker.huge.given = 320 * 32;
             [Turn {
-                docker: in_docker(run(docker)),
+                docker,
                 carrick: on_carrick(run(carrick)),
             }; TURNS]
         };
-        let judged = judge(&turns(4650, 2470), Some(Rounds(10_000)));
-        assert_eq!(judged.answer, Answer::Good);
+        let timed = TIMED.iter().find(|timed| timed.name == "forks-64-mib");
+        let timed = timed.and_then(Timed::first_touch).expect("it has memory");
+        assert_eq!(timed.starts, Starts(320));
+        let whole = judge(&turns(4650, 2470), Some(Rounds(10_000)));
+        assert_eq!(whole.answer, Answer::Good);
+        let touch = |docker, carrick| whole.first_touch(&timed, &turns(docker, carrick));
+        let slow = touch(3200, 23_680);
         assert_eq!(
-            judged.first_touch(&turns(50, 370)).to_string(),
-            "  Docker:  50.000ms, from 50.000ms to 50.000ms
-  carrick: 370.000ms, from 370.000ms to 370.000ms
-  7.40 times Docker's median. No answer: #4821
-  The rounds alone, by the medians: 4.600s in Docker and 2.100s on carrick, 0.46 times"
+            slow.to_string(),
+            "  Docker:  3.200s, from 3.200s to 3.200s
+  carrick: 23.680s, from 23.680s to 23.680s
+  7.40 times Docker's median
+  CPU time in Docker:  6.400s, from 6.400s to 6.400s
+  CPU time on carrick: 47.360s, from 47.360s to 47.360s
+  CPU time that Docker didn't get: 0.000ns, from 0.000ns to 0.000ns
+  CPU time that carrick didn't get: 0.000ns, from 0.000ns to 0.000ns
+  TOO SLOW: each turn alone took at least 7.40 times as long as one in Docker
+  The rounds alone, by the medians: 4.640s in Docker and 2.396s on carrick, 0.52 times"
         );
+        assert_eq!(slow.answer(), Answer::TooSlow);
+        assert_eq!(touch(3200, 6400).answer(), Answer::Good);
+        assert_eq!(touch(900, 900).answer(), Answer::NoMeasure, "too short");
         // With so few rounds the noise is larger than they are.
-        let says = judged.first_touch(&turns(4700, 2500)).to_string();
+        let says = touch(1_504_000, 800_000).to_string();
         assert!(
             says.ends_with("0.000ns in Docker and 0.000ns on carrick, nobody knows how many times")
         );
@@ -1021,16 +1034,22 @@ mod tests {
     #[test]
     fn docker_does_the_same_each_time() {
         let right = Right::new(b"seven\n\n".into());
-        let is = |status, bytes| {
-            right.is_as_long(&in_docker(Run {
+        let together = |status, bytes, starts| {
+            let all = Run {
                 status,
                 bytes,
                 ..run(0)
-            }))
+            };
+            right.is_as_long(&all, Starts(starts))
         };
+        let is = |status, bytes| together(status, bytes, 1);
         assert_eq!(is(RecordStatus::Exited(0), 7), Ok(()));
         let less = "it writes 6 bytes, and wrote 7 before";
         assert_eq!(is(RecordStatus::Exited(0), 6), Err(less.into()));
+        assert_eq!(together(RecordStatus::Exited(0), 21, 3), Ok(()));
+        let one_less = "it writes 20 bytes, and wrote 21 before";
+        let is_one_less = together(RecordStatus::Exited(0), 20, 3);
+        assert_eq!(is_one_less, Err(one_less.into()));
         let killed = "it ends with Signalled(9)";
         assert_eq!(is(RecordStatus::Signalled(9), 7), Err(killed.into()));
     }
