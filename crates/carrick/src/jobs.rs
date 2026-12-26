@@ -415,6 +415,10 @@ impl Board {
             Err(why) => why,
         }
     }
+    /// The same, if they have, and `None` as long as one is there. It waits for nobody.
+    pub fn over_by_now(&self) -> Option<Error> {
+        self.now().over.as_ref().map(Over::error)
+    }
     /// It waits for the kernel to ask, which it does again as soon as it has read a command.
     pub fn launch(&self, mut spec: LaunchSpec, image: Option<Place>) -> Result<Launched, Error> {
         let input = FreshInput::new(take(&mut spec.stdin)).map_err(Error::Host)?;

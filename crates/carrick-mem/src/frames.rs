@@ -497,9 +497,7 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU that has memory on its way back: [`Line`]. A CPU sets its own under whatever lock it has, and takes it back
     /// under the lock of `free`.
     gives: S::U64,
-    /// The number of the CPU that has just put the last of a refused program on its list, plus 1: [`Note`]. Only that CPU does anything
-    /// with it, and there is one such program at a time.
-    is_gone: S::U64,
+    is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
     first: Frame,
@@ -579,7 +577,8 @@ struct FreeFrames<S: Sys> {
 /// is the next to be noted.
 ///
 /// This goes for a program with one thread. A second one could stand in line itself, behind the note of the first, and that would wait
-/// for its own program's end. Whoever brings threads (slice 4) has to change that (#4985).
+/// for its own program's end. Whoever brings threads (slice 4) has to change that: SLICES.md,
+/// "The builders' gap list".
 ///
 /// A kill takes nobody out of the line, because the wait is short. Whatever the killed one gets, it gives back as it ends. And a kill
 /// notes nothing: the killed one may itself stand in line, or wait for somebody who does.
@@ -592,8 +591,10 @@ struct Line {
     ///
     /// Bare: one bit for each CPU.
     waits_for: u64,
-    /// A program has been refused, and ends of it. Its memory isn't back yet.
-    ends: bool,
+    /// A program has been refused, and ends of it. So many [`Note`]s of it are still there, and its memory isn't back before that.
+    ///
+    /// Bare: a count of notes, at most two.
+    ends: u32,
 }
 impl Line {
     /// One more. If it's the first, it notes whose bits are set.
@@ -713,7 +714,7 @@ impl<S: Sys> State for FreeFrames<S> {
         } else {
             self.stocking.0
         };
-        is_there || (waits_for == 0 && !self.line.ends && stocking == 0)
+        is_there || (waits_for == 0 && self.line.ends == 0 && stocking == 0)
     }
     fn take(&mut self, wish: &Wish) -> Answer<S> {
         let frames = &S::memory().frames;
@@ -728,7 +729,9 @@ impl<S: Sys> State for FreeFrames<S> {
         match found {
             Some(found) => Answer::Has(found, refill),
             None if wish.has_looked.is_none_or(has_seen_all) => {
-                self.line.ends |= wish.or_ends && !wrong!(NobodyWaitsForItsEnd);
+                if wish.or_ends && !wrong!(NobodyWaitsForItsEnd) {
+                    self.line.ends = 1
+                }
                 Answer::Refused
             }
             None => Answer::LooksAgain,
@@ -911,13 +914,16 @@ impl<S: Sys> Frames<S> {
                 line: Line {
                     long: 0,
                     waits_for: 0,
-                    ends: false,
+                    ends: 0,
                 },
                 unused: CameAlong::NONE,
                 from: PhantomData,
             }),
             gives: S::U64::new(0),
-            is_gone: S::U64::new(0),
+            is_gone: Gone {
+                thread: S::U64::new(0),
+                space: S::U64::new(0),
+            },
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
@@ -1199,7 +1205,7 @@ impl<S: Sys> Frames<S> {
                         if other.is_none() || wrong!(WhoGoesOnStaysNoted) {
                             note.is_here.store(1, Relaxed)
                         } else {
-                            self.free.with(at, |free, _| free.line.ends = false)
+                            self.free.with(at, |free, _| free.line.ends = 0)
                         }
                     }
                 }
@@ -2143,36 +2149,66 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     if !wrong!(ACpuGivesForEver) {
         frames.gives.clear_bits(cpu, Relaxed);
     }
-    if frames.is_gone.load(Relaxed) == u64::from(id) + 1 {
-        frames.is_gone.store(0, Relaxed);
-        let was_noted = mem::take(&mut free.line.ends) || wrong!(NobodyWaitsForItsEnd);
-        check(was_noted, "PAGE: a note is struck out, and there was none")
+    for whose in [Whose::AThreads, Whose::ASpaces] {
+        let is_gone = frames.is_gone.of(whose);
+        if is_gone.load(Relaxed) == u64::from(id) + 1 {
+            is_gone.store(0, Relaxed);
+            let less = free.line.ends.checked_sub(1);
+            check(
+                less.is_some() || wrong!(NobodyWaitsForItsEnd),
+                "PAGE: a note is struck out, and there was none",
+            );
+            free.line.ends = less.unwrap_or(0)
+        }
     }
     if !wrong!(NobodySaysThatAllIsBack) {
         free.line.gave_all(cpu)
     }
 }
 /// A program ends because it was refused a page, and nobody else is refused before all has gone that goes with it. This says
-/// what is the last of that. There is one such note at a time, and one owner:
+/// what that is. There is one such program at a time, and it has up to two of these:
 ///
-/// 1. The program's thread has it from the refusal on.
-/// 2. If nobody else has the program's space, that has it next: [`Space::lets_go`](crate::Space::lets_go).
+/// 1. The program's thread has one from the refusal on. It goes once the thread's stack is back.
+/// 2. If nobody else has the program's space, that gets one too, in the hold in which the thread lets go of it:
+///    [`Space::lets_go`](crate::Space::lets_go). It goes with the last of the space, perhaps on another CPU.
 ///
-/// If its owner goes, and the list of the CPU that it goes on is empty, the note is struck out.
-///
-/// The program's stack comes back with its thread. So in the first case it's back before the note goes. **In the second one it may not
-/// be yet:** the space goes first, and somebody else may be refused although a stack's frames are about to come back (#5023).
+/// If the owner of one goes, and the list of the CPU that it goes on is empty, that one is struck out. The next in line is refused once
+/// both are.
 pub struct Note<S: Sys> {
     /// 1 if this one has it.
     is_here: S::U64,
+    whose: Whose,
 }
+#[derive(Clone, Copy, Debug)]
+enum Whose {
+    AThreads,
+    ASpaces,
+}
+/// For each of the two [`Note`]s the number of the CPU that has just put the last of its owner on its list, plus 1. Only that CPU does
+/// anything with it.
+struct Gone<S: Sys> {
+    thread: S::U64,
+    space: S::U64,
+}
+impl<S: Sys> Gone<S> {
+    fn of(&self, whose: Whose) -> &S::U64 {
+        match whose {
+            Whose::AThreads => &self.thread,
+            Whose::ASpaces => &self.space,
+        }
+    }
+}
+/// A thread's.
 impl<S: Sys> Default for Note<S> {
     fn default() -> Self {
-        let is_here = S::U64::new(0);
-        Note { is_here }
+        Note::of(Whose::AThreads)
     }
 }
 impl<S: Sys> Note<S> {
+    fn of(whose: Whose) -> Self {
+        let is_here = S::U64::new(0);
+        Note { is_here, whose }
+    }
     /// Then its owner's program asks for no more memory, and never goes on.
     pub fn is_here(&self) -> bool {
         self.is_here.load(Relaxed) != 0
@@ -2183,7 +2219,8 @@ impl<S: Sys> Note<S> {
             self.is_here.store(0, Relaxed);
             gives_soon::<S>();
             let cpu = u64::from(S::A::cpu().id.0) + 1;
-            (S::memory().frames.is_gone).store(cpu, Relaxed)
+            let is_gone = S::memory().frames.is_gone.of(self.whose);
+            is_gone.store(cpu, Relaxed)
         }
     }
 }
@@ -2196,7 +2233,7 @@ pub(crate) struct Last<S: Sys> {
 impl<S: Sys> Last<S> {
     pub(crate) fn new() -> Last<S> {
         let programs = S::U64::new(0);
-        let note = Note::default();
+        let note = Note::of(Whose::ASpaces);
         Last { programs, note }
     }
     pub(crate) fn one_more<H: Level>(&self, at: &mut At<'_, H>) {
@@ -2205,7 +2242,7 @@ impl<S: Sys> Last<S> {
             self.programs.store(all, Relaxed)
         })
     }
-    /// It counts, finds out whether that was the last one, and passes the note on, all in one hold. So if two let go at the same
+    /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
     /// moment, exactly one of them was the last.
     pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
         #[cfg(carrick_planted)]
@@ -2214,7 +2251,7 @@ impl<S: Sys> Last<S> {
             let all = free.with(at, |_, _| self.programs.load(Relaxed));
             return free.with(at, |_, _| self.programs.store(all - 1, Relaxed));
         }
-        S::memory().frames.free.with(at, |_, _| {
+        S::memory().frames.free.with(at, |free, _| {
             let rest = self.programs.load(Relaxed).checked_sub(1);
             let rest = must(rest, "a program lets go of a space twice");
             self.programs.store(rest, Relaxed);
@@ -2222,7 +2259,11 @@ impl<S: Sys> Last<S> {
             if let Some(note) = note.filter(|note| note.is_here())
                 && (is_the_last || wrong!(TheNoteWaitsForASharedSpace))
             {
-                note.is_here.store(0, Relaxed);
+                if wrong!(TheThreadPassesItsNoteOn) {
+                    note.is_here.store(0, Relaxed)
+                } else {
+                    free.line.ends += 1
+                }
                 self.note.is_here.store(1, Relaxed)
             }
         })

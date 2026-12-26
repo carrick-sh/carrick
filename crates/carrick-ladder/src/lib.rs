@@ -22,6 +22,8 @@ pub mod folder;
 #[cfg(not(target_os = "none"))]
 pub mod forms;
 #[cfg(not(target_os = "none"))]
+pub mod frames;
+#[cfg(not(target_os = "none"))]
 pub mod gets_on;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
@@ -44,6 +46,8 @@ pub mod part;
 pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
+#[cfg(not(target_os = "none"))]
+pub mod reach;
 #[cfg(not(target_os = "none"))]
 pub mod refused;
 #[cfg(not(target_os = "none"))]

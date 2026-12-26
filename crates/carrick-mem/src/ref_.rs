@@ -60,30 +60,42 @@ impl<T: Pooled> Ref<T> {
         pool: &'static Pool<T>,
         v: T,
     ) -> Result<Ref<T>, NoMemory> {
+        Self::made(at, pool, move || v, |_| ())
+    }
+    /// As [`new`](Ref::new), for a large object (STACK). `make` runs only once there is room. `fill` then has the object where it
+    /// stays, and nobody else knows of it yet. So what it brings goes there at once, and never over this thread's stack.
+    pub fn made<H: MaySleep>(
+        at: &mut At<'_, H>,
+        pool: &'static Pool<T>,
+        make: impl FnOnce() -> T,
+        fill: impl FnOnce(&mut T),
+    ) -> Result<Ref<T>, NoMemory> {
         let pool = &pool.common;
         let piece = match (pool.take)(&mut at.lend(), pool.size) {
             Ok(piece) => piece,
             Err(why) => {
                 if wrong!(WhatHasNoRoomIsForgotten) {
                     #[expect(clippy::mem_forget, reason = "that's the mistake")]
-                    mem::forget(v);
+                    mem::forget(make);
                 }
                 return Err(why);
             }
         };
         // SAFETY: `size` has room for that and the object.
         let place = unsafe { piece.byte_add(pool.front()) }.cast::<Inner<T>>();
-        let inner = Inner {
-            errand: Errand {
+        // Field by field. A whole `Inner` would lie on this stack first, beside the object that goes into it.
+        // SAFETY: new memory of the right size, which is ours alone. This writes every field.
+        unsafe {
+            let inner = place.as_ptr();
+            (&raw mut (*inner).errand).write(Errand {
                 next: Cell::new(None),
                 run: end::<T>,
-            },
-            count: AtomicUsize::new(1),
-            pool,
-            value: v,
-        };
-        // SAFETY: new memory of the right size, which is ours alone.
-        unsafe { place.write(inner) };
+            });
+            (&raw mut (*inner).count).write(AtomicUsize::new(1));
+            (&raw mut (*inner).pool).write(pool);
+            (&raw mut (*inner).value).write(make());
+            fill(&mut (*inner).value)
+        }
         if let Some(live) = pool.list.get() {
             // SAFETY: the front of the same piece, which is ours. It leaves the list before it goes.
             unsafe { live.join(&mut at.lend(), piece.cast()) }

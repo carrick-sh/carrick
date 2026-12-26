@@ -76,7 +76,7 @@ where
 }
 fn refused(why: MapError) -> Early {
     match why {
-        MapError::NoMemory => Errno::EAGAIN.into(),
+        MapError::NoMemory => Early::NoMemory(Errno::EAGAIN),
         MapError::Refused | MapError::Killed(_) => super::refused(why),
     }
 }

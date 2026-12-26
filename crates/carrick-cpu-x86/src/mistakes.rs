@@ -61,5 +61,13 @@ carrick_wire::mistakes! {
     LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "x86_64";
     /// A program's pages are marked as if every program had them. The CPU keeps them when another program runs, and that one
     /// runs the first one's code.
-    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "the first one's code"] only_on "x86_64";
+    ///
+    /// The CPU may forget such a page at any time. So now and then it's the first one that runs the second one's code.
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "one's code"] only_on "x86_64";
+    /// Something is mapped right below a thread's stack: a page that the kernel gives to somebody else. Whoever runs over the end of
+    /// the stack writes there, and nobody hears of it before the next page.
+    APageIsBelowTheStack => [
+        "carrick-ladder a_thread_that_goes_too_deep_stops_at_the_first_page" says "pages that it has written on",
+        "carrick-ladder a_frame_that_is_too_large_stops_at_the_first_page" says "and not at the first page"]
+        only_on "x86_64";
 }
