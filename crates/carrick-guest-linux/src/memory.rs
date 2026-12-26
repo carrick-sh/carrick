@@ -15,7 +15,7 @@ use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewRights, PageSize, Resource, Rlimit, Stretch,
+    MoveFlags, NewCode, NewRights, PageSize, Resource, Rlimit, Stretch,
 };
 use carrick_mem::{
     Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
@@ -209,6 +209,44 @@ impl Most {
 /// Whether so many pages are within a limit.
 fn is_within(has: Pages, more: Pages, most: Limit) -> bool {
     Pages(has.0.saturating_add(more.0)).bytes() <= most.0
+}
+/// Whether pages may have these rights, although the process gets no new code: PR_SET_MDWE(2const). `had` is what they have now, or
+/// `None` for a new mapping. That one may be code, as long as nobody can write there.
+fn is_old_code(rights: Option<Rights>, had: Option<Option<Rights>>) -> bool {
+    let runs = |rights: Option<Rights>| rights.is_some_and(|rights| rights.execute);
+    let both = rights.is_some_and(|rights| rights.write && rights.execute);
+    let gains = had.is_some_and(|had| !runs(had) && !wrong!(DataBecomesCode));
+    let is_new = runs(rights) && gains;
+    !both && !is_new
+}
+fn new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> NewCode {
+    if wrong!(NewCodeIsAlwaysWelcome) {
+        return NewCode::May;
+    }
+    me.about().its_memory(&mut cx.at, |its| its.new_code())
+}
+fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
+    new_code(cx, me) != NewCode::May
+}
+/// Whether a new program is one that this process may become, if its new memory gets no new code: no part of it can be written and run.
+/// Its stack may, as on Linux.
+pub(crate) fn has_only_old_code<S: Sys>(
+    space: &Space<S>,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+) -> Result<bool, Killed> {
+    let mut code = new_code(cx, me);
+    if !wrong!(TheOldMemoryCounts) {
+        code = code.in_new_memory()
+    }
+    if code == NewCode::May || wrong!(ANewProgramBringsNewCode) {
+        return Ok(true);
+    }
+    let who = &cx.me;
+    space.change(&mut cx.at, who, |all, at| {
+        let new = |part: &Part| !Kept::of(part).grows_down && !is_old_code(part.rights, None);
+        Ok(all.find(at, who, new)?.is_none())
+    })
 }
 /// Whether these count as data: private pages that can be written, but not a stack.
 fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
@@ -563,27 +601,23 @@ impl<S: Sys> Wanted<S> {
         };
         Ok(Wanted { file, object })
     }
-    /// EOVERFLOW if it can't be so long.
-    fn reaches(&self, offset: MapOffset, pages: Pages) -> Result<(), Errno> {
-        let there = match self.object {
+    /// Whether it can be so long.
+    fn reaches(&self, offset: MapOffset, pages: Pages) -> bool {
+        match self.object {
             Some(_) => offset.has_room_in_a_file(pages),
             None => offset.has_room(pages),
-        };
-        there.then_some(()).ok_or(Errno::EOVERFLOW)
+        }
     }
     /// The object, and what anybody may do with it in a mapping of this kind.
     ///
-    /// Linux's order *(asked on 6.12)*: `MAP_DROPPABLE`, or no kind (EINVAL), somebody who wants to write to a file that isn't
-    /// open for that (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
-    fn source<C: Cpu>(
+    /// Linux's order *(asked on 6.12)*, once the kind is right: somebody who wants to write to a file that isn't open for that
+    /// (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
+    fn source(
         self,
-        (flags, kind): (MapFlags<C>, MapKind),
+        kind: MapKind,
         rights: Option<Rights>,
         first: PageNr,
     ) -> Result<Source<S>, Denied> {
-        if flags.is_special_for_a_file() {
-            return Err(Early::Unwritten.into());
-        }
         let access = self.file.access();
         let writes = rights.is_some_and(|rights| rights.write);
         let most = match kind {
@@ -596,22 +630,73 @@ impl<S: Sys> Wanted<S> {
                 write: access.writes(),
                 execute: true,
             },
+            // `MapFlags::kind` has refused it.
             MapKind::Droppable => return Err(Errno::EINVAL.into()),
         };
         if !access.reads() && !wrong!(AWriterMapsAFile) {
             return Err(Errno::EACCES.into());
         }
         let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
-        if kind == MapKind::Shared && most.write {
-            // No file of an image is open for writing. Slice 6 has others.
-            return Err(Early::Unwritten.into());
-        }
         Ok(Source {
             object,
             first,
             most,
         })
     }
+}
+/// What a new mapping shows of its file, if it has one.
+///
+/// Only a program's own memory can grow downwards, and neither a file nor large pages can. Nor is there memory that is locked and may be
+/// dropped. Both are EINVAL, and come after what a file has against it *(records of `mapflags` and `mapflags-file`)*.
+fn source_of<S: Sys, C: Cpu>(
+    file: Option<Wanted<S>>,
+    (flags, kind): (MapFlags<C>, MapKind),
+    rights: Option<Rights>,
+    first: PageNr,
+) -> Result<Option<Source<S>>, Denied> {
+    let source = file.map(|file| file.source(kind, rights, first));
+    let source = source.transpose()?;
+    let is_large = flags.page_size() != PageSize::Ordinary;
+    let is_plain = source.is_none() && !is_large;
+    let may_grow = is_plain && kind == MapKind::Private || wrong!(AnyMemoryGrows);
+    let may_go = kind == MapKind::Droppable;
+    if flags.grows_down() && !may_grow || flags.is_locked() && may_go && !wrong!(WhatIsLockedMayGo)
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    Ok(source)
+}
+/// There is nothing wrong with this mapping, and maybe nobody has written it yet.
+fn is_written<S: Sys, C: Cpu>(
+    source: Option<&Source<S>>,
+    (flags, kind): (MapFlags<C>, MapKind),
+) -> Result<(), Early> {
+    // No file of an image is open for writing. Slice 6 has others.
+    let writes_to_a_file =
+        source.is_some_and(|source| kind == MapKind::Shared && source.most.write);
+    // There are no large pages, low or not.
+    let is_large = flags.page_size() != PageSize::Ordinary;
+    let has_to_be_low = flags.has_to_be_low() && (!is_large || wrong!(LargePagesMayBeLow));
+    if flags.grows_down() || kind == MapKind::Droppable || has_to_be_low || writes_to_a_file {
+        return Err(Early::Unwritten);
+    }
+    Ok(())
+}
+/// EOVERFLOW if a file can't be so long, or large pages, which are a file to Linux *(asked on 6.12)*.
+fn reaches<S: Sys>(
+    file: Option<&Wanted<S>>,
+    its_pages: Pages,
+    offset: MapOffset,
+    pages: Pages,
+) -> Result<(), Errno> {
+    let has_room = match file {
+        Some(file) => file.reaches(offset, pages),
+        None if its_pages != Pages(1) => {
+            offset.has_room_in_a_file(pages) || wrong!(LargePagesGoOnForEver)
+        }
+        None => true,
+    };
+    has_room.then_some(()).ok_or(Errno::EOVERFLOW)
 }
 /// Memory that programs share: whoever is forked after this, and whoever forked them.
 ///
@@ -685,12 +770,13 @@ impl<E: Into<Early>> From<E> for Denied {
 /// Linux's order *(records of `maps`, `orders` and `mmap`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
 /// it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come
-/// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file that can't
-/// be so long (EOVERFLOW), neither private nor shared (EINVAL), what a file has against it ([`Wanted::source`]), whether the process
-/// may have so much (ENOMEM), and last whether there is memory. For large pages and for shared memory it makes room between these
-/// two, and looks only then whether the offset of a large page is one of theirs (EINVAL). So what was at a fixed place is gone,
-/// although the call fails, unless a limit has stopped it *(record of `mmap-limits`)*. Shared memory takes any offset, and no notice
-/// of it.
+/// whether the place is taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), a file or large
+/// pages that can't be so long (EOVERFLOW), neither private nor shared (EINVAL), a flag that `MAP_SHARED_VALIDATE` doesn't know
+/// (EOPNOTSUPP), what a file has against it ([`Wanted::source`]), something that can't grow downwards (EINVAL), code that can be written
+/// in a process that gets no new code (EACCES, *record of `new_code`*), whether the process may have so much (ENOMEM), and last whether
+/// there is memory. For large pages and for shared memory it makes room between these two, and looks only then whether the offset of a
+/// large page is one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails, unless a limit has stopped it
+/// *(record of `mmap-limits`)*. Shared memory takes any offset, and no notice of it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -729,6 +815,7 @@ where
     };
     let MapRights(rights) = args.rights.read();
     let locked = me.about().locked_memory(&mut cx.at);
+    let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
     let done = cx.space.change(&mut cx.at, who, |all, at| {
@@ -736,18 +823,26 @@ where
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
-        if let Some(file) = &file {
-            file.reaches(offset, pages)?
-        }
-        let kind = flags.kind().ok_or(Errno::EINVAL)?;
-        let is_private = kind == MapKind::Private;
-        let source = match file {
-            Some(file) => Some(file.source((flags, kind), rights, PageNr(offset.0.0 as u64))?),
-            None if flags.is_special() || kind == MapKind::Droppable => {
-                return Err(Early::Unwritten.into());
-            }
-            None => None,
+        let is_too_early = match its_pages {
+            Pages(1) => wrong!(TheLimitsComeBeforeTheFile),
+            _ => wrong!(TheLimitsComeBeforeTheOffset),
         };
+        let nothing_is_promised = Promise::NotYet.into();
+        if is_too_early && !may_map(all, at, who, most, range, rights, nothing_is_promised)? {
+            return Err(Errno::ENOMEM.into());
+        }
+        reaches(file.as_ref(), its_pages, offset, pages)?;
+        let kind = flags.kind()?;
+        let is_private = kind == MapKind::Private;
+        let is_new_code = no_new_code && !is_old_code(rights, None);
+        if is_new_code && wrong!(NewCodeComesBeforeTheFile) {
+            return Err(Errno::EACCES.into());
+        }
+        let source = source_of(file, (flags, kind), rights, PageNr(offset.0.0 as u64))?;
+        if is_new_code {
+            return Err(Errno::EACCES.into());
+        }
+        is_written(source.as_ref(), (flags, kind))?;
         let promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
@@ -913,8 +1008,8 @@ arguments! {
 }
 /// mprotect(2). Linux's order: an address inside a page and rights that contradict each other (EINVAL), nothing to do (0), a
 /// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page. What can stop it is a
-/// hole, the end of the user half, or more to write to than there is memory or than the process may have (ENOMEM), and a shared
-/// file that isn't open for writing (EACCES). What came before that has its new rights.
+/// hole, the end of the user half, or more to write to than there is memory or than the process may have (ENOMEM). Or it's a shared
+/// file that isn't open for writing, or new code in a process that gets none (EACCES). What came before that has its new rights.
 pub(crate) fn mprotect<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -940,6 +1035,7 @@ where
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
+    let no_new_code = gets_no_new_code(cx, me);
     let most = Most::for_the_caller(cx, me);
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
@@ -961,7 +1057,11 @@ where
         };
         let says = |part: &Part| {
             is_its_own(part).then_some(())?;
-            is_denied = !part.can_have(rights);
+            let is_new_code = no_new_code && !is_old_code(rights, Some(part.rights));
+            is_denied = is_new_code || !part.can_have(rights);
+            if is_new_code {
+                return None;
+            }
             let mut kept = Kept::of(part);
             if let Some(has) = &mut has
                 && is_data(rights, kept)

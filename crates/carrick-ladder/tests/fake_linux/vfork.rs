@@ -78,6 +78,9 @@ fn a_parent_sleeps_while_its_child_has_its_memory() {
 /// beside that, in a memory that is its own again. The child has written there where the name is that it wants next.
 #[test]
 fn an_execve_gives_the_memory_back() {
+    /// Its name, and behind it one that nobody has.
+    const OTHER: &[u8] = b"/other\0";
+    const BOTH: &[u8] = b"/other\0/nobody\0";
     let mut other = Family::new();
     let other_begins = other.here();
     other.comes_to(SECOND);
@@ -86,7 +89,7 @@ fn an_execve_gives_the_memory_back() {
 
     let mut all = Family::new();
     let child = all.here();
-    all.asks([EXECVE, FAR + 1, 0], Errno::ENOENT.into());
+    all.asks([EXECVE, FAR + OTHER.len() as u64, 0], Errno::ENOENT.into());
     all.comes_to(FIRST);
     all.0.push(Step::Store(WORD, 1));
     all.asks([EXECVE, FAR, 0], ().into());
@@ -97,7 +100,7 @@ fn an_execve_gives_the_memory_back() {
     all.comes_to(THIRD);
     all.waits_for_a_good_one(2);
     all.ends();
-    let first = file(b"/other\0", &all.0, begins.0);
+    let first = file(BOTH, &all.0, begins.0);
     let other = File {
         path: c"/other",
         ..File::unnamed(&other)
@@ -108,7 +111,7 @@ fn an_execve_gives_the_memory_back() {
         [FIRST, SECOND, THIRD]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.let_go(FIRST);
@@ -235,7 +238,7 @@ fn a_number_is_of_somebody_who_is_there() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let places = [SECOND, THIRD, FOURTH, WORD];
         places.into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
@@ -285,7 +288,7 @@ fn ends_while_it_is_lent(cpus: u32) {
     all.ends();
     let (mut host, mut slow) = (linux_with(cpus), Slow::new(PAGE));
     host.hold(FIRST);
-    launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
     slow.serve(&mut host, |_, _| ());
     only_one_is_at(&host, FIRST);
     host.let_go(FIRST);
@@ -395,7 +398,7 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
             GOES_ON,
         ];
         places.iter().for_each(|&at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         for (at, then) in steps {
             host.let_go(at);
@@ -427,7 +430,7 @@ fn a_vfork_without_memory_is_refused() {
     alone("vfork::a_vfork_without_memory_is_refused", || {
         let mut host = short::<false>();
         let mut slow = Slow::new(PAGE);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -581,7 +584,7 @@ fn two_programs_do_what_they_want_in_one_memory() {
                         .into_iter()
                         .for_each(|at| host.hold(at));
                     job += 1;
-                    launch_as(&mut host, LINUX, job, [0; 3], &program(&all.0, begins.0));
+                    launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
                     slow.serve(&mut host, |_, _| ());
                     host.let_go(SECOND);
                     slow.serve(&mut host, |_, _| ());
@@ -681,7 +684,7 @@ fn beside_a_refused_borrower(
         let holds = [BEGINS, NOW, WANTS, FILLS, GOES_ON, its, HAS_DROPPED, THERE];
         let all_places = holds.into_iter().chain(first);
         all_places.for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         are_at(&mut host, &mut slow, &[BEGINS], "nobody else is there");
         launch(&mut host, 2, [0; 3], &code(&thief));
         slow.serve(&mut host, |_, _| ());

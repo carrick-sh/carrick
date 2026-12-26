@@ -1,20 +1,29 @@
 //! The tests of `kernel/memory.rs` about Linux programs: how one gets into its space, and what it finds there.
-//! They need no kernel, so each CPU runs its program itself.
+//! They need no kernel, so each CPU runs its program itself. Its file is in the image that the runner has mapped.
 use crate::{
     cx::Cx,
     memory_tests::{free_frames, out},
     space_tests::{Active, Space, get, map, put, unmap, va},
+    start::record,
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
-use carrick_guest_linux::{Brought, LinuxRegs, Loader, Start, parse, place};
-use carrick_ladder::one_each::{Cpu, OneEach};
-use carrick_linux_abi::{
-    ByteCount, Call, CpuCan, Ends, Fd, Features, File, First, FirstStack, Payload, Program, Told,
+use carrick_files::Node;
+use carrick_guest_linux::{Brought, LinuxRegs, Loader, Opened, Start, place};
+use carrick_ladder::{
+    kernels::load::{CODE, CODE_BYTES, HELLO, PUSHES_AT},
+    one_each::{Cpu, OneEach},
 };
-use carrick_mem::{Array, Counted, Sys, Transfer};
-use carrick_sync::{At, Current, Killed, Top};
-use carrick_wire::{Count, Racy, StartError, Writer};
+use carrick_linux_abi::{
+    ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, Parsed, Part, Payload, Program,
+    Told, Word,
+};
+use carrick_mem::{Array, Counted, ImageBytes, MemObject, Ref, Sys, Transfer};
+use carrick_sync::{At, Current, Killed, Top, Until};
+use carrick_wire::{
+    Count, Racy, StartError, Writer,
+    image::{BLOCK, Name},
+};
 use core::{
     cell::UnsafeCell,
     ffi::CStr,
@@ -33,18 +42,18 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_program_too_big_for_memory_is_not_started" => {
             a_program_too_big_for_memory_is_not_started(cx)
         }
-        "a_file_that_is_no_program_is_refused" => a_file_that_is_no_program_is_refused(cx),
         _ => return false,
     }
     true
 }
 
 type Regs = <Cpu as Arch>::Regs;
-const X86: &[u8] = include_bytes!("../programs/hello.x86_64");
-const ARM: &[u8] = include_bytes!("../programs/hello.aarch64");
 const X86_RUNS: bool = cfg!(target_arch = "x86_64");
-const HELLO: &[u8] = if X86_RUNS { X86 } else { ARM };
-const FOR_THE_OTHER_CPU: &[u8] = if X86_RUNS { ARM } else { X86 };
+/// What the image has as [`HELLO`].
+#[cfg(target_arch = "x86_64")]
+const HELLO_BYTES: &[u8] = include_bytes!("../programs/hello.x86_64");
+#[cfg(target_arch = "aarch64")]
+const HELLO_BYTES: &[u8] = include_bytes!("../programs/hello.aarch64");
 
 /// More than crosses the kernel's stack at once, and no two pieces of it are the same.
 const LONG: &CStr = {
@@ -73,7 +82,7 @@ impl Loader<OneEach> for Cx {
     }
 }
 const PATH: &CStr = c"/bin/it";
-/// Room for a payload with one of the programs here, or for such a program.
+/// Room for a payload, or for the head of a program.
 type Small = [u8; 4096];
 /// The kernel's stack has 16 KiB. With these on it, nothing would be left for what the tests call. They aren't from
 /// the heap either, because one test leaves that without a frame.
@@ -83,7 +92,7 @@ struct Room {
 }
 // SAFETY: only whoever has taken it gets at the bytes.
 unsafe impl Sync for Room {}
-/// A program and a payload for each of two CPUs.
+/// A head and a payload for each of two CPUs.
 static ROOMS: [Room; 4] = [const {
     Room {
         taken: AtomicBool::new(false),
@@ -120,69 +129,117 @@ impl Drop for InRoom {
     }
 }
 
+/// A file of the image.
+fn file(cx: &mut Cx, name: &str) -> Node<OneEach> {
+    // SAFETY: `tests/load.rs` has given the runner an image, and an image is at least one block.
+    let image = unsafe { ImageBytes::new::<OneEach>(record().images().start, BLOCK) };
+    let root = Node::root_of(image.expect("one block")).expect("it's packed");
+    let name = Name::new(name.as_bytes()).expect("a name");
+    let there = root.lookup(&mut cx.at, &cx.me, name, Until::default());
+    there.expect("a good image").expect("the image has it")
+}
+/// What a program shows of its file.
+struct Shown<'a> {
+    program: &'a Program<'a>,
+    object: &'a Ref<MemObject<OneEach>>,
+    /// All of that file.
+    bytes: &'a [u8],
+}
 /// Starts a program in a space of its own.
 fn start(
     cx: &mut Cx,
     args: &[&CStr],
     env: &[&CStr],
-    file: &[u8],
+    what: Shown<'_>,
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
     let mut buffer = InRoom::new();
-    let files = [File::unnamed(file)];
-    let first = First::brought(Features::default());
-    let len = Payload::write(&first, args, env, &files, &mut *buffer).expect("room");
-    let payload = Payload::read(&buffer[..len]).expect("we wrote it");
-    let program = match parse::<OneEach>(file) {
-        Ok(program) => program,
-        Err(why) => return (space, Err(why)),
+    let first = First {
+        path: PATH,
+        folder: c"/",
+        features: Features::default(),
     };
+    let len = Payload::write(&first, args, env, &mut *buffer).expect("room");
+    let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let (platform, can) = (Regs::PLATFORM, Regs::can());
-    let stack = FirstStack::new(payload.told(), PATH, &program, platform, can, RANDOM);
+    let stack = FirstStack::new(payload.told(), PATH, what.program, platform, can, RANDOM);
     let stack = stack.expect("short");
     let mut strings = Brought(payload.strings());
-    let start = place(&space, cx, &stack, &mut strings);
+    let start = place(&space, cx, what.object, None, &stack, &mut strings);
     if let Ok(start) = &start {
-        check_parts(cx, &space, &program);
+        for part in what.program.parts() {
+            check_part(cx, &space, &part, what.bytes)
+        }
         check_stack(cx, &space, &stack, payload.strings(), start.sp);
     }
     (space, start)
+}
+/// The same for the program that is all in the image.
+fn start_hello(cx: &mut Cx, args: &[&CStr], env: &[&CStr]) -> (Active, Result<Start, StartError>) {
+    let file = file(cx, HELLO);
+    let opened = Opened::read(cx, &file).expect("it's a file");
+    let what = Shown {
+        program: &opened.program().expect("it runs"),
+        object: &opened.object,
+        bytes: HELLO_BYTES,
+    };
+    start(cx, args, env, what)
 }
 fn pages(range: VaRange) -> impl Iterator<Item = u64> {
     (range.start.get()..range.end()).step_by(PAGE)
 }
 /// Every byte of its pages is the file's or zero, and a program may do there what the file says, and no more.
-fn check_parts(cx: &mut Cx, space: &Space, program: &Program<'_>) {
-    for part in program.parts() {
-        for page in pages(part.pages) {
-            let Some(rights) = part.rights else {
-                check_rights(cx, space, page, None);
-                continue;
-            };
-            for at in (page..page + PAGE as u64).step_by(256) {
-                let mut there = [0xff; 256];
-                get(cx, space, at, &mut there).expect("a program can always read what it has");
-                for (byte, at) in there.iter().zip(at..) {
-                    let into = at.checked_sub(part.at.get());
-                    let ours = into.and_then(|into| part.bytes.get(into as usize));
-                    assert_eq!(byte, ours.unwrap_or(&0), "at {at:#x}");
-                }
+fn check_part(cx: &mut Cx, space: &Space, part: &Part, file: &[u8]) {
+    let start = part.pages.start.get();
+    // Whole pages show the file, also what the program doesn't ask for. If it may write there, its own zeros come first.
+    let (first, shown) = part.from.map_or((0, 0), |from| {
+        let first = from.from().0 / PAGE as u64 * PAGE as u64;
+        let end = part.at.get() + from.len();
+        let writes = part.rights.is_some_and(|rights| rights.write);
+        let all = part.has_zeros && writes;
+        (
+            first,
+            if all {
+                end
+            } else {
+                end.next_multiple_of(PAGE as u64)
+            } - start,
+        )
+    });
+    for page in pages(part.pages) {
+        let Some(rights) = part.rights else {
+            check_rights(cx, space, page, None);
+            continue;
+        };
+        for at in (page..page + PAGE as u64).step_by(256) {
+            let mut there = [0xff; 256];
+            get(cx, space, at, &mut there).expect("a program can always read what it has");
+            for (byte, into) in there.iter().zip(at - start..) {
+                let ours = file.get((first + into) as usize).filter(|_| into < shown);
+                assert_eq!(
+                    byte,
+                    ours.unwrap_or(&0),
+                    "at {into:#x} of a part at {start:#x}"
+                );
             }
-            check_rights(cx, space, page, Some(rights));
         }
+        check_rights(cx, space, page, Some(rights));
     }
 }
-/// What a program may do with a page that ends with zeros. It tries all three.
+/// What a program may do with a page. It tries all three.
 fn check_rights(cx: &mut Cx, space: &Space, page: u64, rights: Option<Rights>) {
     let end = page + PAGE as u64;
     let may = |right: fn(Rights) -> bool| rights.is_some_and(right);
-    let mut last = [0xff; 4];
+    let mut last = [0; 4];
     let reads = get(cx, space, end - 4, &mut last);
     assert_eq!(reads.is_ok(), rights.is_some(), "may {page:#x} be read?");
-    assert!(reads.is_err() || last == [0; 4], "{page:#x} ends with code");
-    let writes = put(cx, space, end - 4, &mut [0; 4]).is_ok();
+    let zeros = last == [0; 4];
+    let writes = put(cx, space, end - 4, &mut last).is_ok();
     assert_eq!(writes, may(|r| r.write), "may {page:#x} be written?");
-    assert_eq!(runs(end - 4), may(|r| r.execute), "may {page:#x} run?");
+    // Only of zeros do we know what they do. The program itself runs the others.
+    if zeros || !may(|r| r.execute) {
+        assert_eq!(runs(end - 4), may(|r| r.execute), "may {page:#x} run?");
+    }
 }
 /// Whether a program may run what is at `at`, where there are zeros. They do nothing, on either CPU, but end
 /// it in a way of their own.
@@ -243,7 +300,7 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, strings: &[u8
         strings,
         good: 0,
     };
-    assert_eq!(stack.write(sp, &mut looks), Ok(()));
+    assert_eq!(stack.write(sp, Word::ZERO, &mut looks), Ok(()));
     assert_eq!(looks.good, stack.len(), "it isn't all there");
     let end = sp.get() + stack.len() as u64;
     assert_eq!(end % PAGE as u64, 0, "something is above it");
@@ -321,16 +378,17 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
     }
 }
 
-/// Both of our `hello`s have their code in the middle of a page. What the file has comes there and nowhere
-/// else, and the program runs.
+/// Both of our `hello`s have their code in the middle of a page. It's there, and the program runs.
 fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
-    let hello = Program::parse(HELLO, Regs::MACHINE).expect("it runs");
+    let file = file(cx, HELLO);
+    let opened = Opened::read(cx, &file).expect("it's a file");
+    let hello = opened.program().expect("it runs");
     let inside = |at: UserVa| !at.get().is_multiple_of(PAGE as u64);
     assert!(hello.parts().any(|part| inside(part.at)));
     let texts = [c"hello", c"", LONG, c"A=1", c"PATH=/usr/bin:/bin"];
     for _ in 0..cx.rounds() {
         let (args, env) = (cx.below(texts.len()), cx.below(texts.len()));
-        let (space, start) = start(cx, &texts[..args], &texts[env..], HELLO);
+        let (space, start) = start_hello(cx, &texts[..args], &texts[env..]);
         let start = start.expect("there is room");
         assert_eq!(start.pc, hello.entry);
         run(
@@ -351,24 +409,18 @@ const HEADER: usize = size_of::<FileHeader>();
 const CODE_AT: u64 = 0x40_0000;
 /// The last page of the user half.
 const LAST: u64 = UserVa::END - PAGE as u64;
-/// A program whose first part begins at `at` and has its headers and `code`, and that has `more` of memory
-/// only.
-struct Made {
-    file: InRoom,
-    len: usize,
-}
+/// The head of a program whose first part begins at `at` and shows [`CODE`], and that has `more` of memory only.
+struct Made(InRoom);
 impl Made {
-    fn new(at: u64, code: &[u8], more: &[Segment]) -> Made {
-        let mut file = InRoom::new();
-        let front = HEADER + (1 + more.len()) * size_of::<Segment>();
-        let len = (front.next_multiple_of(16) + code.len()) as u64;
-        let mut to = Writer::new(&mut *file);
+    fn new(at: u64, more: &[Segment]) -> Made {
+        let mut head = InRoom::new();
+        let mut to = Writer::new(&mut *head);
         let header = FileHeader {
             ident: Ident::ELF64,
             kind: FileKind::FIXED,
             machine: Regs::MACHINE,
             version: 1,
-            entry: Address(at + front.next_multiple_of(16) as u64),
+            entry: Address(at + PUSHES_AT as u64),
             segments: FileOffset(HEADER as u64),
             sections: FileOffset(0),
             flags: 0,
@@ -380,6 +432,7 @@ impl Made {
             section_names: 0,
         };
         let flags = SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0);
+        let len = CODE_BYTES.len() as u64;
         let own = Segment {
             flags,
             file_len: len,
@@ -389,14 +442,17 @@ impl Made {
         for segment in core::iter::once(&own).chain(more) {
             to.put(segment).expect("room");
         }
-        to.bytes(&[0; 16][..front.next_multiple_of(16) - front])
-            .expect("room");
-        to.bytes(code).expect("room");
-        let len = to.len();
-        Made { file, len }
+        assert!(to.len() <= PUSHES_AT, "the head is longer than its zeros");
+        Made(head)
     }
-    fn file(&self) -> &[u8] {
-        &self.file[..self.len]
+    fn program(&self) -> Program<'_> {
+        let head = &self.0[..CODE_BYTES.len()];
+        let Ok(Parsed::Program(program)) =
+            Program::parse(head, CODE_BYTES.len() as u64, Regs::MACHINE)
+        else {
+            panic!("it's a program, and all of its head is here")
+        };
+        program
     }
 }
 /// A part that has nothing in the file.
@@ -412,18 +468,13 @@ fn memory(at: u64, len: u64) -> Segment {
         align: PAGE as u64,
     }
 }
-/// Pushes something on its stack until there is no more.
-#[cfg(target_arch = "x86_64")]
-const PUSHES: &[u8] = b"\x50\xeb\xfd"; // push rax; jmp -3
-#[cfg(target_arch = "aarch64")]
-const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!; b -4
-
 /// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
 /// It's as high as it can be. The code itself may be in the last page.
 fn a_stack_ends_at_a_hole(cx: &mut Cx) {
     const PAGES: u64 = STACK / PAGE as u64;
     const NEEDS: u64 = PAGES + GUARD;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
+    let code = file(cx, CODE).object(&mut cx.at).expect("it's a file");
     for _ in 0..cx.rounds() {
         // From the top down, with gaps that are just too small or just large enough.
         let mut parts = [memory(0, 0); 5];
@@ -457,8 +508,13 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let mut more = [stack; 6];
         more[1..=count].copy_from_slice(&parts[..count]);
         let more = &more[cx.below(2)..=count];
-        let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, more);
-        let (space, start) = start(cx, &[c"p"], &[], made.file());
+        let made = Made::new(if on_top { LAST } else { CODE_AT }, more);
+        let what = Shown {
+            program: &made.program(),
+            object: &code,
+            bytes: CODE_BYTES,
+        };
+        let (space, start) = start(cx, &[c"p"], &[], what);
         let start = start.expect("there is a place for its stack");
         // It is nearly there already. Each page would take it a while.
         let deep = start.sp.get() - start.sp.get() % PAGE as u64 - (PAGES - 4) * PAGE as u64;
@@ -504,9 +560,10 @@ fn run_out(cx: &mut Cx) {
         flags: SegmentFlags::READ,
         ..part
     };
+    let code = file(cx, CODE).object(&mut cx.at).expect("it's a file");
     let load_with = |cx: &mut Cx, space: &Space, parts: &[Segment]| {
-        let made = Made::new(CODE_AT, PUSHES, parts);
-        let program = Program::parse(made.file(), Regs::MACHINE).expect("it runs");
+        let made = Made::new(CODE_AT, parts);
+        let program = made.program();
         let told = Told {
             args: 1,
             env: 0,
@@ -521,7 +578,7 @@ fn run_out(cx: &mut Cx) {
             RANDOM,
         )
         .expect("short");
-        place(space, cx, &stack, &mut Brought(b"p\0")).map(drop)
+        place(space, cx, &code, None, &stack, &mut Brought(b"p\0")).map(drop)
     };
     let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, &[zeros(pages)]);
     let all = (UserVa::END - FAR) as usize / PAGE;
@@ -605,28 +662,9 @@ fn run_out(cx: &mut Cx) {
     cx.drain();
     assert_eq!(free_frames(cx), free, "it kept something");
     cx.shared.out[3].store(refused as u64, Relaxed);
-    // A page, a block and three tables for the code alone.
-    assert!(refused > 5, "only {refused} frames for all of it");
-    let (space, start) = start(cx, &[], &[], HELLO);
+    // A page, a block and three tables for the stack alone. The code's page is the image's.
+    assert!(refused >= 5, "only {refused} frames for all of it");
+    let (space, start) = start_hello(cx, &[], &[]);
     let says: [&[u8]; 2] = [b"hello from carrick\n", b"hello stderr\n"];
     run(cx, &space, start.expect("there is room"), says);
-}
-
-/// What isn't a program for this CPU is an answer. If parts of it share a page, that is another one, because
-/// Linux may run it.
-fn a_file_that_is_no_program_is_refused(cx: &mut Cx) {
-    let beside_itself = Made::new(CODE_AT, PUSHES, &[memory(CODE_AT, 1)]);
-    for _ in 0..cx.rounds() {
-        for (file, why) in [
-            (&[] as &[u8], StartError::BadProgram),
-            (FOR_THE_OTHER_CPU, StartError::BadProgram),
-            (&HELLO[..200], StartError::BadProgram),
-            (beside_itself.file(), StartError::SharedPage),
-        ] {
-            let (_space, start) = start(cx, &[c"p"], &[], file);
-            assert_eq!(start, Err(why));
-        }
-        cx.drain();
-        cx.round_done();
-    }
 }

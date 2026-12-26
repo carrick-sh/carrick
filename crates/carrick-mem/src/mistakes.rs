@@ -264,6 +264,8 @@ carrick_wire::mistakes! {
     /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
     NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
         says "refusals of a write that is allowed"];
+    /// Whoever writes to shared memory in the middle of such a change doesn't wait either.
+    OnlyPrivateMemoryWaits => ["carrick-ladder rows::a_write_comes_before_the_flush" says "shared: true"];
     /// Whoever has to wait for a change or a fork waits until it's over, lets go, and gets in line once more to look at the page.
     AWaitForAChangeIsTwo => [
         "carrick-ladder whoever_waits_for_a_right_is_next" says "a second change came before the write",
@@ -595,6 +597,8 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// A number that begins in front of a hole goes there as far as it can.
+    HalfANumberIsThere => ["carrick-ladder programs_from_the_manuals" says "half_there: not as on Linux"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.

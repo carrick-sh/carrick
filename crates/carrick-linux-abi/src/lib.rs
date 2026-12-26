@@ -31,6 +31,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod gives;
 mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
@@ -39,8 +40,10 @@ mod open;
 mod owner;
 mod payload;
 mod pid;
+mod prctl;
 mod program;
 mod records;
+mod script;
 mod signal;
 mod stack;
 mod status;
@@ -59,6 +62,7 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, MoveFlags,
@@ -66,13 +70,20 @@ pub use mapping::{
 };
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
-pub use payload::{File, First, Payload, Told};
+pub use payload::{First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
-pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
+pub use prctl::{
+    Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
+    ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
+};
+pub use program::{
+    BadProgram, HEAD, LONGEST_PATH, MOST_SEGMENTS, More, Parsed, Part, Program, path_of_interpreter,
+};
 pub use records::*;
+pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
