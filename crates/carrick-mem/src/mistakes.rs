@@ -601,7 +601,7 @@ carrick_wire::mistakes! {
             says "a fault that never ends"];
     /// A list of one's own names all pages of the old one, and doesn't count them.
     ACopiedListCountsNothing => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "bytes of page 0 got lost"];
+        says "PAGE: a frame's count is wrong"];
     /// The old list goes before the new one has counted its pages. So for a moment the other space finds that it has them alone.
     TheOldListGoesFirst => ["carrick-ladder a_parent_comes_in_at_any_look_of_its_child"
         says "what the child has: Writes(0) at look",
