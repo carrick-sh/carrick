@@ -153,7 +153,7 @@ impl<S: Sys> Memory<S> {
 const LARGEST: u8 = 9;
 /// Minimum stock of ready (pre-touched or returned) frames when RAM allows (#4821).
 /// Kept as one named constant so 32, 48 and 64 MiB can be measured directly.
-pub const STOCK_FLOOR: Pages = Pages((32 << 20) / PAGE);
+pub const STOCK_FLOOR: Pages = Pages((64 << 20) / PAGE);
 /// Maximum stock of ready frames (#4821).
 pub const STOCK_CEILING: Pages = Pages((128 << 20) / PAGE);
 
