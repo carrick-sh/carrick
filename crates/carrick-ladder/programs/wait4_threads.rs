@@ -7,8 +7,8 @@
 //!
 //! Who of two gets a child is open, so nobody prints that: it says how many have got one, and how many heard of none.
 //!
-//! Nobody asks what becomes of a thread that waits for a group whose last child then moves to another one. On Linux it sleeps on, even
-//! when that child has ended, and one that comes a little later hears ECHILD. A program can't make sure which of the two it is.
+//! What becomes of a sleeper whose group loses its last child to another group is for `regroup`: Linux lets it sleep on. So here a child
+//! only comes to the group that a thread waits for.
 //!
 //! - `wait4_threads` asks each question once.
 //! - `wait4_threads crowd` lets six threads wait for many children that end at once.
