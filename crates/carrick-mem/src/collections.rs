@@ -8,10 +8,11 @@
 )]
 use crate::{
     NoMemory, Pooled, Ref, Sys,
+    frames::NotAtOnce,
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, MaySleep, MayWaitForever};
+use carrick_sync::{At, Drain, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -51,7 +52,11 @@ impl<T, S: Sys> Array<T, S> {
     /// Room for `n` more, so that the next `n` calls of `push` can't fail.
     ///
     /// Bare: a count of values.
-    pub fn reserve<H: MaySleep>(&mut self, at: &mut At<'_, H>, n: usize) -> Result<(), NoMemory> {
+    pub fn reserve<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+    ) -> Result<(), NoMemory> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
             return Ok(());
@@ -142,10 +147,21 @@ impl<T, S: Sys> Own<T, S> {
         Some(size) => size,
         None => stop(TOO_BIG),
     };
-    fn room<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
+    fn room<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
         memory.heap.take(at, &memory.frames, Self::SIZE)
+    }
+    fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
+        let memory = S::memory();
+        memory.heap.take_at_once(at, &memory.frames, Self::SIZE)
+    }
+    fn room_after<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        why: NotAtOnce,
+    ) -> Result<Piece<S>, NoMemory> {
+        let memory = S::memory();
+        memory.heap.take_after(at, &memory.frames, Self::SIZE, why)
     }
     /// `memory` came from `room`.
     fn new(memory: Piece<S>, v: T) -> Own<T, S> {
@@ -344,11 +360,25 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
-    pub fn new<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
-        Ok(Vacant {
-            memory: Owned::<K, V, S, A>::room(at)?,
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
+        Owned::<K, V, S, A>::room(at).map(Vacant::of)
+    }
+    /// If there is memory for it right now. For whoever has a space's list.
+    pub(crate) fn at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NotAtOnce> {
+        Owned::<K, V, S, A>::room_at_once(at).map(Vacant::of)
+    }
+    /// There was none at once, and now its taker has let go of the list.
+    pub(crate) fn after<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        why: NotAtOnce,
+    ) -> Result<Self, NoMemory> {
+        Owned::<K, V, S, A>::room_after(at, why).map(Vacant::of)
+    }
+    fn of(memory: Piece<S>) -> Self {
+        Vacant {
+            memory,
             entry: PhantomData,
-        })
+        }
     }
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
@@ -631,7 +661,7 @@ impl<S: Sys> Pooled for Bytes<S> {
 }
 impl<S: Sys> Bytes<S> {
     /// Bare: bytes that mean something only to whoever wants them kept.
-    pub fn new<H: MaySleep>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and it's new.
@@ -644,7 +674,7 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// A copy of what somebody else may be changing.
-    pub fn copy<H: MaySleep>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
+    pub fn copy<H: MayAllocate>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and nobody has a reference to it.

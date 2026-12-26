@@ -233,6 +233,15 @@ impl OneEach {
             .into_iter()
             .any(|lock| all.contains(&lock.load(Relaxed)))
     }
+    /// How many steps `body` takes on this CPU, each to an entry of a list, a map or a page table.
+    ///
+    /// Bare: a count of steps.
+    pub fn steps_of<R>(body: impl FnOnce() -> R) -> (R, u64) {
+        let steps = || here().steps.load(Relaxed);
+        let before = steps();
+        let done = body();
+        (done, steps() - before)
+    }
     /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
     /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.
     pub fn longest_hold<R>(body: impl FnOnce() -> R) -> (R, u64) {

@@ -13,7 +13,7 @@ use crate::{
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, ChangeL, Drain, Errand, Gate, HeapL, Level, Locked, MaySleep, Prompt, State,
+    At, AtomU64, Drain, Errand, Gate, HeapL, Level, Locked, MayAllocate, MaySleep, Prompt, State,
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
@@ -43,6 +43,33 @@ pub struct NoMemory;
 impl From<NoMemory> for StartError {
     fn from(_: NoMemory) -> Self {
         StartError::NoMemory
+    }
+}
+
+/// There is no memory at once, for somebody who has a space's list. That one can't wait for any there, nor look for pages that nobody
+/// has used. So it hasn't been refused: it lets go of the list, takes the same thing the ordinary way, and comes back with it. Each time
+/// it has one thing more, so it comes back at most once for each.
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct NotAtOnce {
+    /// A test says that this one thing isn't there, and nobody asks it twice.
+    is_refused: bool,
+}
+impl NotAtOnce {
+    const FOR_NOW: NotAtOnce = NotAtOnce { is_refused: false };
+    /// Whether anybody has to ask for it the ordinary way.
+    pub(crate) fn may_come(self) -> Result<(), NoMemory> {
+        if self.is_refused {
+            Err(NoMemory)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl From<NoMemory> for NotAtOnce {
+    /// It's what a test says, and nobody else says it here.
+    fn from(_: NoMemory) -> Self {
+        NotAtOnce { is_refused: true }
     }
 }
 
@@ -126,7 +153,7 @@ impl<S: Sys> Memory<S> {
     }
     /// For what lives as long as the machine, such as a personality. It is never freed, and no test
     /// counts it as a leak.
-    pub fn keep<T: Send + Sync + 'static, H: MaySleep>(
+    pub fn keep<T: Send + Sync + 'static, H: MayAllocate>(
         &'static self,
         at: &mut At<'_, H>,
         v: T,
@@ -146,7 +173,7 @@ impl<S: Sys> Memory<S> {
         clippy::disallowed_methods,
         reason = "an array of its own, not bytes that mean something"
     )]
-    pub fn keep_zeroed<T: Atomics + 'static, H: MaySleep>(
+    pub fn keep_zeroed<T: Atomics + 'static, H: MayAllocate>(
         &'static self,
         at: &mut At<'_, H>,
         n: usize,
@@ -567,6 +594,10 @@ struct FreeFrames<S: Sys> {
     unused: CameAlong,
     /// A look that began at this count has found that nobody has such a page any more.
     all_used: CameAlong,
+    /// So many have found no memory and look for such pages just now. Whoever is through with that gets in line.
+    ///
+    /// Bare: a count of threads.
+    looking: u32,
     from: PhantomData<fn() -> S>,
 }
 /// Everybody who has found no frame stands in line, and this is all that decides when there is no memory (#4964):
@@ -582,10 +613,17 @@ struct FreeFrames<S: Sys> {
 ///
 ///    Some of those may be pages that only came along with another one. Whoever finds no frame has them given back first, if nobody has
 ///    used them, and then gets in line ([`gives_back_unused`](Memory::gives_back_unused)). If more have come along since it looked, it
-///    isn't refused and looks again. Only a fork that has a space's list, and a thread that is killed, are refused without that.
+///    isn't refused and looks again. Only a thread that is killed is refused without that. Whoever has a space's list can't look. So
+///    nobody asks here with one ([`MayAllocate`]): it hears whether there is a frame at once ([`NotAtOnce`]).
+///
+///    Nobody is refused while somebody else looks (`looking`). A look has a count on the space that it is in. If that program ends
+///    meanwhile, all that it had goes with the look, on the CPU that lets go of the space. So as a look is over, the first in line waits
+///    for that CPU too.
 /// 4. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU, times its place in line, and for the ends of
 ///    those that are refused before it (5). That goes for the taker's own CPU too: it empties its list as the taker goes to sleep. An
-///    emptying needs nothing that a sleeper can hold, so this is a [`Prompt`] wait.
+///    emptying needs nothing that a sleeper can hold, so this is a [`Prompt`] wait. Nor does a look, which waits only for the lists of
+///    spaces. Whoever is through with one stands in line itself. So each thread looks at most once while the others wait for it, unless
+///    it has found something for them.
 /// 5. **Who is refused, and ends of it.** A page fault without memory always ends its program. So the hold that refuses it notes that
 ///    (`ends`), and nobody else is refused until all has gone that goes with that program: [`Note`]. What comes back goes to the line
 ///    meanwhile. Only a piece of the heap can take a frame's place. If one has come back by now, the program goes on, and the note is
@@ -667,7 +705,7 @@ struct Lengths([u8; 2]);
 /// Whether a waiter in [`Line`] has already looked for unused pages that came along with others.
 #[derive(Clone, Copy, Debug)]
 enum UnusedLook {
-    /// Cannot look (holds a space's list, as in a fork, or was killed while looking).
+    /// Cannot look because this thread was killed while looking.
     Cannot,
     /// Skipped looking once to wait for an in-flight stock batch first (#4821).
     NotYet,
@@ -681,7 +719,7 @@ struct Wish {
     owners: Owners,
     /// It's for a program's page, and without it the program ends.
     or_ends: bool,
-    /// What it knows of pages that came along, if it can look for them.
+    /// What it knows of pages that came along, unless it's killed.
     unused_look: UnusedLook,
 }
 /// It's out from now on, along with whether it was previously used, stocked, or virgin.
@@ -705,27 +743,7 @@ enum Answer<S: Sys> {
 /// It goes up in the hold of the space's list that puts them there. Not before that: a look that comes in between doesn't find them, and
 /// has seen the new count. It never goes down, so whoever sees the same count twice knows that nothing came in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CameAlong {
-    /// With pages that nobody else had, so they could go back.
-    ///
-    /// Bare: a count of times.
-    own: u64,
-    /// With pages that others had too. Those can't go back yet, so nobody looks again for them before it's refused. Otherwise it would
-    /// look for as long as a program moves such pages to and fro.
-    ///
-    /// Bare: a count of times.
-    held: u64,
-}
-impl CameAlong {
-    const NONE: CameAlong = CameAlong { own: 0, held: 0 };
-}
-/// Whether a page can go back if nobody has used it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unused {
-    Own,
-    /// Another space has it too.
-    Held,
-}
+pub(crate) struct CameAlong(u64);
 impl<S: Sys> State for FreeFrames<S> {
     type Want = Wish;
     type Got = Answer<S>;
@@ -773,7 +791,8 @@ impl<S: Sys> State for FreeFrames<S> {
         } else {
             self.stocking.0
         };
-        is_there || (waits_for == 0 && self.line.ends == 0 && stocking == 0)
+        let nobody_looks = self.looking == 0 || wrong!(NobodyWaitsForWhoLooks);
+        is_there || (waits_for == 0 && self.line.ends == 0 && nobody_looks && stocking == 0)
     }
     fn take(&mut self, wish: &Wish) -> Answer<S> {
         let frames = &S::memory().frames;
@@ -784,28 +803,46 @@ impl<S: Sys> State for FreeFrames<S> {
         } else {
             Refill::Quiet
         };
-        let has_seen_all = |seen: CameAlong| seen.own == self.unused.own || wrong!(OneLookIsEnough);
-        let can_refuse = match wish.unused_look {
-            UnusedLook::Cannot => true,
-            UnusedLook::Looked(seen) => has_seen_all(seen),
+        let needs_look = match wish.unused_look {
+            UnusedLook::Cannot => false,
+            UnusedLook::Looked(seen) => seen != self.unused && !wrong!(OneLookIsEnough),
             UnusedLook::NotYet => {
-                self.unused == self.all_used || wrong!(StockWaitSkipsUnusedFallback)
+                self.unused != self.all_used && !wrong!(StockWaitSkipsUnusedFallback)
             }
         };
         match found {
             Some(found) => Answer::Has(found, refill),
-            None if can_refuse => {
+            None if !needs_look => {
                 if wish.or_ends && !wrong!(NobodyWaitsForItsEnd) {
                     self.line.ends = 1
                 }
                 Answer::Refused
             }
-            None => Answer::LooksAgain,
+            None => {
+                self.looking += 1;
+                Answer::LooksAgain
+            }
         }
     }
 }
 impl<S: Sys> Prompt for FreeFrames<S> {}
 impl<S: Sys> FreeFrames<S> {
+    /// Somebody is through with its look. A program may have ended meanwhile, and only the look still had its space. Then all that goes
+    /// with that is on this CPU's list by now, and whoever stands in line waits for it.
+    ///
+    /// Bare: a bit for each CPU.
+    fn has_looked(&mut self, gives: u64) {
+        self.looking = must(self.looking.checked_sub(1), "somebody ends a look twice");
+        if !wrong!(WhoHasLookedGivesNothing) {
+            self.line.waits_for |= gives & 1 << S::A::cpu().id.0
+        }
+    }
+    /// The same, but not if somebody stands in line for it.
+    fn there_now(&mut self, lengths: Lengths, owners: Owners) -> Option<Found<S>> {
+        (self.line.long == 0 || wrong!(PassesTheLine))
+            .then(|| self.longest(lengths, owners))
+            .flatten()
+    }
     /// The longest of these that there is, which is out from now on. If each frame gets an owner of its own, only the shortest is
     /// needed, and [`for_a_wish`](FreeFrames::for_a_wish) says how much longer it may be.
     fn longest(&mut self, Lengths([least, most]): Lengths, owners: Owners) -> Option<Found<S>> {
@@ -831,7 +868,7 @@ impl<S: Sys> FreeFrames<S> {
             let others = run.first.0 + 1..run.first.0 + (1 << run.n);
             others.for_each(|frame| frames.set(Frame(frame), Now::Out));
             if run.n > 0 && wrong!(PagesCountBeforeTheyAreThere) {
-                self.unused.own += 1
+                self.unused.0 += 1
             }
         }
         Some((run, used))
@@ -1002,8 +1039,9 @@ impl<S: Sys> Frames<S> {
                     waits_for: 0,
                     ends: 0,
                 },
-                unused: CameAlong::NONE,
-                all_used: CameAlong::NONE,
+                unused: CameAlong(0),
+                all_used: CameAlong(0),
+                looking: 0,
                 from: PhantomData,
             }),
             gives: S::U64::new(0),
@@ -1125,12 +1163,15 @@ impl<S: Sys> Frames<S> {
         self.free
             .with(at, |free, _| (free.unused, free.unused != free.all_used))
     }
-    /// Somebody has looked at all of them that there were when the count was this.
+    /// Somebody has looked at all of them that there were when the count was this. So nobody looks again before there are more.
     pub(crate) fn has_no_unused<H: MaySleep>(&self, at: &mut At<'_, H>, seen: CameAlong) {
+        if wrong!(EachRefusalLooksAgain) {
+            return;
+        }
         self.free.with(at, |free, _| {
             if wrong!(TheCountBeginsAnew) {
                 if free.unused == seen {
-                    (free.unused, free.all_used) = (CameAlong::NONE, CameAlong::NONE)
+                    (free.unused, free.all_used) = (CameAlong(0), CameAlong(0))
                 }
                 return;
             }
@@ -1139,21 +1180,38 @@ impl<S: Sys> Frames<S> {
         })
     }
     /// Pages come to a place where a look for them may have been already. Its caller has the space's list all the while.
-    pub(crate) fn more_unused<H: MaySleep>(&self, at: &mut At<'_, H>, which: Unused) {
-        self.free.with(at, |free, _| match which {
-            Unused::Held if !wrong!(HeldPagesCountAsOwn) => free.unused.held += 1,
-            Unused::Own | Unused::Held => free.unused.own += 1,
-        })
+    pub(crate) fn more_unused<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        self.free.with(at, |free, _| free.unused.0 += 1)
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
-    pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
+    pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
         may_run_out::<S>()?;
-        let frame = self.take_run(at, 0)?.into_first();
+        Ok(self.counts(self.take_run(at, 0)?))
+    }
+    /// The same if one is there right now, for whoever has a space's list.
+    pub(crate) fn take_at_once<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+    ) -> Result<Counted<S>, NotAtOnce> {
+        may_run_out::<S>()?;
+        Ok(self.counts(self.one_at_once(at)?))
+    }
+    /// It wasn't there at once, and now its taker has let go of the list.
+    pub(crate) fn take_after<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        why: NotAtOnce,
+    ) -> Result<Counted<S>, NoMemory> {
+        why.may_come()?;
+        Ok(self.counts(self.take_run(at, 0)?))
+    }
+    /// Of a single frame.
+    fn counts(&self, run: Run<S>) -> Counted<S> {
         S::count(Count::FrameOut);
-        Ok(Counted {
-            frame,
+        Counted {
+            frame: run.into_first(),
             from: PhantomData,
-        })
+        }
     }
     /// Those that nobody has taken are free again when this returns. Nobody else has ever heard of them, so they need no drain point.
     pub(crate) fn give_back<H: MaySleep>(&self, at: &mut At<'_, H>, mut unused: Singles<S>) {
@@ -1176,7 +1234,7 @@ impl<S: Sys> Frames<S> {
     /// side by side.
     ///
     /// Bare until #4616: how long a run is, as a power of two.
-    pub(crate) fn take_run<H: MaySleep>(
+    pub(crate) fn take_run<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         n: u8,
@@ -1185,7 +1243,7 @@ impl<S: Sys> Frames<S> {
     }
     /// New frames for one who needs one, and would like so `many` side by side. Each is counted by itself, and already zeroed. There are
     /// fewer if there aren't that many neighbours, or if little memory is left. Then it's a shorter run, down to one frame.
-    pub(crate) fn take_singles<H: MaySleep>(
+    pub(crate) fn take_singles<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         many: Pages,
@@ -1201,7 +1259,7 @@ impl<S: Sys> Frames<S> {
             from: PhantomData,
         })
     }
-    fn take_longest<H: MaySleep>(
+    fn take_longest<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
@@ -1213,21 +1271,40 @@ impl<S: Sys> Frames<S> {
         }
     }
     /// One frame. If there is none, whatever `instead` finds will do as well.
-    pub(crate) fn take_one_or<H: MaySleep, T>(
+    pub(crate) fn take_one_or<H: MayAllocate, T>(
         &self,
         at: &mut At<'_, H>,
         instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
     ) -> Result<Got<S, T>, NoMemory> {
         self.take_or(at, Lengths([0, 0]), Owners::One, instead)
     }
+    /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks.
+    pub(crate) fn one_at_once<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Run<S>, NotAtOnce> {
+        if !S::may_allocate() {
+            return Err(NoMemory.into());
+        }
+        let mut wake = false;
+        let found = self.free.with(at, |free, _| {
+            let found = free.there_now(Lengths([0, 0]), Owners::One);
+            if found.is_some() && free.maybe_start_filling(self.all()) {
+                wake = true;
+            }
+            found
+        });
+        if wake && !wrong!(StockWakesNobody) {
+            S::wake_helpers(&mut at.lend());
+        }
+        found
+            .map(|found| self.begins(found))
+            .ok_or(NotAtOnce::FOR_NOW)
+    }
     /// A run of the greatest of these lengths that there is.
     ///
-    /// All memory comes from here, so this is the one place where it runs out: [`Line`]. Whoever finds a frame, and nobody in line,
-    /// is done after one hold.
+    /// This is the one place where memory runs out: [`Line`]. Whoever finds a frame, and nobody in line, is done after one hold.
     ///
     /// So whoever can do without the memory says here what else will do, and nowhere later: a program whose page fault hears
     /// `NoMemory` from here ends.
-    fn take_or<H: MaySleep, T>(
+    fn take_or<H: MayAllocate, T>(
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
@@ -1238,11 +1315,11 @@ impl<S: Sys> Frames<S> {
             return Err(NoMemory);
         }
         let gives = || self.gives.load(Relaxed);
-        let mut may_wait = !wrong!(NobodyWaitsForMemory);
         let before = Cell::new(0);
         // Not in the hold: a test may keep this CPU there until another one has done something, and that may want frames.
         let may_allocate = S::may_allocate();
-        may_wait &= may_allocate;
+        let may_wait = may_allocate && !wrong!(NobodyWaitsForMemory);
+        let is_looking = Cell::new(false);
         let wake = Cell::new(false);
         let saw_stocking = Cell::new(false);
         let tries = |at: &mut At<'_, H>| {
@@ -1253,15 +1330,19 @@ impl<S: Sys> Frames<S> {
                 if wrong!(NotesBeforeItsInLine) {
                     before.set(gives())
                 }
-                let found = (free.line.long == 0 || wrong!(PassesTheLine))
-                    .then(|| free.longest(lengths, owners))
-                    .flatten();
+                let found = free.there_now(lengths, owners);
                 if found.is_some() && free.maybe_start_filling(self.all()) {
                     wake.set(true);
                 }
                 if found.is_none() {
                     saw_stocking.set(free.stocking > Pages(0));
                 }
+                match (is_looking.get(), found.is_none() && may_wait) {
+                    (false, true) => free.looking += 1,
+                    (true, false) => free.has_looked(gives()),
+                    _ => (),
+                }
+                is_looking.set(found.is_none() && may_wait);
                 found
             })
         };
@@ -1270,24 +1351,21 @@ impl<S: Sys> Frames<S> {
         let mut waited_for_stock = false;
         let mut found = tries(at);
         while found.is_none() && may_wait {
-            // Nobody is refused as long as somebody has pages that nobody has used. Whoever has a space's list can't look for them, and
-            // does so later: a fork. If a stock batch is already on its way, wait for it in line once before reclaiming unused pages (#4821).
-            let can_look = at.no_later::<ChangeL>();
-            let wait_for_stock_first = can_look.is_some()
-                && saw_stocking.get()
-                && !waited_for_stock
-                && !wrong!(UnusedLookBeforeStockWait);
+            // Nobody is refused as long as somebody has pages that nobody has used. If a stock
+            // batch is already on its way, wait for it in line once before reclaiming unused pages (#4821).
+            let wait_for_stock_first =
+                saw_stocking.get() && !waited_for_stock && !wrong!(UnusedLookBeforeStockWait);
             let unused_look = if wait_for_stock_first {
                 waited_for_stock = true;
                 UnusedLook::NotYet
             } else {
-                match can_look.map(|mut at| S::memory().gives_back_unused(&mut at)) {
-                    Some(Looked::GaveBack) => {
+                match S::memory().gives_back_unused(&mut at.lend()) {
+                    Looked::GaveBack => {
                         found = tries(at);
                         continue;
                     }
-                    Some(Looked::AllAreUsed(seen)) => UnusedLook::Looked(seen),
-                    Some(Looked::IsKilled) | None => UnusedLook::Cannot,
+                    Looked::AllAreUsed(seen) => UnusedLook::Looked(seen),
+                    Looked::IsKilled => UnusedLook::Cannot,
                 }
             };
             // From here on it's one hold in which it looks again, notes who gives, and stands in line.
@@ -1296,6 +1374,7 @@ impl<S: Sys> Frames<S> {
                 if wrong!(NotesBeforeItsInLine) {
                     gives &= before.get()
                 }
+                free.has_looked(gives);
                 free.line.join(gives)
             };
             let answer = S::with_me(|me, note| {
@@ -1332,16 +1411,25 @@ impl<S: Sys> Frames<S> {
                     }
                 }
                 Some(Answer::LooksAgain) => (),
-                Some(Answer::Refused) | None => break,
+                Some(Answer::Refused) => break,
+                // There is no thread, so nobody could wait.
+                None => {
+                    self.free.with(at, |free, _| free.has_looked(gives()));
+                    break;
+                }
             }
         }
-        let Some((run, state)) = found else {
+        let Some(found) = found else {
             let other = other.or_else(|| looks(at));
             return other.map(Got::Instead).ok_or(NoMemory);
         };
         if wake.get() && !wrong!(StockWakesNobody) {
             S::wake_helpers(&mut at.lend());
         }
+        Ok(Got::Run(self.begins(found)))
+    }
+    /// It's zeros from now on.
+    fn begins(&self, (run, state): Found<S>) -> Run<S> {
         let place = S::A::window(run.first);
         match state {
             StateOf::Virgin => {
@@ -1367,7 +1455,7 @@ impl<S: Sys> Frames<S> {
                 }
             }
         }
-        Ok(Got::Run(run))
+        run
     }
     /// The run is out from now on, along with where it came from (`Used`, `Stocked`, or `Virgin`).
     ///
@@ -2163,7 +2251,7 @@ impl<S: Sys> Buffer<S> {
     /// whoever comes next.
     ///
     /// Bare until #4616: how long a run is, as a power of two.
-    pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
         may_run_out::<S>()?;
         let run = (S::memory().frames).take_longest(at, Lengths([least, n]), Owners::One)?;

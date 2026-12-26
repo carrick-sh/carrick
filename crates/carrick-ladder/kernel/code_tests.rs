@@ -338,6 +338,12 @@ fn a_big_space_is_written_again(cx: &mut Cx) {
             Active::with(cx, &parent, |cx, space| {
                 let end = first.get() + (PAGES * PAGE) as u64;
                 let mut regs = regs(code, first, end);
+                // What it writes. A page of zeros would look as if nobody had used it, and a fork gives such a page back.
+                #[cfg(target_arch = "x86_64")]
+                let byte = &mut regs.rax;
+                #[cfg(target_arch = "aarch64")]
+                let byte = &mut regs.general[0];
+                *byte = 1;
                 let (from, mut faults) = (Cpu::now(), 0);
                 loop {
                     match Cpu::enter_user(&mut regs) {

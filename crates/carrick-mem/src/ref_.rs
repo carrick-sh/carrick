@@ -7,10 +7,10 @@ use crate::{
     NoMemory, Sys,
     frames::on_its_way,
     heap::Size,
-    live::{Links, List, Live},
+    live::{Links, List, Live, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MaySleep, MayWaitForever};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, MayWaitForever};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -286,7 +286,7 @@ impl<T: Pooled> Pool<T> {
     }
     /// This one can also say which ones are live: see [`after`](Pool::after). That costs each of them two
     /// pointers, and a lock as it comes and as it goes.
-    pub fn listed<S: Sys, H: MaySleep>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
+    pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
         const {
             check(
                 offset_of!(Listed<T>, inner) == size_of::<Links>(),
@@ -323,6 +323,13 @@ impl<T: Pooled> Pool<T> {
     /// Others may come and go meanwhile. One whose last [`Ref`] has gone isn't live, though it may not have
     /// ended yet.
     pub fn after(&self, at: &mut At<'_, Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>> {
+        self.next(at, Way::ToTheNewest, last)
+    }
+    /// The next live one before `last`, or the newest. So nobody meets one that was made after he began.
+    pub(crate) fn before(&self, at: &mut At<'_, Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>> {
+        self.next(at, Way::ToTheOldest, last)
+    }
+    fn next(&self, at: &mut At<'_, Drain>, way: Way, last: Option<&Ref<T>>) -> Option<Ref<T>> {
         let list = must(self.common.list.get(), "this pool doesn't know who is live");
         let last = last.map(|last| {
             let ours = ptr::eq(last.inner().pool, &raw const self.common);
@@ -339,7 +346,7 @@ impl<T: Pooled> Pool<T> {
             let more = |n| (n != 0 || wrong!(WalkFindsTheDead)).then_some(n + 1);
             count.fetch_update(Relaxed, Relaxed, more).is_ok()
         };
-        let next = list.after(at, last, &live)?;
+        let next = list.next(at, way, last, &live)?;
         // SAFETY: as above, and `live` has just counted this `Ref`.
         Some(Ref(unsafe { next.add(1) }.cast()))
     }

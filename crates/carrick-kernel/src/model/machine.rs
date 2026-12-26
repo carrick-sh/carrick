@@ -1,7 +1,7 @@
 //! A machine for the model: as many CPUs as loom has threads, one RAM for all of them, and a scheduler that only notes
 //! who may run. The locks and all else that two CPUs share are `carrick-sync`'s, from `platform.rs`.
 //!
-//! The memory is `carrick-mem`'s own. No program has a page.
+//! The memory is `carrick-mem`'s own. No program has a page, but in the one scenario that says so: [`have_pages`].
 use super::{
     family::Program,
     platform::{Loom, Seat, cpu, join, top},
@@ -71,6 +71,8 @@ static HEADS: [CpuHead; CPUS] = [
 static USED: AtomicUsize = AtomicUsize::new(0);
 /// This order asks the host for something.
 static HOST_USED: AtomicBool = AtomicBool::new(false);
+/// In this order programs have memory of their own.
+static HAVE_PAGES: AtomicBool = AtomicBool::new(false);
 
 // Loom runs all its threads on one, so these belong to the whole machine.
 std::thread_local! {
@@ -131,6 +133,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     STACK_OF.take();
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
+    HAVE_PAGES.store(false, Relaxed);
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
     if HOST_USED.swap(false, Relaxed) {
@@ -283,6 +286,10 @@ fn run<const ONE: bool>(thread: NonNull<()>) {
 pub fn use_host() {
     HOST_USED.store(true, Relaxed)
 }
+/// Programs have pages in this order. No CPU runs them, so nobody but the kernel ever reads one.
+pub fn have_pages() {
+    HAVE_PAGES.store(true, Relaxed)
+}
 /// All requests that any CPU has put in its outbox since the last look.
 pub fn take_requests() -> Vec<(usize, SlotId, Request)> {
     let table = SLOTS.all();
@@ -394,15 +401,43 @@ impl UserRegs for Regs {
         0
     }
 }
+/// The frame's number is behind [`Pte::BITS`], and what kind of entry it is in the lowest of those. No program here runs any code.
 pub struct Pte;
+impl Pte {
+    const TABLE: u64 = 1;
+    const READ: u64 = 2;
+    const WRITE: u64 = 3;
+    const BITS: u32 = 2;
+}
 impl PteFormat for Pte {
     fn encode(entry: Entry) -> u64 {
-        assert_eq!(entry, Entry::Absent, "no program here has a page");
-        0
+        let (frame, kind) = match entry {
+            Entry::Absent => return 0,
+            Entry::Table(frame) => (frame, Pte::TABLE),
+            Entry::Page(frame, rights) if rights.write => (frame, Pte::WRITE),
+            Entry::Page(frame, _) => (frame, Pte::READ),
+        };
+        assert!(HAVE_PAGES.load(Relaxed), "no program here has a page");
+        frame.0 << Pte::BITS | kind
     }
     fn decode(raw: u64) -> Entry {
-        assert_eq!(raw, 0, "no program here has a page");
-        Entry::Absent
+        let frame = Frame(raw >> Pte::BITS);
+        let page = |write| {
+            Entry::Page(
+                frame,
+                Rights {
+                    write,
+                    execute: false,
+                },
+            )
+        };
+        match raw & Pte::WRITE {
+            _ if raw == 0 => Entry::Absent,
+            Pte::TABLE => Entry::Table(frame),
+            Pte::READ => page(false),
+            Pte::WRITE => page(true),
+            _ => panic!("nobody wrote {raw:#x} as a page-table entry"),
+        }
     }
 }
 pub struct Nobody;

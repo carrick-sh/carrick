@@ -482,7 +482,9 @@ pub fn a_child_opens_what_it_never_touched(cx: &mut Cx) {
 fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     let parent = Active::own(cx);
     map(cx, &parent, Some(place(0)), 9, WRITE).expect("room");
-    touch(cx, &parent, range(place(0), 9));
+    for page in 0..9 {
+        write(cx, &parent, place(page), 1).expect("it may be written");
+    }
     for page in [2, 5] {
         unmap(cx, &parent, range(place(page), 1)).expect("room");
     }
