@@ -16,7 +16,8 @@ carrick_wire::mistakes! {
     ARecordFromTheWrongCpu => ["carrick-ladder a_record_for_another_program_is_refused"
         says "RecordError::ArchMismatch"];
     /// A machine is stuck if a program takes long, whatever it does meanwhile. On a busy host some take very long.
-    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on"];
+    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on",
+        "carrick-ladder whoever_gets_on_has_its_time" says "it gets on"];
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
@@ -27,6 +28,14 @@ carrick_wire::mistakes! {
     /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
     ALeftoverCaseCounts => ["carrick-ladder named::tests::only_a_run_with_a_mistake_has_one_case"
         says "an ordinary run leaves cases out"];
+    /// A list doesn't name the place where memory has to run out. So chance finds one, and the words are another one's now and then.
+    ChanceMayFindThePlace => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
+        says "chance finds the place"];
+    /// The list names a call that only x86-64 has. Here all is well, and on a Mac nobody notices the mistake.
+    EveryCallIsThere => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
+        says "a call that this CPU hasn't got"];
+    /// The list names the place, and the test goes wherever chance wants all the same.
+    ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -283,7 +292,7 @@ carrick_wire::mistakes! {
     /// A case says which slice it's for, and that slice has no list.
     ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// A case runs already, and only slice 3's do so in a test. So nobody hears if carrick loses one of another slice.
-    OnlyATriedSliceIsRun => ["carrick-ladder every_case_is_on_a_list" says "of a slice that isn't done"];
+    OnlyATriedSliceIsRun => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
     /// It loses the last row of each table of `docs/linux.md`.

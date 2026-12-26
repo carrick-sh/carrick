@@ -1,5 +1,6 @@
 //! Long changes and forks give way in the middle. What becomes of a file's pages and of shared memory meanwhile.
 use super::*;
+use crate::move_tests::{Around, BESIDE_A_MOVE, MAPPED, beside_a_move};
 
 /// The changes below go over so many pages, in three pieces.
 const LONG: usize = 1100;
@@ -50,6 +51,25 @@ fn a_file_goes_in_pieces() {
             let found = borders.map(|page| finds(cx, page));
             assert_eq!(found, borders.map(new), "after all of it");
             cx.meet()
+        })
+    })
+}
+/// The same as `new_pages_stay_out_of_a_move`, for pages of a file. They come from before the touched page too, so a touch behind what moves
+/// must stop there as well.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_files_pages_stay_out_of_a_move() {
+    static MET: Meeting = Meeting::new("a touch brings pages of a file beside a move");
+    alone("objects::pauses::a_files_pages_stay_out_of_a_move", || {
+        on(2, 64 << 20, BESIDE_A_MOVE, |cx| {
+            let files = Files::new(&[('a', text('a', MAPPED * PAGE))]);
+            Fake::brings(Pages(16));
+            let around = Around {
+                maps: &|cx, space, all| files.map(cx, space, ('a', 0), all, WRITE),
+                begins: &|page| text_at('a', page),
+                reads: true,
+            };
+            beside_a_move(cx, &MET, &around)
         })
     })
 }
