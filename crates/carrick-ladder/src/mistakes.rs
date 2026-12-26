@@ -159,6 +159,30 @@ carrick_wire::mistakes! {
     /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
     ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
         says "renamed"];
+    /// A pull request changes a test, and the mistakes that this test has to notice are left out.
+    ATestsFileDoesntCount => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of crates/carrick-ladder/tests/uses.rs"];
+    /// A helper that nobody knows changes, and with it what many tests notice. All their mistakes are left out.
+    WhatNobodyKnowsIsNothing => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A helper of tests has a mistake planted in it, and only a `mod` line in another file says that it's for tests. So it counts as
+    /// a part of the product, and what those tests notice is left out.
+    AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
+    /// mistake out.
+    ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "nobody hears that a pull request left it out"];
+    /// A crate borrows the tests of another one, and we have their file as `a/../b`. Git says `b`, and a change of it reaches nobody.
+    ABorrowedFileHasAnotherName => ["carrick-ladder reach::tests::every_file_is_known_or_reaches_whoever_could_use_it"
+        says "git has no such files"];
+    /// A crate that only tests use changes, and only its own tests count.
+    OnlyItsOwnTestsCount => ["carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
+    NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
+    NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
+        says "left: []"];
     /// Somebody mistypes the name of a program that they want a record of. Nobody is asked, and the answer is that all is well.
     AnUnknownNameIsFine => ["carrick-ladder ask::tests::a_name_that_nobody_has_is_an_error"
         says "assertion `left == right` failed"];
@@ -345,6 +369,13 @@ carrick_wire::mistakes! {
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
+    /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
+    NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
+        says "it heard that the machine has stopped only after"];
+    /// The lint for large frames lets every one pass. The tree looks clean, until some thread is deep in the kernel.
+    AnyFrameWillDo => ["carrick-ladder a_large_frame_is_named" says "a large frame passes on x86-64"];
+    /// The compiler no longer writes how large the frames are. So the lint has none to look at, and that looks clean too.
+    ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];

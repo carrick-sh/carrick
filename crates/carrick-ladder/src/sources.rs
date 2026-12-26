@@ -6,7 +6,7 @@ use carrick_wire::{Planted, wrong};
 use std::{
     collections::BTreeSet,
     fs, io, mem,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// A build of our tests.
@@ -154,6 +154,12 @@ impl Test {
     pub fn ignored_on(&self, on: Build) -> Option<&Ignore> {
         let mut its = self.ignored.iter().filter(|it| holds(&it.when, on));
         its.next().filter(|_| self.is_there(on))
+    }
+    /// Only a build with planted mistakes runs it.
+    pub fn needs_mistakes(&self) -> bool {
+        ALL.into_iter()
+            .flat_map(|on| [on, on.released()])
+            .any(|on| self.runs(on.with_mistakes()) && !self.runs(on))
     }
     /// Without its package.
     pub fn path(&self) -> &str {
@@ -359,6 +365,10 @@ fn read(
         } else if is_test && let Some((_, name)) = item.split_once("fn ") {
             let name = name.split(['(', '<']).next().unwrap_or(name);
             let file = file.strip_prefix(root).unwrap_or(file);
+            let file = match wrong!(ABorrowedFileHasAnotherName) {
+                true => file.to_owned(),
+                false => without_dots(file),
+            };
             all.push(Test {
                 name: format!("{package} {}{name}", now.path),
                 at: format!("{}:{number}", file.display()),
@@ -369,6 +379,19 @@ fn read(
         }
     }
     Ok(())
+}
+/// `a/../b` is `b`, as git writes it.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir if plain.file_name().is_some() => _ = plain.pop(),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir => plain.push(part),
+            Component::Normal(name) => plain.push(name),
+        }
+    }
+    plain
 }
 /// Where its last bracket is, if that is there yet.
 fn end_of_attribute(code: &str) -> Option<usize> {
@@ -422,14 +445,9 @@ pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String
                 && (wrong!(AnyStepWillDo) || its_build && ALL.into_iter().any(runs))
         })
     };
-    let needs_mistakes = |test: &&Test| {
-        ALL.into_iter()
-            .flat_map(|on| [on, on.released()])
-            .any(|on| test.runs(on.with_mistakes()) && !test.runs(on))
-    };
     tests
         .iter()
-        .filter(needs_mistakes)
+        .filter(|test| test.needs_mistakes())
         .filter(|test| !named.contains(&test.name[..]) && !has_a_step(test))
         .map(|Test { name, at, .. }| {
             format!("{at}: only a planted build runs `{name}`, and no mistake names it, so no pull request runs it")

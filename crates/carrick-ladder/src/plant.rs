@@ -1059,6 +1059,31 @@ pub fn check_scheduled(
     report
 }
 
+/// Runs these tests with nothing planted, one after the other, and returns what is wrong. Their mistakes are left out, and nobody
+/// else runs them.
+pub fn check_healthy(
+    tests: &[&'static str],
+    run: &(dyn Fn(&str, Option<&str>) -> Ran + Sync),
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for test in tests {
+        let ran = run(test, None);
+        println!("healthy   {test}  ({:.2}s)", ran.took.as_secs_f64());
+        if ran.how != How::Passed {
+            let said: String = ran
+                .said
+                .lines()
+                .map(|line| format!("    {line}\n"))
+                .collect();
+            wrong.push(format!(
+                "with nothing planted, `{test}` {}\n{said}",
+                ran.how
+            ))
+        }
+    }
+    wrong
+}
+
 /// The crates that have a list which isn't among `all`, so that nobody would try their mistakes.
 pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String> {
     let known: BTreeSet<_> = all.iter().filter_map(|m| m.name.split_once("::")).collect();
@@ -1186,9 +1211,26 @@ pub fn share(all: Vec<Planted>, part: Part, slow: &[Slow]) -> Vec<Planted> {
         .collect()
 }
 
-/// What is wrong with the job in `checks.yml` that plants all mistakes: it has to start every part, however many there are.
-pub fn parts_missing(steps: &str) -> Vec<String> {
-    const RUNS: &str = "- run: scripts/mistakes.sh ${{ matrix.part }}";
+/// How a job tries every mistake, in as many parts as it likes.
+const ALL_OF_THEM: &str = "- run: scripts/mistakes.sh ${{ matrix.part }}";
+/// How a pull request tries those that it can reach, and a batch all of them. `HEAD^1` is what `main` has: GitHub checks a merge out.
+const IN_REACH: &str = "- run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}";
+/// What is wrong with the job that plants the mistakes in `checks`, which is `checks.yml`. If a pull request leaves some out there,
+/// `night`, which is `night.yml`, has to try them all.
+pub fn parts_missing(checks: &str, night: &str) -> Vec<String> {
+    let leaves_some_out = checks.lines().any(|line| line.trim() == IN_REACH);
+    if !leaves_some_out {
+        return parts_of_a_job(checks, ALL_OF_THEM, &[]);
+    }
+    let mut errors = parts_of_a_job(checks, IN_REACH, &["fetch-depth: 2"]);
+    if !wrong!(NobodyTriesThemAll) {
+        let night = parts_of_a_job(night, ALL_OF_THEM, &[]).into_iter();
+        errors.extend(night.map(|error| format!("night.yml: {error}")))
+    }
+    errors
+}
+/// It has to start every part, however many there are.
+fn parts_of_a_job(steps: &str, runs: &str, needs: &[&str]) -> Vec<String> {
     let Some((_, job)) = steps.split_once("\n  mistakes:\n") else {
         return vec!["there is no job `mistakes`".to_owned()];
     };
@@ -1197,10 +1239,14 @@ pub fn parts_missing(steps: &str) -> Vec<String> {
         .take_while(|line| line.is_empty() || line.starts_with("   "))
         .map(str::trim)
         .collect();
-    let mut errors = Vec::new();
-    if !its.contains(&RUNS) {
-        errors.push(format!("`mistakes` lacks `{RUNS}`"))
-    }
+    let lacks = needs
+        .iter()
+        .copied()
+        .chain([runs])
+        .filter(|line| !its.contains(line));
+    let mut errors: Vec<_> = lacks
+        .map(|line| format!("`mistakes` lacks `{line}`"))
+        .collect();
     let Some(of) = parts_of(&its) else {
         errors.push("`mistakes` doesn't have all parts".to_owned());
         return errors;

@@ -19,7 +19,10 @@ pub const PROGRAM: Program = Program::ours(
             })
         },
         Facts {
-            due: Due::AlreadyIn(Slice(3)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, or what a call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "remaps-shared",
                 args: &["shared"],

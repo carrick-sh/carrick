@@ -175,7 +175,7 @@ fn on_the_page(slice: u8) -> BTreeSet<&'static str> {
     let list = list.split("\n## ").next().expect("a first part");
     list.split('`').skip(1).step_by(2).collect()
 }
-/// Slice 2 has the old carrick's programs that `docs/design/linux-tests.md` gives it, and no other.
+/// The old carrick's programs that have to pass are those that `docs/design/linux-tests.md` gives slices 2 and 3, and no others.
 #[test]
 fn the_list_is_the_query() {
     use carrick_ladder::programs::{ProgramKind, TargetArch, slice_2};
@@ -183,7 +183,8 @@ fn the_list_is_the_query() {
         |case: &&carrick_ladder::programs::Case| matches!(case.spec().kind, ProgramKind::Std(_));
     let cases = slice_2(TargetArch::Aarch64).filter(old);
     let ours: BTreeSet<&str> = cases.map(|case| case.program).collect();
-    assert_eq!(ours, on_the_page(2), "ours, and the page's");
+    let page: BTreeSet<&str> = [2, 3].into_iter().flat_map(on_the_page).collect();
+    assert_eq!(ours, page, "ours, and the page's");
 }
 
 /// GitHub's job `records` and `scripts/ask-linux.sh` ask for these tests by name, and are green if they aren't there or are ignored.
