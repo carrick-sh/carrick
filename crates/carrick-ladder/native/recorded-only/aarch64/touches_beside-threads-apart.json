@@ -1,0 +1,35 @@
+{
+  "program": "touches_beside",
+  "arch": "aarch64",
+  "program_sha256": "8539edac01c9cb82905d9f1e22ddcd426a0ed68f7575ecf65a0d0dcb6de97ea7",
+  "args": [
+    "2 16 4 threads apart"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 81,
+  "stdout_sha256": "f4a707720fe1d92f13d0011c9d3c16a5bcf0b29d7b7704c4688292a23a02171e",
+  "stdout": "new pages in each round: 4096\nrounds: 2\nso many have done their share of each: 4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "27e14782bf29adf5fa1e915d128b8ae9e716b93fbf0f6aa02190db12e7f13ef6",
+    "noticed": [
+      64,
+      98,
+      215,
+      220,
+      222,
+      233
+    ],
+    "unnoticed": []
+  }
+}
