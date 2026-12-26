@@ -1,0 +1,41 @@
+{
+  "program": "first_mutex",
+  "arch": "x86_64",
+  "program_sha256": "42a21041f4a8090e51cdd23d07543521377701f534570e6face06aa0d8743736",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 53,
+  "stdout_sha256": "6503ecdc1f2844580368f19ce2290b55d54f67e4bae77301746fc8a29e83609f",
+  "stdout": "nobody_adds_before_the_mutex_is_free=true\nsum=400000\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1e5cebfa374da9de2bf2cfe94df3044fc61683df8ab5767e0c7fee77a6e0067d",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      24,
+      56,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      202,
+      218
+    ]
+  }
+}
