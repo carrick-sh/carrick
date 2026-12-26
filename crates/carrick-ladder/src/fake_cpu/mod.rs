@@ -95,6 +95,7 @@ pub struct Machine {
     /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
     holds: AtomicBool,
 }
+type FrameHook = Box<dyn FnOnce() + Send>;
 struct One {
     head: CpuHead,
     user: Mutex<memory::User>,
@@ -112,6 +113,10 @@ struct One {
     alarm: Mutex<Option<Ticks>>,
     /// There is a new alarm.
     clock: Condvar,
+    /// Frame number armed by [`FakeCpu::on_window_once`], or `u64::MAX` when unarmed.
+    watch_frame: AtomicU64,
+    /// One-shot hook run when this CPU calls `window` on `watch_frame`.
+    on_frame: Mutex<Option<(Frame, FrameHook)>>,
 }
 impl One {
     fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
@@ -197,6 +202,8 @@ impl Machine {
                     naps: AtomicUsize::new(0),
                     alarm: Mutex::new(None),
                     clock: Condvar::new(),
+                    watch_frame: AtomicU64::new(u64::MAX),
+                    on_frame: Mutex::new(None),
                 })
                 .collect(),
             finished: AtomicUsize::new(0),
@@ -726,6 +733,14 @@ impl FakeCpu {
     pub const HZ: u64 = 24_000_000;
     /// What the wall clock said when the counter was 0. It's always the same, so no test hangs on the host's clock.
     pub const WALL: WallTime = WallTime(1_600_000_000_123_456_789);
+    /// Arms a one-shot hook that runs when `cpu` next calls [`Arch::window`] on `frame`.
+    /// When `frame` is the first frame of a virgin stock batch, `UntouchedBatch::touch` makes the
+    /// first call outside every spinlock, letting a test deterministically force a meeting mid-touch.
+    pub fn on_window_once(cpu: CpuId, frame: Frame, hook: impl FnOnce() + Send + 'static) {
+        let one = machine().cpu(cpu);
+        *one.on_frame.lock().expect("a panic ends the process") = Some((frame, Box::new(hook)));
+        one.watch_frame.store(frame.0, Release);
+    }
     /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
     /// an interrupt of the host may come there.
     pub fn dawdle() {
@@ -928,6 +943,21 @@ unsafe impl Arch for FakeCpu {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         looks();
+        let one = machine().cpu(here());
+        if one.watch_frame.load(Acquire) == frame.0 {
+            let hook = {
+                let mut slot = one.on_frame.lock().expect("a panic ends the process");
+                if slot.as_ref().is_some_and(|(want, _)| *want == frame) {
+                    one.watch_frame.store(u64::MAX, Release);
+                    slot.take().map(|(_, hook)| hook)
+                } else {
+                    None
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if !machine().is_an_images(frame) {
             let kept = &machine().kept[machine().number(frame)];
             assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");

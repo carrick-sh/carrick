@@ -736,6 +736,8 @@ fn a_ready_program_does_not_wait_for_stock() {
     static WORKER_STEPS: AtomicU64 = AtomicU64::new(0);
     static KEEPER_RUNNING: AtomicBool = AtomicBool::new(false);
     static RELEASE_KEEPER: AtomicBool = AtomicBool::new(false);
+    static IN_TOUCH: AtomicBool = AtomicBool::new(false);
+    static RESUME_TOUCH: AtomicBool = AtomicBool::new(false);
     fn wait_for(mut done: impl FnMut() -> bool, why: &str) {
         let too_late = FakeCpu::now().0 + 10 * FakeCpu::HZ;
         while !done() {
@@ -759,16 +761,17 @@ fn a_ready_program_does_not_wait_for_stock() {
                 "initial stock did not fill: {initial:?}"
             );
             let mut held: Vec<Counted<Machine>> = Vec::new();
-            let mut met = 0u32;
-            for _ in 0..4 {
+            for _ in 0..2 {
                 WORKER_RAN.store(false, Relaxed);
                 KEEPER_RUNNING.store(false, Relaxed);
                 RELEASE_KEEPER.store(false, Relaxed);
+                IN_TOUCH.store(false, Relaxed);
+                RESUME_TOUCH.store(false, Relaxed);
                 let worker = row.launch(WORKER);
                 wait_for(|| FakeCpu::sleeps(other), "worker did not sleep");
                 let keeper = row.launch(KEEPER);
                 wait_for(|| KEEPER_RUNNING.load(Acquire), "keeper did not start");
-                // Drain past half target while CPU 1 is held by `keeper`, queueing dozens of batches.
+                // Drain past half target while CPU 1 is held by `keeper`, queueing hundreds of batches.
                 let before_drain = frames.stock_stats(&mut row.at.lend());
                 let chunk = before_drain
                     .ready
@@ -780,14 +783,36 @@ fn a_ready_program_does_not_wait_for_stock() {
                 }
                 let before_release = frames.stock_stats(&mut row.at.lend());
                 assert!(before_release.filling, "drain did not start refill");
+                // Claim one probe batch to learn the exact virgin frame CPU 1 will claim next,
+                // then arm a one-shot hook to pause CPU 1 inside `UntouchedBatch::touch` (outside
+                // all locks) so queuing `worker` deterministically meets an active stock fill.
+                let probe = frames
+                    .claim_stock(&mut row.at.lend())
+                    .expect("probe stock batch");
+                assert_eq!(probe.pages(), FakeCpu::STOCK_STEP);
+                let next_batch =
+                    carrick_arch::Frame(probe.first().0 - FakeCpu::STOCK_STEP.0 as u64);
+                let touched = probe.touch();
+                frames.commit_stock(&mut row.at.lend(), touched);
+                FakeCpu::on_window_once(other, next_batch, || {
+                    IN_TOUCH.store(true, Release);
+                    while !RESUME_TOUCH.load(Acquire) {
+                        thread::yield_now();
+                    }
+                });
                 RELEASE_KEEPER.store(true, Release);
                 wait_for(
-                    || frames.stock_stats(&mut row.at.lend()).steps.0 > before_release.steps.0,
-                    "idle CPU never resumed stock filling after keeper left",
+                    || IN_TOUCH.load(Acquire),
+                    "idle CPU never paused inside stock touch after keeper left",
                 );
-                // Queue `worker` while CPU 1 is actively filling stock, then capture `steps` immediately.
+                // Queue `worker` while CPU 1 is mid-touch with hundreds of batches still to fill.
                 go().with(row.at, |g, _| g.0 = true);
                 let at_queue = frames.stock_stats(&mut row.at.lend());
+                assert!(
+                    at_queue.filling,
+                    "stock must still be filling while CPU 1 is paused mid-touch"
+                );
+                RESUME_TOUCH.store(true, Release);
                 // Keep CPU 0 busy spinning so only CPU 1 can run `worker`.
                 wait_for(
                     || WORKER_RAN.load(Acquire),
@@ -799,23 +824,13 @@ fn a_ready_program_does_not_wait_for_stock() {
                     "a ready thread waited for stock: {when_ran} steps when it ran vs {} when queued",
                     at_queue.steps.0
                 );
-                if at_queue.filling {
-                    met += 1;
-                }
                 row.end_of(&worker);
                 row.end_of(&keeper);
                 wait_for(
                     || !frames.stock_stats(&mut row.at.lend()).filling && FakeCpu::sleeps(other),
                     "idle CPU never finished refill after worker",
                 );
-                if met >= 2 {
-                    break;
-                }
             }
-            assert!(
-                met > 0,
-                "never queued a ready thread while stock was still filling"
-            );
             drop(held);
         },
         program: |cx, who| {
