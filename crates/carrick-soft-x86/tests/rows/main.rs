@@ -21,6 +21,9 @@
 
 mod machine;
 
+#[cfg(carrick_planted)]
+use carrick_soft_x86::mistakes;
+use carrick_wire::wrong;
 use machine::{D0, Machine, Moments, OTHER, PML4, Ram, Run};
 use std::{
     hint,
@@ -109,12 +112,6 @@ impl Row {
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let host = thread::available_parallelism().unwrap().get();
         let busy = if loaded { 2 * host } else { 0 };
-        // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
-        let part = match (loaded, self.cpus.len()) {
-            (false, _) => 1,
-            (true, 1 | 2) => 8,
-            (true, _) => 40,
-        };
         // If the host has fewer CPUs than the row they run in turns, and each time that one waits for another costs a time slice.
         // No race shows then, and they needn't meet. Every answer must be right all the same.
         let (needs, turns) = (self.needs(), self.takes_turns(host));
@@ -139,7 +136,7 @@ impl Row {
         }
         let (rounds, want) = match turns {
             true => (TURNS, 0),
-            false => (self.rounds / part, (self.met / part).max(1)),
+            false => self.asks_of_a_machine(loaded),
         };
         let quit = AtomicBool::new(false);
         let end = thread::scope(|s| {
@@ -157,6 +154,23 @@ impl Row {
         if let Err(why) = end {
             panic!("{why}");
         }
+    }
+
+    /// How many rounds one machine runs, and how often the CPUs must meet in all of them.
+    fn asks_of_a_machine(&self, loaded: bool) -> (u32, u32) {
+        // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
+        let part = match (loaded, self.cpus.len()) {
+            (false, _) => 1,
+            (true, 1 | 2) => 8,
+            (true, _) => MACHINES,
+        };
+        // Nobody can tell a machine that its moment has come often enough, so it always runs all of its rounds. Many short ones can stop
+        // then. One long one goes on, and on a host that has something else to do it runs out of its time with nothing wrong (#5127).
+        let rounds = match self.moments(Moments::default()) {
+            Some(_) if !wrong!(ARowGoesOnForNothing) => self.rounds / MACHINES,
+            Some(_) | None => self.rounds / part,
+        };
+        (rounds, (self.met / part).max(1))
     }
 
     /// Runs the row once. Two things can't be told while it runs: how often the engine has seen the row's moment, and whether a
@@ -310,12 +324,14 @@ const N: u32 = 10_000;
 /// wrong answer.
 const CUT: u32 = 10;
 /// So often a CPU must find a page half way to code. If it doesn't wait there, it may run what another CPU still changes. That
-/// needs luck, but not much: 100 runs of 100 noticed it.
-const HALF_WAY: u32 = 100;
+/// needs luck, but not much: 100 runs of 100 noticed it. 10,000 rounds have at least so many of these moments.
+const HALF_WAY: u32 = 1_000;
 /// And of those where it hides between two instructions of the host.
 const MANY: u32 = 250_000;
 /// And of all of them, if the host has too few CPUs for a race.
 const TURNS: u32 = 100;
+/// Into so many machines a row divides its rounds if it ends as soon as its moment has come often enough.
+const MACHINES: u32 = 40;
 rows! {
     // Code that changes. Intel's manual, volume 3A, "Handling Self- and Cross-Modifying Code".
     /// The writer sets a flag. The other CPU reads it, serializes, and runs the page.
@@ -401,6 +417,22 @@ fn a_row_whose_moment_never_comes_says_so() {
     let end = still.go_on(TURNS, 1, 2, 0, Duration::from_millis(100));
     let why = end.expect_err("nobody asked whether it ever happened");
     assert!(why.contains("its moment never came"), "{why}");
+}
+
+/// Both rows whose moment the engine counts are over soon after it has come often enough, and not only after 10,000 rounds. With those
+/// `first_run` ran out of its time beside 32 busy processes, though it had seen all that it needed long before.
+#[test]
+fn a_row_that_has_seen_enough_is_over() {
+    for row in [row::first_run, row::second_run] {
+        for loaded in [false, true] {
+            let (rounds, _) = row().asks_of_a_machine(loaded);
+            assert_eq!(rounds, 250, "{} goes on for nothing", row().name);
+        }
+        let (_, want) = row().asks_of_a_machine(false);
+        assert_eq!(want, row().met, "it needs as many as ever");
+    }
+    // The others count their own rounds, and need each of them.
+    assert_eq!(row::smc_flag().asks_of_a_machine(false), (N, N))
 }
 
 /// A kick that is there already when somebody enters the CPU.
