@@ -439,6 +439,9 @@ unmap_1:
         dsb     ish
         isb
         stlr    x9, [x0]
+        // STLR does not hold back the next round's plain store of the branch (Arm ARM B2.3);
+        // without this barrier the next branch can be fetched before this number is seen, giving r = b + 2 (#5125).
+        dmb     ish
         add     x20, x20, #1
         again   1b
         .endm
@@ -452,6 +455,9 @@ rewrite_all:
         .macro  call, to, store:vararg
 1:      ldar    x9, [x0]
         \store
+        // LDAR does not order a following ISB or instruction fetch in Arm ARM B2.3 (IFB-ob);
+        // DSB ISHLD makes the ISB wait for the load so the fetch cannot see code older than x9 (#5125).
+        dsb     ishld
         isb
         blr     \to
         ldar    x11, [x0]
@@ -463,7 +469,13 @@ rewrite_all:
         cmp     x13, #62
         b.hi    2f
         cmp     x12, x13
-        cinc    x21, x21, hi
+        b.ls    2f
+        cmp     x21, #16
+        b.hs    3f
+        add     x14, x1, x21, lsl #2
+        orr     x12, x12, x13, lsl #8
+        str     w12, [x14]
+3:      add     x21, x21, #1
 2:      add     x19, x19, #1
         str     x19, [x0, #64]
         cmp     x9, x28
@@ -473,10 +485,10 @@ rewrite_all:
         .globl  call_latest
 call_latest:
         call    x8
-// Before the branch there are another look at the number and an ISB, in one block with it.
+// Before the branch there are another look at the number, a DSB ISHLD and an ISB, in one block with it.
         .globl  call_behind_isb
 call_behind_isb:
-        sub     x22, x8, #8
+        sub     x22, x8, #12
         call    x22
 // It also stores into the page that its own code is in. The engine does such a store in Rust.
         .balign 64
