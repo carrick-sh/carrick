@@ -74,4 +74,7 @@ carrick_wire::mistakes! {
     NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
     /// A child has ended, and that ends its parent's wait. A signal has come to the parent just then, and nobody ever looks at it.
     AWaitForgetsTheSignal => ["carrick-ladder a_signal_comes_just_after_a_wait" says "how the parent ended"];
+    /// `clone` has no memory for `CLONE_PARENT_SETTID`, ends its caller, and still answers the call.
+    ADyingCloneStillAnswers => ["carrick-ladder a_clone_may_end_its_caller"
+        says "nobody has said that this may come of it"];
 }

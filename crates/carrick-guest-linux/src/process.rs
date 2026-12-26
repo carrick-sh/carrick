@@ -255,19 +255,32 @@ where
     // nobody. The child waits for it, so one in the same memory finds it at its first look. So it is on Linux. clone(2) only promises
     // the number before the call is back.
     if let Some(place) = to_its_parent {
-        let put = place.put(cx, Tid::first_of(child).into());
-        // Also if this one has been killed there.
-        if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
-            its_member.may_begin(&mut cx.at)
-        }
-        if wrong!(ABadPlaceRefusesTheFork) {
-            put?
-        }
+        tell_parent(cx, place, child, &its_member)?;
     }
     if memory == Memory::Lent && !wrong!(TheLenderGoesOn) {
         cx.has_it_back()?
     }
     Ok(child)
+}
+/// Writes the child's number into its parent's memory (`CLONE_PARENT_SETTID`) and lets the child begin. A bad place is no
+/// error on Linux, so only [`crate::args::NotCopied::Dying`] ends the call.
+fn tell_parent<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    place: Place<ParentTid>,
+    child: Pid,
+    its_member: &Member<S>,
+) -> Result<(), Early> {
+    let put = place.put(cx, Tid::first_of(child).into());
+    // Also if this one has been killed there.
+    if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
+        its_member.may_begin(&mut cx.at)
+    }
+    match put {
+        Ok(()) => Ok(()),
+        Err(crate::args::NotCopied::Fault) if !wrong!(ABadPlaceRefusesTheFork) => Ok(()),
+        Err(crate::args::NotCopied::Dying) if wrong!(ADyingCloneStillAnswers) => Ok(()),
+        Err(why) => Err(why.into()),
+    }
 }
 arguments! {
     pub(crate) struct Wait4Args {

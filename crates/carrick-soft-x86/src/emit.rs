@@ -52,9 +52,10 @@ pub enum EmitError {
     InventoryTerminal {
         va: u64,
     },
-    /// The engine panicked while it helped with an instruction of the block at `va`, and this is what it said. The
-    /// instruction is done by half, so the CPU never runs again. It says this each time that somebody tries. Nobody waits for
-    /// it any more. **Then end the whole machine:** nothing stops its other CPUs, and they would go on beside that half.
+    /// The engine panicked while running or stepping this CPU at `va`, and this is what it said.
+    /// An instruction may be done by half, so the CPU never runs again. It says this each time that
+    /// somebody tries. Nobody waits for it any more. **Then end the whole machine:** nothing stops
+    /// its other CPUs, and they would go on beside that half.
     Broken {
         va: u64,
         why: String,
