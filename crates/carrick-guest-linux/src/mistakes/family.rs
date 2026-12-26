@@ -386,6 +386,9 @@ carrick_wire::mistakes! {
         says "own thread became another process after it left"];
     /// `tkill` and `tgkill` resolve a thread's number in one hold of the family's lock and send the signal in a second hold. If the
     /// thread leaves in between, the signal still reaches its process.
-    TkillLooksTwice => ["carrick-guest-linux family::tests::a_signal_to_a_thread_finds_it_in_one_hold"
-        says "a signal reached a thread after it had left"];
+    TkillLooksTwice => [
+        "carrick-guest-linux family::tests::a_signal_to_a_thread_finds_it_in_one_hold"
+            says "a signal reached a thread after it had left",
+        "carrick-guest-linux family::tests::tkill_finds_a_thread_in_one_hold"
+            says "one hold of the family's lock"];
 }

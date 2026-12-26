@@ -139,8 +139,10 @@ where
         | Call::Mincore => to_memory(cx, me, call, passed),
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
-        Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
-        Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
+        Call::Tkill => passed.to(|args| signal::tkill(&mut cx.at, &me.process.family.member, args)),
+        Call::Tgkill => {
+            passed.to(|args| signal::tgkill(&mut cx.at, &me.process.family.member, args))
+        }
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
         Call::RtSigreturn => Err(signal::rt_sigreturn(cx, me)),

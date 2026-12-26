@@ -2383,3 +2383,55 @@ fn known_find_and_setpgid_for_a_thread() {
         })
     })
 }
+
+/// `signal::tkill` and `signal::tgkill` themselves resolve and check a thread in a single hold of the family's lock, so reverting
+/// either call to a lookup followed by `send` is noticed even if `Member::reaches` stays intact.
+#[test]
+fn tkill_finds_a_thread_in_one_hold() {
+    use crate::{Arg, Arguments};
+    alone("family::tests::tkill_finds_a_thread_in_one_hold", || {
+        first_process(|at, first| {
+            let tid = has_a_thread(at, first);
+            let z = || Arg::new(0);
+            let tkill_args =
+                signal::TkillArgs::of([Arg::new(tid.get().into()), z(), z(), z(), z(), z()]);
+            let mut opens = 0usize;
+            let got = Fake::during_if(
+                Place::Opens,
+                || {
+                    opens += 1;
+                    false
+                },
+                || signal::tkill(at, first, tkill_args),
+            );
+            assert!(got.is_ok(), "tkill(tid, 0) finds the thread");
+            assert_eq!(opens, 1, "tkill must look up in one hold of the family's lock");
+
+            let tgkill_args = signal::TgkillArgs::of([
+                Arg::new(first.pid.get().into()),
+                Arg::new(tid.get().into()),
+                z(),
+                z(),
+                z(),
+                z(),
+            ]);
+            let mut opens = 0usize;
+            let got = Fake::during_if(
+                Place::Opens,
+                || {
+                    opens += 1;
+                    false
+                },
+                || signal::tgkill(at, first, tgkill_args),
+            );
+            assert!(got.is_ok(), "tgkill(pid, tid, 0) finds the thread");
+            assert_eq!(
+                opens, 1,
+                "tgkill must look up in one hold of the family's lock"
+            );
+
+            first.thread_goes(&mut at.lend(), tid);
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}

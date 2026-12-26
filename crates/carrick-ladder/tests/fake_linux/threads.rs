@@ -622,6 +622,8 @@ fn a_threads_number_names_its_process() {
     // Child's second thread (`tid = 3` of child process `pid = 2`).
     let second = all.here();
     all.comes_to(FIRST);
+    // On Linux each thread has its own robust list (per-thread storage comes in L10 / 4.6); set the same list here too.
+    all.does([SET_ROBUST_LIST, ROBUST, 24]);
     all.asks([SETPGID, 3, 0], Errno::EINVAL.into());
     all.does([SETPGID, 0, 0]);
     all.asks([GETPGID, 3, 0], pid_ans(2));
