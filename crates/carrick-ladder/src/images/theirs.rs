@@ -130,7 +130,7 @@ pub const ALL: &[Facts] = &[
     Facts {
         after: EACH_BY_ITSELF,
         may_ask_for_ever: Some(
-            "for `>` the shell moves its own output out of the way, and puts it back later. If that `dup2` is refused, it prints a mistake and tries again. `strace` has refused every `dup2` and `writev` from there on, and on real Linux the shell didn't end either",
+            "until `dup2` over an open descriptor needs no memory: after `>` the shell puts its own output back with that. If it's refused, the shell prints a mistake and tries again, for ever. Real Linux has nothing to refuse there. When `strace` refused it all the same, the shell didn't end there either",
         ),
         ..as_on_linux(Alpine, shell("alpine-one_by_one", ONE_BY_ONE))
     },

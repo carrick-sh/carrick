@@ -134,12 +134,12 @@ static ON_TWO: LazyLock<Vec<&str>> =
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them then.
 static NEVER_END: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|facts| facts.may_never_end.is_some()));
-/// If there is never any memory again for these, they may ask for it for ever, and on Linux too.
+/// If there is never any memory again for these, they may ask for it for ever.
 static ASK_FOR_EVER: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|facts| facts.may_ask_for_ever.is_some()));
 /// Far more often than any of these asks for memory, unless it does so for ever.
 const TOO_OFTEN: u64 = 1_000;
-/// What this program may do on Linux too, and then the test has to end it.
+/// What this program may do as its facts say, and then the test has to end it.
 #[derive(Clone, Copy)]
 struct Never {
     /// It waits for ever, once it has lost a child.
@@ -241,6 +241,8 @@ struct Stumbles {
     launches: u32,
     had: [u64; HAS.len()],
     hello: Program,
+    /// A program has asked for memory for ever, as its facts say, and had to be ended.
+    asked_for_ever: bool,
 }
 /// One run of a program, and what the kernel says about it.
 struct Ran {
@@ -265,6 +267,7 @@ impl Stumbles {
             launches: 0,
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
+            asked_for_ever: false,
         };
         new.greets(Stumble::NoMemory)
             .expect("the first program runs");
@@ -326,6 +329,9 @@ impl Stumbles {
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
     }
+    fn asks_for_ever(&self) -> bool {
+        self.test().noted(Noted::Refused) > TOO_OFTEN
+    }
     /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
@@ -357,10 +363,10 @@ impl Stumbles {
             let now_and_then = Duration::from_millis(if may_go_on { 1 } else { 1_000 });
             while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(now_and_then) {
                 let stuck = machine.looks(Instant::now(), Work(self.work()));
-                let asks = self.test().noted(Noted::Refused) > TOO_OFTEN;
+                let asks = self.asks_for_ever();
                 if stuck.is_some() || never.waits && self.lost_a_child() || never.asks && asks {
                     let lost = if asks {
-                        ". It was refused memory again and again. If it asks for ever then on Linux too, `may_ask_for_ever` has to say so"
+                        ". It was refused memory again and again. If it would ask for ever on Linux too, `may_ask_for_ever` has to say so"
                     } else if self.lost_a_child() {
                         ". A child of it is lost. If it waits for ever then on Linux too, `may_never_end` has to say so"
                     } else {
@@ -386,6 +392,7 @@ impl Stumbles {
             Err(Error::NotStarted(why)) => (Err(why), false),
             _ => {
                 let (output, was_killed) = self.waits_for(running, never)?;
+                self.asked_for_ever |= was_killed && never.asks && self.asks_for_ever();
                 (Ok(output), was_killed)
             }
         };
@@ -885,6 +892,16 @@ impl Trial<'_> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
+    /// A fact that nobody needs any more would hide the next program that goes on for ever.
+    fn needs_its_facts(&mut self) {
+        let may_ask = ASK_FOR_EVER.contains(&self.program.name);
+        let has_asked = self.test.as_ref().is_some_and(|test| test.asked_for_ever);
+        if self.what == Stumble::NoMemory && may_ask && !has_asked {
+            self.goes_wrong(
+                " never asked for memory for ever. Take `may_ask_for_ever` out of its facts".into(),
+            )
+        }
+    }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
@@ -965,7 +982,9 @@ fn stumbles(
         };
         assert!(its.all > 0, "{name} {nowhere}");
         // Either way it has said what is wrong.
-        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes_through(&its);
+        if let ControlFlow::Continue(()) = trial.goes_through(&its) {
+            trial.needs_its_facts()
+        }
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
             its.all,

@@ -115,8 +115,8 @@ pub struct Facts {
     pub after: Option<After>,
     /// Why it may wait for ever if it loses a child, or a call of a child has no memory. On Linux it would too.
     pub may_never_end: Option<&'static str>,
-    /// Why it may ask for the same thing for ever if there is never memory for that again. On Linux it would too. If the next try gets it,
-    /// the program goes on and ends, and that is asked for all the same.
+    /// Why it may ask for the same thing for ever if there is never memory for that again. If the next try gets it, the program goes on and
+    /// ends, and that is asked for all the same. `tests/stumble.rs` says so once a program doesn't do that any more.
     pub may_ask_for_ever: Option<&'static str>,
     /// Nobody listens to its calls yet.
     pub unheard: Option<NotYetHeard>,
