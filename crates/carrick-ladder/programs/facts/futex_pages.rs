@@ -8,7 +8,11 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("futex_pages"))
         },
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(6),
+                why: "it needs a file that nobody else has, and `/dev/shm` comes with slice 6",
+            },
             ..Facts::of(Case {
                 name: "futex_pages-files",
                 args: &["files"],
