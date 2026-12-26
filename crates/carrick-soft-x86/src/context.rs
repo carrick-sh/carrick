@@ -1857,11 +1857,16 @@ fn step_complex_inner(
                 2
             };
             let new_rsp = ctx.gpr[reg::RSP].wrapping_sub(width as u64);
+            let mask = if wrong!(PushfDropsVifVip) {
+                0x0024_7fd5
+            } else {
+                0x003c_7fd5
+            };
             write_int(
                 ctx,
                 Linear::stack(new_rsp),
-                // SDM Vol. 2B PUSHF: the saved image clears RF and VM.
-                (ctx.rflags & 0x0024_7fd5) | 0x2,
+                // SDM Vol. 2B PUSHF/PUSHFQ: the saved image clears RF and VM and keeps VIF and VIP.
+                (ctx.rflags & mask) | 0x2,
                 width,
                 insn_va,
             )?;
@@ -1872,11 +1877,14 @@ fn step_complex_inner(
             let is_64 = insn.mnemonic() == Mnemonic::Popfq;
             let (width, old_rsp) = (if is_64 { 8 } else { 2 }, ctx.gpr[reg::RSP]);
             let popped = read_int(ctx, Linear::stack(old_rsp), width, insn_va)?;
+            // SDM Vol. 2B Table 4-16: in 64-bit mode at CPL 1-3, NT is loaded from the stack for
+            // both 16-bit POPF and 64-bit POPFQ; RF is always cleared.
+            let nt = if wrong!(PopfForgetsNt) { 0 } else { 1 << 14 };
             let mut mask: u64 = match (is_64, ctx.cpl == 0) {
-                (true, true) => 0x0025_7fd5,
-                (true, false) => 0x0024_0dd5,
+                (true, true) => 0x0024_7fd5,
+                (true, false) => 0x0024_0dd5 | nt,
                 (false, true) => 0x7fd5,
-                (false, false) => 0x0dd5,
+                (false, false) => 0x0dd5 | nt,
             };
             // SDM Vol. 2B POPF: IF is writable iff CPL <= the *old* IOPL.
             if u64::from(ctx.cpl) <= ((ctx.rflags >> 12) & 3) {

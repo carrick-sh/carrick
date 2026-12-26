@@ -71,4 +71,10 @@ carrick_wire::mistakes! {
     /// that comes when all places are taken gets none, and is never linked.
     NoPlaceForTheNewBlock => ["carrick-soft-x86 a_block_is_linked_when_all_places_are_taken"
         says "nothing leads to block 4096"] only_on "x86_64";
+    /// `POPF` and `POPFQ` at CPL > 0 leave `NT` alone instead of loading it from the stack (#5052).
+    PopfForgetsNt => ["carrick-soft-x86 popf_and_popfq_at_cpl3_match_the_real_cpu"
+        says "flags after POPF/POPFQ at CPL 3 don't match the real CPU"] only_on "x86_64";
+    /// `PUSHFQ` strips `VIF` and `VIP` along with `RF` and `VM` (#5052).
+    PushfDropsVifVip => ["carrick-soft-x86 pushfq_keeps_vif_and_vip_and_clears_rf_and_vm"
+        says "dropped VIF or VIP"] only_on "x86_64";
 }

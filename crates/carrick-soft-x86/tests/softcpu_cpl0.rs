@@ -1375,6 +1375,135 @@ fn issue1272_pushf_16_and_64_clear_rf_and_vm_in_image() {
     }
 }
 
+/// Intel SDM Vol. 2B PUSHF/PUSHFQ: 64-bit image clears only RF (bit 16) and VM (bit 17),
+/// preserving VIF (bit 19) and VIP (bit 20) alongside ID, AC, NT, IOPL, and status flags.
+#[test]
+fn pushfq_keeps_vif_and_vip_and_clears_rf_and_vm() {
+    const ALL_NON_TF: u64 = 0x003f_7ed7; // ID|VIP|VIF|AC|VM|RF|NT|IOPL=3|OF|DF|IF|SF|ZF|AF|PF|1|CF
+    const EXPECTED_64: u64 = 0x003c_7ed7; // same with RF and VM cleared
+    for cpl in [0u8, 3] {
+        for (bytes, width, expected) in [
+            (&[0x9cu8][..], 8u64, EXPECTED_64),
+            (&[0x66u8, 0x9c][..], 2u64, EXPECTED_64 & 0xffff),
+        ] {
+            let (mut cpu, mut mem, _) = setup_cpl0_cpu(&[], Box::new(GuestCpuidView::default()));
+            let (code_va, rsp) = if cpl == 3 {
+                let code = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+                mem.write_gpa(code.raw(), bytes);
+                let _stack = mem.map_page(0x0080_0000, Perms::USER_RW);
+                enter_cpl3(cpu.context_mut(), USER_CODE_VA);
+                (USER_CODE_VA, 0x0080_0800)
+            } else {
+                let code = mem.map_page(CODE_VA + 0x2000, Perms::KERNEL_RX);
+                mem.write_gpa(code.raw(), bytes);
+                (CODE_VA + 0x2000, STACK_VA + 0x800)
+            };
+            cpu.context_mut().rip = code_va;
+            cpu.context_mut().gpr[reg::RSP] = rsp;
+            cpu.context_mut().rflags = ALL_NON_TF;
+            step_ok(&mut cpu, &mut mem, code_va + bytes.len() as u64);
+            assert_eq!(cpu.context().gpr[reg::RSP], rsp - width);
+            let stack = translate_va(
+                cpu.context_mut(),
+                &mut mem,
+                rsp - width,
+                SoftAccessKind::Read,
+            )
+            .unwrap();
+            let image = mem.read_gpa(
+                (stack as usize - mem.with_placement(|p| p.base_host_addr())) as u64,
+                width as usize,
+            );
+            let mut value = [0u8; 8];
+            value[..width as usize].copy_from_slice(&image);
+            assert_eq!(
+                u64::from_le_bytes(value),
+                expected,
+                "pushed flags image at CPL {cpl} (width {width}) dropped VIF or VIP"
+            );
+        }
+    }
+}
+
+/// Intel SDM Vol. 2A IRET / Vol. 2B SYSRET: verify the remaining flag masks at CPL 3 beside POPF/PUSHF.
+#[test]
+fn iret_at_cpl3_and_sysret_preserve_flag_masks() {
+    let (mut cpu, mut mem, data_frame) =
+        setup_cpl0_cpu(&[0x48, 0x0f, 0x07], Box::new(GuestCpuidView::default()));
+    let gdt_bytes: Vec<u8> = GDT.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_gpa(data_frame.raw(), &gdt_bytes);
+    cpu.context_mut().gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA);
+    let user_code = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    // iretq (48 cf), iretd (cf), iret (66 cf), nop (90)
+    mem.write_gpa(user_code.raw(), &[0x48, 0xcf, 0xcf, 0x66, 0xcf, 0x90]);
+    let user_stack_va = 0x0080_0000u64;
+    let user_stack = mem.map_page(user_stack_va, Perms::USER_RW);
+    let caps = MsrCapabilities::default();
+    cpu.context_mut()
+        .write_msr(MSR_IA32_STAR, STAR, caps)
+        .unwrap();
+
+    // SYSRETQ from CPL 0 to CPL 3: keeps NT, VIF, VIP, ID, AC, IOPL, IF and clears RF/VM.
+    cpu.context_mut().rip = CODE_VA;
+    cpu.context_mut().gpr[reg::RCX] = USER_CODE_VA + 5;
+    cpu.context_mut().gpr[reg::R11] = 0x003f_7ed7; // all flags except TF
+    step_ok(&mut cpu, &mut mem, USER_CODE_VA + 5);
+    assert_eq!(cpu.context().cpl, 3);
+    assert_eq!(cpu.context().rflags, 0x003c_7ed7);
+
+    // CPL 3 -> CPL 3 IRETQ / IRETD / IRET: updates NT (and RF/AC/ID for 32/64-bit, IF iff IOPL==3),
+    // never changes IOPL, VIF, or VIP.
+    let target_va = USER_CODE_VA + 5;
+    let target_rsp = user_stack_va + 0x400;
+    for (offset, slot) in [(0u64, 8usize), (2, 4), (3, 2)] {
+        for iopl in [0u64, 3] {
+            let start_flags = 0x0018_0202 | (iopl << 12); // VIF|VIP|IF, NT=0, AC=0, ID=0
+            let frame_flags = 0x0025_7cd7u64; // ID|AC|RF|NT|IOPL=3|OF|DF|SF|ZF|AF|PF|1|CF (IF=0, VIF=0, VIP=0)
+            let frame = [target_va, 0x23, frame_flags, target_rsp, 0x1b];
+            let mut bytes = Vec::with_capacity(slot * 5);
+            for word in frame {
+                bytes.extend_from_slice(&word.to_le_bytes()[..slot]);
+            }
+            mem.write_gpa(user_stack.raw() + 0x100, &bytes);
+            enter_cpl3(cpu.context_mut(), USER_CODE_VA + offset);
+            cpu.context_mut().gpr[reg::RSP] = user_stack_va + 0x100;
+            cpu.context_mut().rflags = start_flags;
+            let expected_rip = match slot {
+                8 => target_va,
+                4 => target_va & 0xffff_ffff,
+                _ => target_va & 0xffff,
+            };
+            // For 16-bit IRET, target_va must fit in 16 bits; skip RIP check mismatch by using low target.
+            if slot == 2 {
+                let low_va = 0x4000u64;
+                let low_page = mem.map_page(low_va, Perms::USER_RX);
+                mem.write_gpa(low_page.raw(), &[0x90]);
+                let low_frame = [low_va, 0x23, frame_flags, 0x0800, 0x1b];
+                let mut low_bytes = Vec::with_capacity(10);
+                for word in low_frame {
+                    low_bytes.extend_from_slice(&word.to_le_bytes()[..2]);
+                }
+                mem.write_gpa(user_stack.raw() + 0x100, &low_bytes);
+                step_ok(&mut cpu, &mut mem, low_va);
+            } else {
+                step_ok(&mut cpu, &mut mem, expected_rip);
+            }
+            let mut expected = 0x0018_4cd7 | (iopl << 12); // VIF|VIP kept, IOPL kept, NT+status loaded
+            if slot >= 4 {
+                expected |= 0x0025_0000; // ID|AC|RF loaded
+            }
+            if iopl < 3 {
+                expected |= 1 << 9; // IF unchanged when CPL > old IOPL
+            }
+            assert_eq!(
+                cpu.context().rflags,
+                expected,
+                "CPL 3 IRET (slot {slot}, iopl {iopl}) RFLAGS mismatch"
+            );
+        }
+    }
+}
+
 impl Cpl0TestMemory {
     fn extents(&self) -> &ExtentTable {
         &self.extents
