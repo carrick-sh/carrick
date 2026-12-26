@@ -1,0 +1,48 @@
+{
+  "program": "execve_threads",
+  "arch": "aarch64",
+  "program_sha256": "4fa217fa3c86a1de762b7da21cf076c2aef1fda8ce59c6ac3160600fda29c584",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1186,
+  "stdout_sha256": "740358814737cd3a8c7faa30d50c9664ed591fc0a75d432b86abb4e8a0db420d",
+  "stdout": "the first thread runs another program\n  the new program has the process's number 1\n    and its thread too 1\n    its parent is the same 1\n  so many of the others are there 0\n  its child is its child still, and has ended 1\n  its parent waits, and nothing has happened 0\n    signals that have come 0\n  it ends, and these have come 1\n      17\nanother thread does\n  the new program has the process's number 1\n    and its thread too 1\n    its parent is the same 1\n  whoever has asked had another number before. Has anybody now -3\n  so many of the others are there 0\n  its child is its child still, and has ended 1\n  its parent waits, and nothing has happened 0\n    signals that have come 0\n  it ends, and these have come 1\n      17\nthe first thread blocks 10, 12, 15 and 40. Another one blocks 10, 12 and 40, and runs the new program\n10 is for the process, 12 for the other thread, and 40 for the first one\n  the first one has waiting 2\n      10\n      40\n  the other one has waiting 2\n      10\n      12\n  the new program blocks 3\n      10\n      12\n      40\n    waiting are 2\n      10\n      12\n    12 had a handler, and now it does what it does by default 1\n    15 was ignored, and is still 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "456b657940c32b0440f9548ade948ca56ade8bd3346947a1b493310038c7c1ab",
+    "noticed": [
+      24,
+      25,
+      57,
+      59,
+      63,
+      64,
+      98,
+      101,
+      113,
+      124,
+      129,
+      131,
+      134,
+      135,
+      136,
+      172,
+      173,
+      178,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
