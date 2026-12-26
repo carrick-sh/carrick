@@ -4,14 +4,16 @@ use crate::{
     memory_tests::out,
     shared_tests::{Cost, ORDERS, alone, cost, dares, fork, read, write},
     space_tests::{
-        ALL, Active, READ, Space, WRITE, first_in, from_the_first, get, map, map_at, protect, put,
-        range, unmap, va,
+        ALL, Active, READ, Space, WRITE, first_in, from_the_first, get, map, map_again, map_at,
+        protect, put, range, relocate, unmap, va,
     },
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
-use carrick_mem::{Mapped, Mark, MemObject, NewMapping, PageNr, Ref, Source, TouchError};
+use carrick_mem::{
+    Leaves, MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Ref, Source, TouchError,
+};
 use carrick_wire::Count;
 use core::ops::Range;
 
@@ -23,6 +25,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "one_list_has_both" => alone(cx, one_list_has_both),
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
+        "shared_memory_goes_elsewhere" => alone(cx, shared_memory_goes_elsewhere),
         "two_bring_one_page_at_once" => two_bring_one_page_at_once(cx),
         "a_writer_of_shared_memory_goes_on" => a_writer_of_shared_memory_goes_on(cx),
         _ => return false,
@@ -391,6 +394,80 @@ fn what_is_left_shows_the_same_pages(cx: &mut Cx) {
             "behind an object"
         )
     }
+}
+/// Shared memory moves, gets longer and gets a second place. Wherever a page is shown, it's the object's, also if nobody had touched
+/// it before. Nobody takes a copy, and the first one to write at a new place needs a fault at most.
+fn shared_memory_goes_elsewhere(cx: &mut Cx) {
+    /// Both are in other blocks, and at another place in there.
+    const AWAY: usize = 700;
+    const AGAIN: usize = 1_500;
+    let parent = Active::own(cx).leave();
+    let child = Active::with(cx, &parent, |cx, space| {
+        share(cx, space, range(place(0), 4), WRITE);
+        for page in 0..3 {
+            write(cx, space, place(page), page as u8 + 1).expect("it may be written");
+        }
+        fork(cx, space)
+    });
+    // Its last page is one that the mapping had behind the two.
+    let to = range(place(AWAY), 3);
+    relocate(cx, &parent, range(place(1), 2), to, Leaves::Nothing).expect("room");
+    // Its last page is behind the object.
+    map_again(cx, &parent, place(0), range(place(AGAIN), 5)).expect("room");
+    let costs = Active::with(cx, &child, |cx, space| {
+        cost(cx, |cx| {
+            let written = (0..4).map(|page| {
+                let at = next_to(place(page));
+                write(cx, space, at, page as u8 + 11).expect("it may be written")
+            });
+            written.sum()
+        })
+    });
+    assert_eq!(costs[2], 0, "nobody copies what is shared");
+    let is = [[1, 11], [2, 12], [3, 13], [0, 14]];
+    for (page, is) in is.into_iter().enumerate() {
+        assert_eq!(two(cx, &parent, AGAIN + page), is, "at the second place");
+        if page > 0 {
+            assert_eq!(two(cx, &parent, AWAY + page - 1), is, "where it has moved")
+        }
+    }
+    for page in [0, 3] {
+        assert_eq!(two(cx, &parent, page), is[page], "what has stayed")
+    }
+    let costs = Active::with(cx, &parent, |cx, space| {
+        for (page, why) in [(1, "it has moved"), (AGAIN + 4, "behind the object")] {
+            let no = read(cx, space, place(page));
+            let is_right = match no {
+                Err(TouchError::Fault) => page == 1,
+                Err(TouchError::PastTheEnd) => page != 1,
+                Ok(_) | Err(TouchError::Killed(_) | TouchError::NoMemory) => false,
+            };
+            assert!(is_right, "{why}")
+        }
+        cost(cx, |cx| {
+            write(cx, space, place(AWAY), 22).expect("it may be written")
+                + write(cx, space, place(AGAIN + 2), 23).expect("it may be written")
+        })
+    });
+    assert_eq!(costs[2], 0, "nobody copies what is shared");
+    let was = [1, 2].map(|page| two(cx, &child, page));
+    assert_eq!(was, [[22, 12], [23, 13]], "what its parent wrote elsewhere");
+
+    // Nobody can have what isn't shared twice, and nobody covers what is to be shown again.
+    map(cx, &parent, Some(place(10)), 1, WRITE).expect("room");
+    for (page, to) in [(10, 20), (12, 20), (0, 0)] {
+        let no = map_again(cx, &parent, place(page), range(place(to), 1));
+        assert!(matches!(no, Err(MapError::Refused)), "page {page} twice")
+    }
+    assert_eq!(two(cx, &parent, 0), is[0], "it's still there");
+    // The object stays for as long as the last place, and then nothing is left of it.
+    unmap(cx, &parent, range(place(0), AGAIN)).expect("nobody kills it");
+    drop(child);
+    assert_eq!(
+        two(cx, &parent, AGAIN + 1),
+        [22, 12],
+        "the last place has it"
+    );
 }
 
 /// Parent and child touch the same new page of shared memory. The child comes when its parent has found nothing there and

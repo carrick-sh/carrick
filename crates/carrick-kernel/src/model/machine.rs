@@ -369,9 +369,8 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     fn count(what: Count) {
         count::<Self>(what)
     }
-    fn pauses(_: &mut At<'_, ChangeL>) {
-        unreachable!("nobody here has a turn to give")
-    }
+    /// Whoever is ready runs whenever Loom wants that, so nobody has to give it a turn.
+    fn pauses(_: &mut At<'_, ChangeL>) {}
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.

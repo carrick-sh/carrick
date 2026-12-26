@@ -1,0 +1,25 @@
+{
+  "program": "futex_wake",
+  "arch": "x86_64",
+  "program_sha256": "cd258416e6be75f21bb65e762ccec9e885b16bb3ca441955f9f603e27b525636",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1156,
+  "stdout_sha256": "0b0e63058fa7bf07da6dc74e43b617a62e6051e8a3d2bb36201a1497723e45a5",
+  "stdout": "numbers that all may have\n  everybody 0\n  one 0\n  nobody 0\n  fewer than nobody 0\n  one, and more in the upper half 0\n  the upper half of the operation says something 0\n  the other three arguments are nonsense 0\n  the number is as before 1\n and where it is\n  at a multiple of 4 0\n  2 bytes behind that -22\n  1 byte behind that -22\n  at 0 -14\n  at 1 -22\n  nowhere -14\n  nowhere, and 1 byte further -22\n  in the kernel's half -14\n  in the kernel's half, and 1 byte further -22\n  where one may only read 0\n  in a page that nobody has touched 0\n  in one where nobody may do anything -14\nnumbers of this process\n  everybody 0\n  one 0\n  nobody 0\n  fewer than nobody 0\n  one, and more in the upper half 0\n  the upper half of the operation says something 0\n  the other three arguments are nonsense 0\n  the number is as before 1\n and where it is\n  at a multiple of 4 0\n  2 bytes behind that -22\n  1 byte behind that -22\n  at 0 0\n  at 1 -22\n  nowhere 0\n  nowhere, and 1 byte further -22\n  in the kernel's half -14\n  in the kernel's half, and 1 byte further -22\n  where one may only read 0\n  in a page that nobody has touched 0\n  in one where nobody may do anything 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6b34d2b04e819d43611f0a0924b13e2990bd7343b0af9c01cff126dc3db98563",
+    "noticed": [
+      1,
+      9,
+      202
+    ],
+    "unnoticed": []
+  }
+}

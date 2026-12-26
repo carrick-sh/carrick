@@ -100,7 +100,7 @@ pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
 }
 
 /// Where Cargo built this program: it is in `<that>/<profile>`, and a test in `<that>/<profile>/deps`.
-fn target_dir(program: &Path) -> &Path {
+pub fn target_dir(program: &Path) -> &Path {
     let dirs = program.ancestors().skip(1);
     let mut dirs = dirs.skip_while(|dir| dir.ends_with("deps"));
     dirs.nth(1).expect("a target directory")

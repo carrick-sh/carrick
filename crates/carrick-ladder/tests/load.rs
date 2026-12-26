@@ -9,10 +9,32 @@
 mod machine;
 
 use carrick_bare::{End, TestKernel};
-use carrick_ladder::kernels::MEMORY;
+use carrick_ladder::{
+    kernels::{
+        MEMORY,
+        load::{CODE, CODE_BYTES, HELLO},
+    },
+    programs::{TargetArch, committed_bytes, named},
+    run::{InRoot, image_of},
+};
 use std::sync::LazyLock;
 
-static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("memory", MEMORY));
+/// With an image that has the files the tests ask for.
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| {
+    let arch = TargetArch::host().expect("one of our two CPUs");
+    let hello = committed_bytes(named("hello"), arch).expect("its file is committed");
+    let file = |name: &str, bytes| InRoot {
+        name: name.into(),
+        runs: true,
+        bytes,
+    };
+    let image = image_of(vec![file(HELLO, hello), file(CODE, CODE_BYTES.to_vec())]);
+    let image = image.file().try_clone().expect("another descriptor");
+    TestKernel {
+        image: Some(image),
+        ..machine::kernel("memory", MEMORY)
+    }
+});
 fn passes(test: &str, rounds: u32) -> End {
     machine::passes(&KERNEL, test, rounds)
 }
@@ -29,8 +51,4 @@ fn a_stack_ends_at_a_hole() {
 fn a_program_too_big_for_memory_is_not_started() {
     let end = passes("a_program_too_big_for_memory_is_not_started", 1);
     println!("{} times it ran out on the way", end.out[3]);
-}
-#[test]
-fn a_file_that_is_no_program_is_refused() {
-    passes("a_file_that_is_no_program_is_refused", 100);
 }

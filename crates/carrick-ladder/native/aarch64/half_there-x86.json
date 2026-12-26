@@ -1,0 +1,26 @@
+{
+  "program": "half_there",
+  "arch": "aarch64",
+  "program_sha256": "c361f8a4879424de48a065c136b6775adc820dc106d45dbffdf59db89ceebb7a",
+  "args": [
+    "x86"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 76,
+  "stdout_sha256": "29e13ed5d4d7633230ada9d3760f07d03f1d175b8bc0de0728931c3a0f1f8db7",
+  "stdout": "this CPU has neither `time` nor `arch_prctl`, and doesn't copy byte by byte\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "50c612e227f3f6a005074f14bc102070777f080c0e95b7a6c5604bb0aef48a86",
+    "noticed": [
+      64
+    ],
+    "unnoticed": []
+  }
+}

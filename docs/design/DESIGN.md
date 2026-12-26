@@ -91,14 +91,14 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality. `carrick-wire` may hold one file of numbers per CPU, because both sides of the VM need them | Test: `cargo metadata`, and the kernel file's symbols |
 | **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. A Linux call declares its arguments with `arguments!`, and two of them that change places don't build. Lint: `arithmetic_side_effects`, and `bare.rs` for signatures and fields |
 | **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else, and `bare.rs`. Test: how many copies there are between a program and the kernel is a count |
-| **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
+| **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. And in an ordinary build, which never looks, a thread that goes over the end stops at the page below. Lint: no function's own frame is over 1.5 KiB |
 | **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, pieces of the heap, stacks and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
 
 **How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Loan`, `OldSpace`) have a method that takes `at`. Dropping one stops a checked build: one with debug assertions, which hosted tests have, and the ladder's own kernel. In the product a dropped `Shootdown` finishes on the spot, because a flush and a last count need no token. The others carry an errand of their own, which goes on the drain list.
 
 **When the kernel contradicts itself, the machine stops.** There's no judging how far the damage went. It stops through one function, `carrick_wire::stop`, which `check` and `must` call, and **only because a law of its own is broken**. A program can't cause that, whatever it passes. Nor can memory that has run out, or a host that says no. An answer from the host that makes no sense can.
 
-**How STACK is measured.** `Stacks` fills a new stack with a pattern before its first use, and never again. The deepest use wipes the pattern, so the mark lasts as long as the stack is mapped. Before one goes away, `Stacks` notes how deep it was used, and keeps the deepest of all. The idle check looks at that and at every stack that is mapped, including those in use: a leaf knows where each place is by a sum. Each CPU leaf answers for its own start and trap stacks. No thread pays for this when it ends.
+**How STACK is measured.** `Stacks` fills a new stack with a pattern before its first use, and never again. The deepest use wipes the pattern, so the mark lasts as long as the stack is mapped. Before one goes away, `Stacks` notes how deep it was used, and keeps the deepest of all. The idle check looks at that and at every stack that is mapped, including those in use: a leaf knows where each place is by a sum. Each CPU leaf answers for its own start and trap stacks. No thread pays for this when it ends. `tests/stacks.rs` has the toy go down its stack on purpose, step by step and with one frame that is larger than the stack and the gap below it.
 
 **How CLEAN is counted.** Each CPU counts what it takes and what it gives back (4.1). The difference, summed when every CPU is idle, is what's out. Of the kernel's heap, each piece that somebody has is counted: an object is one, and so is an entry of a map. What the kernel keeps for later isn't out either, but there is a limit to it: 4 pages for each of the heap's 7 sizes of which nobody has a piece, and 15 stacks that no thread has. Those two numbers are a choice, and nobody has measured them (#4811). All the others are free frames again, so memory comes back after a program has ended. A page table for 64 stacks stays, once there is one. The idle check has a law for each: of every size, used plus spare equals made, and no page stays that should have gone; and the stacks that are mapped are those that are out and those few. **It can't see a piece or a frame that everybody has forgotten,** because that still counts as used. Only the counts show it (#4539). A stack that nobody has is found: as many must be out as threads have one. What is made with `keep` lives as long as the machine, and isn't counted.
 
@@ -127,7 +127,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Unsafe code without a reason** | `undocumented_unsafe_blocks`. The 2024 edition already wants a block inside an `unsafe fn` |
 | **Forgetting what must be spent** | `mem_forget` |
 | **Clever atomics** | `disallowed_types`, in `mem`, `kernel`, `files`, `net` and `guest-linux`: state goes behind a lock or a gate. A file that can't do without says so once, at its top, and names the partner. Four do so far: `ref_` and `frames` for their counts, `sched` for the word that says the kernel is there, `host` for who owns a slot |
-| **Big locals** | `large_stack_frames` at 2 KiB, in guest code. It counts before the optimizer runs, so it says too much rather than too little |
+| **Big locals** | `large-frames` in the ladder: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `frames.rs` is the limit, with its reason. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
 | **A bare number or bare bytes in a signature or a field** | `carrick-ladder/tests/bare.rs`, for the kernel, the memory and the Linux crates. No clippy lint can say "not in a signature", so this one reads what rustdoc knows of each function and field: private ones, what a macro makes, and behind an alias. Another crate's alias, such as `c_int`, is found too, and what an implementation chooses itself, such as `From<Fd> for u32`. It leaves alone the one field that a type is made of, a field that begins with `_`, atomics, and what a trait dictates. The file's header lists what it doesn't see. Any other exception says at its place what the number is: `/// Bare: a count of pages.` On a type it names its fields, so one that comes later is found. `/// Bare until #1:` is for a number that ought to have a type and names the issue. The test has the exact count of those, and it only falls. rustdoc's JSON may change with a new compiler, and then the test says so |
 | **Bools that change places** | `fn_params_excessive_bools`, with none allowed. Use an enum |
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
@@ -430,7 +430,7 @@ impl<S: Sys> Space<S> {
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
     /// The personality looks and changes, and nobody else changes anything meanwhile. Only a kill ends the wait for it.
     pub fn change<H: MayWaitForever, R, E: From<Killed>>(&self, at: &mut At<H>, me: &Current<S>, f: impl FnOnce(&mut Mappings<S>, &mut At<ChangeL>) -> Result<R, E>) -> Result<R, E>;
-    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
+    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>, goes: impl Fn(&Part) -> bool) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. It has the mappings that `goes` says. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
 /// What `change` lends. Which rules a call has is the personality's business: whether a place may be replaced, how much it may promise.
@@ -500,7 +500,7 @@ impl<A: Arch> Container<A> {
 impl<A: Arch> Cx<'_, A> {
     pub fn end_process(&mut self, end: End);  // only a process sets its own code
     pub fn thread(&self) -> &Ref<Thread<A>>;  // for a personality that wants to `post` to it later
-    pub fn fork(&mut self, child: Roles<A>, change: impl FnOnce(&mut A::Regs)) -> Result<ForkReady<A>, NoFork>;  // nobody can see it yet. To give it up, drop it
+    pub fn fork(&mut self, child: Roles<A>, goes: impl Fn(&Part) -> bool, change: impl FnOnce(&mut A::Regs)) -> Result<ForkReady<A>, NoFork>;  // nobody can see it yet. To give it up, drop it
     pub fn narrow(&mut self) -> Result<Sole, Killed>;  // exec, like the next two
     pub fn commit_space(&mut self, s: &Sole, new: Ref<Space<A>>) -> OldSpace<A>;
     pub fn reopen(&mut self, s: Sole);
@@ -955,11 +955,11 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 |---|---|---|---|
 | **Save** | The lane's own tests on the fake CPU, and its loom models. For a soft engine, its harness | any laptop. An engine needs Linux on its own CPU | 1 min |
 | **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
-| **Pull request** | Every test, the exact counts among them, and the lane's planted mistakes. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
+| **Pull request** | Every test, the exact counts among them, and the planted mistakes that the change can reach. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
 | **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
 | **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
-**Not there yet.** The runner of the mistakes can't pick a lane's before L1, so until then every pull request plants all of them, which takes about 6 minutes. The job `miri` alone takes about 20, and L1 splits it.
+**Not there yet.** A pull request doesn't go by lanes. It plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
 
 - **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
 - **`main` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
@@ -968,7 +968,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **One script for the lints,** `scripts/lint.sh`, the same here and in CI (3.1). The tree has no findings.
 - **The m4 answers with a status, `mac-m4`,** on every head of `main` and of a slice branch. It counts the tests that ran. No test ran is a failure.
 - **One mechanism per pull request,** with the program it makes pass.
-- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants its lane's: those in the code that it owns, and those that its tests must catch, because a test can lose what it caught when only the test changes. If it touches another lane's files, it plants that lane's too. Every landing plants all of them.
+- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants those in the files that it changes, and those that the tests in them must catch, because a test can lose what it caught when only the test changes. Every landing plants all of them.
 - **Code checks its own invariants in test builds,** when it lets go of its lock. Then a test only has to cause trouble.
 - **No speed-up without a count or a measurement that asks for it.** The plain version lands first.
 - **A reviewer's fix is code like any other,** and gets a test and a second look. Where others wait for a piece, review starts at its first draft.
