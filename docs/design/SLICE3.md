@@ -1441,7 +1441,16 @@ pub const HANDLERS_RUN: bool = false;
 | The counts | `what_a_start_costs`. How many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
 | The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
 
-*For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*. The real comparison is Docker's, when the slice closes.
+**The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured yet:
+
+| Row | M4 |
+|---|---|
+| `starts` | 0.55 and 0.55 |
+| `debian-true` | 1.06 and 1.06 |
+| `debian-pipeline` | 1.40 and 1.38 |
+| `alpine-pipeline` | 1.08, in one run |
+
+*For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*.
 
 *Tests:* all of this is tests. *Planted:* slice 2's `AHandlerIsForgotten`, which a pipeline must notice too; and the runner gets a record with a wrong line, and must say so.
 
