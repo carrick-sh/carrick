@@ -162,6 +162,7 @@ mod rows {
         a_move_to_the_next_pages: 5;
         a_longer_mapping_is_one: 5;
         a_touch_beside_a_move: 100;
+        new_pages_stay_out_of_a_move: move_tests::BESIDE_A_MOVE;
         the_heap_grows_and_shrinks: 40;
         a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
