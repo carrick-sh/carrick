@@ -13,6 +13,14 @@ macro_rules! note {
     }};
 }
 
+/// One more place in a queue that somebody looks at, for the tests that count them.
+macro_rules! look {
+    () => {{
+        #[cfg(test)]
+        crate::gate::looks::look();
+    }};
+}
+
 #[cfg(test)]
 mod model;
 
@@ -26,6 +34,7 @@ pub mod mistakes;
 mod node;
 mod on_cpu;
 mod platform;
+mod tree;
 mod word;
 
 pub use drain::*;

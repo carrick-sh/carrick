@@ -2,6 +2,7 @@
 //! an object's is in the object. Each is linked through itself.
 use crate::{
     At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check, must,
+    tree::{Branch, Tree},
     word::{Look, Source},
     wrong,
 };
@@ -36,6 +37,8 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     prev: *const Place<T, L, P>,
     next: *const Place<T, L, P>,
     linked: bool,
+    /// Only a clock's places are in a tree.
+    pub branch: Branch<T, L, P>,
     /// Set before it is linked.
     pub waiter: Option<(Who<T, L, P>, T::Want)>,
     /// For a thread, which takes it as it leaves. An object's result is in its node.
@@ -52,6 +55,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             prev: ptr::null(),
             next: ptr::null(),
             linked: false,
+            branch: Branch::none(),
             waiter: None,
             got: None,
             also: None,
@@ -118,6 +122,8 @@ impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
 pub(crate) struct Queue<T: State, L: Spin, P: Platform> {
     first: *const Place<T, L, P>,
     last: *const Place<T, L, P>,
+    /// Those that came in by [`Queue::insert_in_order`].
+    tree: Tree<T, L, P>,
 }
 /// A place in the queue is valid, because whoever put it there promised so. All of these need the
 /// gate's lock, which guards the queue.
@@ -126,6 +132,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         Queue {
             first: ptr::null(),
             last: ptr::null(),
+            tree: Tree::new(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -142,10 +149,6 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     pub fn last(&self) -> *const Place<T, L, P> {
         self.last
     }
-    pub fn before<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
-        // SAFETY: both are in the queue.
-        unsafe { place.inner(|i| i.prev).as_ref() }
-    }
     pub fn after<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
         unsafe { place.inner(|i| i.next).as_ref() }
@@ -160,6 +163,24 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             next = self.after(p);
         }
         false
+    }
+    /// The last one that stays ahead of somebody new, in a queue whose places all came in by `insert_in_order`. If one stays, so do
+    /// all before it.
+    pub fn last_that<'a>(&self, stays: impl Fn(&T::Want) -> bool) -> Option<&'a Place<T, L, P>> {
+        self.tree.last_that(stays)
+    }
+    /// As `insert_after`, in a queue where [`Queue::last_that`] is asked.
+    ///
+    /// # Safety
+    /// As for `insert_after`.
+    pub unsafe fn insert_in_order(
+        &mut self,
+        after: Option<&Place<T, L, P>>,
+        place: &Place<T, L, P>,
+    ) {
+        // SAFETY: the caller's.
+        unsafe { self.insert_after(after, place) };
+        self.tree.add(place, after, self.after(place))
     }
     /// Inserts `place` right after `after`, or at the front when `after` is `None`.
     ///
@@ -197,6 +218,17 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             }
         }
     }
+    /// Stops if the tree has others than those in the queue, or in another order.
+    #[cfg(test)]
+    pub fn check_tree(&self) {
+        let mut all = std::vec::Vec::new();
+        let mut next = self.first();
+        while let Some(place) = next {
+            all.push(ptr::from_ref(place));
+            next = self.after(place)
+        }
+        self.tree.must_have(&all)
+    }
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
     pub unsafe fn push(&mut self, place: &Place<T, L, P>) {
@@ -227,6 +259,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             let ours = (!prev.is_null() || ptr::eq(self.first, place))
                 && (!next.is_null() || ptr::eq(self.last, place));
             check(ours, "I6: a waiter left a queue that it wasn't in");
+            self.tree.remove(place, next);
             match prev.as_ref() {
                 Some(p) => p.inner(|i| i.next = next),
                 None => self.first = next,

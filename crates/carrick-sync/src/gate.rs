@@ -18,6 +18,9 @@ use core::{
     ptr,
 };
 
+#[cfg(test)]
+pub(crate) mod looks;
+
 /// Something to wait for.
 pub trait State: Send + 'static {
     type Want: Copy + Debug + Send;
@@ -29,6 +32,11 @@ pub trait State: Send + 'static {
     fn ready(&self, want: &Self::Want) -> bool;
     /// Called only when `ready` has just said yes, under the same lock.
     fn take(&mut self, want: &Self::Want) -> Self::Got;
+    /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue. A state that
+    /// says it too early stops a test build.
+    fn is_over(&self) -> bool {
+        false
+    }
 }
 /// A state whose waiters never wait for a program or the host.
 pub trait Prompt: State {}
@@ -115,29 +123,15 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         if let Some(deadline) = as_ticks::<T>(&want)
             && !wrong!(TickLooksAtOne)
         {
-            // Check the front first so an earlier deadline is O(1); otherwise scan from the back
-            // so appending a later deadline is O(1) and equal deadlines stay FIFO.
-            let before_first = self.queue.first().is_some_and(|f| {
-                // SAFETY: we hold the lock, and `f` is in our queue.
-                let (_, its) = unsafe { f.waiter() };
-                as_ticks::<T>(&its).is_some_and(|d| deadline < d)
+            // Of equal times, whoever came first stays ahead.
+            let prev = self.queue.last_that(|its| {
+                as_ticks::<T>(its).is_some_and(|its| {
+                    its < deadline || its == deadline && !wrong!(EqualTimerGoesFirst)
+                })
             });
-            let prev = if before_first {
-                None
-            } else if wrong!(TimerMiddleToBack) {
-                self.queue.tail()
+            let prev = if wrong!(TimerMiddleToBack) {
+                prev.and(self.queue.tail())
             } else {
-                let mut prev = self.queue.tail();
-                while let Some(p) = prev {
-                    // SAFETY: we hold the lock, and `p` is in our queue.
-                    let (_, its) = unsafe { p.waiter() };
-                    if as_ticks::<T>(&its).is_some_and(|d| {
-                        d < deadline || d == deadline && !wrong!(EqualTimerGoesFirst)
-                    }) {
-                        break;
-                    }
-                    prev = self.queue.before(p);
-                }
                 prev
             };
             // If it's ready, the caller settles it now.
@@ -148,7 +142,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 AlarmIs::Right
             };
             // SAFETY: the caller's.
-            unsafe { self.queue.insert_after(prev, place) };
+            unsafe { self.queue.insert_in_order(prev, place) };
             if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
                 P::time_was_set(clock, alarm)
             }
@@ -174,10 +168,13 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         if self.late || core::mem::take(&mut self.lawless) {
             return;
         }
-        loop {
+        while !self.is_over() {
             let mut granted = false;
             let mut next = self.queue.first();
-            while let Some(place) = next {
+            while let Some(place) = next
+                && !(granted && self.is_over())
+            {
+                look!();
                 next = self.queue.after(place);
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (who, want) = unsafe { place.waiter() };
@@ -227,6 +224,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         }
     }
 
+    /// Nobody can go any more, so `settle` needn't look.
+    fn is_over(&self) -> bool {
+        self.state.is_over() && !wrong!(OverIsNeverAsked)
+    }
     /// The law for one who is in this queue: may it go?
     fn could_go(&self, place: &Place<T, L, P>, want: &T::Want) -> bool {
         let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
@@ -253,6 +254,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             check(before <= due, "I2: a clock's queue is out of order");
             before = due;
             next = self.queue.after(place);
+        }
+        #[cfg(test)]
+        if TypeId::of::<T>() == TypeId::of::<Clock>() && !wrong!(TickLooksAtOne) {
+            self.queue.check_tree()
         }
     }
 

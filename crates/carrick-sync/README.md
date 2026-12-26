@@ -83,9 +83,13 @@ call `granted` while the first call is still finishing. So it enrols last.
   than address so loom replays stay identical even when heap addresses shift between replays; each
   two-gate scenario runs in both orders.
 - **The gate checks itself.** Whenever its lock opens, a build with debug assertions looks at everybody
-  in the queue, and stops if I2 doesn't hold or a clock's queue isn't sorted. So a scenario only has to
+  in the queue, and stops if I2 doesn't hold or a clock's queue isn't sorted. That also finds a state
+  that says too early that it `is_over`. So a scenario only has to
   cause trouble. Only the idle check opens the lock without that: it reports what is wrong and goes on. The
   check touches no atomic, so it gives the model no more orders to try.
+- **Many at one gate** (`src/gate/looks.rs`): a thousand wait, and the tests count whom somebody looks at. A
+  wake of one looks at one, and a clock's time finds its place in a balanced tree (`src/tree.rs`). The
+  same file lets threads come, go and be told in random orders, and compares each queue with a simple list.
 - **Planted mistakes** (`src/mistakes.rs`) show that the scenarios can fail. Each names the scenarios that
   must notice it, and what they say then. `scripts/mistakes.sh` plants them all, one at a time.
 - **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs

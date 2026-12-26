@@ -1,0 +1,520 @@
+//! Many wait at one gate, one thing happens after the other, and this counts whom somebody looks at. Loom tries every order of a few
+//! threads. Here a thousand wait, and each comes, goes and is told in a random order that a seed gives.
+//!
+//! Nobody ever sleeps. A thread that is told something before it has left its CPU only reads it later.
+use super::*;
+use crate::{Alert, DrainList, MaySleep, ObjectL, RawLock};
+use std::{
+    boxed::Box,
+    cell::{Cell, UnsafeCell},
+    collections::BTreeSet,
+    mem::ManuallyDrop,
+    ops::Deref,
+    sync::atomic::{AtomicPtr, AtomicU64},
+    vec::Vec,
+};
+
+std::thread_local! {
+    static LOOKS: Cell<u32> = const { Cell::new(0) };
+    static LIST: DrainList = const { DrainList::new() };
+}
+/// Somebody has looked at one place in a queue.
+pub(crate) fn look() {
+    LOOKS.set(LOOKS.get() + 1)
+}
+/// How many looks that takes.
+fn looks(f: impl FnOnce()) -> u32 {
+    LOOKS.set(0);
+    f();
+    LOOKS.take()
+}
+
+// ---- a machine with one CPU, where nobody sleeps ------------------------------------------------
+
+struct Alone;
+struct Held(Cell<bool>);
+impl RawLock for Held {
+    const ONE: bool = false;
+    fn new() -> Self {
+        Held(Cell::new(false))
+    }
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        assert!(!self.0.replace(true), "it is held already");
+        let r = f();
+        self.0.set(false);
+        r
+    }
+}
+// SAFETY: there's one CPU, and nobody parks.
+unsafe impl Platform for Alone {
+    type U64 = AtomicU64;
+    type Ptr<T> = AtomicPtr<T>;
+    type Cell<T> = UnsafeCell<T>;
+    type Lock = Held;
+    type Seat = ();
+    unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
+        unreachable!("somebody sleeps")
+    }
+    unsafe fn queue(_: *const (), _: &mut At<'_, Drain>) {
+        unreachable!("somebody slept")
+    }
+    fn nudge(_: &()) {}
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+        LIST.with(f)
+    }
+    fn clock() -> &'static Timers<Alone> {
+        unreachable!("somebody asks for a clock")
+    }
+    fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
+    fn try_again(_: u32) -> bool {
+        false
+    }
+}
+fn top() -> At<'static, Top> {
+    // SAFETY: nothing is held where this is called.
+    unsafe { At::enter() }
+}
+
+const TOLD: Alert = Alert::new(1);
+
+/// It stays where it is, because the queue leads to it.
+type Sleeps<T, L> = Pin<Box<Sleeper<T, L>>>;
+/// A thread that waits at a gate, and hasn't left its CPU.
+struct Sleeper<T: State, L: Spin> {
+    word: Word<Alone>,
+    place: Place<T, L, Alone>,
+}
+impl<T: State, L: Spin> Sleeper<T, L> {
+    fn new() -> Sleeps<T, L> {
+        Box::pin(Sleeper {
+            word: Word::new(()),
+            place: Place::new(),
+        })
+    }
+    fn place(self: Pin<&Self>) -> Pin<&Place<T, L, Alone>> {
+        // SAFETY: the place is pinned with its sleeper.
+        unsafe { self.map_unchecked(|it| &it.place) }
+    }
+    /// False if it had nothing to wait for.
+    fn waits(self: Pin<&Self>, gate: &Gate<T, L, Alone>, want: T::Want) -> bool {
+        let it = self.get_ref();
+        it.word.arm(Alerts::NONE.with(TOLD)).unwrap();
+        // SAFETY: nobody else is this thread.
+        let me = unsafe { Current::new(&it.word) };
+        // SAFETY: whoever drops it calls `goes` before that.
+        !unsafe { gate.join(&mut top(), &me, Source::Gate, self.place(), want) }
+    }
+    /// Its wait is over from now on, and it still stands in the queue.
+    fn is_told(&self) {
+        self.word.post(&mut top(), TOLD)
+    }
+    /// It leaves the queue, and says whether it got what it wanted.
+    fn goes(self: Pin<&Self>) -> bool {
+        let got = leave(self.place(), &mut top()).is_some();
+        let (_, _) = self.word.disarm();
+        self.word.take_attention();
+        got
+    }
+}
+
+// ---- how many looks -----------------------------------------------------------------------------
+
+/// If the test fails, whoever waits stays where it is. Otherwise the gate and each place would stop once more, and nobody would hear
+/// why it failed.
+struct Kept<T>(ManuallyDrop<T>);
+impl<T> Kept<T> {
+    fn new(it: T) -> Self {
+        Kept(ManuallyDrop::new(it))
+    }
+}
+impl<T> Deref for Kept<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> Drop for Kept<T> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            // SAFETY: nobody uses it after this.
+            unsafe { ManuallyDrop::drop(&mut self.0) }
+        }
+    }
+}
+
+const MANY: usize = 1_000;
+
+/// A word of a program, by its number, and how many more of those who wait for it may go.
+#[derive(Default)]
+struct Bucket {
+    key: u32,
+    left: u32,
+}
+impl State for Bucket {
+    type Want = u32;
+    type Got = ();
+    const NAME: &'static str = "a futex";
+    fn ready(&self, key: &u32) -> bool {
+        self.left > 0 && self.key == *key
+    }
+    fn take(&mut self, _: &u32) {
+        self.left -= 1
+    }
+    fn is_over(&self) -> bool {
+        self.left == 0
+    }
+}
+type Futex = Gate<Bucket, ObjectL, Alone>;
+/// How many it has woken.
+fn wake(at: &Futex, key: u32, most: u32) -> u32 {
+    let arm = |b: &mut Bucket| *b = Bucket { key, left: most };
+    most - at.pulse(&mut top(), arm, |b| std::mem::take(&mut b.left))
+}
+
+/// A thousand sleep at one futex. Whoever wakes one, looks at one.
+#[test]
+fn a_wake_of_one_looks_at_few() {
+    let futex = Kept::new(Futex::new(Bucket::default()));
+    let all: Vec<_> = (0..MANY).map(|_| Sleeper::new()).collect();
+    let all = Kept::new(all);
+    let on_the_way = looks(|| {
+        for one in all.iter() {
+            assert!(one.as_ref().waits(&futex, 1), "nobody has woken it")
+        }
+    });
+    assert_eq!(on_the_way, 0, "looks at others on the way to sleep");
+    for most in [1, 1, 10] {
+        let n = looks(|| assert_eq!(wake(&futex, 1, most), most));
+        assert!(n <= most, "{n} looks to wake {most}");
+    }
+    // Nobody waits for this one, and only a look at everybody can tell.
+    let n = looks(|| assert_eq!(wake(&futex, 2, 1), 0));
+    let there = MANY as u32 - 12;
+    assert!(n <= there, "{n} looks at {there}");
+    all.iter().for_each(|one| one.is_told());
+    let gone = all.iter().filter(|one| one.as_ref().goes()).count();
+    assert_eq!(gone, 12);
+}
+
+/// A thousand wait for a time. Whoever comes, goes, or is due, needs no more looks than twice the way from the top of a balanced
+/// tree to its ground, whatever order they came in.
+#[test]
+fn a_time_finds_its_place() {
+    // A balanced tree of a thousand is at most 14 high.
+    const MOST: u32 = 2 * 14;
+    let n = MANY as u64;
+    /// The time of each, by when it comes.
+    type Order = fn(u64) -> u64;
+    let orders: [(&str, Order); 5] = [
+        ("one after the other", |i| i + 1),
+        ("each before the last one", |i| MANY as u64 - i),
+        (
+            "one first, and each other before the last one",
+            |i| match i {
+                0 => 1,
+                _ => MANY as u64 - i + 1,
+            },
+        ),
+        ("all at once", |_| 7),
+        ("mixed", |i| i * 619 % MANY as u64 + 1),
+    ];
+    for (order, time) in orders {
+        let clock: Kept<Timers<Alone>> = Kept::new(Gate::new(Clock::new(Ticks(0))));
+        let all: Vec<_> = (0..n).map(|i| (time(i), Sleeper::new())).collect();
+        let all = Kept::new(all);
+        let few = |what: &str, n: u32| assert!(n <= MOST, "{order}: {n} looks for {what}");
+        for (when, one) in all.iter() {
+            let n = looks(|| assert!(one.as_ref().waits(&clock, Ticks(*when))));
+            few("a new time", n)
+        }
+        // Every third one ends early.
+        for (_, one) in all.iter().step_by(3) {
+            one.is_told();
+            few(
+                "one that ends early",
+                looks(|| assert!(!one.as_ref().goes())),
+            )
+        }
+        let mut left: Vec<_> = all.iter().enumerate().filter(|(i, _)| i % 3 != 0).collect();
+        left.sort_by_key(|(_, (when, _))| *when);
+        for now in left
+            .iter()
+            .map(|(_, (when, _))| *when)
+            .collect::<BTreeSet<_>>()
+        {
+            let due = left.iter().filter(|(_, (when, _))| *when == now).count() as u32;
+            let n = looks(|| {
+                clock.tick(&mut top(), Ticks(now));
+            });
+            assert!(n <= due * MOST, "{order}: {n} looks for {due} that are due");
+        }
+        assert!(left.iter().all(|(_, (_, one))| one.as_ref().goes()));
+    }
+}
+
+// ---- against a list -----------------------------------------------------------------------------
+
+struct Random(u64);
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = (self.0.wrapping_mul(6_364_136_223_846_793_005))
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+const FEW: usize = 40;
+/// Miri takes 1,000 times as long, and looks at each step for what no other run can see.
+const ROUNDS: u32 = if cfg!(miri) { 60 } else { 4_000 };
+
+/// Who waits in a queue, as a list says it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct One<W> {
+    who: usize,
+    wants: W,
+    /// Its wait is over, and it hasn't left yet.
+    is_told: bool,
+}
+/// Two gates and those who wait there, and the same once more as simple lists.
+struct Both<T: State, L: Spin> {
+    /// Each in a box of its own, because those who wait lead to it, and nobody else may borrow it alone meanwhile.
+    gates: Kept<[Box<Gate<T, L, Alone>>; 2]>,
+    all: Kept<Vec<Sleeps<T, L>>>,
+    lists: [Vec<One<T::Want>>; 2],
+    /// Whoever is in no queue any more and hasn't gone on yet, and whether it has what it wanted.
+    out: Vec<(usize, bool)>,
+    free: Vec<usize>,
+}
+impl<T: State, L: Spin> Both<T, L>
+where
+    T::Want: PartialEq,
+{
+    fn new(state: impl Fn() -> T) -> Self {
+        Both {
+            gates: Kept::new([(); 2].map(|()| Box::new(Gate::new(state())))),
+            all: Kept::new((0..FEW).map(|_| Sleeper::new()).collect()),
+            lists: [Vec::new(), Vec::new()],
+            out: Vec::new(),
+            free: (0..FEW).collect(),
+        }
+    }
+    fn gate(&self, at: usize) -> &'static Gate<T, L, Alone> {
+        // SAFETY: the gates go last, when nobody waits any more.
+        unsafe { &*ptr::from_ref(&*self.gates[at]) }
+    }
+    /// Somebody who is free waits at this gate, and the list has it `behind` so many. `None` if it needn't wait.
+    fn waits(&mut self, at: usize, wants: T::Want, behind: Option<usize>, random: &mut Random) {
+        if self.free.is_empty() {
+            return;
+        }
+        let who = self
+            .free
+            .swap_remove(random.below(self.free.len() as u64) as usize);
+        let waits = self.all[who].as_ref().waits(self.gate(at), wants);
+        assert_eq!(waits, behind.is_some(), "does {wants:?} wait?");
+        match behind {
+            Some(behind) => self.lists[at].insert(
+                behind,
+                One {
+                    who,
+                    wants,
+                    is_told: false,
+                },
+            ),
+            None => self.out.push((who, true)),
+        }
+    }
+    /// Somebody's wait ends early, and it may leave the queue at once or later.
+    fn is_told(&mut self, at: usize, random: &mut Random) {
+        let n = self.lists[at].len();
+        if n == 0 {
+            return;
+        }
+        let i = random.below(n as u64) as usize;
+        let one = &mut self.lists[at][i];
+        self.all[one.who].is_told();
+        one.is_told = true;
+        if random.below(2) == 0 {
+            let one = self.lists[at].remove(i);
+            assert!(
+                !self.all[one.who].as_ref().goes(),
+                "it has something, and was told"
+            );
+            self.free.push(one.who)
+        }
+    }
+    /// Up to `most` whose want `pick` changes go to the other gate, where `behind` says how many are ahead, or to the back of this one.
+    fn moves(
+        &mut self,
+        (from, to): (usize, usize),
+        most: u32,
+        pick: impl Fn(&T::Want) -> Option<T::Want>,
+        behind: impl Fn(&[One<T::Want>], &T::Want) -> usize,
+    ) {
+        let there = |_: &mut T| Ok::<_, Infallible>(());
+        let Ok((_, moved)) = self.gate(from).pulse_and_requeue(
+            self.gate(to),
+            &mut top(),
+            most,
+            there,
+            &pick,
+            |_| (),
+        );
+        let mut n = 0;
+        for one in self.lists[from].clone() {
+            if n == most {
+                break;
+            }
+            let Some(wants) = pick(&one.wants) else {
+                continue;
+            };
+            self.lists[from].retain(|it| it.who != one.who);
+            if one.is_told {
+                self.out.push((one.who, false));
+                continue;
+            }
+            let at = behind(&self.lists[to], &wants);
+            self.lists[to].insert(at, One { wants, ..one });
+            n += 1
+        }
+        assert_eq!(moved, n, "how many have moved")
+    }
+    /// Those at the front of the list that may go, by `goes`.
+    fn go(&mut self, at: usize, mut goes: impl FnMut(&One<T::Want>) -> bool) {
+        let (mut stay, out) = (Vec::new(), &mut self.out);
+        for one in self.lists[at].drain(..) {
+            if goes(&one) {
+                out.push((one.who, !one.is_told))
+            } else {
+                stay.push(one)
+            }
+        }
+        self.lists[at] = stay
+    }
+    /// The queues are as the lists, and some of those who are out go on.
+    fn check(&mut self, random: &mut Random) {
+        for (gate, list) in self.gates.iter().zip(&self.lists) {
+            let queue = gate.hold_raw(&mut top(), |w, _| {
+                let (mut next, mut all) = (w.queue.first(), Vec::new());
+                while let Some(place) = next {
+                    let who = self.all.iter().position(|it| ptr::eq(&it.place, place));
+                    // SAFETY: we hold the lock, and it is in our queue.
+                    let (_, wants) = unsafe { place.waiter() };
+                    all.push((who.unwrap(), wants));
+                    next = w.queue.after(place)
+                }
+                all
+            });
+            let list: Vec<_> = list.iter().map(|one| (one.who, one.wants)).collect();
+            assert!(
+                queue == list,
+                "the queue is {queue:?}, and should be {list:?}"
+            )
+        }
+        while !self.out.is_empty() && random.below(3) != 0 {
+            let (who, got) = self
+                .out
+                .swap_remove(random.below(self.out.len() as u64) as usize);
+            assert_eq!(self.all[who].as_ref().goes(), got, "has it got something?");
+            self.free.push(who)
+        }
+    }
+    /// Everybody goes. The gates stay where they are until then.
+    fn ends(&mut self) {
+        for one in self.lists.iter().flatten() {
+            self.all[one.who].is_told();
+        }
+        self.out.extend(
+            self.lists
+                .iter_mut()
+                .flat_map(|it| it.drain(..))
+                .map(|one| (one.who, false)),
+        );
+        for (who, got) in self.out.drain(..) {
+            assert_eq!(self.all[who].as_ref().goes(), got, "has it got something?")
+        }
+    }
+}
+
+/// Times come, end early, move to another clock and are due, and each queue is as a list that is sorted by hand. Many are equal.
+#[test]
+fn clocks_do_as_a_list_does() {
+    for seed in 0..12 {
+        let mut random = Random(seed);
+        let mut both = Both::new(|| Clock::new(Ticks(0)));
+        let mut now = [0, 0];
+        // From many equal times to hardly any.
+        let far = [3, 20, 1_000][seed as usize % 3];
+        let behind = |list: &[One<Ticks>], when: &Ticks| {
+            list.iter().filter(|one| one.wants <= *when).count()
+        };
+        for _ in 0..ROUNDS {
+            let at = random.below(2) as usize;
+            match random.below(10) {
+                0..=4 => {
+                    let when = Ticks(now[at] + random.below(far));
+                    let waits = (when.0 > now[at]).then(|| behind(&both.lists[at], &when));
+                    both.waits(at, when, waits, &mut random)
+                }
+                5 | 6 => both.is_told(at, &mut random),
+                7 => {
+                    let (most, odd) = (random.below(6) as u32, random.below(2));
+                    let pick =
+                        |when: &Ticks| (when.0 % 2 == odd).then_some(Ticks(when.0 / 2 + far / 2));
+                    both.moves((at, 1 - at), most, pick, behind);
+                    both.go(1 - at, |one| one.wants.0 <= now[1 - at])
+                }
+                _ => {
+                    now[at] += random.below(far / 2 + 2);
+                    let next = both.gate(at).tick(&mut top(), Ticks(now[at]));
+                    both.go(at, |one| one.wants.0 <= now[at]);
+                    assert_eq!(
+                        next,
+                        both.lists[at].first().map(|one| one.wants),
+                        "which time is next"
+                    )
+                }
+            }
+            both.check(&mut random)
+        }
+        both.ends()
+    }
+}
+
+/// The same for the words of programs, where nobody looks at the rest once a wake has found all that it wanted.
+#[test]
+fn futexes_do_as_a_list_does() {
+    for seed in 0..12 {
+        let mut random = Random(seed);
+        let mut both = Both::<Bucket, ObjectL>::new(Bucket::default);
+        let last = |list: &[One<u32>], _: &u32| list.len();
+        for _ in 0..ROUNDS {
+            let (at, key, most) = (
+                random.below(2) as usize,
+                random.below(3) as u32,
+                random.below(4) as u32,
+            );
+            match random.below(8) {
+                0..=3 => {
+                    let behind = Some(both.lists[at].len());
+                    both.waits(at, key, behind, &mut random)
+                }
+                4 => both.is_told(at, &mut random),
+                5 => {
+                    let (to, new) = (random.below(2) as usize, random.below(3) as u32);
+                    both.moves((at, to), most, |it| (*it == key).then_some(new), last)
+                }
+                _ => {
+                    let (woken, mut n) = (wake(both.gate(at), key, most), 0);
+                    both.go(at, |one| {
+                        let goes = n < most && one.wants == key;
+                        n += u32::from(goes && !one.is_told);
+                        goes
+                    });
+                    assert_eq!(woken, n, "how many it has woken")
+                }
+            }
+            both.check(&mut random)
+        }
+        both.ends()
+    }
+}

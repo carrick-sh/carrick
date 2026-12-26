@@ -15,7 +15,7 @@
 //!
 //! What a scenario must notice is in its crate's `mistakes.rs`.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     env, panic,
     process::{self, Command},
     sync::{
@@ -124,6 +124,7 @@ fn here(limit: Option<usize>, order: fn()) -> ! {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = limit;
     model.max_branches = 10_000;
+    EXPLORES.set(true);
     model.check(move || {
         count.fetch_add(1, Relaxed);
         STORY.with_borrow_mut(Vec::clear);
@@ -136,9 +137,13 @@ fn here(limit: Option<usize>, order: fn()) -> ! {
 thread_local! {
     /// Loom runs all its threads on one.
     static STORY: RefCell<Vec<(String, &'static str)>> = const { RefCell::new(Vec::new()) };
+    static EXPLORES: Cell<bool> = const { Cell::new(false) };
 }
-/// Something that the running thread has done, for the story of this order.
+/// Something that the running thread has done, for the story of this order. A test that isn't a model tells none.
 pub fn note(what: &'static str) {
+    if !EXPLORES.get() {
+        return;
+    }
     let who = format!("{:?}", loom::thread::current().id());
     STORY.with_borrow_mut(|story| story.push((who, what)))
 }
