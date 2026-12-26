@@ -88,8 +88,22 @@ fn product(files: &BTreeMap<File, Source>) -> BTreeSet<File> {
     }
     all
 }
-/// Where the modules of this file may be. One that a macro makes isn't among them, nor one with a condition that names tests or a
-/// path of its own. So nobody knows these.
+/// Is this module there whenever we build for that CPU and that system? Then it's a part of the product there. Whatever else it hangs on,
+/// such as tests, a feature or a path of its own, nobody knows what it's for.
+fn leads_on(about: &str) -> bool {
+    let attributes = about.split("#[").filter(|one| !one.is_empty());
+    attributes.into_iter().all(|one| {
+        let mut bare = one.split('"').step_by(2).flat_map(words);
+        match bare.next() {
+            Some("cfg") => {
+                bare.all(|word| ["all", "any", "not", "target_os", "target_arch"].contains(&word))
+            }
+            Some("cfg_attr" | "path") => false,
+            _ => true,
+        }
+    })
+}
+/// Where the modules of this file may be, but for those that a macro makes.
 fn modules(file: &str, code: &str) -> Vec<File> {
     let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
     let folder = match name {
@@ -105,12 +119,12 @@ fn modules(file: &str, code: &str) -> Vec<File> {
             about.push_str(line);
             continue;
         }
-        let is_apart = words(&about).any(|word| ["test", "path"].contains(&word));
+        let leads_on = leads_on(&about);
         about.clear();
         let item = line.strip_suffix(';').map(|item| item.rsplit_once("mod "));
         if let Some(Some((before, name))) = item
             && (before.is_empty() || before.starts_with("pub"))
-            && !is_apart
+            && leads_on
         {
             all.extend(["", "/mod"].map(|end| format!("{folder}/{name}{end}.rs")))
         }
@@ -947,7 +961,7 @@ mod tests {
         planted("carrick_mem::Nobodys", &[by("carrick-mem nobody_has_it")]),
     ];
     /// What ships is carrick-linux with carrick-mem. Its tests use carrick-model, and nobody says what that is.
-    const FILES: [(&str, &str); 31] = [
+    const FILES: [(&str, &str); 32] = [
         (
             "Cargo.toml",
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]",
@@ -980,8 +994,9 @@ mod tests {
         ),
         (
             "crates/carrick-mem/src/lib.rs",
-            "mod near;\nmod far;\npub(crate) mod helps;\nmod many;\nmod made;\n#[cfg(all(\n    test,\n    unix\n))]\nmod model;\nmod deeper;",
+            "mod near;\nmod far;\npub(crate) mod helps;\n#[doc(hidden)]\n#[cfg(any(target_os = \"linux\", not(target_arch = \"test\")))]\nmod many;\nmod made;\n#[cfg(carrick_planted)]\nmod beside;\n#[cfg(all(\n    test,\n    unix\n))]\nmod model;\nmod deeper;",
         ),
+        ("crates/carrick-mem/src/beside.rs", "if wrong!(Order) {}"),
         ("crates/carrick-mem/src/model/mod.rs", "mod threads;"),
         (
             "crates/carrick-mem/src/model/threads.rs",
@@ -1108,8 +1123,10 @@ mod tests {
             ("crates/carrick-ladder/Cargo.toml", OF_THE_LADDER),
             ("crates/carrick-linux/build.rs", OF_THE_LADDER),
             ("crates/carrick-mem/src/deeper/down/mod.rs", &["Order"]),
-            // There is a mistake in these too, and one is only there for tests. No `mod` line says what the other one is for.
+            // There is a mistake in these too. But one is there only for tests, one only in a build with mistakes, and of the last one
+            // no `mod` line says what it's for.
             ("crates/carrick-mem/src/model/threads.rs", EACH),
+            ("crates/carrick-mem/src/beside.rs", EACH),
             ("crates/carrick-mem/src/deeper/by_a_macro.rs", EACH),
             // What ships, but without a mistake or a test in it.
             ("crates/carrick-mem/src/lib.rs", EACH),
