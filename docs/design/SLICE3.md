@@ -1514,7 +1514,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 | | They meet | What must hold | Test |
 |---|---|---|---|
-| **1** | Two programs touch the same page of an image for the first time | Nothing is shared but the page, and nobody counts or changes it. So there's no lock | `a_neighbour_is_killed` has two containers on one image, but doesn't arrange that they touch a page together |
+| **1** | Two programs touch the same page of an image for the first time | Nothing is shared but the page, and nobody counts or changes it. So there's no lock | `two_spaces_touch_an_image_page_together`: one CPU stops inside its fault while the other reads and writes. `two_containers_touch_one_image_page_together` with real programs |
 | **2** | arm64: one CPU publishes an image's page as code, another already runs it | The cache step ends before *this* CPU's entry is there. If a bit says "done", it's set after the step, so whoever doesn't see it does the step again | `different_code_at_one_address` |
 | **3** | Two processes touch the same new page of shared memory | Both bring a frame. `PagesL` lets one in, and the other takes that one and gives its own back | `two_bring_one_page_at_once` |
 | **4** | One process unmaps shared memory while another writes there | Each has its own count of the frame. It goes with the last one, after that space's flush | `a_writer_of_shared_memory_goes_on`, `the_last_one_frees_it` |
@@ -1523,7 +1523,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 | **7** | A parent and its child read one open file | A `read` claims its whole stretch in one short hold of the position's lock, and copies without it. Each byte is read once | `two_processes_share_a_position` |
 | **8** | One reads while the other seeks | The same lock. The seek comes before or after the claim. If the read then finds a hole, it sets the position back only if nobody has moved it | `a_hole_sets_the_position_back` |
 | **9** | A process waits for a folder's position and is killed | Its wait ends, and the one that lists doesn't notice | `a_kill_ends_a_wait_under_the_position` |
-| **10** | One closes a file while another reads it | Each has a `Ref` to the open file. It goes with the last | none of its own |
+| **10** | One closes a file while another reads it | Each has a `Ref` to the open file. It goes with the last | `a_close_beside_a_read` |
 | **11** | The host maps an image while the CPUs run | The command with its address leaves only after `map_image` has returned | `an_image_comes_while_programs_run` |
 | **12** | Two threads of the embedder launch the same image | The table's lock on the host is held while it's mapped. The second finds the first's | `one_image_is_mapped_once` |
 | **13** | Two processes of the host pack the same image, or one cleans up meanwhile | The store's lock. A name appears only when the file is whole. A deleted file stays as long as it's mapped | `two_processes_pack_once`, `a_clean_up_waits_for_whoever_packs`, `a_clean_up_leaves_a_machine_its_image` |
