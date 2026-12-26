@@ -1019,7 +1019,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 |---|---|
 | `touches` with 1, 2, 4, 8 threads, on 4 and on 8 CPUs | rate of new pages, and the share of time at each level |
 | `contended`: a mutex that four threads want, with short and long work inside | futex and run queue |
-| pairs of threads that wake each other in turn, one pair and four | what a wake costs, and whether pairs that have nothing to do with each other wait for each other |
+| `pairs`: threads that wake each other in turn, one pair and four | what a wake costs, and whether pairs that have nothing to do with each other wait for each other |
 | eight processes that pass a byte through pipes, and one | the design's own second rule |
 | `storm` with threads in each process | everything at once |
 | `sort` with 1, 2, 4 and 8 | whether it matters to a program |
