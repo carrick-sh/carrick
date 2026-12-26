@@ -89,4 +89,7 @@ carrick_wire::mistakes! {
     /// A new thread has its number, and then the kernel has no memory for it. Nobody else gets that number again.
     FailedThreadKeepsTheNumber => ["carrick-ladder threads::a_clone_without_memory_is_refused"
         says "are out after a fork has failed"];
+    /// `clone` for a thread always answers EAGAIN, so a program that can fall back to one thread still succeeds without making any.
+    AThreadCloneSaysAgain => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "a thread runs before its number is there"];
 }

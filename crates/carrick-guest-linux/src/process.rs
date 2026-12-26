@@ -188,6 +188,9 @@ fn new_thread<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(AThreadCloneSaysAgain) {
+        return Err(Errno::EAGAIN.into());
+    }
     let Told {
         to_its_parent,
         to_itself,
