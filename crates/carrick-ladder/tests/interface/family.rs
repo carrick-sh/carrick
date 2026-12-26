@@ -385,7 +385,7 @@ fn sys_exec<S: Sys>(cx: &mut Cx<'_, S>, words: UserRange) -> Result<(), Early> {
     let sole = cx.narrow()?;
     let old = cx.commit_space(&sole, new);
     *cx.regs() = UserRegs::start(stack, top);
-    cx.extra(|extra| *extra = Default::default());
+    cx.begin_extra();
     cx.reopen(sole);
     old.release(&mut cx.at);
     Ok(())
