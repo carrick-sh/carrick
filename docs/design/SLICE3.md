@@ -1442,17 +1442,19 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 **Where each of these is tested.** The images come from a registry the first time, and no check may depend on somebody else's server. So whatever needs one is ignored in an ordinary run: `cargo test -p carrick-ladder --test images --test slice3 -- --include-ignored` runs it.
 
-| What | Test |
-|---|---|
-| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` |
-| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT`, each byte that goes through a pipe, and standard error | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` |
-| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` |
-| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` |
-| Two containers on one image | `a_neighbour_is_killed` |
-| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` |
-| 2,000 starts | `nothing_is_left_of_two_thousand_starts` |
-| The counts | `a_start_costs_exactly_this`, for a program of ours, in every run. `what_a_start_costs`, for Debian's: how many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
-| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
+"Both" means that all of it has passed on x86-64 with KVM and on an M4 with macOS 27. On the M4 that was `--test images` with all that is ignored, at `f883953088`: 17 passed, in 18 seconds, with nothing beside it.
+
+| What | Test | Has run on |
+|---|---|---|
+| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` | both |
+| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT`, each byte that goes through a pipe, and standard error | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` | x86-64 only |
+| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` | both |
+| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` | both |
+| Two containers on one image | `a_neighbour_is_killed` | both |
+| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` | both |
+| 2,000 starts | `nothing_is_left_of_two_thousand_starts` | both |
+| The counts | `a_start_costs_exactly_this`, for a program of ours, in every run. `what_a_start_costs`, for Debian's: how many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest | both; the first one on x86-64 with KVM and on our own arm64 CPU |
+| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` | an M4, below |
 
 **The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured yet:
 

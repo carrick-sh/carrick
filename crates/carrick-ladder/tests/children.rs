@@ -1051,8 +1051,10 @@ fn kernel_memory_comes_back() {
 }
 /// So many rounds of `costs`.
 const ROUNDS: u64 = 100;
-/// What [`ROUNDS`] rounds cost.
+/// What some rounds cost.
 struct Rounds {
+    /// So many.
+    rounds: i64,
     /// What a machine has done for twice as many, less what one has done for so many. So what it does once isn't in here.
     more: [i64; Count::ALL],
     /// All that the one with twice as many has done, from its boot to its end.
@@ -1068,7 +1070,17 @@ impl Rounds {
     /// code. So the list with the code gets one page more while both processes have it, and whoever sends that byte needs a list of
     /// its own. That happens once, however many rounds there are.
     fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> ([u64; 2], u64)) -> Rounds {
-        let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
+        Self::so_many(ROUNDS, cpus, what, pages, copied)
+    }
+    /// The same, for what takes long.
+    fn so_many(
+        rounds: u64,
+        cpus: u32,
+        what: &str,
+        pages: &[u64],
+        copied: impl Fn(u64) -> ([u64; 2], u64),
+    ) -> Rounds {
+        let [some, twice] = [rounds, 2 * rounds].map(|rounds| {
             let machine = machine(cpus, 64 << 20);
             let numbers: Vec<_> = iter::once(&rounds)
                 .chain(pages)
@@ -1085,6 +1097,7 @@ impl Rounds {
             without_who_was_first(&stop(machine), cpus, copied, both_write)
         });
         Rounds {
+            rounds: rounds as i64,
             more: array::from_fn(|n| twice.kernel[n] as i64 - some.kernel[n] as i64),
             whole: twice,
         }
@@ -1094,11 +1107,14 @@ impl Rounds {
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
         let wrong = want.iter().filter_map(|&(what, want)| {
             let did = self.more[what as usize];
-            let each = did as f64 / ROUNDS as f64;
-            (did != want * ROUNDS as i64)
+            let each = did as f64 / self.rounds as f64;
+            (did != want * self.rounds)
                 .then(|| format!("\n{what:?}: {each} in each round, and not {want}"))
         });
-        Self::nothing_is(wrong.collect(), &format!("{ROUNDS} rounds of {name}"))
+        Self::nothing_is(
+            wrong.collect(),
+            &format!("{} rounds of {name}", self.rounds),
+        )
     }
     /// So many turns are enough for each round, and so many more for all that `costs` does only once. It's for more than one CPU,
     /// where the number depends on who is faster.
@@ -1113,7 +1129,7 @@ impl Rounds {
     /// many shows, for both.
     #[track_caller]
     fn cost_at_most(&self, name: &str, once: i64, most: i64) {
-        let rounds = 2 * ROUNDS as i64;
+        let rounds = 2 * self.rounds;
         let most_of_all = rounds * most + TURNS_OF_A_LAUNCH + once;
         let wrong = [Count::Switch, Count::Wake].into_iter().filter_map(|what| {
             let did = self.whole.kernel[what as usize] as i64;
@@ -1300,9 +1316,11 @@ fn a_start_costs_exactly_this() {
         most: 2 + SLEEPS_FOR_A_BYTE + 1,
         once: 0,
     };
+    // Our own arm64 CPU takes 0.15 s for each.
+    const STARTS: u64 = 25;
     alone(move || {
         for cpus in [1, 2] {
-            let rounds = Rounds::of(cpus, "exec", &[], |rounds| {
+            let rounds = Rounds::so_many(STARTS, cpus, "exec", &[], |rounds| {
                 ([rounds * copies as u64, rounds * lists as u64], rounds)
             });
             let name = format!("exec on {cpus} CPUs");
