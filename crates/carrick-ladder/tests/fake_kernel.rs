@@ -748,7 +748,7 @@ fn a_ready_program_does_not_wait_for_stock() {
     let it = Test {
         first: |row| {
             let frames = &Machine::memory().frames;
-            let other = CpuId(1 - FakeCpu::cpu().id.0);
+            let mut other = CpuId(1 - FakeCpu::cpu().id.0);
             wait_for(
                 || !frames.stock_stats(&mut row.at.lend()).filling && FakeCpu::sleeps(other),
                 "idle CPU never finished filling initial stock",
@@ -826,6 +826,7 @@ fn a_ready_program_does_not_wait_for_stock() {
                 );
                 row.end_of(&worker);
                 row.end_of(&keeper);
+                other = CpuId(1 - FakeCpu::cpu().id.0);
                 wait_for(
                     || !frames.stock_stats(&mut row.at.lend()).filling && FakeCpu::sleeps(other),
                     "idle CPU never finished refill after worker",
