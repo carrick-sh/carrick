@@ -21,8 +21,8 @@ use carrick_sync::{
     At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, check, index, must,
-    wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
+    must, wrong,
 };
 use core::{
     ptr::NonNull,
@@ -104,13 +104,15 @@ pub fn run_with<A: Arch>(
         }
         // SAFETY: the loader made it, and all its uses are atomic.
         let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
+        // SAFETY: as above, and it stays there as long as the machine.
+        let wall = unsafe { seen::<A>(record.wall).cast::<WallClock>().as_ref() };
         let kernel = must(
             Kernel::new(
                 &mut at,
                 kinds,
                 &Real::<A>::SCHEDULER,
                 seed,
-                Times::new(record),
+                Times::new(record, wall),
             )
             .ok(),
             "no memory for the kernel",

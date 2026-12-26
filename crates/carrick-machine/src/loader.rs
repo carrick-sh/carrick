@@ -3,7 +3,8 @@ use crate::{CpuCount, GuestRam, HostFacts, Machine, RegisterValue, most_ram, ram
 use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
-    REACH, Seed, SlotTable, Stumbling, TraceRing, bytes_of, planted, wrong,
+    REACH, Seed, Setting, SlotTable, Stumbling, TraceRing, WallClock, WallTime, bytes_of, planted,
+    wrong,
 };
 
 /// Whatever both sides use starts on a page of its own.
@@ -26,6 +27,8 @@ pub struct Start<'a> {
     pub cpus: CpuCount,
     pub facts: &'a HostFacts,
     pub seed: [u8; 32],
+    /// What the wall clock said when the counter was 0: [`wall_at_zero`](crate::wall_at_zero).
+    pub wall: WallTime,
     /// So many bytes for whoever starts the machine, such as a test. No kernel looks there.
     pub own: u64,
 }
@@ -106,7 +109,7 @@ impl KernelFile {
     /// of it is zero. If it doesn't all fit, it touches nothing.
     ///
     /// In this order: the kernel, the boot record, a crash record for each CPU, the slot table, a trace
-    /// ring for each CPU, the seed, a [`Stumbling`] in a build with planted mistakes, [`Start::own`]. What follows is free, and there are at least [`KERNEL_NEEDS`] bytes
+    /// ring for each CPU, the seed, the wall clock, a [`Stumbling`] in a build with planted mistakes, [`Start::own`]. What follows is free, and there are at least [`KERNEL_NEEDS`] bytes
     /// of it.
     pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, LoadError> {
         let mut places = Places {
@@ -123,6 +126,7 @@ impl KernelFile {
         let rings = if wrong!(RingsForOneCpu) { 1 } else { cpus };
         let trace = places.next::<TraceRing>(rings.into())?;
         let seed = places.next::<Seed>(1)?;
+        let wall = places.next::<WallClock>(1)?;
         let stumbling = if cfg!(carrick_planted) {
             places.next::<Stumbling>(1)?
         } else {
@@ -160,10 +164,12 @@ impl KernelFile {
             platform: start.facts.platform,
             seed: seed.0,
             stumbling: stumbling.0,
-            wall: start.facts.wall,
+            wall: wall.0,
         };
         write(ram, at, bytes_of(&record));
         write(ram, seed, &start.seed);
+        wall_clock(ram, &record).set(Setting::always(start.wall));
+        ram.wrote(wall, size_of::<WallClock>() as u64);
         let entry = EntryState {
             pc: self.entry,
             record: at.0,
@@ -173,6 +179,13 @@ impl KernelFile {
         };
         Ok(Loaded { entry, record, own })
     }
+}
+/// Where the host sets the guest's wall clock. Only for whoever has loaded a kernel into this RAM, and one of their threads at a time.
+#[expect(clippy::expect_used, reason = "the loader found room for it")]
+pub fn wall_clock<'a>(ram: &'a GuestRam, record: &BootRecord) -> &'a WallClock {
+    let place = ram.bytes(Gpa(record.wall), size_of::<WallClock>() as u64);
+    let place = place.ok().and_then(|place| place.view(0));
+    place.expect("the wall clock")
 }
 /// Hands out RAM from the front, however much there is.
 struct Places {

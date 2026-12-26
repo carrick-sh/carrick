@@ -28,17 +28,20 @@ impl Ticks {
         let part = part as u32;
         Duration::new(self.0 / hz, part)
     }
-    /// The first tick by which so much time has passed, so whoever waits for it never comes too early. If the counter can't come that far,
-    /// it's the last one there is. No machine lives that long.
-    pub fn after(since_zero: Duration, hz: NonZeroU64) -> Ticks {
-        const SECOND: NonZeroU128 = NonZeroU128::new(1_000_000_000).unwrap();
-        let ticks = since_zero.as_nanos().saturating_mul(u128::from(hz.get()));
-        let whole = if wrong!(ATimeComesTooEarly) {
-            ticks / SECOND
+    /// The first tick at which the counter has run for so long. So [`since_zero`](Ticks::since_zero) says at least `time` then, and
+    /// less one tick before. `None` if the counter can't count that far.
+    pub fn after(time: Duration, hz: NonZeroU64) -> Option<Ticks> {
+        const SECOND: u128 = 1_000_000_000;
+        let hz = u128::from(hz.get());
+        // The first is less than 2¹²⁸ - 2⁶⁵, and the second no more than 2⁶⁴. So nothing is lost.
+        let whole = u128::from(time.as_secs()).saturating_mul(hz);
+        let part = u128::from(time.subsec_nanos()).saturating_mul(hz);
+        let part = if wrong!(AMomentIsRoundedDown) {
+            part / SECOND
         } else {
-            ticks.div_ceil(SECOND.get())
+            part.div_ceil(SECOND)
         };
-        Ticks(u64::try_from(whole).unwrap_or(if wrong!(AFarTimeIsNow) { 0 } else { u64::MAX }))
+        u64::try_from(whole.saturating_add(part)).ok().map(Ticks)
     }
 }
 
@@ -56,6 +59,15 @@ impl WallTime {
             return WallTime(self.0.wrapping_add_unsigned(nanoseconds(by)));
         }
         WallTime(self.0.saturating_add_unsigned(nanoseconds(by)))
+    }
+    /// How much later it is than `earlier`, and nothing if it's before that.
+    pub fn since(self, earlier: WallTime) -> Duration {
+        // There are 584 years from the first time to the last. Whatever is further apart than half of them is that far.
+        let apart = self.0.saturating_sub(earlier.0);
+        if wrong!(BeforeIsAsFarAsAfter) {
+            return Duration::from_nanos(apart.unsigned_abs());
+        }
+        Duration::from_nanos(u64::try_from(apart).unwrap_or(0))
     }
     /// What it said so much earlier.
     #[must_use]

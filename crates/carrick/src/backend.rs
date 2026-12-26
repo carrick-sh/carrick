@@ -83,6 +83,9 @@ mod here {
         fn ram(&self) -> &Arc<GuestRam> {
             match *self {}
         }
+        fn now(&self) -> Ticks {
+            match *self {}
+        }
         fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
             match *self {}
         }

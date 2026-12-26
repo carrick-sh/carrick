@@ -126,7 +126,7 @@ soft CPU.
 | 7 | A terminal with job control, and packages from local files |
 | 8 | Packages from the internet, then compile and run: the proof |
 
-**Slice 1 is done, and we are working on slice 2.** There are no dates. The plan
+**Slices 1 to 3 are done, and we are working on slice 4.** There are no dates. The plan
 is in [docs/design/DESIGN.md](docs/design/DESIGN.md).
 
 ## Taking part

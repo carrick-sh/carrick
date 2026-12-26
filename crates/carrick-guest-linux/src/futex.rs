@@ -20,7 +20,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
 use carrick_sync::{At, Current, Ended, Level, MaySleep, Top, Until};
-use carrick_wire::{Ticks, must, wrong};
+use carrick_wire::{Ticks, WallTime, must, wrong};
 use table::{Awake, Moves, Rack, Sleeps, Table};
 
 mod table;
@@ -182,13 +182,13 @@ fn sleeps<S: Sys>(
     args: Asked,
 ) -> Result<FutexFound, Early> {
     let operation = args.operation;
-    let deadline = deadline(cx, operation, args.time_or_count)?;
+    let time = deadline(cx, operation, args.time_or_count)?;
     if !operation.is_there() {
         return Err(Errno::ENOSYS.into());
     }
     let bits = bits(operation, args.last)?;
     let whom = (args.number.futex_number()?, operation.among, bits);
-    wait(cx, me, whom, deadline, args.value.any())?;
+    wait(cx, me, whom, time, args.value.any())?;
     Ok(FutexFound(0))
 }
 /// `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`: some wake, and some sleep on at another number.
@@ -235,23 +235,25 @@ fn wakes_at_two<S: Sys>(
     };
     Ok(FutexFound(woken.saturating_add(more)))
 }
-/// `None` if it may take for ever.
+/// `None` if it may take for ever. `Some(None)` if a time was given that is further than the counter can count.
 fn deadline<S: Sys>(
     cx: &mut Cx<'_, S>,
     operation: FutexOperation,
     at: Arg,
-) -> Result<Option<Ticks>, Early> {
+) -> Result<Option<Option<Ticks>>, Early> {
     let Some(at) = at.place_or_null::<TimeSpec>() else {
         return Ok(None);
     };
     let time = at.get(cx)?.duration().ok_or(Errno::EINVAL)?;
     let is_a_moment = operation.what == FutexCommand::WaitBits;
-    let when = match (is_a_moment, operation.by_the_wall) {
-        (true, true) => Moment::OnTheWall(time),
-        (true, false) => Moment::SinceZero(time),
-        (false, _) => Moment::FromNow(time),
+    let moment = match (is_a_moment, operation.by_the_wall) {
+        (true, true) => cx
+            .kernel()
+            .moment_on_the_wall(WallTime(0).saturating_add(time)),
+        (true, false) => Moment::since_zero(time),
+        (false, _) => cx.kernel().moment_after(time),
     };
-    Ok(Some(cx.kernel().tick_at(when)))
+    Ok(Some(cx.kernel().deadline(moment)))
 }
 fn bits(operation: FutexOperation, last: Arg) -> Result<FutexBits, Errno> {
     let names_some = [FutexCommand::WaitBits, FutexCommand::WakeBits].contains(&operation.what);
@@ -277,16 +279,16 @@ fn wait<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (at, among, bits): (UserVa, FutexAmong, FutexBits),
-    deadline: Option<Ticks>,
+    time: Option<Option<Ticks>>,
     expected: FutexNumber,
 ) -> Result<(), Early> {
-    let cut = if deadline.is_some() && !wrong!(ATimeBeginsAnew) {
+    let cut = if time.is_some() && !wrong!(ATimeBeginsAnew) {
         Cut::Interrupted
     } else {
         Cut::Restarts
     };
     let until = Until {
-        deadline,
+        deadline: time.flatten(),
         ..signal::until_a_signal()
     };
     let mut was_woken = false;

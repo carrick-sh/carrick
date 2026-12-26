@@ -36,6 +36,8 @@ mod futexes;
 mod handlers;
 #[path = "fake_linux/polls.rs"]
 mod polls;
+#[path = "fake_linux/sleeping.rs"]
+mod sleeping;
 #[path = "fake_linux/threads.rs"]
 mod threads;
 #[path = "fake_linux/vfork.rs"]
@@ -943,23 +945,36 @@ impl OneByOne {
     /// Lets go of these places one after the other, each time after all that can happen has happened. Says the last that the host
     /// has heard of the first process, and what was counted.
     fn goes_through(&mut self, all: &Family, begins: Begin, places: &[u64]) -> (News, Gaps) {
+        let places: Vec<_> = places.iter().map(|&at| (at, Ticks(0))).collect();
+        self.goes_through_in_time(all, begins, &places)
+    }
+    /// The same, and so much time passes before it lets go of each place. The clock stands still then.
+    fn goes_through_in_time(
+        &mut self,
+        all: &Family,
+        begins: Begin,
+        places: &[(u64, Ticks)],
+    ) -> (News, Gaps) {
         let counted = |host: &Host| {
             let counts = host.counts();
             [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
         };
         let before = counted(&self.host);
-        places.iter().for_each(|&at| self.host.hold(at));
+        places.iter().for_each(|&(at, _)| self.host.hold(at));
         self.ran += 1;
         let program = program(&all.0, begins.0);
         launch_linux(&mut self.host, self.ran, [0; 3], &program);
         self.slow.serve(&mut self.host, |_, _| ());
-        for (n, &at) in places.iter().enumerate() {
+        for (n, &(at, passes)) in places.iter().enumerate() {
             let mut held: Vec<_> = self.host.held().into_iter().map(|(_, at)| at).collect();
             held.sort();
             assert!(
                 held.contains(&at),
                 "nobody has come to place {n}: {held:x?}"
             );
+            if passes != Ticks(0) {
+                self.host.time_passes(passes)
+            }
             self.host.let_go(at);
             self.slow.serve(&mut self.host, |_, _| ())
         }
@@ -1970,15 +1985,20 @@ fn linux_ends_the_highest_number_first() {
         }
     })
 }
-/// clock_gettime(2) has their names. The coarse ones are 5 and 6.
-const MONOTONIC: [u64; 5] = [1, 4, 6, 7, 9];
-const REALTIME: [u64; 4] = [0, 5, 8, 11];
+/// clock_gettime(2) has their names.
+const MONOTONIC: [u64; 4] = [1, 4, 7, 9];
+const REALTIME: [u64; 3] = [0, 8, 11];
+const MONOTONIC_COARSE: u64 = 6;
+const REALTIME_COARSE: u64 = 5;
 /// When the clock stands still: after a day and some hours, and a tick.
 const THEN: Ticks = Ticks(100_000 * FakeCpu::HZ + 1);
 /// The same as seconds and nanoseconds. The tick is 41 2/3 ns, and nobody has reached the 42nd yet.
 const SINCE_ZERO: [u64; 2] = [100_000, 41];
 /// The same since 1970: `FakeCpu::WALL` is 1,600,000,000 s and 123,456,789 ns.
 const SINCE_1970: [u64; 2] = [1_600_100_000, 123_456_830];
+/// What the wall clock shows at zero, in whole seconds, and what is behind them.
+const SECONDS_AT_ZERO: u64 = SINCE_1970[0] - SINCE_ZERO[0];
+const NANOS_AT_ZERO: u64 = SINCE_1970[1] - SINCE_ZERO[1];
 impl Family {
     /// This clock has to show that.
     fn sees(&mut self, clock: u64, time: [u64; 2]) {
@@ -2009,7 +2029,7 @@ fn gaps_then(all: &Family, begins: Begin) -> Gaps {
     stop(one.host);
     gaps
 }
-/// There are two clocks, and all others are one of them. `clocks` compares them with each other on real Linux too, but it can't
+/// There are two clocks, and all others but the coarse ones are one of them. `clocks` compares them with each other on real Linux too, but it can't
 /// know what time it is.
 #[test]
 fn each_clock_shows_its_time() {
@@ -2028,6 +2048,52 @@ fn each_clock_shows_its_time() {
             Gaps::NONE,
             "nothing here is unwritten"
         )
+    })
+}
+/// The two coarse clocks go on only every 4 ms, and both at the same moment. Until then they show what the fine ones showed at that moment,
+/// so they are never ahead. `clocks` asks real Linux whether one is ahead, and it can't know when they go on.
+#[test]
+fn a_coarse_clock_stands_still_between_two_steps() {
+    const STEP: u64 = FakeCpu::HZ / 250;
+    /// Since the counter was 0, in seconds and nanoseconds.
+    type Sees = [u64; 2];
+    let all: [(&str, u64, Sees, Sees); 5] = [
+        ("a tick behind a step", 0, SINCE_ZERO, [100_000, 0]),
+        (
+            "a tick before the next",
+            STEP - 2,
+            [100_000, 3_999_958],
+            [100_000, 0],
+        ),
+        ("at the next", 1, [100_000, 4_000_000], [100_000, 4_000_000]),
+        (
+            "in the last of a second",
+            250 * STEP - STEP - 1,
+            [100_000, 999_999_958],
+            [100_000, 996_000_000],
+        ),
+        ("in the next second", 1, [100_001, 0], [100_001, 0]),
+    ];
+    alone("a_coarse_clock_stands_still_between_two_steps", || {
+        let mut one = OneByOne::on(linux_then(2));
+        for (name, passes, fine, coarse) in all {
+            one.host.time_passes(Ticks(passes));
+            let on_the_wall = |[its, rest]: Sees| {
+                let nanos = NANOS_AT_ZERO + rest;
+                let (whole, rest) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+                [SECONDS_AT_ZERO + its + whole, rest]
+            };
+            let mut all = Family::new();
+            let begins = all.here();
+            all.sees(MONOTONIC[0], fine);
+            all.sees(MONOTONIC_COARSE, coarse);
+            all.sees(REALTIME_COARSE, on_the_wall(coarse));
+            all.ends();
+            let (end, gaps) = one.goes_through(&all, begins, &[]);
+            assert_eq!(end, EXITED, "{name}: how the parent ended");
+            assert_eq!(gaps, Gaps::NONE, "{name}")
+        }
+        stop(one.host)
     })
 }
 /// A program can go on at another CPU at any time. So all of them show the same time, and here it stands still: a parent on one CPU
@@ -2073,8 +2139,13 @@ fn a_clock_never_goes_back() {
 fn a_clock_says_how_fine_it_is() {
     let mut all = Family::new();
     let begins = all.here();
-    for clock in MONOTONIC.into_iter().chain(REALTIME) {
-        let step = if matches!(clock, 5 | 6) { 4_000_000 } else { 1 };
+    let coarse = [MONOTONIC_COARSE, REALTIME_COARSE];
+    for clock in MONOTONIC.into_iter().chain(REALTIME).chain(coarse) {
+        let step = if coarse.contains(&clock) {
+            4_000_000
+        } else {
+            1
+        };
         all.does([CLOCK_GETRES, clock, GIVES.into()]);
         all.finds(&[0, step])
     }

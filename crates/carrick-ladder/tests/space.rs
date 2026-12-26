@@ -142,6 +142,10 @@ fn new_pages_here_and_there_come_alone() {
     passes("new_pages_here_and_there_come_alone", 50);
 }
 #[test]
+fn a_new_page_takes_few_holds() {
+    passes("a_new_page_takes_few_holds", 20);
+}
+#[test]
 fn new_pages_stay_in_their_place() {
     passes("new_pages_stay_in_their_place", 200);
 }

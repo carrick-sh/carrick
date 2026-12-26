@@ -6,12 +6,12 @@ carrick_wire::mistakes! {
     WallIsForgotten => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",
         "carrick-ladder the_wall_clock_is_the_hosts" says "the host's wall clock says"];
+    /// A clock that goes on in steps shows its next one. A program looks at a fine clock behind it, and that says it's earlier.
+    ACoarseClockIsAhead => [
+        "carrick-ladder a_coarse_clock_stands_still_between_two_steps" says "a tick behind a step: how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "clocks: not as on Linux"];
     /// The kernel takes the counter for twice as fast as it is. All its clocks still agree.
     EveryClockIsSlow => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",
         "carrick-ladder the_wall_clock_is_the_hosts" says "carrick's clock went on by"];
-    /// Whoever sleeps for a time wakes when the machine is so old. So most of them don't sleep at all.
-    ASleepBeginsWithTheMachine => ["carrick-kernel time::tests::a_moment_is_one_tick" says "a sleep begins now"];
-    /// A time on the wall clock counts from the start of the machine. So whoever sleeps until then sleeps for more than fifty years.
-    TheWallBeginsWithTheMachine => ["carrick-kernel time::tests::a_moment_is_one_tick" says "the counter was 0 at"];
 }

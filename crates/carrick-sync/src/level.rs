@@ -49,7 +49,7 @@ pub type NameL = Rank<10>;
 pub type SizeL = Rank<12>;
 /// Who may change what is mapped in a space. That may be a lot.
 pub type ChangeL = Rank<15>;
-/// A space's mappings. Its holder is prompt.
+/// A space's mappings, its pages and its page tables. Its holder is prompt.
 pub type LayoutL = Rank<20>;
 /// No lock: what runs at a drain point may take any spinlock, but can't sleep, wait or allocate.
 pub type Drain = Rank<25>;
@@ -66,8 +66,6 @@ pub type MembersL = Rank<50>;
 pub type ObjectL = Rank<60>;
 /// A memory object's pages.
 pub type PagesL = Rank<75>;
-/// A space's page-table entries.
-pub type TablesL = Rank<80>;
 /// The clock.
 pub type TimerL = Rank<85>;
 /// A CPU's run queue.
@@ -104,7 +102,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TablesL TimerL CpuL HeapL NodeL);
+spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TimerL CpuL HeapL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.

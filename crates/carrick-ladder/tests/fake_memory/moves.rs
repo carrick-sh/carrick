@@ -418,13 +418,23 @@ fn a_block_that_nobody_reaches_goes() {
     })
 }
 
-/// A move and a forget go over 13 blocks, and each page there has been touched. That's more than one hold of a spinlock may take. A step is a
-/// page, an entry of a page table or one of a map.
+/// A move and a forget go over 13 blocks, and each page there has been touched. That's more than one hold of a spinlock may take, and none
+/// takes so much. Nor does any hold of the list of what is mapped, for which the program's other threads wait. A step is a page, an entry of a
+/// page table or one of a map.
 #[test]
 fn no_hold_is_too_long() {
     const LEN: usize = 13 * BLOCK;
     const LIMIT: u64 = STEPS_IN_ONE_HOLD as u64;
     const _: () = assert!(LEN as u64 > LIMIT);
+    fn few<R>(what: &str, does: impl FnOnce() -> R) -> R {
+        let ((done, spins), sleeps) = Fake::longest_way(|| Fake::longest_hold(does));
+        println!("{what} holds a spinlock for {spins} steps at most, and the list for {sleeps}");
+        assert!(
+            spins <= LIMIT && sleeps <= LIMIT,
+            "too many steps in one hold of {what}: {spins}, and {sleeps} for the list"
+        );
+        done
+    }
     alone("moves::no_hold_is_too_long", || {
         once(48 << 20, |cx| {
             let space = Active::own(cx);
@@ -434,22 +444,11 @@ fn no_hold_is_too_long() {
             let places = [0, 14 * BLOCK, 28 * BLOCK + 5];
             for to in places.windows(2) {
                 let [from, to] = [to[0], to[1]].map(|first| here((first, LEN)));
-                let (done, steps) =
-                    Fake::longest_hold(|| relocate(cx, &space, from, to, Leaves::Nothing));
-                println!("a move holds a lock for {steps} steps at most");
-                assert_eq!(done, Ok(()));
-                assert!(
-                    steps <= LIMIT,
-                    "too many steps in one hold of a move: {steps}"
-                )
+                let done = few("a move", || relocate(cx, &space, from, to, Leaves::Nothing));
+                assert_eq!(done, Ok(()))
             }
-            let (done, steps) = Fake::longest_hold(|| forget(cx, &space, here((places[2], LEN))));
-            println!("a forget holds one for {steps}");
+            let done = few("a forget", || forget(cx, &space, here((places[2], LEN))));
             assert_eq!(done, Ok(()));
-            assert!(
-                steps <= LIMIT,
-                "too many steps in one hold of a forget: {steps}"
-            );
             assert_eq!(
                 byte(cx, &space, places[2] as u64),
                 Some(0),

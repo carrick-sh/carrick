@@ -43,36 +43,48 @@ fn a_year_is_right_to_the_nanosecond() {
     }
 }
 
-/// Whoever waits for a time wakes at the first tick by which it has passed. If the counter can't count so far, that's its last one.
+/// Whoever waits for a moment goes on at the first tick that isn't too early, at each speed that a counter has.
 #[test]
-fn the_tick_of_a_time_is_never_early() {
-    let nano = Duration::from_nanos(1);
-    let seconds = [0, 1, 6, 7, YEAR, 100 * YEAR].map(Duration::from_secs);
-    let near = seconds.map(|time| [time.saturating_sub(nano), time, time + nano]);
-    let far = [Duration::from_secs(i64::MAX as u64), Duration::MAX];
+fn no_moment_comes_too_early() {
+    let times = [0, 1, 2, 999_999_999, 1_000_000_000, 1_000_000_001, u64::MAX];
+    let year = Duration::from_secs(YEAR);
+    let times = times.map(Duration::from_nanos).into_iter();
     for speed in SPEEDS {
-        for time in near.into_iter().flatten().chain(far) {
-            let Ticks(tick) = Ticks::after(time, hz(speed));
-            // Ticks and times, both in billionths of a tick.
-            let is = |ticks: u64| u128::from(ticks) * SECOND;
-            let wants = time.as_nanos().saturating_mul(speed.into());
-            if wants > is(u64::MAX) {
-                assert_eq!(
-                    tick,
-                    u64::MAX,
-                    "{time:?} at {speed} Hz is further than the counter can count"
+        for time in times.clone().chain([year, year + Duration::from_nanos(1)]) {
+            let Some(Ticks(first)) = Ticks::after(time, hz(speed)) else {
+                let whole = u128::from(time.as_secs()) * u128::from(speed);
+                assert!(
+                    whole > u128::from(u64::MAX) - u128::from(speed),
+                    "{time:?} at {speed} Hz: the counter gets there"
                 );
                 continue;
-            }
+            };
+            let shows = |ticks| Ticks(ticks).since_zero(hz(speed));
             assert!(
-                is(tick) >= wants,
-                "{time:?} at {speed} Hz: tick {tick} is too early"
+                shows(first) >= time,
+                "{time:?} at {speed} Hz: tick {first} is too early"
             );
-            let before = tick.checked_sub(1);
-            let late = before.is_some_and(|before| is(before) >= wants);
-            assert!(!late, "{time:?} at {speed} Hz: tick {tick} is too late");
+            if let Some(before) = first.checked_sub(1) {
+                assert!(
+                    shows(before) < time,
+                    "{time:?} at {speed} Hz: tick {first} is later than it has to be"
+                );
+            }
         }
+        assert_eq!(Ticks::after(Duration::MAX, hz(speed)), None, "{speed} Hz");
     }
+}
+/// How far two times on the wall are apart, and nothing if the second one is later.
+#[test]
+fn a_wall_clock_says_how_long_ago_that_was() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let since = |a: i64, b: i64| WallTime(a).since(WallTime(b));
+    assert_eq!(WallTime(-5).saturating_add(day).since(WallTime(-5)), day);
+    assert_eq!(since(3, 3), Duration::ZERO);
+    assert_eq!(since(3, 4), Duration::ZERO, "it's later");
+    assert_eq!(since(i64::MIN, i64::MAX), Duration::ZERO, "much later");
+    let far = Duration::from_nanos(i64::MAX.unsigned_abs());
+    assert_eq!(since(i64::MAX, i64::MIN), far, "as far as anybody can say");
 }
 
 #[test]

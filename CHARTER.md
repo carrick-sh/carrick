@@ -67,7 +67,9 @@ commit.
     Work counts, such as trips to the host for each call, are exact and block
     every change. The comparison with Docker runs at the end of each slice, and
     a slice that misses the target can't close. A shared host folder is compared
-    with the same folder shared into Docker.
+    with the same folder shared into Docker. On x86-64, carrick and Docker run in
+    the same virtual machine, like for like. Nothing waits for a run on bare metal.
+    (Owner, 2026-12-26)
 13. **Soft CPUs have a time limit instead.** They must finish the first proof,
     the compile included, inside a limit that is set once there are
     measurements.

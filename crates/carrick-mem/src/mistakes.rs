@@ -59,6 +59,13 @@ carrick_wire::mistakes! {
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
     AnUnmapTellsNobody => ["carrick-ladder a_touch_waits_for_the_flush_of_an_unmap"
         says "no memory, and some was on its way back"];
+    /// The first touch of a new page puts the empty place there on the list of what goes back. So its CPU says that memory is on its way,
+    /// and takes a spinlock once more to say that all of it is back.
+    AnEmptyPlaceIsOnItsWay => [
+        "carrick-ladder rows::a_new_page_takes_few_holds"
+            says "holds of a spinlock for the new page",
+        "carrick-ladder a_new_page_takes_few_holds"
+            says "holds of a spinlock for the new page"];
     /// A list goes, and says so only once all its pages have been counted down.
     AListTellsNobody => ["carrick-ladder a_touch_waits_for_a_list_that_goes_at_a_copy"
         says "no memory, and a list was on its way back"];
@@ -999,7 +1006,8 @@ carrick_wire::mistakes! {
     /// The same while it makes everything ready.
     AMoveGetsReadyInOneGo => [
         "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Moved"];
-    /// All entries of a move go in one hold of the lock on the page tables, however long it is. So every other CPU may wait for that.
+    /// All entries of a move go in one hold of the list, however long it is. So each thread of the program that touches a page waits for
+    /// all of that.
     AMoveKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a move"];
     /// The same for pages that are forgotten.
     AForgetKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a forget"];

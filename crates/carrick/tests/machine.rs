@@ -18,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     sync::{Arc, LazyLock},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[path = "machine/output.rs"]
@@ -1029,6 +1029,24 @@ fn shutdown_joins_every_thread() {
             assert!(matches!(program.wait(), Err(Error::Stopped)));
         }
     });
+}
+
+/// An embedder's clock is asked for as long as the machine runs, and by nobody after that.
+#[test]
+fn nobody_asks_for_the_time_after_the_end() {
+    alone(|| {
+        let mine = Arc::new(());
+        let its = mine.clone();
+        let builder = builder(KERNEL.clone()).wall_clock(move || {
+            assert!(Arc::strong_count(&its) > 1, "the test has it too");
+            SystemTime::now()
+        });
+        let machine = builder.start(LIMIT.time() / 2).unwrap();
+        assert_eq!(Arc::strong_count(&mine), 2, "the machine has the clock");
+        machine.shutdown(Duration::ZERO).unwrap();
+        let has = Arc::strong_count(&mine);
+        assert_eq!(has, 1, "a thread still has the embedder's clock");
+    })
 }
 
 #[test]

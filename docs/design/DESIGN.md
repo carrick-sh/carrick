@@ -419,7 +419,7 @@ impl<T: Pooled> Pool<T> {
     pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
 }
 
-pub struct Space<S: Sys> { change: Mutex<Notes, ChangeL, S>, layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
+pub struct Space<S: Sys> { change: Mutex<Notes, ChangeL, S>, root: <S::A as Arch>::Root, layout: RwMutex<Layout<S>, LayoutL, S> }  // the page tables are in `Layout`
 pub struct MemObject<S: Sys> { back: Back<S> }
 enum Back<S: Sys> { Image { image: ImageBytes, file: FileBytes }, Zeros { len: Pages, touched: Locked<Touched<S>, PagesL, S> } }  // slice 9 adds a live file
 /// `Everybodys` is an object's own page: all who have it may write there. An image's is never written, counted or freed.
@@ -712,7 +712,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **1. `write(1, "hi")`** (slice 1). `Arch::enter_user` returns `Trap::Syscall` → `ThreadRole::syscall`, where `self` is a `LinuxThread` → `sys_write` → descriptor table → `stream.out.wait(Turn)` → `Transfer::get` into the stream's buffer → `stream.out.with(commit)`, which grants the stream's own send node → at the drain point `Channel::granted` → `HostPort::start(send slot)` → `ring` → `Arch::doorbell` ⇒ `Bell::ring` copies the slot, parses it once, queues it, and the CPU goes back in. The reactor writes → `ReplyTo::send` → `Backend::interrupt` ⇒ `drain` → `stream.out.with(room is back)`. *One exit. Later writes, made while that `Send` is out, share the next.*
 
-**2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `read` asks for the file's size → claims its stretch in one short hold of the position → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock (shared), the mapping's private pages and `TablesL`, fills the entry and copies in that hold. *Ranks 8, 20, 70, 80. No exit: if the host has to read its disk, its own kernel does that underneath.*
+**2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `read` asks for the file's size → claims its stretch in one short hold of the position → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock, which has the mapping's private pages and the page tables, fills the entry and copies in that hold. *Ranks 8 and 20. No exit: if the host has to read its disk, its own kernel does that underneath.*
 
 **3. A dynamically linked program: fork, exec, exit** (slices 2 and 3).
 1. **Fork.** `Space::duplicate`: layout lock held alone → `Tables::change` → `Shootdown::release` → copy the page references. Under `FamilyL`: `ForkReady::commit`, which first asks the family whether a signal was sent to the whole group (4.6), and then looks for a kill → the family gets the child's process and thread. The child runs once that lock is open. Its tables are empty, so its first instruction faults and `resolve` fills the entry.
