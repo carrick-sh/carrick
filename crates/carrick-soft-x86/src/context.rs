@@ -2909,7 +2909,15 @@ pub(crate) fn prepare_block(
         if is_avx {
             // Without the host's instruction there is no leaf, and the step is #UD.
             if crate::avx::needs_leaf(&d.raw) && crate::avx::host_has(&d.raw) {
-                leaves.push(insns.len(), &crate::avx::image(&d.raw).map_err(failed)?);
+                let image = crate::avx::image(&d.raw).map_err(failed)?;
+                if wrong!(AvxFormsKeepMemory) {
+                    static KEPT: std::sync::Mutex<Vec<Box<[u8]>>> =
+                        std::sync::Mutex::new(Vec::new());
+                    if let Ok(mut kept) = KEPT.lock() {
+                        kept.push(vec![0x90u8; 4096].into_boxed_slice());
+                    }
+                }
+                leaves.push(insns.len(), &image);
             }
         } else if crate::decode::is_fp_arithmetic(&d.raw)
             || crate::decode::is_x87(&d.raw)
