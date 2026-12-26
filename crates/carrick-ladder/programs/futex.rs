@@ -970,8 +970,8 @@ fn pi() {
     extern "C" fn owns(_: u64) {
         must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
         STEP.set(1);
-        // Whoever waits for it says so in the number.
-        until(|| LOCK.get() as u32 & FUTEX_WAITERS != 0);
+        // FUTEX_WAITERS is there after FUTEX_TRYLOCK_PI too, and then nobody waits yet.
+        until(|| LOCK.wake(1) != 0);
         must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
     }
     let owner = Thread::new(owns, 0);
@@ -1017,8 +1017,8 @@ fn pi() {
     extern "C" fn dies(_: u64) {
         must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
         STEP.set(2);
-        // FUTEX_WAITERS comes before Linux knows whom the other thread waits for. FUTEX_WAKE finds it only when it sleeps, and says
-        // that this isn't the way to wake it.
+        // FUTEX_WAITERS comes before Linux knows whom the other thread waits for. FUTEX_WAKE finds it only once it's in the queue, and
+        // says that this isn't the way to wake it.
         until(|| LOCK.wake(1) != 0);
     }
     LOCK.set(0);
@@ -1135,8 +1135,8 @@ extern "C" fn takes(lock: u64) {
     must(call(FUTEX, [lock, LOCK_PI | PRIVATE]));
     must(call(FUTEX, [lock, UNLOCK_PI | PRIVATE]));
 }
-/// A thread that waits for this lock. Somebody has it, and gives it back later. It sleeps when this comes back: only then FUTEX_WAKE
-/// says that this isn't the way to wake it.
+/// A thread that waits for this lock. Somebody has it, and gives it back later. It's in the queue when this comes back: only then
+/// FUTEX_WAKE says that this isn't the way to wake it.
 fn waits_for(lock: &'static Word) -> Thread {
     let thread = Thread::new(takes, lock.at());
     until(|| lock.wake(1) != 0);
@@ -1149,8 +1149,7 @@ fn locks_by_hand() {
     extern "C" fn owns(_: u64) {
         LOCK.set(must(call(GETTID, [])) as u32);
         STEP.set(1);
-        until(|| LOCK.get() as u32 & FUTEX_WAITERS != 0);
-        // Without a waiter that Linux knows, the lock is still free after this, and whoever comes takes it.
+        until(|| LOCK.wake(1) != 0);
         must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
     }
     let me = must(call(GETTID, [])) as u32;
@@ -1188,13 +1187,19 @@ fn each_waits_for_the_other() {
     static SECOND: Word = Word::new(0);
     extern "C" fn takes_both(_: u64) {
         must(call(FUTEX, [SECOND.at(), LOCK_PI | PRIVATE]));
-        takes(FIRST.at());
-        must(call(FUTEX, [SECOND.at(), UNLOCK_PI | PRIVATE]));
+        let does = WAIT_REQUEUE_PI | PRIVATE;
+        must(call(FUTEX, [FROM.at(), does, 0, FOR_EVER, FIRST.at()]));
+        for lock in [&FIRST, &SECOND] {
+            must(call(FUTEX, [lock.at(), UNLOCK_PI | PRIVATE]));
+        }
     }
     title(b"another thread has a lock and waits for this one's, and this one wants that lock");
     must(call(FUTEX, [FIRST.at(), LOCK_PI | PRIVATE]));
+    BACK.begin();
     let thread = Thread::new(takes_both, 0);
-    until(|| FIRST.wake(1) != 0);
+    // Whoever comes last hears EDEADLK, and here that has to be this thread. If the other one asked for the lock by itself, nobody could say
+    // when Linux knows that it waits. So it sleeps somewhere else, and this thread puts it into the queue for its lock.
+    must(until_it_sleeps(|| requeue(1, FIRST.at(), 0)));
     for (words, does) in [
         (&b"  FUTEX_LOCK_PI "[..], LOCK_PI),
         (b"  FUTEX_LOCK_PI2 ", LOCK_PI2),

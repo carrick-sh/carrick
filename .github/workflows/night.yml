@@ -9,7 +9,7 @@ permissions:
 jobs:
   # Memory runs out at one place after another, and every wait takes a while (docs/design/SLICE2.md, 2.8): 20 times the
   # work of a pull request. If it's red, the log has the seed, the program and the place. To see it again:
-  # CARRICK_SEED=... CARRICK_ONLY=... CARRICK_STUMBLES=20 with the same command.
+  # CARRICK_SEED=... CARRICK_CASE=... CARRICK_ALONE=1 CARRICK_STUMBLES=20 with the same command.
   stumble:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -1,9 +1,9 @@
 {
   "program": "another",
   "arch": "aarch64",
-  "program_sha256": "1f0794ab2ccbd4e975606e7f59b5951fac3f7a5b52f1f9af08da05766b3f0c29",
+  "program_sha256": "8de6846780b3fd6fdc9c3e03ca7df3a6f701b0ff754d5d6db311890be005ab12",
   "brings": {
-    "another": "1f0794ab2ccbd4e975606e7f59b5951fac3f7a5b52f1f9af08da05766b3f0c29"
+    "another": "8de6846780b3fd6fdc9c3e03ca7df3a6f701b0ff754d5d6db311890be005ab12"
   },
   "kernel": "7.0.0-1020-azure",
   "status": {
@@ -17,9 +17,10 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "38b54349dc6d8094fb3931c18dbe383807cbe47e8c7ad9f308136543428430b8",
+    "by_sha256": "24f9d039ad2e49d7cc7c444e8273fd3906190de61e5a6a042c3c850f47f72d6e",
     "noticed": [
       24,
+      56,
       57,
       59,
       63,
@@ -31,13 +32,12 @@
       154,
       155,
       157,
+      167,
       172,
       220,
       221,
       260
     ],
-    "unnoticed": [
-      56
-    ]
+    "unnoticed": []
   }
 }

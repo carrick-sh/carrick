@@ -360,7 +360,10 @@ pub(crate) fn waitid<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: WaitidArgs,
-) -> Result<(), Early> {
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let (whom, options) = (args.whom.read(), args.options.read());
     if args.usage.read() != Word::ZERO {
         return Err(Early::Unwritten);

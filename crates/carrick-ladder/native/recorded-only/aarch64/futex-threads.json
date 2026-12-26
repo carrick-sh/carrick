@@ -1,7 +1,7 @@
 {
   "program": "futex",
   "arch": "aarch64",
-  "program_sha256": "e8e2095c1c1913ade92c32ab5fc41fef865682016ee7ae35fbb57332900043f6",
+  "program_sha256": "692995ed6b21787533475e621a3c8d255aca4295b2fbb71dcdba4aff4bf55672",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a6c25f221c57d1dfcac471aa2cb6db7b5cd594bba9e585a2a79fc628c489f488",
+    "by_sha256": "4c433b046ace1211be6f73b0287472af7773c70f3b898e70e0cd04c99357fe48",
     "noticed": [
       64,
       98,
