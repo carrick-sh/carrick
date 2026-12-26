@@ -26,6 +26,7 @@ scenarios! {
     two_cpus_and_a_frame_for_each = || enough::<ONE>(2, 2), Some(4), Some(4);
     three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3), Some(3);
     a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None, None;
+    the_next_in_line_has_heard_of_a_frame = the_next_has_heard::<ONE>, Some(3), Some(3);
     a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3), Some(3);
     two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3), Some(3);
     a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2), Some(2);
@@ -83,6 +84,24 @@ fn heard_of<const ONE: bool>() {
     let frame = take::<ONE>();
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
     drop(frame);
+    over(all)
+}
+/// Two CPUs want a frame, and two frames are on their way: one CPU's own, and one of a third CPU, which looks for none itself. This CPU has
+/// heard of that one. So it gets one too if it's the next in line, and isn't refused by what the first one waited for.
+fn the_next_has_heard<const ONE: bool>() {
+    let (world, mut all) = with_free::<ONE>(0);
+    let (own, another) = (all.pop(), all.pop());
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        drop(own);
+        drop(take::<ONE>().expect("no memory, and it had given a frame itself"))
+    });
+    beside::<ONE>(move || {
+        drop(another);
+        reach::<ONE>(1)
+    });
+    wait_for::<ONE>(1);
+    drop(take::<ONE>().expect("no memory, and the next in line had heard of a frame"));
     over(all)
 }
 /// The same, and a third CPU gives a piece of the heap, which is no frame. Whoever waits has to wait for the other one too.

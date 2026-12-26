@@ -457,10 +457,7 @@ enum Answer<S: Sys> {
 /// It goes up in the hold of the space's list that puts them there. Not before that: a look that comes in between doesn't find them, and
 /// has seen the new count. It never goes down, so whoever sees the same count twice knows that nothing came in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CameAlong(
-    /// Bare: a count of times.
-    u64,
-);
+pub(crate) struct CameAlong(u64);
 impl<S: Sys> State for FreeFrames<S> {
     type Want = Wish;
     type Got = Answer<S>;

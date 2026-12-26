@@ -52,8 +52,8 @@ carrick_wire::mistakes! {
     /// Whoever becomes the first in line is refused with the last one, though somebody has had something on the way since.
     TheNextOneIsRefusedToo => ["carrick-ladder the_next_in_line_is_not_refused_too"
         says "the next in line was refused as well",
-        "carrick-kernel model::memory::many::two_cpus_and_a_frame_for_each"
-            says "no memory, and nobody had more than one frame"];
+        "carrick-kernel model::memory::many::the_next_in_line_has_heard_of_a_frame"
+            says "no memory, and the next in line had heard of a frame"];
     /// Whoever comes takes a free frame, though others stand in line.
     PassesTheLine => ["carrick-ladder a_long_run_holds_nobody_up" says "somebody passed the line"];
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
