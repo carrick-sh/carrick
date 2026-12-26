@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             "it says what each call has answered, and goes on. Without its files it gives up",
         ),
         ..Facts::of(Case {
-            files: Files::Image,
+            files: Files::Of(Image::Small),
             ..Case::plain("no_sockets")
         })
     }],

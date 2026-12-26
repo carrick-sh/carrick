@@ -19,6 +19,8 @@ const PRIVATE: u64 = 2;
 const PRIVATE_ANONYMOUS: u64 = 0x22;
 const SHARED_ANONYMOUS: u64 = 0x21;
 const ONE: u64 = PAGE as u64;
+/// In the top byte, where arm64 lets a program keep a mark of its own. Not every call then looks away.
+const MARK: u64 = 1 << 62;
 
 #[track_caller]
 fn map(pages: u64, flags: u64) -> u64 {
@@ -66,6 +68,9 @@ fn mistakes() {
         (b"  no page ", at, 0, to),
         (b"  no page in a hole ", hole, 0, to),
         (b"  no page, and no place ", at, 0, NOWHERE),
+        (b"  no page of the kernel ", KERNELS, 0, to),
+        (b"  an address with a mark ", at | MARK, ONE, to),
+        (b"  a place with a mark ", at, ONE, to | MARK),
         (b"  a hole ", hole, ONE, to),
         (b"  a hole, and no place ", hole, ONE, NOWHERE),
         (b"  a hole, and a place of the kernel ", hole, ONE, KERNELS),
@@ -73,6 +78,12 @@ fn mistakes() {
         (b"  a place of the kernel ", at, ONE, KERNELS),
         (b"  a place that one may only read ", at, ONE, read_only),
         (b"  an address of the kernel ", KERNELS, ONE, to),
+        (
+            b"  an address of the kernel, and no place there ",
+            KERNELS,
+            ONE,
+            KERNELS,
+        ),
         (b"  the whole of what can be asked ", 0, u64::MAX, to),
         (b"  from here to the end ", at, u64::MAX, to),
         (
