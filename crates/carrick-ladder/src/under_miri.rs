@@ -122,6 +122,11 @@ impl<'a> List<'a> {
         let gone = (self.rows.iter())
             .filter(|row| !there(row) && !wrong!(ATestThatMiriRanHasGone))
             .map(|row| format!("scripts/miri.list has `{row}`, and there is no such test"));
+        let behind = (self.rows.iter())
+            .filter(|row| row.part == MISTAKES && !wrong!(NobodyReadsBehindTheMistakes))
+            .map(|row| {
+                format!("scripts/miri.list has `{row}` below `[{MISTAKES}]`, where nobody runs it")
+            });
         let empty = (self.parts.iter())
             .filter(|part| **part != MISTAKES && self.rows.iter().all(|row| row.part != **part))
             .map(|part| format!("scripts/miri.list has no test in the part `{part}`"));
@@ -136,7 +141,8 @@ impl<'a> List<'a> {
         let mistakes = (!self.parts.contains(&MISTAKES)).then(|| {
             format!("scripts/miri.list has no part `{MISTAKES}`, so nobody tries what shows only under Miri")
         });
-        Ok((gone.chain(empty).chain(forgotten).chain(mistakes)).collect())
+        let wrong = gone.chain(behind).chain(empty).chain(forgotten);
+        Ok(wrong.chain(mistakes).collect())
     }
 }
 /// Is this word in one of these files, or in a folder of them?
@@ -246,6 +252,55 @@ p t only_miri_runs_it
             "nobody misses it: {said:?}"
         );
         assert_eq!(errors("[one]\np t *\n[mistakes]"), [""; 0]);
+    }
+
+    /// There `miri.sh` has gone over to our lists of mistakes, and reads no further.
+    #[test]
+    fn a_test_behind_the_mistakes_is_an_error() {
+        let said = errors(&format!("{LIST}p t anybody_runs_it\n"));
+        let behind =
+            "scripts/miri.list has `p t anybody_runs_it` below `[mistakes]`, where nobody runs it";
+        assert_eq!(said, [behind], "it counts as one that runs");
+        let test = "p t only_miri_runs_it\n";
+        let said = errors(&format!("{}{test}", LIST.replace(test, "")));
+        assert_eq!(said.len(), 1, "it is there, but for nobody: {said:?}");
+        // Behind them there may be another part.
+        assert_eq!(
+            errors(&format!("{LIST}[two]\np t anybody_runs_it\n")),
+            [""; 0]
+        )
+    }
+
+    /// The script itself, with a list of ours and somebody who stands in for Cargo.
+    #[test]
+    #[cfg(unix)]
+    fn the_last_line_needs_no_end() {
+        use std::{env, process::Command};
+        const SCRIPT: &str = include_str!("../../../scripts/miri.sh");
+        const CARGO: &str =
+            "#!/bin/sh\necho running 1 test\nfor test; do :; done\necho \"$test\" >>ran\n";
+        let root = Folder::new("miri-sh").expect("a folder");
+        for (name, text) in [
+            ("scripts/miri.sh", SCRIPT),
+            ("scripts/miri.list", "[one] -Zflag\np t first\np t last"),
+            ("bin/cargo", CARGO),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder in it");
+            fs::write(&path, text).expect("a file in that");
+        }
+        let run = |what: &[&str]| {
+            let path = env::var("PATH").expect("where programs are");
+            let path = format!("{}:{path}", root.join("bin").display());
+            let mut sh = Command::new("sh");
+            sh.current_dir(&root).env("PATH", path).args(what);
+            sh.output().expect("sh")
+        };
+        assert!(run(&["-c", "chmod +x bin/cargo"]).status.success());
+        let out = run(&["scripts/miri.sh", "one"]);
+        assert!(out.status.success(), "{out:?}");
+        let ran = fs::read_to_string(root.join("ran")).expect("what ran");
+        assert_eq!(ran, "first\nlast\n", "it says that all is well: {out:?}")
     }
 
     #[test]

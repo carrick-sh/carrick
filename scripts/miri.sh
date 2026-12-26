@@ -49,7 +49,8 @@ run() {
 }
 
 ran=no
-while read -r line; do
+# The last line may lack its end. Then `read` has the line, and says that there is no more.
+while read -r line || [ -n "$line" ]; do
     case $line in
     '' | '#'*) continue ;;
     '['*)
