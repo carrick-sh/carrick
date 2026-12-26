@@ -87,6 +87,9 @@ carrick_wire::mistakes! {
         says "no memory, and a space was on its way",
         "carrick-kernel model::memory::one::a_cpu_still_has_the_space"
             says "no memory, and a space was on its way"];
+    /// A program was refused a page, and is alone in its space. The space has the only note, and the program's stack comes back a moment
+    /// after that.
+    TheThreadPassesItsNoteOn => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
     /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
     /// the last.
     TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
@@ -681,7 +684,7 @@ carrick_wire::mistakes! {
     ItComesWithoutAPlace => ["carrick-ladder shared_memory_comes_only_where_it_has_a_place" says "frames"];
     /// Another process maps shared memory, and nobody counts that it has the page too.
     ASecondHolderIsntCounted => ["carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a frame came back that wasn't out",
-        "carrick-ladder cases_that_run_already" says "a frame came back that wasn't out"];
+        "carrick-ladder programs_from_the_manuals" says "a frame came back that wasn't out"];
     /// The last mapping of shared memory goes, and its pages stay behind.
     AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.

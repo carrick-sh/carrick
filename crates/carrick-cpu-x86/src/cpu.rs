@@ -516,6 +516,11 @@ unsafe impl Arch for X86 {
         for (entry, page) in entries[first..].iter().zip(pages) {
             entry.store(page.start().0 | kind, Release);
         }
+        if wrong!(APageIsBelowTheStack)
+            && let Some(page) = spare
+        {
+            entries[first - 1].store(page.start().0 | kind, Release);
+        }
         let lowest = lowest(place);
         // SAFETY: mapped just now, out of frames that are nobody else's.
         (unsafe { KernelStack::new(lowest) }, spare)
