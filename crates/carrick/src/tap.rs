@@ -1808,6 +1808,10 @@ mod tests {
     /// When the last writer of a named pipe leaves and a later `O_NONBLOCK` open asks first,
     /// earlier readers still hear the end at once without waiting for the later open or a timer.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "there, poll doesn't hear a named pipe's end: #5112"
+    )]
     fn a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open() {
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -1902,40 +1906,42 @@ mod tests {
                 (3, 0, None),
                 "an earlier reader of a named pipe missed its end"
             );
-            // Also verify directly that non-front waiters are passed to `poll` even if the host's FIFO
-            // marks the later open ready too.
-            let (check_tap, mut check_woken) = Tap::new().unwrap();
-            let check = Lending::without_a_thread(check_tap.clone());
-            let (front, writer) = check.lent();
-            let behind = check.again(&front);
-            drop(writer);
-            check.recv(1, &front);
-            check.recv(2, &behind);
-            let behind_fd = behind.file.as_raw_fd();
-            let its = check_tap.clone();
-            let abort = check_tap.clone();
-            let check_thread = thread::spawn(move || {
-                its.run_with(&mut check_woken, move |fds| {
-                    if fds.contains(&behind_fd) {
-                        fds.iter().map(|&fd| fd == behind_fd).collect()
-                    } else {
-                        abort.end();
-                        vec![false; fds.len()]
-                    }
-                })
-            });
-            let check = Lending {
-                thread: Some(check_thread),
-                ..check
-            };
-            assert_eq!(
-                check.kernel.hears(),
-                (2, 0, None),
-                "an earlier reader of a named pipe missed its end"
-            );
-            check.ends();
         }
         lending.ends();
+    }
+    /// `poll` is asked about whoever waits behind the first one too, whatever a host says of a named pipe.
+    #[test]
+    fn whoever_waits_behind_is_asked_about_too() {
+        let (check_tap, mut check_woken) = Tap::new().unwrap();
+        let check = Lending::without_a_thread(check_tap.clone());
+        let (front, writer) = check.lent();
+        let behind = check.again(&front);
+        drop(writer);
+        check.recv(1, &front);
+        check.recv(2, &behind);
+        let behind_fd = behind.file.as_raw_fd();
+        let its = check_tap.clone();
+        let abort = check_tap.clone();
+        let check_thread = thread::spawn(move || {
+            its.run_with(&mut check_woken, move |fds| {
+                if fds.contains(&behind_fd) {
+                    fds.iter().map(|&fd| fd == behind_fd).collect()
+                } else {
+                    abort.end();
+                    vec![false; fds.len()]
+                }
+            })
+        });
+        let check = Lending {
+            thread: Some(check_thread),
+            ..check
+        };
+        assert_eq!(
+            check.kernel.hears(),
+            (2, 0, None),
+            "an earlier reader of a named pipe missed its end"
+        );
+        check.ends();
     }
     /// Inputs that still have a live/waiting program keep their leftover bytes past 16, dormant inputs stay
     /// bounded at 16, and a dormant input that a stopped program had begun to read is the last to lose its bytes.

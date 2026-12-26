@@ -214,7 +214,7 @@ carrick_wire::mistakes! {
     /// Every round starts from the smallest `InputId`, so an earlier ready input starves later ones.
     FirstInputAlwaysWins => ["carrick tap::tests::inputs_take_fair_turns" says "the first input took every turn before the second"];
     /// Only the first waiter of each lent input is passed to `poll`, so an earlier reader of a named pipe misses its end behind a later open.
-    OnlyFrontWaiterIsPolled => ["carrick tap::tests::a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open"
+    OnlyFrontWaiterIsPolled => ["carrick tap::tests::whoever_waits_behind_is_asked_about_too"
         says "an earlier reader of a named pipe missed its end"];
     /// Leftover bytes are capped at 16 across active and dormant inputs alike, evicting by age even when a program still waits for them.
     ActiveInputLosesItsRest => ["carrick tap::tests::active_inputs_keep_their_leftover_bytes_past_sixteen"
