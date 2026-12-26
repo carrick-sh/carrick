@@ -47,9 +47,12 @@ impl Key {
 struct Sleepers(Option<Wake>);
 struct Wake {
     key: Key,
-    /// Bare: so many more may go, and so many have been woken.
+    /// So many more may go.
+    ///
+    /// Bare: a count of threads.
     left: u32,
-    woken: u32,
+    /// So many have been woken.
+    woken: Woken,
 }
 impl State for Sleepers {
     type Want = Key;
@@ -58,12 +61,12 @@ impl State for Sleepers {
     fn ready(&self, want: &Key) -> bool {
         let Some(wake) = &self.0 else { return false };
         let is_there = wake.key == *want || wrong!(AWakeFindsAnybody);
-        is_there && (wake.left > 0 || wrong!(WakesOneTooMany) && wake.woken < 2)
+        is_there && (wake.left > 0 || wrong!(WakesOneTooMany) && wake.woken.0 < 2)
     }
     fn take(&mut self, _: &Key) {
         if let Some(wake) = &mut self.0 {
             wake.left = wake.left.saturating_sub(1);
-            wake.woken = wake.woken.saturating_add(1)
+            wake.woken = Woken(wake.woken.0.saturating_add(1))
         }
     }
 }
@@ -83,12 +86,12 @@ impl<S: Sys> Futexes<S> {
         let wake = Wake {
             key,
             left: most.get(),
-            woken: 0,
+            woken: Woken(0),
         };
         self.all.pulse(
             at,
             |now| now.0 = Some(wake),
-            |now| Woken(now.0.take().map_or(0, |wake| wake.woken)),
+            |now| now.0.take().map_or(Woken(0), |wake| wake.woken),
         )
     }
 }

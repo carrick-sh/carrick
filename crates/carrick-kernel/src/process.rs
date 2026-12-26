@@ -551,6 +551,8 @@ pub(crate) struct Members<S: Sys> {
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
     /// So many of them haven't said yet that they go.
+    ///
+    /// Bare: a count of threads.
     stay: u32,
     /// How the last one that stayed says that the process has ended. Whoever ends it after that changes nothing, but still tells the
     /// others, who may wait for something on their way out.
