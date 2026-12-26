@@ -3299,6 +3299,70 @@ fn a_sleeping_writer_hears_of_its_flag() {
         in_this_order(all, begins, &[FIRST])
     })
 }
+/// The same for standard output, with both `write` and `writev`. `O_NONBLOCK` alone wakes nobody; once the host takes some bytes,
+/// the child fills the room, looks at its flag again, and answers how much went in without waiting for more room.
+#[test]
+fn a_sleeping_output_writer_hears_of_its_flag() {
+    const THIRD: u64 = SECOND + 8;
+    alone("a_sleeping_output_writer_hears_of_its_flag", || {
+        let mut host = linux_with(2);
+        for (job, use_writev, want, take) in [
+            (1, false, FULL + 2 * PAGE, PAGE),
+            (2, true, FULL + 3 * PAGE, 2 * PAGE),
+        ] {
+            let mut all = Family::new();
+            let child = all.here();
+            if use_writev {
+                all.lists(LIST, &[(FAR, FULL as u64), (FAR, (want - FULL) as u64)]);
+                all.moves(WRITEV, [1, 2], LIST, bytes(FULL + take));
+            } else {
+                all.moves(WRITE, [1, want as u32], FAR, bytes(FULL + take));
+            }
+            all.ends();
+            let begins = all.here();
+            all.forks(child, 2);
+            all.comes_to(FIRST);
+            never_waits(&mut all, 1);
+            all.comes_to(SECOND);
+            all.waits_for_a_good_one(2);
+            all.comes_to(THIRD);
+            all.ends();
+
+            let mut slow = Slow::new(take);
+            for at in [FIRST, SECOND, THIRD] {
+                host.hold(at);
+            }
+            launch_as(&mut host, LINUX, job, [0, 1, 0], &program(&all.0, begins.0));
+            let is_send = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
+            let sends = slow.keep(&mut host, is_send);
+            let [send] = <[Asked; 1]>::try_from(sends).expect("one Send while the stream fills");
+            only_one_is_at(&host, FIRST);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, SECOND);
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held(), [], "O_NONBLOCK alone woke the writer");
+            // Take only `take` bytes, and hold the next `Send`: the writer must finish once it fills those `take` bytes.
+            slow.take(&mut host, send);
+            slow.take_bytes(&mut host);
+            let more = slow.keep(&mut host, is_send);
+            only_one_is_at(&host, THIRD);
+            host.let_go(THIRD);
+            for send in more {
+                slow.take(&mut host, send);
+            }
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
+            assert_eq!(
+                slow.closed.concat().len(),
+                FULL + take,
+                "how many bytes went out"
+            );
+        }
+        stop(host)
+    })
+}
 /// Two children sleep in an empty pipe. `O_NONBLOCK` comes, and then one byte. The first child gets it, and the second one looks
 /// and sleeps on, until the last writer has gone. The same on real Linux, 60 times of 60.
 #[test]
