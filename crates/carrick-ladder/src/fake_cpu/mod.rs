@@ -840,7 +840,9 @@ unsafe impl Arch for FakeCpu {
     const STACKS: usize = 1024;
     /// 16 KiB (4 frames), matching arm64's hypervisor stage-2 grain so lock-hold and buddy tests
     /// see the real smallest stock step.
-    const STOCK_STEP: Pages = Pages(4);
+    // Exercise arm64's 16 KiB step in normal builds; under Miri use 2 MiB (like x86-64) so 64 MiB
+    // fake machines fill stock in 8 steps instead of 1,024 while still covering all stock paths.
+    const STOCK_STEP: Pages = if cfg!(miri) { Pages(512) } else { Pages(4) };
     /// A stack is beside RAM. But as on a real CPU, nobody else may use its frames meanwhile, and one table for every 64
     /// places is gone for good.
     unsafe fn map_stack(

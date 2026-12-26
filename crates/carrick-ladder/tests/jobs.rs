@@ -608,6 +608,9 @@ fn an_answer_without_an_interrupt() {
 fn a_program_kills_another_one() {
     alone("a_program_kills_another_one", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Let CPU 0 finish filling stock and fall asleep so `launch` deterministically wakes it
+        // and sets `coming` (which `StaysOnItsWay` must leave set).
+        serve(&mut host, &mut slow);
         let first = [
             STUCK_CHILD,
             Step::Load(NEXT),

@@ -822,8 +822,10 @@ carrick_wire::mistakes! {
     StockIgnoresReturnedFrames => ["carrick-ladder stock_target_follows_use_and_returned_frames"
         says "returned frames should count as ready"];
     /// Stocking ignores the 1/16 free-memory reserve.
-    StockIgnoresReserve => ["carrick-ladder stock_keeps_free_reserve"
-        says "must keep the reserve untouched"];
+    StockIgnoresReserve => [
+        "carrick-ladder stock_keeps_free_reserve" says "must keep the reserve untouched",
+        "carrick-ladder stock_keeps_free_reserve_with_batch_in_flight"
+            says "must keep the reserve untouched"];
     /// Stocking ignores its target and keeps claiming until memory is gone.
     StockNeverRests => ["carrick-ladder stock_target_follows_use_and_returned_frames"
         says "stocking must stop at target"];
@@ -835,7 +837,13 @@ carrick_wire::mistakes! {
         "carrick-kernel model::memory::many::stock_waits_for_in_flight_batch"
             says "no memory, and a stock batch was in flight",
         "carrick-ladder stock_waits_for_in_flight_batch"
-            says "no memory, and a stock batch was in flight"];
+            says "no memory, and a stock batch was in flight",
+        "carrick-ladder a_long_run_waits_for_its_in_flight_stock_buddy"
+            says "requester must wait in Line while upper buddy is in Now::Stocking",
+        "carrick-ladder a_page_fault_waits_for_in_flight_stock"
+            says "no memory, and a stock batch was in flight during page fault",
+        "carrick-ladder a_refusal_waits_until_in_flight_stock_commits"
+            says "no memory, and a stock batch was in flight before refusal"];
     /// The line checks only `free.runs` and overlooks freshly committed stock.
     ReadyIgnoresStock => ["carrick-ladder a_waiter_takes_newly_committed_stock"
         says "waited for drain even though stock was committed"];
@@ -847,7 +855,9 @@ carrick_wire::mistakes! {
         "carrick-ladder a_two_mib_run_split_at_top_is_still_found"
             says "split between free and stock at top was lost",
         "carrick-ladder a_run_split_between_free_and_stock_is_still_found"
-            says "split between free and stock was refused"];
+            says "split between free and stock was refused",
+        "carrick-ladder a_long_run_waits_for_its_in_flight_stock_buddy"
+            says "split between free and stock"];
     /// Mixed `Free + Stock` runs are not tracked in the buddy lists; `find` falls back to scanning
     /// `free.stock` linearly and exceeds `STEPS_IN_ONE_HOLD` when stock has many 16 KiB pieces.
     MixedSearchUnbounded => [

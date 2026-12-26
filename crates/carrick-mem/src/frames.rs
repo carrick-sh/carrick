@@ -719,12 +719,12 @@ impl<S: Sys> State for FreeFrames<S> {
     fn take(&mut self, wish: &Wish) -> Answer<S> {
         let frames = &S::memory().frames;
         let found = self.longest(wish.lengths, wish.owners);
+        self.line.next(frames.gives.load(Relaxed));
         let refill = if found.is_some() && self.maybe_start_filling(frames.all()) {
             Refill::Wake
         } else {
             Refill::Quiet
         };
-        self.line.next(frames.gives.load(Relaxed));
         let has_seen_all = |seen| seen == self.unused || wrong!(OneLookIsEnough);
         match found {
             Some(found) => Answer::Has(found, refill),
@@ -816,7 +816,9 @@ impl<S: Sys> FreeFrames<S> {
         if virgin < size {
             return None;
         }
-        let free = (all.0 as u64).saturating_sub(self.out);
+        let free = (all.0 as u64)
+            .saturating_sub(self.out)
+            .saturating_sub(self.stocking.0 as u64);
         let reserve = (all.0 as u64) / 16;
         if !wrong!(StockIgnoresReserve) && free.saturating_sub(size) < reserve {
             return None;
