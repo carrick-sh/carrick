@@ -28,6 +28,8 @@ pub mod gets_on;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
+#[cfg(not(target_os = "none"))]
+pub mod images;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;

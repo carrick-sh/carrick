@@ -16,6 +16,9 @@ use std::{
     sync::LazyLock,
 };
 
+/// Does a signal's handler run? Whoever writes handlers turns this over, in the same pull request: `SLICE3.md`, 3.13.
+pub const HANDLERS_RUN: bool = false;
+
 /// Linux's calls that do something: each has a file in `calls`. `tests/linux.rs` and `tests/features.rs` ask a running kernel for
 /// all the others, the second one without a real machine, and `docs/linux.md` has a line for each of these.
 pub static WRITTEN: LazyLock<Vec<Call>> =
