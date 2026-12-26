@@ -16,7 +16,7 @@ use carrick_linux::{About, Contents, Image, Packer, TreePath};
 use carrick_linux_abi::{Features, Gid, Mode, Uid, x86_64::*};
 use carrick_wire::{News, WallTime};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::CString,
     format,
     string::{String, ToString},
@@ -172,24 +172,36 @@ fn by_its_text(
         left = rest.into()
     }
 }
-/// All paths of up to five of these. The process's root is a folder of the image, and what is beside it has the same names. So
-/// whoever leaves the root finds the wrong ones.
-#[test]
-#[cfg_attr(miri, ignore = "it takes Miri minutes")]
-fn every_path_leads_where_it_should() {
-    const NAMES: [&str; 11] = [
-        ".",
-        "..",
-        "file",
-        "folder",
-        "to_folder",
-        "to_file",
-        "to_file_slash",
-        "to_nothing",
-        "to_up",
-        "to_root",
-        "circle",
-    ];
+const PATH_NAMES: [&str; 11] = [
+    ".",
+    "..",
+    "file",
+    "folder",
+    "to_folder",
+    "to_file",
+    "to_file_slash",
+    "to_nothing",
+    "to_up",
+    "to_root",
+    "circle",
+];
+/// Two disjoint halves of [`PATH_NAMES`] for depth 1, balancing the five folder-reaching names (2 vs 3).
+/// The first half contains `..`, `to_file_slash`, `to_nothing`, and `.` (reaching `to_root` and `to_folder/..` at depth 2-3),
+/// so `every_path_leads_where_it_should` still catches every planted mistake that names it.
+const FIRST_NAMES: [&[&str]; 2] = [
+    &[".", "..", "file", "to_file", "to_file_slash", "to_nothing"],
+    &["folder", "to_folder", "to_up", "to_root", "circle"],
+];
+const PATH_LASTS: [Last; 4] = [
+    Last::Follow,
+    Last::Itself,
+    Last::Make { follow: true },
+    Last::Make { follow: false },
+];
+
+/// The process's root (`own`) and the outer image (`whole`) that wraps it in `in/` with the same names beside it,
+/// so leaving the root finds the wrong nodes.
+fn path_trees() -> (Tree, Tree) {
     let own = [
         ("file", Is::File),
         ("folder", Is::Folder),
@@ -218,64 +230,166 @@ fn every_path_leads_where_it_should() {
     whole.insert("in".into(), Is::Folder);
     whole.insert("file".into(), Is::File);
     whole.insert("folder".into(), Is::Folder);
-    in_the_kernel("paths::tests::every_path_leads_where_it_should", |by| {
+    (own, whole)
+}
+
+#[derive(Clone, Copy)]
+struct PathSlice {
+    from: &'static str,
+    prefix: &'static str,
+    first: &'static [&'static str],
+}
+
+/// Visits every path of 1 to 5 names in `slice`, pruning only after `parts >= 2` when `Last::Follow` does not reach a folder.
+fn visit_paths(own: &Tree, slice: PathSlice, mut visit: impl FnMut(&str)) {
+    let mut heads = vec![slice.prefix.to_string()];
+    for parts in 1..=5 {
+        let mut longer = Vec::new();
+        let names = if parts == 1 { slice.first } else { &PATH_NAMES };
+        for (head, name) in heads
+            .iter()
+            .flat_map(|head| names.iter().map(move |name| (head, *name)))
+        {
+            let path = format!("{head}{name}");
+            visit(&path);
+            // Whatever is behind a mistake is never looked at. Two parts show that, and more would be the same again.
+            let there = by_its_text(own, slice.from, &path, Last::Follow);
+            let is_folder = |path: &String| path.is_empty() || own[path] == Is::Folder;
+            if parts < 2 || matches!(there, Ok((Some(there), _)) if is_folder(&there)) {
+                longer.push(format!("{path}/"))
+            }
+        }
+        heads = longer;
+    }
+}
+
+/// Checks every path in `slice` against [`by_its_text`] inside its own bare machine.
+fn paths_in_slice(test_name: &str, slice: PathSlice) {
+    let (own, whole) = path_trees();
+    in_the_kernel(test_name, |by| {
         let image = root_of(&whole, |_| 0o700);
         let root = by.below(&image, "in");
         let mut nodes: BTreeMap<_, _> = [(root.id().nr, String::new())].into();
         for path in own.keys() {
             nodes.insert(by.below(&root, path).id().nr, path.clone());
         }
-        let lasts = [
-            Last::Follow,
-            Last::Itself,
-            Last::Make { follow: true },
-            Last::Make { follow: false },
-        ];
-        let mut asked = 0;
-        for from in ["", "folder"] {
-            let folder = by.below(&root, from);
-            let place = Place {
-                root: root.clone(),
-                folder,
-            };
-            let mut heads = vec![String::new(), "/".into()];
-            for parts in 1..=5 {
-                let mut longer = Vec::new();
-                for (head, name) in heads.iter().flat_map(|head| NAMES.map(|name| (head, name))) {
-                    let path = format!("{head}{name}");
-                    for (path, last) in [path.clone(), format!("{path}/")]
-                        .iter()
-                        .flat_map(|path| lasts.map(|last| (path, last)))
-                    {
-                        let should = by_its_text(&own, from, path, last);
-                        let found = by.walk(&place, path, last);
-                        let is = match found {
-                            Ok(Found { there, wants }) => {
-                                let there =
-                                    there.map(|there| match nodes.get(&there.node.id().nr) {
-                                        Some(names) => names.clone(),
-                                        None => "out of the root".into(),
-                                    });
-                                Ok((there, wants == Wants::AFolder))
-                            }
-                            Err(WalkEnd::Refused(why)) => Err(why),
-                            Err(why) => panic!("{path}: {why:?}"),
-                        };
-                        assert_eq!(is, should, "{path} from /{from}, {last:?}");
-                        asked += 1;
+        let folder = by.below(&root, slice.from);
+        let place = Place {
+            root: root.clone(),
+            folder,
+        };
+        let mut asked = 0usize;
+        visit_paths(&own, slice, |path| {
+            for (path, last) in [path.to_string(), format!("{path}/")]
+                .iter()
+                .flat_map(|path| PATH_LASTS.map(|last| (path, last)))
+            {
+                let should = by_its_text(&own, slice.from, path, last);
+                let found = by.walk(&place, path, last);
+                let is = match found {
+                    Ok(Found { there, wants }) => {
+                        let there = there.map(|there| match nodes.get(&there.node.id().nr) {
+                            Some(names) => names.clone(),
+                            None => "out of the root".into(),
+                        });
+                        Ok((there, wants == Wants::AFolder))
                     }
-                    // Whatever is behind a mistake is never looked at. Two parts show that, and more would be the same again.
-                    let there = by_its_text(&own, from, &path, Last::Follow);
-                    let is_folder = |path: &String| path.is_empty() || own[path] == Is::Folder;
-                    if parts < 2 || matches!(there, Ok((Some(there), _)) if is_folder(&there)) {
-                        longer.push(format!("{path}/"))
-                    }
-                }
-                heads = longer
+                    Err(WalkEnd::Refused(why)) => Err(why),
+                    Err(why) => panic!("{path}: {why:?}"),
+                };
+                assert_eq!(is, should, "{path} from /{}, {last:?}", slice.from);
+                asked += 1;
             }
-        }
-        assert!(asked > 100_000, "only {asked} were asked");
+        });
+        assert!(asked > 0, "slice {test_name} asked nothing");
     })
+}
+
+/// Generates both [`PATH_SLICES`] and one `#[test]` per slice from the same list so no slice can be added or dropped silently.
+macro_rules! path_slices {
+    ($($(#[$about:meta])* $test:ident: from = $from:literal, prefix = $prefix:literal, first = $first:expr;)+) => {
+        const PATH_SLICES: &[PathSlice] = &[
+            $(PathSlice { from: $from, prefix: $prefix, first: $first },)+
+        ];
+        $(
+            $(#[$about])*
+            #[test]
+            #[cfg_attr(miri, ignore = "it takes Miri minutes")]
+            fn $test() {
+                paths_in_slice(
+                    concat!("paths::tests::", stringify!($test)),
+                    PathSlice { from: $from, prefix: $prefix, first: $first },
+                );
+            }
+        )+
+    };
+}
+
+// All paths of up to five of `PATH_NAMES`, split across 8 machines so no single machine approaches `Fake::run`'s
+// 110 s limit on a busy host. `every_path_slice_leaves_no_path_out` checks that these slices partition the full set.
+path_slices! {
+    /// Relative paths from `/` beginning with `FIRST_NAMES[0]`; catches every planted mistake in `mistakes/paths.rs`.
+    every_path_leads_where_it_should: from = "", prefix = "", first = FIRST_NAMES[0];
+    every_path_from_root_other_names: from = "", prefix = "", first = FIRST_NAMES[1];
+    every_absolute_path_from_root: from = "", prefix = "/", first = FIRST_NAMES[0];
+    every_absolute_path_from_root_other_names: from = "", prefix = "/", first = FIRST_NAMES[1];
+    every_relative_path_from_folder: from = "folder", prefix = "", first = FIRST_NAMES[0];
+    every_relative_path_from_folder_other_names: from = "folder", prefix = "", first = FIRST_NAMES[1];
+    every_absolute_path_from_folder: from = "folder", prefix = "/", first = FIRST_NAMES[0];
+    every_absolute_path_from_folder_other_names: from = "folder", prefix = "/", first = FIRST_NAMES[1];
+}
+
+/// Proves that the split tests in [`PATH_SLICES`] cover every path of up to five names from `/` and `/folder`
+/// (both relative and absolute) with no omissions and no duplicates.
+#[test]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
+fn every_path_slice_leaves_no_path_out() {
+    let (own, _) = path_trees();
+    let mut expected = BTreeSet::new();
+    for from in ["", "folder"] {
+        let mut heads = vec![String::new(), "/".into()];
+        for parts in 1..=5 {
+            let mut longer = Vec::new();
+            for (head, name) in heads
+                .iter()
+                .flat_map(|head| PATH_NAMES.map(|name| (head, name)))
+            {
+                let path = format!("{head}{name}");
+                assert!(
+                    expected.insert((from, path.clone())),
+                    "duplicate expected path {path} from /{from}"
+                );
+                let there = by_its_text(&own, from, &path, Last::Follow);
+                let is_folder = |path: &String| path.is_empty() || own[path] == Is::Folder;
+                if parts < 2 || matches!(there, Ok((Some(there), _)) if is_folder(&there)) {
+                    longer.push(format!("{path}/"))
+                }
+            }
+            heads = longer;
+        }
+    }
+    let mut covered = BTreeSet::new();
+    let mut slice_total = 0usize;
+    for &slice in PATH_SLICES {
+        visit_paths(&own, slice, |path| {
+            slice_total += 1;
+            assert!(
+                covered.insert((slice.from, path.to_string())),
+                "overlapping path {path} from /{} across PATH_SLICES",
+                slice.from
+            );
+        });
+    }
+    assert_eq!(covered.len(), slice_total);
+    assert_eq!(
+        covered,
+        expected,
+        "PATH_SLICES ({} paths) does not match full set ({} paths)",
+        covered.len(),
+        expected.len()
+    );
+    let asked = covered.len() * 2 * PATH_LASTS.len();
+    assert!(asked > 100_000, "only {asked} were asked");
 }
 /// What is there, once a call wants it to be there.
 #[test]
