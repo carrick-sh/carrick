@@ -1,0 +1,33 @@
+{
+  "program": "lists",
+  "arch": "aarch64",
+  "program_sha256": "f2e3b34b9f8bcb725d092565f7e55edc19df75c88ce66caf3618a6500d252248",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 651755,
+  "stdout_sha256": "4043e538b52c267a11ff6e3b8204a92ba29cb315b34bce296f7cd1a66eb8df6d",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "69fec86da050104869a8fc5fc2d034f1473db4597e5afbd7ec61ec04923b3763",
+    "noticed": [
+      56,
+      57,
+      61,
+      63,
+      64,
+      78,
+      79,
+      291
+    ],
+    "unnoticed": []
+  }
+}

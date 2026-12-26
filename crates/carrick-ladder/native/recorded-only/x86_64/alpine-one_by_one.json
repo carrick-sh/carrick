@@ -1,0 +1,57 @@
+{
+  "program": "bin/sh",
+  "arch": "x86_64",
+  "args": [
+    "-c",
+    "expr 6 \\* 7; expr 1 - 1 > /dev/null; echo $?"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "7614c8f2396fd498e2343de059ce441cbf24850be25b4b7bd0d97716bbe964af",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5,
+  "stdout_sha256": "cce762f155442cd916f729af56300b95a65585eef7b118dce471d9c4a54a4ce4",
+  "stdout": "42\n1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6e02372e3347b38f85fa19b89b6b2359d21d5181a3b7601160bade71b23e6654",
+    "noticed": [
+      1,
+      2,
+      4,
+      9,
+      20,
+      33,
+      58,
+      59,
+      61,
+      72,
+      158
+    ],
+    "unnoticed": [
+      3,
+      10,
+      12,
+      13,
+      14,
+      16,
+      39,
+      79,
+      102,
+      110,
+      218
+    ]
+  }
+}
