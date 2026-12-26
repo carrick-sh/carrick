@@ -777,6 +777,13 @@ impl<S: Sys> FreeFrames<S> {
     fn mixed(&mut self, Order(n): Order) -> &mut FreeList {
         must(self.mixed.get_mut(usize::from(n)), "no run is that long")
     }
+    /// Updates the stocked-frame count and publishes it to the host gauge.
+    fn set_stock_frames(&mut self, pages: Pages) {
+        self.stock_frames = pages;
+        if !wrong!(StockPagesNotReported) {
+            S::stock_pages(pages);
+        }
+    }
     /// All touched frames that are not currently allocated (`free.runs + stock + stocking`).
     fn ready_frames(&self, Pages(all): Pages) -> Pages {
         let virgin = self.top.0.saturating_sub(self.untouched);
@@ -969,7 +976,7 @@ impl<S: Sys> Frames<S> {
             );
             if !wrong!(StockCommitLosesBatch) {
                 self.give_stock(free, first, order);
-                free.stock_frames.0 += size;
+                free.set_stock_frames(Pages(free.stock_frames.0 + size));
             }
         })
     }
@@ -1264,10 +1271,11 @@ impl<S: Sys> Frames<S> {
             let longer_stock = |m| free.stock(Order(m)).pop_clean().map(|run| (run, m));
             if let Some((run, mut m)) = (n..=LARGEST).find_map(longer_stock) {
                 let first = self.frame_at(run);
-                free.stock_frames.0 = must(
+                let left = must(
                     free.stock_frames.0.checked_sub(index(size)),
                     "PAGE: more stock went out than was there",
                 );
+                free.set_stock_frames(Pages(left));
                 while m > n {
                     m -= 1;
                     if !wrong!(StockSplitLosesAHalf) {
@@ -1361,10 +1369,11 @@ impl<S: Sys> Frames<S> {
             }
             Kind::Stock => {
                 let size = 1u64 << want.0;
-                free.stock_frames.0 = must(
+                let left = must(
                     free.stock_frames.0.checked_sub(index(size)),
                     "PAGE: more stock went out than was there",
                 );
+                free.set_stock_frames(Pages(left));
                 self.set(first, Now::Out);
                 Some((first, StateOf::Stocked))
             }
@@ -1422,10 +1431,11 @@ impl<S: Sys> Frames<S> {
                         check_zeros(place, PAGE << sub.0);
                         poison(place, PAGE << sub.0);
                     }
-                    free.stock_frames.0 = must(
+                    let left = must(
                         free.stock_frames.0.checked_sub(index(len)),
                         "PAGE: more stock went out than was there",
                     );
+                    free.set_stock_frames(Pages(left));
                     self.set(frame, Now::Nothing);
                     at += len;
                 }
@@ -1504,10 +1514,11 @@ impl<S: Sys> Frames<S> {
                         check_zeros(place, PAGE << sub.0);
                         poison(place, PAGE << sub.0);
                     }
-                    free.stock_frames.0 = must(
+                    let left = must(
                         free.stock_frames.0.checked_sub(index(len)),
                         "PAGE: more stock went out than was there",
                     );
+                    free.set_stock_frames(Pages(left));
                     self.set(frame, Now::Nothing);
                     at += len;
                 }

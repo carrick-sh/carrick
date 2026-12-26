@@ -701,3 +701,38 @@ fn first_touch_makes_no_exit() {
         leaves_only_for_that(&all, 1);
     })
 }
+
+/// Once all CPUs of a fresh machine have come to rest, the host gauge in `TraceRing` reports the
+/// pre-touched zero-frame stock that the idle CPUs filled.
+#[test]
+fn a_resting_machine_reports_its_stock_pages() {
+    use carrick_mem::STOCK_FLOOR;
+    use carrick_wire::Event;
+
+    alone(|| {
+        let machine = with_memory(2, 256 << 20);
+        // Both CPUs only emit `Event::Idle` after `claim_stock() == None` and `wants_stock() == false`,
+        // so once every CPU's latest event is `Idle` all stock batches are committed.
+        let both_idle = || {
+            let traces = machine.trace();
+            traces.len() == 2
+                && traces
+                    .iter()
+                    .all(|cpu| cpu.last().map(|noted| noted.event) == Some(Event::Idle))
+        };
+        while !both_idle() {
+            std::thread::yield_now();
+        }
+        let stocked = machine.stock_pages();
+        assert!(
+            stocked > 0,
+            "resting machine reported no stock (stock_pages = {stocked})"
+        );
+        assert!(
+            stocked <= STOCK_FLOOR.0 as u64,
+            "resting machine exceeded STOCK_FLOOR ({stocked} > {})",
+            STOCK_FLOOR.0
+        );
+        stop(machine);
+    })
+}

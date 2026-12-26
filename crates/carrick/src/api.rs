@@ -119,6 +119,11 @@ impl Machine {
     pub fn counts(&self) -> [u64; Count::ALL] {
         self.0.link.counts()
     }
+    /// How many 4 KiB pages currently sit in the kernel's pre-touched zero-frame stock (#4821).
+    #[doc(hidden)]
+    pub fn stock_pages(&self) -> u64 {
+        self.0.link.stock_pages()
+    }
     /// For a test that has something happen in the kernel that hardly ever does. `None` in every build but one with
     /// `--cfg carrick_planted`.
     #[doc(hidden)]

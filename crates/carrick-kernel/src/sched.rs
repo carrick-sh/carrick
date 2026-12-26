@@ -9,7 +9,7 @@ use crate::{
     drain_here, last_words,
     trace::{count, noted, out, trace},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, Pages, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
@@ -230,6 +230,12 @@ impl<A: Arch> Sys for Real<A> {
             .queue
             .with(at, |queue, _| queue.wake_for_stock());
         cpus.each().for_each(A::wake);
+    }
+    fn stock_pages(pages: Pages) {
+        // SAFETY: `rings` points to CPU 0's `TraceRing`, which lives for the machine's whole life
+        // and contains only atomics. Every caller holds `Frames::free`.
+        let ring = unsafe { ThisCpu::<Self>::mine().ground.rings.as_ref() };
+        ring.stock_pages.store(pages.0 as u64, Relaxed);
     }
 }
 /// The running thread's. `None` if this CPU is on its own stack.

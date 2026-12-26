@@ -9,7 +9,8 @@
 //!
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
-//! each start has a machine of its own.
+//! each start has a machine of its own. Once for each large memory size (64 and 512 MiB), `first-touch-later` runs the same touching
+//! after a rest of 50 ms (once per fresh carrick machine and once per Docker container), printing the pre-touched stock beside the time.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
 //! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
@@ -38,8 +39,8 @@ use carrick_ladder::{
     },
     run::{launch, status},
     times::{
-        Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, Setting, TURNS, by_turns,
-        commit_of, has_small_pages, judge,
+        Alone, Answer, Asked, InDocker, LATER_REST, MEMORY, OnCarrick, Right, Run, Setting,
+        StockAtStart, TURNS, by_turns, commit_of, has_small_pages, judge,
     },
 };
 use std::{
@@ -149,12 +150,12 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
         "Docker's Linux gives huge pages: {setting:?}. Each turn says how many it handed out meanwhile, to anybody. If another program
 got some of them, the timed one had fewer, and nobody can tell."
     );
-    let time = |timed: &Timed| {
+    let time = |timed: &Timed, when: When| {
         let right = image.right(timed);
-        println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
+        println!("\n{}, {TURNS} times each, by turns:", said_as(timed, when));
         by_turns(
-            || image.run(timed, &right),
-            || on_carrick(&kernel, timed, &right, two, has_been),
+            || image.run(timed, &right, when),
+            || on_carrick(&kernel, timed, &right, two, has_been, when),
             |turn| println!("  {turn}"),
         )
     };
@@ -164,18 +165,24 @@ got some of them, the timed one had fewer, and nobody can tell."
             && looks.is_empty()
         {
             let answer = Answer::NoMeasure;
-            println!("\n{}:\n  {answer}: {why}", said_as(&timed));
+            println!("\n{}:\n  {answer}: {why}", said_as(&timed, When::AtOnce));
             answers.push(answer);
             continue;
         }
-        let turns = time(&timed);
+        let turns = time(&timed, When::AtOnce);
         let judged = judge(&turns, timed.rounds).beside_huge_pages(&timed, &turns);
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
-            let touch = judged.first_touch(&touch, &time(&touch));
+            let touch = judged.first_touch(&touch, &time(&touch, When::AtOnce));
             println!("{touch}");
             answers.push(touch.answer())
+        }
+        if let Some(later) = timed.first_touch_later() {
+            let turns = time(&later, When::AfterRest(LATER_REST));
+            let later = judge(&turns, None).beside_huge_pages(&later, &turns);
+            println!("{later}");
+            answers.push(later.answer)
         }
     }
     for (name, why) in asked.missing() {
@@ -231,18 +238,41 @@ fn two_cpus() -> Result<TwoCpus, String> {
     tied.map_err(|why| format!("carrick may not run on CPUs {two}: {why}"))?;
     Ok(two)
 }
+/// Whether the touching starts right after the machine/container comes up or after an idle rest.
+#[derive(Clone, Copy)]
+enum When {
+    AtOnce,
+    /// Fixed rest once per fresh carrick machine and once per Docker container before touching begins.
+    AfterRest(Duration),
+}
+impl When {
+    fn rest(self) -> Duration {
+        match self {
+            When::AtOnce => Duration::ZERO,
+            When::AfterRest(rest) => rest,
+        }
+    }
+}
 /// The same for people.
-fn said_as(timed: &Timed) -> String {
-    match timed.rounds {
-        Some(Rounds(0)) => {
+fn said_as(timed: &Timed, when: When) -> String {
+    match (timed.rounds, when) {
+        (Some(Rounds(0)), When::AfterRest(rest)) => {
+            let Starts(starts) = timed.starts;
+            format!(
+                "first-touch-later of {} (after a rest of {} ms per fresh carrick machine and per Docker container), {starts} starts",
+                timed.name,
+                rest.as_millis()
+            )
+        }
+        (Some(Rounds(0)), When::AtOnce) => {
             let Starts(starts) = timed.starts;
             format!(
                 "the first touch of the memory of {}, {starts} starts",
                 timed.name
             )
         }
-        Some(Rounds(rounds)) => format!("{} with {rounds} rounds", timed.name),
-        None => timed.name.to_owned(),
+        (Some(Rounds(rounds)), _) => format!("{} with {rounds} rounds", timed.name),
+        (None, _) => timed.name.to_owned(),
     }
 }
 
@@ -278,12 +308,13 @@ fn on_carrick(
     right: &Right,
     two: TwoCpus,
     has_been: HasBeen,
+    when: When,
 ) -> OnCarrick {
-    let name = said_as(timed);
+    let name = said_as(timed, when);
     within(&format!("carrick, with `{name}`,"), || {
         let look = || (two.known != Known::Virtual).then(counted);
         let (before, busy) = (look(), cpu_time());
-        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, two, has_been));
+        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, two, has_been, when));
         let runs: Vec<_> = runs.collect();
         let (after, busy) = (look(), cpu_time() - busy);
         for once in &runs {
@@ -303,9 +334,17 @@ fn on_carrick(
             bytes: runs.iter().map(|once| once.output.len() as u64).sum(),
             taken,
         };
+        let stock = match when {
+            When::AtOnce => None,
+            When::AfterRest(_) => {
+                let pages: Vec<u64> = runs.iter().filter_map(|once| once.stock_pages).collect();
+                StockAtStart::of(&pages)
+            }
+        };
         OnCarrick {
             run,
             refused: runs.iter().map(|once| once.refused).sum(),
+            stock,
         }
     })
 }
@@ -316,8 +355,15 @@ struct Once {
     status: RecordStatus,
     output: Vec<u8>,
     refused: u64,
+    stock_pages: Option<u64>,
 }
-fn once_on_carrick(kernel: &System, timed: &Timed, two: TwoCpus, has_been: HasBeen) -> Once {
+fn once_on_carrick(
+    kernel: &System,
+    timed: &Timed,
+    two: TwoCpus,
+    has_been: HasBeen,
+    when: When,
+) -> Once {
     let machine = machine(kernel).start(LIMIT).expect("a machine");
     if two.known != Known::Virtual {
         // The one that watches for a machine that hangs is among them.
@@ -330,6 +376,17 @@ fn once_on_carrick(kernel: &System, timed: &Timed, two: TwoCpus, has_been: HasBe
     if let HasBeen::Used = has_been {
         uses_much(&machine)
     }
+    let stock_pages = match when {
+        When::AtOnce => None,
+        When::AfterRest(rest) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "fixed 50 ms idle rest before first-touch-later (#4821)"
+            )]
+            thread::sleep(rest);
+            Some(machine.stock_pages())
+        }
+    };
     let args = timed.args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let launch = LaunchSpec {
@@ -349,6 +406,7 @@ fn once_on_carrick(kernel: &System, timed: &Timed, two: TwoCpus, has_been: HasBe
         status: status(output.end),
         output: output.stdout.bytes,
         refused,
+        stock_pages,
     }
 }
 
@@ -416,22 +474,43 @@ impl Image {
     /// What the Linux says that runs our containers. On a Mac that is another one than anybody can ask from outside.
     fn setting(&self) -> Setting {
         // Any program will do.
-        let run = self.time(Starts(1), programs::named("forks"), &["1".to_owned()]);
+        let run = self.time(
+            Starts(1),
+            Duration::ZERO,
+            programs::named("forks"),
+            &["1".to_owned()],
+        );
         run.huge.setting
     }
     /// `times` starts this program and reads what it writes, all inside the container.
-    fn time(&self, Starts(starts): Starts, program: &Spec, args: &[String]) -> InDocker {
+    fn time(
+        &self,
+        Starts(starts): Starts,
+        rest: Duration,
+        program: &Spec,
+        args: &[String],
+    ) -> InDocker {
         let (times, program) = (format!("/{}", file(&TIMES)), format!("/{}", file(program)));
         let args = args.iter().map(String::as_str);
         let starts = starts.to_string();
-        let words = [times.as_str(), &starts, &program].into_iter().chain(args);
+        let rest_arg = (!rest.is_zero()).then(|| format!("rest={}", rest.as_millis()));
+        let words = [times.as_str()]
+            .into_iter()
+            .chain(rest_arg.as_deref())
+            .chain([starts.as_str(), program.as_str()])
+            .chain(args);
         let words = self.says(&words.collect::<Vec<_>>());
         InDocker::read(&words, &self.cpus).unwrap_or_else(|| panic!("`times` said {words:?}"))
     }
-    fn run(&self, timed: &Timed, right: &Right) -> InDocker {
-        let run = self.time(timed.starts, programs::named(timed.program), &timed.args());
+    fn run(&self, timed: &Timed, right: &Right, when: When) -> InDocker {
+        let run = self.time(
+            timed.starts,
+            when.rest(),
+            programs::named(timed.program),
+            &timed.args(),
+        );
         if let Err(why) = right.is_as_long(&run.run, timed.starts) {
-            panic!("{} in Docker: {why}", said_as(timed))
+            panic!("{} in Docker: {why}", said_as(timed, when))
         }
         run
     }

@@ -488,6 +488,13 @@ impl Timed {
             ..*self
         })
     }
+    /// The same after a rest of 50 ms (`first-touch-later`), once for each large memory size (64
+    /// and 512 MiB) so resting adds at most three minutes while each turn clears Docker's 1 s floor.
+    pub fn first_touch_later(&self) -> Option<Timed> {
+        self.memory
+            .filter(|memory| memory.then == Then::Nothing || wrong!(LaterTouchRunsEveryVariant))?;
+        self.first_touch()
+    }
     /// In MiB.
     const IN_A_TURN: u32 = 20 << 10;
 }
@@ -1012,6 +1019,24 @@ mod tests {
             ["forks-64-mib-read", "8000 64 read", "320 times 0 64 read"],
         ];
         assert_eq!(all, want, "what forks is told")
+    }
+    #[test]
+    fn first_touch_later_covers_each_size_once() {
+        let later: Vec<_> = TIMED
+            .iter()
+            .filter_map(|timed| {
+                let later = timed.first_touch_later()?;
+                Some([
+                    timed.name.to_owned(),
+                    format!("{} times {}", later.starts.0, later.args().join(" ")),
+                ])
+            })
+            .collect();
+        let want = [
+            ["forks-64-mib", "320 times 0 64"],
+            ["forks-512-mib", "40 times 0 512"],
+        ];
+        assert_eq!(later, want, "what first-touch-later runs");
     }
     #[test]
     fn no_finding_hides_another() {

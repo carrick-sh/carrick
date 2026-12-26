@@ -1,6 +1,6 @@
 //! What a kernel leaves for whoever reads the wreckage: one ring of events and one crash record for
 //! each CPU. The host may read both at any time.
-use crate::{Atomics, index, laid_out, wrong};
+use crate::{Atomics, PROTOCOL, index, laid_out, wrong};
 use core::{
     fmt,
     mem::offset_of,
@@ -140,7 +140,10 @@ pub struct TraceRing {
     /// How often this CPU did each [`Count`].
     pub counts: [AtomicU64; Count::ALL],
     /// For more of them, so that the entries stay where they are.
-    _room: [AtomicU64; 31 - Count::ALL],
+    _room: [AtomicU64; 30 - Count::ALL],
+    /// Pages currently in the pre-touched zero-frame stock (#4821); CPU 0's ring carries the
+    /// machine-wide gauge.
+    pub stock_pages: AtomicU64,
     pub entries: [Entry; 2048],
 }
 
@@ -204,6 +207,7 @@ const _: () = {
     laid_out(Count::ALL == 20);
     laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
+    laid_out(offset_of!(TraceRing, stock_pages) == 248 && PROTOCOL == 9);
     laid_out(offset_of!(TraceRing, entries) == 256);
     laid_out(size_of::<CrashRecord>() == 512);
     laid_out(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);

@@ -816,4 +816,8 @@ carrick_wire::mistakes! {
     MixedSearchUnbounded => [
         "carrick-ladder arranged_stock_stays_within_lock_step_bound"
             says "too many steps in one hold"];
+    /// Stock size changes are never published to the host `TraceRing` gauge.
+    StockPagesNotReported => [
+        "carrick-ladder a_resting_machine_reports_its_stock_pages"
+            says "resting machine reported no stock"];
 }

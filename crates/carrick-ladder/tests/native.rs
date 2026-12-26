@@ -622,6 +622,21 @@ fn times_says_what_a_program_did() {
             (busy / 2..=busy).contains(&run.cpu),
             "{run:?}, and Linux says {busy:?} for all of `times`"
         );
+
+        // `rest=MS` sleeps before reading `/proc/stat` and starting the program, outside `run.took`.
+        let before_rest = Instant::now();
+        let rested = Command::new(committed_path(&TIMES, arch))
+            .args(["rest=100", "1"])
+            .arg(committed_path(programs::named("nothing"), arch))
+            .output()
+            .expect("Linux runs it");
+        let wall = before_rest.elapsed();
+        let run = read(rested);
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        assert!(
+            wall.saturating_sub(run.took) >= Duration::from_millis(95),
+            "times rest=100 must sleep outside run.took: wall={wall:?} run={run:?}"
+        );
     }
 }
 

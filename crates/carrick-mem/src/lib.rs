@@ -73,6 +73,9 @@ pub trait Sys: Platform {
     /// Wakes sleeping idle CPUs so they can refill the stock of pre-touched frames (#4821).
     /// Called outside the frame allocator's lock only when the stock transitions from rest to filling.
     fn wake_helpers(_at: &mut At<'_, Drain>) {}
+    /// Publishes the current size of the pre-touched zero-frame stock to the host (#4821).
+    /// Called while holding `Frames::free`, so updates are serialized.
+    fn stock_pages(_pages: Pages) {}
 }
 /// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. For now all of the kernel's are one lock, so
 /// every other CPU may be waiting meanwhile. On a machine of today it's about 15 us. The most that we know of is 4,885: a

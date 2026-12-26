@@ -13,7 +13,8 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_time,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, stock_pages, trace,
+    wall_time,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -144,6 +145,11 @@ impl Link {
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
+    }
+    /// How many 4 KiB pages currently sit in the kernel's pre-touched zero-frame stock (#4821).
+    pub fn stock_pages(&self) -> u64 {
+        let wire = self.wire.get();
+        wire.map_or(0, |wire| stock_pages(&wire.ram, &wire.record))
     }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.

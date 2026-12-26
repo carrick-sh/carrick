@@ -1,9 +1,10 @@
 #![no_std]
 #![no_main]
 
-//! `times STARTS PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
+//! `times [rest=MS] STARTS PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
 //! it has ended. It is the other side of `against-docker`, and runs inside the container: Docker takes its own time
-//! to start one and to carry its output out. It writes five numbers: the nanoseconds, how many of a CPU's time the
+//! to start one and to carry its output out. When `rest=MS` is given, it sleeps for that many milliseconds before reading
+//! `/proc/stat` and starting the program. It writes five numbers: the nanoseconds, how many of a CPU's time the
 //! program and its reader took meanwhile, the status as `wait` gives it, how many bytes the program wrote to its
 //! standard output, and how many huge pages Linux handed out meanwhile, to anybody.
 //!
@@ -48,6 +49,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
 const CLOSE: u64 = number(3, 57);
+const NANOSLEEP: u64 = number(35, 101);
 const CLONE: u64 = number(56, 220);
 const EXECVE: u64 = number(59, 221);
 const WAIT4: u64 = number(61, 260);
@@ -62,6 +64,7 @@ const CLOCK_MONOTONIC: u64 = 1;
 const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
 /// All that `fork` asks of `clone`: a signal when the child ends.
 const SIGCHLD: u64 = 17;
+const EINTR: i64 = -4;
 
 /// As much as a pipe of Linux holds: pipe(7).
 const LEN: usize = 64 << 10;
@@ -217,20 +220,55 @@ fn run(program: u64, args: *const u64) -> Took {
     }
 }
 
+fn parse_u64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |all, digit| {
+        10 * all + u64::from(digit.wrapping_sub(b'0'))
+    })
+}
+
+fn sleep_ms(ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    let mut want = [ms / 1_000, (ms % 1_000) * 1_000_000];
+    let mut left = [0u64; 2];
+    loop {
+        match call(NANOSLEEP, [want.as_ptr() as u64, left.as_mut_ptr() as u64]) {
+            0 => return,
+            EINTR => want = left,
+            _ => exit(1),
+        }
+    }
+}
+
 extern "C" fn main(stack: *const u64) -> ! {
     // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
     let count = unsafe { *stack };
     if count < 3 {
         exit(2)
     }
-    // SAFETY: there are three at least. From the third on they are the program's, its name too, with the zero that ends them.
-    let (starts, args) = unsafe { (CStr::from_ptr(*stack.add(2) as *const _), stack.add(3)) };
+    // SAFETY: there are three at least.
+    let first = unsafe { CStr::from_ptr(*stack.add(2) as *const _) }.to_bytes();
+    let (rest_ms, next) = match first.strip_prefix(b"rest=") {
+        Some(ms) => {
+            if count < 4 {
+                exit(2)
+            }
+            (parse_u64(ms), 3)
+        }
+        None => (0, 2),
+    };
+    // SAFETY: `next + 1 <= count`, and from `next + 1` on are the program and its arguments, with the zero that ends them.
+    let (starts, args) = unsafe {
+        (
+            CStr::from_ptr(*stack.add(next) as *const _).to_bytes(),
+            stack.add(next + 1),
+        )
+    };
     // SAFETY: as above.
     let program = unsafe { *args };
-    let digits = starts.to_bytes().iter();
-    let starts = digits.fold(0, |all, digit| {
-        10 * all + u64::from(digit.wrapping_sub(b'0'))
-    });
+    let starts = parse_u64(starts);
+    sleep_ms(rest_ms);
 
     // SAFETY: nobody else has them, because this program has one thread.
     let [before, after, other] = unsafe { &mut *(&raw mut COUNTED) };

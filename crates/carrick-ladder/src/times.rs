@@ -61,6 +61,8 @@ pub const MEMORY: u64 = 1 << 30;
 pub const TURNS: usize = 10;
 /// A program that ends sooner in Docker says more about how it starts than about what it does.
 const LEAST: Duration = Duration::from_secs(1);
+/// Fixed idle rest before `first-touch-later`: once per fresh carrick machine and once per Docker container.
+pub const LATER_REST: Duration = Duration::from_millis(50);
 /// So many times Docker's time may carrick take.
 const MOST: u32 = 2;
 
@@ -186,12 +188,69 @@ impl InDocker {
         words.next().is_none().then_some(InDocker { run, huge })
     }
 }
+/// Pre-touched zero-frame stock present on carrick when touching began, in 4 KiB pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StockAtStart {
+    pub median_pages: u64,
+    pub least_pages: u64,
+    pub most_pages: u64,
+}
+impl StockAtStart {
+    /// Summarizes one sample per start in a turn.
+    pub fn of(pages: &[u64]) -> Option<StockAtStart> {
+        if pages.is_empty() {
+            return None;
+        }
+        let mut sorted = pages.to_vec();
+        sorted.sort_unstable();
+        let half = sorted.len() / 2;
+        let median_pages = if sorted.len().is_multiple_of(2) {
+            sorted[half - 1].midpoint(sorted[half])
+        } else {
+            sorted[half]
+        };
+        Some(StockAtStart {
+            median_pages,
+            least_pages: sorted[0],
+            most_pages: *sorted.last()?,
+        })
+    }
+    /// Summarizes all turns together: median of turn medians, and overall spread.
+    pub fn of_turns(turns: &[StockAtStart; TURNS]) -> StockAtStart {
+        let mut medians = turns.map(|turn| turn.median_pages);
+        medians.sort_unstable();
+        let half = TURNS / 2;
+        let median_pages = medians[half - 1].midpoint(medians[half]);
+        let least_pages = turns.iter().map(|turn| turn.least_pages).min().unwrap_or(0);
+        let most_pages = turns.iter().map(|turn| turn.most_pages).max().unwrap_or(0);
+        StockAtStart {
+            median_pages,
+            least_pages,
+            most_pages,
+        }
+    }
+}
+impl fmt::Display for StockAtStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const PAGES_PER_MIB: f64 = 256.0;
+        let median = self.median_pages as f64 / PAGES_PER_MIB;
+        let least = self.least_pages as f64 / PAGES_PER_MIB;
+        let most = self.most_pages as f64 / PAGES_PER_MIB;
+        if self.least_pages == self.most_pages {
+            write!(f, "{median:.1} MiB")
+        } else {
+            write!(f, "{median:.1} MiB, from {least:.1} to {most:.1} MiB")
+        }
+    }
+}
 /// A run on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnCarrick {
     pub run: Run,
     /// How often the host didn't let a CPU of the machine run, and it was tried again: `carrick::Machine::entry_refusals`.
     pub refused: u64,
+    /// Stock present right before touching began, for `first-touch-later`.
+    pub stock: Option<StockAtStart>,
 }
 /// One run on each side, one right after the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,10 +260,19 @@ pub struct Turn {
 }
 impl fmt::Display for Turn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OnCarrick { run, refused } = self.carrick;
+        let OnCarrick {
+            run,
+            refused,
+            stock,
+        } = self.carrick;
         let InDocker { run: docker, huge } = self.docker;
         write!(f, "Docker {}, {} huge pages, ", Took(docker), huge.given)?;
         write!(f, "carrick {}", Took(run))?;
+        if let Some(stock) = stock
+            && !wrong!(LaterTouchHidesStock)
+        {
+            write!(f, ", stock {stock}")?;
+        }
         if refused > 0 {
             write!(f, ". The host refused to run a CPU {refused} times")?
         }
@@ -396,6 +464,7 @@ impl Side {
 pub struct Judged {
     docker: Side,
     carrick: Side,
+    stock: Option<StockAtStart>,
     pub answer: Answer,
     /// For people.
     why: String,
@@ -484,10 +553,24 @@ pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
     } else {
         (docker, carrick)
     };
+    let stock = (!wrong!(LaterTouchHidesStock))
+        .then(|| {
+            let mut each = [StockAtStart {
+                median_pages: 0,
+                least_pages: 0,
+                most_pages: 0,
+            }; TURNS];
+            for (slot, turn) in each.iter_mut().zip(turns) {
+                *slot = turn.carrick.stock?;
+            }
+            Some(StockAtStart::of_turns(&each))
+        })
+        .flatten();
     let (answer, why) = compare(&docker, &carrick, rounds);
     Judged {
         docker,
         carrick,
+        stock,
         answer,
         why,
     }
@@ -550,7 +633,11 @@ impl fmt::Display for Judged {
         let (docker, carrick) = (&self.docker, &self.carrick);
         let ratio = carrick.took.median().as_secs_f64() / docker.took.median().as_secs_f64();
         writeln!(f, "  Docker:  {}", docker.took)?;
-        writeln!(f, "  carrick: {}", carrick.took)?;
+        if let Some(stock) = self.stock {
+            writeln!(f, "  carrick: {} (stock at start: {stock})", carrick.took)?;
+        } else {
+            writeln!(f, "  carrick: {}", carrick.took)?;
+        }
         writeln!(f, "  {ratio:.2} times Docker's median")?;
         writeln!(f, "  CPU time in Docker:  {}", docker.cpu)?;
         writeln!(f, "  CPU time on carrick: {}", carrick.cpu)?;
@@ -640,7 +727,11 @@ mod tests {
         Side::new(millis.map(run))
     }
     fn on_carrick(run: Run) -> OnCarrick {
-        OnCarrick { run, refused: 0 }
+        OnCarrick {
+            run,
+            refused: 0,
+            stock: None,
+        }
     }
     fn run(millis: u64) -> Run {
         Run {
@@ -925,6 +1016,71 @@ mod tests {
         let says = touch(1_504_000, 800_000).to_string();
         assert!(
             says.ends_with("0.000ns in Docker and 0.000ns on carrick, nobody knows how many times")
+        );
+    }
+    #[test]
+    fn first_touch_later_reports_stock_beside_time() {
+        assert_eq!(LATER_REST, Duration::from_millis(50));
+        let stock = StockAtStart::of(&[7_680, 8_192, 8_192, 8_192]).expect("non-empty");
+        assert_eq!(stock.to_string(), "32.0 MiB, from 30.0 to 32.0 MiB");
+        let steady = StockAtStart::of(&[8_192; 40]).expect("non-empty");
+        assert_eq!(steady.to_string(), "32.0 MiB");
+        let make = |docker_ms, carrick_ms, huge_given| {
+            let mut docker = in_docker(run(docker_ms));
+            docker.huge.given = huge_given;
+            [Turn {
+                docker,
+                carrick: OnCarrick {
+                    run: run(carrick_ms),
+                    refused: 0,
+                    stock: Some(stock),
+                },
+            }; TURNS]
+        };
+        let later64 = TIMED
+            .iter()
+            .find(|timed| timed.name == "forks-64-mib")
+            .and_then(Timed::first_touch_later)
+            .expect("64 MiB has first-touch-later");
+        assert_eq!(later64.starts, Starts(320));
+        let turns = make(1_400, 1_800, 320 * 32);
+        assert!(
+            turns[0]
+                .to_string()
+                .contains(", stock 32.0 MiB, from 30.0 to 32.0 MiB"),
+            "turn omits stock: {}",
+            turns[0]
+        );
+        let good = judge(&turns, None).beside_huge_pages(&later64, &turns);
+        assert_eq!(good.answer, Answer::Good);
+        let text = good.to_string();
+        assert!(
+            text.contains("(stock at start: 32.0 MiB, from 30.0 to 32.0 MiB)"),
+            "summary omits stock beside carrick's time:\n{text}"
+        );
+        let slow_turns = make(1_400, 2_801, 320 * 32);
+        let slow = judge(&slow_turns, None).beside_huge_pages(&later64, &slow_turns);
+        assert_eq!(slow.answer, Answer::TooSlow);
+        // The 1 s Docker floor still holds.
+        let short_turns = make(900, 900, 320 * 32);
+        assert_eq!(
+            judge(&short_turns, None)
+                .beside_huge_pages(&later64, &short_turns)
+                .answer,
+            Answer::NoMeasure
+        );
+        // Huge pages are still enforced for 64 MiB.
+        let small_pages = make(1_400, 1_800, 320 * 16);
+        assert_eq!(
+            judge(&small_pages, None)
+                .beside_huge_pages(&later64, &small_pages)
+                .answer,
+            Answer::NoMeasure
+        );
+        // Both first-touch and first-touch-later feed Answer::of_all.
+        assert_eq!(
+            Answer::of_all(&[Answer::Good, slow.answer]),
+            Answer::TooSlow
         );
     }
     #[test]
