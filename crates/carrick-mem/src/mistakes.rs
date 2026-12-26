@@ -375,7 +375,8 @@ carrick_wire::mistakes! {
     /// The same goes for one that a child has got with its list.
     AChildForgetsWhatCameAlong => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
-    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first"];
+    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
+        "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
     /// A page goes that a child has too. That brings no memory.
     AHeldPageGoesBack => ["carrick-ladder unused::what_a_child_has_too_stays" says "there was memory, of pages that two have"];
     /// Somebody looks for such pages, is killed, and looks at all the others first.
