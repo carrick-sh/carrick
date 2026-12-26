@@ -688,3 +688,13 @@ fn a_stop_fails_its_own_test_only() {
     }
     assert!(said.contains("test one_that_passes ... ok"), "{said}");
 }
+
+/// A test's own thread (which has no CPU) reads crash records through `FakeCpu::window` after a halt.
+#[test]
+fn window_works_without_a_cpu() {
+    alone("window_works_without_a_cpu", || {
+        Fake::run(setup(1), |_, _, _| ());
+        let first = Frame(RAM_BASE.0 / PAGE as u64);
+        let _ = FakeCpu::window(first);
+    })
+}

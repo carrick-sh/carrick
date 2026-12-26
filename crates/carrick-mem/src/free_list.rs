@@ -51,10 +51,21 @@ impl FreeList {
     pub(crate) fn is_empty(&self) -> bool {
         self.first.is_none()
     }
+    /// First piece on the list, without unlinking it.
+    pub(crate) fn first(&self) -> Option<NonNull<u8>> {
+        self.first.map(NonNull::cast)
+    }
     pub(crate) fn pop(&mut self) -> Option<NonNull<u8>> {
         let piece = self.first?.cast();
         // SAFETY: it is the first.
         unsafe { self.unlink(piece) };
+        Some(piece)
+    }
+    /// Pops the first piece of a clean (zeroed) list and zeroes its link bytes in every build.
+    pub(crate) fn pop_clean(&mut self) -> Option<NonNull<u8>> {
+        let piece = self.first?.cast();
+        // SAFETY: it is the first.
+        unsafe { self.unlink_clean(piece) };
         Some(piece)
     }
     /// # Safety
@@ -72,6 +83,39 @@ impl FreeList {
             }
             poison(piece, Self::LINK)
         }
+    }
+    /// Like [`unlink`](FreeList::unlink), for a clean piece whose bytes outside the link are zeros.
+    /// Zeroes the link bytes in every build so the returned or coalesced piece stays all zeros.
+    ///
+    /// # Safety
+    /// `piece` is on this list.
+    pub(crate) unsafe fn unlink_clean(&mut self, piece: NonNull<u8>) {
+        let Link { next, before, .. } = read(piece.cast());
+        // SAFETY: neighbours on the list are free pieces too.
+        unsafe {
+            match before {
+                Some(before) => write(before, next, read(before).before),
+                None => self.first = next,
+            }
+            if let Some(next) = next {
+                write(next, read(next).next, before)
+            }
+            if !wrong!(StockLinkNotCleared) {
+                piece.write_bytes(0, Self::LINK)
+            }
+        }
+    }
+    /// The first piece on the list for which `matches` says yes.
+    pub(crate) fn find(&self, mut matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
+        let mut next = self.first;
+        while let Some(piece) = next {
+            let link = read(piece);
+            if matches(piece.cast()) {
+                return Some(piece.cast());
+            }
+            next = link.next;
+        }
+        None
     }
     /// Shows `each` all that are on the list, and says how many there are. Unlike the others, this doesn't
     /// stop at a broken link.
@@ -155,5 +199,25 @@ pub(crate) unsafe fn check_poison(piece: NonNull<u8>, len: usize) {
             _ => true,
         };
         check(whole, WRITTEN)
+    }
+}
+/// Nobody has written to a stocked piece. Only in test builds.
+///
+/// # Safety
+/// The `len` bytes from `piece` are the caller's, and both are multiples of 8.
+///
+/// Bare: a count of bytes.
+pub(crate) unsafe fn check_zeros(piece: NonNull<u8>, len: usize) {
+    if cfg!(debug_assertions) {
+        let (first, n) = (piece.cast::<usize>(), len / size_of::<usize>());
+        #[expect(clippy::disallowed_methods, reason = "it looks for a wrong write")]
+        // SAFETY: the caller's.
+        let words = unsafe { slice::from_raw_parts(first.as_ptr(), n) };
+        // Each word is as the one before it. Miri compares all of them at once, and takes minutes one by one.
+        let whole = match (words.split_first(), words.split_last()) {
+            (Some((first, rest)), Some((_, most))) => *first == 0 && rest == most,
+            _ => true,
+        };
+        check(whole, "PAGE: a stocked frame wasn't zero")
     }
 }

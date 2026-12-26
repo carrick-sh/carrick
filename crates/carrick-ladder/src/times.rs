@@ -2,7 +2,7 @@
 use crate::{
     cpus::{Taken, TwoCpus, counted},
     native::RecordStatus,
-    programs::{NOT_TIMED_YET, Rounds, Starts, TIMED, Timed},
+    programs::{NOT_TIMED_YET, Rounds, Starts, TIMED, TargetArch, Timed},
 };
 use carrick_wire::wrong;
 use std::{
@@ -61,8 +61,81 @@ pub const MEMORY: u64 = 1 << 30;
 pub const TURNS: usize = 10;
 /// A program that ends sooner in Docker says more about how it starts than about what it does.
 const LEAST: Duration = Duration::from_secs(1);
-/// So many times Docker's time may carrick take.
+/// Fixed idle rest before `first-touch-later`: once per fresh carrick machine and once per Docker container.
+pub const LATER_REST: Duration = Duration::from_millis(50);
+/// So many times Docker's time may carrick take under D7's 2x limit.
 const MOST: u32 = 2;
+/// A limit on carrick's time as a multiple of Docker's, in tenths (e.g. `Ratio::tenths(28)` is 2.8x).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ratio(u32);
+impl Ratio {
+    pub const fn whole(times: u32) -> Ratio {
+        Ratio(times * 10)
+    }
+    pub const fn tenths(tenths: u32) -> Ratio {
+        Ratio(tenths)
+    }
+    fn exceeds(self, carrick: Duration, docker: Duration) -> bool {
+        carrick.as_nanos() * 10 > docker.as_nanos() * u128::from(self.0)
+    }
+    fn within(self, carrick: Duration, docker: Duration) -> bool {
+        !self.exceeds(carrick, docker)
+    }
+}
+impl fmt::Display for Ratio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_multiple_of(10) {
+            write!(f, "{}", self.0 / 10)
+        } else {
+            write!(f, "{}.{}", self.0 / 10, self.0 % 10)
+        }
+    }
+}
+/// What a row is checked against: D7's 2x Docker limit, a per-CPU regression watch for a brand-new
+/// machine's `first-touch`, or unwatched (printed without a verdict until a steady baseline exists).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// D7's 2x Docker limit (for running machines and full programs).
+    Limit(Ratio),
+    /// Watch for a brand-new machine's `first-touch`: no 2x limit, but still fails if a run gets
+    /// worse than the recorded baseline (`was`), with different wording ("WORSE THAN IT WAS").
+    Watch {
+        most: Ratio,
+        /// Baseline measurement that `most` comes from, so whoever makes brand-new first-touch
+        /// faster tightens `most` too.
+        was: Ratio,
+        /// Host CPU and date where `was` was measured.
+        source: &'static str,
+    },
+    /// Printed without a verdict (no steady baseline exists yet on this CPU; #5138).
+    Unwatched { why: &'static str },
+}
+impl Rule {
+    /// D7's 2x Docker limit.
+    pub const DOCKER_2X: Rule = Rule::Limit(Ratio::whole(MOST));
+    /// Per-CPU brand-new machine `first-touch` rule (#4821, #5138; owner decision, 26 December 2026):
+    /// - arm64: 2.8x for 64 MiB (from 2.4x) and 3.8x for 512 MiB (from 3.3x), measured on an M4,
+    ///   26 December 2026.
+    /// - x86-64: no limit yet (printed without a verdict; VM runs varied 1.7x..4.0x across passes,
+    ///   see #5138; a limit follows once a steady measurement exists).
+    pub fn for_first_touch(mib: u32, arch: TargetArch) -> Rule {
+        match arch {
+            TargetArch::Aarch64 if mib <= 64 => Rule::Watch {
+                most: Ratio::tenths(28),
+                was: Ratio::tenths(24),
+                source: "an M4, 26 December 2026",
+            },
+            TargetArch::Aarch64 => Rule::Watch {
+                most: Ratio::tenths(38),
+                was: Ratio::tenths(33),
+                source: "an M4, 26 December 2026",
+            },
+            TargetArch::X86_64 => Rule::Unwatched {
+                why: "no watch limit on x86-64 yet: brand-new runs varied across passes on a VM (#5138); a limit follows once a steady measurement exists",
+            },
+        }
+    }
+}
 
 /// One run of a program, from its start until all of its output was read and it had ended. Or as many as are in a turn, one after the
 /// other: what they took and wrote together, how the last one ended, and what was taken from the first start to the last end.
@@ -186,12 +259,75 @@ impl InDocker {
         words.next().is_none().then_some(InDocker { run, huge })
     }
 }
+/// Pre-touched zero-frame stock present on carrick when touching began, in 4 KiB pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StockAtStart {
+    pub median_pages: u64,
+    pub least_pages: u64,
+    pub most_pages: u64,
+}
+impl StockAtStart {
+    /// Summarizes one sample per start in a turn.
+    pub fn of(pages: &[u64]) -> Option<StockAtStart> {
+        if pages.is_empty() {
+            return None;
+        }
+        let mut sorted = pages.to_vec();
+        sorted.sort_unstable();
+        let half = sorted.len() / 2;
+        let median_pages = if sorted.len().is_multiple_of(2) {
+            sorted[half - 1].midpoint(sorted[half])
+        } else {
+            sorted[half]
+        };
+        Some(StockAtStart {
+            median_pages,
+            least_pages: sorted[0],
+            most_pages: *sorted.last()?,
+        })
+    }
+    /// Summarizes all turns together: median of turn medians, and overall spread.
+    pub fn of_turns(turns: &[StockAtStart; TURNS]) -> StockAtStart {
+        let mut medians = turns.map(|turn| turn.median_pages);
+        medians.sort_unstable();
+        let half = TURNS / 2;
+        let median_pages = medians[half - 1].midpoint(medians[half]);
+        let least_pages = turns.iter().map(|turn| turn.least_pages).min().unwrap_or(0);
+        let most_pages = turns.iter().map(|turn| turn.most_pages).max().unwrap_or(0);
+        StockAtStart {
+            median_pages,
+            least_pages,
+            most_pages,
+        }
+    }
+}
+impl fmt::Display for StockAtStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const PAGES_PER_MIB: f64 = 256.0;
+        let full = carrick_mem::STOCK_FLOOR.0 as f64 / PAGES_PER_MIB;
+        let median = self.median_pages as f64 / PAGES_PER_MIB;
+        let least = self.least_pages as f64 / PAGES_PER_MIB;
+        let most = self.most_pages as f64 / PAGES_PER_MIB;
+        if self.least_pages == self.most_pages {
+            write!(f, "{median:.1} of {full:.1} MiB")
+        } else {
+            write!(
+                f,
+                "{median:.1} of {full:.1} MiB, from {least:.1} to {most:.1} MiB"
+            )
+        }
+    }
+}
 /// A run on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnCarrick {
     pub run: Run,
     /// How often the host didn't let a CPU of the machine run, and it was tried again: `carrick::Machine::entry_refusals`.
     pub refused: u64,
+    /// 2 MiB transparent huge pages standing behind carrick's guest RAM on Linux (from `/proc/self/smaps`, outside the timer).
+    pub huge_pages: Option<u64>,
+    /// Stock present right before touching began, for `first-touch-later`.
+    pub stock: Option<StockAtStart>,
 }
 /// One run on each side, one right after the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,10 +337,23 @@ pub struct Turn {
 }
 impl fmt::Display for Turn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OnCarrick { run, refused } = self.carrick;
+        let OnCarrick {
+            run,
+            refused,
+            huge_pages,
+            stock,
+        } = self.carrick;
         let InDocker { run: docker, huge } = self.docker;
         write!(f, "Docker {}, {} huge pages, ", Took(docker), huge.given)?;
         write!(f, "carrick {}", Took(run))?;
+        if let Some(huge) = huge_pages {
+            write!(f, ", {huge} huge pages")?;
+        }
+        if let Some(stock) = stock
+            && !wrong!(LaterTouchHidesStock)
+        {
+            write!(f, ", stock {stock}")?;
+        }
         if refused > 0 {
             write!(f, ". The host refused to run a CPU {refused} times")?
         }
@@ -396,6 +545,8 @@ impl Side {
 pub struct Judged {
     docker: Side,
     carrick: Side,
+    stock: Option<StockAtStart>,
+    rule: Rule,
     pub answer: Answer,
     /// For people.
     why: String,
@@ -423,8 +574,16 @@ impl Judged {
         }
     }
     /// These are the turns of its [`Timed::first_touch`], and in each of them it has started many times.
-    pub fn first_touch(&self, timed: &Timed, turns: &[Turn; TURNS]) -> FirstTouch {
-        let judged = judge(turns, None).beside_huge_pages(timed, turns);
+    /// Brand-new `first-touch` uses [`Rule::for_first_touch`] for `arch` instead of the 2x limit;
+    /// the 2x limit holds for an already-running machine (`first-touch-later-each`).
+    pub fn first_touch(
+        &self,
+        timed: &Timed,
+        turns: &[Turn; TURNS],
+        arch: TargetArch,
+    ) -> FirstTouch {
+        let rule = Rule::for_first_touch(timed.in_use(), arch);
+        let judged = judge_with(turns, None, rule).beside_huge_pages(timed, turns);
         let sides = [
             (&self.docker, &judged.docker),
             (&self.carrick, &judged.carrick),
@@ -441,8 +600,13 @@ impl Judged {
     }
 }
 impl FirstTouch {
-    pub fn answer(&self) -> Answer {
-        self.judged.answer
+    /// Verdict to include in [`Answer::of_all`], or `None` on CPUs where brand-new `first-touch` is
+    /// printed without a watch limit yet ([`Rule::Unwatched`]).
+    pub fn verdict(&self) -> Option<Answer> {
+        match self.judged.rule {
+            Rule::Unwatched { .. } => None,
+            Rule::Limit(_) | Rule::Watch { .. } => Some(self.judged.answer),
+        }
     }
 }
 impl fmt::Display for FirstTouch {
@@ -477,6 +641,10 @@ impl fmt::Display for FirstTouch {
 /// So the noise may be as large as it likes if carrick is far from the limit, and has to be small if it is near. A limit for the
 /// noise alone refuses the first, and believes a wrong median in the second.
 pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
+    judge_with(turns, rounds, Rule::DOCKER_2X)
+}
+/// Same as [`judge`], with an explicit [`Rule`] (D7's 2x limit or a brand-new `first-touch` watch).
+pub fn judge_with(turns: &[Turn; TURNS], rounds: Option<Rounds>, rule: Rule) -> Judged {
     let docker = Side::new(turns.map(|turn| turn.docker.run));
     let carrick = Side::new(turns.map(|turn| turn.carrick.run));
     let (docker, carrick) = if wrong!(TheSidesAreSwapped) {
@@ -484,10 +652,25 @@ pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
     } else {
         (docker, carrick)
     };
-    let (answer, why) = compare(&docker, &carrick, rounds);
+    let stock = (!wrong!(LaterTouchHidesStock))
+        .then(|| {
+            let mut each = [StockAtStart {
+                median_pages: 0,
+                least_pages: 0,
+                most_pages: 0,
+            }; TURNS];
+            for (slot, turn) in each.iter_mut().zip(turns) {
+                *slot = turn.carrick.stock?;
+            }
+            Some(StockAtStart::of_turns(&each))
+        })
+        .flatten();
+    let (answer, why) = compare(&docker, &carrick, rounds, rule);
     Judged {
         docker,
         carrick,
+        stock,
+        rule,
         answer,
         why,
     }
@@ -504,7 +687,11 @@ fn compare(
         ..
     }: &Side,
     rounds: Option<Rounds>,
+    rule: Rule,
 ) -> (Answer, String) {
+    if let Rule::Unwatched { why } = rule {
+        return (Answer::Good, why.into());
+    }
     if docker.median() < LEAST {
         let short = format!("it takes less than {LEAST:?} in Docker");
         let why = match rounds {
@@ -523,25 +710,65 @@ fn compare(
         let why = "others had the CPUs for as long as a whole turn in Docker";
         return (Answer::NoMeasure, why.into());
     }
+    if matches!(rule, Rule::Watch { .. }) && wrong!(FirstTouchWatchIgnored) {
+        return (Answer::Good, "watch ignored".into());
+    }
+    let limit = match rule {
+        Rule::Limit(most) | Rule::Watch { most, .. } => most,
+        Rule::Unwatched { .. } => unreachable!("handled above"),
+    };
     let times = |carrick: Duration, docker: Duration| carrick.as_secs_f64() / docker.as_secs_f64();
     let least = times(*carrick_alone, docker.slowest());
     let most = times(carrick.slowest(), *docker_alone);
     if wrong!(AnUnevenRunCounts) {
-        let good = carrick.median() <= docker.median() * MOST;
+        let good = limit.within(carrick.median(), docker.median());
         let answer = if good { Answer::Good } else { Answer::TooSlow };
         return (answer, "the medians say so".into());
     }
-    if carrick.slowest() <= *docker_alone * MOST {
-        let why = format!("no turn took more than {most:.2} times as long as one in Docker alone");
+    if limit.within(carrick.slowest(), *docker_alone) {
+        let why = match rule {
+            Rule::Limit(_) => {
+                format!("no turn took more than {most:.2} times as long as one in Docker alone")
+            }
+            Rule::Watch {
+                most: watch,
+                was,
+                source,
+            } => format!(
+                "no turn took more than {most:.2} times as long as one in Docker alone (watch {watch}x, from {was}x on {source})"
+            ),
+            Rule::Unwatched { .. } => unreachable!("handled above"),
+        };
         (Answer::Good, why)
-    } else if *carrick_alone > docker.slowest() * MOST {
-        let why =
-            format!("each turn alone took at least {least:.2} times as long as one in Docker");
+    } else if limit.exceeds(*carrick_alone, docker.slowest()) {
+        let why = match rule {
+            Rule::Limit(_) => {
+                format!("each turn alone took at least {least:.2} times as long as one in Docker")
+            }
+            Rule::Watch {
+                most: watch,
+                was,
+                source,
+            } => format!(
+                "each turn alone took at least {least:.2} times as long as one in Docker (watch {watch}x, from {was}x on {source})"
+            ),
+            Rule::Unwatched { .. } => unreachable!("handled above"),
+        };
         (Answer::TooSlow, why)
     } else {
-        let why = format!(
-            "a turn alone took between {least:.2} and {most:.2} times as long as one in Docker alone, and {MOST} is the limit"
-        );
+        let why = match rule {
+            Rule::Limit(limit) => format!(
+                "a turn alone took between {least:.2} and {most:.2} times as long as one in Docker alone, and {limit} is the limit"
+            ),
+            Rule::Watch {
+                most: watch,
+                was,
+                source,
+            } => format!(
+                "a turn alone took between {least:.2} and {most:.2} times as long as one in Docker alone, and {watch} is the watch (from {was}x on {source})"
+            ),
+            Rule::Unwatched { .. } => unreachable!("handled above"),
+        };
         (Answer::NoMeasure, why)
     }
 }
@@ -550,7 +777,11 @@ impl fmt::Display for Judged {
         let (docker, carrick) = (&self.docker, &self.carrick);
         let ratio = carrick.took.median().as_secs_f64() / docker.took.median().as_secs_f64();
         writeln!(f, "  Docker:  {}", docker.took)?;
-        writeln!(f, "  carrick: {}", carrick.took)?;
+        if let Some(stock) = self.stock {
+            writeln!(f, "  carrick: {} (stock at start: {stock})", carrick.took)?;
+        } else {
+            writeln!(f, "  carrick: {}", carrick.took)?;
+        }
         writeln!(f, "  {ratio:.2} times Docker's median")?;
         writeln!(f, "  CPU time in Docker:  {}", docker.cpu)?;
         writeln!(f, "  CPU time on carrick: {}", carrick.cpu)?;
@@ -565,7 +796,11 @@ impl fmt::Display for Judged {
                 "  Nobody has measured what this host took from Docker or from carrick"
             )?,
         }
-        write!(f, "  {}: {}", self.answer, self.why)
+        match (self.rule, self.answer) {
+            (Rule::Unwatched { why }, _) => write!(f, "  (no verdict: {why})"),
+            (Rule::Watch { .. }, Answer::TooSlow) => write!(f, "  WORSE THAN IT WAS: {}", self.why),
+            _ => write!(f, "  {}: {}", self.answer, self.why),
+        }
     }
 }
 
@@ -641,7 +876,12 @@ mod tests {
         Side::new(millis.map(run))
     }
     fn on_carrick(run: Run) -> OnCarrick {
-        OnCarrick { run, refused: 0 }
+        OnCarrick {
+            run,
+            refused: 0,
+            huge_pages: None,
+            stock: None,
+        }
     }
     fn run(millis: u64) -> Run {
         Run {
@@ -677,7 +917,7 @@ mod tests {
         assert_eq!(docker.to_string(), "1.380s, from 1.000s to 1.490s");
     }
     fn answer(docker: [u64; TURNS], carrick: [u64; TURNS]) -> Answer {
-        compare(&side(docker), &side(carrick), None).0
+        compare(&side(docker), &side(carrick), None, Rule::DOCKER_2X).0
     }
     /// With turns that are all alike it is D7's rule.
     #[test]
@@ -705,7 +945,7 @@ mod tests {
         let mut one_fast = [2500; TURNS];
         one_fast[4] = 2000;
         assert_eq!(answer([1000; TURNS], one_fast), Answer::NoMeasure);
-        let (_, why) = compare(&side([1000; TURNS]), &side(one_fast), None);
+        let (_, why) = compare(&side([1000; TURNS]), &side(one_fast), None, Rule::DOCKER_2X);
         let range = "a turn alone took between 2.00 and 2.50 times as long as one in Docker alone, and 2 is the limit";
         assert_eq!(why, range);
     }
@@ -722,7 +962,7 @@ mod tests {
     fn a_steady_load_makes_nobody_good() {
         let answer = |docker: Run, carrick: Run| {
             let sides = (Side::new([docker; TURNS]), Side::new([carrick; TURNS]));
-            compare(&sides.0, &sides.1, None).0
+            compare(&sides.0, &sides.1, None, Rule::DOCKER_2X).0
         };
         let slowed = disturbed(1500, 500);
         assert_eq!(
@@ -754,7 +994,7 @@ mod tests {
         // More than there was, because there are two CPUs.
         let all = Side::new([disturbed(1000, 1900); TURNS]);
         let why = "others had the CPUs for as long as a whole turn in Docker";
-        let (answer, says) = compare(&all, &side([10; TURNS]), None);
+        let (answer, says) = compare(&all, &side([10; TURNS]), None, Rule::DOCKER_2X);
         assert_eq!((answer, says.as_str()), (Answer::NoMeasure, why));
     }
     #[test]
@@ -779,6 +1019,17 @@ mod tests {
         };
         let more = format!("{says}. The host refused to run a CPU 3 times");
         assert_eq!(turn.to_string(), more);
+        let with_huge = Turn {
+            carrick: OnCarrick {
+                huge_pages: Some(32),
+                ..turn.carrick
+            },
+            ..turn
+        };
+        assert_eq!(
+            with_huge.to_string(),
+            "Docker 1.500s (others had 250.00ms, stolen 0.00ns), 32 huge pages, carrick 2.000s, 32 huge pages. The host refused to run a CPU 3 times"
+        );
         let says = judge(&[turn; TURNS], None).to_string();
         assert!(
             says.contains("Nobody has measured what this host took from Docker or from carrick"),
@@ -908,7 +1159,9 @@ mod tests {
         assert_eq!(timed.starts, Starts(320));
         let whole = judge(&turns(4650, 2470), Some(Rounds(10_000)));
         assert_eq!(whole.answer, Answer::Good);
-        let touch = |docker, carrick| whole.first_touch(&timed, &turns(docker, carrick));
+        let touch = |docker, carrick| {
+            whole.first_touch(&timed, &turns(docker, carrick), TargetArch::Aarch64)
+        };
         let slow = touch(3200, 23_680);
         assert_eq!(
             slow.to_string(),
@@ -919,16 +1172,197 @@ mod tests {
   CPU time on carrick: 47.360s, from 47.360s to 47.360s
   CPU time that Docker didn't get: 0.000ns, from 0.000ns to 0.000ns
   CPU time that carrick didn't get: 0.000ns, from 0.000ns to 0.000ns
-  TOO SLOW: each turn alone took at least 7.40 times as long as one in Docker
+  WORSE THAN IT WAS: each turn alone took at least 7.40 times as long as one in Docker (watch 2.8x, from 2.4x on an M4, 26 December 2026)
   The rounds alone, by the medians: 4.640s in Docker and 2.396s on carrick, 0.52 times"
         );
-        assert_eq!(slow.answer(), Answer::TooSlow);
-        assert_eq!(touch(3200, 6400).answer(), Answer::Good);
-        assert_eq!(touch(900, 900).answer(), Answer::NoMeasure, "too short");
+        assert_eq!(slow.verdict(), Some(Answer::TooSlow));
+        assert_eq!(touch(3200, 6400).verdict(), Some(Answer::Good));
+        assert_eq!(
+            touch(900, 900).verdict(),
+            Some(Answer::NoMeasure),
+            "too short"
+        );
         // With so few rounds the noise is larger than they are.
         let says = touch(1_504_000, 800_000).to_string();
         assert!(
             says.ends_with("0.000ns in Docker and 0.000ns on carrick, nobody knows how many times")
+        );
+    }
+    /// Brand-new machine `first-touch` loses the 2x limit: arm64 watches against getting worse
+    /// than the M4 baseline (2.8x from 2.4x for 64 MiB, 3.8x from 3.3x for 512 MiB, failing with
+    /// `Answer::TooSlow` and "WORSE THAN IT WAS"), while x86-64 prints without a verdict until a
+    /// steady baseline exists (#4821, #5138).
+    #[test]
+    fn first_touch_watch_keeps_brand_new_machines_from_getting_worse() {
+        let turns = |docker, carrick, huge_given| {
+            let mut docker = in_docker(run(docker));
+            docker.huge.given = huge_given;
+            [Turn {
+                docker,
+                carrick: on_carrick(run(carrick)),
+            }; TURNS]
+        };
+        let t64 = TIMED
+            .iter()
+            .find(|timed| timed.name == "forks-64-mib")
+            .and_then(Timed::first_touch)
+            .expect("64 MiB has first-touch");
+        let t512 = TIMED
+            .iter()
+            .find(|timed| timed.name == "forks-512-mib")
+            .and_then(Timed::first_touch)
+            .expect("512 MiB has first-touch");
+        let whole64 = judge(&turns(4650, 2470, 320 * 32), Some(Rounds(10_000)));
+        let whole512 = judge(&turns(4650, 2470, 40 * 256), Some(Rounds(6_000)));
+
+        // Current M4 brand-new medians (2.4x for 64 MiB, 3.3x for 512 MiB) pass the arm64 watch.
+        assert_eq!(
+            whole64
+                .first_touch(&t64, &turns(3_200, 7_680, 320 * 32), TargetArch::Aarch64)
+                .verdict(),
+            Some(Answer::Good),
+            "64 MiB brand-new first-touch at 2.4x must pass the watch"
+        );
+        assert_eq!(
+            whole64
+                .first_touch(&t64, &turns(3_200, 8_960, 320 * 32), TargetArch::Aarch64)
+                .verdict(),
+            Some(Answer::Good),
+            "64 MiB brand-new first-touch at 2.8x watch must pass"
+        );
+        let worse64 =
+            whole64.first_touch(&t64, &turns(3_200, 8_961, 320 * 32), TargetArch::Aarch64);
+        assert_eq!(
+            worse64.verdict(),
+            Some(Answer::TooSlow),
+            "brand-new first-touch watch must refuse regressions above 2.8x for 64 MiB"
+        );
+        let worse64_msg = worse64.to_string();
+        assert!(
+            worse64_msg.contains("WORSE THAN IT WAS:")
+                && worse64_msg.contains("watch 2.8x, from 2.4x on an M4, 26 December 2026"),
+            "watch failure wording must say WORSE THAN IT WAS and cite baseline:\n{worse64_msg}"
+        );
+        assert_eq!(
+            whole512
+                .first_touch(&t512, &turns(3_200, 10_560, 40 * 256), TargetArch::Aarch64)
+                .verdict(),
+            Some(Answer::Good),
+            "512 MiB brand-new first-touch at 3.3x must pass the watch"
+        );
+        assert_eq!(
+            whole512
+                .first_touch(&t512, &turns(3_200, 12_160, 40 * 256), TargetArch::Aarch64)
+                .verdict(),
+            Some(Answer::Good),
+            "512 MiB brand-new first-touch at 3.8x watch must pass"
+        );
+        let worse512 =
+            whole512.first_touch(&t512, &turns(3_200, 12_161, 40 * 256), TargetArch::Aarch64);
+        assert_eq!(
+            worse512.verdict(),
+            Some(Answer::TooSlow),
+            "brand-new first-touch watch must refuse regressions above 3.8x for 512 MiB"
+        );
+        let worse512_msg = worse512.to_string();
+        assert!(
+            worse512_msg.contains("WORSE THAN IT WAS:")
+                && worse512_msg.contains("watch 3.8x, from 3.3x on an M4, 26 December 2026"),
+            "512 MiB watch failure wording must say WORSE THAN IT WAS and cite baseline:\n{worse512_msg}"
+        );
+        // Uneven run straddling the 64 MiB watch prints the watch, not "2 is the limit".
+        let mut uneven = turns(1_000, 2_700, 320 * 32);
+        uneven[4].carrick.run = run(2_900);
+        let msg = whole64
+            .first_touch(&t64, &uneven, TargetArch::Aarch64)
+            .to_string();
+        assert!(
+            msg.contains("and 2.8 is the watch (from 2.4x on an M4, 26 December 2026)"),
+            "watch NoMeasure message should print the watch threshold and baseline:\n{msg}"
+        );
+        // x86-64 has no watch limit yet: print the row without a verdict and say why in one line.
+        let x86 = whole512.first_touch(&t512, &turns(3_200, 12_800, 40 * 256), TargetArch::X86_64);
+        assert_eq!(
+            x86.verdict(),
+            None,
+            "x86-64 brand-new first-touch must not fail without a steady baseline"
+        );
+        let x86_msg = x86.to_string();
+        assert!(
+            x86_msg.contains("(no verdict: no watch limit on x86-64 yet:"),
+            "x86-64 brand-new first-touch should say why there is no verdict:\n{x86_msg}"
+        );
+    }
+    #[test]
+    fn first_touch_later_reports_stock_beside_time() {
+        assert_eq!(LATER_REST, Duration::from_millis(50));
+        let full = format!("{:.1}", carrick_mem::STOCK_FLOOR.0 as f64 / 256.0);
+        let stock = StockAtStart::of(&[7_680, 8_192, 8_192, 8_192]).expect("non-empty");
+        assert_eq!(
+            stock.to_string(),
+            format!("32.0 of {full} MiB, from 30.0 to 32.0 MiB")
+        );
+        let steady = StockAtStart::of(&[8_192; 40]).expect("non-empty");
+        assert_eq!(steady.to_string(), format!("32.0 of {full} MiB"));
+        let make = |docker_ms, carrick_ms, huge_given| {
+            let mut docker = in_docker(run(docker_ms));
+            docker.huge.given = huge_given;
+            [Turn {
+                docker,
+                carrick: OnCarrick {
+                    run: run(carrick_ms),
+                    refused: 0,
+                    huge_pages: None,
+                    stock: Some(stock),
+                },
+            }; TURNS]
+        };
+        let later64 = TIMED
+            .iter()
+            .find(|timed| timed.name == "forks-64-mib")
+            .and_then(Timed::first_touch_later)
+            .expect("64 MiB has first-touch-later");
+        assert_eq!(later64.starts, Starts(320));
+        let turns = make(1_400, 1_800, 320 * 32);
+        assert!(
+            turns[0].to_string().contains(&format!(
+                ", stock 32.0 of {full} MiB, from 30.0 to 32.0 MiB"
+            )),
+            "turn omits stock: {}",
+            turns[0]
+        );
+        let good = judge(&turns, None).beside_huge_pages(&later64, &turns);
+        assert_eq!(good.answer, Answer::Good);
+        let text = good.to_string();
+        assert!(
+            text.contains(&format!(
+                "(stock at start: 32.0 of {full} MiB, from 30.0 to 32.0 MiB)"
+            )),
+            "summary omits stock beside carrick's time:\n{text}"
+        );
+        let slow_turns = make(1_400, 2_801, 320 * 32);
+        let slow = judge(&slow_turns, None).beside_huge_pages(&later64, &slow_turns);
+        assert_eq!(slow.answer, Answer::TooSlow);
+        // The 1 s Docker floor still holds.
+        let short_turns = make(900, 900, 320 * 32);
+        assert_eq!(
+            judge(&short_turns, None)
+                .beside_huge_pages(&later64, &short_turns)
+                .answer,
+            Answer::NoMeasure
+        );
+        // Huge pages are still enforced for 64 MiB.
+        let small_pages = make(1_400, 1_800, 320 * 16);
+        assert_eq!(
+            judge(&small_pages, None)
+                .beside_huge_pages(&later64, &small_pages)
+                .answer,
+            Answer::NoMeasure
+        );
+        // Both first-touch (watch) and first-touch-later-each (2x limit) feed Answer::of_all.
+        assert_eq!(
+            Answer::of_all(&[Answer::Good, slow.answer]),
+            Answer::TooSlow
         );
     }
     #[test]
@@ -1055,7 +1489,14 @@ mod tests {
     }
     #[test]
     fn a_program_that_ends_at_once_is_no_measure() {
-        let says = |docker| compare(&side([docker; TURNS]), &side([500; TURNS]), None);
+        let says = |docker| {
+            compare(
+                &side([docker; TURNS]),
+                &side([500; TURNS]),
+                None,
+                Rule::DOCKER_2X,
+            )
+        };
         let short = "it takes less than 1s in Docker".into();
         assert_eq!(says(999), (Answer::NoMeasure, short));
         assert_eq!(says(1000).0, Answer::Good);
@@ -1064,7 +1505,7 @@ mod tests {
     fn a_short_one_says_how_many_rounds_would_do() {
         let says = |millis, asked| {
             let docker = side([millis; TURNS]);
-            compare(&docker, &docker, Some(Rounds(asked)))
+            compare(&docker, &docker, Some(Rounds(asked)), Rule::DOCKER_2X)
         };
         let short = |what: &str| {
             let why = format!("it takes less than 1s in Docker with {what} would do");

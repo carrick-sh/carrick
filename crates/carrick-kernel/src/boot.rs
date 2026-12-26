@@ -12,14 +12,14 @@ use crate::{
     sched::{CpuSet, Desk, Real, RunQueue, cpus, give_way, hurry, may_run, out_if_alone, prepare},
     time::Times,
 };
-use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
-use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
+use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Pages};
+use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, StockLimit, Sys};
 use carrick_sync::{
     At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, check, index, must,
-    wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, READY_MEMORY_DEFAULT, Seed, SlotTable,
+    check, index, must, wrong,
 };
 use core::{
     ptr::NonNull,
@@ -314,6 +314,9 @@ impl<S: Sys> Kernel<S> {
         if !wrong!(StartsBesideTheStop) {
             self.last.with(at, |last, _| last.closed = true)
         }
+        if !wrong!(StopLeavesStockFilling) {
+            S::memory().frames.stop_stocking(&mut at.lend());
+        }
         NoMoreStarts(())
     }
 }
@@ -388,8 +391,15 @@ impl<A: Arch> Home<A> {
         let behind = record.free_base + size_of::<Self>() as u64;
         let end = record.ram_base + record.ram_len;
         let free = Gpa(behind.next_multiple_of(PAGE as u64))..Gpa(end - end % PAGE as u64);
+        let stock_limit = if record.ready_memory == READY_MEMORY_DEFAULT {
+            StockLimit::Default
+        } else {
+            StockLimit::Most(Pages(index(record.ready_memory / PAGE as u64)))
+        };
         // SAFETY: the caller's. RAM that nobody has used is zero.
-        unsafe { (&raw mut (*home).memory).write(Memory::new(free, record.images())) }
+        unsafe {
+            (&raw mut (*home).memory).write(Memory::with_stock(free, record.images(), stock_limit))
+        }
     }
     /// This CPU's own record, with which it can allocate.
     ///

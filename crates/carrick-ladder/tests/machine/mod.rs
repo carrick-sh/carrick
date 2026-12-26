@@ -1,10 +1,10 @@
 //! Builds one of the ladder's own kernel files, and starts machines with it.
-use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes as passes_on, run_told};
+use carrick_bare::{End, Shared, TestKernel, TestSpec, build_kernel, passes_on_bell as bell_on};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_kvm::{Kvm as Machine, KvmOptions};
-use carrick_machine::{Backend, Crash, HaltCode};
+use carrick_machine::{Backend, Crash, GuestRam, HaltCode};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use carrick_soft_arm64::Soft as Machine;
 use carrick_wire::BootRecord;
@@ -35,7 +35,22 @@ pub fn passes(kernel: &TestKernel, test: &str, rounds: u32) -> End {
     passes_with(kernel, test, 2, rounds)
 }
 pub fn passes_with(kernel: &TestKernel, test: &str, cpus: u32, rounds: u32) -> End {
-    let end = alone(|| passes_on::<Machine>(kernel, OPTIONS, test, cpus, rounds));
+    passes_on_bell(kernel, test, cpus, rounds, |_, _| {})
+}
+pub fn passes_on_bell(
+    kernel: &TestKernel,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+    on_bell: impl Fn(&GuestRam, &Shared) + Send + Sync + 'static,
+) -> End {
+    let end = alone(|| bell_on::<Machine>(kernel, OPTIONS, test, cpus, rounds, on_bell));
+    println!("{test}: {end}");
+    end
+}
+/// Runs a test with a modified boot record and returns its [`End`].
+pub fn run_told(kernel: &TestKernel, test: &str, cpus: u32, change: fn(&mut BootRecord)) -> End {
+    let end = alone(|| carrick_bare::run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
     println!("{test}: {end}");
     end
 }
@@ -52,7 +67,7 @@ pub fn stops_with(
     cpus: u32,
     change: fn(&mut BootRecord),
 ) -> Vec<Crash> {
-    let end = alone(|| run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
+    let end = run_told(kernel, test, cpus, change);
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     end.crashes
 }

@@ -8,7 +8,7 @@ use carrick_arch::{Arch, CpuId, Gpa, Pages};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Memory, Note, Sys};
+use carrick_mem::{Memory, Note, StockLimit, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
     Timers, Top, Word,
@@ -51,6 +51,8 @@ pub enum Place {
     Refused,
     /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
     Copies,
+    /// The frame allocator asked idle CPUs to refill its stock of pre-touched frames.
+    WakesHelpers,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -122,12 +124,26 @@ impl OneEach {
         images: Range<Gpa>,
         drain: Errands,
     ) -> At<'x, Top> {
+        // SAFETY: the caller's.
+        unsafe { OneEach::enter_with_stock(cpu, free, images, drain, StockLimit::Default) }
+    }
+    /// As [`OneEach::enter`], with an explicit [`StockLimit`] (#4821).
+    ///
+    /// # Safety
+    /// As for [`OneEach::enter`].
+    pub unsafe fn enter_with_stock<'x>(
+        cpu: CpuId,
+        free: Range<Gpa>,
+        images: Range<Gpa>,
+        drain: Errands,
+        stock_limit: StockLimit,
+    ) -> At<'x, Top> {
         // SAFETY: the clock is this CPU's, and CPU 0 is alone until `ready`.
         unsafe {
             (*here().clock.get()).write(Timers::new(Clock::new(Cpu::now())));
             if cpu == CpuId(0) {
                 *ALL.drain.get() = drain;
-                (*ALL.memory.get()).write(Memory::new(free, images));
+                (*ALL.memory.get()).write(Memory::with_stock(free, images, stock_limit));
                 ALL.ready.store(true, Release);
             }
             while !ALL.ready.load(Acquire) {
@@ -299,6 +315,9 @@ impl Sys for OneEach {
         // Nobody else writes it. An atomic addition would take longer than what it counts.
         let steps = &here().steps;
         steps.store(steps.load(Relaxed) + 1, Relaxed)
+    }
+    fn wake_helpers(_at: &mut At<'_, Drain>) {
+        OneEach::here_is(Place::WakesHelpers)
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.

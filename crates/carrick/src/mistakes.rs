@@ -279,4 +279,8 @@ carrick_wire::mistakes! {
     TheCommandGoesFirst => ["carrick-ladder a_program_reads_its_image" says "where there is nothing"] only_on "x86_64";
     /// Half of a machine's seed is always zero.
     HalfASeed => ["carrick api::tests::every_byte_of_a_seed_is_random" says "of a seed is always 0"];
+    /// `Builder::ready_memory` is dropped before loading the kernel, so the embedder's cap is ignored.
+    BuilderIgnoresReadyMemory => [
+        "carrick-ladder idle_machine_respects_ready_memory"
+            says "ready_memory(0) kept stock pages"];
 }

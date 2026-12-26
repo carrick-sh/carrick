@@ -40,4 +40,6 @@ fn the_host_finds_each_count() {
     }
     // What stands before the counters and after them is untouched.
     assert_eq!((word(0), word(8 + 8 * Count::ALL)), (0, 0));
+    ring.stock_pages.store(8192, Relaxed);
+    assert_eq!(word(248), 8192, "stock_pages");
 }

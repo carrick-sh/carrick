@@ -350,6 +350,8 @@ unsafe impl Arch for Arm64 {
     type Root = Root;
     type Flush = Flushing;
     const STACKS: usize = Self::ALL_PLACES - MAX_CPUS;
+    /// One 16 KiB host page granule on Apple Silicon (4 guest 4 KiB frames).
+    const STOCK_STEP: Pages = Pages(4);
 
     unsafe fn map_stack(
         place: usize,

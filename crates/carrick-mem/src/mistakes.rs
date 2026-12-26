@@ -404,7 +404,10 @@ carrick_wire::mistakes! {
     OnlyTheFirstLookCounts => ["carrick-ladder unused::somebody_writes_as_a_page_goes" says "a write got lost",
         "carrick-ladder unused::somebody_writes_as_a_fork_settles" says "a write got lost beside a fork"];
     /// Somebody has looked for such pages and found none. By the time that he is in line, others have got some, and he is refused.
-    OneLookIsEnough => ["carrick-ladder unused::whoever_has_looked_looks_again" says "it was refused, and there are"];
+    OneLookIsEnough => [
+        "carrick-ladder unused::whoever_has_looked_looks_again" says "it was refused, and there are",
+        "carrick-ladder unused::unused_pages_added_after_stock_wait_look_retrigger_look"
+            says "new unused pages added during look after stock wait must trigger re-look"];
     /// The count of such pages goes up as somebody takes their frames, and not as they get their place. A look in between has seen the count,
     /// and not the pages.
     PagesCountBeforeTheyAreThere => ["carrick-ladder unused::pages_come_along_after_a_look" says "pages that came after a look"];
@@ -853,6 +856,103 @@ carrick_wire::mistakes! {
         "carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code",
         "carrick-ladder a_cut_mappings_code_is_published" says "a CPU doesn't run what is in page 1"]
         only_on "aarch64";
+    /// A stocked run leaves its free-list link behind when popped or coalesced, leaking kernel pointers.
+    StockLinkNotCleared => ["carrick-ladder rows::stock_frames_are_zeros"
+        says "PAGE: a stocked frame wasn't zero"];
+    /// Claiming a stock batch never writes to its host page, so the hypervisor never maps it ahead of time.
+    StockTouchSkipped => ["carrick-ladder stock_step_touches_host_memory"
+        says "the host has given nothing yet"];
+    /// Committed stock batches never coalesce with stocked neighbours.
+    StockNeverCoalesces => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "coalesced stocked batches should form a long run"];
+    /// Two stocked halves join, and the second stays marked as a stocked run of its own.
+    StockHalfStaysMarked => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "PAGE: a stocked run has a frame that isn't"];
+    /// A long stocked run is split, and the unused half is forgotten.
+    StockSplitLosesAHalf => ["carrick-ladder rows::stock_coalesces_and_splits"
+        says "PAGE: a frame got lost"];
+    /// A committed stock batch is accounted for as no longer in flight, but never linked into stock.
+    StockCommitLosesBatch => [
+        "carrick-ladder rows::stock_coalesces_and_splits"
+            says "PAGE: a stock batch is still in flight",
+        "carrick-ladder stop_stocking_still_commits_in_flight_batch_and_wakes_waiter"
+            says "in-flight stock batch must still commit after stop_stocking and wake Line"];
+    /// Stock target ignores already-touched returned frames in `free.runs`, touching extra host memory after a program exits.
+    StockIgnoresReturnedFrames => ["carrick-ladder stock_target_follows_use_and_returned_frames"
+        says "returned frames should count as ready"];
+    /// Stocking ignores the 1/16 free-memory reserve.
+    StockIgnoresReserve => [
+        "carrick-ladder stock_keeps_free_reserve" says "must keep the reserve untouched",
+        "carrick-ladder stock_keeps_free_reserve_with_batch_in_flight"
+            says "must keep the reserve untouched"];
+    /// Stocking ignores its target and keeps claiming until memory is gone.
+    StockNeverRests => ["carrick-ladder stock_target_follows_use_and_returned_frames"
+        says "stocking must stop at target"];
+    /// Stopping stocking at shutdown leaves stocking enabled.
+    StopDoesNotEndStocking => ["carrick-ladder stop_stocking_halts_claims"
+        says "stop_stocking must halt further claims"];
+    /// The line refuses a waiter while an idle CPU still has a stock batch in flight.
+    LineRefusesWhileStocking => [
+        "carrick-kernel model::memory::many::stock_waits_for_in_flight_batch"
+            says "no memory, and a stock batch was in flight",
+        "carrick-ladder stock_waits_for_in_flight_batch"
+            says "no memory, and a stock batch was in flight",
+        "carrick-ladder a_long_run_waits_for_its_in_flight_stock_buddy"
+            says "requester must wait in Line while upper buddy is in Now::Stocking",
+        "carrick-ladder a_page_fault_waits_for_in_flight_stock"
+            says "no memory, and a stock batch was in flight during page fault",
+        "carrick-ladder a_refusal_waits_until_in_flight_stock_commits"
+            says "no memory, and a stock batch was in flight before refusal"];
+    /// The line checks only `free.runs` and overlooks freshly committed stock.
+    ReadyIgnoresStock => ["carrick-ladder a_waiter_takes_newly_committed_stock"
+        says "waited for drain even though stock was committed"];
+    /// Allocating below the low-water mark flips to filling without waking sleeping helper CPUs.
+    StockWakesNobody => ["carrick-ladder stock_target_follows_use_and_returned_frames"
+        says "low-water transition must wake helpers"];
+    /// A contiguous run split across `free.runs` and `free.stock` is overlooked, lowering the refusal point.
+    MixedRunNotFound => [
+        "carrick-ladder a_two_mib_run_split_at_top_is_still_found"
+            says "split between free and stock at top was lost",
+        "carrick-ladder a_run_split_between_free_and_stock_is_still_found"
+            says "split between free and stock was refused",
+        "carrick-ladder a_long_run_waits_for_its_in_flight_stock_buddy"
+            says "split between free and stock"];
+    /// Mixed `Free + Stock` runs are not tracked in the buddy lists; `find` falls back to scanning
+    /// `free.stock` linearly and exceeds `STEPS_IN_ONE_HOLD` when stock has many 16 KiB pieces.
+    MixedSearchUnbounded => [
+        "carrick-ladder arranged_stock_stays_within_lock_step_bound"
+            says "too many steps in one hold"];
+    /// Stock size changes are never published to the host `TraceRing` gauge.
+    StockPagesNotReported => [
+        "carrick-ladder a_resting_machine_reports_its_stock_pages"
+            says "resting machine reported no stock"];
+    /// `Frames` ignores a configured `StockLimit` and uses the default stock bounds.
+    StockIgnoresLimit => [
+        "carrick-ladder stock_limit_zero_never_claims_or_wakes"
+            says "ready_memory(0) started filling stock",
+        "carrick-ladder stock_limit_caps_floor_and_ceiling"
+            says "stock limit was ignored",
+        "carrick-ladder idle_machine_respects_ready_memory"
+            says "ready_memory(0) kept stock pages",
+        "carrick-ladder ready_memory_zero_does_no_stock_work"
+            says "ready_memory(0) did stock work"];
+    /// Default stock ceiling is clamped down to `STOCK_FLOOR`, so default stock never scales with memory in use.
+    DefaultStockStaysAtFloor => [
+        "carrick-ladder stock_default_scales_between_floor_and_ceiling"
+            says "default stock target did not scale above STOCK_FLOOR"];
+    /// `Frames::take_or` reclaims unused pages before waiting in `Line` for an in-flight stock batch.
+    UnusedLookBeforeStockWait => [
+        "carrick-ladder unused::waits_for_in_flight_stock_before_taking_unused_pages"
+            says "looked for unused pages before waiting for in-flight stock",
+        "carrick-ladder unused::reclaims_unused_pages_when_in_flight_stock_is_too_small"
+            says "looked for unused pages before waiting for in-flight stock"];
+    /// `FreeFrames::take` refuses a waiter that waited for stock before looking for unused pages,
+    /// instead of letting it look for unused pages when the committed stock batch is too small.
+    StockWaitSkipsUnusedFallback => [
+        "carrick-ladder unused::reclaims_unused_pages_when_in_flight_stock_is_too_small"
+            says "must fall back to reclaiming unused pages when in-flight stock is too small",
+        "carrick-ladder unused::caller_dropping_list_looks_after_not_yet_stock_wait"
+            says "caller dropping list must still look for unused pages after NotYet"];
     /// A mapping goes to another place, a block at a time, and a thread that touches a page meanwhile doesn't wait for it.
     ATouchMeetsAMove => [
         "carrick-ladder rows::a_touch_beside_a_move" says "it met a move",

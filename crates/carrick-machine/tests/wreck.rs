@@ -250,6 +250,15 @@ fn counts_are_added_up_over_all_cpus() {
     assert_eq!(counts(&ram, &record())[0], u64::MAX);
 }
 
+#[test]
+fn stock_pages_reads_cpu_zero_ring() {
+    let ram = ram();
+    assert_eq!(carrick_machine::stock_pages(&ram, &record()), 0);
+    let ring: &TraceRing = own(&ram, record().trace, CpuId(0));
+    ring.stock_pages.store(8192, Relaxed);
+    assert_eq!(carrick_machine::stock_pages(&ram, &record()), 8192);
+}
+
 /// As the kernel does it. Each part of a note says which one it is.
 fn note(ring: &TraceRing, number: u64) {
     let entry = &ring.entries[number as usize % ring.entries.len()];

@@ -32,7 +32,7 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
-use carrick_sync::{At, ChangeL, Current, Platform};
+use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -73,6 +73,12 @@ pub trait Sys: Platform {
     /// goes over while it holds the lock on the tables. A checked kernel counts them, and so does a test's machine, to see how long a
     /// lock is held.
     fn step() {}
+    /// Wakes sleeping idle CPUs so they can refill the stock of pre-touched frames (#4821).
+    /// Called outside the frame allocator's lock only when the stock transitions from rest to filling.
+    fn wake_helpers(_at: &mut At<'_, Drain>) {}
+    /// Publishes the current size of the pre-touched zero-frame stock to the host (#4821).
+    /// Called while holding `Frames::free`, so updates are serialized.
+    fn stock_pages(_pages: Pages) {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

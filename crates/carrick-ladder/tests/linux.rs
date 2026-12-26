@@ -298,6 +298,108 @@ mod carrick {
             "the planted wait gate has another name now"
         );
     }
+    /// Checks the shipped kernel's idle resident memory with default stock vs `ready_memory(0)`,
+    /// matching the figures documented on `carrick::Builder::ready_memory`.
+    #[test]
+    fn idle_shipped_kernel_respects_ready_memory() {
+        use carrick_mem::STOCK_FLOOR;
+        use carrick_wire::Event;
+
+        const RAM: u64 = 1 << 30;
+        const PAGE: u64 = 4096;
+        const STEP_BYTES: u64 = if cfg!(target_arch = "x86_64") {
+            2 << 20
+        } else {
+            16 << 10
+        };
+        const STEP_PAGES: u64 = STEP_BYTES / PAGE;
+        // Returned boot frames already count toward `ready_frames`, and stock rounds down to one batch.
+        const SLACK_PAGES: u64 = (2 << 20) / PAGE + STEP_PAGES;
+        let def_target = (STOCK_FLOOR.0 as u64).min((RAM / PAGE) / 4);
+        let stock_window = (RAM - def_target * PAGE)..RAM;
+
+        let snapshot = move |ready: Option<u64>| -> (u64, u64, u64) {
+            let mut builder = Machine::builder(System::from_kernel_file(SHIPS.clone()))
+                .cpus(2)
+                .memory(RAM);
+            if let Some(bytes) = ready {
+                builder = builder.ready_memory(bytes);
+            }
+            let machine = watched(builder.start(LIMIT.time() / 2).expect("a machine"));
+            loop {
+                let traces = machine.trace();
+                if traces.len() == 2
+                    && traces
+                        .iter()
+                        .all(|cpu| cpu.last().map(|noted| noted.event) == Some(Event::Idle))
+                {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let stocked = machine.stock_pages();
+            let resident = machine
+                .resident_bytes()
+                .expect("mincore on guest RAM")
+                .expect("machine is connected");
+            let top_res = machine
+                .resident_bytes_in(stock_window.clone())
+                .expect("mincore on stock window")
+                .expect("machine is connected");
+            stop(machine);
+            (stocked, resident, top_res)
+        };
+
+        alone(move || {
+            let (zero_stock, zero_res, zero_top) = snapshot(Some(0));
+            let (def_stock, def_res, def_top) = snapshot(None);
+            println!(
+                "shipped idle 1 GiB resident MiB (stock pages, top-window MiB): zero={:.2} ({zero_stock}, top={:.2}), default={:.2} ({def_stock}, top={:.2})",
+                zero_res as f64 / (1u64 << 20) as f64,
+                zero_top as f64 / (1u64 << 20) as f64,
+                def_res as f64 / (1u64 << 20) as f64,
+                def_top as f64 / (1u64 << 20) as f64,
+            );
+            assert_eq!(zero_stock, 0, "ready_memory(0) kept stock pages");
+            assert_eq!(
+                zero_top, 0,
+                "ready_memory(0) backed host memory in stock window: {zero_top} bytes"
+            );
+            let zero_limit = if cfg!(carrick_planted) {
+                16 << 20
+            } else {
+                12 << 20
+            };
+            assert!(
+                zero_res <= zero_limit,
+                "shipped ready_memory(0) held {} MiB (limit {} MiB)",
+                zero_res >> 20,
+                zero_limit >> 20
+            );
+            let min_def = def_target.saturating_sub(SLACK_PAGES);
+            assert!(
+                def_stock >= min_def && def_stock <= def_target,
+                "shipped default stock pages out of range: {def_stock} (want {min_def}..={def_target})"
+            );
+            assert!(
+                def_res <= zero_limit + def_target * PAGE + (4 << 20),
+                "shipped default resident memory exceeded kernel + STOCK_FLOOR: {} MiB vs limit {} MiB",
+                def_res >> 20,
+                (zero_limit + def_target * PAGE + (4 << 20)) >> 20
+            );
+            // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+            let host_page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                .ok()
+                .filter(|&n| n > 0)
+                .expect("host page size must be positive");
+            let unit = STEP_BYTES.max(host_page);
+            let min_top_res = (def_stock * PAGE / unit) * host_page;
+            assert!(
+                def_top >= min_top_res,
+                "shipped default idle stock backed too little host memory in stock window: {def_top} < {min_top_res} bytes (stock={def_stock} pages)"
+            );
+        })
+    }
     pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
         let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));
         let machine = match seed {

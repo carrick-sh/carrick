@@ -86,6 +86,88 @@ impl GuestRam {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// How many bytes of this mapping are currently resident in host RAM, counted by host pages.
+    #[cfg(not(miri))]
+    pub fn resident_bytes(&self) -> io::Result<u64> {
+        self.resident_bytes_in(0..self.len as u64)
+    }
+    /// How many bytes of `range` (byte offsets from the start of this mapping, `range.start`
+    /// host-page-aligned) are currently resident in host RAM, counted by host pages.
+    #[cfg(not(miri))]
+    pub fn resident_bytes_in(&self, range: std::ops::Range<u64>) -> io::Result<u64> {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| io::Error::other("host page size is not positive"))?;
+        let start = usize::try_from(range.start)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range start overflow"))?;
+        let end = usize::try_from(range.end)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range end overflow"))?;
+        if start > end || end > self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resident range outside guest RAM",
+            ));
+        }
+        if start.checked_rem(page) != Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resident range start is not host-page aligned",
+            ));
+        }
+        let len = end
+            .checked_sub(start)
+            .ok_or_else(|| io::Error::other("range length underflow"))?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let whole = len
+            .checked_div(page)
+            .ok_or_else(|| io::Error::other("host page size is zero"))?;
+        let extra = usize::from(len.checked_rem(page).unwrap_or(0) != 0);
+        let pages = whole
+            .checked_add(extra)
+            .ok_or_else(|| io::Error::other("page count overflow"))?;
+        let mut flags = vec![0u8; pages];
+        // SAFETY: `self.host` is 2 MiB-aligned and mapped for `self.len` bytes, `start` is
+        // host-page aligned, `start + len <= self.len`, and `flags` has one byte per host page.
+        let rc = unsafe {
+            libc::mincore(
+                self.host.as_ptr().add(start).cast(),
+                len,
+                flags.as_mut_ptr().cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let resident = flags.iter().filter(|&&b| b & 1 != 0).count();
+        (resident as u64)
+            .checked_mul(page as u64)
+            .ok_or_else(|| io::Error::other("resident byte count overflow"))
+    }
+    /// How many 2 MiB transparent huge pages currently stand behind this guest RAM mapping on
+    /// Linux (from `/proc/self/smaps` `AnonHugePages`), or `None` on hosts without `smaps` (#4821).
+    #[cfg(not(miri))]
+    pub fn huge_pages(&self) -> io::Result<Option<u64>> {
+        #[cfg(target_os = "linux")]
+        {
+            let smaps = match std::fs::read_to_string("/proc/self/smaps") {
+                Ok(text) => text,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let start = self.host.addr().get();
+            let end = start.saturating_add(self.len);
+            Ok(Some(anon_huge_pages_in(&smaps, start, end)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+    }
     /// One check, and the answer can't go stale.
     pub fn bytes(&self, at: Gpa, len: u64) -> Result<Racy<'_>, OutsideRam> {
         let size = |n: u64| usize::try_from(n).map_err(|_| OutsideRam);
@@ -420,5 +502,56 @@ impl Images {
             skip = skip.checked_sub(size)?;
         }
         None
+    }
+}
+
+/// Counts 2 MiB transparent huge pages (`AnonHugePages`) across all VMAs in `/proc/self/smaps`
+/// overlapping `[start, end)`.
+#[cfg(any(all(target_os = "linux", not(miri)), test))]
+fn anon_huge_pages_in(smaps: &str, start: usize, end: usize) -> u64 {
+    let mut in_range = false;
+    let mut kib = 0u64;
+    for line in smaps.lines() {
+        if let Some((addrs, _)) = line.split_once(' ')
+            && let Some((lo, hi)) = addrs.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        {
+            in_range = lo < end && hi > start;
+        } else if in_range
+            && let Some(rest) = line.strip_prefix("AnonHugePages:")
+            && let Some(n) = rest
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|word| word.parse::<u64>().ok())
+        {
+            kib = kib.saturating_add(n);
+        }
+    }
+    const { check(BLOCK == 2048 * 1024, "a block is 2048 KiB") };
+    kib >> 11
+}
+
+#[cfg(test)]
+mod tests {
+    use super::anon_huge_pages_in;
+
+    /// No mistake: pure parser for Linux `/proc/self/smaps` `AnonHugePages` counts.
+    #[test]
+    fn smaps_counts_only_guest_ram_vmas() {
+        let smaps = "\
+10000000-10400000 rw-p 00000000 00:00 0
+Size:               4096 kB
+AnonHugePages:      4096 kB
+20000000-30000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+AnonHugePages:     65536 kB
+30000000-40000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+AnonHugePages:     16384 kB
+50000000-60000000 rw-p 00000000 00:00 0
+AnonHugePages:     32768 kB
+";
+        assert_eq!(anon_huge_pages_in(smaps, 0x2000_0000, 0x4000_0000), 40);
+        assert_eq!(anon_huge_pages_in(smaps, 0x7000_0000, 0x8000_0000), 0);
     }
 }

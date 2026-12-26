@@ -13,7 +13,8 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_time,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, stock_pages, trace,
+    wall_time,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -144,6 +145,37 @@ impl Link {
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
+    }
+    /// How many 4 KiB pages currently sit in the kernel's pre-touched zero-frame stock (#4821).
+    pub fn stock_pages(&self) -> u64 {
+        let wire = self.wire.get();
+        wire.map_or(0, |wire| stock_pages(&wire.ram, &wire.record))
+    }
+    /// How many bytes of guest RAM are currently resident in host RAM, counted by host pages (#4821).
+    #[cfg(not(miri))]
+    pub fn resident_bytes(&self) -> io::Result<Option<u64>> {
+        self.wire
+            .get()
+            .map(|wire| wire.ram.resident_bytes())
+            .transpose()
+    }
+    /// How many bytes of `range` in guest RAM are currently resident in host RAM (#4821).
+    #[cfg(not(miri))]
+    pub fn resident_bytes_in(&self, range: Range<u64>) -> io::Result<Option<u64>> {
+        self.wire
+            .get()
+            .map(|wire| wire.ram.resident_bytes_in(range))
+            .transpose()
+    }
+    /// How many 2 MiB transparent huge pages currently back guest RAM on Linux, or `None` (#4821).
+    #[cfg(not(miri))]
+    pub fn huge_pages(&self) -> io::Result<Option<u64>> {
+        Ok(self
+            .wire
+            .get()
+            .map(|wire| wire.ram.huge_pages())
+            .transpose()?
+            .flatten())
     }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.
@@ -770,7 +802,7 @@ impl GuestBuf {
 pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use carrick_wire::{Command, Cursor, WallTime};
+    use carrick_wire::{Command, Cursor, READY_MEMORY_DEFAULT, WallTime};
     use std::thread;
 
     /// Behind the slot table.
@@ -797,6 +829,7 @@ pub(crate) mod fake {
             seed: 0,
             stumbling: 0,
             wall: WallTime(0),
+            ready_memory: READY_MEMORY_DEFAULT,
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone(Entries::default())),

@@ -27,7 +27,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
-use carrick_mem::{ImageBytes, Space};
+use carrick_mem::{ImageBytes, Space, StockLimit};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -95,6 +95,7 @@ pub struct Machine {
     /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
     holds: AtomicBool,
 }
+type FrameHook = Box<dyn FnOnce() + Send>;
 struct One {
     head: CpuHead,
     user: Mutex<memory::User>,
@@ -112,6 +113,10 @@ struct One {
     alarm: Mutex<Option<Ticks>>,
     /// There is a new alarm.
     clock: Condvar,
+    /// Frame number armed by [`FakeCpu::on_window_once`], or `u64::MAX` when unarmed.
+    watch_frame: AtomicU64,
+    /// One-shot hook run when this CPU calls `window` on `watch_frame`.
+    on_frame: Mutex<Option<(Frame, FrameHook)>>,
 }
 impl One {
     fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
@@ -197,6 +202,8 @@ impl Machine {
                     naps: AtomicUsize::new(0),
                     alarm: Mutex::new(None),
                     clock: Condvar::new(),
+                    watch_frame: AtomicU64::new(u64::MAX),
+                    on_frame: Mutex::new(None),
                 })
                 .collect(),
             finished: AtomicUsize::new(0),
@@ -530,6 +537,14 @@ impl Fake {
         setup: Setup,
         cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
     ) -> &'static Machine {
+        Fake::run_with_stock(setup, StockLimit::Default, cpu)
+    }
+    /// As [`Fake::run`], with an explicit [`StockLimit`] (#4821).
+    pub fn run_with_stock(
+        setup: Setup,
+        stock_limit: StockLimit,
+        cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
+    ) -> &'static Machine {
         let machine = Machine::new(&setup);
         let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
@@ -537,7 +552,8 @@ impl Fake {
             let run = move || {
                 HERE.set(Some(id));
                 // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
-                let mut at = unsafe { Fake::enter(id, free, images, setup.drain) };
+                let mut at =
+                    unsafe { Fake::enter_with_stock(id, free, images, setup.drain, stock_limit) };
                 let word = Word::new(OwnSeat::default());
                 WORDS[index(id.0.into())].store((&raw const word).cast_mut(), Release);
                 // SAFETY: it's this thread's, which never ends.
@@ -726,6 +742,14 @@ impl FakeCpu {
     pub const HZ: u64 = 24_000_000;
     /// What the wall clock said when the counter was 0. It's always the same, so no test hangs on the host's clock.
     pub const WALL: WallTime = WallTime(1_600_000_000_123_456_789);
+    /// Arms a one-shot hook that runs when `cpu` next calls [`Arch::window`] on `frame`.
+    /// When `frame` is the first frame of a virgin stock batch, `UntouchedBatch::touch` makes the
+    /// first call outside every spinlock, letting a test deterministically force a meeting mid-touch.
+    pub fn on_window_once(cpu: CpuId, frame: Frame, hook: impl FnOnce() + Send + 'static) {
+        let one = machine().cpu(cpu);
+        *one.on_frame.lock().expect("a panic ends the process") = Some((frame, Box::new(hook)));
+        one.watch_frame.store(frame.0, Release);
+    }
     /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
     /// an interrupt of the host may come there.
     pub fn dawdle() {
@@ -838,6 +862,11 @@ unsafe impl Arch for FakeCpu {
         threads::prepare_stack(s, entry, arg)
     }
     const STACKS: usize = 1024;
+    /// 16 KiB (4 frames), matching arm64's hypervisor stage-2 grain so lock-hold and buddy tests
+    /// see the real smallest stock step.
+    // Exercise arm64's 16 KiB step in normal builds; under Miri use 2 MiB (like x86-64) so 64 MiB
+    // fake machines fill stock in 8 steps instead of 1,024 while still covering all stock paths.
+    const STOCK_STEP: Pages = if cfg!(miri) { Pages(512) } else { Pages(4) };
     /// A stack is beside RAM. But as on a real CPU, nobody else may use its frames meanwhile, and one table for every 64
     /// places is gone for good.
     unsafe fn map_stack(
@@ -923,6 +952,23 @@ unsafe impl Arch for FakeCpu {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         looks();
+        if let Some(cpu) = HERE.get() {
+            let one = machine().cpu(cpu);
+            if one.watch_frame.load(Acquire) == frame.0 {
+                let hook = {
+                    let mut slot = one.on_frame.lock().expect("a panic ends the process");
+                    if slot.as_ref().is_some_and(|(want, _)| *want == frame) {
+                        one.watch_frame.store(u64::MAX, Release);
+                        slot.take().map(|(_, hook)| hook)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+        }
         if !machine().is_an_images(frame) {
             let kept = &machine().kept[machine().number(frame)];
             assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");

@@ -16,7 +16,7 @@ use std::{
     process::Command,
     ptr::NonNull,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
@@ -381,6 +381,31 @@ pub fn passes<B: Backend>(
     passes_with::<B>(kernel, own, test, cpus, rounds, |_| {})
 }
 
+/// Like [`passes`], and runs `on_bell` synchronously on each guest doorbell while that CPU is stopped.
+pub fn passes_on_bell<B: Backend>(
+    kernel: &TestKernel,
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+    on_bell: impl Fn(&GuestRam, &Shared) + Send + Sync + 'static,
+) -> End {
+    let end = run_inner::<B>(
+        kernel,
+        own,
+        test,
+        cpus,
+        rounds,
+        |_| {},
+        Arc::new(|_| {}),
+        STUCK.time(),
+        JOIN_WAIT.time(),
+        Some(Box::new(on_bell)),
+    );
+    assert_passed(kernel.tests, test, cpus, rounds, &end);
+    end
+}
+
 /// Like [`passes`], but runs `before_bind` on each CPU's thread before it binds to the VM.
 pub fn passes_with<B: Backend>(
     kernel: &TestKernel,
@@ -557,6 +582,7 @@ pub fn run_with<B: Backend>(
         Arc::new(before_bind),
         STUCK.time(),
         JOIN_WAIT.time(),
+        None,
     )
 }
 
@@ -579,6 +605,7 @@ pub fn run_told<B: Backend>(
         nothing,
         STUCK.time(),
         JOIN_WAIT.time(),
+        None,
     )
 }
 
@@ -629,13 +656,19 @@ fn run_inner<B: Backend>(
     before_bind: Arc<dyn Fn(CpuId) + Send + Sync>,
     stuck_after: Duration,
     join_wait: Duration,
+    on_bell: Option<Box<OnBell>>,
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
     let (number, spec) = find(kernel.tests, test);
     let image = kernel.image.as_ref();
     let kernel = KernelFile::parse(&kernel.file, B::MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
-    let rings = Arc::new(Rings(AtomicU64::new(0)));
+    let rings = Arc::new(Rings {
+        count: AtomicU64::new(0),
+        ram: OnceLock::new(),
+        shared: OnceLock::new(),
+        on_bell,
+    });
     let (vm, facts) =
         B::create(&VmConfig { cpus, ram: RAM }, own, rings.clone()).expect("a machine");
     if let Some(file) = image {
@@ -645,12 +678,14 @@ fn run_inner<B: Backend>(
     }
     let vm = Arc::new(vm);
     let ram = vm.ram();
+    let _ = rings.ram.set(ram.clone());
 
     let start = Start {
         cpus,
         facts: &facts,
         seed: [0; 32],
         own: size_of::<Shared>() as u64,
+        ready_memory: None,
     };
     let loaded = kernel.load(ram, &start).expect("room for the guest");
     assert_eq!(
@@ -659,6 +694,7 @@ fn run_inner<B: Backend>(
         "the guest looks there"
     );
     let Loaded { entry, record, own } = loaded;
+    let _ = rings.shared.set(own);
     let mut told = record;
     change(&mut told);
     ram.write(Gpa(entry.record), &[bytes_of(&told)])
@@ -805,7 +841,7 @@ fn run_inner<B: Backend>(
         ram,
         &record,
         shared,
-        rings.0.load(Relaxed),
+        rings.count.load(Relaxed),
         vm.entry_refusals(),
     );
     if end.entry_refusals > 0 {
@@ -945,10 +981,26 @@ fn panic_message(err: Box<dyn Any + Send>) -> String {
     }
 }
 
-struct Rings(AtomicU64);
+type OnBell = dyn Fn(&GuestRam, &Shared) + Send + Sync;
+struct Rings {
+    count: AtomicU64,
+    ram: OnceLock<Arc<GuestRam>>,
+    shared: OnceLock<Gpa>,
+    on_bell: Option<Box<OnBell>>,
+}
 impl Bell for Rings {
     fn ring(&self, _: CpuId) {
-        self.0.fetch_add(1, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        if let Some(on_bell) = &self.on_bell
+            && let (Some(ram), Some(&own)) = (self.ram.get(), self.shared.get())
+        {
+            let shared = ram
+                .bytes(own, size_of::<Shared>() as u64)
+                .expect("inside RAM")
+                .view::<Shared>(0)
+                .expect("aligned");
+            on_bell(ram, shared);
+        }
     }
 }
 
@@ -1173,6 +1225,7 @@ mod tests {
                 Arc::new(|_| {}),
                 stuck_after,
                 Duration::from_millis(150),
+                None,
             )
         }));
         told.over.store(true, SeqCst);
@@ -1449,6 +1502,7 @@ mod tests {
             Arc::new(|_| {}),
             limit,
             Duration::from_secs(5),
+            None,
         );
         assert_eq!((ended.halt, ended.done), (HaltCode::DONE, vec![1, 1]));
     }

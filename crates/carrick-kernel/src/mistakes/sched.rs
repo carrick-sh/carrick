@@ -168,4 +168,16 @@ carrick_wire::mistakes! {
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
     TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    /// An idle CPU keeps claiming and touching stock batches until stock is full before checking the run queue.
+    StockFillsToTheEnd => ["carrick-ladder a_ready_program_does_not_wait_for_stock"
+        says "a ready thread waited for stock"];
+    /// An idle CPU skips checking `wants_stock` under the run-queue lock before going to sleep, losing a concurrent refill wake.
+    SleepSkipsStockCheck => ["carrick-ladder a_cpu_about_to_sleep_does_not_miss_stock_work"
+        says "a CPU fell asleep while stock still wanted filling"];
+    /// `Sys::wake_helpers` wakes no sleeping CPUs when stock drops below half target.
+    WakeHelpersDoesNothing => ["carrick-ladder allocations_wake_a_sleeping_cpu_to_refill"
+        says "sleeping CPU never woke to refill stock"] only_waits 1;
+    /// A CPU woken for stock checks an empty run queue and stays marked as coming for a thread.
+    StockKeepsCpuComing => ["carrick-kernel sched::tests::take_clears_coming_even_when_queue_is_empty"
+        says "CPU stays marked as coming after checking an empty queue"];
 }

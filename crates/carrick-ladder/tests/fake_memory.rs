@@ -70,8 +70,13 @@ use std::{
 fn memory() -> &'static Memory<Fake> {
     Fake::memory()
 }
-/// Every CPU does `test` once.
-fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
+fn on_with_stock(
+    cpus: u32,
+    ram: u64,
+    rounds: u32,
+    stock_limit: carrick_mem::StockLimit,
+    test: impl Fn(&mut Cx) + Sync,
+) {
     static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
         test: AtomicU32::new(0),
         rounds: AtomicU32::new(0),
@@ -91,7 +96,7 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         drain: own_errands,
     };
     let free = setup.free();
-    Fake::run(setup, |cpu, _, _| {
+    Fake::run_with_stock(setup, stock_limit, |cpu, _, _| {
         let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
         // SAFETY: this thread's own, which nobody else has. It uses neither the token nor the word that it
         // was given.
@@ -104,6 +109,10 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         let done = SHARED.done[cpu].load(Relaxed);
         assert!(done >= rounds, "CPU {cpu} did {done} rounds of {rounds}");
     }
+}
+/// Every CPU does `test` once.
+fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
+    on_with_stock(cpus, ram, rounds, carrick_mem::StockLimit::Default, test)
 }
 
 /// The rows of `kernel/memory.rs`, but for those that are machine code.
@@ -230,6 +239,8 @@ mod rows {
         a_block_goes_in_one: 1;
         a_child_has_new_pages_of_its_own: 20;
         somebody_is_there_before_new_pages: 50;
+        stock_frames_are_zeros: 1;
+        stock_coalesces_and_splits: 1;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -255,6 +266,9 @@ mod rows {
         control_piece_written_after_it_was_freed: WRITTEN;
         control_frame_given_back_twice: "came back that wasn't out";
         control_a_walk_after_a_stranger: "a walk goes on after an object of another pool";
+        control_dropped_untouched_stock_batch: "untouched stock batch was dropped without committing";
+        control_dropped_touched_stock_batch: "touched stock batch was dropped without committing";
+        control_written_after_it_was_stocked: "a stocked frame wasn't zero";
     }
 }
 
@@ -5614,6 +5628,1256 @@ fn too_little_for_16_cpus() {
         })
     })
 }
+
+/// Decision 5 proof (Part 1): stocking into the top aligned 2 MiB block splits it between virgin
+/// memory and stock. Allocating every 2 MiB run must still find as many 2 MiB runs as on `main`.
+#[test]
+fn a_two_mib_run_split_at_top_is_still_found() {
+    const TWO_MIB: usize = 512;
+    alone("a_two_mib_run_split_at_top_is_still_found", || {
+        once(8 << 20, |cx| {
+            // Whole 2 MiB blocks inside `[first..end)`: same formula as `memory_tests::all_is_there`.
+            let long = TWO_MIB as u64;
+            let top_block = (cx.free.end.0 / long) * long;
+            let whole = cx.free.end.0 / long - cx.free.start.0.div_ceil(long);
+            // The frame table sits at the start of `cx.free`, so at most 1 block at the bottom is partial.
+            let expected_at_least = usize::try_from(whole).expect("fits") - 1;
+            // Claim stock batches until we have crossed into the top aligned 2 MiB block, leaving it
+            // partly stocked and partly virgin (`< 512` frames stocked inside that 2 MiB block).
+            loop {
+                let batch = memory()
+                    .frames
+                    .claim_stock(&mut cx.at.lend())
+                    .expect("stock step");
+                let first = batch.first().0;
+                let touched = batch.touch();
+                memory().frames.commit_stock(&mut cx.at.lend(), touched);
+                if first < top_block {
+                    break;
+                }
+            }
+            let mut runs = Vec::new();
+            loop {
+                let mut arr = Array::<u64, Fake>::new();
+                if arr.reserve(&mut cx.at, TWO_MIB * PAGE / 8).is_err() {
+                    break;
+                }
+                runs.push(arr);
+            }
+            let got = runs.len();
+            drop(runs);
+            cx.drain();
+            assert!(
+                got >= expected_at_least,
+                "a 2 MiB run split between free and stock at top was lost ({got} < {expected_at_least}, whole={whole})"
+            );
+            nothing_is_out(cx, "top boundary")
+        })
+    })
+}
+
+/// Decision 5 proof (Part 2): a stocked 256 KiB run is split by taking 1 frame and freeing it back
+/// into `free.runs[0]`, leaving 1 frame in `runs[0]` and 63 in `stock[0..=5]` — a complete aligned
+/// 256 KiB block that `main` coalesces. Both an 8 KiB run and the full 256 KiB run must succeed.
+#[test]
+fn a_run_split_between_free_and_stock_is_still_found() {
+    alone("a_run_split_between_free_and_stock_is_still_found", || {
+        once(SMALL, |cx| {
+            let batch = memory()
+                .frames
+                .claim_stock(&mut cx.at.lend())
+                .expect("one 256 KiB stock step");
+            let step = batch.pages().0;
+            // While `batch` is in flight (`Now::Stocking`), take every other frame in RAM so
+            // committing `batch` leaves ONLY this aligned 256 KiB block free.
+            let mut others = Vec::new();
+            while memory().frames.free(&mut cx.at.lend()).0 > step {
+                others.push(memory().frames.take(&mut cx.at).expect("other frame"));
+            }
+            assert_eq!(memory().frames.free(&mut cx.at.lend()).0, step);
+            let touched = batch.touch();
+            memory().frames.commit_stock(&mut cx.at.lend(), touched);
+            // Take 1 frame (splits `stock[6]` into `stock[0..=5]`) and immediately free it into `runs[0]`.
+            let one = memory().frames.take(&mut cx.at).expect("1 from stock");
+            drop(one);
+            cx.drain();
+            assert_eq!(
+                memory().frames.stock_stats(&mut cx.at.lend()).stocked.0,
+                step - 1
+            );
+            // Both an 8 KiB run (2 frames: `runs[0]` + `stock[0]`) and a full 256 KiB run
+            // (`runs[0]` + `stock[0..=5]`) must succeed, just as on `main`.
+            let two = Bytes::<Fake>::new(&mut cx.at, &vec![7; 2 * PAGE]);
+            assert!(
+                two.is_ok(),
+                "an 8 KiB run split between free and stock was refused"
+            );
+            drop(two);
+            cx.drain();
+            let full = Bytes::<Fake>::new(&mut cx.at, &vec![9; step * PAGE]);
+            assert!(
+                full.is_ok(),
+                "a 256 KiB run split between free and stock was refused"
+            );
+            drop((full, others));
+            cx.drain();
+            nothing_is_out(cx, "split between free and stock")
+        })
+    })
+}
+
+/// Stock fills up to target and rests, wakes helpers 0 times while full and at most once across a
+/// burst below low-water (Decision 6), and counts returned frames in `free.runs` as ready.
+#[test]
+fn stock_target_follows_use_and_returned_frames() {
+    use carrick_mem::StockWakes;
+
+    alone("stock_target_follows_use_and_returned_frames", || {
+        once(64 << 20, |cx| {
+            let frames = &memory().frames;
+            let step = FakeCpu::STOCK_STEP.0;
+            let target = frames.stock_stats(&mut cx.at.lend()).target.0;
+            let max_steps = target / step + 4;
+            let mut steps = 0;
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                steps += 1;
+                assert!(
+                    steps <= max_steps,
+                    "stocking must stop at target (did {steps} steps, target {target})"
+                );
+            }
+            assert!(!frames.wants_stock(&mut cx.at));
+            let stats = frames.stock_stats(&mut cx.at.lend());
+            assert!(!stats.filling, "stocking must rest once target is met");
+            assert_eq!(stats.wakes, StockWakes(0), "initial fill needs no wake");
+            assert!(
+                stats.ready.0 <= stats.target.0 && stats.ready.0 + step > stats.target.0,
+                "filled within one step of target: {stats:?}"
+            );
+            let filled_ready = stats.ready.0;
+
+            // Decision 6: while ready >= target / 2, allocating wakes nobody (0 wakes).
+            let mut wakes = 0u64;
+            let above_low = stats.ready.0.saturating_sub(stats.target.0 / 2);
+            let mut held = Vec::new();
+            OneEach::during_if(
+                Place::WakesHelpers,
+                || {
+                    wakes += 1;
+                    false
+                },
+                || {
+                    for _ in 0..above_low {
+                        held.push(frames.take(&mut cx.at).expect("from full stock"));
+                    }
+                },
+            );
+            assert_eq!(wakes, 0, "allocating from full stock must wake nobody");
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).wakes,
+                StockWakes(0),
+                "StockWakes must stay 0 while ready >= target / 2"
+            );
+
+            // Crossing below target / 2 wakes helpers ONCE, and a further burst while filling wakes 0 more times.
+            OneEach::during_if(
+                Place::WakesHelpers,
+                || {
+                    wakes += 1;
+                    false
+                },
+                || {
+                    for _ in 0..200 {
+                        held.push(frames.take(&mut cx.at).expect("past low-water"));
+                    }
+                },
+            );
+            assert_eq!(
+                wakes, 1,
+                "low-water transition must wake helpers exactly once across a burst"
+            );
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).wakes,
+                StockWakes(1),
+                "StockWakes must record exactly one wake for the burst"
+            );
+            assert!(frames.wants_stock(&mut cx.at));
+
+            // Return all allocated frames into `free.runs`: returned frames count as ready, so no
+            // extra virgin memory is claimed.
+            drop(held);
+            cx.drain();
+            let returned_ready = frames.stock_stats(&mut cx.at.lend()).ready.0;
+            assert!(
+                returned_ready >= filled_ready,
+                "returned frames should count as ready ({returned_ready} < {filled_ready})"
+            );
+            if let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                panic!(
+                    "returned frames should count as ready so stocking does not touch new virgin RAM"
+                );
+            }
+            nothing_is_out(cx, "target and returned frames")
+        })
+    })
+}
+
+/// On a larger machine, target starts at `STOCK_FLOOR` and scales up with `out / 2` up to its
+/// configured limit.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_target_scales_with_memory_in_use() {
+    use carrick_mem::{STOCK_FLOOR, StockLimit};
+
+    alone("stock_target_scales_with_memory_in_use", || {
+        let extra = Pages((16 << 20) / PAGE);
+        let limit = Pages(STOCK_FLOOR.0 + extra.0 * 2);
+        let ram = ((limit.0 as u64 * PAGE as u64) * 4 + (64 << 20)).max(256 << 20);
+        on_with_stock(1, ram, 0, StockLimit::Most(limit), |cx| {
+            let frames = &memory().frames;
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).target,
+                STOCK_FLOOR,
+                "idle machine targets STOCK_FLOOR"
+            );
+            // Allocate `2 * (STOCK_FLOOR + 16 MiB)` in 2 MiB runs so `out / 2 = STOCK_FLOOR + 16 MiB`.
+            let want = Pages(STOCK_FLOOR.0 + extra.0);
+            let need = want.0 * 2;
+            let mut big = Vec::with_capacity(need / 512 + 1);
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < need {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB");
+                big.push(run);
+            }
+            let scaled = frames.stock_stats(&mut cx.at.lend()).target;
+            assert!(
+                scaled >= want,
+                "target should scale with out / 2 (got {scaled:?}, want >= {want:?})"
+            );
+            drop(big);
+            cx.drain();
+            nothing_is_out(cx, "scaling target")
+        })
+    })
+}
+
+/// With `StockLimit::Default`, the stock target starts at `STOCK_FLOOR`, scales up with `out / 2`,
+/// and clamps at `STOCK_CEILING` when RAM is large enough that `all / 4 > STOCK_CEILING`.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_scales_between_floor_and_ceiling() {
+    use carrick_mem::{STOCK_CEILING, STOCK_FLOOR};
+
+    alone("stock_default_scales_between_floor_and_ceiling", || {
+        assert!(
+            STOCK_CEILING > STOCK_FLOOR,
+            "default STOCK_CEILING must exceed STOCK_FLOOR"
+        );
+        let ram = ((STOCK_CEILING.0 as u64 * PAGE as u64) * 4 + (64 << 20)).max(256 << 20);
+        once(ram, |cx| {
+            let frames = &memory().frames;
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).target,
+                STOCK_FLOOR,
+                "idle machine with StockLimit::Default must target STOCK_FLOOR"
+            );
+            let step = (STOCK_CEILING.0 - STOCK_FLOOR.0).min((16 << 20) / PAGE);
+            let want_mid = Pages(STOCK_FLOOR.0 + step);
+            let mut held = Vec::new();
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < want_mid.0 * 2 {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB");
+                held.push(run);
+            }
+            let mid = frames.stock_stats(&mut cx.at.lend()).target;
+            assert!(
+                mid >= want_mid,
+                "default stock target did not scale above STOCK_FLOOR: got {mid:?}, want >= {want_mid:?}"
+            );
+            let past_ceiling = STOCK_CEILING.0 * 2 + (16 << 20) / PAGE;
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < past_ceiling {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB");
+                held.push(run);
+            }
+            let high = frames.stock_stats(&mut cx.at.lend()).target;
+            assert_eq!(
+                high, STOCK_CEILING,
+                "default stock target did not clamp at STOCK_CEILING: got {high:?}, want {STOCK_CEILING:?}"
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "default floor-to-ceiling scaling")
+        })
+    })
+}
+
+/// With `STOCK_FLOOR = 192 MiB`, small machines (16, 32 and 64 MiB) still cap ready memory at a
+/// quarter of their RAM, fill and rest cleanly, and refuse no earlier than without stock (#4821).
+fn check_small_machine_stock_cap(name: &str, mib: u64) {
+    use carrick_mem::{STOCK_CEILING, STOCK_FLOOR};
+
+    alone(name, || {
+        assert_eq!(
+            STOCK_FLOOR,
+            Pages((192 << 20) / PAGE),
+            "owner decided STOCK_FLOOR is 192 MiB"
+        );
+        assert!(
+            STOCK_CEILING >= STOCK_FLOOR,
+            "STOCK_CEILING must not be lower than STOCK_FLOOR"
+        );
+        once(mib << 20, |cx| {
+            let frames = &memory().frames;
+            let step = FakeCpu::STOCK_STEP.0;
+            let all = frames.all().0;
+            let quarter = Pages(all / 4);
+            let initial = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                initial.target, quarter,
+                "{mib} MiB machine must cap stock target at all / 4 (not STOCK_FLOOR)"
+            );
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            let rested = frames.stock_stats(&mut cx.at.lend());
+            assert!(!rested.filling, "{mib} MiB machine did not rest");
+            assert!(
+                rested.stocked.0 > 0 && rested.stocked <= quarter,
+                "{mib} MiB machine stocked out of bounds: {rested:?} (quarter={quarter:?})"
+            );
+            assert!(
+                rested.ready.0 <= quarter.0 && rested.ready.0 + step > quarter.0,
+                "{mib} MiB machine did not fill within one step of quarter RAM: {rested:?}"
+            );
+            // Every frame of the machine is still allocatable (0 frames lost to stock).
+            let mut held = Vec::with_capacity(all);
+            while let Ok(frame) = frames.take(&mut cx.at) {
+                held.push(frame);
+            }
+            assert_eq!(
+                held.len(),
+                all,
+                "{mib} MiB machine lost frames to stock: got {} of {all}",
+                held.len()
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "small machine stock cap")
+        })
+    })
+}
+
+/// No mistake: checks that the 192 MiB default stock floor still caps at a quarter of RAM on a 16 MiB machine.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_16_mib_caps_at_quarter_ram() {
+    check_small_machine_stock_cap("stock_default_16_mib_caps_at_quarter_ram", 16);
+}
+
+/// No mistake: checks that the 192 MiB default stock floor still caps at a quarter of RAM on a 32 MiB machine.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_32_mib_caps_at_quarter_ram() {
+    check_small_machine_stock_cap("stock_default_32_mib_caps_at_quarter_ram", 32);
+}
+
+/// No mistake: checks that the 192 MiB default stock floor still caps at a quarter of RAM on a 64 MiB machine.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_64_mib_caps_at_quarter_ram() {
+    check_small_machine_stock_cap("stock_default_64_mib_caps_at_quarter_ram", 64);
+}
+
+/// Stocking never touches the last 1/16 free-memory reserve.
+#[test]
+fn stock_keeps_free_reserve() {
+    alone("stock_keeps_free_reserve", || {
+        once(SMALL, |cx| {
+            let frames = &memory().frames;
+            let all = frames.all().0;
+            let reserve = all / 16;
+            // Allocate until free == reserve so even a 1-frame stock step would cross below reserve.
+            let mut held = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > reserve {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            assert_eq!(frames.free(&mut cx.at.lend()).0, reserve);
+            if let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                panic!("must keep the reserve untouched");
+            }
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "reserve")
+        })
+    })
+}
+
+/// A second concurrent idle CPU cannot dip immediately-available free memory below the 1/16 reserve
+/// while an earlier batch is still in flight (`Now::Stocking`).
+#[test]
+fn stock_keeps_free_reserve_with_batch_in_flight() {
+    alone("stock_keeps_free_reserve_with_batch_in_flight", || {
+        once(SMALL, |cx| {
+            let frames = &memory().frames;
+            let all = frames.all().0;
+            let reserve = all / 16;
+            let step = FakeCpu::STOCK_STEP.0;
+            let mut held = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > reserve + step {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            let first = frames
+                .claim_stock(&mut cx.at.lend())
+                .expect("one batch above reserve fits");
+            let in_flight = first.pages().0;
+            while frames.free(&mut cx.at.lend()).0 > reserve + in_flight {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            // Now `all - out - stocking == reserve`; a second concurrent idle CPU must not dip
+            // immediately-available free memory below the reserve.
+            let second = frames.claim_stock(&mut cx.at.lend());
+            let touched = first.touch();
+            frames.commit_stock(&mut cx.at.lend(), touched);
+            if let Some(extra) = second {
+                let touched = extra.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                panic!("must keep the reserve untouched while another batch is in flight");
+            }
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "in-flight reserve")
+        })
+    })
+}
+
+/// `stop_stocking` halts all future claims permanently.
+#[test]
+fn stop_stocking_halts_claims() {
+    alone("stop_stocking_halts_claims", || {
+        once(SMALL, |cx| {
+            let frames = &memory().frames;
+            assert!(frames.wants_stock(&mut cx.at));
+            frames.stop_stocking(&mut cx.at.lend());
+            assert!(
+                !frames.wants_stock(&mut cx.at),
+                "stop_stocking must halt further claims"
+            );
+            if let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                panic!("stop_stocking must halt further claims");
+            }
+            nothing_is_out(cx, "stop_stocking")
+        })
+    })
+}
+
+/// An `UntouchedBatch` already in flight when `stop_stocking` runs still commits back to `Frames`
+/// and wakes a waiter sleeping in `Line` instead of leaving `stocking > 0` or refusing it (#4821).
+#[test]
+fn stop_stocking_still_commits_in_flight_batch_and_wakes_waiter() {
+    static STEP: Steps = Steps::new();
+    alone(
+        "stop_stocking_still_commits_in_flight_batch_and_wakes_waiter",
+        || {
+            on(2, SMALL, 0, |cx| {
+                let frames = &memory().frames;
+                if cx.cpu.0 == 1 {
+                    let batch = frames
+                        .claim_stock(&mut cx.at.lend())
+                        .expect("in-flight stock batch");
+                    cx.shared.out[0].store(batch.pages().0 as u64, Relaxed);
+                    STEP.does(0, || ());
+                    STEP.after(2);
+                    let touched = batch.touch();
+                    frames.commit_stock(&mut cx.at.lend(), touched);
+                } else {
+                    STEP.after(1);
+                    let step = cx.shared.out[0].load(Relaxed) as usize;
+                    let mut others = Vec::new();
+                    while frames.free(&mut cx.at.lend()).0 > step {
+                        others.push(frames.take(&mut cx.at).expect("drain remaining"));
+                    }
+                    frames.stop_stocking(&mut cx.at.lend());
+                    assert!(
+                        !frames.wants_stock(&mut cx.at),
+                        "stop_stocking must halt future claims"
+                    );
+                    assert!(
+                        frames.claim_stock(&mut cx.at.lend()).is_none(),
+                        "claim_stock must return None after stop_stocking"
+                    );
+                    let mut released = false;
+                    let release = || {
+                        if !released {
+                            released = true;
+                            STEP.does(1, || ());
+                        }
+                    };
+                    let got = OneEach::during(Place::Sleeps, release, || frames.take(&mut cx.at));
+                    if !released {
+                        STEP.does(1, || ());
+                    }
+                    assert!(
+                        released,
+                        "waiter should sleep in Line while batch is in flight"
+                    );
+                    let frame = got.expect(
+                        "in-flight stock batch must still commit after stop_stocking and wake Line",
+                    );
+                    let mut buf = [1u8; PAGE];
+                    frame.bytes().copy_to(&mut buf);
+                    assert!(buf.iter().all(|&b| b == 0), "stocked frame wasn't zero");
+                    let stats = frames.stock_stats(&mut cx.at.lend());
+                    assert_eq!(stats.in_flight, Pages(0), "in-flight batch did not clear");
+                    assert!(!stats.filling, "stocking restarted after stop_stocking");
+                    drop((frame, others));
+                    cx.drain();
+                }
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, "stop_stocking commits in-flight batch")
+                }
+                cx.meet()
+            })
+        },
+    )
+}
+
+/// `UntouchedBatch::touch` itself writes the batch's first host page before `commit_stock` runs,
+/// so the hypervisor backs it outside the allocator lock.
+#[test]
+#[cfg_attr(miri, ignore = "it asks the host")]
+fn stock_step_touches_host_memory() {
+    fn is_given(at: usize) -> bool {
+        let mut says = 0;
+        // SAFETY: only queries residency of the single host page at `at`.
+        let done = unsafe { libc::mincore(at as *mut _, 1, (&raw mut says).cast()) };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        says & 1 != 0
+    }
+    alone("stock_step_touches_host_memory", || {
+        once(8 << 20, |cx| {
+            let batch = memory()
+                .frames
+                .claim_stock(&mut cx.at.lend())
+                .expect("a stock batch");
+            let at = FakeCpu::window(batch.first()).addr().get();
+            assert!(!is_given(at), "virgin stock batch shouldn't be mapped yet");
+            let touched = batch.touch();
+            // Check BEFORE `commit_stock` (which writes the free-list link into byte 0..24).
+            let mapped = is_given(at);
+            memory().frames.commit_stock(&mut cx.at.lend(), touched);
+            assert!(mapped, "the host has given nothing yet");
+            nothing_is_out(cx, "stock touch")
+        })
+    })
+}
+
+/// Decision 4 (non-THP case): if Linux refuses huge pages (`MADV_NOHUGEPAGE`), one write in
+/// `UntouchedBatch::touch` faults only page 0 of the step (`1/64` on `FakeCpu`), yet every page
+/// allocated from that stocked batch still reads back all zeros (faulting lazily on first use).
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore = "it asks the host")]
+fn stock_without_huge_pages_stays_zero() {
+    alone("stock_without_huge_pages_stays_zero", || {
+        once(8 << 20, |cx| {
+            let frames = &memory().frames;
+            // Advise the top 2 MiB-aligned block of free RAM NOT to use huge pages BEFORE any
+            // touch happens inside that 2 MiB block (even from the smaller unaligned tail).
+            let two_mib = 2usize << 20;
+            let top_block = (cx.free.end.0 / 512) * 512;
+            let block_ptr = FakeCpu::window(carrick_arch::Frame(top_block - 512)).as_ptr();
+            // SAFETY: `[top_block - 512 .. top_block + 512)` lies inside `GuestRam`? No,
+            // `top_block - 512 .. top_block` is strictly inside `cx.free` (which is 8 MiB).
+            let rc = unsafe { libc::madvise(block_ptr.cast(), two_mib, libc::MADV_NOHUGEPAGE) };
+            assert_eq!(
+                rc,
+                0,
+                "madvise(MADV_NOHUGEPAGE): {}",
+                std::io::Error::last_os_error()
+            );
+            // Claim batches until we reach inside `[top_block - 512 .. top_block)`.
+            let batch = loop {
+                let batch = frames.claim_stock(&mut cx.at.lend()).expect("stock batch");
+                if batch.first().0 < top_block && batch.pages() == FakeCpu::STOCK_STEP {
+                    break batch;
+                }
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            };
+            let pages = batch.pages().0;
+            let len = pages * PAGE;
+            let at = FakeCpu::window(batch.first()).as_ptr();
+            let touched = batch.touch();
+            let mut vec = vec![0u8; pages];
+            // SAFETY: querying residency of `at..at+len` inside `GuestRam`.
+            let rc = unsafe { libc::mincore(at.cast(), len, vec.as_mut_ptr().cast()) };
+            assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+            let resident = vec.iter().filter(|&&b| b & 1 != 0).count();
+            assert_ne!(vec[0] & 1, 0, "page 0 must be resident after touch");
+            assert_eq!(
+                resident, 1,
+                "with MADV_NOHUGEPAGE, one write faults only page 0 ({resident}/{pages})"
+            );
+            frames.commit_stock(&mut cx.at.lend(), touched);
+            // Allocating every stocked frame still yields all zeros across all `pages` frames.
+            let mut held = Vec::new();
+            let stocked = frames.stock_stats(&mut cx.at.lend()).stocked.0;
+            for _ in 0..stocked {
+                let frame = frames.take(&mut cx.at).expect("stocked frame");
+                let mut buf = [1u8; PAGE];
+                frame.bytes().copy_to(&mut buf);
+                assert!(buf.iter().all(|&b| b == 0), "stocked frame must be zeros");
+                held.push(frame);
+            }
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "stock without huge pages")
+        })
+    })
+}
+
+/// Review P1.1: with 16 KiB steps (`Pages(4)`) and 2,047 lone 16 KiB pieces in `free.stock`
+/// (each paired with an allocated 16 KiB buddy so no pair coalesces), sequential faults and a
+/// 2 MiB run request must stay well below `STEPS_IN_ONE_HOLD` (6,000 steps). Also verifies that
+/// freeing one full 2 MiB block's buddies yields a mixed 2 MiB run within the step bound.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn arranged_stock_stays_within_lock_step_bound() {
+    use carrick_mem::STEPS_IN_ONE_HOLD;
+
+    alone("arranged_stock_stays_within_lock_step_bound", || {
+        once(256 << 20, |cx| {
+            let frames = &memory().frames;
+            assert_eq!(
+                FakeCpu::STOCK_STEP,
+                Pages(4),
+                "test exercises arm64 16 KiB stock steps"
+            );
+            // Align `top` to a multiple of 8 frames (32 KiB) so alternating 4-frame claims form
+            // exact order-2 buddy pairs.
+            let mut tail = Vec::new();
+            loop {
+                let batch = frames.claim_stock(&mut cx.at.lend()).expect("align batch");
+                let first = batch.first().0;
+                let count = batch.pages().0;
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                for _ in 0..count {
+                    tail.push(frames.take(&mut cx.at).expect("drain tail"));
+                }
+                if first.is_multiple_of(8) {
+                    break;
+                }
+            }
+            // Arrange 2,047 lone 16 KiB (`Order(2)`) stock pieces, each paired with an allocated
+            // 16 KiB buddy. Keep each 2 MiB block's buddies grouped so we can later free one full
+            // 2 MiB block to verify mixed-run allocation too.
+            let mut pairs: Vec<Vec<_>> = Vec::with_capacity(2_047);
+            for _ in 0..2_047 {
+                // Claim high half of the 32 KiB pair and allocate it immediately so it stays `Out`.
+                let hi = frames.claim_stock(&mut cx.at.lend()).expect("hi 16 KiB");
+                assert_eq!(hi.pages(), Pages(4));
+                let touched = hi.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                let mut held = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    held.push(frames.take(&mut cx.at).expect("hold hi half"));
+                }
+                pairs.push(held);
+                // Claim low half of the 32 KiB pair and leave it in `free.stock[2]`.
+                let lo = frames.claim_stock(&mut cx.at.lend()).expect("lo 16 KiB");
+                assert_eq!(lo.pages(), Pages(4));
+                let touched = lo.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            // Drain all remaining virgin memory (`[untouched..top)`) into `Out` so allocations
+            // cannot bypass `free.stock` / mixed search via virgin memory.
+            let mut virgin_drain = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > 2_047 * 4 + 64 {
+                let mut run = Array::<u64, Fake>::new();
+                if run.reserve(&mut cx.at, 64 * PAGE / 8).is_ok() {
+                    virgin_drain.push(run);
+                } else {
+                    break;
+                }
+            }
+            let mut extra_singles = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > 2_047 * 4 {
+                extra_singles.push(frames.take(&mut cx.at).expect("drain virgin tail"));
+            }
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).stocked,
+                Pages(2_047 * 4),
+                "expected 2,047 lone 16 KiB stock pieces"
+            );
+
+            // (a) Write 1,024 pages in order through a `Space` (the reviewer's exact repro:
+            // `first_touch` calls `take_singles(64)` across orders 6..=0).
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 1_024, WRITE).expect("map 4 MiB");
+            let ((), fault_steps) = Fake::longest_hold(|| {
+                for page in 0..1_024u64 {
+                    let va = pages(page, 1).start;
+                    let got = shared_tests::write(cx, &space, va, 1);
+                    assert!(got.is_ok(), "fault {page}: {got:?}");
+                }
+            });
+            println!(
+                "arranged stock (2047 x 16 KiB) 1024 faults: longest hold = {fault_steps} steps"
+            );
+            assert!(
+                fault_steps <= u64::from(STEPS_IN_ONE_HOLD),
+                "too many steps in one hold: {fault_steps} > {STEPS_IN_ONE_HOLD}"
+            );
+            drop(space);
+            cx.drain();
+
+            // (b) Direct 2 MiB run request when no 2 MiB block is completely free: must refuse
+            // cleanly within the step bound.
+            let (refused, big_steps) = Fake::longest_hold(|| {
+                let mut big = Array::<u64, Fake>::new();
+                big.reserve(&mut cx.at, 512 * PAGE / 8)
+            });
+            assert!(refused.is_err(), "no 2 MiB block is free yet");
+            println!("arranged stock 2 MiB refusal: longest hold = {big_steps} steps");
+            assert!(
+                big_steps <= u64::from(STEPS_IN_ONE_HOLD),
+                "too many steps in one hold: {big_steps} > {STEPS_IN_ONE_HOLD}"
+            );
+
+            // (c) Free all 64 allocated 16 KiB halves in one aligned 2 MiB block (pairs 0..128
+            // cover > 2 MiB at the top of RAM) and verify a mixed 2 MiB run is found and claimed
+            // within the step bound.
+            drop(pairs.drain(..128));
+            cx.drain();
+            let (got_big, mixed_steps) = Fake::longest_hold(|| {
+                let mut big = Array::<u64, Fake>::new();
+                big.reserve(&mut cx.at, 512 * PAGE / 8).map(|()| big)
+            });
+            let big = got_big.expect("mixed 2 MiB block must be found once its buddies are free");
+            println!("arranged stock mixed 2 MiB claim: longest hold = {mixed_steps} steps");
+            assert!(
+                mixed_steps <= u64::from(STEPS_IN_ONE_HOLD),
+                "too many steps in one hold: {mixed_steps} > {STEPS_IN_ONE_HOLD}"
+            );
+
+            drop((big, extra_singles, virgin_drain, pairs, tail));
+            cx.drain();
+            nothing_is_out(cx, "arranged stock bound")
+        })
+    })
+}
+
+/// A thread that runs out of memory while an idle CPU holds the last frames in `Now::Stocking`
+/// waits in `Line` and gets a frame once the batch is committed instead of being refused.
+#[test]
+fn stock_waits_for_in_flight_batch() {
+    static STEP: Steps = Steps::new();
+    alone("stock_waits_for_in_flight_batch", || {
+        on(2, SMALL, 0, |cx| {
+            let frames = &memory().frames;
+            if cx.cpu.0 == 1 {
+                let batch = frames
+                    .claim_stock(&mut cx.at.lend())
+                    .expect("in-flight stock batch");
+                let step = batch.pages().0;
+                cx.shared.out[0].store(step as u64, Relaxed);
+                STEP.does(0, || ());
+                // Wait until CPU 0 is asleep in `Line` (or has already returned on a mistake).
+                STEP.after(2);
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            } else {
+                STEP.after(1);
+                let step = cx.shared.out[0].load(Relaxed) as usize;
+                let mut others = Vec::new();
+                while frames.free(&mut cx.at.lend()).0 > step {
+                    others.push(frames.take(&mut cx.at).expect("other frame"));
+                }
+                let mut released = false;
+                let release = || {
+                    if !released {
+                        released = true;
+                        STEP.does(1, || ());
+                    }
+                };
+                let got = OneEach::during(Place::Sleeps, release, || frames.take(&mut cx.at));
+                // If a planted mistake refused immediately without sleeping, still release CPU 1.
+                if !released {
+                    STEP.does(1, || ());
+                }
+                assert!(got.is_ok(), "no memory, and a stock batch was in flight");
+                drop((got, others));
+                cx.drain();
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "in-flight stock wait")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// A waiter in `Line` wakes as soon as a stock batch is committed, even while another CPU still
+/// holds an unrelated frame on its drain list (`waits_for != 0`).
+#[test]
+fn a_waiter_takes_newly_committed_stock() {
+    static STEP: Steps = Steps::new();
+    alone("a_waiter_takes_newly_committed_stock", || {
+        on(3, SMALL, 0, |cx| {
+            let frames = &memory().frames;
+            match cx.cpu.0 {
+                0 => {
+                    // Hold one frame on CPU 0's drain list so `gives` keeps CPU 0's bit set.
+                    let one = frames.take(&mut cx.at).expect("one frame");
+                    STEP.after(1);
+                    drop(one);
+                    STEP.does(1, || ());
+                    STEP.after(4);
+                    cx.drain();
+                }
+                1 => {
+                    let batch = frames.claim_stock(&mut cx.at.lend()).expect("stock batch");
+                    cx.shared.out[0].store(batch.pages().0 as u64, Relaxed);
+                    STEP.does(0, || ());
+                    // Wait until CPU 2 is asleep in `Line` while CPU 0 still holds its drain frame.
+                    STEP.after(3);
+                    let touched = batch.touch();
+                    let mut woke = false;
+                    OneEach::during(
+                        Place::LetsGo,
+                        || woke = true,
+                        || frames.commit_stock(&mut cx.at.lend(), touched),
+                    );
+                    // Always release CPU 0 before asserting so failure never hangs.
+                    STEP.does(3, || ());
+                    assert!(woke, "waited for drain even though stock was committed");
+                }
+                _ => {
+                    STEP.after(2);
+                    let step = cx.shared.out[0].load(Relaxed) as usize;
+                    // Drain all remaining frames other than CPU 1's in-flight stock batch
+                    // (CPU 0's dropped frame is still counted as `out` until CPU 0 drains).
+                    let mut others = Vec::new();
+                    while frames.free(&mut cx.at.lend()).0 > step {
+                        others.push(frames.take(&mut cx.at).expect("other frame"));
+                    }
+                    let got = OneEach::during(
+                        Place::Sleeps,
+                        || STEP.does(2, || ()),
+                        || frames.take(&mut cx.at),
+                    );
+                    assert!(got.is_ok(), "got newly committed stock frame");
+                    drop((got, others));
+                    cx.drain();
+                }
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "newly committed stock")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// A requester for a multi-page run whose buddy half is currently in flight in `Now::Stocking`
+/// waits in `Line`, coalesces into `Mixed` when the idle CPU commits, and gets the full run.
+#[test]
+fn a_long_run_waits_for_its_in_flight_stock_buddy() {
+    static STEP: Steps = Steps::new();
+    alone("a_long_run_waits_for_its_in_flight_stock_buddy", || {
+        on(2, SMALL, 0, |cx| {
+            let frames = &memory().frames;
+            let step = FakeCpu::STOCK_STEP.0;
+            let pair = step * 2;
+            if cx.cpu.0 == 1 {
+                // Align `top` to a multiple of `pair` (32 KiB) so the next `step` claim is the
+                // upper half of an aligned `pair`-frame buddy block.
+                let mut align_held = Vec::new();
+                loop {
+                    let batch = frames.claim_stock(&mut cx.at.lend()).expect("align batch");
+                    let first = batch.first().0;
+                    let count = batch.pages().0;
+                    let touched = batch.touch();
+                    frames.commit_stock(&mut cx.at.lend(), touched);
+                    for _ in 0..count {
+                        align_held.push(frames.take(&mut cx.at).expect("hold align frame"));
+                    }
+                    if first.is_multiple_of(pair as u64) {
+                        break;
+                    }
+                }
+                let hi = frames.claim_stock(&mut cx.at.lend()).expect("hi buddy");
+                assert_eq!(hi.pages().0, step, "upper half is one stock step");
+                assert_eq!(
+                    hi.first().0 % pair as u64,
+                    step as u64,
+                    "upper half of aligned pair"
+                );
+                cx.shared.out[0].store(hi.first().0, Relaxed);
+                STEP.does(0, || ());
+                // Wait until CPU 0 is asleep in `Line` (or returned early on a planted mistake).
+                STEP.after(2);
+                let touched = hi.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                STEP.after(3);
+                drop(align_held);
+                cx.drain();
+            } else {
+                STEP.after(1);
+                let hi_first = cx.shared.out[0].load(Relaxed);
+                let lo_first = hi_first - step as u64;
+                let mut others = Vec::new();
+                let mut lo_half = Vec::new();
+                while frames.free(&mut cx.at.lend()).0 > step {
+                    let frame = frames.take(&mut cx.at).expect("drain remaining");
+                    if (lo_first..hi_first).contains(&frame.frame().0) {
+                        lo_half.push(frame);
+                    } else {
+                        others.push(frame);
+                    }
+                }
+                assert_eq!(lo_half.len(), step, "captured lower buddy half");
+                // Free the lower half onto `free.runs`: now the only free memory is `lo_half`
+                // (`Free`) plus `hi` (`Now::Stocking`, in flight on CPU 1).
+                drop(lo_half);
+                cx.drain();
+                let mut released = false;
+                let release = || {
+                    if !released {
+                        released = true;
+                        STEP.does(1, || ());
+                    }
+                };
+                let mut run = Array::<u64, Fake>::new();
+                let got = OneEach::during(Place::Sleeps, release, || {
+                    run.reserve(&mut cx.at, pair * PAGE / 8)
+                });
+                if !released {
+                    STEP.does(1, || ());
+                }
+                assert!(
+                    released,
+                    "requester must wait in Line while upper buddy is in Now::Stocking"
+                );
+                assert!(
+                    got.is_ok(),
+                    "no memory, and a stock batch was in flight (split between free and stock)"
+                );
+                drop((run, others));
+                cx.drain();
+                STEP.does(2, || ());
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "in-flight stock buddy")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// A real `Space` page fault (`repair` -> `take_singles` -> `gives_back_unused` -> `Line`) that
+/// hits zero free memory while an idle CPU holds the last frames in `Now::Stocking` waits for
+/// `commit_stock` and completes the write instead of failing with `NoMemory`.
+#[test]
+fn a_page_fault_waits_for_in_flight_stock() {
+    static STEP: Steps = Steps::new();
+    alone("a_page_fault_waits_for_in_flight_stock", || {
+        on(2, SMALL, 0, |cx| {
+            let frames = &memory().frames;
+            if cx.cpu.0 == 1 {
+                let batch = frames
+                    .claim_stock(&mut cx.at.lend())
+                    .expect("in-flight stock batch");
+                cx.shared.out[0].store(batch.pages().0 as u64, Relaxed);
+                STEP.does(0, || ());
+                STEP.after(2);
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            } else {
+                STEP.after(1);
+                let step = cx.shared.out[0].load(Relaxed) as usize;
+                let space = Active::own(cx);
+                // Populate page 0 of block 0 first so the block, list and page tables already exist
+                // and leave zero unused pages; then map page 1 beside it so its fault needs only a
+                // data frame.
+                map(cx, &space, Some(pages(0, 1).start), 1, WRITE).expect("map page 0");
+                shared_tests::write(cx, &space, pages(0, 1).start, 7).expect("fault page 0");
+                map(cx, &space, Some(pages(1, 1).start), 1, WRITE).expect("map page 1");
+                let mut others = Vec::new();
+                while frames.free(&mut cx.at.lend()).0 > step {
+                    others.push(frames.take(&mut cx.at).expect("drain remaining"));
+                }
+                let mut released = false;
+                let release = || {
+                    if !released {
+                        released = true;
+                        STEP.does(1, || ());
+                    }
+                };
+                let got = OneEach::during(Place::Sleeps, release, || {
+                    shared_tests::write(cx, &space, pages(1, 1).start, 42)
+                });
+                if !released {
+                    STEP.does(1, || ());
+                }
+                assert!(
+                    got.is_ok(),
+                    "no memory, and a stock batch was in flight during page fault: {got:?}"
+                );
+                let (read, _) =
+                    shared_tests::read(cx, &space, pages(1, 1).start).expect("read back");
+                assert_eq!(read, 42, "faulted page did not keep written value");
+                drop((space, others));
+                cx.drain();
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "in-flight stock page fault")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// A waiter for a run larger than the in-flight stock batch waits in `Line` until `commit_stock`
+/// drops `stocking` to zero, then wakes cleanly with `NoMemory` rather than refusing early or
+/// hanging.
+#[test]
+fn a_refusal_waits_until_in_flight_stock_commits() {
+    static STEP: Steps = Steps::new();
+    alone("a_refusal_waits_until_in_flight_stock_commits", || {
+        on(2, SMALL, 0, |cx| {
+            let frames = &memory().frames;
+            if cx.cpu.0 == 1 {
+                let batch = frames
+                    .claim_stock(&mut cx.at.lend())
+                    .expect("in-flight stock batch");
+                assert!(batch.pages().0 < 512, "batch must be smaller than 2 MiB");
+                cx.shared.out[0].store(batch.pages().0 as u64, Relaxed);
+                STEP.does(0, || ());
+                STEP.after(2);
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            } else {
+                STEP.after(1);
+                let step = cx.shared.out[0].load(Relaxed) as usize;
+                let mut others = Vec::new();
+                while frames.free(&mut cx.at.lend()).0 > step {
+                    others.push(frames.take(&mut cx.at).expect("drain remaining"));
+                }
+                let mut released = false;
+                let release = || {
+                    if !released {
+                        released = true;
+                        STEP.does(1, || ());
+                    }
+                };
+                let mut big = Array::<u64, Fake>::new();
+                let got = OneEach::during(Place::Sleeps, release, || {
+                    big.reserve(&mut cx.at, 512 * PAGE / 8)
+                });
+                if !released {
+                    STEP.does(1, || ());
+                }
+                assert!(
+                    released,
+                    "no memory, and a stock batch was in flight before refusal"
+                );
+                assert!(
+                    got.is_err(),
+                    "2 MiB run cannot succeed with only {step} frames free"
+                );
+                drop((big, others));
+                cx.drain();
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "refusal after in-flight stock")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// `StockLimit::Most(Pages(0))` turns pre-touching off completely: no initial filling, no claims,
+/// and allocating + freeing memory triggers zero refill wakes.
+#[test]
+fn stock_limit_zero_never_claims_or_wakes() {
+    use carrick_mem::{StockLimit, StockSteps, StockWakes};
+
+    alone("stock_limit_zero_never_claims_or_wakes", || {
+        on_with_stock(1, SMALL, 0, StockLimit::Most(Pages(0)), |cx| {
+            let frames = &memory().frames;
+            let stats = frames.stock_stats(&mut cx.at.lend());
+            assert!(
+                !stats.filling && stats.target == Pages(0),
+                "ready_memory(0) started filling stock: {stats:?}"
+            );
+            assert!(
+                !frames.wants_stock(&mut cx.at),
+                "ready_memory(0) started filling stock: wants_stock was true"
+            );
+            if let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                panic!("ready_memory(0) started filling stock: claim_stock returned a batch");
+            }
+            let half = frames.all().0 / 2;
+            let mut held = Vec::with_capacity(half);
+            for _ in 0..half {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            let mid = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                (mid.target, mid.stocked, mid.steps, mid.wakes, mid.filling),
+                (Pages(0), Pages(0), StockSteps(0), StockWakes(0), false),
+                "ready_memory(0) started filling stock during allocation: {mid:?}"
+            );
+            drop(held);
+            cx.drain();
+            let after = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                (
+                    after.target,
+                    after.stocked,
+                    after.steps,
+                    after.wakes,
+                    after.filling
+                ),
+                (Pages(0), Pages(0), StockSteps(0), StockWakes(0), false),
+                "ready_memory(0) started filling stock after free: {after:?}"
+            );
+            nothing_is_out(cx, "stock_limit(0)")
+        })
+    })
+}
+
+/// `StockLimit::Most(limit)` caps both floor (`STOCK_FLOOR.min(limit)`) and ceiling (`limit`)
+/// when `limit` is below `STOCK_FLOOR`.
+#[test]
+fn stock_limit_caps_floor_and_ceiling() {
+    use carrick_mem::StockLimit;
+
+    alone("stock_limit_caps_floor_and_ceiling", || {
+        let cap = Pages(32);
+        on_with_stock(1, SMALL, 0, StockLimit::Most(cap), |cx| {
+            let frames = &memory().frames;
+            assert!(
+                frames.all().0 / 4 > cap.0,
+                "RAM must be large enough that `cap` is strictly below `all / 4`"
+            );
+            let initial = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                initial.target, cap,
+                "stock limit was ignored at boot: {initial:?}"
+            );
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            let filled = frames.stock_stats(&mut cx.at.lend());
+            assert!(
+                filled.stocked.0 > 0 && filled.stocked <= cap,
+                "stock limit was ignored while filling: {filled:?}"
+            );
+            // Allocate enough frames that `out / 2 > cap`: target must stay capped at `cap`.
+            let mut held = Vec::new();
+            for _ in 0..cap.0 * 4 {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            let loaded = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                loaded.target, cap,
+                "stock limit was ignored under load: {loaded:?}"
+            );
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            let refilled = frames.stock_stats(&mut cx.at.lend());
+            assert!(
+                refilled.stocked <= cap,
+                "stock limit was ignored on refill: {refilled:?}"
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "stock_limit small cap")
+        })
+    })
+}
+
+/// `StockLimit::Most(limit)` larger than `all / 4` is still bounded by a quarter of RAM.
+#[test]
+fn stock_limit_still_respects_quarter_ram() {
+    use carrick_mem::StockLimit;
+
+    alone("stock_limit_still_respects_quarter_ram", || {
+        let huge = Pages(1 << 20);
+        on_with_stock(1, SMALL, 0, StockLimit::Most(huge), |cx| {
+            let frames = &memory().frames;
+            let quarter = Pages(frames.all().0 / 4);
+            let stats = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                stats.target, quarter,
+                "quarter-of-RAM cap must still bound StockLimit::Most: {stats:?}"
+            );
+            nothing_is_out(cx, "stock_limit quarter cap")
+        })
+    })
+}
+
+/// `StockLimit::Most(limit)` above `STOCK_FLOOR` keeps `STOCK_FLOOR` as the floor and grows up to
+/// `limit` as `out / 2` rises (still bounded by `all / 4`).
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_limit_grows_above_floor_up_to_cap() {
+    use carrick_mem::{STOCK_FLOOR, StockLimit};
+
+    alone("stock_limit_grows_above_floor_up_to_cap", || {
+        let mid = Pages(STOCK_FLOOR.0 + (16 << 20) / PAGE);
+        let ram = ((mid.0 as u64 * PAGE as u64) * 4 + (64 << 20)).max(256 << 20);
+        on_with_stock(1, ram, 0, StockLimit::Most(mid), |cx| {
+            let frames = &memory().frames;
+            let initial = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                initial.target, STOCK_FLOOR,
+                "floor must stay STOCK_FLOOR when limit > STOCK_FLOOR: {initial:?}"
+            );
+            // Hold enough memory that `out / 2 > mid`: target must clamp at `mid`.
+            let need = mid.0 * 2 + (16 << 20) / PAGE;
+            let mut held = Vec::with_capacity(need / 512 + 1);
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < need {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB run");
+                held.push(run);
+            }
+            let loaded = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                loaded.target, mid,
+                "stock limit was ignored above STOCK_FLOOR: {loaded:?}"
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "stock_limit mid cap")
+        })
+    })
+}
+
 /// A whole write across a page edge checks the first page before it makes the second one ready: if the first is missing
 /// or read-only, the second stays untouched and tight memory still answers Fault rather than NoMemory.
 #[test]

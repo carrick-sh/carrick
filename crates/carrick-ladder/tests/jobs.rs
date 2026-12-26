@@ -4,7 +4,10 @@
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
 use carrick_arch::{Arch, KernelStack, Ticks};
-use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Real, Roles, ThreadRole, run};
+use carrick_kernel::{
+    AllIdle, Ask, Cx, Exiting, Finding, LastOut, Launch, Personality, ProcessRole, Real, Roles,
+    StallReport, ThreadRole, Trouble, run,
+};
 use carrick_ladder::{
     alone::{alone, stops},
     barrier::Barrier,
@@ -18,9 +21,10 @@ use carrick_ladder::{
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
-use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
+use carrick_mem::{Bytes, Counted, Goes, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{
-    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL, Timers, Top,
+    Alerts, At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL,
+    Timers, Top,
 };
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
@@ -440,6 +444,129 @@ fn a_command_without_an_interrupt() {
         stop(host)
     })
 }
+
+/// `Stop` calls `stop_stocking`, so draining stock during teardown never restarts stocking or
+/// hands out any more stock batches.
+#[test]
+fn shutdown_stops_stocking() {
+    alone("shutdown_stops_stocking", || {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        const CHECKER: PersonalityName = PersonalityName::of(b"stock-stop");
+        static CHECKED: AtomicBool = AtomicBool::new(false);
+
+        struct StockStop {
+            threads: Pool<Role>,
+            processes: Pool<Role>,
+        }
+        struct Role;
+        impl Pooled for Role {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl Personality<Real<FakeCpu>> for StockStop {
+            fn name(&self) -> PersonalityName {
+                CHECKER
+            }
+            fn admit(
+                &'static self,
+                at: &mut At<'_, Top>,
+                _: &Launch<Real<FakeCpu>>,
+            ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+                let process = Ref::new(at, &self.processes, Role)?;
+                let thread = Ref::new(at, &self.threads, Role)?;
+                Ok(Roles {
+                    process: as_dyn!(process, dyn ProcessRole<Real<FakeCpu>>),
+                    thread: as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>),
+                })
+            }
+            fn audit(&self, _: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+                Ok(())
+            }
+        }
+        impl ThreadRole<Real<FakeCpu>> for Role {
+            fn load(
+                &self,
+                cx: &mut Cx<'_, Real<FakeCpu>>,
+                _: &Launch<Real<FakeCpu>>,
+            ) -> Result<(), StartError> {
+                // Sleep until `Stop` calls `kernel.start_no_more` and kills this container.
+                let never = carrick_sync::Gate::<_, ObjectL, Real<FakeCpu>>::new(NeverReady);
+                let _ = never.wait(
+                    &mut cx.at,
+                    &cx.me,
+                    (),
+                    carrick_sync::Until {
+                        deadline: None,
+                        accept: Alerts::NONE,
+                    },
+                );
+                let frames = &<Real<FakeCpu> as Sys>::memory().frames;
+                let drain = frames.stock_stats(&mut cx.at.lend()).target.0 / 2 + 128;
+                let mut held: Vec<Counted<Real<FakeCpu>>> = Vec::with_capacity(drain);
+                for _ in 0..drain {
+                    held.push(frames.take(&mut cx.at).expect("frame"));
+                }
+                let stats = frames.stock_stats(&mut cx.at.lend());
+                assert!(
+                    !stats.filling,
+                    "stock is still filling after stop: {stats:?}"
+                );
+                assert!(
+                    frames.claim_stock(&mut cx.at.lend()).is_none(),
+                    "stock still handed out a batch after stop"
+                );
+                drop(held);
+                CHECKED.store(true, Relaxed);
+                Err(StartError::Killed)
+            }
+            fn syscall(&self, _: &mut Cx<'_, Real<FakeCpu>>, _: u16) {}
+            fn trouble(&self, _: &mut Cx<'_, Real<FakeCpu>>, _: Trouble) {}
+            fn attention(&self, _: &mut Cx<'_, Real<FakeCpu>>, _: Alerts) {}
+            fn ending(&self, _: &mut Exiting<'_, Real<FakeCpu>>) {}
+        }
+        impl ProcessRole<Real<FakeCpu>> for Role {
+            fn ending(&self, _: &mut LastOut<'_, Real<FakeCpu>>, _: End) {}
+            fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
+            fn oom_weight(&self) -> u8 {
+                1
+            }
+            fn audit(&self, _: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+                Ok(())
+            }
+            fn describe(&self, _: &mut StallReport) {}
+        }
+        struct NeverReady;
+        impl carrick_sync::State for NeverReady {
+            type Want = ();
+            type Got = ();
+            const NAME: &'static str = "never";
+            fn ready(&self, _: &()) -> bool {
+                false
+            }
+            fn take(&mut self, _: &()) {}
+        }
+
+        let mut host = boot_with(1, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(
+                    at,
+                    StockStop {
+                        threads: Pool::new::<Real<FakeCpu>>(),
+                        processes: Pool::new::<Real<FakeCpu>>(),
+                    },
+                )
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        serve(&mut host, &mut slow);
+        launch_as(&mut host, CHECKER, 1, [0; 3], &[]);
+        serve(&mut host, &mut slow);
+        stop_beside(&mut host);
+        serve(&mut host, &mut slow);
+        assert!(CHECKED.load(Relaxed), "ending hook never ran after stop");
+        host.wait_for_the_end();
+    })
+}
 /// The same with the answer that a program waits for. That one gets the CPU too.
 #[test]
 fn an_answer_without_an_interrupt() {
@@ -481,6 +608,9 @@ fn an_answer_without_an_interrupt() {
 fn a_program_kills_another_one() {
     alone("a_program_kills_another_one", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Let CPU 0 finish filling stock and fall asleep so `launch` deterministically wakes it
+        // and sets `coming` (which `StaysOnItsWay` must leave set).
+        serve(&mut host, &mut slow);
         let first = [
             STUCK_CHILD,
             Step::Load(NEXT),

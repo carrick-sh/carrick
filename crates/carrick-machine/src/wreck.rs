@@ -104,6 +104,15 @@ pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL] {
     }
     all
 }
+/// How many 4 KiB pages currently sit in the kernel's pre-touched zero-frame stock (#4821).
+///
+/// # Panics
+/// As for [`crashes`].
+pub fn stock_pages(ram: &GuestRam, record: &BootRecord) -> u64 {
+    one_each::<TraceRing>(ram, record.trace, record.cpus)
+        .next()
+        .map_or(0, |(_, ring)| ring.stock_pages.load(Relaxed))
+}
 /// What a CPU has noted in its [`TraceRing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Noted {

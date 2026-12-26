@@ -464,6 +464,8 @@ unsafe impl Arch for Cpu {
         unreachable!("no thread here runs on its stack")
     }
     const STACKS: usize = STACKS;
+    /// 16 KiB (4 frames): exercises multi-step coalescing and in-flight waits on loom's small RAM.
+    const STOCK_STEP: Pages = Pages(4);
     unsafe fn map_stack(
         place: usize,
         pages: [Frame; KernelStack::PAGES],

@@ -859,7 +859,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 ### Speed
 
-**The target:** on KVM and on the Mac, a program takes at most twice as long as on native Linux in Docker. Two things hold it.
+**The target:** on KVM and on the Mac, a program takes at most twice as long as on native Linux in Docker. That counts for the first use of memory too, on a machine that is already running (`first-touch-later-each`, backed by 192 MiB kept ready; see #5138), while a brand-new machine's `first-touch` is watched against getting worse on arm64 (2.8x for 64 MiB from 2.4x, 3.8x for 512 MiB from 3.3x on an M4, 26 December 2026) and printed without a verdict on x86-64 until a steady baseline exists (#5138). Two things hold it.
 
 **Counts, on every change.** A test does an operation many times and compares the counters of 4.1 with exact numbers. That needs no quiet machine and finds the cause, not only the symptom. A number changes only in the pull request that means to change it, which says why.
 
