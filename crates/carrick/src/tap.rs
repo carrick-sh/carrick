@@ -353,6 +353,28 @@ mod tests {
         lending.has(2, b"");
         lending.ends()
     }
+    /// `poll` looks at descriptors one after the other, so it can report only the second in line as ready. The first one with that
+    /// input still gets the bytes.
+    #[test]
+    fn the_second_descriptor_serves_the_first() {
+        let (tap, _) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let (one, mut writer) = lent();
+        let same = again(&one);
+        lending.recv(1, &one);
+        lending.recv(2, &same);
+        writer.write_all(b"first").unwrap();
+        tap.read(&same, 16, &mut Vec::new());
+        assert_eq!(
+            lending.kernel.hears(),
+            (1, 5, None),
+            "the second in line got it first"
+        );
+        assert_eq!(lending.kernel.stream(1, 16).holds(0, 5), b"first");
+        writer.write_all(b"second").unwrap();
+        tap.read(&same, 16, &mut Vec::new());
+        lending.has(2, b"second");
+    }
     /// A program has gone while it waited. Whatever comes after that isn't ours to take.
     #[test]
     fn a_wait_can_be_cut() {
