@@ -124,6 +124,7 @@ arguments! {
 }
 /// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order. If the
 /// buffers have no bytes, it's 0, also for a folder. There `read` of 0 bytes is EISDIR.
+#[inline(never)]
 pub(crate) fn readv<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

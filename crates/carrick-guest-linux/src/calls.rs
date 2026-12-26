@@ -1106,3 +1106,82 @@ fn closed_low_descriptor_reuses_place_without_memory() {
         },
     )
 }
+
+/// Small `writev` and `readv` lists (up to `FAST_PIECES = 8`, as musl and Alpine's `sh` use for
+/// output) stay on the kernel stack and take zero heap pieces; longer lists fall back to the heap.
+#[test]
+fn small_writev_and_readv_need_no_memory() {
+    const PIPE_READ: u32 = 3;
+    const PIPE_WRITE: u32 = 4;
+    alone("calls::small_writev_and_readv_need_no_memory", || {
+        let mut host = boot();
+        let piece = |base: u32, len: u64| Iovec {
+            base: Word::from(u64::from(base)),
+            len: Word::from(len),
+        };
+        let ends = DATA + 1024;
+        let payload_at = DATA + 1056;
+        let read_buf = DATA + 1100;
+        let go = DATA + 1200;
+        let done = DATA + 1208;
+        let mut data = vec![0u8; PAGE];
+        let payload = b"0123456789abcdef";
+        data[1056..1056 + payload.len()].copy_from_slice(payload);
+        // 9 single-byte pieces for writev (tests 0, 2, 8 on stack, and 9 on heap).
+        let write_iovs_at = DATA;
+        let write_iovs: [Iovec; 9] = core::array::from_fn(|i| piece(payload_at + i as u32, 1));
+        let write_bytes = bytes_of(&write_iovs);
+        data[..write_bytes.len()].copy_from_slice(write_bytes);
+        // 8 single-byte pieces for readv (tests 2 and 8 on stack).
+        let read_iovs_at = DATA + 256;
+        let read_iovs: [Iovec; 8] = core::array::from_fn(|i| piece(read_buf + i as u32, 1));
+        let read_bytes = bytes_of(&read_iovs);
+        data[256..256 + read_bytes.len()].copy_from_slice(read_bytes);
+
+        let steps = [
+            call(SYS_PIPE, [ends]),
+            // Pre-fill the pipe before measuring so readv reads existing bytes without allocating.
+            call(SYS_WRITE, [PIPE_WRITE, payload_at, 10]),
+            Step::Load(go.into()),
+            call(SYS_WRITEV, [1, write_iovs_at, 0]),
+            call(SYS_WRITEV, [1, write_iovs_at, 2]),
+            call(SYS_WRITEV, [1, write_iovs_at, 8]),
+            call(SYS_READV, [PIPE_READ, read_iovs_at, 2]),
+            call(SYS_READV, [PIPE_READ, read_iovs_at, 8]),
+            Step::Load(done.into()),
+            // 9 pieces (> FAST_PIECES) still works via the heap fallback.
+            call(SYS_WRITEV, [1, write_iovs_at, 9]),
+        ];
+        let program = program(&steps, &data);
+        host.hold(go.into());
+        host.hold(done.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux(&mut host, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "stopped before small writev/readv");
+        let before = host.counts()[Count::PieceOut as usize];
+        host.let_go(go.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "stopped after small writev/readv");
+        let after = host.counts()[Count::PieceOut as usize];
+        host.let_go(done.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        assert_eq!(
+            after, before,
+            "small writev and readv must take no heap pieces"
+        );
+        let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+        assert_eq!(
+            answers,
+            [0, 10, 0, 2, 8, 2, 8, 9],
+            "small and large writev/readv"
+        );
+        assert_eq!(
+            slow.closed,
+            [b"0101234567012345678".to_vec()],
+            "writev output bytes"
+        );
+        stop(host)
+    })
+}
