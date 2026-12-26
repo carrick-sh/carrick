@@ -144,14 +144,12 @@ impl<S: Sys> Tables<S> {
             let Some((entry, table)) = table else {
                 continue;
             };
-            if cfg!(debug_assertions) {
-                let empty = entries::<S>(table).iter().all(|entry| {
-                    S::step();
-                    let entry = Pte::<S>::decode(entry.load(Relaxed));
-                    entry == Entry::Absent
-                });
-                check(empty, "PAGE: a page table goes, and something is in it");
-            }
+            // The product looks too. This is the last moment to notice, and a look takes far less than a flush.
+            let is_empty = entries::<S>(table).iter().all(|entry| {
+                S::step();
+                Pte::<S>::decode(entry.load(Relaxed)) == Entry::Absent
+            });
+            check(is_empty, "PAGE: a page table goes, and something is in it");
             entry.set::<S>(None);
             // SAFETY: `entry` got it from `into_frame`, and nobody finds it again, because its only name is gone.
             let table = unsafe { Counted::<S>::from_frame(table) };

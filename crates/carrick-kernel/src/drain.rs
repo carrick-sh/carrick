@@ -26,6 +26,11 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>) {
 /// | this CPU runs another thread, which may compute for ever | that one's first step |
 /// | this CPU goes idle | it sleeps |
 ///
+/// Two callers on the control thread also use it: `control::launch` (after dropping a failed launch's
+/// payload before reporting `NoMemory`) and [`Job::follow`](crate::job::Job::follow) (after dropping the
+/// launch's stream holds so `Stream::last` marks them hung up before emptying). Both return directly to
+/// the control loop, which runs [`drain_here`] before sleeping for the next command.
+///
 /// Nobody else may use this, unless as much is true of it.
 pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
     loop {

@@ -8,6 +8,7 @@ use crate::{
     linux::LinuxThread,
     load::{Loader, Steps},
     paths::{Last, Path, Place, WalkEnd, walk},
+    signal,
 };
 use carrick_arch::Arch;
 use carrick_files::{FileEnd, Kind, Node};
@@ -29,7 +30,11 @@ where
     let mut by = Steps::new(cx);
     let from = goes_to(&mut by, me, payload.first().folder)?;
     let found = find(&mut by, &from, payload)?;
-    enter(&mut by, me, &from, found, payload)
+    let start = enter(&mut by, me, &from, found, payload)?;
+    let space = by.cx.space.share();
+    let way_back = signal::maps(&space, &mut by)?;
+    me.about().comes_back_to(&mut by.cx.at, way_back);
+    Ok(start)
 }
 fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
