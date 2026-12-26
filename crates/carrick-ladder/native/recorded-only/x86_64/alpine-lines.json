@@ -3,7 +3,7 @@
   "arch": "x86_64",
   "args": [
     "-c",
-    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\ntrap 'echo the end' EXIT\n(exit 3)"
+    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\nseq 1000 | sort -n | cksum\nls /none; echo $?\ntrap 'echo the end' EXIT\n(exit 3)"
   ],
   "env": [
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -19,14 +19,14 @@
     "kind": "exited",
     "code": 3
   },
-  "stdout_bytes": 98,
-  "stdout_sha256": "fe84fe3d1d4ca168061890d793d6f00f8804f61f9d84f8ba2bd6395318165def",
-  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/sh\nroot:x:0:0:root:/root:/bin/sh\nthe end\n",
-  "stderr_bytes": 0,
-  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": "",
+  "stdout_bytes": 116,
+  "stdout_sha256": "ffd25143719e572a6561fb7686c07cf99e6f462c7827a96985c77a52484cbee7",
+  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/sh\nroot:x:0:0:root:/root:/bin/sh\n1830648734 3893\n1\nthe end\n",
+  "stderr_bytes": 37,
+  "stderr_sha256": "3faff8dfda3651835912fc35c1076e451ed98e4fe50c44e0966c65933fc7ca44",
+  "stderr": "ls: /none: No such file or directory\n",
   "refused": {
-    "by_sha256": "c79b540d99217c24eb0aa162c51db867c4ec60c8ab7dbbd8f25c7357a14219a3",
+    "by_sha256": "f6bd553a7a5644d6754b9544d955cb3802f2387b7953a60c0378f99ca8ae2287",
     "noticed": [
       0,
       1,

@@ -12,7 +12,7 @@
 use carrick::{Counts, Machine, Output, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{Image, RUN_ALREADY, SLICES},
+    early::{Image, RUN_ALREADY, SLICES, verdict},
     named,
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
@@ -92,18 +92,17 @@ fn looks_at(
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let here = RunDigest::of(status(output.end), out, err);
     let same = compare_run(linux, &linux.kernel, &here);
+    let same = same.map_err(|why| {
+        let [out, err] = [out, err].map(|said| String::from_utf8_lossy(said));
+        format!("not as on Linux: {why:?}\n{out}{err}")
+    });
     let missing = counts.kernel[Count::UnknownCall as usize];
-    match (same, RUN_ALREADY.contains(&case.name)) {
-        (Ok(()), true) if missing != 0 => Err(format!("{missing} calls that carrick doesn't know")),
-        (Ok(()), true) if left(&counts) == [0; 3] => Ok(()),
-        (Ok(()), true) => Err(format!("{:?} frames, pieces and stacks", left(&counts))),
-        (Ok(()), false) => Err(String::from("it runs already")),
-        (Err(why), known) if known || missing == 0 => {
-            let [out, err] = [out, err].map(|said| String::from_utf8_lossy(said));
-            Err(format!("not as on Linux: {why:?}\n{out}{err}"))
-        }
-        (Err(_), _) => Ok(()),
-    }
+    verdict(
+        RUN_ALREADY.contains(&case.name),
+        same,
+        missing,
+        left(&counts),
+    )
 }
 /// Each of these in its image.
 fn all_of(cases: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static) {

@@ -84,6 +84,28 @@ pub const TRIED: &[u8] = &[3];
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
+/// Is that what has to come of a case that `tests/slice3.rs` runs on carrick? If not, this says why.
+///
+/// `same` is whether it did what Linux does. `unknown` is how many calls it made that nobody has written, and `left` how many frames,
+/// pieces of the heap and stacks are still out behind it.
+pub fn verdict(
+    runs_already: bool,
+    same: Result<(), String>,
+    unknown: u64,
+    left: [u64; 3],
+) -> Result<(), String> {
+    match (same, runs_already) {
+        // Many programs go on without an answer, and print the same.
+        (Ok(()), true) if unknown != 0 && !wrong!(AnUnknownCallIsFine) => {
+            Err(format!("{unknown} calls that carrick doesn't know"))
+        }
+        (Ok(()), true) if left == [0; 3] => Ok(()),
+        (Ok(()), true) => Err(format!("{left:?} frames, pieces and stacks")),
+        (Ok(()), false) => Err(String::from("it runs already")),
+        (Err(why), known) if known || unknown == 0 => Err(why),
+        (Err(_), _) => Ok(()),
+    }
+}
 /// Does `tests/slice3.rs` run this case? If it runs already, it has to stay so in any slice.
 pub fn is_run(facts: &Facts) -> bool {
     match facts.due {
@@ -221,3 +243,70 @@ pub const HOSTNAME: &str = "carrick";
 pub const HOSTS: &str = "carrick:127.0.1.1";
 /// An address that nobody has: RFC 5737.
 pub const DNS: &str = "192.0.2.1";
+
+#[cfg(test)]
+mod tests {
+    use super::verdict;
+
+    /// The official images' programs run on carrick only at night. So this is what a pull request has of the rule.
+    #[test]
+    fn whatever_runs_makes_no_unknown_call() {
+        const NOTHING: [u64; 3] = [0; 3];
+        let differs = || Err(String::from("not as on Linux"));
+        for (what, runs_already, same, unknown, left, is_right) in [
+            ("one that runs", true, Ok(()), 0, NOTHING, true),
+            (
+                "one that runs, with an unknown call",
+                true,
+                Ok(()),
+                1,
+                NOTHING,
+                false,
+            ),
+            (
+                "one that runs, and leaves a frame",
+                true,
+                Ok(()),
+                0,
+                [1, 0, 0],
+                false,
+            ),
+            ("one that ran", true, differs(), 0, NOTHING, false),
+            (
+                "one that ran, with an unknown call",
+                true,
+                differs(),
+                1,
+                NOTHING,
+                false,
+            ),
+            (
+                "one that nobody knew to run",
+                false,
+                Ok(()),
+                0,
+                NOTHING,
+                false,
+            ),
+            (
+                "one that still lacks a call",
+                false,
+                differs(),
+                1,
+                NOTHING,
+                true,
+            ),
+            (
+                "one that lacks nothing",
+                false,
+                differs(),
+                0,
+                NOTHING,
+                false,
+            ),
+        ] {
+            let says = verdict(runs_already, same, unknown, left);
+            assert_eq!(says.is_ok(), is_right, "{what}: {says:?}");
+        }
+    }
+}
