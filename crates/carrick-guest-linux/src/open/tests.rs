@@ -571,7 +571,7 @@ fn a_failed_open_leaves_no_number_behind() {
             let is_open = cx.regs().number() == SYS_OPEN;
             let hoard = if is_open && DRAIN_NEXT_OPEN.swap(false, Relaxed) {
                 let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
-                all.leave(&mut cx.at, Free::Apart(0), None, None);
+                all.leave(&mut cx.at, Free::Apart(0), None, Some((6, 0)));
                 Some(all)
             } else {
                 None

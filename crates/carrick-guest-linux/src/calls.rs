@@ -1032,3 +1032,77 @@ fn dup2_and_dup3_over_an_open_descriptor_need_no_memory() {
         },
     )
 }
+
+/// Closing a low descriptor keeps its slot so restoring or reusing it via `dup2`, `dup`, `dup3`,
+/// or `fcntl(F_DUPFD*)` takes zero heap pieces (as shells do around `>` and `>&-`).
+#[test]
+fn closed_low_descriptor_reuses_place_without_memory() {
+    const F_DUPFD: u32 = 0;
+    const F_GETFD: u32 = 1;
+    const F_DUPFD_CLOEXEC: u32 = 1030;
+    const FD_CLOEXEC: i64 = 1;
+    const O_CLOEXEC: u32 = 0o2_000_000;
+    const SAVED: u32 = 10;
+    alone(
+        "calls::closed_low_descriptor_reuses_place_without_memory",
+        || {
+            let mut host = boot();
+            let go = DATA + 1056;
+            let done = DATA + 1064;
+            let steps = [
+                // Save fd 1 at 10 (like dash/bash before `>` or `>&-`), then close fd 1.
+                call(SYS_FCNTL, [1, F_DUPFD_CLOEXEC, SAVED]),
+                call(SYS_CLOSE, [1]),
+                Step::Load(go.into()),
+                // Restore fd 1 via dup2, close, dup, close, dup3+O_CLOEXEC, close, F_DUPFD, and reuse 10.
+                call(SYS_DUP2, [SAVED, 1]),
+                call(SYS_CLOSE, [1]),
+                call(SYS_DUP, [SAVED]),
+                call(SYS_CLOSE, [1]),
+                call(SYS_DUP3, [SAVED, 1, O_CLOEXEC]),
+                call(SYS_FCNTL, [1, F_GETFD]),
+                call(SYS_CLOSE, [1]),
+                call(SYS_FCNTL, [SAVED, F_DUPFD, 0]),
+                call(SYS_CLOSE, [SAVED]),
+                call(SYS_FCNTL, [1, F_DUPFD_CLOEXEC, SAVED]),
+                Step::Load(done.into()),
+            ];
+            let program = program(&steps, &[]);
+            host.hold(go.into());
+            host.hold(done.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux(&mut host, 1, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped before restoring closed fd");
+            let before = host.counts()[Count::PieceOut as usize];
+            host.let_go(go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped after reusing closed fds");
+            let after = host.counts()[Count::PieceOut as usize];
+            host.let_go(done.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+            assert_eq!(
+                after, before,
+                "reusing a closed low descriptor must take no heap pieces"
+            );
+            let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+            let want = [
+                i64::from(SAVED),
+                0,
+                1,
+                0,
+                1,
+                0,
+                1,
+                FD_CLOEXEC,
+                0,
+                1,
+                0,
+                i64::from(SAVED),
+            ];
+            assert_eq!(answers, want, "reusing closed low descriptors");
+            stop(host)
+        },
+    )
+}

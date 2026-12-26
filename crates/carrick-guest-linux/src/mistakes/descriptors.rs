@@ -30,6 +30,20 @@ carrick_wire::mistakes! {
             says "dup3 over an open number needs no memory",
         "carrick-guest-linux calls::dup2_and_dup3_over_an_open_descriptor_need_no_memory"
             says "dup2/dup3 over an open descriptor must take no heap pieces"];
+    /// Closing a low descriptor gives up its place in the table, so putting another file there asks for memory.
+    AClosedLowNumberLosesItsPlace => [
+        "carrick-guest-linux descriptors::tests::a_closed_low_number_keeps_its_place"
+            says "table slot (pieces() - pool().live()) stays on close of a low number",
+        "carrick-guest-linux calls::closed_low_descriptor_reuses_place_without_memory"
+            says "reusing a closed low descriptor must take no heap pieces"];
+    /// A fork copies closed low slots into the child too, costing memory for descriptors that are no longer open.
+    AClosedLowNumberCostsAFork => [
+        "carrick-guest-linux descriptors::tests::a_closed_low_number_keeps_its_place"
+            says "closed low numbers cost nothing at a fork"];
+    /// An exec walks over closed low slots, taking extra lock holds for descriptors that are no longer open.
+    AClosedLowNumberCostsAnExec => [
+        "carrick-guest-linux descriptors::tests::a_closed_low_number_keeps_its_place"
+            says "closed low numbers cost no extra lock holds at exec"];
     /// A second number for a file is closed on exec because the first one is.
     DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
         says "close on exec"];

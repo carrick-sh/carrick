@@ -518,6 +518,7 @@ fn a_close_beside_a_dup() {
             if let Some(ours) = in_the_middle(cpu, &meeting, at, dup, close) {
                 assert_eq!(ours, Err(Errno::EBADF));
                 assert_eq!(pool().live(), 0, "the closed file");
+                drop(shared.close_all(at))
             }
         })
     })
@@ -904,34 +905,45 @@ fn no_memory_for_a_descriptor() {
                 drain(at);
                 assert_eq!(pieces(), before, "left behind, with {rooms} rooms");
             }
-            // A fork has copied the first two. Closing fd(0) frees it in both, so inserting into it goes to the child too:
-            // two rooms and a list.
+            // A fork has copied past fd(64). Closing a high descriptor frees it in both, so inserting
+            // into it goes to the child too: two rooms and a list.
+            let high_limit = Limit(128);
+            assert_eq!(files.dup_over(at, fd(0), fd(64), high_limit, KEEPS), Ok(fd(64)));
+            assert_eq!(files.dup_over(at, fd(0), fd(65), high_limit, KEEPS), Ok(fd(65)));
             let mut copying = Copying::new(&files, at).expect("memory");
-            assert!(piece(at, &mut copying, 2).is_none());
-            assert_eq!(files.close(at, fd(0)), Ok(()));
+            assert!(piece(at, &mut copying, 4).is_none());
+            assert_eq!(files.close(at, fd(64)), Ok(()));
             for rooms in 0..=3 {
-                let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(2), fd(0), LIMIT, KEEPS);
+                let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(2), fd(64), high_limit, KEEPS);
                 let got = with_rooms(at, rooms, over);
                 if rooms == 3 {
-                    assert_eq!(got, Ok(fd(0)), "with {rooms} rooms, beside a fork");
-                    assert_eq!(names(at, &files, &all), [(0, 2), (1, 1), (2, 2)]);
+                    assert_eq!(got, Ok(fd(64)), "with {rooms} rooms, beside a fork");
+                    assert_eq!(
+                        names(at, &files, &all),
+                        [(0, 0), (1, 1), (2, 2), (64, 2), (65, 0)]
+                    );
                 } else {
                     assert_eq!(got, none, "with {rooms} rooms, beside a fork");
-                    assert_eq!(names(at, &files, &all), [(1, 1), (2, 2)]);
+                    assert_eq!(
+                        names(at, &files, &all),
+                        [(0, 0), (1, 1), (2, 2), (65, 0)]
+                    );
                 }
             }
             // Now that one runs out of memory, and nobody has to help it any more.
             copying.missing = 1;
             with_rooms(at, 0, |at| assert!(copying.goes_on(at).is_err()));
             drop(copying);
-            assert_eq!(files.close(at, fd(0)), Ok(()));
-            let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(1), fd(0), LIMIT, KEEPS);
+            assert_eq!(files.close(at, fd(64)), Ok(()));
+            let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(1), fd(64), high_limit, KEEPS);
             let got = with_rooms(at, 1, over);
             assert_eq!(
                 got,
-                Ok(fd(0)),
+                Ok(fd(64)),
                 "one room is enough beside a fork that failed"
             );
+            assert_eq!(files.close(at, fd(64)), Ok(()));
+            assert_eq!(files.close(at, fd(65)), Ok(()));
             drain(at);
             assert_eq!(pieces(), before, "left behind by a fork that failed");
             // It needs none to close.
@@ -1502,6 +1514,193 @@ fn dup_over_an_open_number_needs_no_memory() {
                     assert_eq!(table.closes_on_exec(at, fd(0)), Ok(CLOSES), "{whose} fd 0");
                     assert_eq!(table.closes_on_exec(at, fd(1)), Ok(KEEPS), "{whose} fd 1");
                 }
+            })
+        },
+    )
+}
+
+/// Closing a low descriptor keeps its slot in the table until the table goes, so `dup2`, `dup`,
+/// `open`, and `open_new` back into it need no memory — even after another number is opened.
+/// Closed low slots cost nothing at a fork (0 rooms / 0 pieces in the child) or an exec (0 extra
+/// lock holds / 0 pieces), drop their `OpenFile` (`pool().live()`) immediately on close, and free
+/// all table memory (`pieces()`) when the table goes. A high number does not keep its slot.
+#[test]
+fn a_closed_low_number_keeps_its_place() {
+    alone(
+        "descriptors::tests::a_closed_low_number_keeps_its_place",
+        || {
+            on(1, |_, at| {
+                let high_limit = Limit(128);
+                let high = fd(70);
+                let before_table = pieces();
+                {
+                    let (files, mut all) = with_files(at, 3);
+                    let new = null(at);
+                    assert_eq!(files.dup_over(at, fd(0), high, high_limit, KEEPS), Ok(high));
+                    // Drop our extra reference to file 1 so fd 1 and saved fd 10 are its only owners.
+                    let saved = Numbers {
+                        from: fd(10),
+                        below: high_limit,
+                    };
+                    // Shell redirect pattern: save fd 1 at 10, close 1, open 11; 1 still keeps its place.
+                    assert_eq!(files.dup(at, fd(1), saved, CLOSES), Ok(fd(10)));
+                    // Closing a sole-owner low fd drops its OpenFile immediately (1 piece from
+                    // pool().live()) while keeping its table slot (pieces() - pool().live() unchanged).
+                    let table_pieces = || pieces() - pool().live() as u64;
+                    let solo = null(at);
+                    assert_eq!(files.open(at, solo, saved, KEEPS), Ok(fd(11)));
+                    drain(at);
+                    let live_before_close = pool().live();
+                    let table_pieces_before = table_pieces();
+                    assert_eq!(files.close(at, fd(11)), Ok(()));
+                    drain(at);
+                    assert_eq!(
+                        pool().live(),
+                        live_before_close - 1,
+                        "OpenFile (pool().live()) goes immediately on close of a low number"
+                    );
+                    assert_eq!(
+                        table_pieces(),
+                        table_pieces_before,
+                        "table slot (pieces() - pool().live()) stays on close of a low number"
+                    );
+
+                    assert_eq!(files.close(at, fd(1)), Ok(()));
+                    // Closing a high number frees its table slot (pieces() - pool().live()) immediately.
+                    let table_pieces_before_high = table_pieces();
+                    assert_eq!(files.close(at, high), Ok(()));
+                    drain(at);
+                    assert_eq!(
+                        table_pieces(),
+                        table_pieces_before_high - 1,
+                        "table slot (pieces() - pool().live()) goes immediately on close of a high number"
+                    );
+                    assert_eq!(files.get(at, fd(1)).err(), Some(Errno::EBADF));
+                    assert_eq!(files.close(at, fd(1)), Err(Errno::EBADF));
+
+                    with_rooms(at, 0, |at| {
+                        // dup2/dup3 back into closed fd 1 needs no memory.
+                        assert_eq!(
+                            files.dup_over(at, fd(10), fd(1), high_limit, CLOSES),
+                            Ok(fd(1)),
+                            "dup_over into a closed low number needs no memory"
+                        );
+                        assert_eq!(files.closes_on_exec(at, fd(1)), Ok(CLOSES));
+                        assert_eq!(files.close(at, fd(1)), Ok(()));
+                        // dup back into closed fd 1 needs no memory.
+                        assert_eq!(
+                            files.dup(at, fd(10), from(0), KEEPS),
+                            Ok(fd(1)),
+                            "dup into a closed low number needs no memory"
+                        );
+                        assert_eq!(files.close(at, fd(1)), Ok(()));
+                        // open back into closed fd 1 needs no memory.
+                        assert_eq!(
+                            files.open(at, new.clone(), from(0), KEEPS),
+                            Ok(fd(1)),
+                            "open into a closed low number needs no memory"
+                        );
+                        assert_eq!(files.close(at, fd(1)), Ok(()));
+                        // open_new (reserve + fill) back into closed fd 1 needs no memory.
+                        let opened = files.open_new(at, |at| at, from(0), |_, [got]| {
+                            assert_eq!(got, fd(1));
+                            Ok::<_, Errno>([Descriptor {
+                                file: all[1].clone(),
+                                closes: KEEPS,
+                            }])
+                        });
+                        assert_eq!(
+                            opened,
+                            Ok(()),
+                            "open_new into a closed low number needs no memory"
+                        );
+                        // Reopening closed fd 11 (still < 64) also needs no memory.
+                        assert_eq!(
+                            files.dup(at, fd(2), saved, KEEPS),
+                            Ok(fd(11)),
+                            "reusing closed fd 11 needs no memory"
+                        );
+                        // A closed high number does not keep its slot and still needs memory.
+                        assert_eq!(
+                            files.dup_over(at, fd(0), high, high_limit, KEEPS),
+                            Err(Errno::ENOMEM),
+                            "a closed high number still needs memory"
+                        );
+                    });
+
+                    // Open 3..40 and close all of them so the table holds 37 closed low slots beside
+                    // the 3 open descriptors (0, 1, 2).
+                    assert_eq!(files.close(at, fd(10)), Ok(()));
+                    assert_eq!(files.close(at, fd(11)), Ok(()));
+                    for n in 3..40 {
+                        assert_eq!(
+                            files.dup_over(at, fd(0), fd(n), high_limit, KEEPS),
+                            Ok(fd(n))
+                        );
+                    }
+                    for n in 3..40 {
+                        assert_eq!(files.close(at, fd(n)), Ok(()));
+                    }
+                    drain(at);
+
+                    // Fork cost: copying the table with 3 open + 37 closed low slots needs only the
+                    // exact 5 rooms (1 Half + 1 Array + 3 open fds) and adds only 3 map pieces.
+                    let pieces_before_fork = pieces();
+                    let child = with_rooms(at, 5, |at| copied(at, &files));
+                    let child = child.expect("closed low numbers cost nothing at a fork");
+                    drain(at);
+                    assert_eq!(
+                        pieces() - pieces_before_fork,
+                        3,
+                        "forked child's table pieces (pieces()): only the 3 open descriptors"
+                    );
+                    assert_eq!(names(at, &child, &all), [(0, 0), (1, 1), (2, 2)]);
+
+                    // Exec cost: `close_for_exec` on the table with 37 closed low slots takes 0 pieces
+                    // and the exact same number of lock holds as on `child` (which has 0 closed slots).
+                    let count_exec_holds = |at: &mut At<'_, Top>, table: &Files<Fake>| {
+                        let mut holds = 0usize;
+                        let before_exec = pieces();
+                        Fake::during_if(
+                            Place::Opens,
+                            || {
+                                holds += 1;
+                                false
+                            },
+                            || close_for_exec(at, table),
+                        );
+                        assert_eq!(
+                            pieces(),
+                            before_exec,
+                            "close_for_exec takes no table pieces (pieces())"
+                        );
+                        holds
+                    };
+                    let child_holds = count_exec_holds(at, &child);
+                    let parent_holds = count_exec_holds(at, &files);
+                    assert_eq!(
+                        parent_holds, child_holds,
+                        "closed low numbers cost no extra lock holds at exec"
+                    );
+
+                    // Dropping both tables frees every OpenFile (pool().live()) and every table slot
+                    // (pieces()), including all 37 closed low slots.
+                    drop(child.close_all(at));
+                    drop(files.close_all(at));
+                    all.clear();
+                    drop(new);
+                }
+                drain(at);
+                assert_eq!(
+                    pool().live(),
+                    0,
+                    "all OpenFiles (pool().live()) go when the last process ends"
+                );
+                assert_eq!(
+                    pieces(),
+                    before_table,
+                    "all table slots (pieces()), including closed low ones, go when the table goes"
+                );
             })
         },
     )
