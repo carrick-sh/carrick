@@ -334,6 +334,8 @@ pub mod x86_64 {
     pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
     /// Supported `XCR0` components exposed by carrick: x87 (1) | SSE (2) | AVX (4).
     pub const XFEATURES: u64 = 7;
+    /// Where the kernel's own words lie in an `fpstate`: [`FpxSwBytes`].
+    const SOFTWARE_AT: usize = 464;
     /// Default x87 FPU control word after reset / `FINIT`.
     pub const DEFAULT_FCW: u16 = 0x037f;
     /// `RFLAGS` bits that `rt_sigreturn` accepts from the program:
@@ -446,6 +448,37 @@ pub mod x86_64 {
         laid_out(size_of::<XSaveTailHead>() == 64);
         laid_out(size_of::<Vec128>() == 16);
     };
+
+    /// The kinds of registers that a frame has, as `XCR0` numbers them: x87, SSE and AVX.
+    #[derive(Clone, Copy)]
+    struct Kinds(u64);
+    impl Kinds {
+        const SSE: Kinds = Kinds(2);
+        /// The CPU looks at `MXCSR` for these, whatever the area's header says of them (Intel SDM Vol. 1, 13.8.1).
+        const OF_MXCSR: Kinds = Kinds(2 | 4);
+        /// What is in the 512 bytes of `fxsave`.
+        const SHORT: Kinds = Kinds(1 | 2);
+
+        /// Those that a whole frame says it has, in the kernel's own word. Linux ignores the bits that it doesn't know there: real Linux has
+        /// said so in `kinds_in_frames`.
+        fn of(software: &FpxSwBytes) -> Kinds {
+            let ignored = wrong!(NobodyAsksWhichKinds);
+            Kinds(
+                if ignored {
+                    u64::MAX
+                } else {
+                    software.xfeatures
+                } & XFEATURES,
+            )
+        }
+        fn has_any_of(self, others: Kinds) -> bool {
+            self.0 & others.0 != 0
+        }
+        /// Whether the CPU can load these. It faults if it has to look at `MXCSR`, and that has a bit that it doesn't know.
+        fn go_with(self, head: &FxSaveHead, bits: MxcsrBits) -> bool {
+            bits.has_all_of(head.mxcsr) || !self.has_any_of(Kinds::OF_MXCSR)
+        }
+    }
 
     impl Segments {
         /// Whether `rt_sigreturn` takes them from a frame with these flags. The program gets its own ones all the same, whatever stands
@@ -725,14 +758,21 @@ pub mod x86_64 {
     ) -> Result<FpstateNeed, BadFrame> {
         let mut cursor = Cursor::new(legacy.0);
         let head: FxSaveHead = cursor.take().ok_or(BadFrame::Unreadable)?;
-        if !bits.has_all_of(head.mxcsr) || wrong!(EveryCpuHas16Bits) && head.mxcsr >> 16 != 0 {
-            return Err(BadFrame::BadFpstate);
-        }
-        let mut sw_cursor = Cursor::starting(legacy.0, 464).ok_or(BadFrame::Unreadable)?;
+        let mut sw_cursor = Cursor::starting(legacy.0, SOFTWARE_AT).ok_or(BadFrame::Unreadable)?;
         let sw: FpxSwBytes = sw_cursor.take().ok_or(BadFrame::Unreadable)?;
         let extended = sw.magic1 == FP_XSTATE_MAGIC1
             && sw.xstate_size == XSAVE_LEN_U32
             && sw.extended_size == FPSTATE_LEN_U32;
+        let kinds = if extended {
+            Kinds::of(&sw)
+        } else {
+            Kinds::SHORT
+        };
+        let is_seen_anyway = wrong!(AnUnusedMxcsrIsRefused);
+        let kinds = if is_seen_anyway { Kinds::SHORT } else { kinds };
+        if !kinds.go_with(&head, bits) || wrong!(EveryCpuHas16Bits) && head.mxcsr >> 16 != 0 {
+            return Err(BadFrame::BadFpstate);
+        }
         if !extended {
             return Ok(FpstateNeed::LegacyOnly);
         }
@@ -752,8 +792,14 @@ pub mod x86_64 {
         Extended,
     }
 
-    /// Validates the single-copied 324-byte extended tail (`+512..+836`) of the `fpstate` that begins at `at`.
-    pub fn validate_fpstate_tail(tail: FrameView<'_>, at: UserVa) -> Result<FpstateMode, BadFrame> {
+    /// Validates the single-copied 836-byte `fpstate` that begins at `at`, once [`inspect_fpstate_legacy`] has looked at its first 512.
+    pub fn validate_whole_fpstate(
+        fpstate: FrameView<'_>,
+        at: UserVa,
+        bits: MxcsrBits,
+    ) -> Result<FpstateMode, BadFrame> {
+        let tail = fpstate.slice(FXSAVE_LEN, XSAVE_TAIL_LEN);
+        let tail = tail.ok_or(BadFrame::Unreadable)?;
         let mut cursor = Cursor::new(tail.0);
         let head: XSaveTailHead = cursor.take().ok_or(BadFrame::Unreadable)?;
         // Skip 256 bytes of `ymm_hi` to check trailing `magic2`.
@@ -764,7 +810,15 @@ pub mod x86_64 {
             return Err(BadFrame::BadFpstate);
         }
         if magic2 != FP_XSTATE_MAGIC2 {
-            return Ok(FpstateMode::LegacyOnly);
+            // Then what it says of its kinds doesn't count either, so `MXCSR` does.
+            let head: FxSaveHead = Cursor::new(fpstate.0).take().ok_or(BadFrame::Unreadable)?;
+            let is_right = Kinds::SHORT.go_with(&head, bits);
+            let is_right = is_right || wrong!(AnImpossibleMxcsrIsTaken);
+            return if is_right {
+                Ok(FpstateMode::LegacyOnly)
+            } else {
+                Err(BadFrame::BadFpstate)
+            };
         }
         if !is_round && !wrong!(WholeRegistersLieAnywhere) {
             return Err(BadFrame::BadFpstate);
@@ -790,6 +844,7 @@ pub mod x86_64 {
         if mode == FpstateMode::Reset {
             return;
         }
+        let a_new_programs = dst.mxcsr;
         let mut cursor = Cursor::new(fpstate_bytes.0);
         let Some(head) = cursor.take::<FxSaveHead>() else {
             return;
@@ -823,7 +878,16 @@ pub mod x86_64 {
         let Some(tail_head) = tail.take::<XSaveTailHead>() else {
             return;
         };
-        dst.xstate_bv = tail_head.xstate_bv & XFEATURES;
+        let software = Cursor::starting(fpstate_bytes.0, SOFTWARE_AT);
+        let Some(software) = software.and_then(|mut at| at.take::<FpxSwBytes>()) else {
+            return;
+        };
+        let kinds = Kinds::of(&software);
+        // The CPU gives a new program's registers to each kind that isn't in here. But it always loads `MXCSR` as it stands.
+        dst.xstate_bv = tail_head.xstate_bv & kinds.0;
+        if !kinds.has_any_of(Kinds::SSE) && !wrong!(TheFramesMxcsrAlwaysCounts) {
+            dst.mxcsr = a_new_programs
+        }
         dst.xcomp_bv = 0;
         dst.header_reserved = [0; 48];
         for slot in &mut dst.ymm_hi {

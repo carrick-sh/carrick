@@ -204,4 +204,7 @@ carrick_wire::mistakes! {
     /// The same for a program that has taken another one's place.
     ANewProgramHasNoWayBack => [
         "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
+    AMovedWayBackIsForgotten => [
+        "carrick-ladder cases_that_run_already" says "moved_way_back: not as on Linux"] only_on "aarch64";
 }
