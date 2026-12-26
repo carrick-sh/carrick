@@ -1,0 +1,27 @@
+{
+  "program": "folder_numbers",
+  "arch": "aarch64",
+  "program_sha256": "dc09be262f4bce2d19f6caf3440a8791740be6458d444ea8110598a3ff7b234c",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 641,
+  "stdout_sha256": "5aaebf2edcb88de88fe2575caa1c1611c549968971ade8f29a45ad359a767dc6",
+  "stdout": "/\n  this program 1\n    its number is the file's 1\n    its kind 8\n  . 1\n    its number is the file's 1\n    its kind 4\n  from each entry's place on, the next one comes\n    always 1\n    from the last one's on, nothing comes 0\n  too little room for one -22\n    and then the first one comes still 1\n/dev\n  null 1\n    its number is the file's 1\n    its kind 2\n  . 1\n    its number is the file's 1\n    its kind 4\n  from each entry's place on, the next one comes\n    always 1\n    from the last one's on, nothing comes 0\n  too little room for one -22\n    and then the first one comes still 1\nno folder\n  the null device -20\n  nothing that is open -9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7f440ed6d6d0e8eaf519a50285bd9c745a7c49feaf733613fcebc37056af3164",
+    "noticed": [
+      56,
+      61,
+      62,
+      64,
+      79
+    ],
+    "unnoticed": []
+  }
+}
