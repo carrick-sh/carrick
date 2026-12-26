@@ -120,6 +120,11 @@ impl<L: Level> At<'_, L> {
         At(PhantomData)
     }
 
+    /// The same if this token isn't later than that, and `None` if it is. For code that does something more where it may.
+    pub fn no_later<To: MaySleep>(&mut self) -> Option<At<'_, To>> {
+        (L::RANK <= To::RANK).then_some(At(PhantomData))
+    }
+
     /// What each method that takes a lock at `To` calls first.
     pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
         const { check(L::RANK < To::RANK, "lock taken out of order") };

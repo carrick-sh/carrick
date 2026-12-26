@@ -1,4 +1,5 @@
-//! Address spaces on this machine's real CPUs: `kernel/space_tests.rs` says what each test does.
+//! Address spaces on this machine's real CPUs: `kernel/space_tests.rs` says what each test does, and
+//! `kernel/new_pages_tests.rs` for the first touch of new memory.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -131,6 +132,46 @@ fn more_than_64_pages_go_in_turns() {
 #[test]
 fn ids_are_reused_safely() {
     passes("ids_are_reused_safely", 20_000);
+}
+#[test]
+fn new_pages_in_order_come_together() {
+    passes("new_pages_in_order_come_together", 50);
+}
+#[test]
+fn new_pages_here_and_there_come_alone() {
+    passes("new_pages_here_and_there_come_alone", 50);
+}
+#[test]
+fn new_pages_stay_in_their_place() {
+    passes("new_pages_stay_in_their_place", 200);
+}
+#[test]
+fn new_code_comes_page_by_page() {
+    passes("new_code_comes_page_by_page", 200);
+}
+#[test]
+fn a_block_goes_in_one() {
+    passes("a_block_goes_in_one", 20);
+}
+#[test]
+fn new_pages_go_back_one_by_one() {
+    passes("new_pages_go_back_one_by_one", 200);
+}
+#[test]
+fn a_child_has_new_pages_of_its_own() {
+    passes("a_child_has_new_pages_of_its_own", 500);
+}
+#[test]
+fn whoever_needs_memory_gets_what_came_along() {
+    passes("whoever_needs_memory_gets_what_came_along", 1);
+}
+#[test]
+fn somebody_writes_as_a_page_goes() {
+    passes("somebody_writes_as_a_page_goes", 20);
+}
+#[test]
+fn somebody_is_there_before_new_pages() {
+    passes("somebody_is_there_before_new_pages", 2000);
 }
 /// Nothing passes or fails here but by itself, so only a person runs it, with nothing else on the machine. The kernel's own
 /// checks would be measured too, so they are off:

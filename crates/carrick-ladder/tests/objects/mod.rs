@@ -12,11 +12,11 @@ use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
 mod pauses;
 mod random;
 
-/// The bytes of a file whose name is one letter. No two of its pages begin alike, and no two files.
+/// The bytes of a file whose name is one letter. No two files begin alike, and neither do two of its pages that are close together or a few
+/// times 2 MiB apart.
 fn text(name: char, len: usize) -> Vec<u8> {
-    let first = |page: usize| (page as u8).wrapping_mul(7) ^ name as u8;
     let byte = |n: usize| match n % PAGE {
-        0 => first(n / PAGE),
+        0 => text_at(name, n / PAGE),
         within => (n / PAGE + within % 251) as u8,
     };
     (0..len).map(byte).collect()
@@ -437,7 +437,7 @@ impl Is {
 }
 /// The first byte of that page.
 fn text_at(name: char, page: usize) -> u8 {
-    (page as u8).wrapping_mul(7) ^ name as u8
+    ((page + page / 256) as u8).wrapping_mul(7) ^ name as u8
 }
 
 /// Neighbours become one only if the second one goes on in the same file where the first one ends.

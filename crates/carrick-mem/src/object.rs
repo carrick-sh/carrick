@@ -1,11 +1,11 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
+    ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
     list::List,
     space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
+use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, MayWaitForever, PagesL};
 use carrick_wire::{check, image::FileBytes, must, wrong};
 use core::ptr;
 
@@ -44,7 +44,7 @@ impl<S: Sys> Pooled for MemObject<S> {
 }
 impl<S: Sys> MemObject<S> {
     /// A file of an image.
-    pub fn of_file<H: MaySleep>(
+    pub fn of_file<H: MayWaitForever>(
         at: &mut At<'_, H>,
         image: ImageBytes,
         file: FileBytes,
@@ -52,14 +52,17 @@ impl<S: Sys> MemObject<S> {
         MemObject::new(at, Back::Image { image, file })
     }
     /// Memory that begins as zeros, for all who will map it.
-    pub fn zeros<H: MaySleep>(
+    pub fn zeros<H: MayWaitForever>(
         at: &mut At<'_, H>,
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
         let touched = Locked::new(Touched(Map::new()));
         MemObject::new(at, Back::Zeros { len, touched })
     }
-    fn new<H: MaySleep>(at: &mut At<'_, H>, back: Back<S>) -> Result<Ref<MemObject<S>>, NoMemory> {
+    fn new<H: MayWaitForever>(
+        at: &mut At<'_, H>,
+        back: Back<S>,
+    ) -> Result<Ref<MemObject<S>>, NoMemory> {
         Ref::new(at, &S::memory().objects, MemObject { back })
     }
     fn has_the_pages_of(&self, other: &MemObject<S>) -> bool {
@@ -196,7 +199,7 @@ impl<S: Sys> NewBlock<S> {
 }
 /// Memory for one, taken while nothing is held.
 pub(crate) struct Brings<'a, S: Sys> {
-    pub page: &'a mut Option<Counted<S>>,
+    pub pages: &'a mut Singles<S>,
     pub block: &'a mut Option<NewBlock<S>>,
 }
 /// What has to be there first.
@@ -218,12 +221,12 @@ impl<S: Sys> Everybodys<'_, S> {
             let there = all.get(&block);
             let slot = there.and_then(|list| list.slots().get(place));
             let page = slot.and_then(|slot| slot.for_one_more());
-            let brings_another = wrong!(TheSecondBringsItsOwn) && brings.page.is_some();
+            let brings_another = wrong!(TheSecondBringsItsOwn) && brings.pages.left().0 > 0;
             if let Some(page) = page.filter(|_| !brings_another) {
                 return Ok(PageRef::Everybodys(page));
             }
             let lacks = Lacks {
-                page: brings.page.is_none(),
+                page: brings.pages.left().0 == 0,
                 block: there.is_none() && brings.block.is_none(),
             };
             if lacks.page || lacks.block {
@@ -234,7 +237,7 @@ impl<S: Sys> Everybodys<'_, S> {
                 let old = all.insert(room, block, list);
                 check(old.is_none(), "PAGE: a block takes the place of another")
             }
-            let page = must(brings.page.take(), "it's there");
+            let page = must(brings.pages.next(), "it's there");
             let slots = all.get_mut(&block).and_then(List::slots_mut);
             let slot = slots.and_then(|slots| slots.get_mut(place));
             Ok(must(slot, "a block has a place for it").begins_with(page))

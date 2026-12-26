@@ -1,11 +1,14 @@
 #![no_std]
 #![no_main]
 
-//! `times PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
+//! `times STARTS PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
 //! it has ended. It is the other side of `against-docker`, and runs inside the container: Docker takes its own time
 //! to start one and to carry its output out. It writes five numbers: the nanoseconds, how many of a CPU's time the
 //! program and its reader took meanwhile, the status as `wait` gives it, how many bytes the program wrote to its
 //! standard output, and how many huge pages Linux handed out meanwhile, to anybody.
+//!
+//! It starts the program as often as it's told, one after the other, and says what they took together. The first one that doesn't end
+//! with 0 is the last, and its status counts.
 //!
 //! The next line is Linux's setting for huge pages, as its file has it, and empty if there is none. After that comes what Linux has
 //! counted for each CPU, first before the program started and then after its end.
@@ -162,20 +165,20 @@ fn write_all(mut text: &[u8]) {
     }
 }
 
-extern "C" fn main(stack: *const u64) -> ! {
-    // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
-    let (count, program) = unsafe { (*stack, *stack.add(2)) };
-    if count < 2 {
-        exit(2)
-    }
+/// What a program took, or several one after the other.
+#[derive(Clone, Copy, Default)]
+struct Took {
+    nanos: u64,
+    /// Of a CPU's time, for it and for its reader.
+    cpu: u64,
+    status: u32,
+    bytes: u64,
+}
+/// Starts the program with these arguments, the first of which is its name, and reads all that it writes.
+fn run(program: u64, args: *const u64) -> Took {
     let mut ends = [0u32; 2];
     must(call(PIPE2, [ends.as_mut_ptr() as u64]));
     let [read, write] = ends.map(u64::from);
-
-    // SAFETY: nobody else has them, because this program has one thread.
-    let [before, after, other] = unsafe { &mut *(&raw mut COUNTED) };
-    let huge = huge_pages(other);
-    let before = counted(before);
 
     let (start, own) = (now(CLOCK_MONOTONIC), now(CLOCK_PROCESS_CPUTIME_ID));
     let child = must(call(CLONE, [SIGCHLD]));
@@ -183,11 +186,8 @@ extern "C" fn main(stack: *const u64) -> ! {
         must(call(DUP3, [write, 1]));
         must(call(CLOSE, [read]));
         must(call(CLOSE, [write]));
-        // Its name and its arguments are ours from the second on, with the zero that ends them.
-        // SAFETY: there are two of ours at least.
-        let args = unsafe { stack.add(2) } as u64;
         let env = [0u64];
-        call(EXECVE, [program, args, env.as_ptr() as u64]);
+        call(EXECVE, [program, args as u64, env.as_ptr() as u64]);
         exit(127)
     }
     must(call(CLOSE, [write]));
@@ -204,17 +204,58 @@ extern "C" fn main(stack: *const u64) -> ! {
     let mut usage = [0u64; 18];
     let into = usage.as_mut_ptr() as u64;
     must(call(WAIT4, [child, &raw mut status as u64, 0, into]));
-    let took = now(CLOCK_MONOTONIC) - start;
+    let nanos = now(CLOCK_MONOTONIC) - start;
     let own = now(CLOCK_PROCESS_CPUTIME_ID) - own;
-    let after = counted(after);
-    let huge = huge_pages(other) - huge;
+    must(call(CLOSE, [read]));
     let [user, more_user, system, more_system, ..] = usage;
     let childs = (user + system) * 1_000_000 + more_user + more_system;
+    Took {
+        nanos,
+        cpu: own + childs * 1000,
+        status,
+        bytes,
+    }
+}
 
-    say(took, b' ');
-    say(own + childs * 1000, b' ');
-    say(status.into(), b' ');
-    say(bytes, b' ');
+extern "C" fn main(stack: *const u64) -> ! {
+    // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
+    let count = unsafe { *stack };
+    if count < 3 {
+        exit(2)
+    }
+    // SAFETY: there are three at least. From the third on they are the program's, its name too, with the zero that ends them.
+    let (starts, args) = unsafe { (CStr::from_ptr(*stack.add(2) as *const _), stack.add(3)) };
+    // SAFETY: as above.
+    let program = unsafe { *args };
+    let digits = starts.to_bytes().iter();
+    let starts = digits.fold(0, |all, digit| {
+        10 * all + u64::from(digit.wrapping_sub(b'0'))
+    });
+
+    // SAFETY: nobody else has them, because this program has one thread.
+    let [before, after, other] = unsafe { &mut *(&raw mut COUNTED) };
+    let huge = huge_pages(other);
+    let before = counted(before);
+    let mut all = Took::default();
+    for _ in 0..starts {
+        let one = run(program, args);
+        all = Took {
+            nanos: all.nanos + one.nanos,
+            cpu: all.cpu + one.cpu,
+            status: one.status,
+            bytes: all.bytes + one.bytes,
+        };
+        if one.status != 0 {
+            break;
+        }
+    }
+    let after = counted(after);
+    let huge = huge_pages(other) - huge;
+
+    say(all.nanos, b' ');
+    say(all.cpu, b' ');
+    say(all.status.into(), b' ');
+    say(all.bytes, b' ');
     say(huge, b'\n');
     let setting = c"/sys/kernel/mm/transparent_hugepage/enabled";
     let setting = read_all(setting, other);
