@@ -1,4 +1,5 @@
-//! What mmap(2), munmap(2) and mprotect(2) take. `maps` and `mappings` ask Linux, and `carrick-ladder` compares.
+//! What mmap(2), munmap(2), mprotect(2), mremap(2) and madvise(2) take. `maps`, `mappings`, `moves`, `remaps` and `advice` ask
+//! Linux, and `carrick-ladder` compares.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_linux_abi::*;
 
@@ -89,6 +90,10 @@ fn a_length_in_large_pages() {
         let len = Length::from_any_arg(raw).in_large(its_pages);
         assert_eq!(len.pages(), want.map(Pages), "{raw:#x} bytes");
     }
+    // As mremap(2) has it, in pages of the usual size.
+    let len = |raw| Length::from_any_arg(raw).or_none();
+    assert!(len(u64::MAX).is_none() && !len(0_u64.wrapping_sub(PAGE as u64)).is_none());
+    assert_eq!(len(PAGE as u64 + 1).pages(), Some(Pages(2)));
 }
 /// A program may name an end that no address space has. How much of that is inside, and whether it has an end at all, are two
 /// questions.
@@ -202,6 +207,96 @@ fn only_arm64_has_marks() {
         let at = start(MarkedVa::<Aarch64>::from_any_arg(raw).stretch(page));
         assert_eq!(at, arm, "{raw:#x} on arm64");
     }
+}
+/// What mremap(2) refuses, and the records of `moves` and `remaps`.
+#[test]
+fn what_the_flags_of_mremap_say() {
+    for (raw, says) in [
+        (0, Some(MoveFlags::Stays)),
+        (1, Some(MoveFlags::May)),
+        (2, None),
+        (3, Some(MoveFlags::To)),
+        (4, None),
+        (5, Some(MoveFlags::LeavesZeros { is_fixed: false })),
+        (6, None),
+        (7, Some(MoveFlags::LeavesZeros { is_fixed: true })),
+        (8, None),
+        (9, None),
+        (1 << 32 | 1, None),
+    ] {
+        assert_eq!(MoveFlags::from_arg(raw), says, "{raw:#x}")
+    }
+}
+/// madvise(2) has the names, and the `libc` crate the numbers. They stand here by themselves, because that crate has them only on
+/// Linux, and `libc_has_the_same_advice` compares them there. The record of `advice` says which are EINVAL.
+const ADVICE: [(&str, u64, Advice); 23] = {
+    use Advice::{DoFork, DontFork, DontNeed, Free, Hint, Unwritten};
+    [
+        ("NORMAL", 0, Hint),
+        ("RANDOM", 1, Hint),
+        ("SEQUENTIAL", 2, Hint),
+        ("WILLNEED", 3, Hint),
+        ("DONTNEED", 4, DontNeed),
+        ("FREE", 8, Free),
+        ("REMOVE", 9, Unwritten),
+        ("DONTFORK", 10, DontFork),
+        ("DOFORK", 11, DoFork),
+        ("MERGEABLE", 12, Hint),
+        ("UNMERGEABLE", 13, Hint),
+        ("HUGEPAGE", 14, Hint),
+        ("NOHUGEPAGE", 15, Hint),
+        ("DONTDUMP", 16, Hint),
+        ("DODUMP", 17, Hint),
+        ("WIPEONFORK", 18, Unwritten),
+        ("KEEPONFORK", 19, Hint),
+        ("COLD", 20, Hint),
+        ("PAGEOUT", 21, Hint),
+        ("POPULATE_READ", 22, Unwritten),
+        ("POPULATE_WRITE", 23, Unwritten),
+        ("DONTNEED_LOCKED", 24, DontNeed),
+        ("COLLAPSE", 25, Unwritten),
+    ]
+};
+#[test]
+fn what_the_advice_of_madvise_says() {
+    for raw in 0..200 {
+        let known = ADVICE.iter().find(|(_, number, _)| *number == raw);
+        let says = known.map(|(_, _, says)| *says);
+        assert_eq!(Advice::from_arg(raw), says, "advice {raw:#x}");
+        let raw = raw | 1 << 32;
+        assert_eq!(Advice::from_arg(raw), says, "advice {raw:#x}")
+    }
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn libc_has_the_same_advice() {
+    let theirs = [
+        ("NORMAL", libc::MADV_NORMAL),
+        ("RANDOM", libc::MADV_RANDOM),
+        ("SEQUENTIAL", libc::MADV_SEQUENTIAL),
+        ("WILLNEED", libc::MADV_WILLNEED),
+        ("DONTNEED", libc::MADV_DONTNEED),
+        ("FREE", libc::MADV_FREE),
+        ("REMOVE", libc::MADV_REMOVE),
+        ("DONTFORK", libc::MADV_DONTFORK),
+        ("DOFORK", libc::MADV_DOFORK),
+        ("MERGEABLE", libc::MADV_MERGEABLE),
+        ("UNMERGEABLE", libc::MADV_UNMERGEABLE),
+        ("HUGEPAGE", libc::MADV_HUGEPAGE),
+        ("NOHUGEPAGE", libc::MADV_NOHUGEPAGE),
+        ("DONTDUMP", libc::MADV_DONTDUMP),
+        ("DODUMP", libc::MADV_DODUMP),
+        ("WIPEONFORK", libc::MADV_WIPEONFORK),
+        ("KEEPONFORK", libc::MADV_KEEPONFORK),
+        ("COLD", libc::MADV_COLD),
+        ("PAGEOUT", libc::MADV_PAGEOUT),
+        ("POPULATE_READ", libc::MADV_POPULATE_READ),
+        ("POPULATE_WRITE", libc::MADV_POPULATE_WRITE),
+        ("DONTNEED_LOCKED", libc::MADV_DONTNEED_LOCKED),
+        ("COLLAPSE", libc::MADV_COLLAPSE),
+    ];
+    let theirs = theirs.map(|(name, raw)| (name, u64::try_from(raw).expect("a small number")));
+    assert_eq!(ADVICE.map(|(name, number, _)| (name, number)), theirs)
 }
 #[test]
 fn what_the_flags_of_mmap_say() {

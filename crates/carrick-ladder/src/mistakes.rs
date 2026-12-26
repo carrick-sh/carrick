@@ -237,6 +237,8 @@ carrick_wire::mistakes! {
     ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
+    /// It loses the last row of each table of `docs/linux.md`.
+    ARowGetsLost => ["carrick-ladder every_row_becomes_an_entry" says "not as in entries.txt"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.

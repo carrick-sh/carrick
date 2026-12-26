@@ -96,6 +96,7 @@ pub const RUN: [Part; 7] = [
             ladder("kernel_threads"),
             ladder("linux"),
             ladder("memory"),
+            ladder("moves"),
             ladder("stumble"),
         ],
         long: &[(

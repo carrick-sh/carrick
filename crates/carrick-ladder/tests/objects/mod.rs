@@ -3,9 +3,10 @@ use super::*;
 use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_mem::{Leaves, Part, Shows};
 use carrick_sync::Until;
 use shared_tests::{dares, fork, glances, read, write};
-use space_tests::{ALL, from_the_first, get, put};
+use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
 use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
 
 mod pauses;
@@ -327,8 +328,9 @@ enum Is {
     /// Page number `.1` of the file with that name.
     Of(char, usize),
 }
-/// Mappings of two files and of none are cut anywhere, some get other rights, and others take their place. Each page goes on
-/// showing the same. There are more pages than a change does at once.
+/// Mappings of two files and of none are cut anywhere, some get other rights, and others take their place. Parts of them move or get
+/// longer. Each page goes on showing the same, and a new one what comes next in its file. There are more pages than a change does at
+/// once.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_cut_shows_the_same_bytes() {
@@ -336,6 +338,7 @@ fn a_cut_shows_the_same_bytes() {
     const OF: usize = 230;
     alone_with_files("objects::a_cut_shows_the_same_bytes", |cx| {
         let files = Files::new(&['a', 'b'].map(|name| (name, text(name, OF * PAGE))));
+        let (mut moved, mut grown) = (0, 0);
         for round in 0..6 {
             // The same in every run, so that a planted mistake is always noticed at the same place.
             cx.always_as(round as u32);
@@ -343,11 +346,11 @@ fn a_cut_shows_the_same_bytes() {
             Fake::brings(Pages([1, 16][round % 2]));
             let space = Active::own(cx);
             let mut is = [Is::Nothing; PAGES];
-            for _ in 0..30 {
+            for _ in 0..60 {
                 let first = cx.below(PAGES);
                 let many = [1, 3, PAGES][cx.below(3)].min(PAGES - first);
                 let to = pages(first as u64, many);
-                match cx.below(5) {
+                match cx.below(7) {
                     0 | 1 => {
                         let (name, from) = (['a', 'b'][cx.below(2)], cx.below(OF - many + 1));
                         // Where it was, so that it may become one with what is beside it.
@@ -364,6 +367,34 @@ fn a_cut_shows_the_same_bytes() {
                     3 => {
                         unmap(cx, &space, to).expect("whole pages");
                         is[first..][..many].fill(Is::Nothing)
+                    }
+                    // What isn't all one mapping stays where it is, and what is longer goes on in its file.
+                    4 => {
+                        let old = cx.below(PAGES);
+                        let its = 1 + cx.below(many).min(PAGES - 1 - old);
+                        let from = pages(old as u64, its);
+                        if relocate(cx, &space, from, to, Leaves::Nothing).is_ok() {
+                            let goes: Vec<_> = (0..many).map(|n| is[old].behind(n)).collect();
+                            is[old..][..its].fill(Is::Nothing);
+                            is[first..][..many].copy_from_slice(&goes);
+                            moved += 1
+                        }
+                    }
+                    // Behind the next mapping that has room there.
+                    5 => {
+                        let is_free = |n: usize| is[n] == Is::Nothing;
+                        let ends = (1..PAGES).cycle().skip(first).take(PAGES);
+                        let Some(first) = { ends }.find(|n| !is_free(n - 1) && is_free(*n)) else {
+                            continue;
+                        };
+                        let room = (first..PAGES).take_while(|n| is_free(*n)).count();
+                        let more = 1 + cx.below(room);
+                        let last = is[first - 1];
+                        extend(cx, &space, pages(first as u64, more)).expect("there is room");
+                        for (n, page) in is[first..][..more].iter_mut().enumerate() {
+                            *page = last.behind(1 + n)
+                        }
+                        grown += 1
                     }
                     _ => {
                         let rights = [READ, WRITE][cx.below(2)];
@@ -382,14 +413,27 @@ fn a_cut_shows_the_same_bytes() {
                     let wants = match is[n] {
                         Is::Nothing => None,
                         Is::Zeros => Some(0),
-                        Is::Of(name, page) => Some(text_at(name, page)),
+                        Is::Of(name, page) => (page < OF).then(|| text_at(name, page)),
                     };
                     assert_eq!(was, wants, "page {n}, which is {:?}", is[n])
                 }
             }
         }
+        assert!(
+            moved > 10 && grown > 10,
+            "{moved} moved, {grown} got longer"
+        );
         cx.drain();
     })
+}
+impl Is {
+    /// What the page has that is so many behind it in the same mapping.
+    fn behind(self, pages: usize) -> Is {
+        match self {
+            Is::Nothing | Is::Zeros => self,
+            Is::Of(name, page) => Is::Of(name, page + pages),
+        }
+    }
 }
 /// The first byte of that page.
 fn text_at(name: char, page: usize) -> u8 {
