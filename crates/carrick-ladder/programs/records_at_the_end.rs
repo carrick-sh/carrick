@@ -1,11 +1,12 @@
 #![no_std]
 #![no_main]
 
-//! `gettimeofday` and `waitid` with a record that begins in the last page a program may have and ends behind the user half (#5040).
+//! `gettimeofday`, `waitid`, `statfs`, `getgroups` and `mincore` with a record that begins in the last page a program may have and ends
+//! behind the user half (#5040).
 //!
 //! Where that half ends depends on the CPU and its page tables: 2^47 less a guard page on x86-64 with four levels (and on carrick
 //! for both CPUs), 2^56 less a guard page on x86-64 with five levels (#5056), and 2^48 (or 2^52) on arm64. This program finds the
-//! last mappable page on its machine, checks that the page right behind it is refused with ENOMEM, and asks both calls for every
+//! last mappable page on its machine, checks that the page right behind it is refused with ENOMEM, and asks each call for every
 //! length that crosses that boundary.
 //!
 //! All work runs in a child with its own `mmap`ped stack, because on carrick (and on Linux without ASLR) the first stack sits in
@@ -17,6 +18,9 @@ use shared::*;
 use shared_signals::clone_does;
 
 const GETTIMEOFDAY: u64 = number(96, 169);
+const STATFS: u64 = number(137, 43);
+const GETGROUPS: u64 = number(115, 158);
+const MINCORE: u64 = number(27, 232);
 
 const P: u64 = PAGE as u64;
 const NONE: u64 = 0;
@@ -338,11 +342,67 @@ fn ask_waitid_long(last: &Last) {
     say(b"  written behind byte 28 ", behind_28_written);
 }
 
+/// Asks for a record of `size` bytes at each place where not all of it is in front of the end, and then where it just fits. The sum of
+/// `written` is over all places in front of that.
+fn ask(size: usize, last: &Last, asks: impl Fn(u64) -> i64) {
+    let (mut answer, mut written) = (None, 0);
+    let mut changed_with = |there: usize| {
+        let mut changed = [false; LONGEST];
+        let mut answer = None;
+        for before in [OLD, !OLD] {
+            last.fill(before);
+            answer = merge(answer, asks(last.with(there)));
+            last.changed(there, before, &mut changed);
+        }
+        let changed = changed.iter().filter(|one| **one).count() as i64;
+        (answer.unwrap_or(MIXED), changed)
+    };
+    for there in 0..size {
+        let (got, changed) = changed_with(there);
+        answer = merge(answer, got);
+        written += changed
+    }
+    say(b"  one byte too few, or more ", answer.unwrap_or(MIXED));
+    say(b"    so many bytes are written ", written);
+    let (got, changed) = changed_with(size);
+    say(b"  exactly enough ", got);
+    say(b"    so many bytes are written ", changed);
+}
+
+fn ask_statfs(last: &Last) {
+    title(b"statfs");
+    ask(120, last, |at| call(STATFS, [c"/".as_ptr() as u64, at]));
+}
+
+/// How much room there is, the program says too. So Linux could ask for all that before it writes the only group.
+fn ask_getgroups(last: &Last) {
+    title(b"getgroups, one group, and room for one");
+    ask(4, last, |at| call(GETGROUPS, [1, at]));
+    title(b"getgroups, one group, and room for eight");
+    ask(4, last, |at| call(GETGROUPS, [8, at]));
+}
+
+/// A byte for each page. Behind the first four is a hole.
+fn ask_mincore(last: &Last) {
+    const PAGES: usize = 8;
+    let flags = PRIVATE | ANONYMOUS;
+    let len = PAGES as u64 * P;
+    let new = must(call(MMAP, [0, len, READ_WRITE, flags, u64::MAX, 0]));
+    title(b"mincore, eight pages");
+    ask(PAGES, last, |at| call(MINCORE, [new, len, at]));
+    must(call(MUNMAP, [new + 4 * P, P]));
+    title(b"mincore, and a hole behind four pages");
+    ask(PAGES, last, |at| call(MINCORE, [new, len, at]));
+}
+
 extern "C" fn ask_all(_: u64) {
     let last = Last::at_the_end();
     ask_gettimeofday(&last);
     ask_waitid_short(&last);
     ask_waitid_long(&last);
+    ask_statfs(&last);
+    ask_getgroups(&last);
+    ask_mincore(&last);
     exit(0)
 }
 

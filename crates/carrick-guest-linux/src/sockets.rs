@@ -7,18 +7,23 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, Fd, NoFamily, SocketKind};
+use carrick_linux_abi::{Errno, Fd, SocketFamily, SocketKind};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 
 arguments! {
-    pub(crate) struct SocketArgs { family: NoFamily | EAFNOSUPPORT, kind: SocketKind | EINVAL }
+    pub(crate) struct SocketArgs { family: SocketFamily | EAFNOSUPPORT, kind: SocketKind | EINVAL }
     pub(crate) struct GetpeernameArgs { fd: Fd | EBADF }
 }
-/// socket(2). An unknown flag comes before the family, and the protocol after it. So nobody asks for that.
+/// socket(2). Linux's order *(record of `no_sockets`)*: an unknown flag, a number that no family can have, a type that there isn't, and only
+/// then whether there is this family. The protocol comes last, so nobody asks for that.
 pub(crate) fn socket(args: SocketArgs) -> Result<(), Early> {
-    let _: SocketKind = args.kind.read()?;
-    match args.family.read()? {}
+    let kind: SocketKind = args.kind.read()?;
+    let _: SocketFamily = args.family.read()?;
+    if !kind.is_one() && !wrong!(AnyTypeIsOne) {
+        return Err(Errno::EINVAL.into());
+    }
+    Err(Errno::EAFNOSUPPORT.into())
 }
 /// getpeername(2). No descriptor is a socket, and nobody looks at the places for the name.
 pub(crate) fn getpeername<S: Sys>(

@@ -159,7 +159,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ppoll`:** The same. The signal mask changes nothing yet.
 
-- **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL.
+- **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
 - **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
 
@@ -175,7 +175,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
 
-- **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it.
+- **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it. The same goes for a page behind the end of an image's file: here it's there, and on Linux 6.12 whoever could write the file hears that it isn't.
 
 - **`getrandom`:** All of it. All the bytes always come at once. Linux may stop in the middle of a long one when a signal comes, and answers how many there are *(asked by hand, Linux 7.0 on x86-64: some 7.6 MB of 512 MiB after 20 ms, with `SA_RESTART` and without)*. Here the handler runs behind the whole call.
 
