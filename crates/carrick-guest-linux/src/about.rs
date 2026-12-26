@@ -230,7 +230,7 @@ impl<S: Sys> About<S> {
         self.all.with(at, |all, _| says(&mut all.itself))
     }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
-    pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
+    pub(crate) fn may_leave_a_core<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.all.with(at, |all, at| {
             let wants =
                 all.memory.now(at).dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);

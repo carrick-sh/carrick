@@ -9,15 +9,15 @@ use crate::{
     attributes::kind_of,
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
-    paths::early,
-    signal::{self, until_a_signal},
+    node::{Node, NodeEnd},
+    signal::{self, AtWait},
 };
-use carrick_files::{FileEnd, Listed, Mark, Node};
-use carrick_kernel::Cx;
+use carrick_files::{FileEnd, Listed, Mark};
+use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{ByteCount, EntryHead, Errno, Fd, FileKind, Inode, Position};
 use carrick_mem::{AccessError, Space, Sys, Transfer};
 use carrick_sync::{At, Current, MayWaitForever, Mutex, PositionL, Until};
-use carrick_wire::{sent, wrong};
+use carrick_wire::{must, sent, wrong};
 use core::ops::ControlFlow::{self, Break, Continue};
 
 /// So many names go to the program before others get a turn, and a kill or another signal that ends the process is heard.
@@ -80,7 +80,7 @@ pub(crate) fn getdents64<S: Sys>(
             End::NoMore => return Ok(ByteCount::capped(done)),
             End::NoRoom => Errno::EINVAL.into(),
             End::NoPlace(why) => not_copied(cx, why).into(),
-            End::File(why) => early(cx, me, why, Errno::ENOTDIR),
+            End::File(why) => why.into_early(Errno::ENOTDIR),
         };
         return match why {
             Early::Refused(_) if done > 0 => Ok(ByteCount::capped(done)),
@@ -104,7 +104,7 @@ enum End {
     NoMore,
     NoRoom,
     NoPlace(AccessError),
-    File(FileEnd),
+    File(NodeEnd),
 }
 /// Has the folder's place to itself meanwhile. Others wait, and hear a signal that ends their process.
 ///
@@ -116,22 +116,58 @@ pub(crate) fn in_turn<S: Sys, R>(
     next: &Mutex<Next, PositionL, S>,
     does: impl FnOnce(&mut Next, Turn<'_, '_, S>) -> R,
 ) -> Result<R, Early> {
-    let until = if wrong!(AFolderIsWaitedForDeafly) {
-        Until::default()
-    } else {
-        until_a_signal()
-    };
-    let done = next.with(&mut cx.at, &cx.me, until, |next, at| {
-        let (me, space) = (&cx.me, &*cx.space);
-        does(next, Turn { at, me, space })
-    });
-    done.map_err(|why| signal::ended(cx, me, why))
+    if wrong!(AFolderIsWaitedForDeafly) {
+        let (process, thread) = (cx.process(), cx.thread());
+        let done = next.with(&mut cx.at, &cx.me, Until::default(), |next, at| {
+            let (current, space) = (&cx.me, &*cx.space);
+            does(
+                next,
+                Turn {
+                    at,
+                    me: current,
+                    space,
+                    process,
+                    thread,
+                },
+            )
+        });
+        return done.map_err(|why| signal::ended(cx, me, why));
+    }
+    let mut does = Some(does);
+    signal::wait_until_fatal(cx, me, |cx, fatal| {
+        let (process, thread) = (cx.process(), cx.thread());
+        next.with(&mut cx.at, &cx.me, fatal.until(), |next, at| {
+            let (current, space) = (&cx.me, &*cx.space);
+            let run = must(does.take(), "turn closure runs once");
+            run(
+                next,
+                Turn {
+                    at,
+                    me: current,
+                    space,
+                    process,
+                    thread,
+                },
+            )
+        })
+    })
 }
 /// What somebody has in his turn.
 pub(crate) struct Turn<'a, 'c, S: Sys> {
     at: &'a mut At<'c, PositionL>,
     me: &'a Current<'a, S>,
     space: &'a Space<S>,
+    process: &'a Process<S>,
+    thread: &'a Thread<S>,
+}
+impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {
+    type Level = PositionL;
+    fn with_wait<R>(
+        &mut self,
+        f: impl FnOnce(&mut At<'_, PositionL>, &Current<'_, S>, &Process<S>, &Thread<S>) -> R,
+    ) -> R {
+        f(self.at, self.me, self.process, self.thread)
+    }
 }
 /// The next names, behind the first `done` bytes of `to`.
 ///
@@ -154,17 +190,21 @@ fn stretch<S: Sys>(
 ) -> Result<Stretch, Early> {
     if wrong!(TwoGetTheSameNames) {
         let from = in_turn(cx, me, next, |next, _| next.0)?;
-        let some = copied(&mut cx.at, &cx.me, &cx.space, folder, from, to, done);
+        let (process, thread) = (cx.process(), cx.thread());
+        let space = &*cx.space;
+        let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
+        let some = copied(&mut at, me, space, folder, from, to, done);
         in_turn(cx, me, next, |next, _| next.0 = some.behind)?;
         return Ok(some);
     }
-    in_turn(cx, me, next, |next, Turn { at, me, space }| {
+    in_turn(cx, me, next, |next, mut turn| {
         let from = next.0;
         if last.is_some_and(|last| last != from) && !wrong!(AListGoesOnElsewhere) {
             let (bytes, end, behind) = (0, End::NoMore, from);
             return Stretch { bytes, end, behind };
         }
-        let some = copied(at, me, space, folder, from, to, done);
+        let space = turn.space;
+        let some = copied(&mut turn, me, space, folder, from, to, done);
         if !wrong!(AListForgetsWhereItWas) {
             next.0 = some.behind
         }
@@ -174,9 +214,9 @@ fn stretch<S: Sys>(
 /// The names from there on, and where the next ones begin.
 ///
 /// Bare: a count of bytes.
-fn copied<S: Sys, H: MayWaitForever>(
-    at: &mut At<'_, H>,
-    me: &Current<'_, S>,
+fn copied<S: Sys, W: AtWait<S>>(
+    at: &mut W,
+    me: &LinuxThread<S>,
     space: &Space<S>,
     folder: &Node<S>,
     from: Position,
@@ -190,7 +230,9 @@ fn copied<S: Sys, H: MayWaitForever>(
         names: 0,
         behind: from,
     };
-    let end = entries(at, me, folder, from, |at, me, one| copy.one(at, me, one));
+    let end = entries(at, me, folder, from, |tok, current, one| {
+        copy.one(tok, current, one)
+    });
     let end = match end {
         Ok(Continue(())) => End::NoMore,
         Ok(Break(end)) => end,
@@ -270,29 +312,31 @@ impl<'a> Entry<'a> {
 /// The names from there on, until `each` breaks off.
 ///
 /// Place 0 is in front of `.`, 1 is in front of `..`, and from 2 on it's a [`Mark`] of `carrick-files` and 2 more.
-fn entries<S: Sys, H: MayWaitForever>(
-    at: &mut At<'_, H>,
-    me: &Current<'_, S>,
+fn entries<S: Sys, W: AtWait<S>>(
+    at: &mut W,
+    me: &LinuxThread<S>,
     folder: &Node<S>,
     from: Position,
-    mut each: impl FnMut(&mut At<'_, H>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
-) -> Result<ControlFlow<End>, FileEnd> {
+    mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
+) -> Result<ControlFlow<End>, NodeEnd> {
     const OWN: u64 = 2;
     if from == Position::START {
         let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
-        if let Break(end) = each(at, me, own.ok_or(FileEnd::Damaged)?) {
+        let own = own.ok_or(NodeEnd::File(FileEnd::Damaged))?;
+        if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, own)) {
             return Ok(Break(end));
         }
     }
     if from.get() < OWN {
-        let above = folder.parent(at, me, Until::default())?;
+        let above = folder.parent(at, me)?;
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
-        if let Break(end) = each(at, me, above.ok_or(FileEnd::Damaged)?) {
+        let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
+        if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, above)) {
             return Ok(Break(end));
         }
     }
     let after = Mark(from.get().saturating_sub(OWN));
-    let end = folder.list(at, me, after, Until::default(), |at, one| {
+    let end = folder.list(at, me, after, |tok, current, one| {
         let Listed {
             name,
             nr,
@@ -304,8 +348,8 @@ fn entries<S: Sys, H: MayWaitForever>(
         let entry =
             kind_of(kind, &owner).and_then(|kind| Entry::new(nr, kind, name.bytes(), behind));
         match entry {
-            Some(entry) => each(at, me, entry),
-            None => Break(End::File(FileEnd::Damaged)),
+            Some(entry) => each(tok, current, entry),
+            None => Break(End::File(NodeEnd::File(FileEnd::Damaged))),
         }
     })?;
     Ok(end)

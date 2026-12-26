@@ -89,6 +89,7 @@ mod memory;
 )]
 mod platform;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
+#[expect(dead_code, reason = "no scenario uses wait_until_fatal yet")]
 mod signal;
 use linux_family::Remains;
 /// How long a program's first stack is. No order depends on it.

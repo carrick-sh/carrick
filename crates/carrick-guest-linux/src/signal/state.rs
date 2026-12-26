@@ -281,9 +281,35 @@ impl<S: Sys> Signals<S> {
             }
         }
     }
-    fn has_handler(&mut self, signal: Signal) -> bool {
+    fn is_caught(&mut self, signal: Signal) -> bool {
         let handler = self.actions.of(signal).handler;
-        !self.held_back.has(signal) && ![SigAction::DEFAULT, SigAction::IGNORE].contains(&handler)
+        ![SigAction::DEFAULT, SigAction::IGNORE].contains(&handler)
+    }
+    /// Takes only a pending unblocked signal that ends the process, leaving caught signals pending.
+    fn takes_fatal(&mut self) -> Option<Signal> {
+        let held = self.held_back;
+        for is_thread in [Queue::Thread, Queue::Process] {
+            let mut candidates = match is_thread {
+                Queue::Thread => self.for_thread.without(held),
+                Queue::Process => self.for_process.without(held),
+            };
+            while let Some(sig) = candidates.lowest() {
+                candidates = candidates.without(sig.into());
+                if !self.is_caught(sig)
+                    && matches!(self.does(sig), Does::Ends | Does::EndsWithACore)
+                {
+                    match is_thread {
+                        Queue::Thread => self.for_thread = self.for_thread.without(sig.into()),
+                        Queue::Process => self.for_process = self.for_process.without(sig.into()),
+                    }
+                    return Some(sig);
+                }
+            }
+        }
+        None
+    }
+    fn has_handler(&mut self, signal: Signal) -> bool {
+        !self.held_back.has(signal) && self.is_caught(signal)
     }
     /// Whether the thread has any to take.
     fn has_any(&self) -> bool {
@@ -483,6 +509,26 @@ impl<S: Sys> OfProcess<S> {
             Some(signal)
         })
     }
+    /// Takes only a pending unblocked signal that ends the process, leaving caught signals pending.
+    pub(crate) fn takes_fatal<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        process: &Process<S>,
+    ) -> Option<Signal> {
+        self.all.with(at, |all, at| {
+            let signal = all.takes_fatal()?;
+            process.end_as(at, Status::Signalled(signal).into());
+            Some(signal)
+        })
+    }
+    /// Re-posts `SIGNAL` if a caught or deliverable signal still waits.
+    pub(crate) fn repost_if_any<H: Level>(&self, at: &mut At<'_, H>, thread: &Thread<S>) {
+        self.all.with(at, |all, at| {
+            if all.has_any() {
+                thread.post(at, SIGNAL);
+            }
+        })
+    }
     /// Gives back what the thread has held back until now. If one waits that it no longer does, it takes that before it goes on.
     pub(crate) fn changes_mask(
         &self,
@@ -511,6 +557,12 @@ impl<S: Sys> OfProcess<S> {
         self.all
             .with(at, |all, at| all.gets(signal, to).happens_to(at, its))
     }
+}
+/// Which pending signal queue to inspect.
+#[derive(Clone, Copy)]
+enum Queue {
+    Thread,
+    Process,
 }
 /// The signal would stop the process.
 pub(crate) struct Unwritten;

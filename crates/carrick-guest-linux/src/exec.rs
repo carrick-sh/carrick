@@ -42,10 +42,10 @@ use crate::{
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack},
     memory::{self, Most},
+    node::Node,
     paths::{Path, Place, path_of, walk_end},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
-use carrick_files::Node;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Told,
@@ -132,7 +132,7 @@ where
     };
     let stack = me.about().limit(&mut cx.at, Resource::Stack).soft;
     // There may be 6 MiB of strings, and they take three walks.
-    let mut by = Steps::new(cx);
+    let mut by = Steps::new(cx, me);
     if wrong!(ListsBeforeTheFile) {
         lists.measure(&mut by, path.text(), stack).map(drop)?
     }

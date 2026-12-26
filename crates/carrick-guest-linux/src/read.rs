@@ -10,14 +10,15 @@ use crate::{
     descriptors::{Next, What},
     folders::in_turn,
     linux::{Early, LinuxThread},
-    paths, signal,
+    node::{Node, NodeReadEnd},
+    signal,
     write::{behind, split},
 };
-use carrick_files::{Attr, Node, ReadEnd};
+use carrick_files::Attr;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, Fd, Offset, Position, Whence};
 use carrick_mem::{Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex, ObjectL, PositionL, Until};
+use carrick_sync::{Locked, Mutex, ObjectL, PositionL};
 use carrick_wire::wrong;
 use core::iter;
 
@@ -51,8 +52,8 @@ impl Stretch {
     }
 }
 fn attr<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<Attr, Early> {
-    let attr = file.attr(&mut cx.at, &cx.me, Until::default());
-    attr.map_err(|why| paths::early(cx, me, why, Errno::EINVAL))
+    let attr = file.attr(cx, me);
+    attr.map_err(|why| why.into_early(Errno::EINVAL))
 }
 
 /// Goes on where the last read has ended.
@@ -147,7 +148,9 @@ fn copy<S: Sys>(
         let some = stretch.len.saturating_sub(done).min(IN_ONE_STRETCH);
         let from = stretch.after(done).get();
         let mut to = Transfer::of_pieces(&cx.space, behind(buffers.clone(), done), some);
-        let end = file.read(&mut cx.at, &cx.me, from, &mut to, Until::default());
+        let (process, thread) = (cx.process(), cx.thread());
+        let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
+        let end = file.read(&mut at, me, from, &mut to);
         let copied = some.saturating_sub(to.left());
         if done == 0 || copied == some || !wrong!(ALaterHoleTakesItsStretch) {
             done = done.saturating_add(copied)
@@ -156,9 +159,9 @@ fn copy<S: Sys>(
             Ok(all) if all == some => {}
             // The file has become shorter. An image doesn't.
             Ok(_) => break,
-            Err(ReadEnd::Memory(why)) => return (done, Err(not_copied(cx, why).into())),
-            Err(ReadEnd::File(why)) => {
-                return (done, Err(paths::early(cx, me, why, Errno::EISDIR)));
+            Err(NodeReadEnd::Memory(why)) => return (done, Err(not_copied(cx, why).into())),
+            Err(NodeReadEnd::Node(why)) => {
+                return (done, Err(why.into_early(Errno::EISDIR)));
             }
         }
     }

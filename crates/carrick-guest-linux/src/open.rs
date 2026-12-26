@@ -9,20 +9,20 @@ use crate::{
     files,
     linux::{Early, LinuxThread},
     load::Steps,
+    node::Node,
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, early, find, may, path_of, walk_end, way_to,
-        what_is,
+        Found, Last, Path, There, Wanted, Wants, Who, find, may, path_of, walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{Kind, Node};
+use carrick_files::Kind;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
     OpenFlags, Owner, Position, RelativeTo,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex, Until};
+use carrick_sync::{Locked, Mutex};
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -278,7 +278,7 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let place = me.process.paths.now(&mut cx.at);
-    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, me, why))?;
+    let way = way_to(&mut Steps::new(cx, me), place).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }
@@ -322,8 +322,8 @@ fn way_of<S: Sys>(
         Some(path) => link_at(cx, me, folder, path)?,
         None => itself(cx, me, folder)?,
     };
-    let way = link.target(&mut cx.at, &cx.me, Until::default());
-    let way = way.map_err(|why| early(cx, me, why, Errno::ENOENT))?;
+    let way = link.target(cx, me);
+    let way = way.map_err(|why| why.into_early(Errno::ENOENT))?;
     put(cx, to.first(way.len())?, &way)
 }
 fn link_at<S: Sys>(

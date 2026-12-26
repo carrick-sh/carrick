@@ -3,10 +3,10 @@
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
 use crate::{
+    node::Node,
     pipe::{PipeId, Reading, Writing},
     signal,
 };
-use carrick_files::Node;
 use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,

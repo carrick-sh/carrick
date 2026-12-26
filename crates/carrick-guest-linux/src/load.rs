@@ -1,18 +1,21 @@
 //! How a program gets into its space.
 use crate::{
     LinuxRegs,
+    linux::LinuxThread,
     memory::{Counted, Kept, Promise, begin_heap},
+    node::Node,
+    signal,
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{FileOffset, FileRange};
-use carrick_files::{FileEnd, Node};
+use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{BadProgram, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word};
 use carrick_mem::{
     AccessError, Allowed, Array, MapError, Mapped, MemObject, NewMapping, PageNr, Ref, Source,
     Space, Sys, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, Killed, Top, Until};
+use carrick_sync::{At, Current, Ended, Killed, Top, Until};
 use carrick_wire::{Racy, StartError, index, must, stop, wrong};
 use core::{ffi::CStr, iter::once};
 
@@ -41,6 +44,13 @@ const IN_A_STEP: usize = 512;
 /// Whoever loads a program: a thread, and its token.
 pub trait Loader<S: Sys> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R;
+    /// Runs a file operation under the loader's wait policy. In Linux ([`Steps`]), this waits
+    /// through [`signal::wait_until_fatal`] so fatal signals end the wait while caught signals
+    /// stay pending for the way out.
+    fn file_wait<T>(
+        &mut self,
+        once: impl FnMut(&mut At<'_, Top>, &Current<'_, S>, Until) -> Result<T, FileEnd>,
+    ) -> Result<T, FileEnd>;
     /// One more piece has been copied, and there may be hundreds of thousands of them. So this is where a kill is heard.
     fn step(&mut self) -> Result<(), Killed>;
 }
@@ -50,6 +60,7 @@ pub trait Loader<S: Sys> {
 /// may keep that for a while. So an ordinary `execve` doesn't do it more than a few times.
 pub(crate) struct Steps<'a, 'b, S: Sys> {
     pub(crate) cx: &'a mut Cx<'b, S>,
+    me: &'a LinuxThread<S>,
     /// Since it last breathed.
     ///
     /// Bare: a count of steps.
@@ -59,13 +70,39 @@ impl<'a, 'b, S: Sys> Steps<'a, 'b, S> {
     /// At most 64 KiB of strings. One takes a step however short it is, and to copy an empty one takes about 0.35 µs. So a stretch
     /// is less than 50 µs (`core.md`, 4).
     pub(crate) const IN_ONE_STRETCH: usize = 128;
-    pub(crate) fn new(cx: &'a mut Cx<'b, S>) -> Self {
-        Steps { cx, done: 0 }
+    pub(crate) fn new(cx: &'a mut Cx<'b, S>, me: &'a LinuxThread<S>) -> Self {
+        Steps { cx, me, done: 0 }
     }
 }
 impl<S: Sys> Loader<S> for Steps<'_, '_, S> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R {
         what(&mut self.cx.at, &self.cx.me)
+    }
+    fn file_wait<T>(
+        &mut self,
+        mut once: impl FnMut(&mut At<'_, Top>, &Current<'_, S>, Until) -> Result<T, FileEnd>,
+    ) -> Result<T, FileEnd> {
+        let mut non_wait = None;
+        let got = signal::wait_until_fatal(self.cx, self.me, |cx, fatal| {
+            match once(&mut cx.at, &cx.me, fatal.until()) {
+                Ok(val) => Ok(Some(val)),
+                Err(FileEnd::Ended(why)) => Err(why),
+                Err(other) => {
+                    non_wait = Some(other);
+                    Ok(None)
+                }
+            }
+        });
+        match got {
+            Ok(Some(val)) => Ok(val),
+            Ok(None) => Err(must(non_wait, "non-wait file error recorded")),
+            Err(_) => {
+                let Err(killed) = self.cx.me.word().alive() else {
+                    stop("wait_until_fatal ends only a dying thread")
+                };
+                Err(FileEnd::Ended(Ended::Killed(killed)))
+            }
+        }
     }
     fn step(&mut self) -> Result<(), Killed> {
         self.done = self.done.saturating_add(1);
@@ -250,9 +287,15 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     /// Whether it's a program, [`program`](Opened::program) says. [`FileEnd::OtherKind`] if it's no file at all.
-    pub fn read(by: &mut impl Loader<S>, file: &Node<S>) -> Result<Opened<S>, FileEnd> {
+    pub fn read(
+        by: &mut impl Loader<S>,
+        file: &carrick_files::Node<S>,
+    ) -> Result<Opened<S>, FileEnd> {
+        Opened::read_node(by, &Node::from_raw(file.clone()))
+    }
+    pub(crate) fn read_node(by: &mut impl Loader<S>, file: &Node<S>) -> Result<Opened<S>, FileEnd> {
         let object = by.with(|at, _| file.object(at))?;
-        let size = by.with(|at, me| file.attr(at, me, Until::default()))?.size;
+        let size = file.attr_by(by)?.size;
         let head = size.min(HEAD as u64);
         let first = FileRange::new(FileOffset(0), head, size);
         let mut read = Array::new();
@@ -299,7 +342,7 @@ pub(crate) fn piece<S: Sys>(
     }
     let into = must(all.get_mut(before..), "it has just grown");
     let from = which.from().0;
-    let done = by.with(|at, me| file.look_at(at, me, from, into, Until::default()))?;
+    let done = file.look_at_by(by, from, into)?;
     if done != len {
         return Err(FileEnd::Damaged);
     }

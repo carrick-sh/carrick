@@ -77,6 +77,16 @@ impl Loader<OneEach> for Cx {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, OneEach>) -> R) -> R {
         what(&mut self.at, &self.me)
     }
+    fn file_wait<T>(
+        &mut self,
+        mut once: impl FnMut(
+            &mut At<'_, Top>,
+            &Current<'_, OneEach>,
+            carrick_sync::Until,
+        ) -> Result<T, carrick_files::FileEnd>,
+    ) -> Result<T, carrick_files::FileEnd> {
+        once(&mut self.at, &self.me, carrick_sync::Until::default())
+    }
     fn step(&mut self) -> Result<(), Killed> {
         Ok(())
     }
