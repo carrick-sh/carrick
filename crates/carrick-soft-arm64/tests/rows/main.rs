@@ -62,6 +62,8 @@ use at;
 enum Check {
     /// What they say themselves.
     Answers,
+    /// `call` answers, with each wrong sample's `(diff, bound)` recorded in the caller's slot.
+    Code,
     /// That, and whether each add is in the word.
     Sum,
     /// It must have lost an add.
@@ -74,6 +76,23 @@ enum Check {
     CutShort,
 }
 use Check::*;
+
+/// Formats one recorded wrong answer from `call` (`diff | (bound << 8)`):
+/// `diff = (r - a) & 63` exceeded `bound = (b - a) + 1` (at most 62).
+fn describe_code_off(word: u32) -> String {
+    let diff = word & 0x3f;
+    let bound = (word >> 8) & 0x3f;
+    let new_by = diff.saturating_sub(bound);
+    let old_by = 64 - diff;
+    let how = if old_by < new_by {
+        format!("old by {old_by}")
+    } else if new_by < old_by {
+        format!("new by {new_by}")
+    } else {
+        format!("off (+{new_by}/-{old_by})")
+    };
+    format!("{how} (diff {diff}, allowed 0..={bound})")
+}
 
 /// Who runs the guest.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,7 +190,7 @@ impl Row {
         let start = Instant::now();
         let (mut met, mut lost, mut machines) = (0, 0, 0);
         loop {
-            let (met_now, wrong) = self.once(rounds)?;
+            let (met_now, wrong, detail) = self.once(rounds)?;
             machines += 1;
             met += met_now;
             let took = start.elapsed();
@@ -179,8 +198,8 @@ impl Row {
                 format!("met {met} times, wrong {wrong}, in {machines} machines and {took:.2?}");
             match self.check {
                 LosesAdds | GoesWrong => lost += wrong,
-                _ if wrong != 0 => return Err(format!("{}: {so_far}", self.says)),
-                Answers | Sum | Nodes | CutShort => {}
+                _ if wrong != 0 => return Err(format!("{}: {so_far}{detail}", self.says)),
+                Answers | Code | Sum | Nodes | CutShort => {}
             }
             if met >= want && (lost > 0 || !must_lose) {
                 println!("{}: {so_far}, lost {lost}", self.name);
@@ -200,8 +219,8 @@ impl Row {
         }
     }
 
-    /// One machine, from its start to its end: how often its CPUs met, and how much was wrong.
-    fn once(&self, rounds: u64) -> Result<(u64, u64), String> {
+    /// One machine, from its start to its end: how often its CPUs met, how much was wrong, and any sample detail.
+    fn once(&self, rounds: u64) -> Result<(u64, u64, String), String> {
         let machine = match self.on {
             On::Engine | On::LoadedEngine => Machine::new(),
             On::Host => Machine::native(),
@@ -218,6 +237,18 @@ impl Row {
         };
         let said = said.map_err(|why| format!("{}: {why}", self.says))?;
         let wrong: u64 = said.iter().map(|cpu| cpu.wrong).sum();
+        let detail = if wrong != 0 && matches!(self.check, Code | CutShort) {
+            let samples = machine.wrong_code_samples(&said);
+            let shown: Vec<String> = samples.into_iter().map(describe_code_off).collect();
+            let more = if wrong > shown.len() as u64 {
+                format!(", ... ({wrong} total)")
+            } else {
+                String::new()
+            };
+            format!("; off: {}{more}", shown.join(", "))
+        } else {
+            String::new()
+        };
         let met = said.iter().map(|cpu| {
             if self.check == CutShort {
                 cpu.cut_short
@@ -239,9 +270,9 @@ impl Row {
                 }
                 left.iter().filter(|&&left: &&i32| left != 0).count() as u64
             }
-            Answers | GoesWrong | CutShort => 0,
+            Answers | Code | GoesWrong | CutShort => 0,
         };
-        Ok((met.sum(), wrong + lost))
+        Ok((met.sum(), wrong + lost, detail))
     }
 }
 
@@ -321,12 +352,12 @@ rows! {
     unmap: [unmap_0 unmap_1], N, N, Answers, "it read a page that was gone";
 
     // Code that changes. B2.4.4.
-    rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
+    rewrite: [rewrite_page call_latest], N, N, Code, "it called code that was gone";
     /// The branch that changes stands directly behind the caller's ISB.
-    rewrite_behind_isb: [rewrite_page call_behind_isb], N, N, Answers, "it called code that was gone";
-    rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
+    rewrite_behind_isb: [rewrite_page call_behind_isb], N, N, Code, "it called code that was gone";
+    rewrite_all: [rewrite_all call_latest], N, N, Code, "it called code that was gone";
     /// The caller stores beside its own code while the other one changes the page that it calls.
-    rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
+    rewrite_beside_store: [rewrite_page call_and_store], N, N, Code, "it called code that was gone";
     first_run: [rewrite_page call_latest call_latest], N, CUT, CutShort, "it called code that was gone";
 
     // One store is one store. B2.2.1, "Single-copy atomicity".
@@ -767,4 +798,28 @@ fn kick_before_entry() {
 fn a_kick_ends_a_loop() {
     let _one = one();
     assert_eq!(Machine::new().kick_a_loop(at!(spin)), "Kicked");
+}
+
+#[test]
+fn code_off_names_old_and_new() {
+    // r = b + 2 when a == b: diff = 2, bound = 1 -> new by 1.
+    assert_eq!(
+        describe_code_off(2 | (1 << 8)),
+        "new by 1 (diff 2, allowed 0..=1)"
+    );
+    // r = a - 1 when a == b: diff = 63, bound = 1 -> old by 1.
+    assert_eq!(
+        describe_code_off(63 | (1 << 8)),
+        "old by 1 (diff 63, allowed 0..=1)"
+    );
+    // r = a - 3 when b == a + 1: diff = 61, bound = 2 -> old by 3.
+    assert_eq!(
+        describe_code_off(61 | (2 << 8)),
+        "old by 3 (diff 61, allowed 0..=2)"
+    );
+    // Exact halfway tie: bound = 2, diff = 33 -> new_by = 31, old_by = 31.
+    assert_eq!(
+        describe_code_off(33 | (2 << 8)),
+        "off (+31/-31) (diff 33, allowed 0..=2)"
+    );
 }
