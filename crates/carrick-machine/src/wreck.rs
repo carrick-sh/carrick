@@ -113,6 +113,11 @@ pub fn stock_pages(ram: &GuestRam, record: &BootRecord) -> u64 {
         .next()
         .map_or(0, |(_, ring)| ring.stock_pages.load(Relaxed))
 }
+/// Only for the study.
+pub fn study(ram: &GuestRam, record: &BootRecord) -> Vec<[u64; 10]> {
+    let all = one_each::<TraceRing>(ram, record.trace, record.cpus);
+    all.map(|(_, ring)| core::array::from_fn(|n| ring.study[n].load(Relaxed))).collect()
+}
 /// What a CPU has noted in its [`TraceRing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Noted {

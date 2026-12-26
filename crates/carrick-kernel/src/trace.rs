@@ -16,7 +16,24 @@ pub(crate) fn trace<S: Sys>(event: Event, a: u64, b: u64) {
     let n = ring.next.load(Relaxed);
     let place = ring.entries.get(index(n) % ring.entries.len());
     let entry = must(place, "the trace has no such place");
-    entry.time.store(S::A::now().0, Relaxed);
+    let now = S::A::now().0;
+    let study = &ring.study;
+    match event {
+        Event::EnterUser => {
+            if study[0].load(Relaxed) == 0 {
+                study[0].store(now, Relaxed)
+            } else {
+                study[1].fetch_add(now - study[2].load(Relaxed), Relaxed);
+            }
+            study[3].store(now, Relaxed)
+        }
+        Event::LeaveUser => {
+            study[4].fetch_add(now - study[3].load(Relaxed), Relaxed);
+            study[2].store(now, Relaxed)
+        }
+        _ => {}
+    }
+    entry.time.store(now, Relaxed);
     entry.event.store(event as u32, Relaxed);
     entry.thread.store(low_half(cpu.thread.get()), Relaxed);
     entry.a.store(a, Relaxed);
@@ -47,7 +64,7 @@ pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {
     };
     must(Out::of(all), "more came back than was out")
 }
-fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
+pub(crate) fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
     let mine = if wrong!(AllTraceIntoOneRing) {
         0
     } else {

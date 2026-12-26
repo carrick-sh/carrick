@@ -140,7 +140,7 @@ pub struct TraceRing {
     /// How often this CPU did each [`Count`].
     pub counts: [AtomicU64; Count::ALL],
     /// For more of them, so that the entries stay where they are.
-    _room: [AtomicU64; 30 - Count::ALL],
+    pub study: [AtomicU64; 30 - Count::ALL],
     /// Pages currently in the pre-touched zero-frame stock (#4821); CPU 0's ring carries the
     /// machine-wide gauge.
     pub stock_pages: AtomicU64,

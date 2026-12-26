@@ -59,6 +59,7 @@ impl Backend for Hvf {
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let hz = counter_hz();
         let counter = Counter::begin(host_ticks);
+        crate::study::BEGAN.store(counter.began().0, Relaxed);
         let facts = HostFacts {
             counter_hz: hz,
             wall: counter.wall_at_zero(hz),

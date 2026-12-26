@@ -564,13 +564,13 @@ impl<S: Sys> Layout<S> {
         let (before, from_here) = block.list.slots().split_at(place(page));
         let is_there = |slot: &&PageSlot<S>| slot.frame().is_some();
         let in_mapping = if wrong!(AnothersPagesCount) {
-            NEW_AT_ONCE
+            crate::frames::study(2) as usize
         } else {
             n
         };
-        let before = before.iter().rev().take(in_mapping.min(NEW_AT_ONCE));
+        let before = before.iter().rev().take(in_mapping.min(crate::frames::study(2) as usize));
         let many = if wrong!(ATouchAlwaysBringsMany) {
-            NEW_AT_ONCE
+            crate::frames::study(2) as usize
         } else {
             before.take_while(is_there).count()
         };

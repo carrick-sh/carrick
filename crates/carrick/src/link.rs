@@ -161,6 +161,10 @@ impl Link {
         let len = size_of::<Stumbling>() as u64;
         ram.bytes(Gpa(record.stumbling), len).ok()?.view(0)
     }
+    pub fn study(&self) -> Vec<[u64; 10]> {
+        let wire = self.wire.get();
+        wire.map_or(Vec::new(), |wire| carrick_machine::study(&wire.ram, &wire.record))
+    }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         let wire = self.wire.get();

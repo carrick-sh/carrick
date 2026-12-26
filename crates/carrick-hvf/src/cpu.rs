@@ -37,6 +37,7 @@ impl HvfCpu {
                 format!("cpu seat {place} exceeds machine size {}", vm.kicks.len()),
             ));
         }
+        crate::study::quality();
         let (mut cpu, mut exit) = (0, null_mut::<hv_vcpu_exit_t>().cast_const());
         // SAFETY: the CPU belongs to this thread, and the seat keeps it here.
         check(unsafe { hv_vcpu_create(&mut cpu, &mut exit, null_mut()) })?;

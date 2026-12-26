@@ -149,6 +149,21 @@ impl<S: Sys> Memory<S> {
     }
 }
 
+/// Only for the study: two words that its tool finds in the kernel's file, then floor and ceiling of the stock in frames, how many pages a
+/// touch brings, and the part of all memory that the stock may have.
+#[used]
+pub static STUDY: [core::sync::atomic::AtomicU64; 6] = [
+    core::sync::atomic::AtomicU64::new(0x7374_756b_2d34_3821),
+    core::sync::atomic::AtomicU64::new(0x5374_6f63_6b21_2126),
+    core::sync::atomic::AtomicU64::new(8192),
+    core::sync::atomic::AtomicU64::new(32768),
+    core::sync::atomic::AtomicU64::new(64),
+    core::sync::atomic::AtomicU64::new(4),
+];
+pub fn study(n: usize) -> u64 {
+    STUDY[n + 2].load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A run is at most 2 MiB.
 const LARGEST: u8 = 9;
 /// Minimum stock of ready (pre-touched or returned) frames when RAM allows (#4821).
@@ -822,8 +837,8 @@ impl<S: Sys> FreeFrames<S> {
     }
     /// Desired ready stock: half of `out`, clamped to `[STOCK_FLOOR, STOCK_CEILING]` and capped at `all / 4`.
     fn stock_target(&self, Pages(all): Pages) -> Pages {
-        let want = (self.out / 2).clamp(STOCK_FLOOR.0 as u64, STOCK_CEILING.0 as u64);
-        let cap = (all as u64) / 4;
+        let want = (self.out / 2).clamp(study(0), study(1));
+        let cap = (all as u64) / study(3);
         Pages(index(want.min(cap)))
     }
     /// Next aligned virgin batch to claim from `top` downward, if stocking should take another step.

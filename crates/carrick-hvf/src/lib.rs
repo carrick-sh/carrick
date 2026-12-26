@@ -44,6 +44,9 @@ mod cpu;
 pub mod mistakes;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod vm;
+/// Only for the study of #4821.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod study;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use {cpu::HvfCpu, vm::Hvf};

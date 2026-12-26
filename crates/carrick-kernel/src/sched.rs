@@ -1174,7 +1174,12 @@ impl<A: Arch> Desk<A> {
             if kernel.threads.live() != 0 {
                 let frames = &self.cpu.ground.memory.frames;
                 if let Some(batch) = frames.claim_stock(at) {
+                    let study = &crate::trace::ring(&self.cpu).study;
+                    let before = A::now().0;
                     let touched = batch.touch();
+                    study[5].fetch_add(A::now().0 - before, Relaxed);
+                    study[6].fetch_add(1, Relaxed);
+                    study[7].store(A::now().0, Relaxed);
                     frames.commit_stock(at, touched);
                     if wrong!(StockFillsToTheEnd) {
                         while let Some(batch) = frames.claim_stock(at) {
