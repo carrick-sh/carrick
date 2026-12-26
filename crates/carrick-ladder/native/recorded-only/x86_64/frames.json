@@ -1,0 +1,34 @@
+{
+  "program": "frames",
+  "arch": "x86_64",
+  "program_sha256": "b344ebec71392dacd691ef5c2e3e8ad2b7ebbc4509b988c723bcfe9df744543f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1384,
+  "stdout_sha256": "006a2da954499aa33c73c19d37630e4aac2df44955fa739ed29c87aba8f04017",
+  "stdout": "AT_MINSIGSTKSZ\n  present 1\n  multiple of 16 1\n  at least 1292 1\n  at most 65536 1\nhandler entry layout and registers\n  rdi is SIGUSR1 1\n  rax is 0 1\n  rsp mod 16 8\n  return address is restorer 1\n  ucontext - rsp 8\n  siginfo - rsp 312\n  fpstate - rsp 456\n  fpstate mod 64 0\n  ucontext flags 7\n  ucontext link is 0 1\n  ucontext cs 51\n  ucontext ss 43\n  ucontext oldmask matches mask 1\n  ucontext mask is SIGUSR2 1\n  magic1 matches 1\n  xfeatures has x87+SSE+AVX 1\n  magic2 matches 1\nhandler entry flags and vector state\n  DF is clear 1\n  entry flags 129\n  entry mxcsr 8064\n  entry fcw 895\n  entry fsw 0\n  entry nonzero ymm words 0\n  fs_base kept in handler 1\n  red zone bytes changed in handler 0\nrestored state after rt_sigreturn\n  tgkill answer 0\n  ucontext rip matches 1\n  ucontext rsp matches 1\n  general registers wrong 0\n  rflags CF+SF+DF restored 1\n  fs_base kept after return 1\n  red zone bytes changed after return 0\n  mxcsr restored 1\n  fcw restored 1\n  st0 restored 1\n  ymm words wrong 0\nhandler edits ucontext\n  r12 edited 1\n  xmm3 edited 1\n  ymm3 upper edited 1\n  mask edited to SIGCONT 1\nhandler clears fpstate pointer\n  nonzero ymm words 0\n  mxcsr reset 8064\n  fcw reset 895\nnested handlers\n  in outer before inner\n  in inner\n  in outer after inner\n  blocked after nested 0\nSA_RESETHAND and SA_NODEFER\n  reset to default 1\n  SIGUSR1 not blocked 1\n  blocked after return 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5962cbb360d7f0db0705b1e1f1e40b8648cea1a0a76ba8b16b6d3ba64043f868",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      62,
+      158,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}

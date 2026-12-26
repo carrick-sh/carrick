@@ -111,7 +111,9 @@ fn letter(answer: &Result<OpenFile<Fake>, Early>) -> char {
             Errno::EINVAL => 'i',
             why => panic!("nobody has said {why:?}"),
         },
-        Err(Early::NoMemory(_) | Early::Unwritten | Early::Dying) => panic!("there is no answer"),
+        Err(Early::NoMemory(_) | Early::Unwritten | Early::Dying | Early::Again | Early::Moved) => {
+            panic!("there is no answer")
+        }
     }
 }
 #[test]

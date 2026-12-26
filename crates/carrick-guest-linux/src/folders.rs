@@ -10,7 +10,7 @@ use crate::{
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     node::{Node, NodeEnd},
-    signal::{self, AtWait},
+    signal::{self, AtWait, NotYet},
 };
 use carrick_files::{FileEnd, Listed, Mark};
 use carrick_kernel::{Cx, Process, Thread};
@@ -84,7 +84,12 @@ pub(crate) fn getdents64<S: Sys>(
         };
         return match why {
             Early::Refused(_) if done > 0 => Ok(ByteCount::capped(done)),
-            Early::Refused(_) | Early::NoMemory(_) | Early::Unwritten | Early::Dying => Err(why),
+            Early::Refused(_)
+            | Early::NoMemory(_)
+            | Early::Unwritten
+            | Early::Dying
+            | Early::Again
+            | Early::Moved => Err(why),
         };
     }
 }
@@ -131,7 +136,7 @@ pub(crate) fn in_turn<S: Sys, R>(
                 },
             )
         });
-        return done.map_err(|why| signal::ended(cx, me, why));
+        return done.map_err(|why| NotYet::from(why).without_a_signal());
     }
     let mut does = Some(does);
     signal::wait_until_fatal(cx, me, |cx, fatal| {

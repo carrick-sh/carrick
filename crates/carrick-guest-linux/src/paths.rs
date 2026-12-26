@@ -207,13 +207,13 @@ fn begin<S: Sys>(
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
 pub(crate) fn early<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    _: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
     why: FileEnd,
     other_kind: Errno,
 ) -> Early {
     match why {
-        FileEnd::Ended(why) => signal::ended(cx, me, why),
+        FileEnd::Ended(why) => signal::NotYet::from(why).without_a_signal(),
         FileEnd::NoMemory => Errno::ENOMEM.into(),
         FileEnd::Damaged => Errno::EIO.into(),
         FileEnd::OtherKind => other_kind.into(),

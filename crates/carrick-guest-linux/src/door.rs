@@ -43,7 +43,16 @@ where
             }
             Errno::ENOSYS.into()
         }
-        Err(Early::Dying) => return,
+        Err(Early::Dying | Early::Moved) => return,
+        Err(Early::Again) => {
+            if wrong!(ACallIsMadeAgainAfterItsAnswer) {
+                cx.regs().answer(Errno::EINTR.into());
+            }
+            if !wrong!(ACallIsntMadeAgain) {
+                cx.regs().again()
+            }
+            return;
+        }
     };
     S::notes(Noted::Answered);
     cx.regs().answer(answer)
@@ -127,6 +136,7 @@ where
         Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
+        Call::RtSigreturn => Err(signal::rt_sigreturn(cx, me)),
         Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 

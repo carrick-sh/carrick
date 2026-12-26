@@ -1,11 +1,14 @@
 //! What signals are to one process: what it wants done with each, what it holds back, and what waits.
 //!
-//! It knows nothing of registers, of calls or of a program's memory: `signal.rs` has those. So the loom model `families` in
-//! `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from its own crate comes
-//! through the first `use`, and the model has something there that goes by the same name.
+//! It knows nothing of registers, of calls or of a program's memory: `signal.rs` and `signal/deliver.rs` have those. So the loom
+//! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
+//! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{Remains, tests_beside, wrong};
 use carrick_kernel::{Forked, Kill, Process, Thread};
-use carrick_linux_abi::{Does, MaskChange, SigAction, SigActionFlag, Signal, SignalSet, Status};
+use carrick_linux_abi::{
+    Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo, Signal, SignalSet, Status,
+    Uid, Word,
+};
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{Alert, Alerts, At, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
 use carrick_wire::{Count, must};
@@ -17,7 +20,8 @@ use core::mem;
 pub(crate) struct OfProcess<S: Sys> {
     all: Locked<Signals<S>, SignalsL, S>,
 }
-/// A handler should run now. It has a count of its own, or nobody could tell it from a call that isn't written.
+/// A handler should run now, but isn't wired up yet (fault handlers until 5.2, SIGCHLD until step c).
+/// It has a count of its own, or nobody could tell it from a call that isn't written.
 pub(super) fn misses_a_handler<S: Sys>() {
     let what = if wrong!(AMissedHandlerIsACall) {
         Count::UnknownCall
@@ -25,6 +29,27 @@ pub(super) fn misses_a_handler<S: Sys>() {
         Count::HandlerMissed
     };
     S::count(what)
+}
+/// Compact `siginfo_t` payload carried by a [`Taken`] signal without putting 128 bytes in `Signals`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TakenInfo {
+    Sent { code: SigCode, pid: Pid, user: Uid },
+    Fault { code: SigCode, addr: Word },
+}
+impl TakenInfo {
+    pub(crate) fn to_siginfo(self, signal: Signal) -> SigInfo {
+        match self {
+            TakenInfo::Sent { code, pid, user } => SigInfo::sent(signal, code, pid, user),
+            TakenInfo::Fault { code, addr } => SigInfo::fault(signal, code, addr),
+        }
+    }
+}
+/// A signal that this thread has taken and whose handler is about to run. It waits nowhere else any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Taken {
+    pub(crate) signal: Signal,
+    pub(crate) action: SigAction,
+    pub(crate) info: TakenInfo,
 }
 /// Until slice 4 a process has one thread, so what is a thread's is in here once.
 struct Signals<S: Sys> {
@@ -36,7 +61,11 @@ struct Signals<S: Sys> {
     for_thread: SignalSet,
     /// What waits for any thread of the process.
     for_process: SignalSet,
+    /// A signal already taken (by a wait or a bad `rt_sigreturn`) waiting to be delivered on the way out.
+    taken: Option<Taken>,
     sent_to_many: SentToMany,
+    /// Pending `SIGCHLD` came from a child exiting while blocked (`#4825` step c delivers it).
+    child_sigchld_unwritten: bool,
     /// The process has ended, and is leaving its family. Nothing that still comes does anything.
     is_over: bool,
 }
@@ -77,8 +106,8 @@ impl<S: Sys> Actions<S> {
         must(there, "every signal has an action")
     }
 }
-/// A signal waits that the thread should take. It is told only of one that does something. So a wait that ends with this doesn't go
-/// on. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
+/// A signal waits that the thread should take. It is told only of one that does something: it ends the process, or a handler
+/// runs. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
 const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
@@ -105,10 +134,30 @@ enum Now {
     Nothing,
     /// The process ends of it, whatever comes later.
     Ends(Signal),
-    /// It waits, and the thread has to take it.
+    /// It waits, and the thread has to take it: the process may leave a core file, or a handler runs.
     TakeIt,
     /// It would stop the process, and nobody has written that.
     Stops,
+}
+/// What a thread has taken on the way out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// None waits that does something.
+    Nothing,
+    /// The process has ended of it.
+    Ends(Signal),
+    /// Its handler runs now, with the old blocked mask to place in `ucontext`.
+    Runs { taken: Taken, old_mask: SignalSet },
+}
+/// What a wait hears when `SIGNAL` wakes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitSignal {
+    /// Nothing waits that disturbs the wait.
+    Nothing,
+    /// The process ended because of this signal.
+    Ends(Signal),
+    /// A handler was taken and saved in `Signals::taken`; `SIGNAL` has been re-posted for the way out.
+    Runs,
 }
 impl Now {
     /// In the hold in which the signal was sent.
@@ -146,12 +195,18 @@ impl<S: Sys> Signals<S> {
             held_back: SignalSet::EMPTY,
             for_thread: SignalSet::EMPTY,
             for_process: SignalSet::EMPTY,
+            taken: None,
             sent_to_many: SentToMany(0),
+            child_sigchld_unwritten: false,
             is_over: false,
         })
     }
-    /// What it does to this process once nothing holds it back. A handler doesn't run before slice 5. So the signal does what it
-    /// would do without one, and whoever goes by that says so: [`a_handler_would_run`](Signals::a_handler_would_run).
+    /// Whether this signal currently has an installed user handler (neither `DEFAULT` nor `IGNORE`).
+    fn is_caught(&mut self, signal: Signal) -> bool {
+        let handler = self.actions.of(signal).handler;
+        ![SigAction::DEFAULT, SigAction::IGNORE].contains(&handler)
+    }
+    /// What a signal without a user handler does to this process once nothing holds it back.
     fn does(&mut self, signal: Signal) -> Does {
         if self.actions.of(signal).handler == SigAction::IGNORE {
             return Does::Nothing;
@@ -160,14 +215,6 @@ impl<S: Sys> Signals<S> {
             return Does::Nothing;
         }
         signal.does()
-    }
-    /// The process has just got the signal, and nothing holds it back. If the program has a handler, that would run now, and nobody
-    /// has written it. So that counts, once for each signal.
-    fn a_handler_would_run(&mut self, signal: Signal) {
-        let its = wrong!(OnlySigchldsHandlerCounts) && signal != Signal::SIGCHLD;
-        if self.has_handler(signal) && !its {
-            misses_a_handler::<S>()
-        }
     }
     /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one
     /// waits too, because by the time it is let through, the process may want something else.
@@ -178,6 +225,13 @@ impl<S: Sys> Signals<S> {
         self.takes_back(signal);
         let now = if self.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
             Now::Nothing
+        } else if self.is_caught(signal) {
+            // A signal with a handler is delivered on the way out — including to process 1.
+            if to == To::Many || wrong!(ATimerStopsAFork) {
+                let so_many = self.sent_to_many.0.checked_add(1);
+                self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals")
+            }
+            Now::TakeIt
         } else {
             let now = match self.does(signal) {
                 Does::Nothing => Now::Nothing,
@@ -186,10 +240,6 @@ impl<S: Sys> Signals<S> {
                 Does::Stops if wrong!(AStopDoesNothing) => Now::Nothing,
                 Does::Stops => Now::Stops,
             };
-            // The others count when the thread takes them, or as a stop.
-            if matches!(now, Now::Nothing | Now::Ends(_)) || wrong!(AHandlerCountsTwice) {
-                self.a_handler_would_run(signal)
-            }
             if now != Now::TakeIt {
                 return now;
             }
@@ -203,6 +253,9 @@ impl<S: Sys> Signals<S> {
             To::Process | To::Many => &mut self.for_process,
             To::Thread => &mut self.for_thread,
         };
+        if signal == Signal::SIGCHLD {
+            self.child_sigchld_unwritten = false;
+        }
         *waiting = waiting.with(signal.into());
         now
     }
@@ -219,7 +272,7 @@ impl<S: Sys> Signals<S> {
         self.for_process = self.for_process.without(gone)
     }
     /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
-    /// A handler for it counts as unwritten when it would run, and that is only once nothing holds it back.
+    /// A handler for it counts as unwritten until #4825 step c, when it disturbs waits as any other signal.
     fn child_has_ended(&mut self) -> Now {
         if wrong!(ChildrenEndUnheard) {
             return Now::Nothing;
@@ -229,7 +282,18 @@ impl<S: Sys> Signals<S> {
         {
             return Now::Nothing;
         }
-        self.gets(Signal::SIGCHLD, To::Process)
+        // #4825, step c: then the thread is told, as for any other signal. Until then nothing disturbs whoever waits for a child.
+        if self.has_handler(Signal::SIGCHLD) {
+            if !self.is_over || wrong!(TheDeadStillHear) {
+                misses_a_handler::<S>()
+            }
+            return Now::Nothing;
+        }
+        let now = self.gets(Signal::SIGCHLD, To::Process);
+        if self.is_caught(Signal::SIGCHLD) && self.held_back.has(Signal::SIGCHLD) {
+            self.child_sigchld_unwritten = true;
+        }
+        now
     }
     /// What a child leaves behind that ends now and sends SIGCHLD.
     fn what_remains(&mut self) -> Remains {
@@ -249,8 +313,24 @@ impl<S: Sys> Signals<S> {
             Now::Nothing
         }
     }
-    /// The next one that ends the process. Whatever would come before it and does nothing is gone.
-    fn takes(&mut self) -> Option<Signal> {
+    /// Takes `signal`'s action for running a handler, honoring `SA_RESETHAND` (resetting the stored
+    /// handler to `DEFAULT` while keeping its flags readable).
+    fn take_action(&mut self, signal: Signal) -> SigAction {
+        let slot = self.actions.of(signal);
+        let action = *slot;
+        if action.flags.has(SigActionFlag::RESETHAND) {
+            slot.handler = SigAction::DEFAULT;
+        }
+        action
+    }
+    /// The next signal that does something. Whatever would come before it and does nothing is gone.
+    fn takes(&mut self) -> Next {
+        if let Some(taken) = self.taken.take() {
+            return Next::Runs {
+                taken,
+                old_mask: self.held_back,
+            };
+        }
         loop {
             let own = self.for_thread.without(self.held_back);
             let shared = self.for_process.without(self.held_back);
@@ -266,8 +346,33 @@ impl<S: Sys> Signals<S> {
             } else {
                 all.and(SignalSet::of_mistakes())
             };
-            let next = mistakes.lowest().or_else(|| all.lowest())?;
+            let Some(next) = mistakes.lowest().or_else(|| all.lowest()) else {
+                return Next::Nothing;
+            };
             *waits = waits.without(next.into());
+            if next == Signal::SIGCHLD && self.child_sigchld_unwritten {
+                self.child_sigchld_unwritten = false;
+                if self.is_caught(next) {
+                    misses_a_handler::<S>();
+                    continue;
+                }
+            }
+            if self.is_caught(next) {
+                let action = self.take_action(next);
+                let taken = Taken {
+                    signal: next,
+                    action,
+                    info: TakenInfo::Sent {
+                        code: SigCode::USER,
+                        pid: Pid::FIRST,
+                        user: Uid(0),
+                    },
+                };
+                return Next::Runs {
+                    taken,
+                    old_mask: self.held_back,
+                };
+            }
             let does = self.does(next);
             if does == Does::Stops {
                 if !wrong!(AStopThatWaitedIsForgotten) {
@@ -275,43 +380,41 @@ impl<S: Sys> Signals<S> {
                 }
                 continue;
             }
-            self.a_handler_would_run(next);
             if does != Does::Nothing {
-                return Some(next);
+                return Next::Ends(next);
             }
         }
-    }
-    fn is_caught(&mut self, signal: Signal) -> bool {
-        let handler = self.actions.of(signal).handler;
-        ![SigAction::DEFAULT, SigAction::IGNORE].contains(&handler)
     }
     /// Takes only a pending unblocked signal that ends the process, leaving caught signals pending.
     fn takes_fatal(&mut self) -> Option<Signal> {
         let held = self.held_back;
-        for is_thread in [Queue::Thread, Queue::Process] {
-            let mut candidates = match is_thread {
-                Queue::Thread => self.for_thread.without(held),
-                Queue::Process => self.for_process.without(held),
+        let check_from = |this: &mut Self, from_thread: bool| -> Option<Signal> {
+            let mut candidates = if from_thread {
+                this.for_thread.without(held)
+            } else {
+                this.for_process.without(held)
             };
             while let Some(sig) = candidates.lowest() {
                 candidates = candidates.without(sig.into());
-                if !self.is_caught(sig)
-                    && matches!(self.does(sig), Does::Ends | Does::EndsWithACore)
+                if !this.is_caught(sig)
+                    && matches!(this.does(sig), Does::Ends | Does::EndsWithACore)
                 {
-                    match is_thread {
-                        Queue::Thread => self.for_thread = self.for_thread.without(sig.into()),
-                        Queue::Process => self.for_process = self.for_process.without(sig.into()),
+                    if from_thread {
+                        this.for_thread = this.for_thread.without(sig.into());
+                    } else {
+                        this.for_process = this.for_process.without(sig.into());
                     }
                     return Some(sig);
                 }
             }
-        }
-        None
+            None
+        };
+        check_from(self, true).or_else(|| check_from(self, false))
     }
     fn has_handler(&mut self, signal: Signal) -> bool {
         !self.held_back.has(signal) && self.is_caught(signal)
     }
-    /// Whether the thread has any to take.
+    /// Whether the thread has any pending unblocked signal.
     fn has_any(&self) -> bool {
         let all = self.for_thread.with(self.for_process);
         !all.without(self.held_back).is_empty()
@@ -362,6 +465,8 @@ impl<S: Sys> OfProcess<S> {
             }
         };
         self.all.with(at, |all, _| {
+            all.taken = None;
+            all.child_sigchld_unwritten = false;
             for signal in Signal::all() {
                 let action = all.actions.of(signal);
                 *action = next(*action)
@@ -388,7 +493,7 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<Option<(Self, SentToMany)>, NoMemory> {
         let mut copy = Signals::new(at, Whose::Another)?;
         let since = self.all.with(at, |all, _| {
-            if all.has_any() && !wrong!(AForkForgetsWhatWaits) {
+            if (all.taken.is_some() || all.has_any()) && !wrong!(AForkForgetsWhatWaits) {
                 return None;
             }
             for signal in Signal::all() {
@@ -415,14 +520,6 @@ impl<S: Sys> OfProcess<S> {
     /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is
     /// `sent`. That is SIGCHLD, or what this process has asked for with `clone`, or both if orphans come with it. So whoever finds the
     /// signal finds the child too (#4694, fact 12).
-    ///
-    /// The child comes first. Slice 5: a handler for the signal ends a wait, and whoever waits for this child gets it all the same.
-    ///
-    /// By default SIGCHLD does nothing, and so it disturbs nobody. Any other signal does what it would do if `kill` had sent it, and
-    /// most of them end the process (Linux 6.12, x86-64). What remains counts at this moment, and never before or after (#4694,
-    /// fact 6).
-    ///
-    /// `runs` is what the process runs on.
     pub(crate) fn hears_of_a_child<T>(
         &self,
         at: &mut At<'_, FamilyL>,
@@ -491,25 +588,53 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>) -> SignalSet {
         self.all.with(at, |all, _| all.waiting())
     }
-    /// The thread takes what waits for it, until one ends its process: that one.
+    /// Current blocked signal mask of this thread.
+    pub(crate) fn mask(&self, at: &mut At<'_, Top>) -> SignalSet {
+        self.all.with(at, |all, _| all.held_back)
+    }
+    /// The thread takes the next signal that waits for it and does something. The rest go on waiting.
     ///
-    /// Taking it and ending the process is one step. Slice 4: another thread of the process finds either the signal, or that the
-    /// process has ended. In between, one that begins a fork would have a child that never hears of the signal, and one whose call
-    /// the signal has ended would find no reason for that.
-    pub(crate) fn takes(&self, at: &mut At<'_, Top>, process: &Process<S>) -> Option<Signal> {
+    /// Taking it and ending the process is one step.
+    pub(crate) fn takes(&self, at: &mut At<'_, Top>, process: &Process<S>) -> Next {
         let end = |signal| Status::Signalled(signal).into();
         if wrong!(TakenBeforeItEnds) {
-            let signal = self.all.with(at, |all, _| all.takes())?;
-            process.end_as(at, end(signal));
-            return Some(signal);
+            let next = self.all.with(at, |all, _| all.takes());
+            if let Next::Ends(signal) = next {
+                process.end_as(at, end(signal))
+            }
+            return next;
         }
         self.all.with(at, |all, at| {
-            let signal = all.takes()?;
-            process.end_as(at, end(signal));
-            Some(signal)
+            let next = all.takes();
+            if let Next::Ends(signal) = next {
+                process.end_as(at, end(signal))
+            }
+            next
         })
     }
-    /// Takes only a pending unblocked signal that ends the process, leaving caught signals pending.
+    /// Takes the next signal during an interrupted wait. If a handler is to run, keeps it in `taken`
+    /// and re-posts `SIGNAL` so `on_the_way_out` delivers it before returning to user mode.
+    pub(crate) fn takes_for_wait(
+        &self,
+        at: &mut At<'_, Top>,
+        process: &Process<S>,
+        thread: &Thread<S>,
+    ) -> WaitSignal {
+        let end = |signal| Status::Signalled(signal).into();
+        self.all.with(at, |all, at| match all.takes() {
+            Next::Nothing => WaitSignal::Nothing,
+            Next::Ends(signal) => {
+                process.end_as(at, end(signal));
+                WaitSignal::Ends(signal)
+            }
+            Next::Runs { taken, .. } => {
+                all.taken = Some(taken);
+                thread.post(at, SIGNAL);
+                WaitSignal::Runs
+            }
+        })
+    }
+    /// Takes only a pending unblocked signal that ends the process, leaving caught signals waiting.
     pub(crate) fn takes_fatal<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -524,8 +649,96 @@ impl<S: Sys> OfProcess<S> {
     /// Re-posts `SIGNAL` if a caught or deliverable signal still waits.
     pub(crate) fn repost_if_any<H: Level>(&self, at: &mut At<'_, H>, thread: &Thread<S>) {
         self.all.with(at, |all, at| {
-            if all.has_any() {
+            if all.taken.is_some() || all.has_any() {
                 thread.post(at, SIGNAL);
+            }
+        })
+    }
+    /// Applies a handler's signal mask (`old | action.mask | (signal unless SA_NODEFER)` without
+    /// unstoppable signals). Called only AFTER the frame is written into user memory.
+    pub(crate) fn apply_handler_mask(
+        &self,
+        at: &mut At<'_, Top>,
+        signal: Signal,
+        action: &SigAction,
+    ) {
+        self.all.with(at, |all, _| {
+            let mut next = if wrong!(AHandlersMaskIsForgotten) {
+                all.held_back
+            } else {
+                all.held_back.with(action.mask)
+            };
+            if !action.flags.has(SigActionFlag::NODEFER) {
+                next = next.with(signal.into());
+            }
+            all.held_back = next.without(SignalSet::unstoppable());
+        })
+    }
+    /// Restores the signal mask on `rt_sigreturn`, stripping SIGKILL/SIGSTOP, and posts `SIGNAL`
+    /// if a newly unblocked signal waits.
+    pub(crate) fn restore_mask(&self, at: &mut At<'_, Top>, mask: SignalSet, thread: &Thread<S>) {
+        self.all.with(at, |all, at| {
+            let kept = if wrong!(KillCanBeHeldBack) {
+                mask
+            } else {
+                mask.without(SignalSet::unstoppable())
+            };
+            all.held_back = kept;
+            if (all.taken.is_some() || all.has_any()) && !wrong!(NobodyLooksAfterAHandler) {
+                thread.post(at, SIGNAL);
+            }
+        })
+    }
+    /// Forces `SIGSEGV` when frame setup fails (`failed_signal = Some(sig)`) or `rt_sigreturn` fails
+    /// (`failed_signal = None`). If `SIGSEGV` itself failed, or `SIGSEGV` is blocked, ignored, or
+    /// default, ends the process immediately and returns `None`; otherwise takes `SIGSEGV`'s handler
+    /// (honoring `SA_RESETHAND`) and returns `Some(Taken)` (keeping the old mask intact!).
+    pub(crate) fn force_sigsegv(
+        &self,
+        at: &mut At<'_, Top>,
+        process: &Process<S>,
+        failed_signal: Option<Signal>,
+        code: SigCode,
+        addr: Word,
+    ) -> Option<Taken> {
+        self.all.with(at, |all, at| {
+            let recursive = failed_signal == Some(Signal::SIGSEGV);
+            if !recursive && all.has_handler(Signal::SIGSEGV) {
+                let action = all.take_action(Signal::SIGSEGV);
+                return Some(Taken {
+                    signal: Signal::SIGSEGV,
+                    action,
+                    info: TakenInfo::Fault { code, addr },
+                });
+            }
+            process.end_as(at, Status::Signalled(Signal::SIGSEGV).into());
+            None
+        })
+    }
+    /// Queues a forced `SIGSEGV` into `taken` and posts `SIGNAL` for `on_the_way_out` (used by
+    /// `rt_sigreturn` when reading or validating the frame fails). Returns `true` if a `SIGSEGV`
+    /// handler will run, or `false` if the process was ended.
+    pub(crate) fn queue_sigsegv(
+        &self,
+        at: &mut At<'_, Top>,
+        process: &Process<S>,
+        thread: &Thread<S>,
+        code: SigCode,
+        addr: Word,
+    ) -> bool {
+        self.all.with(at, |all, at| {
+            if all.has_handler(Signal::SIGSEGV) {
+                let action = all.take_action(Signal::SIGSEGV);
+                all.taken = Some(Taken {
+                    signal: Signal::SIGSEGV,
+                    action,
+                    info: TakenInfo::Fault { code, addr },
+                });
+                thread.post(at, SIGNAL);
+                true
+            } else {
+                process.end_as(at, Status::Signalled(Signal::SIGSEGV).into());
+                false
             }
         })
     }

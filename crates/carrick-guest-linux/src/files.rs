@@ -8,7 +8,8 @@ use crate::{
     descriptors::{Copying, FileFlags, Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
     long_list::LongList,
-    pieces_of, pipe, read, signal,
+    pieces_of, pipe, read,
+    signal::{self, Cut, waits},
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -172,14 +173,17 @@ fn take<S: Sys>(
             } else {
                 len
             };
-            let mut to = Transfer::of_pieces(&cx.space, buffers, len);
-            let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-            got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
+            let got = waits(cx, me, Cut::Restarts, |cx| {
+                let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
+                let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
+                got.map_err(|why| why.early(cx, me))
+            });
+            got.map(ByteCount::capped)
         }
         What::File(node, next) => read::on(cx, me, &file, node, next, asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
-        What::Input(from) => {
-            let mut to = Transfer::of_pieces(&cx.space, buffers, len);
+        What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
+            let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
             let got = match file.waits(&mut cx.at) {
                 Some(until) => (from.read(&mut cx.at, &cx.me, &mut to, until)).map(Some),
                 None => from.read_at_once(&mut cx.at, &cx.me, &mut to),
@@ -191,7 +195,7 @@ fn take<S: Sys>(
                 Err(StreamEnd::Host(_)) if !wrong!(ABrokenInputIsAPipe) => Err(Errno::EIO.into()),
                 Err(why) => Err(write::early(cx, me, why)),
             }
-        }
+        }),
         // They are never open for reading.
         What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }
@@ -358,7 +362,7 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::PipeSize => pipe::size(cx, me, &file)?.into(),
+        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
         FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock
@@ -479,7 +483,7 @@ pub(crate) fn ioctl<S: Sys>(
         Control::Ready => {
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
-                What::Reading(_) | What::Writing(_) => pipe::ready(cx, me, &file)?,
+                What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }
