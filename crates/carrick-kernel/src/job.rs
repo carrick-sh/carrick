@@ -2,17 +2,18 @@
 //!
 //! | It is | It waits for | Then it sends |
 //! |---|---|---|
-//! | loading | `Loaded` at the process's gate | `Loaded` |
+//! | loading | `Loaded` at the process's gate | `Loaded` (or waits for the process to leave if loading failed) |
 //! | running | the last process of its container to leave | |
-//! | emptying | `LetGo` on its input, and `Taken` on each output: every byte that was written | |
+//! | emptying | `LetGo` on its input (and on every stream of a failed launch), and `Taken` on each output of a program that ran | |
 //! | reporting | the one slot for reports | `Ended`, or why there's no program |
 //!
-//! If there is no program, it's emptying at once. Nothing was written then, but the host has to know each stream
-//! before it hears that the job is over.
+//! If there is no process at all, it drains the launch's own stream holds and empties at once. Nothing was written then,
+//! but every stream has to be opened, closed and freed before the host hears `NotStarted`.
 #![deny(clippy::todo)]
 use crate::{
     AllIdle, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot, OwnedSlot,
     Process, Requests, Stream, ThisCpu,
+    drain::drain_quietly,
     host::Reports,
     process::{Got, Members, Want},
 };
@@ -101,6 +102,11 @@ impl<S: Sys> Job<S> {
             now.streams = streams;
             now.process = process
         });
+        // Dropping `stdio` (and any failed `Roles`/`Process`) only queues deferred `Pooled::last` runs. Drain them
+        // before waiting on any stream so `Stream::last` marks `hung_up` first.
+        if !wrong!(FollowDoesntDrain) {
+            drain_quietly::<S>(&mut at.lend());
+        }
         match started {
             Ok(process) => {
                 let members = &process.members;
@@ -158,7 +164,17 @@ impl<S: Sys> Job<S> {
         Job::empty_the_next(this, at)
     }
     fn empty_the_next(this: &Ref<Self>, at: &mut At<'_, Drain>) {
-        let (next, news) = this.now.with(at, |now, _| {
+        let (done, next, news) = this.now.with(at, |now, _| {
+            // Release the finished stream's channel before reporting so `Channel::last` frees its StreamId, slots,
+            // and buffer frames ahead of `Observer<Reports>::granted`.
+            let done = if wrong!(JobKeepsStreamsUntilReported) {
+                None
+            } else {
+                now.empty
+                    .checked_sub(1)
+                    .and_then(|n| now.streams.get_mut(n))
+                    .and_then(Option::take)
+            };
             let streams = now.streams.iter().enumerate();
             let streams = streams.take(if wrong!(StderrIsForgotten) { 2 } else { 3 });
             let mut rest = streams.skip(now.empty);
@@ -171,14 +187,16 @@ impl<S: Sys> Job<S> {
                 now.empty = empty;
                 stream
             });
-            (next, now.news)
+            (done, next, now.news)
         });
+        drop(done);
+        let news = must(news, "a job is over, and nobody said how");
         match next {
             Some(stream) => {
-                let want = stream.gate.with(at, |flow, _| flow.last_want());
+                let want = stream.gate.with(at, |flow, _| flow.last_want(news));
                 (stream.gate).enrol(at, this, |job: &Self| &job.bytes, want)
             }
-            None => Job::report(this, at, must(news, "a job is over, and nobody said how")),
+            None => Job::report(this, at, news),
         }
     }
     fn report(this: &Ref<Self>, at: &mut At<'_, Drain>, news: News) {
@@ -205,6 +223,16 @@ impl<S: Sys> Observer<Members<S>> for Job<S> {
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: Got) {
         match got {
             Got::Loaded(Ok(())) => Job::report(this, at, News::Loaded),
+            Got::Loaded(Err(why)) if !wrong!(FailedLoadReportsEarly) => {
+                // Wait until the failing process has freed its space, closed its role's streams, and left its container.
+                let process = this.now.with(at, |now, _| {
+                    now.news = Some(News::NotStarted(why));
+                    now.process.clone()
+                });
+                let process = must(process, "a job that loads has a process");
+                let census = &process.container().census;
+                census.enrol(at, this, |job: &Self| &job.everybody, ())
+            }
             Got::Loaded(Err(why)) => Job::over(this, at, News::NotStarted(why)),
             Got::Closed(end) if wrong!(JobWaitsForTheFirst) => {
                 Job::over(this, at, News::Ended(end))
@@ -216,7 +244,8 @@ impl<S: Sys> Observer<Members<S>> for Job<S> {
 impl<S: Sys> Observer<Census<S>> for Job<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, end: End) {
-        Job::over(this, at, News::Ended(end))
+        let failed = this.now.with(at, |now, _| now.news);
+        Job::over(this, at, failed.unwrap_or(News::Ended(end)))
     }
 }
 impl<S: Sys> Observer<Flow<S>> for Job<S> {

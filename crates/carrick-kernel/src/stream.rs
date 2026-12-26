@@ -15,8 +15,8 @@ use carrick_sync::{
     Until,
 };
 use carrick_wire::{
-    Gpa, HostError, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half, must,
-    stop, wrong,
+    Gpa, HostError, News, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half,
+    must, stop, wrong,
 };
 use core::hint::spin_loop;
 pub use inbox::*;
@@ -691,10 +691,11 @@ impl<S: Sys> Flow<S> {
     }
     /// What a job waits for before it says that its program is over.
     ///
-    /// Of an output, all that was written has to be gone. Of an input, the host mustn't be about to bring anything: whoever hears of
-    /// the end gives the next bytes to somebody else.
-    pub(crate) fn last_want(&self) -> FlowWant {
-        if self.incoming.is_some() && !wrong!(TheEndLeavesARecvOut) {
+    /// Of an output of a program that ran, all that was written has to be gone. Of an input, or of any stream of a launch that
+    /// never started, the host must have answered `Open` and `Close` so no request, stream number or buffer is still in use.
+    pub(crate) fn last_want(&self, news: News) -> FlowWant {
+        let failed = matches!(news, News::NotStarted(_)) && !wrong!(FailedOutputReportsBeforeClose);
+        if failed || self.incoming.is_some() && !wrong!(TheEndLeavesARecvOut) {
             return FlowWant::LetGo;
         }
         let all = if wrong!(WaitsForTheLastEnd) {
@@ -919,10 +920,12 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::Out(want) => self.ready_out(want),
             FlowWant::In(want) => self.ready_in(want),
             FlowWant::LetGo => {
+                if !self.is_answered() && wrong!(FailsBeforeTheInputIsOpen) {
+                    return true;
+                }
                 // The host forgets the offers of a job that is over.
-                let is_answered = self.is_answered() || wrong!(FailsBeforeTheInputIsOpen);
                 // It answers all that it had for the stream before it answers the `Close`.
-                is_answered && (!self.hung_up || self.over && self.control.is_some())
+                self.is_answered() && (!self.hung_up || self.over && self.control.is_some())
             }
         }
     }

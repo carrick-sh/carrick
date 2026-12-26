@@ -1,24 +1,30 @@
 //! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
-use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks};
+use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, ThreadRole, Trouble, run_with,
+    ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run, run_with,
 };
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
-    fake_cpu::{FakeCpu, Setup, Step},
-    hosted::code,
+    fake_cpu::{Asked, FakeCpu, Setup, Step},
+    hosted::{DONE, EXITED, LEAVE, boot_with, code, kill, launch_as, refused, stop},
     toy::load_code,
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Space, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_mem::{
+    Bytes, Counted, NoMemory, Pool, Pooled, Ref, Space, Sys, Transfer, UserRange, as_dyn,
+};
+use carrick_sync::{
+    Alerts, At, Current, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until,
+};
 use carrick_wire::{
-    Atomics, BootRecord, Count, CrashRecord, End, How, PersonalityName, StartError, TraceRing,
+    Atomics, BootRecord, Count, CrashRecord, End, HostError, How, JobId, News, Offer,
+    PersonalityName, Request, StartError, TraceRing,
 };
 use std::{
     hint::spin_loop,
     iter,
+    mem::replace,
     sync::{
         Mutex, OnceLock,
         atomic::{
@@ -724,4 +730,607 @@ fn meet(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
         }
         sleep_until(at, me, FakeCpu::now().0 + MOMENT)
     }
+}
+
+/// A personality for hosted launch tests: its `ProcessRole` keeps `stdio` open until `ProcessRole::ending`, as Linux's and
+/// the toy's do, and its payload byte selects whether `admit` fails, `load` fails, `load` blocks for a kill, or a program runs.
+const PROBE: PersonalityName = PersonalityName::of(b"probe");
+const NOBODY: PersonalityName = PersonalityName::of(b"nobody");
+const ADMIT_FAILS: u8 = 0;
+const LOAD_FAILS: u8 = 1;
+const LOAD_BLOCKS: u8 = 2;
+const LOAD_OOM: u8 = 3;
+const RUN_AND_EXIT: u8 = 4;
+const HOARD_FRAMES: u8 = 5;
+const ADMIT_AFTER_OPEN: u8 = 6;
+const WAKE_ADMIT: u8 = 7;
+
+/// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
+struct AdmitGo(bool);
+impl State for AdmitGo {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "admit after Open";
+    fn ready(&self, (): &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, (): &()) {
+        self.0 = false
+    }
+}
+fn admit_go() -> &'static Gate<AdmitGo, ObjectL, Machine> {
+    static GATE: OnceLock<Gate<AdmitGo, ObjectL, Machine>> = OnceLock::new();
+    GATE.get_or_init(|| Gate::new(AdmitGo(false)))
+}
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test names one byte of its own buffer for a 0-byte EOF read"
+)]
+fn one_byte_range() -> UserRange {
+    UserRange::new(UserVa::LOWEST.get(), 1).expect("one byte at LOWEST")
+}
+
+struct ProbeStreams(
+    /// Kept until `ProcessRole::ending`.
+    [Option<Ref<Stream<Machine>>>; 3],
+);
+impl Law for ProbeStreams {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+struct ProbeRole {
+    stdio: Locked<ProbeStreams, ObjectL, Machine>,
+}
+impl Pooled for ProbeRole {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+struct Probe {
+    roles: Pool<ProbeRole>,
+}
+impl Personality<Machine> for Probe {
+    fn name(&self) -> PersonalityName {
+        PROBE
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Machine>,
+    ) -> Result<Roles<Machine>, StartError> {
+        let kind = what.payload.first().copied().expect("kind byte");
+        if kind == ADMIT_FAILS {
+            return Err(StartError::BadProgram);
+        }
+        if kind == ADMIT_AFTER_OPEN {
+            // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
+            drain_here::<Machine>(&mut at.lend());
+            let waited = Machine::with_me(|me, _| admit_go().wait(at, me, (), Until::default()));
+            assert!(
+                matches!(waited, Some(Ok(()))),
+                "control thread waited for Open before admit fails"
+            );
+            return Err(StartError::BadProgram);
+        }
+        let role = Ref::new(
+            at,
+            &self.roles,
+            ProbeRole {
+                stdio: Locked::new(ProbeStreams(what.stdio.clone())),
+            },
+        )?;
+        Ok(Roles {
+            process: as_dyn!(role.clone(), dyn ProcessRole<Machine>),
+            thread: as_dyn!(role, dyn ThreadRole<Machine>),
+        })
+    }
+    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        Ok(())
+    }
+}
+impl ProcessRole<Machine> for ProbeRole {
+    fn ending(&self, last: &mut LastOut<'_, Machine>, _: End) {
+        let old = self
+            .stdio
+            .with(&mut last.at(), |s, _| replace(&mut s.0, [None, None, None]));
+        drop(old);
+    }
+    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
+    fn oom_weight(&self) -> u8 {
+        1
+    }
+    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        Ok(())
+    }
+    fn describe(&self, _: &mut StallReport) {}
+}
+impl ThreadRole<Machine> for ProbeRole {
+    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
+        let kind = what.payload.first().copied().expect("kind byte");
+        match kind {
+            LOAD_FAILS => Err(StartError::BadProgram),
+            LOAD_BLOCKS => {
+                let never = Gate::<Never, ObjectL, Machine>::new(Never);
+                let _ = never.wait(&mut cx.at, &cx.me, (), Until::default());
+                // Even if `load` returns `Ok(())`, `has_loaded` sees the kill and reports `NotStarted(Killed)`.
+                Ok(())
+            }
+            LOAD_OOM => {
+                let frames = &Machine::memory().frames;
+                let mut held = Vec::new();
+                loop {
+                    match frames.take(&mut cx.at) {
+                        Ok(frame) => held.push(frame),
+                        Err(NoMemory) => return Err(StartError::NoMemory),
+                    }
+                }
+            }
+            HOARD_FRAMES => {
+                let frames = &Machine::memory().frames;
+                let mut held: Vec<Counted<Machine>> =
+                    iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
+                // Put back two 16-frame aligned runs (enough for 2 streams = 32 frames) plus 16 frames for space/load,
+                // leaving fewer than 4 stream buffers free so a second 2-stream launch cannot run alongside a leak.
+                held.sort_by_key(|f| f.frame().0);
+                let mut released_runs = 0;
+                let mut i = 0;
+                while i + 16 <= held.len() && released_runs < 3 {
+                    let base = held[i].frame().0;
+                    if base.is_multiple_of(16) && held[i + 15].frame().0 == base + 15 {
+                        drop(held.drain(i..i + 16));
+                        released_runs += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                assert_eq!(released_runs, 3, "expected 3 contiguous 16-frame runs");
+                let code = code(&[LEAVE]);
+                load_code(cx, &code)?;
+                let never = Gate::<Never, ObjectL, Machine>::new(Never);
+                let _ = never.wait(&mut cx.at, &cx.me, (), Until::default());
+                drop(held);
+                Ok(())
+            }
+            RUN_AND_EXIT => {
+                let code = code(&[LEAVE]);
+                load_code(cx, &code)
+            }
+            WAKE_ADMIT => {
+                let stdin = what.stdio[0].as_ref().expect("waker stdin");
+                let mut to = Transfer::new(&cx.space, one_byte_range());
+                let n = stdin
+                    .read(&mut cx.at, &cx.me, &mut to, Until::default())
+                    .expect("waker read gets EOF");
+                assert_eq!(n, 0, "host sends EOF to wake admit");
+                admit_go().with(&mut cx.at, |go, _| go.0 = true);
+                let code = code(&[LEAVE]);
+                load_code(cx, &code)
+            }
+            other => panic!("unexpected probe kind {other}"),
+        }
+    }
+    fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
+        cx.end_process(End {
+            how: How::Exited,
+            code: 0,
+        })
+    }
+    fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
+        unreachable!("probe never faults")
+    }
+    fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {}
+    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+}
+fn boot_probe(cpus: u32, ram: u64) -> carrick_ladder::fake_cpu::Host {
+    boot_with(cpus, ram, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            kinds.add(
+                at,
+                Probe {
+                    roles: Pool::new::<Machine>(),
+                },
+            )
+        })
+    })
+}
+
+/// Every way a launch can end before its program runs must close its streams and have those closes answered before
+/// reporting `NotStarted`: for input, for output, and for both, on 1 CPU and on 2 (#5043).
+fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
+    alone(name, || {
+        let mut host = boot_probe(cpus, 16 << 20);
+        let mut next_job = 1u32;
+
+        // 1. load fails (both Open answered promptly and Open held until the machine settles), admit fails, NoPersonality.
+        for stdio in [[1, 0, 0], [0, 1, 0], [1, 2, 3]] {
+            let expected_streams = stdio.iter().filter(|&&o| o != 0).count();
+            for (case, who, kind, why, hold_open) in [
+                (
+                    "load_fails_open_first",
+                    PROBE,
+                    LOAD_FAILS,
+                    StartError::BadProgram,
+                    false,
+                ),
+                (
+                    "load_fails_open_held",
+                    PROBE,
+                    LOAD_FAILS,
+                    StartError::BadProgram,
+                    true,
+                ),
+                (
+                    "admit_fails",
+                    PROBE,
+                    ADMIT_FAILS,
+                    StartError::BadProgram,
+                    false,
+                ),
+                (
+                    "no_personality",
+                    NOBODY,
+                    LOAD_FAILS,
+                    StartError::NoPersonality,
+                    false,
+                ),
+            ] {
+                let job = next_job;
+                next_job += 1;
+                launch_as(&mut host, who, job, stdio, &[kind]);
+
+                let mut opens: Vec<Asked> = Vec::new();
+                let mut closes: Vec<Asked> = Vec::new();
+                while let Some(asked) = host.next_request() {
+                    match asked.request {
+                        Request::Open { .. } => {
+                            if hold_open {
+                                opens.push(asked);
+                            } else {
+                                host.answer(asked, DONE);
+                            }
+                        }
+                        Request::Close { .. } => closes.push(asked),
+                        Request::Report { job: j, news } => {
+                            panic!(
+                                "cpus={cpus} {case} stdio={stdio:?}: Report({j:?}, {news:?}) arrived before Close was answered (opens_held={}, closes_held={})",
+                                opens.len(),
+                                closes.len()
+                            );
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+                if hold_open {
+                    assert_eq!(
+                        opens.len(),
+                        expected_streams,
+                        "cpus={cpus} {case}: held opens"
+                    );
+                    for open in opens.drain(..) {
+                        host.answer(open, DONE);
+                    }
+                    while let Some(asked) = host.next_request() {
+                        match asked.request {
+                            Request::Close { .. } => closes.push(asked),
+                            Request::Report { job: j, news } => {
+                                panic!(
+                                    "cpus={cpus} {case} stdio={stdio:?}: Report({j:?}, {news:?}) arrived before Close was answered (closes_held={})",
+                                    closes.len()
+                                );
+                            }
+                            other => panic!("unexpected request after Open: {other:?}"),
+                        }
+                    }
+                }
+                assert_eq!(
+                    closes.len(),
+                    expected_streams,
+                    "cpus={cpus} {case} stdio={stdio:?}: every stream closes before Report"
+                );
+                for close in closes.drain(..) {
+                    host.answer(close, DONE);
+                }
+                let mut reports = Vec::new();
+                while let Some(asked) = host.next_request() {
+                    match asked.request {
+                        Request::Report { job: j, news } => {
+                            reports.push((j, news));
+                            host.answer(asked, DONE);
+                        }
+                        other => panic!("unexpected request after Close: {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    reports,
+                    [(JobId(job), News::NotStarted(why))],
+                    "cpus={cpus} {case} stdio={stdio:?}"
+                );
+            }
+
+            // 1b. `admit` fails AFTER the host has already answered `Open` (forces undrained `stdio` drop to meet an
+            // already-open stream in `Job::follow`, on both 1 CPU and 2 CPUs without pinning a CPU).
+            let waker_job = next_job;
+            let fail_job = next_job + 1;
+            next_job += 2;
+            const WAKER_OFFER: u32 = 99;
+            launch_as(
+                &mut host,
+                PROBE,
+                waker_job,
+                [WAKER_OFFER, 0, 0],
+                &[WAKE_ADMIT],
+            );
+            let mut waker_stream = None;
+            let mut held_recv = None;
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Open { stream, offer } if offer == Offer(WAKER_OFFER) => {
+                        waker_stream = Some(stream);
+                        host.answer(asked, DONE);
+                    }
+                    Request::Recv { stream, .. } if Some(stream) == waker_stream => {
+                        held_recv = Some(asked);
+                    }
+                    other => panic!("cpus={cpus} admit_after_open waker setup: {other:?}"),
+                }
+            }
+            let waker_stream = waker_stream.expect("waker stream opened");
+            let held_recv = held_recv.expect("waker waiting on Recv");
+
+            launch_as(&mut host, PROBE, fail_job, stdio, &[ADMIT_AFTER_OPEN]);
+            let mut opens = 0usize;
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Open { .. } => {
+                        opens += 1;
+                        host.answer(asked, DONE);
+                    }
+                    other => {
+                        panic!("cpus={cpus} admit_after_open: unexpected before wake: {other:?}")
+                    }
+                }
+            }
+            assert_eq!(
+                opens, expected_streams,
+                "cpus={cpus} admit_after_open opens"
+            );
+            // Every `Open` reply has now been drained on its CPU. Send EOF to the waker so `admit` returns `BadProgram`.
+            host.answer(held_recv, DONE);
+            let mut closes = Vec::new();
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Close { stream, .. } if stream == waker_stream => {
+                        host.answer(asked, DONE);
+                    }
+                    Request::Close { .. } => closes.push(asked),
+                    Request::Report { job, news } if job == JobId(waker_job) => {
+                        assert!(matches!(news, News::Loaded | EXITED));
+                        host.answer(asked, DONE);
+                    }
+                    Request::Report { job: j, news } => {
+                        panic!(
+                            "cpus={cpus} admit_after_open stdio={stdio:?}: Report({j:?}, {news:?}) arrived before Close was answered (closes_held={})",
+                            closes.len()
+                        );
+                    }
+                    other => {
+                        panic!("cpus={cpus} admit_after_open: unexpected after wake: {other:?}")
+                    }
+                }
+            }
+            assert_eq!(
+                closes.len(),
+                expected_streams,
+                "cpus={cpus} admit_after_open stdio={stdio:?}: every stream closes before Report"
+            );
+            for close in closes {
+                host.answer(close, DONE);
+            }
+            let mut reports = Vec::new();
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Close { stream, .. } if stream == waker_stream => {
+                        host.answer(asked, DONE);
+                    }
+                    Request::Report { job, news } if job == JobId(waker_job) => {
+                        assert!(matches!(news, News::Loaded | EXITED));
+                        host.answer(asked, DONE);
+                    }
+                    Request::Report { job: j, news } if j == JobId(fail_job) => {
+                        reports.push((j, news));
+                        host.answer(asked, DONE);
+                    }
+                    other => {
+                        panic!("cpus={cpus} admit_after_open: unexpected after Close: {other:?}")
+                    }
+                }
+            }
+            assert_eq!(
+                reports,
+                [(JobId(fail_job), News::NotStarted(StartError::BadProgram))]
+            );
+
+            // 2. Killed while load is blocked.
+            let job = next_job;
+            next_job += 1;
+            launch_as(&mut host, PROBE, job, stdio, &[LOAD_BLOCKS]);
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Open { .. } => host.answer(asked, DONE),
+                    other => panic!("unexpected while load blocks: {other:?}"),
+                }
+            }
+            kill(&mut host, job);
+            let mut closes = Vec::new();
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Close { .. } => closes.push(asked),
+                    Request::Report { job: j, news } => {
+                        panic!(
+                            "cpus={cpus} load_killed stdio={stdio:?}: Report({j:?}, {news:?}) arrived before Close was answered"
+                        );
+                    }
+                    other => panic!("unexpected after kill: {other:?}"),
+                }
+            }
+            assert_eq!(
+                closes.len(),
+                expected_streams,
+                "cpus={cpus} load_killed closes"
+            );
+            for close in closes {
+                host.answer(close, DONE);
+            }
+            let mut reports = Vec::new();
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Report { job: j, news } => {
+                        reports.push((j, news));
+                        host.answer(asked, DONE);
+                    }
+                    other => panic!("unexpected after kill Close: {other:?}"),
+                }
+            }
+            assert_eq!(
+                reports,
+                [(JobId(job), News::NotStarted(StartError::Killed))]
+            );
+
+            // 3. Host refuses Open while load fails: no Close is sent, and NotStarted arrives cleanly.
+            let job = next_job;
+            next_job += 1;
+            launch_as(&mut host, PROBE, job, stdio, &[LOAD_FAILS]);
+            let mut reports = Vec::new();
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Open { .. } => host.answer(asked, refused(HostError::Closed)),
+                    Request::Close { .. } => panic!("Close sent for a refused Open"),
+                    Request::Report { job: j, news } => {
+                        reports.push((j, news));
+                        host.answer(asked, DONE);
+                    }
+                    other => panic!("unexpected on refused Open: {other:?}"),
+                }
+            }
+            assert_eq!(
+                reports,
+                [(JobId(job), News::NotStarted(StartError::BadProgram))]
+            );
+        }
+
+        stop(host);
+    })
+}
+#[test]
+fn a_failed_launch_closes_its_streams_before_reporting_on_one_cpu() {
+    failed_launch_closes_its_streams(
+        "a_failed_launch_closes_its_streams_before_reporting_on_one_cpu",
+        1,
+    )
+}
+#[test]
+fn a_failed_launch_closes_its_streams_before_reporting_on_two_cpus() {
+    failed_launch_closes_its_streams(
+        "a_failed_launch_closes_its_streams_before_reporting_on_two_cpus",
+        2,
+    )
+}
+
+/// An embedder that launches again at once after `NotStarted(NoMemory)` finds the failed launch's stream buffers and
+/// loaded pages already free, even before answering the `Report` (#5043).
+fn failed_launch_frees_its_memory(name: &str, cpus: u32) {
+    alone(name, || {
+        let mut host = boot_probe(cpus, 16 << 20);
+
+        // Warm pools with one normal 2-stream job.
+        launch_as(&mut host, PROBE, 1, [1, 2, 0], &[RUN_AND_EXIT]);
+        let mut warm = Vec::new();
+        while let Some(asked) = host.next_request() {
+            if let Request::Report { job, news } = asked.request {
+                warm.push((job, news));
+            }
+            host.answer(asked, DONE);
+        }
+        assert_eq!(warm, [(JobId(1), News::Loaded), (JobId(1), EXITED)]);
+
+        // Hold all frames except three 16-frame runs (48 frames = enough for one 2-stream launch, not two).
+        launch_as(&mut host, PROBE, 2, [0, 0, 0], &[HOARD_FRAMES]);
+        while let Some(asked) = host.next_request() {
+            host.answer(asked, DONE);
+        }
+
+        // Once `load` fails with NoMemory (2 streams), and once a 3-stream launch runs out of memory after opening
+        // its streams (before running).
+        for (fail_job, retry_job, stdio, kind) in
+            [(3, 4, [1, 2, 0], LOAD_OOM), (5, 6, [1, 2, 3], RUN_AND_EXIT)]
+        {
+            launch_as(&mut host, PROBE, fail_job, stdio, &[kind]);
+            let mut held_report = None;
+            let mut saw_open = 0usize;
+            let mut saw_close = 0usize;
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Open { .. } => {
+                        saw_open += 1;
+                        host.answer(asked, DONE);
+                    }
+                    Request::Close { .. } => {
+                        saw_close += 1;
+                        host.answer(asked, DONE);
+                    }
+                    Request::Report { job, news } if job == JobId(fail_job) => {
+                        assert_eq!(
+                            news,
+                            News::NotStarted(StartError::NoMemory),
+                            "cpus={cpus} job={fail_job}"
+                        );
+                        assert!(
+                            saw_open >= 2 && saw_close == saw_open,
+                            "cpus={cpus} job={fail_job}: every opened stream closed before NotStarted (open={saw_open}, close={saw_close})"
+                        );
+                        held_report = Some(asked);
+                        break;
+                    }
+                    other => panic!("unexpected for failing job {fail_job}: {other:?}"),
+                }
+            }
+            let held_report = held_report.expect("NotStarted report arrived");
+
+            // Launch again AT ONCE before even answering the Report: the failed launch's memory must already be free.
+            launch_as(&mut host, PROBE, retry_job, [1, 2, 0], &[RUN_AND_EXIT]);
+            host.answer(held_report, DONE);
+            let mut retry_news = Vec::new();
+            while let Some(asked) = host.next_request() {
+                if let Request::Report { job, news } = asked.request
+                    && job == JobId(retry_job)
+                {
+                    retry_news.push(news);
+                }
+                host.answer(asked, DONE);
+            }
+            assert_eq!(
+                retry_news,
+                [News::Loaded, EXITED],
+                "cpus={cpus} immediate relaunch after job {fail_job} failed"
+            );
+        }
+
+        // Release the hoarder and stop cleanly.
+        kill(&mut host, 2);
+        while let Some(asked) = host.next_request() {
+            host.answer(asked, DONE);
+        }
+        stop(host);
+    })
+}
+#[test]
+fn a_failed_launch_frees_its_memory_before_reporting_on_one_cpu() {
+    failed_launch_frees_its_memory(
+        "a_failed_launch_frees_its_memory_before_reporting_on_one_cpu",
+        1,
+    )
+}
+#[test]
+fn a_failed_launch_frees_its_memory_before_reporting_on_two_cpus() {
+    failed_launch_frees_its_memory(
+        "a_failed_launch_frees_its_memory_before_reporting_on_two_cpus",
+        2,
+    )
 }

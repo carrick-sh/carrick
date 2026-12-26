@@ -151,6 +151,14 @@ carrick_wire::mistakes! {
     /// all streams.
     FailsBeforeTheInputIsOpen => ["carrick-ladder a_launch_that_fails_beside_a_slow_input"
         says "is over, and an `Open` of it isn't answered"];
+    /// A failed launch waits only for `Open` on its outputs instead of waiting for `Close` to be answered.
+    FailedOutputReportsBeforeClose => [
+        "carrick-kernel model::launches::many::load_fails_output" says "Report arrived too early",
+        "carrick-kernel model::launches::one::load_fails_output" says "Report arrived too early",
+        "carrick-ladder a_failed_launch_closes_its_streams_before_reporting_on_one_cpu"
+            says "arrived before Close was answered",
+        "carrick-ladder a_failed_launch_closes_its_streams_before_reporting_on_two_cpus"
+            says "arrived before Close was answered"];
     /// Nobody closes an input before the host has brought bytes, which may be never.
     ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
     /// Once a CPU has heard that a stream is closed, the kernel expects nothing more about it. But another CPU may still have the answer
