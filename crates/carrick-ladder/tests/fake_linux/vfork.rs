@@ -986,3 +986,117 @@ fn an_execve_drains_its_closed_pipes_before_its_parent_goes_on() {
         },
     )
 }
+/// Two processes share `OfTheMemory` after a middle `vfork` borrower is killed. Process 1 runs `execve` on an ELF with a
+/// writable+executable segment while Process 4 sets `PR_SET_MDWE` on the shared memory.
+///
+/// Holding Process 1's CPU at `FakeCpu::activate` stops it inside `cx.commit_space` (`ActiveSpace::enter` ->
+/// `ThisCpu::enter` -> `Arch::activate`), which is strictly after `memory::has_only_old_code` has checked the MDWE rule
+/// and strictly before `me.begin_again` commits the new program's `OfTheMemory` rules (with no kernel locks held). Letting
+/// Process 4 call `PR_SET_MDWE` right then must not let the RWX binary start with `PR_GET_MDWE == 1`: `execve` reads the
+/// memory's rules once before the check and commits that same snapshot.
+#[test]
+fn an_execve_reads_the_mdwe_rule_once() {
+    const SET_MDWE: u64 = 65;
+    const GET_MDWE: u64 = 66;
+    let mut bad = Family::new();
+    let bad_begins = bad.here();
+    bad.asks([PRCTL, GET_MDWE, 0], NewCode::May.into());
+    bad.waits_for_a_good_one(4);
+    bad.waits_for_nobody();
+    bad.ends();
+    let bad_code = code(&bad.0);
+    let bad = linux_file(
+        &[
+            Part {
+                at: AT,
+                may: SegmentFlags(SegmentFlags::WRITE.0 | SegmentFlags::EXECUTE.0),
+                bytes: &bad_code,
+                len: PAGE,
+            },
+            Part {
+                at: OWN,
+                may: SegmentFlags::WRITE,
+                bytes: &[],
+                len: PAGE,
+            },
+        ],
+        AT + bad_begins.0 * Step::LEN,
+    );
+
+    let mut all = Family::new();
+    let last = all.here();
+    all.comes_to(SECOND);
+    all.asks([PRCTL, SET_MDWE, 1], ().into());
+    all.comes_to(FOURTH);
+    all.ends();
+    let middle = all.here();
+    all.lends(LIKE_POSIX_SPAWN, last, 4);
+    all.0.push(Step::Call([EXIT_GROUP, 4, 0]));
+    let killer = all.here();
+    all.comes_to(FIRST);
+    all.does([KILL, 3, SIGKILL]);
+    all.ends();
+    let begins = all.here();
+    all.forks(killer, 2);
+    all.lends(VFORK, middle, 3);
+    all.waits_for_one_that(3, SIGKILL);
+    all.waits_for_a_good_one(2);
+    all.comes_to(THIRD);
+    all.asks([EXECVE, FAR, 0], ().into());
+
+    let first = file(b"/bad\0", &all.0, begins.0);
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/bad",
+            ..File::unnamed(&bad)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("vfork::an_execve_reads_the_mdwe_rule_once", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        [FIRST, SECOND, THIRD, FOURTH]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let at = |place| {
+            held.iter()
+                .find(|(_, at)| *at == place)
+                .map(|(cpu, _)| *cpu)
+        };
+        let exec_cpu = at(THIRD).expect("process 1 before execve");
+        let _ = at(SECOND).expect("process 4 before PR_SET_MDWE");
+        host.hold_activates(exec_cpu);
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let activating = held
+            .iter()
+            .any(|(cpu, at)| *cpu == exec_cpu && *at != THIRD && *at != SECOND);
+        assert!(
+            activating,
+            "process 1 should stop at space activation between check and commit: {held:x?}"
+        );
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            host.held().iter().any(|(_, at)| *at == FOURTH),
+            "process 4 should have set PR_SET_MDWE while process 1 is held: {:x?}",
+            host.held()
+        );
+        host.let_go_activates(exec_cpu);
+        host.let_go(FOURTH);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "the RWX program ran with PR_GET_MDWE set: {:?}",
+            slow.news
+        );
+        stop(host)
+    })
+}

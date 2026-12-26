@@ -71,7 +71,8 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let New { space, start, name } = new_program_for(cx, me, args)?;
-    if !memory::has_only_old_code(&space, cx, me)? {
+    let before = me.about().its_memory(&mut cx.at, |its| *its);
+    if !memory::has_only_old_code(&space, cx, before.new_code())? {
         return Err(Errno::EACCES.into());
     }
     let memory = new_memory(cx, me)?;
@@ -84,7 +85,7 @@ where
     })?;
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
-    me.begin_again(&mut cx.at, memory, name);
+    me.begin_again(&mut cx.at, memory, before, name);
     if wrong!(AnExecForgetsItsAlert) {
         let _forgotten = cx.me.word().take_attention();
     }
