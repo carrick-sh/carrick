@@ -56,14 +56,32 @@ pub use {
 
 use std::{ops::ControlFlow, path::Path, time::Duration};
 
-/// How much of what a registry sends we take.
+/// How much of what a registry sends we take, and how long we wait for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// The most bytes that an image may have, as it is in the registry. Unpacked it's larger.
+    /// The most bytes that an image may have, as it is in the registry: the sum of the sizes of its settings and
+    /// distinct layers, packed. Unpacked it can be larger (see [`TreeLimits::unpacked`]). A manifest or settings file
+    /// never exceeds 4 MiB, and a token never exceeds 64 KiB, whatever this says.
     pub image: u64,
-    /// How long a registry may say nothing at all. After that the pull is over. All that isn't a layer, such as a
-    /// manifest, has to be here whole by then.
+    /// How long a registry may say nothing at all, or take for one step of the transfer. After that the pull ends with
+    /// [`Error::Silent`].
+    ///
+    /// This covers name lookup, connecting (including any proxy `CONNECT` and the TLS handshake), and each whole
+    /// manifest, manifest list, redirect response, or token exchange. For a blob (an image's settings or a layer), the
+    /// response headers must arrive within `silence`, and then each piece must arrive within `silence`. On HTTP a piece
+    /// is whatever the socket yields; on HTTPS a piece is a whole TLS record, up to 16 KiB, which must arrive whole
+    /// within `silence` (with the default of 60 seconds, the slowest line that works is about 270 bytes a second).
+    ///
+    /// Time spent inside the caller's [`Watch`] callback does not count against `silence`.
     pub silence: Duration,
+    /// How long one whole [`Store::pull`] may take from start to finish, including name lookup, connecting, the TLS
+    /// handshake, redirects, token exchanges and retries, every manifest and blob, and any time spent waiting or inside
+    /// [`Watch`]. After that the pull ends with [`Error::TookTooLong`].
+    ///
+    /// A local store lock (`blobs.lock` or `names.lock`) has no OS timer of its own, so a pull blocked on another
+    /// process's clean-up or removal checks this limit as soon as the lock is free (and notifies [`Step::Waits`] before
+    /// blocking so the caller can stop immediately).
+    pub pull: Duration,
 }
 
 impl Limits {
@@ -73,10 +91,14 @@ impl Limits {
 }
 
 impl Default for Limits {
+    /// 64 GiB packed, 60 seconds of silence (about 270 bytes a second for a 16 KiB TLS record), and 30 minutes for a
+    /// whole pull. Thirty minutes is long enough for a multi-gigabyte image on a modest 10 Mbps connection (about 2.2
+    /// GiB, or over 20 GiB at 100 Mbps), yet keeps a slow or hostile registry from holding a pull open for hours.
     fn default() -> Limits {
         Limits {
             image: 64 << 30,
             silence: Duration::from_secs(60),
+            pull: Duration::from_secs(30 * 60),
         }
     }
 }

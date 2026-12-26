@@ -2,7 +2,7 @@
 use crate::{Digest, Name, Platform};
 use carrick_linux::PackError;
 use carrick_wire::wrong;
-use std::{fmt, io, path::PathBuf};
+use std::{fmt, io, path::PathBuf, time::Duration};
 use ureq::http::StatusCode;
 
 /// Why there is no image, or why one is still there. None of these has a token in it.
@@ -72,6 +72,11 @@ pub enum Error {
     Silent {
         /// Whom we were waiting for.
         host: String,
+    },
+    /// The whole pull took longer than [`Limits::pull`](crate::Limits::pull) allows.
+    TookTooLong {
+        /// The most time that the pull was allowed to take.
+        most: Duration,
     },
     /// A redirect, or an address of a token server, that nobody should follow.
     BadAddress {
@@ -185,6 +190,7 @@ impl fmt::Display for Error {
                 }
             }
             Error::Silent { host } => write!(f, "{host} doesn't answer any more"),
+            Error::TookTooLong { most } => write!(f, "the pull took longer than {most:?}"),
             Error::BadAddress { host, why } => {
                 write!(f, "{host} sent us to an address that we don't go to: {why}")
             }

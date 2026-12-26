@@ -278,3 +278,42 @@ fn a_record_may_come_in_pieces() {
         "a handshake: {got}"
     );
 }
+
+/// The whole-pull time limit also bounds the TLS handshake when `pull` is shorter than `silence`.
+#[test]
+fn a_pull_limit_stops_a_slow_tls_pull() {
+    use std::time::Duration;
+
+    if let Some(folder) = that_folder() {
+        let store = Store::open(&folder).unwrap();
+        let short = Limits {
+            silence: Duration::from_secs(60),
+            pull: Duration::from_millis(250),
+            ..Limits::default()
+        };
+        return say(&in_words(store.pull(&that_name(), CPU, &short, &mut on)));
+    }
+    let ours = Issuer::new();
+    let (front, folder) = (Registry::new(), Folder::new());
+    front.add("a", "1", &image(CPU, &["one"]));
+    // The head of a 16 KiB handshake record, dripping for ~1.5s (well under `silence`, past `pull`).
+    let door = Door::new(|mut caller| {
+        let mut hello = Acceptor::default();
+        while matches!(hello.accept(), Ok(None)) {
+            if hello.read_tls(&mut caller)? == 0 {
+                return Ok(());
+            }
+        }
+        caller.write_all(&[0x16, 3, 3, 0x40, 0])?;
+        drips(&mut caller, [2; 60].chunks(1))
+    });
+    leads_to(&front, &door, b"one");
+    let test = "secure::a_pull_limit_stops_a_slow_tls_pull";
+    let mut other = Other::who_trusts(&ours.file(&folder), test, &folder, &front.name("a:1"));
+    let got = other.step();
+    other.kill();
+    assert!(
+        got.contains("the pull took longer than"),
+        "a slow TLS handshake went past `Limits::pull`: {got}"
+    );
+}

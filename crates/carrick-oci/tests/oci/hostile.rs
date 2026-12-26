@@ -611,6 +611,340 @@ fn a_layer_may_take_its_time() {
     assert!(!first && contents(&pulled) == [long]);
 }
 
+/// A watcher that pauses longer than `silence` in the middle of a piece does not count against an honest server.
+#[test]
+fn a_watchers_pause_is_not_the_servers_silence() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Mutex, mpsc};
+
+    let (begun_tx, begun_rx) = mpsc::channel();
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let begun_rx = Mutex::new(begun_rx);
+    let paused_rx = Mutex::new(paused_rx);
+
+    let layer = b"one";
+    let door = Door::new(move |mut caller| {
+        let mut lines = BufReader::new(caller.try_clone()?).lines();
+        for line in &mut lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        // Send only the headers first so `Step::Begins` runs before the partial piece arrives.
+        caller.write_all(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )?;
+        caller.flush()?;
+        if begun_rx.lock().unwrap().recv().is_err() {
+            return Ok(());
+        }
+        // Send an incomplete chunk header so the client gets bytes, has no full piece yet, and asks the watcher.
+        caller.write_all(b"3;a")?;
+        caller.flush()?;
+        // Wait until the watcher says it is in its pause, then send the rest immediately.
+        if paused_rx.lock().unwrap().recv().is_err() {
+            return Ok(());
+        }
+        caller.write_all(b"b\r\none\r\n0\r\n\r\n")?;
+        caller.flush()?;
+        let _ = sent_tx.send(());
+        Ok(())
+    });
+
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["one"]));
+    let target = format!("http://{}{}", door.address, blob_path(layer));
+    registry.reply(&blob_path(layer), Reply::Redirect(target));
+
+    let limits = Limits {
+        silence: Duration::from_millis(400),
+        ..Limits::default()
+    };
+    let digest = Digest::of(layer);
+    let mut paused = false;
+    let store = Store::open(folder.path()).unwrap();
+    let pulled = store.pull(&name(&registry, "a:1"), CPU, &limits, &mut |step| {
+        if matches!(step, Step::Begins { what: What::Blob(it), .. } if *it == digest) {
+            begun_tx.send(()).unwrap();
+        } else if matches!(
+            step,
+            Step::Has {
+                what: What::Blob(it),
+                bytes: 0,
+                ..
+            } if *it == digest
+        ) && !paused
+        {
+            paused = true;
+            paused_tx.send(()).unwrap();
+            // Wait until the server has already sent the rest of the piece, then pause longer than `silence`.
+            sent_rx.recv().unwrap();
+            #[expect(clippy::disallowed_methods, reason = "that time goes by is the event")]
+            std::thread::sleep(limits.silence + Duration::from_millis(200));
+        }
+        ControlFlow::Continue(())
+    });
+    let pulled = pulled.expect("the watcher's pause counted against the registry");
+    assert!(paused, "the watcher never paused in the middle of a piece");
+    assert_eq!(contents(&pulled), ["one"]);
+}
+
+/// One limit covers a whole pull from start to finish: steady pieces, redirects, tokens, multiple layers, silence, and
+/// waiting together cannot keep it going past `Limits::pull`.
+#[test]
+fn a_pull_has_a_time_limit() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    /// Waits for `pause`, or returns `false` at once if the client has closed the connection.
+    fn pause_or_gone(caller: &mut TcpStream, pause: Duration) -> std::io::Result<bool> {
+        caller.set_read_timeout(Some(pause))?;
+        let gone = caller.read(&mut [0]).is_ok_and(|n| n == 0);
+        caller.set_read_timeout(None)?;
+        Ok(!gone)
+    }
+
+    let check_limit = |why: Error, expected: Duration, what: &str| {
+        assert!(
+            matches!(why, Error::TookTooLong { most } if most == expected),
+            "{what}: {why}"
+        );
+    };
+
+    // 1. Steady pieces of a layer: every chunk arrives well within `silence`, yet the whole layer exceeds `pull`.
+    let layer = b"0123456789";
+    let door = Door::new(move |mut caller| {
+        let mut lines = BufReader::new(caller.try_clone()?).lines();
+        for line in &mut lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        caller.write_all(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )?;
+        for byte in layer {
+            caller.write_all(&[b'1', b'\r', b'\n', *byte, b'\r', b'\n'])?;
+            caller.flush()?;
+            if !pause_or_gone(&mut caller, Duration::from_millis(60))? {
+                return Ok(());
+            }
+        }
+        caller.write_all(b"0\r\n\r\n")
+    });
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["0123456789"]));
+    let target = format!("http://{}{}", door.address, blob_path(layer));
+    registry.reply(&blob_path(layer), Reply::Redirect(target));
+    let pull_limit = Duration::from_millis(250);
+    let limits = Limits {
+        silence: Duration::from_secs(60),
+        pull: pull_limit,
+        ..Limits::default()
+    };
+    let store = Store::open(folder.path()).unwrap();
+    let why = store
+        .pull(&name(&registry, "a:1"), CPU, &limits, &mut on)
+        .expect_err("the pull went on past its limit");
+    check_limit(why, pull_limit, "steady layer pieces");
+    assert_eq!(folder.files("partial"), [""; 0]);
+
+    // 2. Token exchange plus redirects: every hop is well under `silence`, yet together they exceed `pull`.
+    let made = image(CPU, &["one"]);
+    let manifest_bytes = made.manifest.clone();
+    let settings_bytes = made.blobs[0].clone();
+    let layer_bytes = made.blobs[1].clone();
+    let settings_path = blob_path(&settings_bytes);
+    let one_path = blob_path(&layer_bytes);
+    let door = Door::new(move |mut caller| {
+        let addr = caller.local_addr()?;
+        let mut lines = BufReader::new(caller.try_clone()?).lines();
+        let first = lines.next().unwrap_or(Ok(String::new()))?;
+        let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+        let mut has_auth = false;
+        for line in &mut lines {
+            let line = line?;
+            if line.is_empty() {
+                break;
+            }
+            if line.to_ascii_lowercase().starts_with("authorization:") {
+                has_auth = true;
+            }
+        }
+        let write_body = |caller: &mut TcpStream, body: &[u8]| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            caller.write_all(head.as_bytes())?;
+            caller.write_all(body)
+        };
+        if path == "/v2/a/manifests/1" && !has_auth {
+            let head = format!(
+                "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"http://{addr}/token\"\r\nContent-Length: 0\r\n\r\n"
+            );
+            return caller.write_all(head.as_bytes());
+        }
+        if !pause_or_gone(&mut caller, Duration::from_millis(100))? {
+            return Ok(());
+        }
+        if path.starts_with("/token") {
+            return write_body(&mut caller, br#"{"token":"secret"}"#);
+        }
+        let redirect = |caller: &mut TcpStream, to: &str| {
+            let head = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nConnection: close\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+            );
+            caller.write_all(head.as_bytes())
+        };
+        match path.as_str() {
+            "/v2/a/manifests/1" => redirect(&mut caller, "/hop/1"),
+            "/hop/1" => redirect(&mut caller, "/hop/2"),
+            "/hop/2" => redirect(&mut caller, "/hop/3"),
+            "/hop/3" => write_body(&mut caller, &manifest_bytes),
+            p if p == settings_path => write_body(&mut caller, &settings_bytes),
+            p if p == one_path => write_body(&mut caller, &layer_bytes),
+            _ => caller.write_all(
+                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            ),
+        }
+    });
+    let folder = Folder::new();
+    let store = Store::open(folder.path()).unwrap();
+    let target_name: Reference = format!("{}/a:1", door.address).parse().unwrap();
+    let why = store
+        .pull(&target_name, CPU, &limits, &mut on)
+        .expect_err("the pull went on past its limit");
+    check_limit(why, pull_limit, "token and redirects");
+
+    // 3. Multiple layers: each layer answers well within `silence`, yet all layers together exceed `pull`.
+    let multi = image(CPU, &["l1", "l2", "l3", "l4", "l5"]);
+    let multi_blobs: std::collections::BTreeMap<String, Vec<u8>> = multi
+        .blobs
+        .iter()
+        .map(|b| (blob_path(b), b.clone()))
+        .collect();
+    let multi_manifest = multi.manifest.clone();
+    let door = Door::new(move |mut caller| {
+        let mut lines = BufReader::new(caller.try_clone()?).lines();
+        let first = lines.next().unwrap_or(Ok(String::new()))?;
+        let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+        for line in &mut lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        if let Some(body) = multi_blobs.get(&path) {
+            if !pause_or_gone(&mut caller, Duration::from_millis(80))? {
+                return Ok(());
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            caller.write_all(head.as_bytes())?;
+            return caller.write_all(body);
+        }
+        if path == "/v2/a/manifests/1" {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                multi_manifest.len()
+            );
+            caller.write_all(head.as_bytes())?;
+            return caller.write_all(&multi_manifest);
+        }
+        caller
+            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    });
+    let folder = Folder::new();
+    let store = Store::open(folder.path()).unwrap();
+    let target_name: Reference = format!("{}/a:1", door.address).parse().unwrap();
+    let why = store
+        .pull(&target_name, CPU, &limits, &mut on)
+        .expect_err("the pull went on past its limit");
+    check_limit(why, pull_limit, "multiple layers");
+
+    // 4. Silent server when `pull` is shorter than `silence`: gives up at `pull`, not `silence`.
+    for path in ["/v2/a/manifests/1", &blob_path(b"one")] {
+        let (registry, folder) = (Registry::new(), Folder::new());
+        registry.add("a", "1", &made);
+        registry.reply(path, Reply::Silence);
+        let short = Limits {
+            silence: Duration::from_secs(60),
+            pull: Duration::from_millis(150),
+            ..Limits::default()
+        };
+        let why = refused_with(&registry, &folder, &short);
+        check_limit(why, short.pull, path);
+    }
+
+    // 5. A zero pull limit fails at once without asking the registry anything.
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &made);
+    let zero = Limits {
+        pull: Duration::ZERO,
+        ..Limits::default()
+    };
+    let why = refused_with(&registry, &folder, &zero);
+    check_limit(why, Duration::ZERO, "zero pull limit");
+    assert!(registry.asked().is_empty(), "asked with zero pull limit");
+
+    // 6. Time spent waiting in the watcher still counts toward the whole pull limit.
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &made);
+    let short = Limits {
+        silence: Duration::from_secs(60),
+        pull: Duration::from_millis(150),
+        ..Limits::default()
+    };
+    let store = Store::open(folder.path()).unwrap();
+    let mut waited = false;
+    let why = store
+        .pull(&name(&registry, "a:1"), CPU, &short, &mut |step| {
+            if matches!(step, Step::Begins { .. }) && !waited {
+                waited = true;
+                #[expect(clippy::disallowed_methods, reason = "that time goes by is the event")]
+                std::thread::sleep(short.pull + Duration::from_millis(100));
+            }
+            ControlFlow::Continue(())
+        })
+        .expect_err("the pull went on past its limit");
+    check_limit(why, short.pull, "watcher pause past pull limit");
+}
+
+/// An error response's body is never read, so a server that stalls after a 500 status cannot hold up the pull.
+#[test]
+fn an_error_body_is_not_read() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Mutex;
+
+    let held = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let keep = held.clone();
+    let door = Door::new(move |mut caller| {
+        let mut lines = BufReader::new(caller.try_clone()?).lines();
+        for line in &mut lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        caller.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 1000000\r\n\r\n",
+        )?;
+        caller.flush()?;
+        keep.lock().unwrap().push(caller);
+        Ok(())
+    });
+    let folder = Folder::new();
+    let store = Store::open(folder.path()).unwrap();
+    let target_name: Reference = format!("{}/a:1", door.address).parse().unwrap();
+    let why = store
+        .pull(&target_name, CPU, &Limits::default(), &mut on)
+        .unwrap_err();
+    assert!(matches!(why, Error::Refused { .. }), "{why}");
+    held.lock().unwrap().clear();
+}
+
 /// An error goes to somebody's terminal, and part of its text is the registry's.
 #[test]
 fn an_error_is_plain_text() {
