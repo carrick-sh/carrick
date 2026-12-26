@@ -1,0 +1,33 @@
+{
+  "program": "statfs",
+  "arch": "aarch64",
+  "program_sha256": "35080155c5a7adce43e19f544b82fa5ff187f128565de70d39dfb3a4f9cc4bfa",
+  "args": [
+    "links"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "6a3f817d8ba7c87438bde47a8915f997744db95e5e208c8daee6315a615c7ca9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 150,
+  "stdout_sha256": "290974b26410b15a9c94ddf44da603bde9e9a45c345ca6fa2c99956efa189a0c",
+  "stdout": "links\n  to a file 1\n  to a folder 1\n  to a folder, and a slash 1\n  to nothing -2\n  to itself -40\n  to a file, and a slash -20\n  the place of a link 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "995f0c2cd081bd15dbb44dcc0316b3ae01a7997c5101064c37cd90182e9ae983",
+    "noticed": [
+      43,
+      44,
+      56,
+      64
+    ],
+    "unnoticed": []
+  }
+}
