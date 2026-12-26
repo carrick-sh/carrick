@@ -2,7 +2,10 @@
 //! call's other answers are compared with real Linux: `descriptors` and `tests/linux.rs` in `carrick-ladder`.
 extern crate std;
 
-use crate::{Arg, Base, Linux, LinuxRegs};
+use crate::{
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+};
 use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
@@ -16,14 +19,15 @@ use carrick_ladder::{
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, Iovec, LINUX, SegmentBase,
-    ThreadName, Word, X86_64, x86_64::*,
+    Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, FrameBuf, FramePlaces,
+    FrameView, Iovec, LINUX, RegVal, SegmentBase, ThreadName, Word, X86_64, frame, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
     Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
     low_half,
+    x86::{MxcsrBits, XSave},
 };
 use core::{
     ffi::CStr,
@@ -47,6 +51,7 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
+    type CanLoad = MxcsrBits;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
     fn can() -> CpuCan {
@@ -87,6 +92,9 @@ impl LinuxRegs for FakeRegs {
         self.call[0] = a.register();
         ANSWERS.lock().unwrap().push(a.register().cast_signed())
     }
+    fn again(&mut self) {
+        self.pc = self.pc.wrapping_sub(Step::LEN)
+    }
     fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
         unreachable!("no program here forks")
     }
@@ -96,6 +104,118 @@ impl LinuxRegs for FakeRegs {
     }
     fn sp(&self) -> Word {
         Word::from(self.sp)
+    }
+    fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
+        frame::x86_64::frame_below(chosen)
+    }
+    fn write_frame(&self, extra: &FakeExtra, inputs: &FrameInputs<'_>, into: FrameBuf<'_>) -> bool {
+        let mut xsave = XSave {
+            xstate_bv: 7,
+            ..XSave::default()
+        };
+        xsave.xmm[0][0] = extra.0;
+        let regs = frame::x86_64::RegsImage {
+            r8: RegVal::ZERO,
+            r9: RegVal::ZERO,
+            r10: RegVal::ZERO,
+            r11: RegVal::ZERO,
+            r12: RegVal::new(self.turns),
+            r13: RegVal::ZERO,
+            r14: RegVal::ZERO,
+            r15: RegVal::ZERO,
+            rdi: RegVal::new(self.call[1]),
+            rsi: RegVal::new(self.call[2]),
+            rbp: RegVal::ZERO,
+            rbx: RegVal::ZERO,
+            rdx: RegVal::ZERO,
+            rax: RegVal::new(self.call[0]),
+            rcx: RegVal::ZERO,
+            rsp: RegVal::new(self.sp),
+            rip: RegVal::new(self.pc),
+            eflags: RegVal::ZERO,
+        };
+        frame::x86_64::write_frame(
+            into,
+            &frame::x86_64::FrameData {
+                places: inputs.places,
+                restorer: inputs.restorer,
+                regs: &regs,
+                stack: inputs.stack,
+                mask: inputs.mask,
+                info: inputs.info,
+                vectors: &xsave,
+            },
+        )
+    }
+    fn begin_handler(&mut self, how: &Begins) {
+        self.pc = how.handler.get();
+        self.sp = how.places.context.get();
+        self.call = [
+            u64::from(how.signal.get()),
+            how.places.info.get(),
+            how.places.context.get(),
+        ];
+        self.turns = 0;
+    }
+    fn reset_handler_extra(extra: &mut FakeExtra) {
+        extra.0 = 0;
+    }
+    fn sigreturn_context(&self) -> Option<SigreturnRead> {
+        let at = UserVa::new(self.sp)?;
+        let last = self
+            .sp
+            .checked_add((frame::x86_64::UCONTEXT_LEN - 1) as u64)?;
+        UserVa::new(last)?;
+        Some(SigreturnRead {
+            at,
+            len: frame::x86_64::UCONTEXT_LEN,
+        })
+    }
+    /// The bits that every CPU has.
+    fn can_load(_: &FakeExtra) -> MxcsrBits {
+        MxcsrBits::of(&XSave {
+            mxcsr_mask: 0xffff,
+            ..XSave::default()
+        })
+    }
+    fn sigreturn_validate(
+        stage: SigreturnStage,
+        room: FrameView<'_>,
+        bits: MxcsrBits,
+    ) -> Result<SigreturnStep, SigreturnFailed> {
+        <carrick_cpu_x86::Regs as LinuxRegs>::sigreturn_validate(stage, room, bits)
+    }
+    fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady {
+        let uc = carrick_wire::must(frame::x86_64::read_ucontext(room), "validated ucontext");
+        self.pc = uc.regs.rip.get();
+        self.sp = uc.regs.rsp.get();
+        self.call = [uc.regs.rax.get(), uc.regs.rdi.get(), uc.regs.rsi.get()];
+        self.turns = uc.regs.r12.get();
+        SigreturnReady {
+            mask: uc.mask,
+            stack: uc.stack,
+            restored_sp: uc.regs.rsp.word(),
+        }
+    }
+    fn sigreturn_apply_extra(extra: &mut FakeExtra, room: FrameView<'_>, mode: RestoreVectors) {
+        let (fp_mode, slice_len) = match mode {
+            RestoreVectors::Reset => (frame::x86_64::FpstateMode::Reset, 0),
+            RestoreVectors::Legacy => (
+                frame::x86_64::FpstateMode::LegacyOnly,
+                frame::x86_64::FXSAVE_LEN,
+            ),
+            RestoreVectors::Extended => (
+                frame::x86_64::FpstateMode::Extended,
+                frame::x86_64::FPSTATE_LEN,
+            ),
+            RestoreVectors::Arm64(_) => return,
+        };
+        let mut xsave = XSave::default();
+        let view = room
+            .slice(frame::x86_64::UCONTEXT_LEN, slice_len)
+            .unwrap_or(room);
+        frame::x86_64::apply_fpstate(fp_mode, view, &mut xsave);
+        extra.0 = xsave.xmm[0][0];
     }
 }
 const WHOLE: u64 = 1;
@@ -123,6 +243,33 @@ pub(crate) fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
         unreachable!("a call is one")
     };
     Step::Call([number | one >> 32 << 32 | two >> 32 << 47, first, second])
+}
+
+/// Installs a handler for `signal` that stores `1` at `handled_at` and returns through `rt_sigreturn`.
+/// Wraps `body` by placing the 2-step handler behind an explicit `exit_group(0)` at the end.
+pub(crate) fn with_handler(
+    signal: u32,
+    action_at: u32,
+    handled_at: u32,
+    body: &[Step],
+) -> Vec<Step> {
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let setup_len = 6usize;
+    let handler_idx = setup_len + body.len() + 1;
+    let entry = u64::from(CODE) + handler_idx as u64 * Step::LEN;
+    let setup = [
+        Step::Store(handled_at.into(), 0),
+        Step::Store(action_at.into(), entry),
+        Step::Store((action_at + 8).into(), SA_RESTORER),
+        Step::Store((action_at + 16).into(), entry),
+        Step::Store((action_at + 24).into(), 0),
+        call(SYS_RT_SIGACTION, [signal, action_at, 0, 8]),
+    ];
+    let handler = [
+        Step::Store(handled_at.into(), 1),
+        call(SYS_RT_SIGRETURN, []),
+    ];
+    [&setup[..], body, &[call(SYS_EXIT_GROUP, [0])], &handler[..]].concat()
 }
 
 /// fork(2), and then the parent does something else than the child, which ends after that.
@@ -812,4 +959,76 @@ fn the_first_mistake_counts() {
         assert_eq!(answers, want, "Linux's order");
         stop(host)
     })
+}
+
+/// Real `dup2` and `dup3` syscalls over an already-open descriptor allocate no memory,
+/// close the old file (pipe write end -> EOF) exactly once, and apply `O_CLOEXEC`.
+#[test]
+fn dup2_and_dup3_over_an_open_descriptor_need_no_memory() {
+    const F_GETFD: u32 = 1;
+    const FD_CLOEXEC: i64 = 1;
+    const O_CLOEXEC: u32 = 0o2_000_000;
+    const PIPE_READ: u32 = 3;
+    const PIPE_WRITE: u32 = 4;
+    alone(
+        "calls::dup2_and_dup3_over_an_open_descriptor_need_no_memory",
+        || {
+            let mut host = boot();
+            let ends = DATA + 1024;
+            let buf = DATA + 1040;
+            let go = DATA + 1056;
+            let done = DATA + 1064;
+            let steps = [
+                call(SYS_PIPE, [ends]),
+                Step::Load(go.into()),
+                // Overwrite sole write end (fd 4) with fd 0 using dup2: clears cloexec, closes pipe write end.
+                call(SYS_DUP2, [0, PIPE_WRITE]),
+                call(SYS_FCNTL, [PIPE_WRITE, F_GETFD]),
+                // Reading from pipe read end must see EOF (0) immediately, proving old fd 4 was closed.
+                call(SYS_READ, [PIPE_READ, buf, 1]),
+                // Overwrite open fd 4 with dup3 + O_CLOEXEC.
+                call(SYS_DUP3, [0, PIPE_WRITE, O_CLOEXEC]),
+                call(SYS_FCNTL, [PIPE_WRITE, F_GETFD]),
+                // Overwrite open fd 4 with dup2: clears O_CLOEXEC.
+                call(SYS_DUP2, [0, PIPE_WRITE]),
+                call(SYS_FCNTL, [PIPE_WRITE, F_GETFD]),
+                // Same descriptor twice with dup2: no-op.
+                call(SYS_DUP2, [PIPE_WRITE, PIPE_WRITE]),
+                Step::Load(done.into()),
+            ];
+            let program = program(&steps, &[]);
+            host.hold(go.into());
+            host.hold(done.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux(&mut host, 1, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped before dup2");
+            let before = host.counts()[Count::PieceOut as usize];
+            host.let_go(go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped after dup2/dup3");
+            let after = host.counts()[Count::PieceOut as usize];
+            host.let_go(done.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+            assert_eq!(
+                after, before,
+                "dup2/dup3 over an open descriptor must take no heap pieces"
+            );
+            let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+            let want = [
+                0,
+                i64::from(PIPE_WRITE),
+                0,
+                0,
+                i64::from(PIPE_WRITE),
+                FD_CLOEXEC,
+                i64::from(PIPE_WRITE),
+                0,
+                i64::from(PIPE_WRITE),
+            ];
+            assert_eq!(answers, want, "dup2/dup3 without memory");
+            stop(host)
+        },
+    )
 }

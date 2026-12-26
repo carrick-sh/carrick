@@ -1,0 +1,32 @@
+{
+  "program": "mxcsr_bits",
+  "arch": "x86_64",
+  "program_sha256": "c345d03d6d4f1066216d0451d828a88a3701d599a3244a7eb3af765cc5dcce55",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 82,
+  "stdout_sha256": "8d683d532e7b68e00bfc1837a126a3cce388a0d919f5283624f2c5d2c837726a",
+  "stdout": "it has sent itself a signal 0\n  the handler has run 1\n  each bit is there still 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5324afa73363f8dec5704dfba38d39bae338e2cd78b9b486a72276e756d603df",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}

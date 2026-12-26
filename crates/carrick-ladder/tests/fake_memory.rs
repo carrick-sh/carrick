@@ -5563,3 +5563,43 @@ fn too_little_for_16_cpus() {
         })
     })
 }
+/// A whole write across a page edge checks the first page before it makes the second one ready: if the first is missing
+/// or read-only, the second stays untouched and tight memory still answers Fault rather than NoMemory.
+#[test]
+fn a_whole_write_checks_the_first_page_first() {
+    alone("a_whole_write_checks_the_first_page_first", || {
+        once(16 << 20, |cx| {
+            let space = Active::own(cx);
+            let page0 = pages(1, 1).start;
+            let page1 = pages(2, 1).start;
+            map(cx, &space, Some(page1), 1, WRITE).expect("room");
+            let straddle = range_of(page1.get() - 2, 4).expect("straddles a page edge");
+            let mut word = [1u8, 2, 3, 4];
+            for (kind, map_first) in [("unmapped", false), ("read-only", true)] {
+                if map_first {
+                    map(cx, &space, Some(page0), 1, READ).expect("room");
+                }
+                let (oom, _) = Refuse::From(0).during(|| {
+                    let mut to = Transfer::new(&space, straddle);
+                    to.put_whole(&mut cx.at, &cx.me, &Racy::of(&mut word))
+                });
+                assert!(
+                    matches!(oom, Err(AccessError::Fault { done: 0 })),
+                    "{kind} first page under no memory: got {oom:?}"
+                );
+                let before = out(Count::FrameOut, Count::FrameBack);
+                let mut to = Transfer::new(&space, straddle);
+                let got = to.put_whole(&mut cx.at, &cx.me, &Racy::of(&mut word));
+                let after = out(Count::FrameOut, Count::FrameBack);
+                assert!(
+                    matches!(got, Err(AccessError::Fault { done: 0 })),
+                    "{kind} first page with memory: got {got:?}"
+                );
+                assert_eq!(
+                    after, before,
+                    "{kind} first page must not touch the second page"
+                );
+            }
+        })
+    })
+}

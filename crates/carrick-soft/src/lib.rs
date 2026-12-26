@@ -165,6 +165,48 @@ pub use tlb::*;
 ))]
 pub use walker::*;
 
+/// A soft CPU (or its running state) that must be marked broken if a panic
+/// unwinds out of running or stepping it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub trait GuardedCpu {
+    /// Called only on unwind when `work` in [`guard_panic`] panics.
+    fn break_on_panic(&mut self);
+}
+
+/// Runs `work` on `target`. If `work` panics, the guard's drop marks `target`
+/// broken before the panic goes on to the caller.
+///
+/// Normal returns disarm the guard at zero cost: the drop glue lives only on
+/// the unwind path.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+pub fn guard_panic<T: GuardedCpu, R>(target: &mut T, work: impl FnOnce(&mut T) -> R) -> R {
+    struct PanicGuard<'a, T: GuardedCpu> {
+        target: &'a mut T,
+        armed: bool,
+    }
+    impl<T: GuardedCpu> Drop for PanicGuard<'_, T> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.target.break_on_panic();
+            }
+        }
+    }
+    let mut guard = PanicGuard {
+        target,
+        armed: true,
+    };
+    let result = work(guard.target);
+    guard.armed = false;
+    result
+}
+
 /// Some microseconds, which is long enough for another CPU to answer. Only a planted mistake takes its time.
 #[doc(hidden)]
 pub fn linger() {

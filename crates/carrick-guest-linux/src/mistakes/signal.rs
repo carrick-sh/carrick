@@ -16,9 +16,9 @@ carrick_wire::mistakes! {
     TakenBeforeItEnds => [
         "carrick-kernel model::forks::many::a_signal_is_taken" says "a signal was taken, and its process goes on",
         "carrick-kernel model::forks::one::a_signal_is_taken" says "a signal was taken, and its process goes on"];
-    /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child would be interrupted.
-    TheSignalComesFirst => ["carrick-guest-linux signal::state::tests::a_child_comes_before_its_signal"
-        says "before the child is there, and after"];
+    /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child is interrupted now and then.
+    TheSignalComesFirst => ["carrick-kernel model::sleeps::many::a_child_ends_beside_its_wait"
+        says "a child's own signal has cut the wait for it short"];
     /// A signal that a process ignores is thrown away although it is held back. Linux keeps it, because the process may want
     /// something else by the time it lets it through.
     IgnoredBeforeHeldBack => [
@@ -37,7 +37,7 @@ carrick_wire::mistakes! {
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
     UnblockDoesntLook => [
         "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
-        "carrick-ladder random_signals_do_what_linux_says" says "a signal has ended a call, and the program goes on"];
+        "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
     /// A thread takes what waits for its process before what waits for itself.
     ProcessBeforeThread => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what has ended it"];
     /// SIGSEGV and SIGHUP wait, and the thread takes SIGHUP first, because its number is lower.
@@ -75,13 +75,8 @@ carrick_wire::mistakes! {
     /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
     AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
         says "handlers were counted"];
-    /// Somebody sends a signal for which the program has a handler. It doesn't run, and nobody hears of that, unless it's SIGCHLD.
-    OnlySigchldsHandlerCounts => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
-    /// A handler for a signal that may leave a core file counts when the signal is sent, and again when it's taken.
-    AHandlerCountsTwice => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
     /// A handler that should have run counts as a call that nobody has written.
     AMissedHandlerIsACall => [
-        "carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent",
         "carrick-ladder a_childs_handler_that_doesnt_run_is_counted" says "handlers were counted"];
     /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
     AStopDoesNothing => ["carrick-ladder a_signal_that_stops_is_unwritten" says "how the parent ended"];
@@ -90,7 +85,37 @@ carrick_wire::mistakes! {
     /// A program has room for half a set of signals, and `rt_sigpending` writes a whole one over whatever comes behind.
     AShortSetIsWhole => ["carrick-ladder half_a_set_is_unwritten" says "how the parent ended"];
     /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
-    ChildrenEndUnheard => ["carrick-ladder what_a_child_sends_is_counted" says "a handler for SIGCHLD"];
+    ChildrenEndUnheard => ["carrick-ladder a_handler_hears_of_a_childs_end" says "a handler for SIGCHLD"];
+    /// Two children end while their parent holds SIGCHLD back. There is one signal, and it says that the second one has ended.
+    TheLastChildCounts => ["carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended"];
+    /// A program has ignored the signal of a child that ended, and sends itself another SIGCHLD later. That one tells of the child.
+    AnIgnoredChildIsStillNews => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
+        says "it has ignored SIGCHLD in between: how the parent ended"];
+    /// A child has ended, and a program sends itself SIGCHLD with `tkill`. That one comes first, and tells of the child.
+    EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
+        says "it sends SIGCHLD to the thread: how the parent ended"];
+    /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
+    ASleepOverWhatWaits => [
+        "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",
+        "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "before its parent's sleep"];
+    /// Behind `rt_sigsuspend` and its handler a program still holds back what it said for its sleep. A shell then takes the next SIGCHLD while it
+    /// looks at its list of jobs.
+    TheOldMaskIsLost => [
+        "carrick-kernel model::sleeps::one::a_child_ends_beside_a_sleep" says "what it held back before",
+        "carrick-ladder cuts::a_sleeps_mask_is_gone_behind_it" says "how the parent ended"];
+    /// A handler with `SA_RESTART` runs in the middle of a `read`, and that answers EINTR. Most programs don't expect it.
+    RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART"];
+    /// A handler without `SA_RESTART` runs in the middle of a `read`, and that sleeps on. So Ctrl-C ends no prompt.
+    EveryCallIsMadeAgain => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, without SA_RESTART"];
+    /// `rt_sigsuspend` is made again behind a handler with `SA_RESTART`. The signal has gone by then, and nothing wakes the program.
+    ASleepGoesOnBehindItsHandler => ["carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "with SA_RESTART"];
+    /// Two signals come at once, and the handler of the second one says whether the call is made again.
+    TheLastSignalDecides => ["carrick-ladder cuts::the_first_of_two_signals_decides" says "only the first has SA_RESTART"];
+    /// A child sends its parent a signal and ends, before that one runs again. Its `wait4` answers EINTR, and the child is there.
+    ASignalWinsOverWhatIsThere => ["carrick-ladder cuts::what_is_there_wins_over_a_signal" says "how the parent ended"];
+    /// A signal to everybody comes in the middle of a `fork`, and the handler has no `SA_RESTART`. The program hears that it was interrupted,
+    /// which no program expects of `fork`.
+    AForkIsNeverMadeAgain => ["carrick-ladder a_handler_comes_before_a_fork" says "process 1 has heard of its child"];
     /// A process may leave a core file and ends of SIGQUIT. There is none, its parent isn't told of one, and nobody hears of that.
     NoCoreAndNobodyHears => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
     /// A child begins as if its parent had never said what it wants done with a signal.
@@ -127,4 +152,56 @@ carrick_wire::mistakes! {
     /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
     AnotherLastSignalIsUnheard => ["carrick-ladder a_childs_last_signal_does_what_a_kill_does"
         says "how the parent ended"];
+    /// A signal with a handler is taken on the way out, and the handler never runs.
+    AHandlerNeverRuns => [
+        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux",
+        "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran",
+        "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
+    /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
+    NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    /// `rt_sigreturn` reads the frame from user memory a second time after validating it.
+    TheFrameIsReadTwice => [
+        "carrick-ladder handlers::a_shared_frame_changes_while_it_is_read" says "second read"];
+    /// Handler delivery updates the thread's signal mask before writing the frame, corrupting the mask if the write fails.
+    TheMaskChangesBeforeTheFrame => [
+        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux"];
+    /// `rt_sigreturn` allows `SIGKILL` or `SIGSTOP` to be placed in the restored signal mask.
+    KillCanBeHeldBack => [
+        "carrick-ladder handlers::a_handler_cannot_block_sigkill_on_return" says "SIGKILL"];
+    /// Handler entry on x86-64 leaves the interrupted program's vector state in the handler instead of resetting it.
+    TheHandlerHasOldVectors => [
+        "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler extra"];
+    /// A handler runs on a stack with `SS_AUTODISARM`, and that stays set. So the next handler would write over the first one's frame.
+    TheOtherStackStaysSet => [
+        "carrick-ladder handlers::the_other_stack_is_put_aside_and_comes_back" says "how the program ended"];
+    /// The way back from a handler doesn't look at the frame's `uc_stack`. After the first handler, a program with `SS_AUTODISARM` has no
+    /// other stack any more.
+    TheOtherStackDoesntComeBack => [
+        "carrick-ladder handlers::the_other_stack_is_put_aside_and_comes_back" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// A handler on the other stack changes its frame's `uc_stack`. x86-64 asks where the handler was, and arm64 where the program goes on.
+    AnotherStackPointerDecides => [
+        "carrick-ladder handlers::a_handler_on_the_other_stack_cant_change_it" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// A second handler's frame says that its thread is on the other stack. `sigaltstack` says so there, and a frame doesn't.
+    AFrameSaysWhereItIs => [
+        "carrick-ladder handlers::a_frame_says_how_the_other_stack_was_set" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// A signal comes that a handler's `sa_mask` holds back, and its handler runs over the first one.
+    AHandlersMaskIsForgotten => [
+        "carrick-ladder handlers::a_signal_that_a_handler_holds_back_comes_after_it" says "how the program ended"];
+    /// The way back from a handler lets a signal through, and the thread doesn't look for one.
+    NobodyLooksAfterAHandler => [
+        "carrick-ladder handlers::a_signal_that_a_handler_holds_back_comes_after_it" says "how the program ended"];
+    /// `signal::breathe` cuts a long non-waiting call short when a caught signal arrives instead of leaving it for the way out.
+    ABreathTakesAHandlersSignal => [
+        "carrick-ladder handlers::a_long_call_keeps_a_handlers_signal" says "answer"];
+    /// A handler comes without `SA_RESTORER`, and goes back to whatever its action says all the same. On x86-64 it should never run.
+    EveryActionHasARestorer => ["carrick-ladder cases_that_run_already" says "way_back: not as on Linux"];
+    /// A child has a copy of its parent's memory, and nobody says where the page is in there that a handler goes back to.
+    AChildHasNoWayBack => [
+        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    /// The same for a program that has taken another one's place.
+    ANewProgramHasNoWayBack => [
+        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
 }

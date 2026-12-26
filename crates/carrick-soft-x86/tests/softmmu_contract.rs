@@ -919,7 +919,11 @@ fn hardware_accessed_and_dirty_bits_updated_via_cas() -> Result<(), PlacementErr
         let config = HardwareWalkConfig::new();
         let read = Access::Read;
         let leaf = translate_leaf_hardware(&words, rig.root, va_race, read, true, &config);
-        assert_eq!(words.races.get(), 0);
+        assert_eq!(
+            words.races.get(),
+            0,
+            "walk gave up after repeated CAS races"
+        );
         (leaf, words.loads.get())
     };
     // A bit that the walk doesn't look at. It reads this entry again, but not the tables above it.
@@ -927,23 +931,39 @@ fn hardware_accessed_and_dirty_bits_updated_via_cas() -> Result<(), PlacementErr
         rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
         let (leaf, loads) = walk(&rig.mem, races, |entry| entry ^ (1 << 52));
         let bits = fresh_leaf | ACCESSED | (races % 2) << 52;
-        assert_eq!(leaf.unwrap().descriptor, bits);
+        assert_eq!(
+            leaf.expect("walk gave up after repeated CAS races")
+                .descriptor,
+            bits
+        );
         assert_eq!(rig.mem.get(PT_A_GPA, pt_idx), bits);
         assert_eq!(loads, 4 + races);
     }
     // The page moves each time, so the walk begins again each time.
     rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
     let (leaf, loads) = walk(&rig.mem, 1000, |entry| entry ^ PAGE_SIZE_4K);
-    assert_eq!(leaf.unwrap().descriptor, fresh_leaf | ACCESSED);
+    assert_eq!(
+        leaf.expect("walk gave up after repeated CAS races")
+            .descriptor,
+        fresh_leaf | ACCESSED
+    );
     assert_eq!(loads, 4 + 1000 * 5);
     // The page is gone.
     rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
     let (leaf, _) = walk(&rig.mem, 1, |_| 0);
     assert_eq!(leaf, Err(HardwareFaultClass::NotPresent));
 
-    // And with another thread, which stops only when the walks are done.
+    // And with another thread, which stops only when the walks are done (or on unwind).
+    rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
+        let _stop = Stop(&stop);
         let peer = rig.mem.clone();
         let stop = &stop;
         s.spawn(move || {
@@ -957,7 +977,6 @@ fn hardware_accessed_and_dirty_bits_updated_via_cas() -> Result<(), PlacementErr
             let found = rig.walk_ram(va_race, Access::Read, mode);
             assert_eq!(found.frame_gpa.raw(), F1_GPA);
         }
-        stop.store(true, Ordering::Release);
     });
     Ok(())
 }

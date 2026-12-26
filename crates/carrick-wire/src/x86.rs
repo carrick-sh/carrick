@@ -180,6 +180,32 @@ const _: () = {
     laid_out(offset_of!(XSave, xstate_bv) == 512 && offset_of!(XSave, xcomp_bv) == 520);
     laid_out(offset_of!(XSave, ymm_hi) == 576);
 };
+/// Which bits of `MXCSR` a CPU has. It says so in each area that `XSAVE` writes, and `XRSTOR` faults on any other bit. Intel's have 16. AMD's
+/// also have bit 17, which lets SSE use addresses that aren't aligned (AMD64 APM Vol. 1 §4.2.2), and a program may set that one itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MxcsrBits(u32);
+impl MxcsrBits {
+    /// Every CPU with SSE has these. A 0 in the area says that these are all (Intel SDM Vol. 1 §11.6.6).
+    const LEAST: u32 = 0xffbf;
+
+    /// What the CPU has said in this area. Nobody else may have written that part.
+    pub fn of(area: &XSave) -> MxcsrBits {
+        MxcsrBits(match area.mxcsr_mask {
+            0 => Self::LEAST,
+            some => some,
+        })
+    }
+    /// Bare: as it is in the area.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+    /// Whether the CPU can load this one.
+    ///
+    /// Bare: a program's `MXCSR`.
+    pub const fn has_all_of(self, mxcsr: u32) -> bool {
+        mxcsr & !self.0 == 0
+    }
+}
 impl Default for XSave {
     /// As after a reset.
     fn default() -> XSave {

@@ -1,0 +1,37 @@
+{
+  "program": "loose_frames",
+  "arch": "x86_64",
+  "program_sha256": "6ac3c9d6e2c7b383dfd229270dc01c025100fe718a08c1b690fe7673196b6d64",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4650,
+  "stdout_sha256": "cd748f518af2880a76974cc5d128bca942bec8062657fe5fcd4962d086b28558",
+  "stdout": "what the CPU never sees\n  a link to nowhere\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  every flag\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  no flag\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\na frame whose ss counts\n  ss = 0\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  ss = 0x10, the kernel's code\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  ss = 0x18, the kernel's data\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  ss = 0x28, its own but for the last two bits\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x2b, its own\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x33, its code\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  ss = 0xffff\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\na frame whose ss doesn't count\n  ss = 0\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x10, the kernel's code\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x18, the kernel's data\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x28, its own but for the last two bits\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x2b, its own\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0x33, its code\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  ss = 0xffff\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\nthe other segments, if ss doesn't count\n  cs = 0\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  cs = 0x30, its own but for the last two bits\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\n  fs and gs = 0xffff\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 0\n    it ends with 0\nall vector registers, somewhere else\n  at a multiple of 64\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  1 byte behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  8 bytes behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  16 bytes behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  32 bytes behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  48 bytes behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\nonly the 512 bytes of fxsave, somewhere else\n  at a multiple of 64\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  1 byte behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  8 bytes behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  16 bytes behind one\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  32 bytes behind one\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  48 bytes behind one\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\nit says that there are more, and their end is missing\n  at a multiple of 64\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  1 byte behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  8 bytes behind one\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  16 bytes behind one\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  32 bytes behind one\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n  48 bytes behind one\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\nthe 512 bytes of fxsave, and no memory behind them\n  it says that there are more\n    signal 11\n      code 128\n      no address 1\n    it ends with 1280\n  it says that there are no more\n    it goes on\n      ss is 43\n      xmm0 is what the handler has put there 1\n    it ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4e3b25cb7d20ad894c1c62f7696d036130d7a55c6e7f6e9571c5482f59a42640",
+    "noticed": [
+      1,
+      9,
+      11,
+      13,
+      14,
+      39,
+      56,
+      61,
+      157,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}

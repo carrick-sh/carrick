@@ -1,0 +1,36 @@
+{
+  "program": "maps_beside",
+  "arch": "x86_64",
+  "program_sha256": "bed51cb11074950b9b6945b5c7a6947af53c99a036d3e1e0938f653594d29510",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 126,
+  "stdout_sha256": "24bf55ed0ba026cc9acc34955c36b1c6ac441ddc53199d156aee4a061883f193",
+  "stdout": "four threads map and give back, 400 times each\n  so many new pages weren't empty 0\n  so many pages had somebody else's mark 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "284b3043bbae39f89169fdcabafd4da999207f1dd8e904258162983f792fc540",
+    "noticed": [
+      1,
+      9,
+      11,
+      24,
+      56,
+      202,
+      203,
+      204,
+      228,
+      309
+    ],
+    "unnoticed": []
+  }
+}

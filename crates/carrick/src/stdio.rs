@@ -59,34 +59,275 @@ impl OwnOutput {
 pub(crate) fn own_input() -> io::Result<File> {
     stdin().as_fd().try_clone_to_owned().map(File::from)
 }
-/// Both lead to the same terminal, pipe or file. Says `false` for cloning devices such as `/dev/ptmx`, anonymous
-/// descriptors such as `eventfd`, and anything else whose identity can't be told apart safely.
-pub(crate) fn are_one(one: &File, other: &File) -> io::Result<bool> {
-    let (a, b) = (one.metadata()?, other.metadata()?);
-    if wrong!(SharedInodesAreOne) {
-        return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()) && a.ino() != 0);
+#[cfg(test)]
+thread_local! {
+    static HOST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn note_host_call() {
+    HOST_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+}
+#[cfg(test)]
+pub(crate) fn count_host_calls<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    HOST_CALLS.with(|calls| {
+        let before = calls.get();
+        let out = f();
+        (out, calls.get().saturating_sub(before))
+    })
+}
+
+/// Which host branch classifies descriptors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    #[cfg(target_os = "linux")]
+    Linux,
+    #[cfg(any(test, not(target_os = "linux")))]
+    Other,
+}
+impl Host {
+    const fn current() -> Host {
+        #[cfg(target_os = "linux")]
+        {
+            Host::Linux
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Host::Other
+        }
     }
-    if (a.dev(), a.ino()) != (b.dev(), b.ino())
-        || a.file_type() != b.file_type()
-        || a.rdev() != b.rdev()
-    {
-        return Ok(false);
+}
+/// Device and inode number of a pipe or named pipe (FIFO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PipePlace {
+    dev: u64,
+    ino: u64,
+}
+/// Identity of a concrete terminal device.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TerminalPlace {
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    tty: libc::c_uint,
+}
+/// Identity of a concrete terminal device.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TerminalPlace {
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+}
+/// Slave path of a pseudoterminal master on macOS.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PtyMasterName([u8; 128]);
+/// Device and inode number of a regular file, socket, or Linux open-file group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileNode {
+    dev: u64,
+    ino: u64,
+}
+/// An input identity that can be compared by value once worked out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InputKey {
+    Pipe(PipePlace),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Terminal(TerminalPlace),
+    #[cfg(target_os = "macos")]
+    PtyMaster(PtyMasterName),
+}
+/// What a lent input refers to, worked out once when it is borrowed.
+///
+/// Strict rule for inputs: two descriptors get a matching place only if it is certain they refer to the same input;
+/// anything else is [`InputPlace::Unique`] and stays separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InputPlace {
+    /// Matched directly by value.
+    Known(InputKey),
+    /// Matched only when the host confirms two descriptors share one open file description.
+    #[cfg(target_os = "linux")]
+    OpenFile(FileNode),
+    /// Treated as its own input; can never be matched by another loan.
+    Unique,
+}
+impl InputPlace {
+    /// Works out which lent input `file` refers to.
+    pub(crate) fn of(file: &File) -> io::Result<InputPlace> {
+        InputPlace::of_for(file, Host::current())
     }
-    if same_open_file(one, other) {
-        return Ok(true);
+    fn of_for(file: &File, host: Host) -> io::Result<InputPlace> {
+        #[cfg(test)]
+        note_host_call();
+        let meta = file.metadata()?;
+        if wrong!(SharedInodesAreOne) {
+            return Ok(match meta.ino() {
+                0 => InputPlace::Unique,
+                ino => InputPlace::Known(InputKey::Pipe(PipePlace {
+                    dev: meta.dev(),
+                    ino,
+                })),
+            });
+        }
+        let kind = meta.file_type();
+        let (dev, ino, rdev) = (meta.dev(), meta.ino(), meta.rdev());
+        if kind.is_fifo() && ino != 0 {
+            return Ok(if can_read(file) {
+                InputPlace::Known(InputKey::Pipe(PipePlace { dev, ino }))
+            } else {
+                InputPlace::Unique
+            });
+        }
+        if kind.is_char_device()
+            && let Some(place) = input_terminal_place(file, dev, ino, rdev, host)
+        {
+            return Ok(place);
+        }
+        match host {
+            #[cfg(target_os = "linux")]
+            Host::Linux => Ok(InputPlace::OpenFile(FileNode { dev, ino })),
+            #[cfg(any(test, not(target_os = "linux")))]
+            Host::Other => {
+                let _ = (dev, ino, rdev);
+                Ok(InputPlace::Unique)
+            }
+        }
     }
-    let kind = a.file_type();
-    if kind.is_char_device() {
-        return Ok(same_terminal(one, other, a.ino()));
+    /// Whether two lent inputs are known for certain to be one input stream.
+    pub(crate) fn same(one: &File, other: &File) -> io::Result<bool> {
+        InputPlace::same_for(one, other, Host::current())
     }
-    if a.ino() == 0 {
-        return Ok(false);
+    fn same_for(one: &File, other: &File, host: Host) -> io::Result<bool> {
+        let (a, b) = (
+            InputPlace::of_for(one, host)?,
+            InputPlace::of_for(other, host)?,
+        );
+        Ok(match (a, b) {
+            (InputPlace::Unique, _) | (_, InputPlace::Unique) => {
+                one.as_raw_fd() == other.as_raw_fd()
+            }
+            #[cfg(target_os = "linux")]
+            (InputPlace::OpenFile(a), InputPlace::OpenFile(b)) => {
+                a == b && same_open_file(one, other)
+            }
+            (a, b) => a == b,
+        })
     }
-    Ok(kind.is_file() || kind.is_fifo() || kind.is_socket())
+}
+/// An output identity that can be compared by value once worked out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputKey {
+    File(FileNode),
+    Socket(FileNode),
+    Pipe(PipePlace),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Terminal(TerminalPlace),
+    #[cfg(target_os = "linux")]
+    PtyMaster(libc::c_uint),
+    #[cfg(target_os = "macos")]
+    PtyMaster(PtyMasterName),
+}
+/// What a lent output refers to, used to keep stdout and stderr ordered when both go to one place.
+///
+/// Unlike [`InputPlace`], outputs hold no leftover bytes, so regular files (both `> log 2>&1` and `>> log 2>> log`)
+/// and sockets match by device and inode on both Linux and macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputPlace {
+    Known(OutputKey),
+    #[cfg(target_os = "linux")]
+    OpenFile(FileNode),
+    Unique,
+}
+impl OutputPlace {
+    /// Whether two lent outputs go to the same terminal, pipe, socket, or regular file.
+    pub(crate) fn same(one: &File, other: &File) -> io::Result<bool> {
+        OutputPlace::same_for(one, other, Host::current())
+    }
+    fn of_for(file: &File, host: Host) -> io::Result<OutputPlace> {
+        let meta = file.metadata()?;
+        if wrong!(SharedInodesAreOne) {
+            return Ok(match meta.ino() {
+                0 => OutputPlace::Unique,
+                ino => OutputPlace::Known(OutputKey::File(FileNode {
+                    dev: meta.dev(),
+                    ino,
+                })),
+            });
+        }
+        let kind = meta.file_type();
+        let (dev, ino, rdev) = (meta.dev(), meta.ino(), meta.rdev());
+        if kind.is_file() && ino != 0 {
+            return Ok(OutputPlace::Known(OutputKey::File(FileNode { dev, ino })));
+        }
+        if kind.is_socket() && ino != 0 {
+            return Ok(OutputPlace::Known(OutputKey::Socket(FileNode { dev, ino })));
+        }
+        if kind.is_fifo() && ino != 0 {
+            return Ok(if can_write(file) {
+                OutputPlace::Known(OutputKey::Pipe(PipePlace { dev, ino }))
+            } else {
+                OutputPlace::Unique
+            });
+        }
+        if kind.is_char_device()
+            && let Some(place) = output_terminal_place(file, dev, ino, rdev, host)
+        {
+            return Ok(place);
+        }
+        match host {
+            #[cfg(target_os = "linux")]
+            Host::Linux => Ok(OutputPlace::OpenFile(FileNode { dev, ino })),
+            #[cfg(any(test, not(target_os = "linux")))]
+            Host::Other => {
+                let _ = (dev, ino, rdev);
+                Ok(OutputPlace::Unique)
+            }
+        }
+    }
+    fn same_for(one: &File, other: &File, host: Host) -> io::Result<bool> {
+        if wrong!(OutputsUseStrictRule) {
+            return InputPlace::same_for(one, other, host);
+        }
+        let (a, b) = (
+            OutputPlace::of_for(one, host)?,
+            OutputPlace::of_for(other, host)?,
+        );
+        Ok(match (a, b) {
+            (OutputPlace::Unique, _) | (_, OutputPlace::Unique) => {
+                one.as_raw_fd() == other.as_raw_fd()
+            }
+            #[cfg(target_os = "linux")]
+            (OutputPlace::OpenFile(a), OutputPlace::OpenFile(b)) => {
+                a == b && same_open_file(one, other)
+            }
+            (a, b) => a == b,
+        })
+    }
+}
+fn access_mode(file: &File) -> Option<libc::c_int> {
+    // SAFETY: `F_GETFL` only inspects the open file's status flags.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if (flags & libc::O_PATH) != 0 {
+        return None;
+    }
+    Some(flags & libc::O_ACCMODE)
+}
+fn can_read(file: &File) -> bool {
+    matches!(access_mode(file), Some(libc::O_RDONLY | libc::O_RDWR))
+}
+fn can_write(file: &File) -> bool {
+    matches!(access_mode(file), Some(libc::O_WRONLY | libc::O_RDWR))
 }
 /// Whether two open descriptors refer to the exact same open file description.
 #[cfg(target_os = "linux")]
-fn same_open_file(one: &File, other: &File) -> bool {
+pub(crate) fn same_open_file(one: &File, other: &File) -> bool {
+    #[cfg(test)]
+    note_host_call();
     const F_DUPFD_QUERY: libc::c_int = 1027;
     const KCMP_FILE: libc::c_long = 0;
     let (a, b) = (one.as_raw_fd(), other.as_raw_fd());
@@ -106,31 +347,119 @@ fn same_open_file(one: &File, other: &File) -> bool {
     // SAFETY: `SYS_kcmp` with `KCMP_FILE` only compares two open descriptors of this process.
     unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, KCMP_FILE, fa, fb) == 0 }
 }
-#[cfg(not(target_os = "linux"))]
-fn same_open_file(one: &File, other: &File) -> bool {
-    one.as_raw_fd() == other.as_raw_fd()
-}
-/// Character devices can clone per-open state (like `/dev/ptmx` or `/dev/net/tun`), so only known terminals match.
-fn same_terminal(one: &File, other: &File, ino: u64) -> bool {
-    match (pty_master(one), pty_master(other)) {
-        (Some(a), Some(b)) => a == b,
-        (Some(_), None) | (None, Some(_)) => false,
-        (None, None) => ino != 0 && is_tty(one) && is_tty(other),
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_tty(file: &File) -> bool {
     // SAFETY: `isatty` only inspects whether an open descriptor refers to a terminal.
     unsafe { libc::isatty(file.as_raw_fd()) == 1 }
 }
 #[cfg(target_os = "linux")]
-fn pty_master(file: &File) -> Option<libc::c_uint> {
+fn input_terminal_place(
+    file: &File,
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    host: Host,
+) -> Option<InputPlace> {
+    if pty_master_number(file).is_some() {
+        return Some(match host {
+            Host::Linux => InputPlace::OpenFile(FileNode { dev, ino }),
+            #[cfg(test)]
+            Host::Other => InputPlace::Unique,
+        });
+    }
+    if ino == 0 || !is_tty(file) {
+        return None;
+    }
+    let tty = terminal_device(file)?;
+    Some(InputPlace::Known(InputKey::Terminal(TerminalPlace {
+        dev,
+        ino,
+        rdev,
+        tty,
+    })))
+}
+#[cfg(target_os = "linux")]
+fn output_terminal_place(
+    file: &File,
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    host: Host,
+) -> Option<OutputPlace> {
+    if let Some(ptn) = pty_master_number(file) {
+        return Some(OutputPlace::Known(OutputKey::PtyMaster(ptn)));
+    }
+    if ino == 0 || !is_tty(file) {
+        return None;
+    }
+    let tty = match host {
+        Host::Linux => terminal_device(file)?,
+        #[cfg(test)]
+        Host::Other => 0,
+    };
+    Some(OutputPlace::Known(OutputKey::Terminal(TerminalPlace {
+        dev,
+        ino,
+        rdev,
+        tty,
+    })))
+}
+#[cfg(target_os = "linux")]
+fn pty_master_number(file: &File) -> Option<libc::c_uint> {
     let mut number: libc::c_uint = 0;
     // SAFETY: `file` is open and `TIOCGPTN` writes a `c_uint` pseudoterminal number.
     let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGPTN, &mut number) };
     (ok == 0).then_some(number)
 }
+#[cfg(target_os = "linux")]
+fn terminal_device(file: &File) -> Option<libc::c_uint> {
+    let mut dev: libc::c_uint = 0;
+    // SAFETY: `file` is open and `TIOCGDEV` writes its terminal device number into `dev`.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGDEV, &mut dev) };
+    (ok == 0).then_some(dev)
+}
 #[cfg(target_os = "macos")]
-fn pty_master(file: &File) -> Option<[u8; 128]> {
+fn input_terminal_place(
+    file: &File,
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    _host: Host,
+) -> Option<InputPlace> {
+    if let Some(name) = pty_master_name(file) {
+        return Some(InputPlace::Known(InputKey::PtyMaster(name)));
+    }
+    if ino == 0 || !is_tty(file) || !is_concrete_terminal(file) {
+        return None;
+    }
+    Some(InputPlace::Known(InputKey::Terminal(TerminalPlace {
+        dev,
+        ino,
+        rdev,
+    })))
+}
+#[cfg(target_os = "macos")]
+fn output_terminal_place(
+    file: &File,
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    _host: Host,
+) -> Option<OutputPlace> {
+    if let Some(name) = pty_master_name(file) {
+        return Some(OutputPlace::Known(OutputKey::PtyMaster(name)));
+    }
+    if ino == 0 || !is_tty(file) {
+        return None;
+    }
+    Some(OutputPlace::Known(OutputKey::Terminal(TerminalPlace {
+        dev,
+        ino,
+        rdev,
+    })))
+}
+#[cfg(target_os = "macos")]
+fn pty_master_name(file: &File) -> Option<PtyMasterName> {
     let mut name = [0u8; 128];
     // SAFETY: `file` is open and `TIOCPTYGNAME` writes a NUL-terminated slave path into 128 bytes.
     let ok = unsafe {
@@ -147,10 +476,46 @@ fn pty_master(file: &File) -> Option<[u8; 128]> {
     if let Some(tail) = name.get_mut(len..) {
         tail.fill(0);
     }
-    Some(name)
+    Some(PtyMasterName(name))
+}
+#[cfg(target_os = "macos")]
+fn is_concrete_terminal(file: &File) -> bool {
+    let mut buf = [0u8; 256];
+    // SAFETY: `file` is open and `ttyname_r` writes a NUL-terminated device name into `buf`.
+    let rc = unsafe {
+        libc::ttyname_r(
+            file.as_raw_fd(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&buf) else {
+        return false;
+    };
+    let bytes = name.to_bytes();
+    bytes.starts_with(b"/dev/") && bytes != b"/dev/tty" && bytes != b"/dev/console"
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn pty_master(_file: &File) -> Option<()> {
+fn input_terminal_place(
+    _file: &File,
+    _dev: u64,
+    _ino: u64,
+    _rdev: u64,
+    _host: Host,
+) -> Option<InputPlace> {
+    None
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn output_terminal_place(
+    _file: &File,
+    _dev: u64,
+    _ino: u64,
+    _rdev: u64,
+    _host: Host,
+) -> Option<OutputPlace> {
     None
 }
 
@@ -215,6 +580,8 @@ pub(crate) struct Desk {
 #[derive(Default)]
 struct Now {
     line: VecDeque<Errand>,
+    /// The stream whose write is in hand, until its answer has gone out.
+    answering: Option<Arc<File>>,
     /// Who hears about the write that the thread is in. Nobody any more, if it was cut.
     writing: Option<ReplyTo>,
     /// The thread is in a write, whoever hears of it.
@@ -223,21 +590,74 @@ struct Now {
     cut: bool,
     over: bool,
 }
+impl Now {
+    /// Where a `Close` of `to` has to stand: behind the last write of `to` still here, or `None` if there is none.
+    fn close_place(&self, to: &Arc<File>) -> Option<usize> {
+        let in_line = self
+            .line
+            .iter()
+            .rposition(|errand| errand.from.is_some() && Arc::ptr_eq(&errand.to, to));
+        if let Some(last) = in_line {
+            return Some(last.saturating_add(1));
+        }
+        let in_hand = self
+            .answering
+            .as_ref()
+            .is_some_and(|one| Arc::ptr_eq(one, to));
+        in_hand.then_some(0)
+    }
+}
 struct Errand {
+    to: Arc<File>,
     /// Without them, the kernel uses this stream no more.
-    write: Option<(Arc<File>, GuestBuf)>,
+    from: Option<GuestBuf>,
     reply: ReplyTo,
 }
 
 impl Desk {
     pub fn send(&self, to: Arc<File>, from: GuestBuf, reply: ReplyTo) {
-        let write = Some((to, from));
-        self.put(Errand { write, reply });
+        self.put(Errand {
+            to,
+            from: Some(from),
+            reply,
+        });
     }
-    /// The answer comes after those to all that was sent before.
-    pub fn close(&self, reply: ReplyTo) {
-        let write = None;
-        self.put(Errand { write, reply });
+    /// Answered at once if nothing of `to` is in line, and otherwise after what `to` sent before.
+    pub fn close(&self, to: Arc<File>, reply: ReplyTo) {
+        let mut now = lock(&self.now);
+        if now.cut {
+            drop(now);
+            Errand {
+                to,
+                from: None,
+                reply,
+            }
+            .cut();
+            return;
+        }
+        let place = if wrong!(CloseStandsBehindOtherStreams) {
+            Some(now.line.len())
+        } else {
+            now.close_place(&to)
+        };
+        let place = place.filter(|_| !wrong!(CloseOvertakesOwnWrite));
+        match place {
+            Some(at) => {
+                now.line.insert(
+                    at,
+                    Errand {
+                        to,
+                        from: None,
+                        reply,
+                    },
+                );
+                self.changed.notify_all();
+            }
+            None => {
+                drop(now);
+                reply.send(went(Ok(0)));
+            }
+        }
     }
     fn put(&self, errand: Errand) {
         let mut now = lock(&self.now);
@@ -274,7 +694,10 @@ impl Desk {
         if wrong!(AnOrphanedLine) {
             return;
         }
-        lock(&self.now).busy = false;
+        let mut now = lock(&self.now);
+        now.busy = false;
+        now.answering = None;
+        drop(now);
         self.cut();
     }
     fn write(&self, to: &File, from: GuestBuf, bytes: &mut Vec<u8>) {
@@ -290,9 +713,13 @@ impl Desk {
         let mut now = lock(&self.now);
         now.busy = false;
         let reply = now.writing.take();
+        if reply.is_none() {
+            now.answering = None;
+        }
         drop(now);
         if let Some(reply) = reply {
             reply.send(went(done));
+            lock(&self.now).answering = None;
         }
     }
     /// What to write. None once the machine is over.
@@ -300,11 +727,12 @@ impl Desk {
         let mut now = lock(&self.now);
         loop {
             match now.line.pop_front() {
-                Some(Errand { write, reply }) => match write {
-                    Some(write) => {
+                Some(Errand { to, from, reply }) => match from {
+                    Some(from) => {
+                        now.answering = Some(to.clone());
                         now.writing = Some(reply);
                         now.busy = true;
-                        return Some(write);
+                        return Some((to, from));
                     }
                     None => reply.send(went(Ok(0))),
                 },
@@ -320,7 +748,7 @@ impl Desk {
 impl Errand {
     fn cut(self) {
         // To let go of a stream always works.
-        let done = self.write.map(|_| refused(HostError::Closed));
+        let done = self.from.map(|_| refused(HostError::Closed));
         let done = done.or_else(|| wrong!(CutRefusesAClose).then_some(refused(HostError::Closed)));
         self.reply.send(done.unwrap_or(went(Ok(0))));
     }
@@ -451,8 +879,10 @@ pub(crate) mod tests {
             let desk = &self.lender.desk;
             desk.send(to.clone(), from, self.kernel.reply_to(slot));
         }
-        fn close(&self, slot: u32) {
-            self.lender.desk.close(self.kernel.reply_to(slot));
+        fn close(&self, to: &Arc<File>, slot: u32) {
+            self.lender
+                .desk
+                .close(to.clone(), self.kernel.reply_to(slot));
         }
         /// The thread hangs in a write, because this has begun and can't end.
         fn hang(&self, to: &Arc<File>, reader: &mut PipeReader) {
@@ -468,7 +898,7 @@ pub(crate) mod tests {
         lending.hang(&file, &mut reader);
         lending.send(&file, 1, b"one ");
         lending.send(&other, 2, b"two");
-        lending.close(3);
+        lending.close(&other, 3);
         let mut all = vec![0; MUCH - 1 + 4];
         reader.read_exact(&mut all).unwrap();
         assert_eq!(all[MUCH - 1..], *b"one ");
@@ -482,6 +912,72 @@ pub(crate) mod tests {
         its.read_exact(&mut all[..3]).unwrap();
         assert_eq!(all[..3], *b"two");
     }
+    /// A failed start doesn't stand in line behind other streams.
+    #[test]
+    fn a_close_passes_another_streams_stuck_write() {
+        let lending = Lending::new();
+        let ((file, mut reader), (other, _), (third, _)) = (lent(), lent(), lent());
+        lending.hang(&file, &mut reader);
+        lending.close(&other, 1);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::ZERO),
+            Some((1, 0, None)),
+            "a close with nothing in line waits behind another stream"
+        );
+        lending.send(&file, 2, b"tail");
+        lending.close(&third, 3);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::ZERO),
+            Some((3, 0, None)),
+            "a close with nothing in line waits behind another stream"
+        );
+        let mut all = vec![0; MUCH - 1 + 4];
+        reader.read_exact(&mut all).unwrap();
+        assert_eq!(all[MUCH - 1..], *b"tail");
+        assert_eq!(lending.kernel.hears(), (0, MUCH as u64, None));
+        assert_eq!(lending.kernel.hears(), (2, 4, None));
+        assert!(lending.lender.end(), "it has nothing to do");
+    }
+    /// What a stream itself wrote still goes out before its `Close` is answered, in order.
+    #[test]
+    fn a_close_waits_for_its_own_stuck_write() {
+        let lending = Lending::new();
+        let ((file, mut reader), (other, mut other_reader), (third, mut third_reader)) =
+            (lent(), lent(), lent());
+        lending.hang(&file, &mut reader);
+        lending.send(&other, 1, &[b'y'; MUCH]);
+        lending.close(&file, 2);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::from_millis(200)),
+            None,
+            "a close passed its own stuck write"
+        );
+        let mut first = vec![0; MUCH - 1];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(lending.kernel.hears(), (0, MUCH as u64, None));
+        assert_eq!(
+            lending.kernel.hears(),
+            (2, 0, None),
+            "a close waited behind another stream once its own write ended"
+        );
+        // `other`'s write is now stuck in hand; queue `third`'s write and close behind it.
+        other_reader.read_exact(&mut [0]).unwrap();
+        lending.send(&third, 3, b"mine");
+        lending.close(&third, 4);
+        assert_eq!(
+            lending.kernel.hears_within(Duration::from_millis(200)),
+            None,
+            "a close passed its own stuck write"
+        );
+        other_reader.read_exact(&mut first).unwrap();
+        assert_eq!(lending.kernel.hears(), (1, MUCH as u64, None));
+        assert_eq!(lending.kernel.hears(), (3, 4, None));
+        assert_eq!(lending.kernel.hears(), (4, 0, None));
+        let mut got = [0; 4];
+        third_reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"mine");
+        assert!(lending.lender.end(), "it has nothing to do");
+    }
     /// The kernel hears of all of it at once, though the write goes on.
     #[test]
     fn a_write_that_hangs_can_be_cut() {
@@ -489,7 +985,7 @@ pub(crate) mod tests {
         let (file, mut reader) = lent();
         lending.hang(&file, &mut reader);
         lending.send(&file, 1, b"behind it");
-        lending.close(2);
+        lending.close(&file, 2);
         lending.lender.desk.cut();
         assert_eq!(lending.kernel.hears(), (0, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
@@ -497,7 +993,7 @@ pub(crate) mod tests {
         assert_eq!(lending.kernel.hears(), (2, 0, None), "a close always works");
         // And so is everything that comes later.
         lending.send(&file, 3, b"too late");
-        lending.close(4);
+        lending.close(&file, 4);
         assert_eq!(lending.kernel.hears(), (3, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (4, 0, None));
 
@@ -615,10 +1111,20 @@ pub(crate) mod tests {
     fn one_place_or_two() {
         let pid = std::process::id();
 
-        // Pipes: clones match, distinct pipes don't.
-        let ((one, _), (other, _)) = (lent(), lent());
-        assert!(are_one(&one, &one.try_clone().unwrap()).unwrap());
-        assert!(!are_one(&one, &other).unwrap());
+        // Pipes: clones match, distinct pipes and opposite ends don't.
+        let ((one, reader), (other, _)) = (lent(), lent());
+        assert!(OutputPlace::same(&one, &one.try_clone().unwrap()).unwrap());
+        assert!(!OutputPlace::same(&one, &other).unwrap());
+        let reader = File::from(OwnedFd::from(reader));
+        assert!(InputPlace::same(&reader, &reader.try_clone().unwrap()).unwrap());
+        assert!(
+            !InputPlace::same(&reader, &one).unwrap(),
+            "read and write ends of a pipe"
+        );
+        assert!(
+            !OutputPlace::same(&reader, &one).unwrap(),
+            "read and write ends of a pipe"
+        );
 
         // Named pipes (FIFOs): same FIFO opened twice or cloned matches, two FIFOs don't.
         let fifo_a = std::env::temp_dir().join(format!("carrick-stdio-fifo-a-{pid}"));
@@ -633,22 +1139,33 @@ pub(crate) mod tests {
         let open_fifo = |path: &PathBuf| {
             File::options()
                 .read(true)
+                .write(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(path)
                 .unwrap()
         };
         let (fifo_a1, fifo_a2, fifo_b1) =
             (open_fifo(&fifo_a), open_fifo(&fifo_a), open_fifo(&fifo_b));
+        let fifo_a_ro = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_a)
+            .unwrap();
         std::fs::remove_file(&fifo_a).unwrap();
         std::fs::remove_file(&fifo_b).unwrap();
-        assert!(are_one(&fifo_a1, &fifo_a1.try_clone().unwrap()).unwrap());
+        assert!(OutputPlace::same(&fifo_a1, &fifo_a1.try_clone().unwrap()).unwrap());
         assert!(
-            are_one(&fifo_a1, &fifo_a2).unwrap(),
+            OutputPlace::same(&fifo_a1, &fifo_a2).unwrap(),
             "same fifo opened twice"
         );
-        assert!(!are_one(&fifo_a1, &fifo_b1).unwrap(), "two fifos");
+        assert!(
+            InputPlace::same(&fifo_a1, &fifo_a_ro).unwrap(),
+            "same fifo opened for reading"
+        );
+        assert!(!OutputPlace::same(&fifo_a1, &fifo_b1).unwrap(), "two fifos");
+        assert!(!InputPlace::same(&fifo_a1, &fifo_b1).unwrap(), "two fifos");
 
-        // Regular files: cloned or opened twice by name matches, two files don't.
+        // Regular files: outputs match by inode (both clones and separate opens); inputs match only one open file on Linux.
         let path_a = std::env::temp_dir().join(format!("carrick-stdio-file-a-{pid}"));
         let path_b = std::env::temp_dir().join(format!("carrick-stdio-file-b-{pid}"));
         drop(std::fs::remove_file(&path_a));
@@ -659,6 +1176,7 @@ pub(crate) mod tests {
             .create_new(true)
             .open(&path_a)
             .unwrap();
+        let file_a1_clone = file_a1.try_clone().unwrap();
         let file_a2 = File::open(&path_a).unwrap();
         let file_b1 = File::options()
             .read(true)
@@ -668,12 +1186,33 @@ pub(crate) mod tests {
             .unwrap();
         std::fs::remove_file(&path_a).unwrap();
         std::fs::remove_file(&path_b).unwrap();
-        assert!(are_one(&file_a1, &file_a1.try_clone().unwrap()).unwrap());
+        assert!(OutputPlace::same(&file_a1, &file_a1_clone).unwrap());
         assert!(
-            are_one(&file_a1, &file_a2).unwrap(),
-            "same file opened twice"
+            OutputPlace::same(&file_a1, &file_a2).unwrap(),
+            "same file opened twice as output"
         );
-        assert!(!are_one(&file_a1, &file_b1).unwrap(), "two regular files");
+        assert!(
+            !OutputPlace::same(&file_a1, &file_b1).unwrap(),
+            "two regular files"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            InputPlace::same(&file_a1, &file_a1_clone).unwrap(),
+            same_open_file(&file_a1, &file_a1_clone),
+            "cloned regular file as input"
+        );
+        assert!(
+            !InputPlace::same_for(&file_a1, &file_a1_clone, Host::Other).unwrap(),
+            "cloned regular file is separate on Mac branch for inputs"
+        );
+        assert!(
+            !InputPlace::same(&file_a1, &file_a2).unwrap(),
+            "separate opens of one regular file stay separate inputs"
+        );
+        assert!(
+            !InputPlace::same(&file_a1, &file_b1).unwrap(),
+            "two regular files"
+        );
 
         // Terminals: one slave opened twice by name or cloned matches; two slaves or master vs slave don't.
         let (master_a, slave_a1, slave_a_path) = pty_pair();
@@ -685,70 +1224,143 @@ pub(crate) mod tests {
             .unwrap();
         let (_master_b, slave_b, _slave_b_path) = pty_pair();
         assert!(
-            are_one(&slave_a1, &slave_a1.try_clone().unwrap()).unwrap(),
+            OutputPlace::same(&slave_a1, &slave_a1.try_clone().unwrap()).unwrap(),
             "cloned terminal slave"
         );
         assert!(
-            are_one(&slave_a1, &slave_a2).unwrap(),
+            InputPlace::same(&slave_a1, &slave_a1.try_clone().unwrap()).unwrap(),
+            "cloned terminal slave"
+        );
+        assert!(
+            OutputPlace::same(&slave_a1, &slave_a2).unwrap(),
             "one terminal opened twice by its name"
         );
         assert!(
-            !are_one(&slave_a1, &slave_b).unwrap(),
+            InputPlace::same(&slave_a1, &slave_a2).unwrap(),
+            "one terminal opened twice by its name"
+        );
+        assert!(
+            !OutputPlace::same(&slave_a1, &slave_b).unwrap(),
             "two terminal slaves"
         );
         assert!(
-            are_one(&master_a, &master_a.try_clone().unwrap()).unwrap(),
-            "cloned ptmx master"
+            !InputPlace::same(&slave_a1, &slave_b).unwrap(),
+            "two terminal slaves"
+        );
+        let master_clone = master_a.try_clone().unwrap();
+        assert!(
+            OutputPlace::same(&master_a, &master_clone).unwrap(),
+            "cloned ptmx master as output"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            InputPlace::same(&master_a, &master_clone).unwrap(),
+            same_open_file(&master_a, &master_clone),
+            "cloned ptmx master as input"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            InputPlace::same(&master_a, &master_clone).unwrap(),
+            "cloned ptmx master as input"
         );
         assert!(
-            !are_one(&master_a, &slave_a1).unwrap(),
+            !OutputPlace::same(&master_a, &slave_a1).unwrap(),
+            "ptmx master and its slave"
+        );
+        assert!(
+            !InputPlace::same(&master_a, &slave_a1).unwrap(),
             "ptmx master and its slave"
         );
 
-        // Sockets: distinct connections or socketpair ends don't match; clones match on Linux.
+        // Sockets: distinct connections or socketpair ends don't match; clones match for outputs (and on Linux for inputs).
         let listens = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = listens.local_addr().unwrap();
         let [one, other] = [(); 2].map(|()| TcpStream::connect(to).unwrap());
         let [one, other] = [one, other].map(|it| File::from(OwnedFd::from(it)));
-        assert!(!are_one(&one, &other).unwrap(), "two connections");
+        assert!(!OutputPlace::same(&one, &other).unwrap(), "two connections");
+        assert!(!InputPlace::same(&one, &other).unwrap(), "two connections");
         let (unix_a, unix_b) = UnixStream::pair().unwrap();
         let [unix_a, unix_b] = [unix_a, unix_b].map(|it| File::from(OwnedFd::from(it)));
         assert!(
-            !are_one(&unix_a, &unix_b).unwrap(),
+            !OutputPlace::same(&unix_a, &unix_b).unwrap(),
             "two ends of a unix pair"
+        );
+        assert!(
+            !InputPlace::same(&unix_a, &unix_b).unwrap(),
+            "two ends of a unix pair"
+        );
+        let unix_clone = unix_a.try_clone().unwrap();
+        assert!(
+            OutputPlace::same(&unix_a, &unix_clone).unwrap(),
+            "cloned unix socket as output"
+        );
+        assert!(
+            OutputPlace::same_for(&unix_a, &unix_clone, Host::Other).unwrap(),
+            "cloned unix socket as output on Mac branch"
+        );
+        assert!(
+            !InputPlace::same_for(&unix_a, &unix_clone, Host::Other).unwrap(),
+            "cloned unix socket stays separate on Mac branch for inputs"
         );
         #[cfg(target_os = "linux")]
         {
+            let one_clone = one.try_clone().unwrap();
             assert!(
-                are_one(&one, &one.try_clone().unwrap()).unwrap(),
-                "cloned tcp socket"
+                OutputPlace::same(&one, &one_clone).unwrap(),
+                "cloned tcp socket as output"
             );
-            assert!(
-                are_one(&unix_a, &unix_a.try_clone().unwrap()).unwrap(),
-                "cloned unix socket"
+            assert_eq!(
+                InputPlace::same(&one, &one_clone).unwrap(),
+                same_open_file(&one, &one_clone),
+                "cloned tcp socket as input"
+            );
+            assert_eq!(
+                InputPlace::same(&unix_a, &unix_clone).unwrap(),
+                same_open_file(&unix_a, &unix_clone),
+                "cloned unix socket as input"
             );
         }
 
-        // Directories opened twice are not treated as one input.
+        // Directories opened twice are not treated as one stream.
         let dir_a = File::open(std::env::temp_dir()).unwrap();
         let dir_b = File::open(std::env::temp_dir()).unwrap();
         assert!(
-            !are_one(&dir_a, &dir_b).unwrap(),
+            !OutputPlace::same(&dir_a, &dir_b).unwrap(),
+            "two opens of a directory"
+        );
+        assert!(
+            !InputPlace::same(&dir_a, &dir_b).unwrap(),
             "two opens of a directory"
         );
     }
-    /// Two descriptors that share a device and inode number without referring to one input (cloning devices like `/dev/ptmx`,
+    /// Two descriptors that share a device and inode number without referring to one stream (cloning devices like `/dev/ptmx`,
     /// non-terminal character devices like `/dev/null`, and anonymous descriptors like `eventfd`) must not count as one.
     #[test]
     fn files_that_share_an_inode_are_not_one() {
         let ((first_master, _first_slave, _), (second_master, _second_slave, _)) =
             (pty_pair(), pty_pair());
         assert!(
-            !are_one(&first_master, &second_master).unwrap(),
+            !OutputPlace::same(&first_master, &second_master).unwrap(),
             "different files with the same inode look like one"
         );
         assert!(
-            are_one(&first_master, &first_master.try_clone().unwrap()).unwrap(),
+            !InputPlace::same(&first_master, &second_master).unwrap(),
+            "different files with the same inode look like one"
+        );
+        let first_clone = first_master.try_clone().unwrap();
+        assert!(
+            OutputPlace::same(&first_master, &first_clone).unwrap(),
+            "cloned ptmx master"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            InputPlace::same(&first_master, &first_clone).unwrap(),
+            same_open_file(&first_master, &first_clone),
+            "cloned ptmx master"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            InputPlace::same(&first_master, &first_clone).unwrap(),
             "cloned ptmx master"
         );
 
@@ -757,7 +1369,11 @@ pub(crate) mod tests {
             File::open("/dev/null").unwrap(),
         );
         assert!(
-            !are_one(&null_one, &null_two).unwrap(),
+            !OutputPlace::same(&null_one, &null_two).unwrap(),
+            "different files with the same inode look like one"
+        );
+        assert!(
+            !InputPlace::same(&null_one, &null_two).unwrap(),
             "different files with the same inode look like one"
         );
 
@@ -787,38 +1403,135 @@ pub(crate) mod tests {
 
             let (ev_one, ev_two) = (new_eventfd(), new_eventfd());
             assert!(
-                !are_one(&ev_one, &ev_two).unwrap(),
+                !OutputPlace::same(&ev_one, &ev_two).unwrap(),
+                "different files with the same inode look like one"
+            );
+            assert!(
+                !InputPlace::same(&ev_one, &ev_two).unwrap(),
                 "different files with the same inode look like one"
             );
             let ev_clone = ev_one.try_clone().unwrap();
             assert_eq!(
-                are_one(&ev_one, &ev_clone).unwrap(),
+                OutputPlace::same(&ev_one, &ev_clone).unwrap(),
+                same_open_file(&ev_one, &ev_clone),
+                "cloned eventfd"
+            );
+            assert_eq!(
+                InputPlace::same(&ev_one, &ev_clone).unwrap(),
                 same_open_file(&ev_one, &ev_clone),
                 "cloned eventfd"
             );
 
             let (timer_one, timer_two) = (new_timerfd(), new_timerfd());
             assert!(
-                !are_one(&timer_one, &timer_two).unwrap(),
+                !OutputPlace::same(&timer_one, &timer_two).unwrap(),
                 "different files with the same inode look like one"
             );
             assert!(
-                !are_one(&ev_one, &timer_one).unwrap(),
+                !InputPlace::same(&timer_one, &timer_two).unwrap(),
+                "different files with the same inode look like one"
+            );
+            assert!(
+                !OutputPlace::same(&ev_one, &timer_one).unwrap(),
+                "different files with the same inode look like one"
+            );
+            assert!(
+                !InputPlace::same(&ev_one, &timer_one).unwrap(),
                 "different files with the same inode look like one"
             );
 
             let (ep_one, ep_two) = (new_epoll(), new_epoll());
             assert!(
-                !are_one(&ep_one, &ep_two).unwrap(),
+                !OutputPlace::same(&ep_one, &ep_two).unwrap(),
+                "different files with the same inode look like one"
+            );
+            assert!(
+                !InputPlace::same(&ep_one, &ep_two).unwrap(),
                 "different files with the same inode look like one"
             );
 
             let null_clone = null_one.try_clone().unwrap();
             assert_eq!(
-                are_one(&null_one, &null_clone).unwrap(),
+                OutputPlace::same(&null_one, &null_clone).unwrap(),
+                same_open_file(&null_one, &null_clone),
+                "cloned /dev/null"
+            );
+            assert_eq!(
+                InputPlace::same(&null_one, &null_clone).unwrap(),
                 same_open_file(&null_one, &null_clone),
                 "cloned /dev/null"
             );
         }
+    }
+    /// `> log 2>&1` (cloned open file) and `>> log 2>> log` (same file opened twice) stay one output stream on both
+    /// Linux and macOS (`Host::Other`), while inputs stay strict.
+    #[test]
+    fn outputs_to_one_file_are_one_stream() {
+        let pid = std::process::id();
+        let path_a = std::env::temp_dir().join(format!("carrick-stdio-out-a-{pid}"));
+        let path_b = std::env::temp_dir().join(format!("carrick-stdio-out-b-{pid}"));
+        drop(std::fs::remove_file(&path_a));
+        drop(std::fs::remove_file(&path_b));
+        let write_one = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path_a)
+            .unwrap();
+        let write_clone = write_one.try_clone().unwrap();
+        let append_one = File::options().append(true).open(&path_a).unwrap();
+        let append_two = File::options().append(true).open(&path_a).unwrap();
+        let read_one = File::open(&path_a).unwrap();
+        let read_two = File::open(&path_a).unwrap();
+        let other_file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path_b)
+            .unwrap();
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+
+        let (unix_a, unix_b) = UnixStream::pair().unwrap();
+        let [unix_a, unix_b] = [unix_a, unix_b].map(|it| File::from(OwnedFd::from(it)));
+        let unix_clone = unix_a.try_clone().unwrap();
+
+        #[cfg(target_os = "linux")]
+        let hosts = [("linux", Host::Linux), ("mac-branch", Host::Other)];
+        #[cfg(not(target_os = "linux"))]
+        let hosts = [("current", Host::current())];
+
+        for (label, host) in hosts {
+            assert!(
+                OutputPlace::same_for(&write_one, &write_clone, host).unwrap(),
+                "{label}: outputs to the same file became two streams (> log 2>&1)"
+            );
+            assert!(
+                OutputPlace::same_for(&append_one, &append_two, host).unwrap(),
+                "{label}: outputs to the same file became two streams (>> log 2>> log)"
+            );
+            assert!(
+                !OutputPlace::same_for(&write_one, &other_file, host).unwrap(),
+                "{label}: two distinct output files matched as one stream"
+            );
+            assert!(
+                OutputPlace::same_for(&unix_a, &unix_clone, host).unwrap(),
+                "{label}: cloned unix socket output became two streams"
+            );
+            assert!(
+                !OutputPlace::same_for(&unix_a, &unix_b, host).unwrap(),
+                "{label}: two ends of a unix pair matched as one output stream"
+            );
+            assert!(
+                !InputPlace::same_for(&read_one, &read_two, host).unwrap(),
+                "{label}: separate opens of one file must stay separate inputs"
+            );
+        }
+        assert!(
+            !InputPlace::same_for(&read_one, &read_one.try_clone().unwrap(), Host::Other).unwrap(),
+            "mac-branch: cloned regular file must stay separate inputs"
+        );
+        assert!(
+            !InputPlace::same_for(&unix_a, &unix_clone, Host::Other).unwrap(),
+            "mac-branch: cloned unix socket must stay separate inputs"
+        );
     }
 }

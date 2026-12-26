@@ -1,0 +1,60 @@
+{
+  "program": "usr/bin/find",
+  "arch": "aarch64",
+  "args": [
+    "/etc",
+    "-maxdepth",
+    "1",
+    "-name",
+    "passwd"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 12,
+  "stdout_sha256": "274c6fd136decabc67e0d7f1a4e144d370f9a107796ca183c4eb628d510249f6",
+  "stdout": "/etc/passwd\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f758e45e8a7106f93bd8b1c8f7765f867fc9d30ba2dbec2e50889931dd9d435c",
+    "noticed": [
+      25,
+      50,
+      56,
+      57,
+      61,
+      63,
+      64,
+      79,
+      80,
+      222,
+      226
+    ],
+    "unnoticed": [
+      29,
+      43,
+      48,
+      96,
+      99,
+      160,
+      214,
+      215,
+      261,
+      278,
+      293
+    ]
+  }
+}

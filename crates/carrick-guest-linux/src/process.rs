@@ -8,7 +8,8 @@ use crate::{
     arguments,
     family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
-    memory, signal,
+    memory,
+    signal::{self, Cut, waits},
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -68,7 +69,7 @@ fn no_child<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NoChild) -> Ea
     match why {
         NoChild::NoMemory => NoMemory.into(),
         NoChild::NoNumber => Errno::EAGAIN.into(),
-        NoChild::Signal => signal::ends_it(cx, me),
+        NoChild::Signal => signal::comes_first(cx, me),
     }
 }
 
@@ -248,25 +249,38 @@ where
     let done = member.commit(&mut cx.at, ready, child);
     let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
-        NotNow::Signal => signal::ends_it(cx, me),
+        NotNow::Signal => signal::comes_first(cx, me),
     })?;
     // Only now, because before the commit there may be no child after all, and whoever shares this memory would find a number of
     // nobody. The child waits for it, so one in the same memory finds it at its first look. So it is on Linux. clone(2) only promises
     // the number before the call is back.
     if let Some(place) = to_its_parent {
-        let put = place.put(cx, Tid::first_of(child).into());
-        // Also if this one has been killed there.
-        if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
-            its_member.may_begin(&mut cx.at)
-        }
-        if wrong!(ABadPlaceRefusesTheFork) {
-            put?
-        }
+        tell_parent(cx, place, child, &its_member)?;
     }
     if memory == Memory::Lent && !wrong!(TheLenderGoesOn) {
         cx.has_it_back()?
     }
     Ok(child)
+}
+/// Writes the child's number into its parent's memory (`CLONE_PARENT_SETTID`) and lets the child begin. A bad place is no
+/// error on Linux, so only [`crate::args::NotCopied::Dying`] ends the call.
+fn tell_parent<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    place: Place<ParentTid>,
+    child: Pid,
+    its_member: &Member<S>,
+) -> Result<(), Early> {
+    let put = place.put(cx, Tid::first_of(child).into());
+    // Also if this one has been killed there.
+    if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
+        its_member.may_begin(&mut cx.at)
+    }
+    match put {
+        Ok(()) => Ok(()),
+        Err(crate::args::NotCopied::Fault) if !wrong!(ABadPlaceRefusesTheFork) => Ok(()),
+        Err(crate::args::NotCopied::Dying) if wrong!(ADyingCloneStillAnswers) => Ok(()),
+        Err(why) => Err(why.into()),
+    }
 }
 arguments! {
     pub(crate) struct Wait4Args {
@@ -316,11 +330,14 @@ fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result
     if wrong!(WaitTakesMemory) {
         carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
     }
-    let got = me.process.family.member.waits(&mut cx.at, &cx.me, wants);
+    let member = &me.process.family.member;
+    let got = waits(cx, me, Cut::Restarts, |cx| {
+        Ok(member.waits(&mut cx.at, &cx.me, wants)?)
+    });
     if got.is_ok() && wrong!(AWaitForgetsTheSignal) {
         cx.me.word().take_attention();
     }
-    got.map_err(|why| signal::ended(cx, me, why))
+    got
 }
 arguments! {
     pub(crate) struct WaitidArgs {
