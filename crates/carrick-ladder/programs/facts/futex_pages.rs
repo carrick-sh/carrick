@@ -1,0 +1,27 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::manual(
+    "futex_pages",
+    &[
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case::plain("futex_pages"))
+        },
+        Facts {
+            due: Due::With(Slice(6)),
+            ..Facts::of(Case {
+                name: "futex_pages-files",
+                args: &["files"],
+                ..Case::plain("futex_pages")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "futex_pages-shared",
+                args: &["shared"],
+                ..Case::plain("futex_pages")
+            })
+        },
+    ],
+);
