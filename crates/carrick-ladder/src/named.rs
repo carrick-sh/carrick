@@ -188,6 +188,7 @@ mod tests {
                 tests,
                 only_on,
                 only_waits: None,
+                soft_misses: None,
                 list: "",
             }
         }
