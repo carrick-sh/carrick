@@ -739,6 +739,16 @@ fn a_record_for_another_program_is_refused() {
     let why = compare_run(&less, "6.8.0", &more).expect_err("its second line is another");
     let why = format!("{why:?}");
     assert!(why.contains("stdout: line 2: want"), "{why}");
+    // A program that can't go on ends with 1, and says why in its last lines (#5118).
+    let stops = "one\nthis program can't go on. It has come to line 9\n  a call that it needs has answered -11\n";
+    let stopped = RunDigest::of(RecordStatus::Exited(1), stops.as_bytes(), b"");
+    let why = compare_run(&less, "6.8.0", &stopped).expect_err("it has stopped");
+    let why = format!("{why:?}");
+    assert!(why.contains("status expected Exited(7), got Exited(1)"));
+    assert!(
+        why.contains("line 9") && why.contains("has answered -11"),
+        "nobody knows why it has stopped: {why}"
+    );
 
     // Inline text that disagrees with its own digest is refused on load.
     let mut bad_text = record.clone();

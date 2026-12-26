@@ -481,29 +481,43 @@ pub fn compare_run(
             record.program, record.kernel, kernel
         );
     }
-    if record.status != run.status {
-        return Err(RecordError::OutputMismatch {
-            detail: format!("status expected {:?}, got {:?}", record.status, run.status),
-        });
-    }
-    if wrong!(OnlyTheEndIsCompared) {
-        return Ok(());
-    }
     let of = |bytes, sha256, text| Output {
         bytes,
         sha256,
         text,
     };
-    same_output(
-        "stdout",
-        of(record.stdout_bytes, &record.stdout_sha256, &record.stdout),
-        of(run.stdout_bytes, &run.stdout_sha256, &run.stdout),
-    )?;
-    same_output(
-        "stderr",
-        of(record.stderr_bytes, &record.stderr_sha256, &record.stderr),
-        of(run.stderr_bytes, &run.stderr_sha256, &run.stderr),
-    )
+    let differs = [
+        (
+            "stdout",
+            of(record.stdout_bytes, &record.stdout_sha256, &record.stdout),
+            of(run.stdout_bytes, &run.stdout_sha256, &run.stdout),
+        ),
+        (
+            "stderr",
+            of(record.stderr_bytes, &record.stderr_sha256, &record.stderr),
+            of(run.stderr_bytes, &run.stderr_sha256, &run.stderr),
+        ),
+    ];
+    let mut differs = differs
+        .into_iter()
+        .filter_map(|(stream, want, got)| how_it_differs(stream, want, got))
+        .collect::<Vec<_>>();
+    if record.status != run.status {
+        // A program that can't go on says why in its last lines. Without them, nobody knows.
+        if wrong!(OnlyItsEndIsSaid) {
+            differs.clear()
+        }
+        let status = format!("status expected {:?}, got {:?}", record.status, run.status);
+        differs.insert(0, status)
+    } else if wrong!(OnlyTheEndIsCompared) {
+        return Ok(());
+    }
+    if differs.is_empty() {
+        return Ok(());
+    }
+    Err(RecordError::OutputMismatch {
+        detail: differs.join("; "),
+    })
 }
 
 /// Where two texts differ first.
@@ -529,22 +543,28 @@ struct Output<'a> {
     text: &'a Option<String>,
 }
 
-/// An error names the first line that differs, if both texts are here.
-fn same_output(stream: &str, want: Output, got: Output) -> Result<(), RecordError> {
+/// The first line that differs and what comes right behind it, if both texts are here. Nothing if they are the same.
+fn how_it_differs(stream: &str, want: Output, got: Output) -> Option<String> {
     let same = want.bytes == got.bytes && want.sha256 == got.sha256;
     if same && (want.text.is_none() || want.text == got.text) {
-        return Ok(());
+        return None;
     }
-    let line = match (want.text, got.text) {
-        (Some(want), Some(got)) => first_diff_line(got, want),
+    let lines = match (want.text, got.text) {
+        (Some(want), Some(got)) => {
+            let same = (got.lines().zip(want.lines())).take_while(|(got, want)| got == want);
+            let from_there = got.lines().skip(same.count()).take(5);
+            let from_there = from_there.collect::<Vec<_>>().join("\n");
+            format!(
+                "{}. From there on it says {from_there:?}",
+                first_diff_line(got, want)
+            )
+        }
         _ => "too long to have its text here".to_owned(),
     };
-    Err(RecordError::OutputMismatch {
-        detail: format!(
-            "{stream}: {line}; want {} bytes ({}), got {} bytes ({})",
-            want.bytes, want.sha256, got.bytes, got.sha256
-        ),
-    })
+    Some(format!(
+        "{stream}: {lines}; want {} bytes ({}), got {} bytes ({})",
+        want.bytes, want.sha256, got.bytes, got.sha256
+    ))
 }
 
 /// Every limit that Docker can set, so that none depends on the machine. `as` it can't, and there is none.

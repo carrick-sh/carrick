@@ -28,6 +28,8 @@ carrick_wire::mistakes! {
     /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
     ALeftoverCaseCounts => ["carrick-ladder named::tests::only_a_run_with_a_mistake_has_one_case"
         says "an ordinary run leaves cases out"];
+    /// A program ends in another way than on real Linux, and nobody says what it wrote before that. So one red run isn't enough to know why.
+    OnlyItsEndIsSaid => ["carrick-ladder a_record_for_another_program_is_refused" says "nobody knows why it has stopped"];
     /// A list doesn't name the place where memory has to run out. So chance finds one, and the words are another one's now and then.
     ChanceMayFindThePlace => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
         says "chance finds the place"];
