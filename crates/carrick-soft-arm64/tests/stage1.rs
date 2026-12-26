@@ -817,6 +817,95 @@ fn el1_at_populates_par_el1_with_stage1_attributes_and_faults() {
 }
 
 #[test]
+fn el1_at_enforces_40_bit_pa_range_with_mmu_off_and_on() {
+    // Arm ARM AArch64.S1DisabledOutput / D13.2.103 PAR_EL1 / D13.2.120 TCR_EL1.IPS:
+    // ID_AA64MMFR0_EL1.PARange advertises 40 bits (0b0010), so both flat AT (SCTLR_EL1.M == 0)
+    // and stage-1 walks with IPS > 0b010 must fault on addresses >= 1 << 40.
+    const PA_LIMIT: u64 = 1 << 40;
+    const PAR_L0_ADDR_SIZE: u64 = (1 << 11) | 1; // RES1 | F=1 | FST=0b000000 (L0 AddressSize)
+    const PAR_L3_ADDR_SIZE: u64 = (1 << 11) | (0x03 << 1) | 1; // RES1 | F=1 | FST=0b000011 (L3 AddressSize)
+
+    // 1. Flat AT (SCTLR_EL1.M == 0) across all six EL1 AT variants.
+    let at_variants = [
+        ("s1e1r", 0xd508_780cu32),
+        ("s1e1w", 0xd508_782c),
+        ("s1e0r", 0xd508_784c),
+        ("s1e0w", 0xd508_786c),
+        ("s1e1rp", 0xd508_790c),
+        ("s1e1wp", 0xd508_792c),
+    ];
+    for (name, word) in at_variants {
+        let mut r = Rig::el1();
+        r.cpu.el1.sctlr.0 &= !1; // M = 0 (MMU disabled)
+        r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38)); // TBI0 = TBI1 = 0
+
+        for va in [PA_LIMIT, PA_LIMIT + 0x123, (1 << 47) | 0x1000] {
+            r.cpu.pc = ProgramCounter(CODE);
+            r.set(12, va);
+            assert_eq!(r.run(word), Outcome::Continue);
+            assert_eq!(
+                r.cpu.named.par.0, PAR_L0_ADDR_SIZE,
+                "AT with MMU off allowed an address above 40 bits ({name}, va={va:#x})"
+            );
+        }
+
+        // Highest 40-bit page still succeeds with Device-nGnRnE (ATTR=0) and Outer Shareable.
+        let top_valid = PA_LIMIT - PAGE;
+        r.cpu.pc = ProgramCounter(CODE);
+        r.set(12, top_valid + 0x456);
+        assert_eq!(r.run(word), Outcome::Continue);
+        assert_eq!(
+            r.cpu.named.par.0,
+            top_valid | (1 << 11) | (0b10 << 7),
+            "{name} failed on highest valid 40-bit address"
+        );
+    }
+
+    // 2. TBI0 strips bits [63:56] before the 40-bit check when MMU is off.
+    let mut r = Rig::el1();
+    r.cpu.el1.sctlr.0 &= !1;
+    r.cpu.el1.tcr.0 |= 1 << 37; // TBI0 = 1
+    let top_valid = PA_LIMIT - PAGE;
+    r.cpu.pc = ProgramCounter(CODE);
+    r.set(12, (0xaa << 56) | top_valid | 0x78);
+    assert_eq!(r.run(0xd508_780c), Outcome::Continue);
+    assert_eq!(r.cpu.named.par.0, top_valid | (1 << 11) | (0b10 << 7));
+
+    r.cpu.pc = ProgramCounter(CODE);
+    r.set(12, (0xaa << 56) | PA_LIMIT);
+    assert_eq!(r.run(0xd508_780c), Outcome::Continue);
+    assert_eq!(
+        r.cpu.named.par.0, PAR_L0_ADDR_SIZE,
+        "AT with MMU off allowed an address above 40 bits (tagged va)"
+    );
+
+    r.cpu.el1.tcr.0 &= !(1 << 37); // TBI0 = 0: tag bits are not ignored
+    r.cpu.pc = ProgramCounter(CODE);
+    r.set(12, (0xaa << 56) | 0x1000);
+    assert_eq!(r.run(0xd508_780c), Outcome::Continue);
+    assert_eq!(r.cpu.named.par.0, PAR_L0_ADDR_SIZE);
+
+    // 3. Stage-1 AT (SCTLR_EL1.M == 1) with TCR_EL1.IPS > 40 bits (42, 44, 48):
+    //    PARange=40 caps output size at 40 bits, so a leaf PA at 1 << 40 faults at L3.
+    for ips in [0b011u64, 0b100, 0b101] {
+        let mut r = Rig::el1();
+        r.cpu.el1.tcr.0 = (r.cpu.el1.tcr.0 & !(0b111 << 32)) | (ips << 32);
+        let l3 = ROOT_A + 3 * PAGE;
+        r.memory.put(
+            l3 + ((UDATA >> 12) & 511) * 8,
+            PA_LIMIT | LEAF_PAGE | AF | AP_ALL_RW,
+        );
+        r.cpu.pc = ProgramCounter(CODE);
+        r.set(12, UDATA + 0x10);
+        assert_eq!(r.run(0xd508_780c), Outcome::Continue);
+        assert_eq!(
+            r.cpu.named.par.0, PAR_L3_ADDR_SIZE,
+            "stage-1 walk allowed an output address above the 40-bit PARange (IPS={ips:#b})"
+        );
+    }
+}
+
+#[test]
 fn el0_structure_crossing_a_second_page_fault_preserves_state() {
     let address = HOLE - 8;
     // LD2/ST2 {V0.16B,V1.16B}, [X0], #32.
