@@ -1,0 +1,38 @@
+{
+  "program": "rseq",
+  "arch": "x86_64",
+  "program_sha256": "730d138fe0ce7e32fd271eef9df63f8a76b4cb3f328ca5b373bb418dc1d15e10",
+  "args": [
+    "signal"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 133,
+  "stdout_sha256": "1ac88a846ef8f06130783e6fb78feb444a8017591d061a88ba611a3621105bc1",
+  "stdout": "a signal comes in the middle of a sequence, and has a handler\n  it was ended 1\n    rseq_cs is 0 then 1\n    it was 0 in the handler 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5087b155a0196332fd3b97e0ba0ce68421956a87cd15029282d8272ae38162f7",
+    "noticed": [
+      1,
+      9,
+      13,
+      24,
+      56,
+      186,
+      200,
+      202,
+      334
+    ],
+    "unnoticed": []
+  }
+}

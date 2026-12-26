@@ -1,0 +1,41 @@
+{
+  "program": "descriptors_beside",
+  "arch": "x86_64",
+  "program_sha256": "ac84bdde935189f40e4cd7b1cd2335e29f4acaa61113c311b02b26418408c2e9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 875,
+  "stdout_sha256": "053acf6f39e8da9aaedb6dd6ebdf1b0818b2b0c60c284ed21b8a7c59e84dc8b5",
+  "stdout": "one thread puts another file to a number with dup3, again and again\n  so many of its calls had another answer than the number 0\n  so often another thread found no file there 0\n  so many children found none 0\n  so often a new descriptor had another number than the next one 0\nfour threads make pipes, and close them again\n  so often two had the same number 0\n  so often one heard something else than it had said 0\n  so many calls of close have failed 0\n  then the lowest free number is the same as before 1\na thread writes 131,072 bytes to a pipe, and half of them are there. Another thread\n  closes the number that it writes to\n    so many bytes come before the end 131072\n    the call says 131072\n    so many are in the other pipe 0\n  puts another pipe to that number\n    so many bytes come before the end 131072\n    the call says 131072\n    so many are in the other pipe 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "888256ed98eb761176558d17789b67a5dafe743479d125c516487f2bf9574144",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      16,
+      24,
+      32,
+      56,
+      61,
+      72,
+      202,
+      204,
+      228,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}

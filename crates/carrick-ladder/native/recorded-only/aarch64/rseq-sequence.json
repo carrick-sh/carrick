@@ -1,0 +1,40 @@
+{
+  "program": "rseq",
+  "arch": "aarch64",
+  "program_sha256": "5f622fb08617ffb51a01e187a9232fe64268a1ec8aca1e248620283e946b0d26",
+  "args": [
+    "sequence"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 490,
+  "stdout_sha256": "8cd030edfd86456bc8733401f243b6a557cca8bc3610ce4e33cdf259655563fb",
+  "stdout": "another thread moves this one to another CPU\n  it was ended 1\n    rseq_cs is 0 then 1\n  it runs on the second one now\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\nanother thread wants the same CPU\n  it was ended 1\n    rseq_cs is 0 then 1\n  it says that it's in a sequence, and isn't. Then rseq_cs is 0 later 1\na sequence that is none. The end of a child that\n  has a right one 0\n  goes on where no signature is 11\n  goes on in the sequence 11\n  goes on nowhere 11\n  has it nowhere 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3a841a8938f6aa33aa64918d5dfc65313e20c3687457f710fae6322f2bb00944",
+    "noticed": [
+      64,
+      98,
+      122,
+      123,
+      124,
+      167,
+      178,
+      220,
+      222,
+      260,
+      293
+    ],
+    "unnoticed": []
+  }
+}

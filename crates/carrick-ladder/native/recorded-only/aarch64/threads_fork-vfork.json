@@ -1,0 +1,40 @@
+{
+  "program": "threads_fork",
+  "arch": "aarch64",
+  "program_sha256": "00e8e6fb6a65007f551c415e51f963ea1e36f6804e41f297fb93fd1589f0b10d",
+  "args": [
+    "vfork"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 428,
+  "stdout_sha256": "3b7517472736191c445a2fbfcab0760dae5784bce9248d75c6305eab597ec514",
+  "stdout": "four threads make a child each with CLONE_VFORK, and all children are there at once\n  so many threads went on before their child had gone 0\n  so many waits had another answer than its own child 0\n  so many ends were another child's 0\neach child runs another program, and that waits for its thread\n  so many waits had another answer than its own child 0\n  so many ends were another child's 0\n  so many children couldn't run it 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a0bfc8b335e3f21092fb36dcaaa5844677e3b6ca513251ccd9d6ff93b7dff9dc",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
