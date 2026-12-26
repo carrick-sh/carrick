@@ -1,6 +1,7 @@
-//! Slice 3's programs on carrick, each in the image that its record was taken in: `src/early.rs`.
+//! The programs of slices that aren't done, on carrick, each in the image that its record was taken in: `src/early.rs`.
 //!
-//! What runs as on Linux is in [`RUN_ALREADY`], and has to stay so. Everything else has to differ, and only because carrick was asked for
+//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so. Of slice 3,
+//! everything else runs here too, and has to differ, and only because carrick was asked for
 //! something that nobody has written yet. So whoever writes that moves the case, and a case that differs for another reason is a
 //! mistake of ours.
 #![cfg(any(
@@ -11,7 +12,7 @@
 use carrick::{Counts, Machine, Output, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{Early, Image, RUN_ALREADY, SLICES},
+    early::{Image, RUN_ALREADY, SLICES},
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
     programs::{Case, Input, TargetArch},
@@ -102,22 +103,21 @@ fn looks_at(
         (Err(_), _) => Ok(()),
     }
 }
-/// The cases of slice 3 in these images, but for those that wait for a later slice.
+/// The cases in these images that somebody has to run: `Early::run`.
 fn all_in(which: impl Fn(Image) -> bool + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let arch = TargetArch::host().expect("one of our two CPUs");
         let mut wrong = Vec::new();
-        let ours = |early: &&Early| early.slice == 3 && which(early.image);
-        for early in SLICES.iter().filter(ours) {
+        for early in SLICES.iter().filter(|early| which(early.image)) {
+            let cases: Vec<_> = early.run(arch).collect();
+            if cases.is_empty() {
+                continue;
+            }
             let image = ForCarrick::new(early, arch).expect("its image");
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
-            for case in early.cases(arch) {
-                let waits = early.later.iter().any(|later| later.case == case.name);
-                if waits {
-                    continue;
-                }
+            for case in cases {
                 let linux = early_record_of(case, arch, &now).expect("its record");
                 // Whatever isn't written yet is missing on one CPU as on two.
                 let cpus = if RUN_ALREADY.contains(&case.name) {
