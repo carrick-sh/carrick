@@ -350,12 +350,27 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
     static GOING: AtomicU32 = AtomicU32::new(0);
     static LOOKING: AtomicBool = AtomicBool::new(false);
     static MET: AtomicU32 = AtomicU32::new(0);
+    static HERE: Barrier = Barrier::new();
+    /// Waits for the other thread without sleeping. Neither has a timer on this CPU's clock here: before the first round
+    /// none has one yet, and after `sleep_until` each CPU has already ticked its own clock before taking a thread from the
+    /// queue.
+    ///
+    /// Sleeping on a short timer here (as [`meet`] does) would let a CPU wake from its alarm while nobody is looking, and
+    /// under `WorksBeforeItAsks` claim its thread while the run queue still counts that CPU asleep; if the other CPU then
+    /// sleeps before the woken thread is queued, the idle check notices that thread first instead of `IDLE` (#5079).
+    fn both_here() {
+        let met = HERE.come(2, || {
+            thread::yield_now();
+            true
+        });
+        assert!(met, "both threads meet")
+    }
     fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>, sets_the_time: bool) {
-        meet(at, me);
+        both_here();
         if sets_the_time {
             WAKES.store(FakeCpu::now().0 + AN_HOUR, Relaxed)
         }
-        meet(at, me);
+        both_here();
         GOING.fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
         sleep_until(at, me, WAKES.load(Relaxed));
         assert!(!LOOKING.load(Acquire), "{STAYS}")
@@ -364,11 +379,13 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
         first: |row| {
             let other = row.launch(0);
             (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me, true));
+            both_here();
             row.end_of(&other);
             assert_eq!(MET.load(Relaxed), ROUNDS, "how often they met")
         },
         program: |cx, _| {
             (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me, false));
+            both_here();
             Err(StartError::BadProgram)
         },
         audit: || {
@@ -377,8 +394,12 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
             }
             GOING.store(0, Relaxed);
             LOOKING.store(true, Release);
+            let other = CpuId(1 - FakeCpu::cpu().id.0);
+            while !FakeCpu::sleeps(other) {
+                thread::yield_now()
+            }
             FakeCpu::skip_to(Ticks(WAKES.load(Relaxed)));
-            while (0..2).any(|cpu| FakeCpu::sleeps(CpuId(cpu))) {
+            while FakeCpu::sleeps(other) {
                 thread::yield_now()
             }
             let ends = FakeCpu::now().0 + STAYS_FOR;
