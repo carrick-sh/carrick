@@ -5,7 +5,8 @@
 //! what a child is, wait(2) whom one can wait for, and vfork(2) that only the thread that calls it sleeps. Here nobody may get what
 //! belongs to somebody else: neither a child, nor its end, nor its registers and its stack.
 //!
-//! - `threads_fork` asks about `fork`. The threads really do it at the same moment: `until_met`.
+//! - `threads_fork` asks about `fork`. A fork counts if it has begun while another one had begun and wasn't
+//!   done, seen from this program: `until_met`.
 //! - `threads_fork vfork` asks about children in the same memory, as glibc's `posix_spawn` makes them. The children wait for each other, so
 //!   all threads sleep at once, and the first one goes on.
 //! - `threads_fork waits` is what those run then. It ends when it has a number.

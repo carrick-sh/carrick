@@ -9,6 +9,9 @@
 //! - `descriptors_beside exec` asks what a new program has got.
 //! - `descriptors_beside looks` is that new program: it ends with how many descriptors it has beside the first three.
 //!
+//! A call counts if it has begun while another one had begun and wasn't done, seen from this program. Most of the time both are in the kernel
+//! then. No program can know it any better.
+//!
 //! What a child has of a pipe that another thread is just making is open: it may have one end. So nobody asks for that.
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -280,9 +283,9 @@ fn what_a_new_program_has(start: &Start) {
             let before = MADE.load(Ordering::SeqCst);
             let child = must(clone_does(flags, [0; 3], becomes_another, 0));
             let has_met = MADE.load(Ordering::SeqCst) != before;
-            let end = end_of(child) >> 8;
-            if end > 100 {
-                stop(b"  it can't start one: ", end.into())
+            let end = end_of(child);
+            if end & 0xff != 0 || end >> 8 > 100 {
+                stop(b"  it can't start one, or that is lost: ", end.into())
             }
             programs.unless(end == 0);
             has_met.into()
