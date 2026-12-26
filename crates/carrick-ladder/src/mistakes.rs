@@ -8,7 +8,7 @@ carrick_wire::mistakes! {
         says "nobody has taken these away"];
     /// Each file and folder in a folder of ours has every right.
     EverybodyMayDoAll => ["carrick-ladder layers::a_folder_has_what_our_image_has"
-        says "has the rights 777"];
+        says "has the rights 777"] only_on "x86_64";
     /// Two names of one file become two files.
     AHardLinkIsACopy => ["carrick-ladder yardstick::tests::two_names_are_one_file"
         says "two is another file"];
