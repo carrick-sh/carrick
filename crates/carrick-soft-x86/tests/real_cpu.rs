@@ -17,6 +17,9 @@
 //! - More than three rounds of a string instruction, and an alignment check (`EFLAGS.AC`).
 //! - Flags that the manual leaves undefined ([`defined`]), and which byte of a long operand a page fault names.
 //! - What this CPU does otherwise than Intel's manual says ([`comparable`]), and two flags of MXCSR after a trap (#4593).
+//! - `MOVBE` with both a `66` prefix and `REX.W` ([`is_movbe_66_rexw`], #5077): on a Skylake-SP Xeon stepping 3, a dead
+//!   segment prefix switches off `FS:`/`GS:` (or `[RSP]`'s `SS:`) and a cross-page store leaves partial bytes behind before
+//!   faulting. The soft CPU follows the manuals and is checked directly on those encodings.
 //! - An address that is canonical only after FS or GS is added. The manual allows it, and AMD's CPUs give `#GP`.
 //! - The flags after a fault in the middle of `REPE CMPS` and its like. The manual has those from before the instruction,
 //!   and so does the engine. AMD's CPUs give those of the last comparison.
@@ -586,8 +589,22 @@ fn cases() -> Vec<Case> {
 fn wanted(insn: &Instruction) -> bool {
     !insn.is_invalid() && insn.encoding() == EncodingKind::Legacy
 }
+/// `MOVBE` with both a `66` prefix and `REX.W` (`66` + `48..=4f` + `0f 38 f0/f1`).
+///
+/// On a Skylake-SP Xeon (stepping 3), a dead legacy segment prefix (`26`/`2e`/`36`/`3e`) behind `FS:`/`GS:` switches off
+/// `FS:`/`GS:` (or `[RSP]`'s `SS:`), and a store that crosses into a missing page leaves its first bytes behind before faulting
+/// (#5077). The soft CPU follows the manuals, so only the real-CPU comparison leaves these encodings out.
+fn is_movbe_66_rexw(case: &Case) -> bool {
+    let prefixes = &case.bytes[..case.bytes.len() - opcode(&case.bytes).len()];
+    matches!(case.insn.code(), Code::Movbe_r64_m64 | Code::Movbe_m64_r64)
+        && prefixes.contains(&0x66)
+}
+
+/// How many cases of [`cases`] are left out for [`is_movbe_66_rexw`] (#5077). Checked so nobody can widen it unseen.
+const MOVBE_66_REXW_SKIPPED: usize = 63;
+
 /// Can both run it, and can we compare what they did?
-fn comparable(case: &Case) -> bool {
+fn comparable_case(case: &Case) -> bool {
     // Where this AMD CPU isn't as Intel's manual says, and the engine is one of Intel's:
     let amd = match opcode(&case.bytes) {
         // `LOCK VERW` with memory is `#GP`, and `LOCK MOV CR0` is `MOV CR8`. Both should be `#UD`.
@@ -619,6 +636,29 @@ fn comparable(case: &Case) -> bool {
                 | SensitiveOp::Frstor
         ),
     }
+}
+
+/// Keeps only cases that both CPUs can run and compare, counting what [`is_movbe_66_rexw`] leaves out (#5077).
+fn comparable(all: Vec<Case>) -> Vec<Case> {
+    let mut movbe_skipped = 0usize;
+    let kept = all
+        .into_iter()
+        .filter(|case| {
+            if !comparable_case(case) {
+                return false;
+            }
+            if is_movbe_66_rexw(case) {
+                movbe_skipped += 1;
+                return false;
+            }
+            true
+        })
+        .collect();
+    assert_eq!(
+        movbe_skipped, MOVBE_66_REXW_SKIPPED,
+        "unexpected number of MOVBE (66 + REX.W) cases left out (#5077)"
+    );
+    kept
 }
 
 /// Somewhere near `normal`, or where a page ends and the next one is gone or can't be written.
@@ -1248,7 +1288,7 @@ fn load(all: &[Case], host: &Host, guest: &Guest) {
 fn every_size_of_every_instruction_is_the_real_cpus() {
     let host = Host::new();
     let mut guest = Guest::new();
-    let all: Vec<_> = cases().into_iter().filter(comparable).collect();
+    let all = comparable(cases());
     load(&all, &host, &guest);
     let mut random = Random(0x853c_49e6_748f_ea9b);
     // None of these bits stops a program, wherever POPF finds them.
@@ -1584,20 +1624,21 @@ fn an_address_that_is_none_is_the_stacks_fault_or_not() {
     let host = Host::new();
     let mut guest = Guest::new();
     // Every second one goes by RBP.
-    let mut all: Vec<_> = (cases().into_iter().enumerate())
-        .map(|(i, case)| match with_rbp(&case) {
-            Some(bytes) if i % 2 == 0 => {
-                let insn = Decoder::with_ip(64, &bytes, case.at, DecoderOptions::NONE).decode();
-                Case {
-                    insn,
-                    bytes,
-                    ..case
+    let mut all = comparable(
+        (cases().into_iter().enumerate())
+            .map(|(i, case)| match with_rbp(&case) {
+                Some(bytes) if i % 2 == 0 => {
+                    let insn = Decoder::with_ip(64, &bytes, case.at, DecoderOptions::NONE).decode();
+                    Case {
+                        insn,
+                        bytes,
+                        ..case
+                    }
                 }
-            }
-            _ => case,
-        })
-        .filter(comparable)
-        .collect();
+                _ => case,
+            })
+            .collect(),
+    );
     let compared_by_all = all.len();
     let next = all.last().unwrap().at + SLOT;
     for (i, bytes) in ELSEWHERE_AND_AVX.into_iter().enumerate() {
@@ -2577,5 +2618,175 @@ fn popf_and_popfq_at_cpl3_match_the_real_cpu() {
         wrong.is_empty(),
         "flags after POPF/POPFQ at CPL 3 don't match the real CPU:\n{}",
         wrong.join("\n")
+    );
+}
+
+/// Only `MOVBE` with both a `66` prefix and `REX.W` is left out of the real-CPU comparison (#5077),
+/// and the soft CPU itself still follows the manuals on those exact encodings.
+#[test]
+fn movbe_66_rexw_exclusion_is_exact_and_soft_cpu_follows_manuals() {
+    let make = |bytes: &[u8]| {
+        let insn = Decoder::with_ip(64, bytes, BASE, DecoderOptions::NONE).decode();
+        Case {
+            insn,
+            bytes: bytes.to_vec(),
+            at: BASE,
+        }
+    };
+    // Encodings left out (#5077): MOVBE load/store with both 66 prefix and REX.W.
+    for skipped in [
+        &[0x66u8, 0x48, 0x0f, 0x38, 0xf0, 0x03][..],
+        &[0x66, 0x48, 0x0f, 0x38, 0xf1, 0x03],
+        &[0x64, 0x36, 0x66, 0x48, 0x0f, 0x38, 0xf0, 0x03],
+        &[0x26, 0x66, 0x48, 0x0f, 0x38, 0xf1, 0x44, 0x24, 0x10],
+        &[
+            0x64, 0x2e, 0x66, 0x67, 0x4f, 0x0f, 0x38, 0xf0, 0x04, 0x25, 0, 0x30, 0x60, 0x50,
+        ],
+    ] {
+        assert!(
+            is_movbe_66_rexw(&make(skipped)),
+            "should skip {skipped:02x?}"
+        );
+    }
+    // Neighbouring encodings that must stay compared against the real CPU.
+    for kept in [
+        &[0x48u8, 0x0f, 0x38, 0xf0, 0x03][..], // 64-bit MOVBE load without 66
+        &[0x48, 0x0f, 0x38, 0xf0, 0x43, 0x66], // 64-bit MOVBE load with 0x66 in disp8, not prefix
+        &[0x48, 0x0f, 0x38, 0xf1, 0x03],       // 64-bit MOVBE store without 66
+        &[0x66, 0x0f, 0x38, 0xf0, 0x03],       // 16-bit MOVBE load without REX.W
+        &[0x66, 0x0f, 0x38, 0xf1, 0x03],       // 16-bit MOVBE store without REX.W
+        &[0x0f, 0x38, 0xf0, 0x03],             // 32-bit MOVBE load
+        &[0x0f, 0x38, 0xf1, 0x03],             // 32-bit MOVBE store
+        &[0xf2, 0x66, 0x48, 0x0f, 0x38, 0xf0, 0x03], // CRC32 with 66 + REX.W
+        &[0xf0, 0x66, 0x48, 0x0f, 0x38, 0xf0, 0x03], // LOCK + 66 + REX.W + MOVBE (#UD)
+        &[0x64, 0x36, 0x66, 0x48, 0x8b, 0x03], // MOV with 64 36 66 48
+    ] {
+        assert!(!is_movbe_66_rexw(&make(kept)), "must not skip {kept:02x?}");
+    }
+
+    // All other MOVBE sizes/forms remain in `comparable(cases())`, and every skipped case is MOVBE 66+REX.W.
+    let raw = cases();
+    let skipped_movbe: Vec<_> = raw.iter().filter(|c| is_movbe_66_rexw(c)).collect();
+    for c in &skipped_movbe {
+        assert_eq!(c.insn.mnemonic(), Mnemonic::Movbe, "{}", c.text());
+    }
+    let kept = comparable(raw);
+    for code in [
+        Code::Movbe_r16_m16,
+        Code::Movbe_m16_r16,
+        Code::Movbe_r32_m32,
+        Code::Movbe_m32_r32,
+        Code::Movbe_r64_m64,
+        Code::Movbe_m64_r64,
+    ] {
+        assert!(
+            kept.iter().any(|c| c.insn.code() == code),
+            "{code:?} disappeared from comparable(cases())"
+        );
+    }
+
+    // Direct soft-CPU checks for the exact #5077 cases (without asking the host CPU).
+    let mut guest = Guest::new();
+    let mut cpu = SoftCpu::new(&guest.extents).unwrap();
+    cpu.context_mut().cr3 = PML4;
+    let load_fs_ss = Case {
+        insn: Decoder::with_ip(
+            64,
+            &[0x64, 0x36, 0x66, 0x48, 0x0f, 0x38, 0xf0, 0x03],
+            BASE,
+            DecoderOptions::NONE,
+        )
+        .decode(),
+        bytes: vec![0x64, 0x36, 0x66, 0x48, 0x0f, 0x38, 0xf0, 0x03],
+        at: BASE,
+    };
+    let store_es_rsp = Case {
+        insn: Decoder::with_ip(
+            64,
+            &[0x26, 0x66, 0x48, 0x0f, 0x38, 0xf1, 0x44, 0x24, 0x10],
+            BASE + SLOT,
+            DecoderOptions::NONE,
+        )
+        .decode(),
+        bytes: vec![0x26, 0x66, 0x48, 0x0f, 0x38, 0xf1, 0x44, 0x24, 0x10],
+        at: BASE + SLOT,
+    };
+    let store_plain = Case {
+        insn: Decoder::with_ip(
+            64,
+            &[0x66, 0x48, 0x0f, 0x38, 0xf1, 0x03],
+            BASE + 2 * SLOT,
+            DecoderOptions::NONE,
+        )
+        .decode(),
+        bytes: vec![0x66, 0x48, 0x0f, 0x38, 0xf1, 0x03],
+        at: BASE + 2 * SLOT,
+    };
+    for case in [&load_fs_ss, &store_es_rsp, &store_plain] {
+        let mut code = [0u8; SLOT as usize];
+        code[..case.bytes.len()].copy_from_slice(&case.bytes);
+        code[case.bytes.len()..][..2].copy_from_slice(&[0x0f, 0x05]);
+        guest.at(case.at, code.len()).copy_from(&code);
+    }
+
+    let base_regs = Regs {
+        gpr: [0; 16],
+        flags: 0x202,
+        fs: 0,
+        gs: 0,
+        unused: 0,
+        fp: [0; 512],
+        high: [0; 256],
+    };
+
+    // 1. `64 36 66 48 0f 38 f0 03` honors FS: despite the dead SS: (36) prefix.
+    let at_rbx = DATA + OPERAND as u64;
+    let at_fs = DATA + OPERAND as u64 + 0x100;
+    guest
+        .at(at_rbx, 8)
+        .copy_from(bytes_of(&0x1122_3344_5566_7788u64));
+    guest
+        .at(at_fs, 8)
+        .copy_from(bytes_of(&0x0102_0304_0506_0708u64));
+    let mut regs = base_regs;
+    regs.gpr[reg::RBX] = at_rbx;
+    regs.fs = 0x100;
+    assert!(matches!(
+        run(&mut cpu, &mut guest, &load_fs_ss, &mut regs),
+        Ended::Done
+    ));
+    assert_eq!(regs.gpr[reg::RAX], 0x0807_0605_0403_0201u64);
+
+    // 2. Non-canonical `64 36 66 48 0f 38 f0 03` with RBX nowhere raises #GP (13), not #SS (12).
+    let mut regs = base_regs;
+    regs.gpr[reg::RBX] = NOWHERE;
+    assert!(matches!(
+        run(&mut cpu, &mut guest, &load_fs_ss, &mut regs),
+        Ended::Fault(Fault { vector: 13, error: 0, cr2: None, rip }) if rip == load_fs_ss.at
+    ));
+
+    // 3. Non-canonical `26 66 48 0f 38 f1 44 24 10` with RSP nowhere raises #SS (12), not #GP (13).
+    let mut regs = base_regs;
+    regs.gpr[reg::RSP] = NOWHERE;
+    assert!(matches!(
+        run(&mut cpu, &mut guest, &store_es_rsp, &mut regs),
+        Ended::Fault(Fault { vector: 12, error: 0, cr2: None, rip }) if rip == store_es_rsp.at
+    ));
+
+    // 4. `66 48 0f 38 f1 03` crossing into HOLE raises #PF and leaves the 7 bytes before HOLE untouched.
+    let sentinel = [0x5au8; 8];
+    guest.at(HOLE - 8, 8).copy_from(&sentinel);
+    let mut regs = base_regs;
+    regs.gpr[reg::RBX] = HOLE - 7;
+    regs.gpr[reg::RAX] = 0x0123_4567_89ab_cdef;
+    assert!(matches!(
+        run(&mut cpu, &mut guest, &store_plain, &mut regs),
+        Ended::Fault(Fault { vector: 14, error: 6, cr2: Some(HOLE), rip }) if rip == store_plain.at
+    ));
+    let mut after = [0u8; 8];
+    guest.at(HOLE - 8, 8).copy_to(&mut after);
+    assert_eq!(
+        after, sentinel,
+        "cross-page 66+REX.W MOVBE store wrote partial bytes before #PF"
     );
 }
