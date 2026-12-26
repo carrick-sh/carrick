@@ -1,7 +1,7 @@
 {
   "program": "clock_nanosleep",
   "arch": "aarch64",
-  "program_sha256": "e42565107a33a5c81045b93653c8efb531c9867ad0c4d072ee589057bb3395b0",
+  "program_sha256": "9df0a18042cca50d5bf539e49bf4b6b1d23c9fbb3ff368125556e2d001094079",
   "args": [
     "signals"
   ],
