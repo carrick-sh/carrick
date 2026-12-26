@@ -1,19 +1,22 @@
 //! The images of [`early`](mod@crate::early)'s cases, packed for carrick. [`Linux::early`](crate::native::Linux::early) gives Docker the same.
 //!
-//! Each becomes one archive first, whoever has made it, and `unpacked` is the only one who reads it. **An official image goes that way
-//! until carrick can put layers together by itself.**
+//! Each of ours becomes one archive first, and `unpacked` reads that. The layers of an official image are put together by carrick itself:
+//! `official`.
 
 use crate::{
     early::{self, Early},
+    images::{self, Official},
     programs::{Case, Input, TargetArch, named},
     yardstick::{self, Entry},
 };
 use carrick::{LaunchSpec, Stdin};
 use carrick_linux::{About, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_oci::{Kind, Step, TreeLimits};
 use std::{
+    collections::BTreeMap,
     ffi::CString,
-    fs,
     io::{self, Read},
+    ops::ControlFlow,
 };
 use tar::Archive;
 
@@ -67,7 +70,7 @@ pub fn tree(image: early::Image, arch: TargetArch) -> io::Result<(Packer<'static
         early::Image::Small => (small(arch)?, "/"),
         early::Image::Yardstick => (yardstick::entries(arch)?, "/"),
         early::Image::Official(which) => {
-            unpacked(&mut packer, fs::File::open(which.archive(arch)?)?)?;
+            official(&mut packer, which, arch)?;
             (vec![yardstick::folder("carrick")], "/carrick/")
         }
     };
@@ -86,6 +89,66 @@ fn small(arch: TargetArch) -> io::Result<Vec<Entry>> {
         all.push(Entry { path, ..program })
     }
     Ok(all)
+}
+
+/// All files of an official image go into the tree, as an embedder gets them. Docker has no part in that: on a Mac it may not run beside
+/// carrick.
+fn official(packer: &mut Packer<'_>, which: Official, arch: TargetArch) -> io::Result<()> {
+    let store = images::store()?;
+    let image = which.get(&store, arch)?;
+    let mut go_on = |_: Step<'_>| ControlFlow::Continue(());
+    let tree = image.tree(&TreeLimits::default(), &mut go_on);
+    let tree = tree.map_err(io::Error::other)?;
+
+    let mut bytes = BTreeMap::new();
+    let mut contents = tree.contents(&mut go_on);
+    while let Some(mut file) = contents.next().map_err(io::Error::other)? {
+        let mut all = Vec::new();
+        file.read_to_end(&mut all)?;
+        bytes.insert(file.id(), all);
+    }
+    // Where each file is that has had a name already. The root comes first, and each folder before what is in it.
+    let mut there = BTreeMap::new();
+    for entry in tree.walk() {
+        let folder: &[u8] = there
+            .get(&entry.folder())
+            .map_or(b"", |folder: &TreePath| folder.bytes());
+        let folder = folder.strip_suffix(b"/").unwrap_or(folder);
+        let path = TreePath::new([folder, b"/", entry.name()].concat());
+        let path = path.map_err(io::Error::other)?;
+        let its = entry.attributes();
+        let about = About {
+            user: its.user,
+            group: its.group,
+            mode: its.mode,
+            modified: its.modified,
+        };
+        let packed = if let Some(first) = there.get(&entry.id()) {
+            packer.same_file(&path, first)
+        } else {
+            match entry.kind() {
+                Kind::Folder => packer.folder(&path, about),
+                Kind::File { size } => {
+                    // An empty file isn't among the contents.
+                    let bytes = bytes.remove(&entry.id()).unwrap_or_default();
+                    if u64::try_from(bytes.len()) != Ok(size) {
+                        let has = bytes.len();
+                        return Err(io::Error::other(format!(
+                            "{path:?} has {has} bytes, not {size}"
+                        )));
+                    }
+                    packer.file(&path, about, Contents::Here(bytes))
+                }
+                Kind::Link(leads_to) => packer.link(&path, about, leads_to),
+                kind @ (Kind::Characters(_) | Kind::Blocks(_) | Kind::Pipe) => {
+                    return Err(io::Error::other(format!("{path:?} is a {kind:?}")));
+                }
+            }
+        };
+        packed.map_err(io::Error::other)?;
+        there.entry(entry.id()).or_insert(path);
+    }
+    Ok(())
 }
 
 /// All of this archive goes into the tree.

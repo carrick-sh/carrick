@@ -6,9 +6,8 @@
 # out and waits at every place. So it needs Linux with Docker and KVM. It goes on after a failure, and ends with 1 if anything was
 # red. An image that can't be had is red too: nobody has asked anything then.
 #
-# `CARRICK_IMAGES` is the folder that keeps the images, or it's `target/images`. A Mac runs only what is about carrick, and without
-# Docker it needs that folder from an arm64 Linux where this has run: the ladder lets Docker put
-# the layers together.
+# `CARRICK_IMAGES` is the folder that keeps the images, or it's `target/images`. A Mac runs only what is about carrick, and needs no Docker
+# for that: carrick pulls the images and puts their layers together itself.
 set -u
 cd "$(dirname "$0")/.." || exit
 # With these, a test could leave out what it is here for.
@@ -23,7 +22,7 @@ its() {
 if [ "$(uname -s)" = Darwin ]; then
     echo "a Mac doesn't ask real Linux, so nobody looks at the records here" >&2
 else
-    its native early::the_official_images_say_what_their_records_say early::an_archive_of_an_official_image_is_the_whole_image
+    its native early::the_official_images_say_what_their_records_say
 fi
 its slice3 programs_of_an_official_image
 # What has to hold before slice 3 closes.
