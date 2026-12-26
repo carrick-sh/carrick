@@ -59,8 +59,9 @@ carrick_wire::mistakes! {
     /// A thread sees to an alert, and is killed meanwhile. Then it goes back to its program.
     EntersWithoutLookingAgain => ["carrick-ladder an_alert_reaches_a_program"
         says "a killed program goes on"];
-    /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
-    APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
+    /// What a program was started with is never given back. That is a few strings since its file comes from an image, so it's the count
+    /// at the end that shows it, and the memory lasts.
+    APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "pieces: 4000"];
     /// A long loop in the kernel never lets anybody else have its CPU.
     LongLoopKeepsItsCpu => ["carrick-ladder a_long_loop_breathes"
         says "nobody else has had this CPU"];

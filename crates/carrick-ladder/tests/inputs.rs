@@ -16,7 +16,7 @@ use carrick_ladder::{
     toy::{COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
 use carrick_mem::{
-    Allowed, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
+    Allowed, Goes, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
     as_dyn,
 };
 use carrick_sync::{
@@ -753,7 +753,9 @@ where
                 [None, None, None]
             };
             let roles = self.kind.roles(&mut cx.at, s).expect("roles");
-            let ready = cx.fork(roles, |_| true, |regs| regs.pc = pc).expect("fork");
+            let ready = cx
+                .fork(roles, |_| Goes::Too, |regs| regs.pc = pc)
+                .expect("fork");
             let forked = self
                 .kind
                 .family

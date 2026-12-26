@@ -165,28 +165,126 @@ impl FromArg for ArchPrctl {
 /// What prctl(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prctl {
+    /// `PR_SET_PDEATHSIG`
+    SetAtItsParentsEnd,
+    /// `PR_GET_PDEATHSIG`
+    AtItsParentsEnd,
     /// `PR_GET_DUMPABLE`
     Dumpable,
     /// `PR_SET_DUMPABLE`
     SetDumpable,
+    /// `PR_SET_NAME`
+    SetName,
+    /// `PR_GET_NAME`
+    Name,
     /// `PR_SET_NO_NEW_PRIVS`
     SetNoNewPrivs,
     /// `PR_GET_NO_NEW_PRIVS`
     NoNewPrivs,
-    /// Nobody has written it, or Linux doesn't know it either.
-    Another,
+    /// `PR_GET_KEEPCAPS`
+    KeepsRights,
+    /// `PR_SET_KEEPCAPS`
+    SetKeepsRights,
+    /// `PR_GET_TIMING`
+    Timing,
+    /// `PR_SET_TIMING`
+    SetTiming,
+    /// `PR_CAPBSET_READ`
+    MayEverHave,
+    /// `PR_GET_SECUREBITS`
+    SecureBits,
+    /// `PR_SET_TIMERSLACK`
+    SetTimerSlack,
+    /// `PR_GET_TIMERSLACK`
+    TimerSlack,
+    /// `PR_MCE_KILL`
+    SetBrokenMemory,
+    /// `PR_MCE_KILL_GET`
+    BrokenMemory,
+    /// `PR_SET_CHILD_SUBREAPER`
+    SetOrphans,
+    /// `PR_GET_CHILD_SUBREAPER`
+    Orphans,
+    /// `PR_SET_THP_DISABLE`
+    SetHugePages,
+    /// `PR_GET_THP_DISABLE`
+    HugePages,
+    /// `PR_CAP_AMBIENT`
+    Ambient,
+    /// `PR_SET_MDWE`
+    SetNewCode,
+    /// `PR_GET_MDWE`
+    NewCode,
+    /// Linux knows it, and nobody has written it. Or a later Linux will: its numbers go up one by one.
+    Unwritten,
+    /// Linux doesn't know it.
+    Unknown,
+}
+impl Prctl {
+    /// Behind all of Linux's numbers, for a long time. Two are far above it, and those spell names: `PR_SET_VMA` and `PR_SET_PTRACER`.
+    const NO_MORE: u32 = 1000;
+    const SET_VMA: u32 = 0x5356_4d41;
+    const SET_PTRACER: u32 = 0x5961_6d61;
 }
 impl OnlyHere for Prctl {}
 impl FromAnyArg for Prctl {
     fn from_any_arg(raw: u64) -> Prctl {
         match low_half(raw) {
+            1 => Prctl::SetAtItsParentsEnd,
+            2 => Prctl::AtItsParentsEnd,
             3 => Prctl::Dumpable,
             4 => Prctl::SetDumpable,
+            7 => Prctl::KeepsRights,
+            8 => Prctl::SetKeepsRights,
+            13 => Prctl::Timing,
+            14 => Prctl::SetTiming,
+            15 => Prctl::SetName,
+            16 => Prctl::Name,
+            23 => Prctl::MayEverHave,
+            27 => Prctl::SecureBits,
+            29 => Prctl::SetTimerSlack,
+            30 => Prctl::TimerSlack,
+            33 => Prctl::SetBrokenMemory,
+            34 => Prctl::BrokenMemory,
+            36 => Prctl::SetOrphans,
+            37 => Prctl::Orphans,
             38 => Prctl::SetNoNewPrivs,
             39 => Prctl::NoNewPrivs,
-            _ => Prctl::Another,
+            41 => Prctl::SetHugePages,
+            42 => Prctl::HugePages,
+            47 => Prctl::Ambient,
+            65 => Prctl::SetNewCode,
+            66 => Prctl::NewCode,
+            0 => Prctl::Unknown,
+            Prctl::SET_VMA | Prctl::SET_PTRACER => Prctl::Unwritten,
+            Prctl::NO_MORE.. if !wrong!(EveryNumberIsLinuxs) => Prctl::Unknown,
+            _ => Prctl::Unwritten,
         }
     }
+}
+/// What futex(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FutexOperation {
+    /// `FUTEX_WAKE`, for whoever has the memory.
+    Wake,
+    /// The same with `FUTEX_PRIVATE_FLAG`: only threads of this process.
+    WakeOwn,
+    /// Nobody has written it, or Linux doesn't know it either.
+    Another,
+}
+impl OnlyHere for FutexOperation {}
+impl FromAnyArg for FutexOperation {
+    fn from_any_arg(raw: u64) -> FutexOperation {
+        match low_half(raw) {
+            1 => FutexOperation::Wake,
+            129 => FutexOperation::WakeOwn,
+            _ => FutexOperation::Another,
+        }
+    }
+}
+record! {
+    /// What futex(2) is about: a number in a program's memory, at a multiple of its own size.
+    pub struct FutexNumber(pub u32);
 }
 /// Whether a process may leave a core file: PR_SET_DUMPABLE(2const). Anything but 0 and 1 is EINVAL, and here the upper half counts.
 /// 2 is for Linux itself.
@@ -212,6 +310,30 @@ impl From<Dumpable> for Answer {
             Dumpable::No => 0,
             Dumpable::Yes => 1,
         })
+    }
+}
+record! {
+    /// What a thread is called: PR_SET_NAME(2const). Behind its last byte there are zeros, and one at least.
+    pub struct ThreadName([u8; ThreadName::LONGEST + 1]);
+}
+impl ThreadName {
+    /// So many bytes it has at most, without its zero.
+    pub const LONGEST: usize = 15;
+    /// Up to the first zero, and no more than so many bytes. The rest is cut off.
+    ///
+    /// Bare: a string as a program, or a path, has it.
+    pub fn new(text: &[u8]) -> ThreadName {
+        let mut all = [0; Self::LONGEST + 1];
+        let most = Self::LONGEST.saturating_add(usize::from(wrong!(ANameWithoutItsZero)));
+        let its = text.iter().take_while(|byte| **byte != 0).take(most);
+        all.iter_mut().zip(its).for_each(|(to, byte)| *to = *byte);
+        ThreadName(all)
+    }
+    /// The first thread of a program has the last part of the path that somebody has run, wherever that leads: a link's own name, and a
+    /// script's. No man page says so (asked on 6.12).
+    pub fn of_program(path: &CStr) -> ThreadName {
+        let mut parts = path.to_bytes().rsplit(|byte| *byte == b'/');
+        ThreadName::new(parts.next().unwrap_or_default())
     }
 }
 /// Whether an `execve` may give a process more rights than it has: PR_SET_NO_NEW_PRIVS(2const).

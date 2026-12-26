@@ -34,7 +34,12 @@ pub struct Part {
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
 pub const RUN: [Part; 7] = [
     Part {
-        files: &[ladder("kernel"), ladder("kernel_exec"), ladder("line")],
+        files: &[
+            ladder("kernel"),
+            ladder("kernel_exec"),
+            ladder("line"),
+            ladder("stacks"),
+        ],
         long: &[(ladder("children"), "storm")],
         libraries: &[],
     },
@@ -91,6 +96,7 @@ pub const RUN: [Part; 7] = [
             ladder("kernel_threads"),
             ladder("linux"),
             ladder("memory"),
+            ladder("moves"),
             ladder("stumble"),
         ],
         long: &[(
@@ -236,6 +242,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("features"),
     ladder("files"),
     ladder("fits"),
+    ladder("frames"),
     ladder("habits"),
     ladder("images"),
     ladder("inputs"),

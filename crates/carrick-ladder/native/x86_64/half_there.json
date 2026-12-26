@@ -1,0 +1,35 @@
+{
+  "program": "half_there",
+  "arch": "x86_64",
+  "program_sha256": "e26250807f281c8eb4f92213be15afcf40d7ee4e40b7224323f5fc4d8ba9c293",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 745,
+  "stdout_sha256": "341ea6704adc2e70821808171051bbb434865c9ce22b52da7a1aa507e718ea7c",
+  "stdout": "one number, and nothing (.), some (+) or all (*) of what is there is written\n  wait4, how it ended ... -14\n  clone, for the parent ... 0\n  get_robust_list, where it is ....... -14\n  get_robust_list, how long ....... -14\n  ioctl, how much there is to read ... -14\n  prctl, the signal at the parent's end ... -14\n  prctl, whether orphans come here ... -14\n  ppoll, what has happened . -14\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\n  clone, for the child, so many bytes 0\nmore than one number, one after the other\n  gettimeofday .......*+++++++ -14\n  waitid ...*+++*+++*+++++++++++++++ -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "45d8d4c7d43827b9220c7a4f03878003a4c15ff5f917c4a206b3d27148e129a7",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      16,
+      56,
+      61,
+      96,
+      157,
+      247,
+      271,
+      274,
+      293
+    ],
+    "unnoticed": []
+  }
+}

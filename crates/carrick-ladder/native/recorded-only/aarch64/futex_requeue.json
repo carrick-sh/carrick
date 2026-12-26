@@ -1,0 +1,32 @@
+{
+  "program": "futex_requeue",
+  "arch": "aarch64",
+  "program_sha256": "6a737e8e26ad51b2bcb560c10571ae382dbf0225e3dead40aff27706e4b4d77c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1735,
+  "stdout_sha256": "820ac7235cd6eabea4397e3da23f9efe26561dcd666403b01bd5b35ce9efc899",
+  "stdout": "two sleep with the bits 1 and 2, and are moved\n  moved 2\n  wake the bit 4 there 0\n  the bit 1 where they were 0\n  the bit 1 there 1\n  they sleep 10\n  so many sleep still 1\n    a sleeper's answer 0\n    a sleeper's answer 0\none is moved again and again\n  to the second 1\n    it sleeps 10\n  from the first once more 0\n    it sleeps 10\n  to the third 1\n    it sleeps 1\n  back to the first 1\n    it sleeps 100\n  to where it is 1\n    it sleeps 100\n  so many sleep still 1\n    a sleeper's answer 0\none is moved, and the numbers change. Nobody looks at them any more\n  moved 1\n  it sleeps 10\n  so many sleep still 1\n    a sleeper's answer 0\none is moved to an address where nothing is\n  moved 1\n  it sleeps 0\n  so many sleep there 1\n  it wakes so many there 1\n  so many sleep still 0\n    a sleeper's answer 0\nthree sleep, and a call goes wrong\n  the second number is in the kernel's memory -14\n  it's no multiple of 4 -22\n  the first number is another one -11\n  it wakes -1 -22\n  it moves -1 -22\n  they sleep 300\n  and then one goes right\n  it wakes 0 and moves 0 0\n  they sleep 300\n  it wakes 1 and moves 1 2\n  they sleep 110\n  so many sleep still 2\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\nthree sleep. FUTEX_REQUEUE wakes one and moves two, from there to there\n  its answer 3\n  they sleep 200\n  so many sleep still 2\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\nthree sleep, and FUTEX_WAKE_OP has one number twice\n  it wakes one and one 2\n    the number is now 1\n  they sleep 100\n  so many sleep still 1\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\nit has a time limit, and is moved\n  its call says -110\n    its time was over 1\n  so many sleep 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f1a322ee71aab7a7cc40699af63232dafd52397d1a61a1652ed339eeb4c93d97",
+    "noticed": [
+      64,
+      98,
+      113,
+      124,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

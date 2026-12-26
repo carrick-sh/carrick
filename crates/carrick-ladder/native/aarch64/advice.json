@@ -1,0 +1,37 @@
+{
+  "program": "advice",
+  "arch": "aarch64",
+  "program_sha256": "82c259541ca66c745d499806f5ede2b9d63c54a4aca847e315e2175895385804",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2401,
+  "stdout_sha256": "5244528dd72c87110dff477a2959dd93e392bb9d712435b74639cdd2ffa835f6",
+  "stdout": "each advice, for a page\n  of 0\n    0\n    there is a\n  of 1\n    0\n    there is a\n  of 2\n    0\n    there is a\n  of 3\n    0\n    there is a\n  of 4\n    0\n    there is 0\n  of 8\n    0\n  of 11\n    0\n    there is a\n  of 16\n    0\n    there is a\n  of 17\n    0\n    there is a\n  of 19\n    0\n    there is a\n  of 20\n    0\n    there is a\n  of 21\n    0\n    there is a\n  of 24\n    0\n    there is 0\nadvice that Linux doesn't know\n  of 5\n    -22\n  of 6\n    -22\n  of 7\n    -22\n  of 77\n    -22\n  of 4294967295\n    -22\n  of 4294967373\n    -22\nonly the low half of the number counts 0\nit's for the second of three pages, and all are one mapping afterwards\n  of 0\n    0\n    one mremap of all 0\n  of 3\n    0\n    one mremap of all 0\n  of 4\n    0\n    one mremap of all 0\n  of 8\n    0\n    one mremap of all 0\n  of 11\n    0\n    one mremap of all 0\n  of 17\n    0\n    one mremap of all 0\n  of 19\n    0\n    one mremap of all 0\n  of 20\n    0\n    one mremap of all 0\n  of 21\n    0\n    one mremap of all 0\nDONTNEED for two pages\n  a length of 0 0\n  inside a page -22\n  inside a page, and a length of 0 -22\n  whole pages, up to an end that goes round -22\n  a length that goes round to 0 -22\n  there is ab\n  a length of 1 0\n  there is 0b\n  NORMAL from the second page to the kernel's half -12\n  the kernel's half -12\n  the kernel's half, and a length of 0 0\nunknown advice for two pages\n  a length of 0 -22\n  the kernel's half -22\nnothing is there\n  a length of 0 0\n  a page -12\n  unknown advice -22\n  unknown advice, and a length of 0 -22\n  WILLNEED -12\nDONTNEED\n  for the second of four pages 0\n  there is a0cd\n  and once somebody has written there axcd\n  one may only read the first one 0\n  nobody has any right to the third 0\n  there is 0x-d\n  and with rights 0x0d\nDONTNEED over a hole\n  the answer -12\n  there is 0-00\nDOFORK for the last page that there can be, and what is behind it\n  the answer -12\nFREE, and then somebody writes to the first of two pages\n  the answer 0\n  there is x\nCOLD, WILLNEED and PAGEOUT change nothing\n  the answer 0\n  the answer 0\n  the answer 0\n  there is abc\nthe first stack\n  DONTNEED for the second of four pages 0\n  there is s0ss\n  DONTNEED far below it -12\n  NORMAL there -12\nDONTNEED in a parent, and its child has the page too\n  the answer 0\n  the child has ab\n  the parent 0b\nshared memory\n  FREE -22\n  DONTNEED 0\n  there is ab\n  a child has ab\nprivate memory, a hole, and shared memory\n  FREE -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bdce729af0f5b14b6dfb740f625f10302a08f05438400f6588bfde383bfd673b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      215,
+      216,
+      220,
+      222,
+      226,
+      233,
+      260
+    ],
+    "unnoticed": []
+  }
+}

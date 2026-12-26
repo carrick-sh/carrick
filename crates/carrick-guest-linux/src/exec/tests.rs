@@ -3,24 +3,28 @@ extern crate std;
 
 use crate::{
     Linux,
-    calls::{ANSWERS, DATA, PAGE, call, file, file_with, no},
+    calls::{ANSWERS, CODE, DATA, PAGE, call, file, file_as, file_of, file_with, no, segment},
 };
-use carrick_arch::{Gpa, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Pages, Rights, UserVa, VaRange};
+use carrick_elf::{FileKind, Segment, SegmentKind};
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
     hosted::{
-        ROOM, Slow, boot_with, kill, launch_as, launch_in, linux_files, only_one_is_at, stop,
+        File, LinuxLaunch, ROOM, Slow, boot_with, code, kill, launch_linux, launch_linux_in,
+        linux_files, linux_told, only_one_is_at, stop,
     },
     toy::map_pages,
 };
-use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
+use carrick_linux::Packer;
+use carrick_linux_abi::{Errno, Features, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
-use core::{mem, ops::Range};
+use core::mem;
 use std::{
+    ffi::CString,
     string::String,
     sync::{Mutex, OnceLock},
     vec,
@@ -213,7 +217,54 @@ fn data(there: u32) -> Vec<u8> {
 }
 /// The first program opens a descriptor that the second one doesn't get. It asks for that one twice, and says something in
 /// between. The second one tries that descriptor, and says something too.
-fn both(there: u32) -> Vec<u8> {
+fn both(there: u32) -> LinuxLaunch {
+    let second = [
+        call(SYS_WRITE, [FD, DATA, 3]),
+        call(SYS_WRITE, [1, DATA, 3]),
+    ];
+    let second = file(&second, b"new");
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&second)
+    };
+    becomes_other(there, &[other])
+}
+/// The same with a script. A program runs it that wants an interpreter, and that one does what the second program did.
+fn both_with_a_script(there: u32) -> LinuxLaunch {
+    let steps = code(&[
+        call(SYS_WRITE, [FD, DATA, 3]),
+        call(SYS_WRITE, [1, DATA, 3]),
+        call(SYS_EXIT_GROUP, [0]),
+    ]);
+    let its_code = segment(0, 5, PAGE, steps.len(), PAGE);
+    let interpreter = file_as(FileKind::MOVABLE, 0, &[its_code], &steps);
+    let mut pages = code(&[call(SYS_EXIT_GROUP, [1])]);
+    let len = pages.len();
+    pages.resize(PAGE, 0);
+    pages.extend(b"new/ld\0");
+    let named = Segment {
+        kind: SegmentKind::INTERPRETER,
+        ..segment(0, 4, 2 * PAGE + 3, 4, 4)
+    };
+    let parts = [
+        segment(CODE, 5, PAGE, len, PAGE),
+        segment(DATA, 6, 2 * PAGE, 3, PAGE),
+        named,
+    ];
+    let program = file_of(&parts, &pages);
+    let one = |path, bytes| File {
+        path,
+        ..File::unnamed(bytes)
+    };
+    let files = [
+        one(c"/other", b"#!/program with an argument\n"),
+        one(c"/program", &program),
+        one(c"/ld", &interpreter),
+    ];
+    becomes_other(there, &files)
+}
+/// The first program, and these files.
+fn becomes_other(there: u32, others: &[File<'_>]) -> LinuxLaunch {
     const F_DUPFD_CLOEXEC: u32 = 1030;
     let execve = call(SYS_EXECVE, [PATH, ARGS, ENV]);
     let first = [
@@ -223,23 +274,15 @@ fn both(there: u32) -> Vec<u8> {
         call(SYS_WRITE, [FD, TEXTS + 0x30, 3]),
         execve,
     ];
-    let second = [
-        call(SYS_WRITE, [FD, DATA, 3]),
-        call(SYS_WRITE, [1, DATA, 3]),
-    ];
     let first = file_with(&first, &data(there), (FAR - DATA) as usize + PAGE);
-    let second = file(&second, b"new");
-    let other = File {
-        path: c"/other",
-        ..File::unnamed(&second)
-    };
-    linux_files(Features::default(), &[File::unnamed(&first), other])
+    let files = [&[File::unnamed(&first)], others].concat();
+    linux_files(Features::default(), &files)
 }
 /// How it ended, all answers, and what it wrote, if there are so many frames for the first `execve`.
-fn runs(host: &mut Host, job: u32, payload: &[u8], left: usize) -> (End, Vec<i64>, String) {
+fn runs(host: &mut Host, job: u32, payload: &LinuxLaunch, left: usize) -> (End, Vec<i64>, String) {
     *LEFT.lock().unwrap() = Some(left);
     let mut slow = Slow::new(ROOM);
-    launch_as(host, LINUX, job, [0, 1, 0], payload);
+    launch_linux(host, job, [0, 1, 0], payload);
     slow.serve(host, |_, _| ());
     let Some(&(_, News::Ended(end))) = slow.news.last() else {
         panic!("it hasn't ended: {:?}", slow.news)
@@ -260,25 +303,35 @@ const WELL: End = End {
 fn an_exec_that_fails_changes_nothing() {
     alone("exec::tests::an_exec_that_fails_changes_nothing", || {
         let mut host = boot();
-        let payload = both(TEXTS + 0x10);
         let last = [0, no(Errno::EBADF), 3];
         let fd = i64::from(FD);
-        let mut enough = None;
-        for left in 0..100 {
-            let (end, answers, said) = runs(&mut host, left as u32 + 1, &payload, left);
-            assert_eq!(end, WELL, "with {left} frames");
-            if answers.len() == 4 {
-                assert_eq!(answers, [&[fd][..], &last].concat());
-                assert_eq!(said, "new");
-                enough = Some(left);
-                break;
+        let mut job = 0;
+        for (what, payload, least) in [
+            ("a program", both(TEXTS + 0x10), 5),
+            ("a script", both_with_a_script(TEXTS + 0x10), 9),
+        ] {
+            let mut enough = None;
+            for left in 0..100 {
+                job += 1;
+                let (end, answers, said) = runs(&mut host, job, &payload, left);
+                assert_eq!(end, WELL, "{what}, with {left} frames");
+                if answers.len() == 4 {
+                    assert_eq!(answers, [&[fd][..], &last].concat(), "{what}");
+                    assert_eq!(said, "new", "{what}");
+                    enough = Some(left);
+                    break;
+                }
+                let first = [fd, no(Errno::ENOMEM), 3];
+                assert_eq!(
+                    answers,
+                    [first, last].concat(),
+                    "{what}, with {left} frames"
+                );
+                assert_eq!(said, "oldnew", "{what}, with {left} frames");
             }
-            let first = [fd, no(Errno::ENOMEM), 3];
-            assert_eq!(answers, [first, last].concat(), "with {left} frames");
-            assert_eq!(said, "oldnew", "with {left} frames");
+            std::println!("{what}: {enough:?} frames are enough");
+            assert!(enough > Some(least), "{what}: {enough:?} frames are enough");
         }
-        std::println!("{enough:?} frames are enough");
-        assert!(enough > Some(5), "{enough:?} frames are enough");
         stop(host)
     })
 }
@@ -378,14 +431,18 @@ fn an_argument_goes_while_it_is_copied() {
                     &[],
                 ),
             ]) {
+                // Miri needs minutes for each.
+                if cfg!(miri) && job > 1 {
+                    break;
+                }
                 let mut slow = Slow::new(ROOM);
-                launch_as(&mut host, LINUX, job, [0; 3], &first);
+                launch_linux(&mut host, job, [0; 3], &first);
                 slow.serve(&mut host, |_, _| ());
                 // A CPU that is held doesn't hear what the host says. So the host starts nobody any more once one is.
                 [TEXTS, BEFORE, AFTER]
                     .into_iter()
                     .for_each(|at| host.hold(at.into()));
-                launch_as(&mut host, LINUX, job + 1, [0; 3], &beside(does));
+                launch_linux(&mut host, job + 1, [0; 3], &beside(does));
                 slow.serve(&mut host, |_, _| ());
                 both_are_at(&host, [TEXTS, BEFORE]);
                 // The last string that is measured is the first one that is copied, and the next one is on that page.
@@ -411,21 +468,24 @@ fn an_argument_goes_while_it_is_copied() {
 
 /// Launches it and kills it at the last of these places. It comes to each of them in turn. Then it goes on, and must not come
 /// as far as `soon`.
-pub(crate) fn killed_at(
+pub(crate) fn killed_at<P: Into<u64> + Copy>(
     host: &mut Host,
-    image: Option<&Range<Gpa>>,
+    image: Packer<'_>,
     job: u32,
-    program: &[u8],
-    places: &[u32],
-    soon: u32,
+    program: &LinuxLaunch,
+    places: &[P],
+    soon: P,
     what: &str,
 ) -> Vec<News> {
     let mut slow = Slow::new(ROOM);
-    let mut held = None;
+    let (mut held, mut image) = (None, Some(image));
     for &place in places {
         host.hold(place.into());
         match held.replace(place) {
-            None => launch_in(host, LINUX, image, job, [0, 1, 0], program),
+            None => {
+                let image = image.take().expect("the first place");
+                launch_linux_in(host, image, job, [0, 1, 0], program)
+            }
             Some(before) => host.let_go(before.into()),
         }
         slow.serve(host, |_, _| ());
@@ -483,6 +543,21 @@ fn a_kill_ends_a_long_exec() {
         ..File::unnamed(&second)
     };
     let program = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    // A script of the same program: its own strings come first, and then all but one of these.
+    let [script, runs_it] = [
+        File {
+            path: c"/other",
+            ..File::unnamed(b"#!/new\n")
+        },
+        File {
+            path: c"/new",
+            ..File::unnamed(&second)
+        },
+    ];
+    let of_a_script = linux_files(
+        Features::default(),
+        &[File::unnamed(&first), script, runs_it],
+    );
     alone("exec::tests::a_kill_ends_a_long_exec", || {
         let mut host = boot();
         for (job, (what, places, soon)) in (1..).zip([
@@ -492,23 +567,131 @@ fn a_kill_ends_a_long_exec() {
             ("copying", vec![its_page(0), its_page(1)], its_page(SOON)),
         ]) {
             let places = [vec![page(LOADED)], places].concat();
-            let news = killed_at(&mut host, None, job, &program, &places, soon, what);
+            let news = killed_at(&mut host, Packer::new(), job, &program, &places, soon, what);
             assert_eq!(news, [News::Loaded, News::Ended(KILLED)], "{what}");
         }
+        let places = [page(LOADED), its_page(0), its_page(1)];
+        let what = "copying for a script";
+        let news = killed_at(
+            &mut host,
+            Packer::new(),
+            9,
+            &of_a_script,
+            &places,
+            its_page(SOON),
+            what,
+        );
+        assert_eq!(news, [News::Loaded, News::Ended(KILLED)], "{what}");
         stop(host)
     })
 }
-/// The same for the launch of a large program. A step copies 512 bytes.
+/// The same for a launch with a long environment. A step copies 512 bytes. A large program is no work: its pages stay in its
+/// file.
 #[test]
 fn a_kill_ends_a_long_load() {
     const PAGES: usize = 100;
-    let large = file(&[], &vec![1; PAGES * PAGE]);
-    let program = linux_files(Features::default(), &[File::unnamed(&large)]);
+    /// Behind the strings there are the program's path, `/tmp/it`, and 8 bytes that are zero.
+    const BEHIND: usize = 8 + 8;
+    let its_page = |n: usize| UserVa::END - ((PAGES - n) * PAGE) as u64;
+    let code = file(&[], &[]);
+    // With `it` they begin at the start of a page.
+    let long = vec![b'x'; PAGES * PAGE - BEHIND - c"it".count_bytes() - 2];
+    let env = CString::new(long).expect("no zeros");
+    let program = linux_told(Features::default(), &[File::unnamed(&code)], &[&env]);
     alone("exec::tests::a_kill_ends_a_long_load", || {
         let mut host = boot();
-        let soon = page(1 + SOON * 512 / PAGE);
-        let news = killed_at(&mut host, None, 1, &program, &[page(1)], soon, "loading");
+        let (at, soon) = (its_page(1), its_page(1 + SOON * 512 / PAGE));
+        let news = killed_at(
+            &mut host,
+            Packer::new(),
+            1,
+            &program,
+            &[at],
+            soon,
+            "loading",
+        );
         assert_eq!(news, [News::NotStarted(StartError::Killed)]);
+        // Without the kill it comes there.
+        host.hold(soon);
+        launch_linux(&mut host, 2, [0; 3], &program);
+        let mut slow = Slow::new(ROOM);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, soon);
+        host.let_go(soon);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(2, News::Loaded), (2, News::Ended(WELL))]);
         stop(host)
     })
+}
+/// The same for a program of 70 parts, and for an interpreter of so many. Where a part wants zeros behind its bytes, somebody comes
+/// there and copies that page. An `execve` does it with the same code, in a space that no CPU is in yet, so nobody can be held there.
+#[test]
+fn a_kill_ends_a_program_of_many_parts() {
+    const PARTS: usize = 70;
+    /// To map a part takes eight steps, and to copy its page as many.
+    const MAPPED: usize = 2 + SOON / 8;
+    const COPIED: usize = 2 + SOON / 16;
+    const FIRST: usize = 0x1000_0000;
+    /// A part that wants zeros has so many bytes in the file.
+    const BYTES: usize = 100;
+    // Nothing is between two of them, so each stays a mapping of its own.
+    let part = |n: usize| FIRST + 2 * n * PAGE;
+    let zeros = |n: usize| (part(n) + BYTES) as u32;
+    let steps = code(&[call(SYS_EXIT_GROUP, [0])]);
+    let mut pages = steps.clone();
+    pages.resize(2 * PAGE, 0);
+    // The first part wants zeros, and so do all from that one on.
+    let many = |from: usize| {
+        let its_code = segment(FIRST as u32, 5, PAGE, steps.len(), PAGE);
+        let its_data = (1..=PARTS).map(|n| {
+            let len = if n == 1 || n >= from { BYTES } else { PAGE };
+            segment(part(n) as u32, 6, 2 * PAGE, len, PAGE)
+        });
+        let parts: Vec<_> = [its_code].into_iter().chain(its_data).collect();
+        file_as(FileKind::FIXED, FIRST as u32, &parts, &pages)
+    };
+    let mut wants = code(&[call(SYS_EXIT_GROUP, [1])]);
+    let len = wants.len();
+    wants.resize(PAGE, 0);
+    wants.extend(b"/many\0");
+    let named = Segment {
+        kind: SegmentKind::INTERPRETER,
+        ..segment(0, 4, 2 * PAGE, 6, 6)
+    };
+    let wants = file_of(&[segment(CODE, 5, PAGE, len, PAGE), named], &wants);
+    let beside = |first: &[u8], many: &[u8]| {
+        let many = File {
+            path: c"/many",
+            ..File::unnamed(many)
+        };
+        linux_files(Features::default(), &[File::unnamed(first), many])
+    };
+    let (mapped, copied) = (many(1 + MAPPED), many(1));
+    let all = [
+        ("mapping", beside(&mapped, &[]), 1 + MAPPED),
+        ("copying pages", beside(&copied, &[]), 1 + COPIED),
+        ("an interpreter", beside(&wants, &copied), 1 + COPIED),
+    ];
+    alone(
+        "exec::tests::a_kill_ends_a_program_of_many_parts",
+        move || {
+            let mut host = boot();
+            for (job, (what, program, soon)) in (1..).zip(&all) {
+                let soon = zeros(*soon);
+                let image = Packer::new();
+                let news = killed_at(&mut host, image, job, program, &[zeros(1)], soon, what);
+                assert_eq!(news, [News::NotStarted(StartError::Killed)], "{what}");
+                // Without the kill it comes there.
+                host.hold(soon.into());
+                launch_linux(&mut host, job + 10, [0; 3], program);
+                let mut slow = Slow::new(ROOM);
+                slow.serve(&mut host, |_, _| ());
+                only_one_is_at(&host, soon.into());
+                host.let_go(soon.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job + 10, News::Ended(WELL))));
+            }
+            stop(host)
+        },
+    )
 }

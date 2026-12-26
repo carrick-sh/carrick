@@ -44,7 +44,7 @@ use carrick_ladder::{
     gets_on::{GetsOn, Limits, Work},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
-    run::{launch, launch_case, status, watched},
+    run::{last_words, launch, launch_case, status, until, watched, within},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -265,16 +265,12 @@ impl Stumbles {
     /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
-        let running = program.runs_in(&self.machine).map_err(broken)?;
+        let running = program.runs_in(&self.machine).map_err(last_words)?;
         let mut machine = self.gets_on();
-        while !self.test().got_there() {
-            if let Some(stuck) = machine.looks(Instant::now(), Work(self.work())) {
-                let why = self.gives_up();
-                return Err(format!("it hasn't got there, and still ran {stuck}. {why}"));
-            }
-            thread::yield_now()
-        }
-        running.kill().map_err(broken)?;
+        let is_stuck = || machine.looks(Instant::now(), Work(self.work()));
+        until(&self.machine, is_stuck, || self.test().got_there())
+            .map_err(|why| format!("it hasn't got there: {why}"))?;
+        running.kill().map_err(last_words)?;
         let ran = self.ends(Ok(running), false)?;
         match ran.end {
             Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
@@ -284,7 +280,7 @@ impl Stumbles {
     /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
     /// needs this machine any more. Everybody who waits for something in it hears so now.
     fn gives_up(&self) -> String {
-        broken(self.machine.give_up())
+        last_words(self.machine.give_up())
     }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
@@ -306,18 +302,18 @@ impl Stumbles {
                         let why = self.gives_up();
                         return Err(format!("{HANGS_ON} {stuck}{lost}. {why}"));
                     }
-                    running.kill().map_err(broken)?;
+                    running.kill().map_err(last_words)?;
                     return Ok(true);
                 }
             }
             Ok(false)
         })?;
-        Ok((running.wait_with_output().map_err(broken)?, was_killed))
+        Ok((running.wait_with_output().map_err(last_words)?, was_killed))
     }
     /// Returns once nothing of the program is left, and every CPU is idle again.
     fn ends(&mut self, running: Result<Running, Error>, never_ends: bool) -> Result<Ran, String> {
         self.launches += 1;
-        let running = running.map_err(broken)?;
+        let running = running.map_err(last_words)?;
         let (end, was_killed) = match running.loaded() {
             Err(Error::NotStarted(why)) => (Err(why), false),
             _ => {
@@ -325,20 +321,15 @@ impl Stumbles {
                 (Ok(output), was_killed)
             }
         };
-        let since = Instant::now();
-        // The kernel tells nobody that it has nothing to do. So this looks, until it hasn't.
-        while !self.test().is_quiet_after(self.launches) {
-            if since.elapsed() > CLEANS_UP {
-                let has = self.has();
-                // If the kernel has stopped the machine, this has its own words. If not, nobody needs this machine any more.
-                let why = self.gives_up();
-                return Err(format!(
-                    "{why}; after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
-                ));
-            }
-            thread::yield_now()
-        }
         let test = self.test();
+        // The kernel tells nobody that it has nothing to do.
+        let cleans_up = until(&self.machine, within(CLEANS_UP), || {
+            test.is_quiet_after(self.launches)
+        });
+        cleans_up.map_err(|why| {
+            let has = self.has();
+            format!("{why}; it hasn't cleaned up: {has:?} of {HAS:?} are out")
+        })?;
         Ok(Ran {
             end,
             was_killed,
@@ -435,18 +426,6 @@ impl Stumbles {
         Ok(came)
     }
 }
-/// The machine is no good any more.
-fn broken(why: Error) -> String {
-    if let Error::Kernel(wreck) = why {
-        if wreck.crashes.is_empty() {
-            return format!("no CPU has stopped: {}", wreck.why);
-        }
-        let why = wreck.crashes.iter().map(|crash| crash.why.as_str());
-        format!("the kernel gives up: {}", why.collect::<String>())
-    } else {
-        format!("the machine is no good any more: {why:?}")
-    }
-}
 
 /// What this call may do if there is no memory for one thing that it wants: [`facts::Works`].
 fn without_memory(call: Call) -> &'static [Came] {
@@ -508,7 +487,11 @@ impl Ran {
         };
         // A page can need more than its own frame: up to three tables, a block of its set, and two pieces of the heap for these.
         // What had come before the missing one has gone back. The kernel counts the frames among that.
-        if doing == Doing::Fault && self.unused + 2 < place.step.into() {
+        //
+        // The first page of 2 MiB of shared memory needs a block of the object's too. So of the first six things that come for
+        // it, three are pieces of the heap: a place for either block, and one for the tables. Only these are behind it.
+        let pieces = if place.step < 6 { 2 } else { 3 };
+        if doing == Doing::Fault && self.unused + pieces < place.step.into() {
             let (step, unused) = (place.step, self.unused);
             return Err(format!(
                 "{step} things had come for a page, and {unused} frames went back unused: {self}"

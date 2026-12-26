@@ -3,14 +3,16 @@ carrick_wire::mistakes! {
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
-    LeftOverPasses => ["carrick-linux-abi a_file_with_something_left_over_is_refused"
-        says "`read` has looked at each"];
+    LeftOverPasses => ["carrick-linux-abi a_payload_with_something_left_over_is_refused"
+        says "read takes what write never makes"];
     /// A part of a program is compared only with the one before it. That will do as long as the file has
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
     /// A program that can go anywhere is put where its file says, and that is where null pointers point.
     NobodyMovesIt => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
+    /// A program that starts where there is no code is refused. But its interpreter starts in its place.
+    ItStartsInItsCode => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
     /// A program that can go anywhere runs without the alignment that it asked for.
     NobodyAsksForTheAlignment => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(OutOfReach"];
@@ -59,6 +61,8 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// A long name has 16 letters, and no zero behind them.
+    ANameWithoutItsZero => ["carrick-linux-abi a_name_has_15_letters_at_most" says "sixteen letters!"];
     /// `arch_prctl` takes the thread pointer for the other one.
     FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
     /// A process has said that no program gives it new rights, and takes that back.
@@ -68,7 +72,66 @@ carrick_wire::mistakes! {
     /// `prctl` takes anything where it wants a 0. A later Linux may mean something by it.
     NobodyWantsAZero => [
         "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x1 behind it",
-        "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// A child gets a signal at its parent's end that only its parent has asked for.
+    AChildGetsItsParentsSignal => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's signal",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// Whoever wants orphans has a child, and that wants them too.
+    AChildGetsOrphansToo => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's orphans",
+        "carrick-ladder programs_from_the_manuals" says "more have stopped wanting orphans"];
+    /// A child's timers may be as late as those of the first process, whatever its parent has said.
+    AChildsTimersBeginAnew => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's timers",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// After an `execve` a process has said nothing about itself.
+    ANewProgramSaysNothing => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
+        "carrick-ladder programs_from_the_manuals" says "somebody still counts who wants orphans"];
+    /// A process keeps its capabilities as another user, although only its last program wanted that.
+    ANewProgramKeepsItsRights => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A 0 lets no timer be late, and there is no way back.
+    NoTimeIsATime => [
+        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "itself goes back",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// Only the low half of a signal at a parent's end counts, as with `kill`.
+    HalfASignalWillDo => ["carrick-linux-abi an_operation_takes_only_its_numbers" says "a signal at its parent's end 0x100000001"];
+    /// Any number but 0 is a yes, whoever asks.
+    AnyNumberKeepsThem => [
+        "carrick-linux-abi an_operation_takes_only_its_numbers" says "whether it keeps its rights 0x2",
+        "carrick-ladder programs_from_the_manuals" says "prctl-capabilities: not as on Linux"];
+    /// A program asks for capabilities until there are no more, and there are always more.
+    ThereAreMoreCapabilities => [
+        "carrick-linux-abi an_operation_takes_only_its_numbers" says "a capability 0x29",
+        "carrick-ladder programs_from_the_manuals" says "prctl-capabilities: not as on Linux"];
+    /// Root in a container hears that it may do anything. So it tries, and nobody has written that.
+    RootMayDoAnything => [
+        "carrick-linux-abi root_has_dockers_capabilities" says "0x1ffffffffff",
+        "carrick-ladder carrick_gives_a_program_dockers_capabilities" says "carrick's, and Docker's",
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A process gets no new code, takes that back, and then it does.
+    NewCodeComesBack => [
+        "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "Never, and then May",
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// A process says that only it gets no new code, and its children don't get any either.
+    ItsChildrenMayNotEither => [
+        "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "a child, ",
+        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+    /// A process says that nothing new becomes code in the memory that it has now. After its `execve` that is still so for the next program.
+    TheNextProgramMayNotEither => [
+        "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "the next program, ",
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// A program says that its children may get new code, and nothing about itself. Linux finds nothing in that, and says so.
+    OnlyChildrenMay => [
+        "carrick-linux-abi an_operation_takes_only_its_numbers" says "whether it gets new code 0x2",
+        "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+    /// Whoever asks `prctl` for operation 1000 finds a gap in carrick, and Linux has none there either.
+    EveryNumberIsLinuxs => [
+        "carrick-linux-abi an_unknown_operation_is_far_behind_all_others" says "operation 0x3e8",
+        "carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick"];
     /// `setuid(-1)` is for user 4294967295.
     MinusOneIsSomebody => [
         "carrick-linux-abi minus_1_is_nobody" says "user 0xffffffff",
@@ -113,15 +176,31 @@ carrick_wire::mistakes! {
     /// A mapping of a file may begin so far behind its start that no file reaches there.
     AFileHasRoomForAnything => ["carrick-linux-abi a_file_ends_before_its_last_place" says "Pages(2) from MapOffset(Pages(2251799813685246))"];
     /// A program asks for flags to be looked at with `MAP_SHARED_VALIDATE`, and nobody does.
-    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9"];
+    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9",
+        "carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(95)",
+        "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
+    /// `MAP_SHARED_VALIDATE` lets pass on arm64 what is a flag on x86-64 alone.
+    Arm64HasX86sMapFlags => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 6 and 0x0 on arm64"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
     NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
     /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
     ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
+    /// Large pages without a file have the kinds that small ones have.
+    LargePagesAreNoFile => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of large pages",
+        "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
+    /// A file can be mapped as `MAP_DROPPABLE`, and so can large pages.
+    AFileCanBeDropped => ["carrick-linux-abi what_the_flags_of_mmap_say" says "what 0x8 is",
+        "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
+    /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
+    APlaceIsLeaveToMove => ["carrick-linux-abi what_the_flags_of_mremap_say" says "0x2"];
+    /// `madvise` looks at all of its advice. Linux looks at the low half.
+    AdviceHasTwoHalves => ["carrick-linux-abi what_the_advice_of_madvise_says" says "advice 0x100000000"];
+    /// Advice that Linux doesn't know is as good as any that does nothing.
+    AnyAdviceWillDo => ["carrick-linux-abi what_the_advice_of_madvise_says" says "advice 0x5"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.
@@ -172,6 +251,10 @@ carrick_wire::mistakes! {
     EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
     /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
     TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
+    /// A script's first line is cut off after 255 bytes, and what is left of a name runs, if there is such a file.
+    ALineIsReadToItsEnd => ["carrick-linux-abi a_name_that_was_cut_off_runs_nothing" says "254 letters"];
+    /// A file names two interpreters, and the second one runs it.
+    TheLastInterpreterCounts => ["carrick-linux-abi the_first_interpreter_counts" says "where the name is"];
     /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
     /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
     TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];

@@ -6,7 +6,7 @@ use carrick_wire::{Planted, wrong};
 use std::{
     collections::BTreeSet,
     fs, io, mem,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// A build of our tests.
@@ -18,12 +18,18 @@ pub struct Build {
     pub planted: bool,
     /// It has `debug_assertions`, as every build of the tests has but one with `--release`.
     pub checked: bool,
+    /// Miri runs it.
+    pub miri: bool,
 }
 impl Build {
     pub const KVM: Build = Build::ordinary("linux", "x86_64");
     pub const MAC: Build = Build::ordinary("macos", "aarch64");
     /// Where our own arm64 CPU is the only one.
     pub const ARM_LINUX: Build = Build::ordinary("linux", "aarch64");
+    pub const MIRI: Build = Build {
+        miri: true,
+        ..Build::KVM
+    };
 
     const fn ordinary(os: &'static str, arch: &'static str) -> Build {
         Build {
@@ -31,6 +37,7 @@ impl Build {
             arch,
             planted: false,
             checked: true,
+            miri: false,
         }
     }
     const fn released(self) -> Build {
@@ -93,8 +100,7 @@ pub fn holds(what: &str, on: Build) -> bool {
             "unix" | "test" => true,
             "carrick_planted" => on.planted,
             "debug_assertions" => on.checked,
-            // None of these builds is for that.
-            "miri" => false,
+            "miri" => on.miri,
             _ => panic!("where does this hold? Add it to `holds`: {what}"),
         },
     }
@@ -123,6 +129,33 @@ pub enum Program {
     /// `tests/stumble.rs` is `stumble`, with all its modules.
     Tests(String),
 }
+impl Program {
+    /// Is it called that in `scripts/miri.list`?
+    pub fn is(&self, name: &str) -> bool {
+        match self {
+            Program::Library => name == "lib",
+            Program::Binary => false,
+            Program::Tests(its) => its == name,
+        }
+    }
+}
+/// What tells cargo to start the programs that have this test, and none beside them. Miri takes most of a second for each, and
+/// carrick-ladder has dozens.
+pub fn only_with(tests: &[Test], name: &str) -> Vec<String> {
+    let mut only: Vec<String> = Vec::new();
+    for test in tests.iter().filter(|test| test.name == name) {
+        let its = match &test.of {
+            _ if wrong!(EveryProgramStarts) => "--tests".to_owned(),
+            Program::Library => "--lib".to_owned(),
+            Program::Binary => "--bins".to_owned(),
+            Program::Tests(name) => format!("--test={name}"),
+        };
+        if !only.contains(&its) {
+            only.push(its)
+        }
+    }
+    only
+}
 /// Why a test is ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ignore {
@@ -147,13 +180,19 @@ impl Test {
     pub fn is_there(&self, on: Build) -> bool {
         self.there.iter().all(|it| holds(it, on))
     }
-    fn runs(&self, on: Build) -> bool {
+    pub fn runs(&self, on: Build) -> bool {
         self.is_there(on) && (self.ignored_on(on).is_none() || wrong!(AnIgnoredTestRuns))
     }
     /// Why this build has it and doesn't run it.
     pub fn ignored_on(&self, on: Build) -> Option<&Ignore> {
         let mut its = self.ignored.iter().filter(|it| holds(&it.when, on));
         its.next().filter(|_| self.is_there(on))
+    }
+    /// Only a build with planted mistakes runs it.
+    pub fn needs_mistakes(&self) -> bool {
+        ALL.into_iter()
+            .flat_map(|on| [on, on.released()])
+            .any(|on| self.runs(on.with_mistakes()) && !self.runs(on))
     }
     /// Without its package.
     pub fn path(&self) -> &str {
@@ -359,6 +398,10 @@ fn read(
         } else if is_test && let Some((_, name)) = item.split_once("fn ") {
             let name = name.split(['(', '<']).next().unwrap_or(name);
             let file = file.strip_prefix(root).unwrap_or(file);
+            let file = match wrong!(ABorrowedFileHasAnotherName) {
+                true => file.to_owned(),
+                false => without_dots(file),
+            };
             all.push(Test {
                 name: format!("{package} {}{name}", now.path),
                 at: format!("{}:{number}", file.display()),
@@ -369,6 +412,19 @@ fn read(
         }
     }
     Ok(())
+}
+/// `a/../b` is `b`, as git writes it.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir if plain.file_name().is_some() => _ = plain.pop(),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir => plain.push(part),
+            Component::Normal(name) => plain.push(name),
+        }
+    }
+    plain
 }
 /// Where its last bracket is, if that is there yet.
 fn end_of_attribute(code: &str) -> Option<usize> {
@@ -422,14 +478,9 @@ pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String
                 && (wrong!(AnyStepWillDo) || its_build && ALL.into_iter().any(runs))
         })
     };
-    let needs_mistakes = |test: &&Test| {
-        ALL.into_iter()
-            .flat_map(|on| [on, on.released()])
-            .any(|on| test.runs(on.with_mistakes()) && !test.runs(on))
-    };
     tests
         .iter()
-        .filter(needs_mistakes)
+        .filter(|test| test.needs_mistakes())
         .filter(|test| !named.contains(&test.name[..]) && !has_a_step(test))
         .map(|Test { name, at, .. }| {
             format!("{at}: only a planted build runs `{name}`, and no mistake names it, so no pull request runs it")
