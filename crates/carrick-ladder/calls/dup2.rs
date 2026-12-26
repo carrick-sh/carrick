@@ -1,6 +1,5 @@
 use crate::facts::*;
 
-// Once it needs no memory over a descriptor that is open, as on Linux, `may_ask_for_ever` goes from `alpine-one_by_one`.
 pub const CALL: Works = Works {
     call: Call::Dup2,
     without_memory: &[Came::Refused, Came::Nothing],

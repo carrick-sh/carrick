@@ -138,32 +138,6 @@ static ON_TWO: LazyLock<Vec<&str>> =
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them then.
 static NEVER_END: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|facts| facts.may_never_end.is_some()));
-/// If there is never any memory again for these, they may ask for it for ever.
-static ASK_FOR_EVER: LazyLock<Vec<&str>> =
-    LazyLock::new(|| facts::names(|facts| facts.may_ask_for_ever.is_some()));
-/// Far more often than any of these asks for memory, unless it does so for ever.
-const TOO_OFTEN: u64 = 1_000;
-/// What this program may do as its facts say, and then the test has to end it.
-#[derive(Clone, Copy)]
-struct Never {
-    /// It waits for ever, once it has lost a child.
-    waits: bool,
-    /// It asks for memory for ever, and is refused each time.
-    asks: bool,
-}
-impl Never {
-    const NOTHING: Never = Never {
-        waits: false,
-        asks: false,
-    };
-    /// If it's refused once, and gets its memory at the next try, nobody asks for ever.
-    fn of(program: &Program, place: Spots) -> Never {
-        Never {
-            waits: NEVER_END.contains(&program.name),
-            asks: matches!(place, Spots::From(_)) && ASK_FOR_EVER.contains(&program.name),
-        }
-    }
-}
 /// Those that carrick can't run yet. Whoever builds what they lack takes that out of their facts.
 static NOT_YET: LazyLock<Vec<&str>> = LazyLock::new(|| unfinished(host(), Form::First).collect());
 
@@ -249,8 +223,6 @@ struct Stumbles {
     launches: u32,
     had: [u64; HAS.len()],
     hello: Program,
-    /// A program has asked for memory for ever, as its facts say, and had to be ended.
-    asked_for_ever: bool,
     /// Somebody has found something wrong, perhaps on another machine.
     is_wrong: Arc<AtomicBool>,
 }
@@ -277,7 +249,6 @@ impl Stumbles {
             launches: 0,
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
-            asked_for_ever: false,
             is_wrong: Arc::default(),
         };
         new.greets(Stumble::NoMemory)
@@ -312,14 +283,15 @@ impl Stumbles {
     /// The next program does what it always does.
     fn greets(&mut self, what: Stumble) -> Result<(), String> {
         self.test().begin(what, Spots::Nowhere { seed: 0 });
-        let ran = self.ends(self.hello.runs_in(&self.machine), Never::NOTHING)?;
+        let ran = self.ends(self.hello.runs_in(&self.machine), false)?;
         ran.is_as_on_linux(&self.hello)
     }
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Spots) -> Result<Ran, String> {
         self.test().begin(what, place);
         let before = self.unused();
-        let ran = self.ends(program.runs_in(&self.machine), Never::of(program, place))?;
+        let never_ends = NEVER_END.contains(&program.name);
+        let ran = self.ends(program.runs_in(&self.machine), never_ends)?;
         Ok(Ran {
             unused: self.unused() - before,
             ..ran
@@ -340,9 +312,6 @@ impl Stumbles {
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
     }
-    fn asks_for_ever(&self) -> bool {
-        self.test().noted(Noted::Refused) > TOO_OFTEN
-    }
     /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
@@ -352,7 +321,7 @@ impl Stumbles {
         until(&self.machine, is_stuck, || self.test().got_there())
             .map_err(|why| format!("it hasn't got there: {why}"))?;
         running.kill().map_err(last_words)?;
-        let ran = self.ends(Ok(running), Never::NOTHING)?;
+        let ran = self.ends(Ok(running), false)?;
         match ran.end {
             Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
             end => Err(format!("it was killed there, and its end is {end:?}")),
@@ -364,24 +333,20 @@ impl Stumbles {
         last_words(self.machine.give_up())
     }
     /// Its end, and whether we had to end it.
-    fn waits_for(&self, running: Running, never: Never) -> Result<(Output, bool), String> {
+    fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
         let (tell, hear) = channel();
         let mut machine = self.gets_on();
         let was_killed = thread::scope(|scope| {
             let running = &running;
             scope.spawn(move || tell.send(running.wait().map(drop)));
-            let may_go_on = never.waits || never.asks;
-            let now_and_then = Duration::from_millis(if may_go_on { 1 } else { 1_000 });
+            let now_and_then = Duration::from_millis(if never_ends { 1 } else { 1_000 });
             while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(now_and_then) {
                 if self.is_wrong.load(Relaxed) {
                     machine.waits_in_vain(IN_VAIN)
                 }
                 let stuck = machine.looks(Instant::now(), Work(self.work()));
-                let asks = self.asks_for_ever();
-                if stuck.is_some() || never.waits && self.lost_a_child() || never.asks && asks {
-                    let lost = if asks {
-                        ". It was refused memory again and again. If it would ask for ever on Linux too, `may_ask_for_ever` has to say so"
-                    } else if self.lost_a_child() {
+                if stuck.is_some() || never_ends && self.lost_a_child() {
+                    let lost = if self.lost_a_child() {
                         ". A child of it is lost. If it waits for ever then on Linux too, `may_never_end` has to say so"
                     } else {
                         ""
@@ -399,14 +364,13 @@ impl Stumbles {
         Ok((running.wait_with_output().map_err(last_words)?, was_killed))
     }
     /// Returns once nothing of the program is left, and every CPU is idle again.
-    fn ends(&mut self, running: Result<Running, Error>, never: Never) -> Result<Ran, String> {
+    fn ends(&mut self, running: Result<Running, Error>, never_ends: bool) -> Result<Ran, String> {
         self.launches += 1;
         let running = running.map_err(last_words)?;
         let (end, was_killed) = match running.loaded() {
             Err(Error::NotStarted(why)) => (Err(why), false),
             _ => {
-                let (output, was_killed) = self.waits_for(running, never)?;
-                self.asked_for_ever |= was_killed && never.asks && self.asks_for_ever();
+                let (output, was_killed) = self.waits_for(running, never_ends)?;
                 (Ok(output), was_killed)
             }
         };
@@ -912,16 +876,6 @@ impl Trial<'_> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
-    /// A fact that nobody needs any more would hide the next program that goes on for ever.
-    fn needs_its_facts(&mut self) {
-        let may_ask = ASK_FOR_EVER.contains(&self.program.name);
-        let has_asked = self.test.as_ref().is_some_and(|test| test.asked_for_ever);
-        if self.what == Stumble::NoMemory && may_ask && !has_asked {
-            self.goes_wrong(
-                " never asked for memory for ever. Take `may_ask_for_ever` out of its facts".into(),
-            )
-        }
-    }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
@@ -1002,9 +956,7 @@ fn stumbles(
         };
         assert!(its.all > 0, "{name} {nowhere}");
         // Either way it has said what is wrong.
-        if let ControlFlow::Continue(()) = trial.goes_through(&its) {
-            trial.needs_its_facts()
-        }
+        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes_through(&its);
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
             its.all,

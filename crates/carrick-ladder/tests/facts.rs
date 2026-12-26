@@ -347,10 +347,6 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
-            may_ask_for_ever: nothing,
-            ..PLAIN
-        },
-        Facts {
             unheard: Some(NotYetHeard {
                 until: Slice(5),
                 why: "",
