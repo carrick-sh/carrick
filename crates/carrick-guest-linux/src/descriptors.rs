@@ -13,7 +13,10 @@ use carrick_linux_abi::{
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
 use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
-use carrick_sync::{At, Drain, Law, Level, Locked, Mutex, ObjectL, PositionL, Top, Until};
+use carrick_sync::{
+    At, Current, Drain, Ended, Gate, Law, Level, Locked, Mutex, ObjectL, PositionL, State, Top,
+    Until,
+};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
 
@@ -403,11 +406,41 @@ enum PlaceToo {
     No,
 }
 
+/// At most so many forks copy one table at once. Each active copy is updated inside one `ObjectL`
+/// hold on every mutation ([`Table::each_copy`]), and [`Table::starts_a_copy`] probes active copies.
+/// Bounding active copies keeps every hold well below `STEPS_IN_ONE_HOLD` even when many sibling
+/// threads fork concurrently.
+const MOST_COPIES: usize = 8;
+
+/// How many forks currently hold a copy slot for one [`Files`].
+struct CopySlots(usize);
+#[derive(Clone, Copy, Debug)]
+struct WantCopy;
+impl State for CopySlots {
+    type Want = WantCopy;
+    type Got = ();
+    const NAME: &'static str = "descriptor copy slots";
+    const FIFO: bool = true;
+    fn ready(&self, _: &WantCopy) -> bool {
+        self.0 < MOST_COPIES || wrong!(UnlimitedCopies)
+    }
+    fn take(&mut self, _: &WantCopy) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+impl CopySlots {
+    fn release(&mut self) {
+        check(self.0 > 0, "a copy slot released twice");
+        self.0 = self.0.saturating_sub(1);
+    }
+}
+
 /// A process's descriptors.
 ///
 /// What a call drops here ends at this CPU's next drain point, so before the program goes on.
 pub(crate) struct Files<S: Sys> {
     table: Locked<Table<S>, ObjectL, S>,
+    copy_slots: Gate<CopySlots, ObjectL, S>,
 }
 impl<S: Sys> Files<S> {
     pub(crate) fn new() -> Files<S> {
@@ -415,7 +448,11 @@ impl<S: Sys> Files<S> {
     }
     fn of(table: Table<S>) -> Files<S> {
         let table = Locked::new(table);
-        Files { table }
+        let copy_slots = Gate::new(CopySlots(0));
+        Files { table, copy_slots }
+    }
+    fn release_copy_slot(&self, at: &mut At<'_, Top>) {
+        self.copy_slots.with(at, |slots, _| slots.release());
     }
     /// The file, for the whole of a call. Another thread may close the number meanwhile, or give it to another file. So
     /// ask once, and then don't use the number again.
@@ -844,9 +881,10 @@ impl<S: Sys> Rooms<S> {
 }
 /// A fork that copies a table, in as many holds of the lock as that needs. The child gets the same files with the same numbers,
 /// as they were at one moment, with close-on-exec too. A number that is only reserved is free in the child. Take the copy
-/// before the child is committed, because it needs memory. If there is no child after all, drop it.
+/// before the child is committed, because it needs memory. If there is no child after all, call [`breaks_off`](Copying::breaks_off).
 ///
 /// That moment is the last hold of the lock. What others change before it goes into the copy as well: see [`Half`].
+#[must_use = "advance with goes_on until done, or call breaks_off to release the copy slot"]
 pub(crate) struct Copying<'a, S: Sys> {
     from: &'a Files<S>,
     nth: Nth,
@@ -855,20 +893,69 @@ pub(crate) struct Copying<'a, S: Sys> {
     ///
     /// Bare: a count of rooms.
     missing: usize,
+    has_slot: bool,
+}
+impl<S: Sys> Drop for Copying<'_, S> {
+    fn drop(&mut self) {
+        if wrong!(AFailedForkLeavesItsCopy) {
+            return;
+        }
+        if wrong!(BrokenCopyKeepsCopySlot) {
+            return;
+        }
+        check(
+            !self.has_slot,
+            "a descriptor copy was dropped without releasing its slot",
+        )
+    }
 }
 impl<'a, S: Sys> Copying<'a, S> {
-    /// From now on whoever changes the table changes the copy too.
-    pub(crate) fn new(from: &'a Files<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let (room, rooms) = (Vacant::new(at)?, Rooms::new());
+    /// Waits for one of [`MOST_COPIES`] copy slots and registers the copy so every subsequent change
+    /// of the table updates it too.
+    pub(crate) fn new(
+        from: &'a Files<S>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        fatal: signal::Fatal,
+    ) -> Result<Result<Self, NoMemory>, Ended> {
+        Self::begin(from, at, me, fatal.until())
+    }
+    #[cfg(test)]
+    pub(crate) fn new_with_until(
+        from: &'a Files<S>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Result<Self, NoMemory>, Ended> {
+        Self::begin(from, at, me, until)
+    }
+    fn begin(
+        from: &'a Files<S>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Result<Self, NoMemory>, Ended> {
+        from.copy_slots.wait(at, me, WantCopy, until)?;
+        let room = match Vacant::new(at) {
+            Ok(room) => room,
+            Err(NoMemory) => {
+                if !wrong!(NoMemoryKeepsCopySlot) {
+                    from.release_copy_slot(at);
+                }
+                return Ok(Err(NoMemory));
+            }
+        };
+        let rooms = Rooms::new();
         let (nth, missing) = (from.table).with(at, |table, _| {
             (table.starts_a_copy(room), table.next_piece(Fd::STDIN))
         });
-        Ok(Copying {
+        Ok(Ok(Copying {
             from,
             nth,
             rooms,
             missing,
-        })
+            has_slot: true,
+        }))
     }
     /// One hold, with its memory before. `None` if there is more to copy: then go on, or [break off](Copying::breaks_off).
     /// After an error or a copy there is nothing more to do.
@@ -880,6 +967,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         let table = &self.from.table;
         match table.with(at, |table, _| table.copies_on(self.nth, &mut self.rooms)) {
             Ok(mut copy) => {
+                self.release_slot(at);
                 // It's nobody else's now, so this holds up nobody.
                 copy.sync_free_low();
                 copy.forget_reserved();
@@ -901,7 +989,15 @@ impl<'a, S: Sys> Copying<'a, S> {
             // Its entries go outside the lock.
             half.filter(|_| !wrong!(AFailedCopyGoesUnderTheLock))
         });
-        drop(half)
+        drop(half);
+        if !wrong!(BrokenCopyKeepsCopySlot) {
+            self.release_slot(at);
+        }
+    }
+    fn release_slot(&mut self, at: &mut At<'_, Top>) {
+        if mem::take(&mut self.has_slot) {
+            self.from.release_copy_slot(at);
+        }
     }
 }
 impl<S: Sys> Table<S> {
@@ -928,9 +1024,8 @@ impl<S: Sys> Table<S> {
     }
     /// Each copy that has this number if this table has it.
     ///
-    /// There is never more than one, because no program has two threads yet. Each one makes a change of the table longer: the
-    /// review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. A fork gives way between two
-    /// pieces. So with threads (slice 4) something has to limit how many there are (SLICES.md, "The builders' gap list").
+    /// [`Files::copy_slots`] bounds active copies to [`MOST_COPIES`] (8), so every table mutation
+    /// stays well below `STEPS_IN_ONE_HOLD` even when many sibling threads fork at once.
     fn each_copy(&mut self, fd: Fd, mut with: impl FnMut(&mut Taken<S>)) {
         if wrong!(CopyInSteps) {
             return;

@@ -64,7 +64,9 @@ impl<S: Sys> OfProcess<S> {
     }
     /// For a child, before its fork is committed: fork(2), umask(2).
     pub(crate) fn copy(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Self, Early> {
-        let mut copying = Copying::new(&self.open, &mut cx.at)?;
+        let mut copying = signal::wait_until_fatal(cx, me, |cx, fatal| {
+            Copying::new(&self.open, &mut cx.at, &cx.me, fatal)
+        })??;
         let open = loop {
             if let Some(open) = copying.goes_on(&mut cx.at)? {
                 break open;

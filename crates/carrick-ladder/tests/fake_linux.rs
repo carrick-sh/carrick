@@ -32,6 +32,8 @@ use carrick_wire::{
 mod cuts;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/shared.rs"]
+mod shared;
 #[path = "fake_linux/threads.rs"]
 mod threads;
 #[path = "fake_linux/vfork.rs"]
