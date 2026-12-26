@@ -138,8 +138,7 @@ impl<S: Sys> Its<S> {
     }
     /// As `wait4` and `waitid` wait.
     pub fn waits(&self, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
-        let got = (self.member).waits(&mut cx.at, &cx.me, Wants { whom, how });
-        got.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
+        waits_as(&self.member, cx, whom, how)
     }
     /// Is that child still there? It stays as it is.
     pub fn sees(&self, cx: &mut Cx<'_, S>, child: Pid) -> Got {
@@ -147,6 +146,11 @@ impl<S: Sys> Its<S> {
         let WaitidOptions(how) = how.expect("WNOWAIT, WEXITED and WNOHANG");
         self.waits(cx, Whom::One(child), how)
     }
+}
+/// The same for another process of the family. The thread that asks does it for that one.
+pub fn waits_as<S: Sys>(who: &Member<S>, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
+    let got = who.waits(&mut cx.at, &cx.me, Wants { whom, how });
+    got.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
 }
 /// Kills everybody in the family that `member` is in, in one hold.
 pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {

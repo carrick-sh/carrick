@@ -597,6 +597,8 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// A number that begins in front of a hole goes there as far as it can.
+    HalfANumberIsThere => ["carrick-ladder programs_from_the_manuals" says "half_there: not as on Linux"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.

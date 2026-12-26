@@ -39,7 +39,7 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 ///
 /// | | |
 /// |---|---|
-/// | `statx` | the fifth argument. In all other calls it's how long a set of signals is, which only `ppoll` looks at |
+/// | `statx` | the fifth argument. In `ppoll` that's how long a set of signals is, and in all other calls it's 0 |
 /// | `fadvise64` | [`WHOLE`] if the second number is one argument |
 /// | the others | what the first two arguments have above their lower half: see [`far`] |
 ///
@@ -64,7 +64,8 @@ impl LinuxRegs for FakeRegs {
             SYS_FADVISE64 if n >> 32 == WHOLE => [half(one), 0, two, one >> 32, 0, 0],
             _ => {
                 let (first, second) = (above(32) | half(one), above(47) | one >> 32);
-                [first, second, half(two), two >> 32, 8, 0]
+                let fifth = if low_half(n) == SYS_PPOLL { 8 } else { 0 };
+                [first, second, half(two), two >> 32, fifth, 0]
             }
         };
         if low_half(n) == SYS_MMAP {
@@ -668,25 +669,34 @@ fn a_name_ends_at_its_zero() {
     })
 }
 
-/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
-/// those that nobody knows with them.
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows some of them, or will some day, and those the
+/// kernel counts.
 #[test]
 fn another_operation_of_prctl_is_counted() {
     alone("calls::another_operation_of_prctl_is_counted", || {
         let mut host = boot();
-        const PDEATHSIG: u32 = 1;
-        const KEEPCAPS: u32 = 8;
         const SECCOMP: u32 = 21;
-        let others = [PDEATHSIG, KEEPCAPS, SECCOMP, 0, 1000, u32::MAX];
-        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        const DROP: u32 = 24;
+        const SET_VMA: u32 = 0x5356_4d41;
+        let linux_knows = [SECCOMP, DROP, SET_VMA, 999];
+        // It gives out its numbers one by one, so it won't come to these for a long time.
+        let nobody_does = [0, 1000, u32::MAX];
+        let gaps = linux_knows.len();
+        let others = [&linux_knows[..], &nobody_does].concat();
+        let others = others.into_iter();
+        let others: Vec<_> = others
+            .map(|operation| call(SYS_PRCTL, [operation, DATA]))
+            .collect();
         let written = [
             (call(SYS_PRCTL, [3]), 1),
             (call(SYS_PRCTL, [4, 0]), 0),
             (call(SYS_PRCTL, [3]), 0),
             (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
-            // About new rights. They want a 0 as their fifth argument, and it's an 8 for every call here.
-            (call(SYS_PRCTL, [38, 1]), no(Errno::EINVAL)),
-            (call(SYS_PRCTL, [39]), no(Errno::EINVAL)),
+            // The flag that huge pages can have. What is behind it has to be 0.
+            (call(SYS_PRCTL, [41, 1, 2, 1]), no(Errno::EINVAL)),
+            // The same goes for new rights.
+            (call(SYS_PRCTL, [38, 1, 1]), no(Errno::EINVAL)),
+            (call(SYS_PRCTL, [39, 1]), no(Errno::EINVAL)),
         ];
         let steps = [&others[..], &written.map(|(step, _)| step)].concat();
         let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
@@ -694,7 +704,7 @@ fn another_operation_of_prctl_is_counted() {
         want.extend(written.map(|(_, answer)| answer));
         assert_eq!(answers, want, "what `prctl` says");
         let counted = host.counts()[Count::UnknownCall as usize];
-        assert_eq!(counted, others.len() as u64, "gaps in carrick");
+        assert_eq!(counted, gaps as u64, "gaps in carrick");
         stop(host)
     })
 }

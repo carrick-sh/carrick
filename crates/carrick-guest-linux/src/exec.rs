@@ -14,6 +14,7 @@
 //! | who runs a script: `chain.rs` | E2BIG, then as for the file itself, and ELOOP |
 //! | who loads the program: `chain.rs` | as for the file itself, but EIO if it's too short, and ELIBBAD if it's no program |
 //! | memory for the new program, and whether the process may have so much | ENOMEM |
+//! | code that the program could write to, in a process that gets no new code | EACCES |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
 //! old one, with an argument in it, ends the old one, as in every call. [`AccessError::NoMemory`] is the same for both, so
@@ -40,7 +41,7 @@ use crate::{
     files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack},
-    memory::Most,
+    memory::{self, Most},
     paths::{Path, Place, path_of, walk_end},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
@@ -69,7 +70,10 @@ pub(crate) fn execve<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let New { space, start, name } = all_that_can_fail(cx, me, args)?;
+    let New { space, start, name } = new_program_for(cx, me, args)?;
+    if !memory::has_only_old_code(&space, cx, me)? {
+        return Err(Errno::EACCES.into());
+    }
     let memory = new_memory(cx, me)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
@@ -113,7 +117,7 @@ struct New<S: Sys> {
     name: ThreadName,
 }
 /// Up to the new program in its own space. The old one doesn't change.
-fn all_that_can_fail<S: Sys>(
+fn new_program_for<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: ExecveArgs,
