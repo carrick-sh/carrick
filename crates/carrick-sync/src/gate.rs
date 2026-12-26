@@ -3,7 +3,7 @@
 use crate::{
     AlarmIs, Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node,
     Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
-    list::{Place, Queue, Who},
+    list::{Detached, Place, Queue, Who},
     must, stop,
     word::{Source, say},
     wrong,
@@ -29,6 +29,11 @@ pub trait State: Send + 'static {
     fn ready(&self, want: &Self::Want) -> bool;
     /// Called only when `ready` has just said yes, under the same lock.
     fn take(&mut self, want: &Self::Want) -> Self::Got;
+    /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the
+    /// rest.
+    fn is_over(&self) -> bool {
+        false
+    }
 }
 /// A state whose waiters never wait for a program or the host.
 pub trait Prompt: State {}
@@ -68,7 +73,7 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
 }
 
 /// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
-fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
+pub(crate) fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
     (TypeId::of::<T>() == TypeId::of::<Clock>()).then(|| {
         // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
         unsafe { *ptr::from_ref(want).cast::<Ticks>() }
@@ -107,7 +112,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
     }
-    /// Links `place` into the queue of `home`: sorted by deadline for [`Clock`], and at the back otherwise.
+    /// Links `place` into the queue of `home`: sorted by deadline in a tree for [`Clock`], and at
+    /// the back of the list otherwise.
     ///
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
@@ -115,40 +121,16 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         if let Some(deadline) = as_ticks::<T>(&want)
             && !wrong!(TickLooksAtOne)
         {
-            // Check the front first so an earlier deadline is O(1); otherwise scan from the back
-            // so appending a later deadline is O(1) and equal deadlines stay FIFO.
-            let before_first = self.queue.first().is_some_and(|f| {
-                // SAFETY: we hold the lock, and `f` is in our queue.
-                let (_, its) = unsafe { f.waiter() };
-                as_ticks::<T>(&its).is_some_and(|d| deadline < d)
-            });
-            let prev = if before_first {
-                None
-            } else if wrong!(TimerMiddleToBack) {
-                self.queue.tail()
-            } else {
-                let mut prev = self.queue.tail();
-                while let Some(p) = prev {
-                    // SAFETY: we hold the lock, and `p` is in our queue.
-                    let (_, its) = unsafe { p.waiter() };
-                    if as_ticks::<T>(&its).is_some_and(|d| {
-                        d < deadline || d == deadline && !wrong!(EqualTimerGoesFirst)
-                    }) {
-                        break;
-                    }
-                    prev = self.queue.before(p);
-                }
-                prev
-            };
+            let was_empty = self.queue.is_empty();
+            // SAFETY: the caller's.
+            let became_first = unsafe { self.queue.insert_sorted(place, deadline) };
             // If it's ready, the caller settles it now.
-            let first = prev.is_none() && !self.state.ready(&want);
-            let alarm = if first && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells)) {
+            let first = became_first && !self.state.ready(&want);
+            let alarm = if first && (was_empty || !wrong!(OnlyTheFirstTimeTells)) {
                 AlarmIs::TooLate
             } else {
                 AlarmIs::Right
             };
-            // SAFETY: the caller's.
-            unsafe { self.queue.insert_after(prev, place) };
             if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
                 P::time_was_set(clock, alarm)
             }
@@ -175,10 +157,15 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             return;
         }
         loop {
+            if self.state.is_over() && !wrong!(OverIsNeverAsked) {
+                return;
+            }
             let mut granted = false;
             let mut next = self.queue.first();
             while let Some(place) = next {
                 next = self.queue.after(place);
+                #[cfg(test)]
+                looks::settle();
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (who, want) = unsafe { place.waiter() };
                 if !self.state.ready(&want) {
@@ -204,6 +191,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                             let got = self.state.take(&want);
                             // SAFETY: as above.
                             unsafe { place.inner(|i| i.got = Some(got)) };
+                            if self.state.is_over() && !wrong!(OverIsNeverAsked) {
+                                return;
+                            }
                             granted = true;
                         }
                         #[cfg(carrick_planted)]
@@ -216,6 +206,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         // SAFETY: a node in our queue holds a count on its owner. After this, the
                         // object may run on another CPU, and be gone.
                         unsafe { Node::grant(node, at, got) };
+                        if self.state.is_over() && !wrong!(OverIsNeverAsked) {
+                            return;
+                        }
                         granted = true;
                     }
                 }
@@ -243,6 +236,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         if self.late {
             return;
         }
+        self.queue.audit();
         let (mut next, mut before) = (self.queue.first(), None);
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
@@ -291,6 +285,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         n: u32,
         pick: impl Fn(&T::Want) -> Option<T::Want>,
     ) -> u32 {
+        let same_tree = to.is_none() && Queue::<T, L, P>::is_tree();
+        let mut reinsert = Detached::new();
         let (mut moved, last) = (0, self.queue.last());
         let mut next = self.queue.first();
         while let Some(place) = next
@@ -325,10 +321,21 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 place.move_to(home);
                 match &mut to {
                     Some(to) => to.link(home, place, want),
+                    None if same_tree => reinsert.push(place),
                     None => self.link(home, place, want),
                 }
             }
             moved += 1;
+        }
+        if same_tree {
+            // SAFETY: every detached place is still unlinked and valid under `self`'s lock.
+            while let Some(place) = unsafe { reinsert.pop() } {
+                // SAFETY: as above.
+                unsafe {
+                    let (_, want) = place.waiter();
+                    self.link(home, place, want);
+                }
+            }
         }
         moved
     }
@@ -1071,4 +1078,675 @@ pub fn wait_any<P: Platform>(
         }
     }
     end(me, won, until.deadline)
+}
+
+#[cfg(test)]
+pub(crate) mod looks {
+    use core::cell::Cell;
+    std::thread_local! {
+        static SETTLE: Cell<usize> = const { Cell::new(0) };
+        static CLOCK: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(crate) fn settle() {
+        SETTLE.with(|n| n.set(n.get() + 1));
+    }
+    pub(crate) fn clock() {
+        CLOCK.with(|n| n.set(n.get() + 1));
+    }
+    pub(crate) fn take_settle() -> usize {
+        SETTLE.with(|n| n.replace(0))
+    }
+    pub(crate) fn take_clock() -> usize {
+        CLOCK.with(|n| n.replace(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DrainList, Keep, ObjectL, RawLock};
+    use std::{
+        boxed::Box,
+        cell::{Cell, UnsafeCell},
+        ops::Deref,
+        ptr::NonNull,
+        sync::{
+            Arc,
+            atomic::{AtomicPtr, AtomicU64, Ordering},
+        },
+        vec::Vec,
+    };
+
+    /// A single-threaded platform for counting looks and checking random sequences against a list.
+    struct Plain;
+    std::thread_local! {
+        static LIST: DrainList = const { DrainList::new() };
+        static EARLIER: Cell<usize> = const { Cell::new(0) };
+    }
+    struct NoLock;
+    impl RawLock for NoLock {
+        const ONE: bool = true;
+        fn new() -> Self {
+            NoLock
+        }
+        unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+            f()
+        }
+    }
+    // SAFETY: used on one thread at a time.
+    unsafe impl Platform for Plain {
+        type U64 = AtomicU64;
+        type Ptr<T> = AtomicPtr<T>;
+        type Cell<T> = UnsafeCell<T>;
+        type Lock = NoLock;
+        type Seat = ();
+        unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
+            unreachable!("plain tests never park")
+        }
+        unsafe fn queue(_: *const (), _: &mut At<'_, Drain>) {}
+        fn nudge(_: &()) {}
+        unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+            LIST.with(f)
+        }
+        fn clock() -> &'static Timers<Self> {
+            unreachable!("plain tests pass a clock directly")
+        }
+        fn time_was_set(_: &Timers<Self>, alarm: AlarmIs) {
+            if matches!(alarm, AlarmIs::TooLate) {
+                EARLIER.with(|n| n.set(n.get() + 1));
+            }
+        }
+        fn try_again(_: u32) -> bool {
+            false
+        }
+    }
+    fn top() -> At<'static, Top> {
+        // SAFETY: one test per thread, nothing held.
+        unsafe { At::enter() }
+    }
+    fn drain() {
+        let mut at = top();
+        LIST.with(|l| l.run(&mut at.lend()));
+    }
+    fn take_earlier() -> usize {
+        EARLIER.with(|n| n.replace(0))
+    }
+
+    struct Shared<T>(Arc<T>);
+    impl<T> Clone for Shared<T> {
+        fn clone(&self) -> Self {
+            Shared(self.0.clone())
+        }
+    }
+    impl<T> Deref for Shared<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    // SAFETY: `Arc` keeps the target pinned until the last reference drops.
+    unsafe impl<T: Send + Sync> Keep<T> for Shared<T> {
+        fn into_raw(self) -> NonNull<T> {
+            // SAFETY: `Arc::into_raw` is never null.
+            unsafe { NonNull::new_unchecked(Arc::into_raw(self.0).cast_mut()) }
+        }
+        unsafe fn from_raw(raw: NonNull<T>) -> Self {
+            // SAFETY: came from `into_raw`.
+            Shared(unsafe { Arc::from_raw(raw.as_ptr()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct Bucket {
+        key: u32,
+        budget: u32,
+        woken: u32,
+    }
+    impl State for Bucket {
+        type Want = u32;
+        type Got = ();
+        const NAME: &'static str = "a futex";
+        fn ready(&self, key: &u32) -> bool {
+            self.budget > 0 && self.key == *key
+        }
+        fn take(&mut self, _: &u32) {
+            self.budget -= 1;
+            self.woken += 1;
+        }
+        fn is_over(&self) -> bool {
+            self.budget == 0
+        }
+    }
+    struct Sleeper {
+        node: Node<Bucket, ObjectL, Plain>,
+        woke: AtomicU64,
+    }
+    impl Observer<Bucket> for Sleeper {
+        type Ref = Shared<Self>;
+        fn granted(this: &Shared<Self>, _: &mut At<'_, Drain>, _: ()) {
+            this.woke.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct Bell {
+        node: Node<Clock, TimerL, Plain>,
+        id: usize,
+        fired: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+    impl Observer<Clock> for Bell {
+        type Ref = Shared<Self>;
+        fn granted(this: &Shared<Self>, _: &mut At<'_, Drain>, _: ()) {
+            this.fired.lock().unwrap().push(this.id);
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Waking one of 1,000 sleepers stops looking once the budget is spent.
+    #[test]
+    fn a_wake_of_one_looks_at_few() {
+        const N: usize = 1_000;
+        let gate = Gate::<Bucket, ObjectL, Plain>::new(Bucket::default());
+        let mut sleepers: Vec<_> = (0..N)
+            .map(|_| {
+                Shared(Arc::new(Sleeper {
+                    node: Node::new(),
+                    woke: AtomicU64::new(0),
+                }))
+            })
+            .collect();
+        for s in &sleepers {
+            gate.enrol(&mut top(), s, |s: &Sleeper| &s.node, 1);
+        }
+
+        // 1. Waking 1 of 1,000 matching sleepers via `pulse` looks at 1 waiter, not 2,998.
+        let _ = looks::take_settle();
+        let woken1 = gate.pulse(
+            &mut top(),
+            |b| {
+                *b = Bucket {
+                    key: 1,
+                    budget: 1,
+                    woken: 0,
+                }
+            },
+            |b| {
+                b.budget = 0;
+                b.woken
+            },
+        );
+        let seen1 = looks::take_settle();
+        drain();
+
+        // 2. Waking 0 looks at nobody.
+        let _ = looks::take_settle();
+        let woken0 = gate.pulse(
+            &mut top(),
+            |b| {
+                *b = Bucket {
+                    key: 1,
+                    budget: 0,
+                    woken: 0,
+                }
+            },
+            |b| b.woken,
+        );
+        let seen0 = looks::take_settle();
+
+        // 3. Waking 1 via `with` stops immediately after the grant too.
+        let _ = looks::take_settle();
+        gate.with(&mut top(), |b, _| {
+            *b = Bucket {
+                key: 1,
+                budget: 1,
+                woken: 0,
+            }
+        });
+        let seen_with = looks::take_settle();
+        drain();
+
+        // 4. Re-enrol the two woken ones at key 2 behind the 998 on key 1, and wake 1 of key 2:
+        //    must stop right after granting the 999th (not scan the 1,000th or run pass 2 / after clear).
+        for s in &sleepers[..2] {
+            gate.enrol(&mut top(), s, |s: &Sleeper| &s.node, 2);
+        }
+        let _ = looks::take_settle();
+        let woken2 = gate.pulse(
+            &mut top(),
+            |b| {
+                *b = Bucket {
+                    key: 2,
+                    budget: 1,
+                    woken: 0,
+                }
+            },
+            |b| {
+                b.budget = 0;
+                b.woken
+            },
+        );
+        let seen2 = looks::take_settle();
+        drain();
+
+        let woke0 = sleepers[0].woke.load(Ordering::Relaxed);
+        let woke1 = sleepers[1].woke.load(Ordering::Relaxed);
+
+        // Clean up every enrolled node before asserting so a failure unwinds cleanly.
+        for s in sleepers.drain(..) {
+            let _ = gate.withdraw(&mut top(), &s.node);
+        }
+        drain();
+
+        assert_eq!(woken1, 1);
+        assert_eq!(woke0, 2);
+        assert_eq!(woke1, 1);
+        assert!(
+            seen1 <= 2,
+            "waking one of {N} looked at {seen1} waiters in settle"
+        );
+        assert_eq!(woken0, 0);
+        assert_eq!(seen0, 0, "waking zero looked at {seen0} waiters in settle");
+        assert!(
+            seen_with <= 2,
+            "with waking one of {N} looked at {seen_with} waiters in settle"
+        );
+        assert_eq!(woken2, 1);
+        assert_eq!(
+            seen2,
+            N - 1,
+            "waking one at position {} looked at {seen2} waiters in settle",
+            N - 1
+        );
+    }
+
+    /// Inserting 1,000 times, firing the next one, and cancelling early each take O(log N) looks.
+    #[test]
+    fn a_time_finds_its_place() {
+        loom::model(|| {
+            const N: usize = 1_000;
+            // An AVL tree of 1,000 nodes has height at most 14; descent + rebalance <= 30 looks.
+            const LIMIT: usize = 32;
+
+            let mut rng = Rng(0x5eed_cafe_1234_5678);
+            let patterns: [(&str, Vec<u64>); 5] = [
+                ("falling", (1..=N as u64).rev().collect()),
+                (
+                    "falling behind 1",
+                    core::iter::once(1).chain((2..=N as u64).rev()).collect(),
+                ),
+                ("rising", (1..=N as u64).collect()),
+                ("random", (0..N).map(|_| 1 + rng.below(10_000)).collect()),
+                ("equal", std::vec![500; N]),
+            ];
+
+            let mut failure: Option<std::string::String> = None;
+
+            for (name, deadlines) in patterns {
+                let clock = Timers::<Plain>::new(Clock::new(Ticks(0)));
+                let words: Vec<_> = (0..N).map(|_| Box::pin(Word::<Plain>::new(()))).collect();
+                let places: Vec<_> = (0..N)
+                    .map(|_| Box::pin(Place::<Clock, TimerL, Plain>::new()))
+                    .collect();
+
+                let mut max_insert = 0;
+                for i in 0..N {
+                    assert!(words[i].arm(Alerts::NONE).is_ok());
+                    // SAFETY: `words[i]` is pinned and outlives this call.
+                    let me = unsafe { Current::new(&words[i]) };
+                    let _ = looks::take_clock();
+                    // SAFETY: `places[i]` is pinned and left below before dropping.
+                    let decided = unsafe {
+                        clock.join(
+                            &mut top(),
+                            &me,
+                            Source::Clock,
+                            places[i].as_ref(),
+                            Ticks(deadlines[i]),
+                        )
+                    };
+                    let seen = looks::take_clock();
+                    assert!(!decided);
+                    max_insert = max_insert.max(seen);
+                    if seen > LIMIT && failure.is_none() {
+                        failure = Some(std::format!(
+                            "{name}: insert #{i} (deadline {}) took {seen} looks (limit {LIMIT})",
+                            deadlines[i]
+                        ));
+                    }
+                }
+
+                // Cancel half of the timers early (from the front, middle and back) via `leave`.
+                let mut max_cancel = 0;
+                for i in (0..N).step_by(2) {
+                    assert!(words[i].claim(Source::Gate));
+                    let _ = looks::take_clock();
+                    let _ = leave(places[i].as_ref(), &mut top());
+                    let seen = looks::take_clock();
+                    max_cancel = max_cancel.max(seen);
+                    if seen > LIMIT && failure.is_none() {
+                        failure = Some(std::format!(
+                            "{name}: cancel #{i} took {seen} looks (limit {LIMIT})"
+                        ));
+                    }
+                    let _ = words[i].disarm();
+                }
+
+                // Tick past the rest in sorted steps: firing each due timer takes O(log N) looks.
+                let mut remaining: Vec<u64> = (1..N).step_by(2).map(|i| deadlines[i]).collect();
+                remaining.sort_unstable();
+                remaining.dedup();
+                for t in remaining {
+                    let _ = looks::take_clock();
+                    let next = clock.tick(&mut top(), Ticks(t));
+                    let seen = looks::take_clock();
+                    assert!(next.is_none_or(|n| n > Ticks(t)));
+                    let fired_at_t = (1..N)
+                        .step_by(2)
+                        .filter(|&i| deadlines[i] == t)
+                        .count()
+                        .max(1);
+                    if seen > LIMIT * fired_at_t && failure.is_none() {
+                        failure = Some(std::format!(
+                            "{name}: tick({t}) firing {fired_at_t} took {seen} looks"
+                        ));
+                    }
+                }
+                for i in (1..N).step_by(2) {
+                    let _ = leave(places[i].as_ref(), &mut top());
+                    let (won, _) = words[i].disarm();
+                    assert_eq!(won, Source::Clock);
+                }
+                let _ = (max_insert, max_cancel);
+            }
+            if let Some(why) = failure {
+                panic!("{why}");
+            }
+        });
+    }
+
+    /// Random sequences of clock operations (enrol, withdraw, thread join/leave, tick, requeue)
+    /// match a simple sorted list on every step: earliest alarm, `AlarmIs::TooLate`, firing order
+    /// (including FIFO for equal deadlines), and `has_a_waiter`.
+    #[test]
+    fn random_clock_matches_a_list() {
+        loom::model(|| {
+            const OPS: usize = 2_000;
+            const SLOTS: usize = 48;
+
+            let clocks = Box::leak(Box::new([
+                Timers::<Plain>::new(Clock::new(Ticks(0))),
+                Timers::<Plain>::new(Clock::new(Ticks(0))),
+            ]));
+            let fired = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let bells: Vec<_> = (0..SLOTS)
+                .map(|id| {
+                    Shared(Arc::new(Bell {
+                        node: Node::new(),
+                        id,
+                        fired: fired.clone(),
+                    }))
+                })
+                .collect();
+
+            // Simple reference model for each clock: (deadline, seq, id).
+            let mut model: [Vec<(u64, u64, usize)>; 2] = [Vec::new(), Vec::new()];
+            let mut now: [u64; 2] = [0, 0];
+            let mut on_clock: [Option<usize>; SLOTS] = [None; SLOTS];
+            let mut seq: u64 = 0;
+            let mut rng = Rng(0x1234_5678_9abc_def0);
+            let mut failure: Option<std::string::String> = None;
+
+            for step in 0..OPS {
+                if failure.is_some() {
+                    break;
+                }
+                let c = rng.below(2) as usize;
+                let op = rng.below(10);
+                match op {
+                    // Enrol a free slot with a random deadline (past, equal, near, or far).
+                    0..=4 => {
+                        let id = rng.below(SLOTS as u64) as usize;
+                        if on_clock[id].is_some() {
+                            continue;
+                        }
+                        let d = match rng.below(5) {
+                            0 => now[c].saturating_sub(rng.below(3)),
+                            1 => now[c] + 1 + rng.below(6), // lots of equal deadlines
+                            2 => now[c] + 1 + rng.below(100),
+                            3 => now[c] + 1000 - rng.below(1000),
+                            _ => now[c] + rng.below(1 << 40),
+                        };
+                        let prev_min = model[c].iter().map(|e| e.0).min();
+                        let expect_earlier = d > now[c] && prev_min.is_none_or(|m| d < m);
+
+                        let _ = take_earlier();
+                        fired.lock().unwrap().clear();
+                        clocks[c].enrol(&mut top(), &bells[id], |b: &Bell| &b.node, Ticks(d));
+                        let got_earlier = take_earlier();
+                        drain();
+
+                        if got_earlier != expect_earlier as usize {
+                            failure = Some(std::format!(
+                                "step {step}: AlarmIs::TooLate mismatch on enrol(id={id}, d={d}, now={})",
+                                now[c]
+                            ));
+                        }
+                        if d <= now[c] {
+                            if *fired.lock().unwrap() != std::vec![id] {
+                                failure = Some(std::format!(
+                                    "step {step}: past timer didn't fire at once"
+                                ));
+                            }
+                        } else {
+                            if !fired.lock().unwrap().is_empty() {
+                                failure = Some(std::format!("step {step}: future timer fired"));
+                            }
+                            seq += 1;
+                            model[c].push((d, seq, id));
+                            on_clock[id] = Some(c);
+                        }
+                    }
+                    // Withdraw an enrolled slot early.
+                    5..=7 => {
+                        let id = rng.below(SLOTS as u64) as usize;
+                        let Some(owner) = on_clock[id] else {
+                            continue;
+                        };
+                        let got = clocks[owner].withdraw(&mut top(), &bells[id].node);
+                        drain();
+                        if got.is_some() {
+                            failure = Some(std::format!("step {step}: non-due timer was granted"));
+                        }
+                        let pos = model[owner]
+                            .iter()
+                            .position(|e| e.2 == id)
+                            .expect("model missing enrolled timer");
+                        model[owner].remove(pos);
+                        on_clock[id] = None;
+                    }
+                    // Tick forward (small step, jump, or backwards attempt).
+                    _ => {
+                        let target = match rng.below(4) {
+                            0 => now[c].saturating_sub(rng.below(5)), // backwards: must clamp
+                            1 => now[c] + 1,
+                            2 => now[c] + rng.below(10),
+                            _ => model[c]
+                                .iter()
+                                .map(|e| e.0)
+                                .min()
+                                .map_or(now[c] + 5, |m| m + rng.below(4)),
+                        };
+                        now[c] = now[c].max(target);
+                        fired.lock().unwrap().clear();
+                        let next = clocks[c].tick(&mut top(), Ticks(target));
+                        drain();
+
+                        let mut due: Vec<_> =
+                            model[c].iter().copied().filter(|e| e.0 <= now[c]).collect();
+                        due.sort_unstable(); // sorts by (deadline, seq, id) -> exact FIFO!
+                        model[c].retain(|e| e.0 > now[c]);
+                        for &(_, _, id) in &due {
+                            on_clock[id] = None;
+                        }
+                        let want_fired: Vec<usize> = due.iter().map(|e| e.2).collect();
+                        let got_fired = fired.lock().unwrap().clone();
+                        if got_fired != want_fired {
+                            failure = Some(std::format!(
+                                "step {step}: wrong firing order at tick({target}) (now={}): got {got_fired:?}, want {want_fired:?}",
+                                now[c]
+                            ));
+                        }
+                        let want_next = model[c].iter().map(|e| e.0).min().map(Ticks);
+                        if next != want_next && failure.is_none() {
+                            failure = Some(std::format!(
+                                "step {step}: wrong next alarm after tick({target}): got {next:?}, want {want_next:?}"
+                            ));
+                        }
+                    }
+                }
+
+                // Check `has_a_waiter` on both clocks after every step.
+                let mut at = top();
+                struct Unit;
+                impl crate::Law for Unit {
+                    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+                }
+                let guard = Locked::<_, crate::CpuL, Plain>::new(Unit);
+                guard.hold(&mut at, |_, at| {
+                    for i in 0..2 {
+                        // SAFETY: neither clock is held.
+                        let has = unsafe { clocks[i].has_a_waiter(at) };
+                        if has == model[i].is_empty() && failure.is_none() {
+                            failure =
+                                Some(std::format!("step {step}: has_a_waiter wrong on clock {i}"));
+                        }
+                    }
+                });
+            }
+
+            // Clean up all remaining timers before checking failure or running requeue checks.
+            for id in 0..SLOTS {
+                if let Some(c) = on_clock[id].take() {
+                    let _ = clocks[c].withdraw(&mut top(), &bells[id].node);
+                }
+            }
+            drain();
+
+            if let Some(why) = failure {
+                // SAFETY: both clocks are empty and no references remain.
+                drop(unsafe { Box::from_raw(ptr::from_ref(clocks).cast_mut()) });
+                panic!("{why}");
+            }
+
+            // Explicit equal-deadline check: remove a 2-child node among four equal timers and
+            // confirm the remaining three still fire in FIFO order.
+            let eq_at = now[0] + 50;
+            for bell in &bells[..4] {
+                clocks[0].enrol(&mut top(), bell, |b: &Bell| &b.node, Ticks(eq_at));
+            }
+            assert!(clocks[0].withdraw(&mut top(), &bells[1].node).is_none());
+            fired.lock().unwrap().clear();
+            assert_eq!(clocks[0].tick(&mut top(), Ticks(eq_at)), None);
+            drain();
+            let eq_fired = fired.lock().unwrap().clone();
+            if eq_fired != std::vec![0, 2, 3] {
+                // SAFETY: both clocks are empty and no references remain.
+                drop(unsafe { Box::from_raw(ptr::from_ref(clocks).cast_mut()) });
+                panic!(
+                    "wrong firing order after equal-deadline cancel: got {eq_fired:?}, want [0, 2, 3]"
+                );
+            }
+            now[0] = eq_at;
+
+            // Also test same-clock and cross-clock `pulse_and_requeue` on thread places.
+            let base = now[0].max(now[1]) + 100;
+            let words: Vec<_> = (0..8).map(|_| Box::pin(Word::<Plain>::new(()))).collect();
+            let places: Vec<_> = (0..8)
+                .map(|_| Box::pin(Place::<Clock, TimerL, Plain>::new()))
+                .collect();
+            let initial = [
+                base + 10,
+                base + 5,
+                base + 10,
+                base + 20,
+                base + 5,
+                base + 15,
+                base + 10,
+                base + 1,
+            ];
+            for i in 0..8 {
+                assert!(words[i].arm(Alerts::NONE).is_ok());
+                // SAFETY: pinned for the duration of this block.
+                let me = unsafe { Current::new(&words[i]) };
+                // SAFETY: unlinked below before dropping.
+                assert!(!unsafe {
+                    clocks[0].join(
+                        &mut top(),
+                        &me,
+                        Source::Clock,
+                        places[i].as_ref(),
+                        Ticks(initial[i]),
+                    )
+                });
+            }
+            let ((), moved_same) = clocks[0]
+                .pulse_and_requeue(
+                    &clocks[0],
+                    &mut top(),
+                    8,
+                    |_| Ok::<_, Infallible>(()),
+                    |d| {
+                        if d.0 == base + 5 {
+                            Some(Ticks(base + 12)) // moves into middle
+                        } else if d.0 == base + 15 {
+                            Some(Ticks(base + 2)) // moves near front
+                        } else {
+                            Some(Ticks(d.0 + 3))
+                        }
+                    },
+                    |_| (),
+                )
+                .unwrap();
+            let ((), moved_cross) = clocks[0]
+                .pulse_and_requeue(
+                    &clocks[1],
+                    &mut top(),
+                    4,
+                    |_| Ok::<_, Infallible>(()),
+                    |d| Some(*d),
+                    |_| (),
+                )
+                .unwrap();
+            for i in 0..8 {
+                assert!(words[i].claim(Source::Gate));
+                let _ = leave(places[i].as_ref(), &mut top());
+                let _ = words[i].disarm();
+            }
+            let end0 = clocks[0].tick(&mut top(), Ticks(base + 100));
+            let end1 = clocks[1].tick(&mut top(), Ticks(base + 100));
+            // SAFETY: both clocks are empty and no references remain.
+            drop(unsafe { Box::from_raw(ptr::from_ref(clocks).cast_mut()) });
+
+            assert_eq!(
+                moved_same, 8,
+                "every timer in the same clock must move once"
+            );
+            assert_eq!(moved_cross, 4);
+            assert_eq!(end0, None);
+            assert_eq!(end1, None);
+        });
+    }
 }

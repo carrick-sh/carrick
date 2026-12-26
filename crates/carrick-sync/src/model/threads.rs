@@ -80,6 +80,7 @@ scenarios! {
     moved_to_a_ready_gate = moved_to_a_ready_gate(), None;
     moved_within_a_ready_gate = moved_within_a_ready_gate(), None;
     requeue_wakes_too = requeue_wakes_too(), None;
+    a_wake_that_is_over = a_wake_that_is_over(), Some(2);
 }
 stops! {
     one_watch_twice = one_watch_twice(), "I6: a place joined two queues";
@@ -138,6 +139,9 @@ impl State for Bucket {
     fn take(&mut self, _: &u32) {
         self.budget -= !self.open as u32;
         self.woken += 1;
+    }
+    fn is_over(&self) -> bool {
+        !self.open && (self.budget == 0 || wrong!(OverTooSoon))
     }
 }
 impl Bucket {
@@ -1365,4 +1369,24 @@ fn head_any_leaves<const ONE: bool>() {
     h.with(&mut top(), |e, _| e.0 = Some(1));
     assert_eq!(join(big), 1);
     join(small);
+}
+/// One wake of one, two sleepers, and the first is killed at that moment. If the kill wins the
+/// first sleeper, `is_over` stays false and the second sleeper gets the wake without any further
+/// change to the gate.
+fn a_wake_that_is_over<const ONE: bool>() {
+    let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
+    let a = go!([w, f] f.wait(&mut top(), &w.me(0), 1, FOREVER));
+    until_parked(1);
+    let b = go!([w, f] f.wait(&mut top(), &w.me(1), 1, FOREVER));
+    until_parked(2);
+    let k = go!([w] w.kill(0));
+    let woken = wake(&f, 1, 1);
+    assert_eq!(woken, 1, "I9: the wake was lost");
+    join(k);
+    let ra = join(a);
+    // If `a` took the wake of 1, let `b` go; if the kill took `a`, `b` must already have it.
+    if ra.is_ok() {
+        f.with(&mut top(), |s, _| s.open = true);
+    }
+    assert!(join(b).is_ok(), "the second sleeper didn't get the wake");
 }
