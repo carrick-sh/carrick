@@ -2,9 +2,11 @@
 #![no_main]
 
 //! getcwd(2) and chdir(2): the folder where a path begins that doesn't begin with `/`. execve(2) doesn't say that a new program has it too,
-//! and scripts begin in the wrong folder if it doesn't. Threads have it together: clone(2), CLONE_FS.
+//! and scripts begin in the wrong folder if it doesn't.
 //!
-//! `working_folder fchdir` goes there by a descriptor.
+//! - `working_folder` asks about processes and new programs.
+//! - `working_folder threads` asks about threads, which have it together: clone(2), CLONE_FS.
+//! - `working_folder fchdir` goes there by a descriptor.
 
 use core::ffi::CStr;
 
@@ -100,24 +102,17 @@ fn by_descriptor() {
     say(b"  it's still ", folder());
 }
 
-/// Who has the same folder as whom.
-fn shares() {
-    extern "C" fn goes(_: u64) {
-        must(goes_to(c"/dev"));
-    }
+fn a_child_goes() {
     title(b"a child goes to /dev");
     must(goes_to(c"/"));
     let child = fork();
     if child == 0 {
         say(b"  it begins in ", folder());
-        goes(0);
+        must(goes_to(c"/dev"));
         exit(0)
     }
     ended(child, 0);
     say(b"  its parent is in ", folder());
-    title(b"a thread goes to /dev");
-    Thread::new(goes, 0).join();
-    say(b"  the first thread is in ", folder());
 }
 
 /// A program runs this one again, by a path that begins in its folder.
@@ -139,7 +134,17 @@ fn runs_another(path: &'static CStr) {
         again(path, c"after")
     }
     ended(child, 0);
-    title(b"another thread does");
+}
+fn threads(path: &'static CStr) {
+    extern "C" fn goes(_: u64) {
+        must(goes_to(c"/dev"));
+    }
+    title(b"a thread goes to /dev");
+    must(goes_to(c"/"));
+    Thread::new(goes, 0).join();
+    say(b"  the first thread is in ", folder());
+
+    title(b"it runs another program there");
     static PATH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     extern "C" fn runs(_: u64) {
         // SAFETY: the first thread has put it there, and it stays.
@@ -172,9 +177,10 @@ fn main(start: Start) {
     match start.part {
         b"" => {
             asks();
-            shares();
+            a_child_goes();
             runs_another(start.path);
         }
+        b"threads" => threads(start.path),
         b"fchdir" => by_descriptor(),
         b"after" => after(),
         _ => no_such_part(),

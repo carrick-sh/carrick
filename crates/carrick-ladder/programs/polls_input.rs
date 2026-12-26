@@ -6,6 +6,7 @@
 //!
 //! - `polls_input` has 200,000 bytes there, and then the end. That is more than a pipe holds, so while it hasn't read anything, the end
 //!   can't have come.
+//! - `polls_input end` reads all of them first and polls then, so nobody has to wait.
 //! - `polls_input nothing` has the null device.
 
 mod shared;
@@ -66,10 +67,27 @@ fn counted() {
         b"  so often poll said something else than POLLIN before them ",
         otherwise,
     );
+    behind_the_end();
+}
+fn behind_the_end() {
     title(b"behind the end");
     say_poll(b"  POLLIN, for ever ", POLLIN, true);
     say_poll(b"  nothing, for ever ", 0, true);
     say(b"  read ", read(1));
+}
+fn end() {
+    title(b"everything is read, and then the end");
+    let mut bytes = 0;
+    loop {
+        match must(read(PAGE)) as usize {
+            0 => break,
+            len => bytes += len,
+        }
+    }
+    if bytes != ALL {
+        stop(b"  other bytes have come, so many ", bytes as i64)
+    }
+    behind_the_end();
 }
 fn nothing_there() {
     title(b"the null device");
@@ -82,6 +100,7 @@ fn nothing_there() {
 fn main(start: Start) {
     match start.part {
         b"" => counted(),
+        b"end" => end(),
         b"nothing" => nothing_there(),
         _ => no_such_part(),
     }

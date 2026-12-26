@@ -16,5 +16,13 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("working_folder")
             })
         },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "working_folder-threads",
+                args: &["threads"],
+                ..Case::plain("working_folder")
+            })
+        },
     ],
 );

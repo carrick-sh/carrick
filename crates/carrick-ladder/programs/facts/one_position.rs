@@ -9,5 +9,13 @@ pub const PROGRAM: Program = Program::manual(
             args: &["together"],
             ..Case::plain("one_position")
         }),
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "one_position-threads",
+                args: &["threads"],
+                ..Case::plain("one_position")
+            })
+        },
     ],
 );

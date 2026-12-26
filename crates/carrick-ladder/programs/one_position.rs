@@ -4,6 +4,9 @@
 //! read(2) of a file that is longer than most: more than a megabyte at once, and by two processes that share its position. fork(2) says
 //! that they do. POSIX says that no two of them get the same bytes, and the page of read(2) tells how Linux once broke that.
 //!
+//! - `one_position` reads all of it at once.
+//! - `one_position together` has two processes, and `one_position threads` two threads.
+//!
 //! The file is this program itself. It has [`FILLED`] in it, so that it's long enough.
 
 use core::{
@@ -173,7 +176,7 @@ extern "C" fn read_all(file: u64) {
 fn sum(bytes: &[u8]) -> usize {
     bytes.iter().map(|byte| usize::from(*byte)).sum()
 }
-fn together(path: &CStr) {
+fn together(path: &CStr, words: &[u8], threads: bool) {
     const READ_WRITE: u64 = 3;
     const SHARED_ANONYMOUS: u64 = 0x21;
     let args = [0, PAGE as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0];
@@ -183,45 +186,36 @@ fn together(path: &CStr) {
     let size = must(file.read(whole, ROOM)) as usize;
     // SAFETY: nobody writes there any more.
     let wanted = sum(unsafe { core::slice::from_raw_parts(whole, size) });
-    for (words, threads) in [
-        (
-            &b"two processes read small pieces from one position"[..],
-            false,
-        ),
-        (b"two threads do", true),
-    ] {
-        title(words);
-        const ROUNDS: usize = 5;
-        let mut fine = 0;
-        for _ in 0..ROUNDS {
-            file.goes_to(0);
-            let Found { bytes, sum, ready } = found();
-            for place in [bytes, sum, ready] {
-                place.store(0, Ordering::SeqCst);
-            }
-            if threads {
-                let other = Thread::new(read_all, file.0);
-                read_all(file.0);
-                other.join();
-            } else {
-                let child = fork();
-                if child == 0 {
-                    read_all(file.0);
-                    exit(0)
-                }
-                read_all(file.0);
-                ended(child, 0);
-            }
-            fine += i64::from(
-                bytes.load(Ordering::SeqCst) == size && sum.load(Ordering::SeqCst) == wanted,
-            );
+    title(words);
+    const ROUNDS: usize = 5;
+    let mut fine = 0;
+    for _ in 0..ROUNDS {
+        file.goes_to(0);
+        let Found { bytes, sum, ready } = found();
+        for place in [bytes, sum, ready] {
+            place.store(0, Ordering::SeqCst);
         }
-        say(b"  so often each byte was read once ", fine);
-        say(
-            b"  the position is at the end ",
-            is(file.position(), size as u64),
-        );
+        if threads {
+            let other = Thread::new(read_all, file.0);
+            read_all(file.0);
+            other.join();
+        } else {
+            let child = fork();
+            if child == 0 {
+                read_all(file.0);
+                exit(0)
+            }
+            read_all(file.0);
+            ended(child, 0);
+        }
+        fine +=
+            i64::from(bytes.load(Ordering::SeqCst) == size && sum.load(Ordering::SeqCst) == wanted);
     }
+    say(b"  so often each byte was read once ", fine);
+    say(
+        b"  the position is at the end ",
+        is(file.position(), size as u64),
+    );
 }
 
 fn main(start: Start) {
@@ -231,7 +225,16 @@ fn main(start: Start) {
             core::hint::black_box(&FILLED);
             at_once(start.path)
         }
-        b"together" => together(start.path),
+        b"together" => together(
+            start.path,
+            b"two processes read small pieces from one position",
+            false,
+        ),
+        b"threads" => together(
+            start.path,
+            b"two threads read small pieces from one position",
+            true,
+        ),
         _ => no_such_part(),
     }
 }

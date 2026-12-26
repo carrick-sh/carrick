@@ -4,6 +4,9 @@
 //! mmap(2) of more than a file has. The page says that the rest of its last page is 0, and that SIGBUS comes for a page behind that. Real
 //! Linux says what the signal tells, and what a call hears that is given such an address.
 //!
+//! - `behind_the_end` asks what is there, what the calls say, and how a program ends that has no handler.
+//! - `behind_the_end handlers` asks what a handler hears.
+//!
 //! The file is this program itself. Nobody writes to it here.
 
 use core::ffi::CStr;
@@ -60,22 +63,24 @@ extern "C" fn tells(signal: i32, info: &Info, _: u64) {
     say(b"      it tells the address ", (at == wanted).into());
     exit(3)
 }
-/// A child touches this address, and tells what it hears.
+/// A child touches this address. With handlers it tells what it hears. Without them its parent tells how it ends.
 #[track_caller]
-fn touch(words: &[u8], at: u64, writes: bool) {
+fn touch(words: &[u8], at: u64, writes: bool, handlers: bool) {
     title(words);
     let child = fork();
     if child == 0 {
         WANTED.store(at, core::sync::atomic::Ordering::SeqCst);
-        for signal in [SIGBUS, SIGSEGV] {
-            Action {
-                handler: tells as *const () as u64,
-                ..Action::heard(0)
+        if handlers {
+            for signal in [SIGBUS, SIGSEGV] {
+                Action {
+                    handler: tells as *const () as u64,
+                    ..Action::heard(0)
+                }
+                .set(signal);
             }
-            .set(signal);
         }
         let at = at as *mut u8;
-        // SAFETY: either there is such a page, or the handler ends this child.
+        // SAFETY: either there is such a page, or a signal ends this child.
         unsafe {
             if writes {
                 at.write_volatile(1)
@@ -86,10 +91,15 @@ fn touch(words: &[u8], at: u64, writes: bool) {
         title(b"    nothing happens");
         exit(3)
     }
-    ended(child, 3);
+    if handlers {
+        ended(child, 3)
+    } else {
+        say(b"    its end ", end_of(child).into())
+    }
 }
 
-fn main(start: Start) {
+fn asks(path: &CStr, handlers: bool) {
+    no_core_dumps();
     for (words, may, how) in [
         (
             &b"a file's last page and two more, MAP_PRIVATE"[..],
@@ -99,61 +109,72 @@ fn main(start: Start) {
         (b"MAP_SHARED, and only for reading", MAY_READ, SHARED),
     ] {
         title(words);
-        let last = Last::map(start.path, may, how);
-        // SAFETY: the file has a part of this page, so all of it is there.
-        let page = unsafe { core::slice::from_raw_parts(last.at as *const u8, PAGE) };
-        let rest = &page[last.filled..];
-        say(
-            b"  behind the file's end its last page is 0 ",
-            rest.iter().all(|byte| *byte == 0).into(),
-        );
+        let last = Last::map(path, may, how);
+        if !handlers {
+            what_is_there(&last)
+        }
         touch(
             b"  somebody reads the first byte behind that page",
             last.behind(),
             false,
+            handlers,
         );
         touch(
             b"  the last one of all",
             last.behind() + 2 * PAGE as u64 - 1,
             false,
+            handlers,
         );
         if may == MAY_BOTH {
-            touch(b"  somebody writes there", last.behind() + 8, true);
+            touch(
+                b"  somebody writes there",
+                last.behind() + 8,
+                true,
+                handlers,
+            );
         }
-        let (reader, writer) = Pipe::ends();
         let len = 2 * PAGE as u64;
-        say(
-            b"  write, from there ",
-            call(WRITE, [writer.0, last.behind(), 8]),
-        );
-        let answer = call(WRITE, [writer.0, last.at + PAGE as u64 - 8, 16]);
-        say(b"  write, from 8 bytes before that page's end ", answer);
-        say(b"    so many bytes are in the pipe ", in_it(reader.0));
-        writer.give(1);
-        say(
-            b"  read, to there ",
-            call(READ, [reader.0, last.behind(), 8]),
-        );
         must(call(MPROTECT, [last.behind(), len, NOTHING]));
         touch(
             b"  nobody may use these pages now, and somebody reads",
             last.behind(),
             false,
+            handlers,
         );
-        reader.close();
-        writer.close();
     }
+}
+/// The rest of the file's last page, and what the calls say about the page behind it.
+fn what_is_there(last: &Last) {
+    // SAFETY: the file has a part of this page, so all of it is there.
+    let page = unsafe { core::slice::from_raw_parts(last.at as *const u8, PAGE) };
+    let rest = &page[last.filled..];
+    say(
+        b"  behind the file's end its last page is 0 ",
+        rest.iter().all(|byte| *byte == 0).into(),
+    );
+    let (reader, writer) = Pipe::ends();
+    say(
+        b"  write, from there ",
+        call(WRITE, [writer.0, last.behind(), 8]),
+    );
+    let answer = call(WRITE, [writer.0, last.at + PAGE as u64 - 8, 16]);
+    say(b"  write, from 8 bytes before that page's end ", answer);
+    say(b"    so many bytes are in the pipe ", in_it(reader.0));
+    writer.give(1);
+    say(
+        b"  read, to there ",
+        call(READ, [reader.0, last.behind(), 8]),
+    );
+    reader.close();
+    writer.close();
+}
 
-    title(b"a child without a handler");
-    no_core_dumps();
-    let last = Last::map(start.path, MAY_READ, MAP_PRIVATE);
-    let child = fork();
-    if child == 0 {
-        // SAFETY: it ends this child.
-        unsafe { (last.behind() as *const u8).read_volatile() };
-        exit(3)
+fn main(start: Start) {
+    match start.part {
+        b"" => asks(start.path, false),
+        b"handlers" => asks(start.path, true),
+        _ => no_such_part(),
     }
-    say(b"  its end ", end_of(child).into());
 }
 /// ioctl(2), FIONREAD.
 #[track_caller]
