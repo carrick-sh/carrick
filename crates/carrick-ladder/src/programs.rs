@@ -7,6 +7,8 @@
 use crate::{
     early::{self, Image},
     facts, forms,
+    images::Official,
+    times::HUGE_FROM,
     toy::MAX_CODE,
 };
 use carrick_linux_abi::Call;
@@ -446,18 +448,33 @@ pub fn named(name: &str) -> &'static Spec {
 /// How often a timed program does what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rounds(pub u32);
+/// How often a timed program starts in one turn, one after the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Starts(pub u32);
 /// A program that `against-docker` times, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timed {
     /// Whoever wants only this one names it so. No two have the same.
     pub name: &'static str,
-    pub program: &'static str,
-    /// Its first argument. A program without one always does the same.
+    pub runs: Runs,
+    /// How often. A program without that always does the same.
     pub rounds: Option<Rounds>,
     /// What it has in use before its first round: its other arguments, and only `forks` takes them.
     pub memory: Option<Memory>,
     /// How many MiB it writes to without being told, by its own source. 0 if they are few.
     pub takes: u32,
+    pub starts: Starts,
+}
+/// What it runs, in Docker and on carrick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// One of ours. Its image has nothing else but the programs that it brings, and it hears where those are.
+    Ours {
+        program: &'static str,
+        brings: &'static [&'static str],
+    },
+    /// This line in the shell of somebody's image, once in each round. If it ends badly even once, so does the shell.
+    Line(Official, &'static str),
 }
 /// Memory that a program writes to before its first round, once to each page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,10 +513,29 @@ impl Timed {
     const fn plain(program: &'static str, rounds: Option<Rounds>) -> Timed {
         Timed {
             name: program,
-            program,
+            runs: Runs::Ours {
+                program,
+                brings: &[],
+            },
             rounds,
             memory: None,
             takes: 0,
+            starts: Starts(1),
+        }
+    }
+    const fn line(
+        name: &'static str,
+        image: Official,
+        line: &'static str,
+        rounds: Rounds,
+    ) -> Timed {
+        Timed {
+            name,
+            runs: Runs::Line(image, line),
+            rounds: Some(rounds),
+            memory: None,
+            takes: 0,
+            starts: Starts(1),
         }
     }
     const fn forks_with(name: &'static str, mib: u32, then: Then, rounds: Rounds) -> Timed {
@@ -518,23 +554,75 @@ impl Timed {
         };
         self.memory.map_or(takes, |memory| memory.mib)
     }
-    /// What stands behind its name, in Docker and on carrick.
+    /// Its program, if that is one of ours.
+    pub fn ours(&self) -> Option<&'static Spec> {
+        match self.runs {
+            Runs::Ours { program, .. } => Some(named(program)),
+            Runs::Line(..) => None,
+        }
+    }
+    /// All that lies in its image of ours.
+    pub fn files(&self) -> Vec<&'static Spec> {
+        let brings = match self.runs {
+            Runs::Ours { brings, .. } => brings,
+            Runs::Line(..) => &[],
+        };
+        let brings = brings.iter().map(|&name| named(name));
+        self.ours().into_iter().chain(brings).collect()
+    }
+    /// The path of its program, and what stands behind that, in Docker and on carrick.
+    pub fn words(&self) -> Vec<String> {
+        let (path, line) = match self.runs {
+            Runs::Ours { program, .. } => (format!("/{program}"), None),
+            Runs::Line(_, line) => ("/bin/sh".to_owned(), Some(line)),
+        };
+        let line = line.map(|line| {
+            let or_ends = if wrong!(ABadRoundIsTimed) {
+                ""
+            } else {
+                " || exit 1"
+            };
+            let round = format!("{line}{or_ends}; i=$((i + 1))");
+            let all = format!("i=0; while [ $i -lt $1 ]; do {round}; done; echo $i rounds");
+            ["-c".to_owned(), all, "sh".to_owned()]
+        });
+        let args = line.into_iter().flatten().chain(self.args());
+        [path].into_iter().chain(args).collect()
+    }
+    /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
+        let brings = match self.runs {
+            Runs::Ours { brings, .. } => brings,
+            Runs::Line(..) => &[],
+        };
+        let brings = brings.iter().map(|name| format!("/{name}"));
         let memory = self.memory.filter(|_| !wrong!(NobodyAsksForTheMemory));
         let mib = memory.map(|memory| memory.mib.to_string());
         let then = memory.and_then(|memory| memory.then.word());
         let then = then.map(str::to_owned);
-        rounds.into_iter().chain(mib).chain(then).collect()
+        let rounds = rounds.into_iter().chain(brings);
+        rounds.chain(mib).chain(then).collect()
     }
-    /// The same without a round, if it has memory: it starts, writes to all of that for the first time, and ends.
+    /// The same without a round, if it has much memory: it starts, writes to all of that for the first time, and ends. That is over at
+    /// once. So a turn has as many starts as write to 20 GiB in all, which takes Docker more than a second: 10 GiB were
+    /// there in 0.7. 1 MiB is there as fast as the program starts, so nobody could tell that by itself.
     pub fn first_touch(&self) -> Option<Timed> {
         let none = Rounds(if wrong!(TheFirstTouchForksToo) { 1 } else { 0 });
-        self.memory.map(|_| Timed {
+        let memory = self.memory.filter(|memory| memory.mib >= HUGE_FROM)?;
+        let starts = if wrong!(OneStartIsATurn) {
+            1
+        } else {
+            Timed::IN_A_TURN / memory.mib
+        };
+        Some(Timed {
             rounds: Some(none),
+            starts: Starts(starts),
             ..*self
         })
     }
+    /// In MiB.
+    const IN_A_TURN: u32 = 20 << 10;
 }
 /// What `forks` writes if it has done all of this.
 pub fn forks_says(rounds: u32, memory: Memory) -> String {
@@ -551,7 +639,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
         read.unwrap_or_default()
     )
 }
-/// Two of slice 1, and the others of slice 2. In Docker each of them has to take a second at least, on every machine that we time.
+/// Two of slice 1, those of slice 2, and the last four of slice 3. In Docker each of them has to take a second at least, on every machine that we time.
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
@@ -577,6 +665,30 @@ pub const TIMED: &[Timed] = &[
         ..Timed::plain("rewrite", Some(Rounds(100)))
     },
     Timed::forks_with("forks-64-mib-read", 64, Then::Read, Rounds(8_000)),
+    // Our smallest program: its whole start, and next to nothing else.
+    Timed {
+        name: "starts",
+        runs: Runs::Ours {
+            program: "starts",
+            brings: &["nothing"],
+        },
+        ..Timed::plain("starts", Some(Rounds(8_000)))
+    },
+    // An ordinary program, with somebody else's loader and library.
+    Timed::line("debian-true", Official::Debian, "/bin/true", Rounds(3_000)),
+    // What slice 3 is about.
+    Timed::line(
+        "debian-pipeline",
+        Official::Debian,
+        "seq 1000 | sort -rn | head -3",
+        Rounds(1_000),
+    ),
+    Timed::line(
+        "alpine-pipeline",
+        Official::Alpine,
+        "seq 1000 | sort -rn | head -3",
+        Rounds(1_000),
+    ),
 ];
 /// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
@@ -1042,21 +1154,31 @@ mod tests {
     fn a_timed_fork_is_told_all() {
         let told = |timed: Timed| timed.args().join(" ");
         let with_memory = TIMED.iter().filter_map(|timed| {
-            let touch = timed.first_touch()?;
-            Some([timed.name.to_owned(), told(*timed), told(touch)])
+            timed.memory?;
+            let touch = timed.first_touch();
+            let touch = touch.map(|touch| format!("{} times {}", touch.starts.0, told(touch)));
+            Some([
+                timed.name.to_owned(),
+                told(*timed),
+                touch.unwrap_or_default(),
+            ])
         });
         let all: Vec<_> = with_memory.collect();
         let want = [
-            ["forks-1-mib", "45000 1", "0 1"],
-            ["forks-64-mib", "20000 64", "0 64"],
-            ["forks-64-mib-written", "20000 64 written", "0 64 written"],
+            ["forks-1-mib", "45000 1", ""],
+            ["forks-64-mib", "20000 64", "320 times 0 64"],
+            [
+                "forks-64-mib-written",
+                "20000 64 written",
+                "320 times 0 64 written",
+            ],
             [
                 "forks-64-mib-written-beside",
                 "3000 64 written-beside",
-                "0 64 written-beside",
+                "320 times 0 64 written-beside",
             ],
-            ["forks-512-mib", "6000 512", "0 512"],
-            ["forks-64-mib-read", "8000 64 read", "0 64 read"],
+            ["forks-512-mib", "6000 512", "40 times 0 512"],
+            ["forks-64-mib-read", "8000 64 read", "320 times 0 64 read"],
         ];
         assert_eq!(all, want, "what forks is told")
     }

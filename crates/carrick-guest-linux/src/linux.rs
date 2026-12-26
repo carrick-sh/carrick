@@ -5,14 +5,15 @@ use crate::{
     descriptors::{Closing, OpenFile},
     door,
     family::{BEGINS, Families, Member},
-    files, launch, memory, paths,
+    files, launch, memory,
+    node::Node,
+    paths,
     pipe::{self, Pipes},
     process,
     regs::Heard,
     signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::Node;
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -280,6 +281,22 @@ where
         signal::on_the_way_out(cx, self)
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
+    #[cfg(carrick_planted)]
+    fn page_wait_until(&self) -> carrick_sync::Until {
+        signal::until_a_signal()
+    }
+    #[cfg(carrick_planted)]
+    fn take_fatal_signal(
+        &self,
+        at: &mut At<'_, Drain>,
+        process: &carrick_kernel::Process<S>,
+    ) -> bool {
+        signal::take_fatal_for_page(at, self, process)
+    }
+    #[cfg(carrick_planted)]
+    fn repost_signals(&self, at: &mut At<'_, Drain>, thread: &carrick_kernel::Thread<S>) {
+        self.signals().repost_if_any(at, thread);
+    }
 }
 /// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
 fn signal(t: Trouble) -> Signal {

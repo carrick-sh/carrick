@@ -398,6 +398,10 @@ pub struct Tables {
     data: Table,
 }
 impl Tables {
+    /// Bare: how many files, folders, links and devices there are.
+    pub fn nodes(&self) -> u64 {
+        self.nodes.many
+    }
     /// Where the [`PackedNode`] with this number is.
     pub fn node(&self, nr: NodeNr) -> Option<Piece> {
         self.nodes.entry::<PackedNode>(nr.0)

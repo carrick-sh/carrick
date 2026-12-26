@@ -5,17 +5,17 @@
 use crate::{
     CpuOf, LinuxRegs, Place, Text, arguments,
     linux::{Early, LinuxThread},
-    paths::{Last, Who, early, find, may_with, path_of},
+    node::Node,
+    paths::{Last, Who, find, may_with, path_of},
 };
 use carrick_arch::Arch;
-use carrick_files::{Attr, FileId, Kind, Node, OwnerBytes};
+use carrick_files::{Attr, FileId, Kind, OwnerBytes};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, Inode, Links, Mode, Owner,
     PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask, TimeSpec, Wanted,
 };
 use carrick_mem::Sys;
-use carrick_sync::Until;
 use carrick_wire::wrong;
 
 /// Trees count from 1, and the null device and all pipes are on devices of their own, with small numbers.
@@ -28,20 +28,14 @@ const PAGE: u32 = 4096;
 /// There is only one time, and all three are that one. The host's packer keeps no other, because an image has no other.
 pub(crate) fn info_of(file: &Attr) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
-    let FileId { tree, nr } = file.id;
-    let tree = if wrong!(AllImagesAreOneDevice) {
-        1
-    } else {
-        tree.get()
-    };
     let size = match file.kind {
         Kind::Folder => PAGE.into(),
         Kind::File | Kind::Link | Kind::Special => file.size,
     };
     let time = TimeSpec::from(file.modified);
     Ok(FileInfo {
-        device: Device::unnamed(tree.saturating_add(BEFORE_THE_TREES)),
-        inode: Inode(nr),
+        device: device_of(file.id),
+        inode: Inode(file.id.nr),
         mode: mode_of(file)?,
         links: Links(file.links),
         user: owner.user,
@@ -54,6 +48,15 @@ pub(crate) fn info_of(file: &Attr) -> Result<FileInfo, Errno> {
         modified: time,
         changed: time,
     })
+}
+/// Each tree is a device of its own, and all that is in it is on that one.
+pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
+    let tree = if wrong!(AllImagesAreOneDevice) {
+        1
+    } else {
+        tree.get()
+    };
+    Device::unnamed(tree.saturating_add(BEFORE_THE_TREES))
 }
 /// Whole pages, in units of 512 bytes.
 ///
@@ -128,13 +131,16 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.info() {
         Ok(info) => Ok(info),
-        Err(node) => now(cx, me, node),
+        Err(node) => {
+            let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
+            info_of(&attr).map_err(Early::from)
+        }
     }
 }
 fn now<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<FileInfo, Early> {
-    let attr = file.attr(&mut cx.at, &cx.me, Until::default());
+    let attr = file.attr(cx, me);
     // Everything has attributes, of whatever kind it is.
-    let attr = attr.map_err(|why| early(cx, me, why, Errno::EIO))?;
+    let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
     info_of(&attr).map_err(Early::from)
 }
 

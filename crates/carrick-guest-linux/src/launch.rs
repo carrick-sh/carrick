@@ -7,11 +7,12 @@ use crate::{
     chain::{self, Chain, Given, NotRun, look_up},
     linux::LinuxThread,
     load::{Loader, Steps},
+    node::Node,
     paths::{Last, Path, Place, WalkEnd, walk},
     signal,
 };
 use carrick_arch::Arch;
-use carrick_files::{FileEnd, Kind, Node};
+use carrick_files::{FileEnd, Kind};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, Payload};
 use carrick_mem::Sys;
@@ -27,7 +28,7 @@ pub(crate) fn begin<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let mut by = Steps::new(cx);
+    let mut by = Steps::new(cx, me);
     let from = goes_to(&mut by, me, payload.first().folder)?;
     let found = find(&mut by, &from, payload)?;
     let start = enter(&mut by, me, &from, found, payload)?;

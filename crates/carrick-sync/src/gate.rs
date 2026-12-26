@@ -569,17 +569,19 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> Result<Result<T::Got, Ended>, E> {
         // Then it goes on as if it had only been slow on its way here.
         #[cfg(carrick_planted)]
-        let goes = if goes == Goes::Late && P::stays_until_killed(at) {
-            Goes::AtOnce
-        } else {
-            goes
-        };
+        let killed = goes == Goes::Late && P::stays_until_killed(at);
+        #[cfg(carrick_planted)]
+        let goes = if killed { Goes::AtOnce } else { goes };
         let place = pin!(Place::new());
         let place = place.as_ref();
         let who = Who::Thread(me.word(), Source::Gate);
         // 1. Look and queue, in one hold of the lock.
         let first = self.hold(at, |w, at| {
             veto(&mut w.state, at)?;
+            #[cfg(carrick_planted)]
+            if killed && accept.both(Alerts::KILL).any() {
+                return Ok(First::Refused(Alerts::KILL));
+            }
             // It would have gone on whatever it was told, so only a kill may end this wait.
             #[cfg(carrick_planted)]
             if goes == Goes::Late

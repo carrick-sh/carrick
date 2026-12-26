@@ -69,6 +69,8 @@ pub const RUN: [Part; 7] = [
     Part {
         files: &[
             ladder("copies"),
+            // Without the lines of a shell: nobody asks a registry there.
+            ladder("images"),
             ladder("ladder"),
             TestFile {
                 package: "carrick",
@@ -249,7 +251,6 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fits"),
     ladder("frames"),
     ladder("habits"),
-    ladder("images"),
     ladder("inputs"),
     ladder("interface"),
     ladder("jobs"),

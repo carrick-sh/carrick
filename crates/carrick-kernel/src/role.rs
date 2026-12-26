@@ -24,6 +24,23 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     /// These alerts were posted, and have been cleared. Look at your own state.
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts);
     fn ending(&self, cx: &mut Exiting<'_, S>);
+    /// Alerts that may mean a fatal signal arrived while waiting for a page of an object (3.12 / slice 9).
+    #[cfg(carrick_planted)]
+    fn page_wait_until(&self) -> carrick_sync::Until {
+        carrick_sync::Until::default()
+    }
+    /// Consumes a pending unblocked fatal signal and ends `process`. Returns `true` if ended.
+    #[cfg(carrick_planted)]
+    fn take_fatal_signal(
+        &self,
+        _at: &mut At<'_, carrick_sync::Drain>,
+        _process: &crate::Process<S>,
+    ) -> bool {
+        false
+    }
+    /// Re-posts the signal alert if a caught signal stayed pending across a page wait.
+    #[cfg(carrick_planted)]
+    fn repost_signals(&self, _at: &mut At<'_, carrick_sync::Drain>, _thread: &crate::Thread<S>) {}
 }
 
 pub trait ProcessRole<S: Sys>: Send + Sync {

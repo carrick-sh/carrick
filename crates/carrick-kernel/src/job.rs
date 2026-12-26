@@ -120,7 +120,7 @@ impl<S: Sys> Job<S> {
     pub(crate) fn kill(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId) {
         let mut last = None;
         while let Some(job) = kernel.jobs.after(&mut at.lend(), last.as_ref()) {
-            if job.id == id {
+            if job.id == id || wrong!(AKillTakesTheFirst) {
                 let process = job.now.with(at, |now, _| now.process.clone());
                 if let Some(process) = process {
                     process.container().end(at, Kill::Asked)

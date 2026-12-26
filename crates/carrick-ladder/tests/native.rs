@@ -574,9 +574,9 @@ fn times_says_what_a_program_did() {
             numbers: [0, 1].map(CpuNumber),
             known: Known::ShareNothing,
         };
-        let time = |program: &Path| {
+        let time = |starts: u64, program: &Path| {
             let mut times = Command::new(committed_path(&TIMES, arch));
-            times.arg(program);
+            times.arg(starts.to_string()).arg(program);
             times
         };
         let read = |ran: Output| {
@@ -587,24 +587,28 @@ fn times_says_what_a_program_did() {
         };
         // `forks` wants a number, and says it. Without one it ends with 2, and with a word that it doesn't know.
         let said = "children that came and went: 3\n".len() as u64;
-        for (program, args, status, bytes) in [
-            ("hello", &[][..], RecordStatus::Exited(7), 19),
-            ("fault", &[], RecordStatus::Signalled(11), 0),
-            ("forks", &["3"], RecordStatus::Exited(0), said),
-            ("forks", &[], RecordStatus::Exited(2), 0),
-            ("forks", &["3", "1", "often"], RecordStatus::Exited(2), 0),
+        for (starts, program, args, status, bytes) in [
+            (1, "hello", &[][..], RecordStatus::Exited(7), 19),
+            // The first one that doesn't end well is the last.
+            (3, "hello", &[], RecordStatus::Exited(7), 19),
+            (1, "fault", &[], RecordStatus::Signalled(11), 0),
+            (1, "forks", &["3"], RecordStatus::Exited(0), said),
+            (4, "forks", &["3"], RecordStatus::Exited(0), 4 * said),
+            (1, "forks", &[], RecordStatus::Exited(2), 0),
+            (1, "forks", &["3", "1", "often"], RecordStatus::Exited(2), 0),
         ] {
             let program = committed_path(programs::named(program), arch);
-            let run = read(time(&program).args(args).output().expect("Linux runs it"));
+            let ran = time(starts, &program).args(args).output();
+            let run = read(ran.expect("Linux runs it"));
             assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
         }
-        let nothing = time(Path::new("/no/such/program")).output();
+        let nothing = time(1, Path::new("/no/such/program")).output();
         let status = read(nothing.expect("Linux runs it")).status;
         assert_eq!(status, RecordStatus::Exited(127));
 
         // `cat` ends when we want it to. So here we know what the time can't be less than, nor more.
         let start = Instant::now();
-        let mut cat = time(Path::new("/bin/cat"))
+        let mut cat = time(1, Path::new("/bin/cat"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -659,7 +663,7 @@ fn each_timed_fork_has_its_memory() {
         let arch = TargetArch::host().expect("supported Linux architecture");
         let mut ran = 0;
         for timed in TIMED {
-            let (Some(memory), Some(touch)) = (timed.memory, timed.first_touch()) else {
+            let Some(memory) = timed.memory else {
                 continue;
             };
             let name = timed.name;
@@ -668,8 +672,10 @@ fn each_timed_fork_has_its_memory() {
                 ..*timed
             };
             let first = format!("the first touch of {name}");
-            for (what, timed, rounds) in [(name, few, 5), (&first, touch, 0)] {
-                let program = committed_path(programs::named(timed.program), arch);
+            let touch = timed.first_touch().map(|touch| (first.as_str(), touch, 0));
+            for (what, timed, rounds) in [(name, few, 5)].into_iter().chain(touch) {
+                let ours = timed.ours().expect("only ours have memory");
+                let program = committed_path(ours, arch);
                 let output = Command::new(program).args(timed.args()).output();
                 let output = output.expect("Linux runs it");
                 let said = String::from_utf8_lossy(&output.stdout);
@@ -680,6 +686,56 @@ fn each_timed_fork_has_its_memory() {
         }
         assert_eq!(ran, 6, "the timed programs with memory in use");
     }
+}
+
+/// How `against-docker` runs this line, with three rounds: what it ends with, and what it writes. The shell and its programs are this
+/// host's.
+fn three_rounds(line: &'static str) -> (Option<i32>, String) {
+    use carrick_ladder::{
+        images::Official,
+        programs::{Rounds, Runs, Starts, Timed},
+    };
+    let words = Timed {
+        name: "three-rounds",
+        runs: Runs::Line(Official::Debian, line),
+        rounds: Some(Rounds(3)),
+        memory: None,
+        takes: 0,
+        starts: Starts(1),
+    }
+    .words();
+    let (path, args) = words.split_first().expect("a program");
+    let output = std::process::Command::new(path).args(args).output();
+    let output = output.expect("this host has a shell");
+    let said = String::from_utf8(output.stdout).expect("text");
+    (output.status.code(), said)
+}
+/// A line that fails ends the shell with it. Else one that no side can run would be as fast on carrick as in Docker.
+#[test]
+fn a_timed_line_that_fails_ends_the_shell() {
+    let said = three_rounds("echo once; false");
+    assert_eq!(said, (Some(1), "once\n".to_owned()), "a line that fails");
+}
+/// The lines that `against-docker` times run as often as they are told.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_timed_line_does_all_its_rounds() {
+    use carrick_ladder::programs::{Runs, TIMED};
+    let mut lines = 0;
+    for timed in TIMED {
+        let Runs::Line(_, line) = timed.runs else {
+            continue;
+        };
+        let once = if timed.name.ends_with("-pipeline") {
+            "1000\n999\n998\n"
+        } else {
+            ""
+        };
+        let right = format!("{}3 rounds\n", once.repeat(3));
+        assert_eq!(three_rounds(line), (Some(0), right), "{}", timed.name);
+        lines += 1;
+    }
+    assert_eq!(lines, 3, "the timed lines");
 }
 
 #[test]

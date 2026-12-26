@@ -21,15 +21,20 @@ use carrick_arch::{Arch, PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     ByteCount, ChildNews, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitidBounds,
-    WaitsFor, Word,
+    Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
+    WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{
     Cursor, Racy, Record, bytes_of, check, index, low_half, must, received, sent, wrong,
 };
-use core::{cmp::Ordering, marker::PhantomData, mem::offset_of, ops::Range};
+use core::{
+    cmp::Ordering,
+    marker::PhantomData,
+    mem::offset_of,
+    ops::{Deref, Range},
+};
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
 pub trait Arguments {
@@ -242,6 +247,43 @@ impl Argument<2> for RoomForNames {
     type Read = RoomForNames;
     fn read([at, len]: [Arg; 2]) -> RoomForNames {
         at.room_for_names(len)
+    }
+}
+/// Where mincore(2) says of each page whether it's in memory: a byte for each, one behind the other. Linux looks first whether this begins in
+/// the user half, and whether a byte has a place only once it's written.
+pub struct RoomForPages {
+    /// Where the next byte goes.
+    next: u64,
+}
+impl RoomForPages {
+    /// EFAULT if it doesn't begin in the user half.
+    pub fn begins(self) -> Result<RoomForPages, Errno> {
+        Arg(self.next).range(0).map(|_| self)
+    }
+    /// What it says of the next `n` pages, which are the first of these.
+    ///
+    /// Bare: a count of pages.
+    pub(crate) fn put_next<S: Sys, const N: usize>(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        all: [InMemory; N],
+        n: usize,
+    ) -> Result<(), NotCopied> {
+        const { check(size_of::<InMemory>() == 1, "each is one byte") };
+        let here = Arg(self.next).range(n as u64);
+        let mut to = Transfer::new(&cx.space, here.map_err(|_| NotCopied::Fault)?);
+        let done = sent(all, |from| {
+            let from = must(from.part(0, n), "at most all of them");
+            to.put(&mut cx.at, &cx.me, &from)
+        });
+        self.next = self.next.saturating_add(n as u64);
+        done.map_err(|why| not_copied(cx, why))
+    }
+}
+impl Argument<1> for RoomForPages {
+    type Read = RoomForPages;
+    fn read([next]: [Arg; 1]) -> RoomForPages {
+        RoomForPages { next: next.0 }
     }
 }
 /// Where the list of `readv` and `writev` is: [`Arg::pieces`].
@@ -685,13 +727,59 @@ fn as_far_as_it_goes<S: Sys, T: Record>(
     let done = done.map_err(|why| not_copied(cx, why));
     Ok(Copied { all, done })
 }
+/// How many [`Iovec`]s of `readv(2)` or `writev(2)` stay on the kernel stack without asking the heap:
+/// 8 pieces (128 bytes) cover a shell's small vector reads and writes within the stack frame limit.
+const FAST_PIECES: usize = 8;
+
+/// The copied [`Iovec`] list of `readv(2)` or `writev(2)`. Up to [`FAST_PIECES`] stay on the stack
+/// so small calls (such as musl/Alpine's `sh` writing two pieces) need no heap memory; longer lists
+/// fall back to an [`Array`].
+pub(crate) enum Pieces<S: Sys> {
+    Small {
+        all: [Iovec; FAST_PIECES],
+        /// Bare: how many of `all` were copied.
+        len: usize,
+    },
+    Many(Array<Iovec, S>),
+}
+impl<S: Sys> Deref for Pieces<S> {
+    type Target = [Iovec];
+    fn deref(&self) -> &[Iovec] {
+        match self {
+            Pieces::Small { all, len } => must(all.get(..*len), "at most all of them"),
+            Pieces::Many(all) => all,
+        }
+    }
+}
 /// The list of readv(2) or writev(2). The first piece that is wrong counts: if its length is negative, that is EINVAL, also if a later
 /// piece isn't there. Linux 7.0 (x86-64) said so of 5112 lists that begin or end in a hole.
 pub(crate) fn list_of_pieces<S: Sys>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
-) -> Result<Array<Iovec, S>, Early> {
-    let Copied::<Iovec, S> { all, done } = as_far_as_it_goes(cx, range)?;
+) -> Result<Pieces<S>, Early> {
+    let count = must(
+        range.len().checked_div(size_of::<Iovec>()),
+        "a record has a size",
+    );
+    let (all, done) = if count <= FAST_PIECES && !wrong!(SmallPiecesNeedMemory) {
+        let mut all = [Iovec {
+            base: Word::ZERO,
+            len: Word::ZERO,
+        }; FAST_PIECES];
+        let mut len = 0usize;
+        let mut from = Transfer::new(&cx.space, range);
+        let done = (0..count).try_for_each(|_| {
+            let one: Iovec = received(|to| from.get(&mut cx.at, &cx.me, to))?;
+            *must(all.get_mut(len), "count <= FAST_PIECES") = one;
+            len = len.saturating_add(1);
+            Ok(())
+        });
+        let done = done.map_err(|why| not_copied(cx, why));
+        (Pieces::Small { all, len }, done)
+    } else {
+        let Copied::<Iovec, S> { all, done } = as_far_as_it_goes(cx, range)?;
+        (Pieces::Many(all), done)
+    };
     let negative = all.iter().any(|piece| is_negative(piece.len));
     if done == Err(NotCopied::Fault) && negative && !wrong!(AHoleHidesALength) {
         return Err(Errno::EINVAL.into());

@@ -14,6 +14,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Image, Packer, TreePath};
 use carrick_linux_abi::{Features, Gid, Mode, Uid, x86_64::*};
+use carrick_sync::{Current, Until};
 use carrick_wire::{News, WallTime};
 use std::{
     collections::BTreeMap,
@@ -33,6 +34,12 @@ pub(crate) struct By<'a, 'b, 'c> {
 impl Loader<Fake> for By<'_, '_, '_> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, Fake>) -> R) -> R {
         what(self.at, self.me)
+    }
+    fn file_wait<T>(
+        &mut self,
+        mut once: impl FnMut(&mut At<'_, Top>, &Current<'_, Fake>, Until) -> Result<T, FileEnd>,
+    ) -> Result<T, FileEnd> {
+        once(self.at, self.me, Until::default())
     }
     fn step(&mut self) -> Result<(), Killed> {
         self.steps += 1;
@@ -77,7 +84,7 @@ impl By<'_, '_, '_> {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.fold(above.clone(), |here, name| {
             let name = Name::new(name.as_bytes()).expect("a name");
-            let there = here.lookup(self.at, self.me, name, Until::default());
+            let there = here.lookup_by(self, name);
             there.expect("it isn't damaged").expect("it's there")
         })
     }
@@ -454,7 +461,7 @@ fn root_may() {
         let root = root_of(&tree, mode);
         for (path, is) in &tree {
             let node = by.below(&root, path);
-            let attr = node.attr(by.at, by.me, Until::default());
+            let attr = node.attr_by(by);
             let attr = attr.expect("it isn't damaged");
             for bits in 0..8 {
                 let [read, write, run] = [4, 2, 1].map(|bit| bits & bit != 0);
@@ -523,5 +530,322 @@ fn getcwd_stops_climbing() {
                 Err(why) => panic!("{depth} folders: {why:?}"),
             }
         }
+    })
+}
+
+/// Every `carrick-files` operation reached by a Linux call must end when a fatal signal
+/// (`SIGQUIT`, which leaves a core and is not `SIGKILL`) arrives while the thread waits.
+#[cfg(carrick_planted)]
+#[test]
+fn a_fatal_signal_ends_every_file_wait() {
+    use crate::{
+        calls::{ENDED, forks},
+        exec::tests::both_are_at,
+    };
+    use carrick_files::later::{Op, hold_next};
+    use carrick_ladder::{
+        fake_cpu::Step,
+        hosted::{ROOM, Slow, launch_linux_in},
+    };
+    use carrick_wire::bytes_of;
+
+    const CHILD: u32 = 2;
+    const SIGQUIT: u32 = 3;
+    const DIR_FD: u32 = 3;
+    const FILE_FD: u32 = 4;
+    alone("paths::tests::a_fatal_signal_ends_every_file_wait", || {
+        let mut host = boot_on(2);
+        let child_go = DATA + 1024;
+        let parent_go = DATA + 1032;
+        let status = DATA + 1040;
+        let empty_list = DATA + 1048;
+        let buf = DATA + 2048;
+        let mut texts = Texts::default();
+        let dir = texts.at("/dir");
+        let file = texts.at("/dir/file");
+        let link = texts.at("/dir/link");
+        let dotdot = texts.at("..");
+        let rows = [
+            ("fstat -> Attr", Op::Attr, call(SYS_FSTAT, [FILE_FD, buf])),
+            ("open -> Lookup", Op::Lookup, call(SYS_OPEN, [file, 0])),
+            ("getcwd -> Called", Op::Called, call(SYS_GETCWD, [buf, 256])),
+            ("open .. -> Parent", Op::Parent, call(SYS_OPEN, [dotdot, 0])),
+            (
+                "getdents64 -> Parent under PositionL",
+                Op::Parent,
+                call(SYS_GETDENTS64, [DIR_FD, buf, 512]),
+            ),
+            (
+                "getdents64 -> List under PositionL",
+                Op::List,
+                call(SYS_GETDENTS64, [DIR_FD, buf, 512]),
+            ),
+            ("read -> Read", Op::Read, call(SYS_READ, [FILE_FD, buf, 11])),
+            (
+                "execve -> LookAt",
+                Op::LookAt,
+                call(SYS_EXECVE, [file, empty_list, empty_list]),
+            ),
+            (
+                "statfs -> WholeTree",
+                Op::WholeTree,
+                call(SYS_STATFS, [file, buf]),
+            ),
+            (
+                "fstatfs -> WholeTree",
+                Op::WholeTree,
+                call(SYS_FSTATFS, [DIR_FD, buf]),
+            ),
+            (
+                "readlink -> Target",
+                Op::Target,
+                call(SYS_READLINK, [link, buf, 64]),
+            ),
+            (
+                "open symlink -> Target",
+                Op::Target,
+                call(SYS_OPEN, [link, 0]),
+            ),
+        ];
+        for (job, (what, op, child_step)) in (1u32..).zip(rows) {
+            let parent = [
+                Step::Load(parent_go.into()),
+                call(SYS_KILL, [CHILD, SIGQUIT]),
+                call(SYS_WAIT4, [CHILD, status, 0, 0]),
+                call(SYS_WRITE, [1, status, 4]),
+            ];
+            let both = forks(&[Step::Load(child_go.into()), child_step], &parent);
+            let setup = [
+                call(SYS_OPEN, [dir, 0]),
+                call(SYS_OPEN, [file, 0]),
+                call(SYS_CHDIR, [dir]),
+            ];
+            let steps = [&setup[..], &both[..]].concat();
+            let program = file_with(&steps, &texts.0, 2 * PAGE);
+            let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+            let mut packer = Packer::new();
+            let about = About {
+                user: Uid(0),
+                group: Gid(0),
+                mode: Mode(0o755),
+                modified: WallTime(0),
+            };
+            let path = |p: &str| TreePath::new(p).expect("path");
+            packer.folder(&path("/dir"), about).expect("new");
+            packer
+                .file(
+                    &path("/dir/file"),
+                    about,
+                    Contents::Here(b"hello world".to_vec()),
+                )
+                .expect("new");
+            packer
+                .link(&path("/dir/link"), about, b"file")
+                .expect("new");
+            host.hold(child_go.into());
+            host.hold(parent_go.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(&mut host, packer, job, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            both_are_at(&host, [child_go, parent_go]);
+            let hold = hold_next(op);
+            host.let_go(child_go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert!(hold.arrived(), "{what}: never reached {op:?}");
+            host.let_go(parent_go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, ENDED)),
+                "{what}: SIGQUIT did not end the wait"
+            );
+            assert_eq!(slow.closed[0], bytes_of(&SIGQUIT), "{what}: child status");
+        }
+        stop(host)
+    })
+}
+
+/// Waiting for a page of an object must follow the same rule as waiting on a file: a fatal signal
+/// (`SIGQUIT`) ends the wait cleanly (whether triggered by a user page fault or a kernel `Transfer`),
+/// while a caught signal (`SIGUSR1`) leaves the wait running and runs its handler on the way out.
+#[cfg(carrick_planted)]
+#[test]
+fn a_fatal_signal_ends_a_page_wait() {
+    use crate::{
+        calls::{ENDED, forks, maps, with_handler},
+        exec::tests::both_are_at,
+    };
+    use carrick_ladder::{
+        fake_cpu::Step,
+        hosted::{ROOM, Slow, launch_linux_in},
+    };
+    use carrick_mem::later::hold_next_page;
+    use carrick_wire::bytes_of;
+
+    const CHILD: u32 = 2;
+    const SIGQUIT: u32 = 3;
+    const SIGUSR1: u32 = 10;
+    const SIGTERM: u32 = 15;
+    const DIR_FD: u32 = 3;
+    const FILE_FD: u32 = 4;
+    const READ: u32 = 1;
+    const WRITE: u32 = 2;
+    const PRIVATE: u32 = 2;
+    const FIXED: u32 = 0x10;
+    const FREE: u32 = 0x1000_0000;
+    alone("paths::tests::a_fatal_signal_ends_a_page_wait", || {
+        let mut host = boot_on(2);
+        let action_at = DATA + 512;
+        let handled_at = DATA + 600;
+        let child_go = DATA + 1024;
+        let parent_go = DATA + 1032;
+        let status = DATA + 1040;
+        let dir_buf = DATA + 2048;
+        let mut texts = Texts::default();
+        let dir = texts.at("/dir");
+        let file = texts.at("/dir/file");
+        let make_image = || {
+            let mut packer = Packer::new();
+            let about = About {
+                user: Uid(0),
+                group: Gid(0),
+                mode: Mode(0o755),
+                modified: WallTime(0),
+            };
+            packer
+                .folder(&TreePath::new("/dir").expect("path"), about)
+                .expect("new");
+            packer
+                .file(
+                    &TreePath::new("/dir/file").expect("path"),
+                    about,
+                    Contents::Here(b"hello world".to_vec()),
+                )
+                .expect("new");
+            packer
+        };
+        let fatal_rows = [
+            (
+                "control: user fault + SIGTERM",
+                SIGTERM,
+                Step::Load(FREE.into()),
+                false,
+            ),
+            (
+                "user fault + SIGQUIT",
+                SIGQUIT,
+                Step::Load(FREE.into()),
+                false,
+            ),
+            (
+                "kernel transfer + SIGQUIT",
+                SIGQUIT,
+                call(SYS_WRITE, [1, FREE, 11]),
+                false,
+            ),
+            (
+                "getdents64 into file mmap (PositionL) + SIGQUIT",
+                SIGQUIT,
+                call(SYS_GETDENTS64, [DIR_FD, FREE, 512]),
+                true,
+            ),
+        ];
+        for (job, (what, sig, touch, check_shared_dir)) in (1u32..).zip(fatal_rows) {
+            let mut parent = vec![
+                Step::Load(parent_go.into()),
+                call(SYS_KILL, [CHILD, sig]),
+                call(SYS_WAIT4, [CHILD, status, 0, 0]),
+                call(SYS_WRITE, [1, status, 4]),
+            ];
+            if check_shared_dir {
+                // Verify the child released PositionL on DIR_FD so the parent sharing the open
+                // folder descriptor does not hang waiting for the folder's turn.
+                parent.push(call(SYS_GETDENTS64, [DIR_FD, dir_buf, 512]));
+            }
+            let child = [
+                maps(FREE, PAGE as u32, READ | WRITE, PRIVATE | FIXED, FILE_FD, 0),
+                Step::Load(child_go.into()),
+                touch,
+            ];
+            let both = forks(&child, &parent);
+            let setup = [call(SYS_OPEN, [dir, 0]), call(SYS_OPEN, [file, 0])];
+            let steps = [&setup[..], &both[..]].concat();
+            let program = file_with(&steps, &texts.0, 2 * PAGE);
+            let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+            host.hold(child_go.into());
+            host.hold(parent_go.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(&mut host, make_image(), job, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            both_are_at(&host, [child_go, parent_go]);
+            let hold = hold_next_page();
+            host.let_go(child_go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert!(hold.arrived(), "{what}: never reached wait_for_page");
+            host.let_go(parent_go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, ENDED)),
+                "{what}: signal did not end the wait"
+            );
+            assert_eq!(slow.closed[0], bytes_of(&sig), "{what}: child status");
+        }
+        let caught_rows = [
+            (
+                "user fault beside handler",
+                vec![
+                    Step::Load(FREE.into()),
+                    call(SYS_WRITE, [1, FREE, 11]),
+                    call(SYS_WRITE, [1, handled_at, 8]),
+                ],
+            ),
+            (
+                "kernel transfer beside handler",
+                vec![
+                    call(SYS_WRITE, [1, FREE, 11]),
+                    call(SYS_WRITE, [1, handled_at, 8]),
+                ],
+            ),
+        ];
+        for (job, (what, after)) in (10u32..).zip(caught_rows) {
+            let parent = [
+                Step::Load(parent_go.into()),
+                call(SYS_KILL, [CHILD, SIGUSR1]),
+                call(SYS_WAIT4, [CHILD, status, 0, 0]),
+                call(SYS_WRITE, [1, status, 4]),
+            ];
+            let mut child = vec![
+                maps(FREE, PAGE as u32, READ, PRIVATE | FIXED, FILE_FD, 0),
+                Step::Load(child_go.into()),
+            ];
+            child.extend(after);
+            let setup = [call(SYS_OPEN, [dir, 0]), call(SYS_OPEN, [file, 0])];
+            let body = [&setup[..], &forks(&child, &parent)[..]].concat();
+            let steps = with_handler(SIGUSR1, action_at, handled_at, &body);
+            let program = file_with(&steps, &texts.0, 2 * PAGE);
+            let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+            host.hold(child_go.into());
+            host.hold(parent_go.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(&mut host, make_image(), job, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            both_are_at(&host, [child_go, parent_go]);
+            let hold = hold_next_page();
+            host.let_go(child_go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert!(hold.arrived(), "{what}: never reached wait_for_page");
+            host.let_go(parent_go.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, ENDED)),
+                "{what}: caught signal left the program stuck"
+            );
+            let out: Vec<u8> = slow.closed.iter().flatten().copied().collect();
+            let want = [b"hello world".as_slice(), bytes_of(&1u64), bytes_of(&0u32)].concat();
+            assert_eq!(out, want, "{what}: output and handler");
+        }
+        stop(host)
     })
 }

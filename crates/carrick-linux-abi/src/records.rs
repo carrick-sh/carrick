@@ -605,6 +605,39 @@ impl FromArg for Gid {
         somebody(raw).map(Gid)
     }
 }
+/// How many groups a program has room for: getgroups(2). Only the low half counts, and less than none is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomForGroups(u32);
+impl OnlyHere for RoomForGroups {}
+impl FromArg for RoomForGroups {
+    fn from_arg(raw: u64) -> Option<RoomForGroups> {
+        let room = low_half(raw);
+        (room.cast_signed() >= 0 || wrong!(LessThanNoRoomIsRoom)).then_some(RoomForGroups(room))
+    }
+}
+impl RoomForGroups {
+    /// Without any room, a program only asks how many there are.
+    pub fn only_asks(self) -> bool {
+        self.0 == 0
+    }
+    pub fn is_enough_for(self, all: GroupCount) -> bool {
+        self.0 >= all.0
+    }
+}
+/// How many groups a process is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupCount(u32);
+impl GroupCount {
+    /// `None` if they are more than anybody can count here. Linux has no process in more than 65,536: getgroups(2).
+    pub fn of(all: &[Gid]) -> Option<GroupCount> {
+        u32::try_from(all.len()).ok().map(GroupCount)
+    }
+}
+impl From<GroupCount> for Answer {
+    fn from(GroupCount(all): GroupCount) -> Answer {
+        Answer::number(all)
+    }
+}
 impl From<Gid> for Answer {
     fn from(group: Gid) -> Answer {
         Answer::number(group.0)

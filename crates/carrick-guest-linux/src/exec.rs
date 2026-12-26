@@ -42,11 +42,11 @@ use crate::{
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack},
     memory::{self, Most},
+    node::Node,
     paths::{Path, Place, path_of, walk_end},
     signal,
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
-use carrick_files::Node;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Told,
@@ -124,7 +124,7 @@ fn new_memory<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let way_back = signal::maps(space, &mut Steps::new(cx)).map_err(not_started)?;
+    let way_back = signal::maps(space, &mut Steps::new(cx, me)).map_err(not_started)?;
     let way_back = way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
     let member = &me.process.family.member;
     let memory = member.new_memory(&mut cx.at, way_back);
@@ -155,7 +155,7 @@ where
     };
     let stack = me.about().limit(&mut cx.at, Resource::Stack).soft;
     // There may be 6 MiB of strings, and they take three walks.
-    let mut by = Steps::new(cx);
+    let mut by = Steps::new(cx, me);
     if wrong!(ListsBeforeTheFile) {
         lists.measure(&mut by, path.text(), stack).map(drop)?
     }

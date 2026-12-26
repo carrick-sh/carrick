@@ -42,6 +42,7 @@ mod descriptors;
 mod door;
 mod exec;
 mod family;
+mod file_systems;
 mod files;
 mod folders;
 mod futex;
@@ -53,6 +54,7 @@ mod machine;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod node;
 mod open;
 mod paths;
 mod pipe;
@@ -61,6 +63,7 @@ mod process;
 mod read;
 mod regs;
 mod signal;
+mod sockets;
 mod start;
 mod users;
 mod write;
@@ -69,8 +72,8 @@ pub use about::first_limit;
 pub use args::{
     Always, Arg, Argument, Arguments, Dup3Fds, Fits, GetrandomBuffer, LengthOf, NotCopied,
     PieceList, Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer,
-    RoomFor, RoomForALink, RoomForAPath, RoomForNames, Text, TextList, Undecided, Unread,
-    pieces_of,
+    RoomFor, RoomForALink, RoomForAPath, RoomForNames, RoomForPages, Text, TextList, Undecided,
+    Unread, pieces_of,
 };
 /// For [`arguments!`], which names an error by its type.
 #[doc(hidden)]
