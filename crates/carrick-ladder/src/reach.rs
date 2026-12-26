@@ -8,7 +8,10 @@
 //! **What it can't see:** a change of what ships can make a test of another file notice less. Then the batch says so, and that the pull
 //! request had left the mistake out (#5011).
 
-use crate::sources::{Program, Test};
+use crate::{
+    facts,
+    sources::{Program, Test},
+};
 use carrick_wire::{Planted, wrong};
 use serde_json::Value;
 use std::{
@@ -398,24 +401,30 @@ pub struct Change {
     pub entries: BTreeSet<String>,
 }
 
+/// What git says about the repository in this folder.
+///
+/// # Errors
+/// If git isn't there, or fails. The error has its words.
+pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let ran = Command::new("git").arg("-C").arg(root).args(args).output();
+    let ran = ran.map_err(|why| format!("git: {why}"))?;
+    match ran.status.success() {
+        true => Ok(String::from_utf8_lossy(&ran.stdout).into_owned()),
+        false => Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&ran.stderr)
+        )),
+    }
+}
+
 impl Change {
     /// What this tree has and `commit` hadn't when the two parted, committed or not.
     ///
     /// # Errors
     /// If git doesn't know that commit, or has too little of the history.
     pub fn since(commit: &str, root: &Path, all: &[Planted]) -> Result<Change, String> {
-        let git = |args: &[&str]| {
-            let ran = Command::new("git").arg("-C").arg(root).args(args).output();
-            let ran = ran.map_err(|why| format!("git: {why}"))?;
-            match ran.status.success() {
-                true => Ok(String::from_utf8_lossy(&ran.stdout).into_owned()),
-                false => Err(format!(
-                    "git {}: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&ran.stderr)
-                )),
-            }
-        };
+        let git = |args: &[&str]| git(root, args);
         let base = git(&["merge-base", "--end-of-options", commit, "HEAD"])?;
         let base = base.trim();
         let tracked = git(&["diff", "--name-only", "--no-renames", "-z", base])?;
@@ -445,6 +454,22 @@ impl Change {
             change.entries.append(&mut its)
         }
         Ok(change)
+    }
+    /// The programs of ours that are new, or whose source or facts have changed. One that was only built again is as it was.
+    pub fn programs(&self) -> Vec<&'static str> {
+        if wrong!(NobodyKnowsWhoIsNew) {
+            return Vec::new();
+        }
+        let has_changed = |name: &&str| {
+            let folder = "crates/carrick-ladder/programs";
+            let its = [
+                format!("{folder}/facts/{name}.rs"),
+                format!("{folder}/{name}.rs"),
+            ];
+            its.iter().any(|file| self.files.contains(file))
+        };
+        let all = facts::programs().map(|program| program.spec.name);
+        all.filter(has_changed).collect()
     }
 }
 
@@ -476,8 +501,12 @@ pub enum Why {
     Entry,
     /// It's planted in this file.
     Place(File),
-    /// A test that has to notice it is in this file, or in one that has it as a part, or reads it.
+    /// A test that has to notice it is in this file.
     Test(File),
+    /// A test that has to notice it is in a program that has this file as a part, or reads it.
+    Part(File),
+    /// It's planted in this file, or a test that has to notice it is there. The file is as it was, and names a program that isn't.
+    Names(File),
     /// A test that has to notice it runs programs, and this is one, or says something of one.
     Program(File),
     /// Nobody finds where it's planted.
@@ -494,8 +523,19 @@ impl Why {
     pub fn nobody_knows(&self) -> Option<&str> {
         match self {
             Why::Package(file, _) | Why::Everything(file) => Some(file),
-            Why::Entry | Why::Place(_) | Why::Test(_) | Why::Program(_) => None,
+            Why::Entry | Why::Place(_) | Why::Test(_) => None,
+            Why::Part(_) | Why::Names(_) | Why::Program(_) => None,
             Why::NoPlace | Why::NoTest(_) => None,
+        }
+    }
+    /// The change is about the mistake itself, or the file where it's planted, or the one that has its test. All others can be
+    /// reached through something else. One file that every test has as a part would otherwise bring all of them.
+    pub fn is_near(&self) -> bool {
+        match self {
+            Why::Entry | Why::Place(_) | Why::Test(_) => true,
+            Why::Part(_) | Why::Names(_) | Why::Program(_) => wrong!(EverythingIsNear),
+            Why::Package(..) | Why::Everything(_) => wrong!(EverythingIsNear),
+            Why::NoPlace | Why::NoTest(_) => wrong!(EverythingIsNear),
         }
     }
 }
@@ -504,7 +544,9 @@ impl fmt::Display for Why {
         match self {
             Why::Entry => write!(f, "its entry has changed"),
             Why::Place(file) => write!(f, "it's planted in {file}"),
-            Why::Test(file) => write!(f, "its test has {file} in it, or reads it"),
+            Why::Test(file) => write!(f, "its test is in {file}"),
+            Why::Part(file) => write!(f, "its test has {file} as a part, or reads it"),
+            Why::Names(file) => write!(f, "{file} has it or its test, and names what has changed"),
             Why::Program(file) => write!(f, "its test runs programs, and {file} is about one"),
             Why::NoPlace => write!(f, "nobody finds where it's planted"),
             Why::NoTest(test) => write!(f, "nobody finds the source of `{test}`"),
@@ -633,7 +675,7 @@ impl<'a> Rule<'a> {
             What::ForPrograms { .. } => Why::Program(file),
             What::In { package, .. } => Why::Package(file, package.clone()),
             What::Anything => Why::Everything(file),
-            What::List | What::Named(_) | What::Tests(_) | What::Ships { .. } => Why::Test(file),
+            What::List | What::Named(_) | What::Tests(_) | What::Ships { .. } => Why::Part(file),
         })
     }
     /// What this file is.
@@ -719,14 +761,26 @@ impl<'a> Rule<'a> {
             let Some(places) = self.tree.places.get(name) else {
                 return Some(why.pop().unwrap_or(Why::NoPlace));
             };
-            let place = places.iter().find(|place| known.contains_key(*place));
-            why.extend(place.map(|place| Why::Place(place.clone())));
+            let itself = |file: &File| change.files.contains(file);
+            let places = places.iter().filter(|place| known.contains_key(*place));
+            why.extend(places.map(|place| match itself(place) {
+                true => Why::Place(place.clone()),
+                false => Why::Names(place.clone()),
+            }));
             for test in mistake.tests.iter().map(|it| it.test) {
                 let test_is = witnesses.entry(test).or_insert_with(|| self.notices(test));
                 if test_is.files.is_empty() {
                     why.push(Why::NoTest(test.to_owned()))
                 }
-                let of_file = |(file, what): (&File, &What)| self.reaches(file, what, test_is);
+                let of_file = |(file, what): (&File, &What)| {
+                    let why = self.reaches(file, what, test_is)?;
+                    if let Why::Test(file) = &why
+                        && !itself(file)
+                    {
+                        return Some(Why::Names(file.clone()));
+                    }
+                    Some(why)
+                };
                 why.extend(known.iter().filter_map(of_file).min())
             }
             why.into_iter().min()
@@ -876,6 +930,8 @@ pub struct Asked {
     pub since: Option<String>,
     /// All of them, but for those that aren't noticed it says whether they could be reached.
     pub all: bool,
+    /// Only those that the change is about: [`Why::is_near`]. Somebody else tries the others.
+    pub near: bool,
 }
 impl Asked {
     /// # Errors
@@ -890,12 +946,16 @@ impl Asked {
                     asked.since = Some(commit)
                 }
                 "--all" => asked.all = true,
+                "--near" => asked.near = true,
                 _ if asked.what.is_none() && !arg.starts_with('-') => asked.what = Some(arg),
                 _ => return Err(format!("what is {arg:?}?")),
             }
         }
         if asked.all && asked.since.is_none() {
             return Err("without --since it's always all of them".to_owned());
+        }
+        if asked.near && (asked.since.is_none() || asked.all) {
+            return Err("--near goes with --since, and without --all".to_owned());
         }
         if asked.what.as_deref() == Some("miri") && asked.since.is_some() {
             return Err("`miri` has only a few, and always tries them all".to_owned());
@@ -1135,6 +1195,28 @@ mod tests {
         );
         let nobody = who_left_it_out(None).unwrap_or_default();
         assert!(nobody.starts_with("NOBODY"), "{nobody}");
+    }
+
+    /// Whoever tries only what is near a change still sees the mistakes that it brings.
+    #[test]
+    fn a_change_is_about_some_of_what_it_reaches() {
+        let (_folder, tests, tree) = small();
+        let rule = Rule::new(&tests, &tree);
+        let near = |files: &[&str]| -> Vec<&str> {
+            let reached = rule.reach(&ALL, &change(files));
+            let its = ALL.iter().zip(reached);
+            let its = its.filter(|(_, why)| why.as_ref().is_some_and(Why::is_near));
+            its.map(|(mistake, _)| mistake.name).collect()
+        };
+        let one = ["crates/carrick-mem/src/near.rs", "Cargo.lock"];
+        assert_eq!(near(&one), ["carrick_mem::Near"], "it is about these");
+        let test = ["crates/carrick-ladder/tests/uses.rs"];
+        assert_eq!(near(&test), ["carrick_mem::Far"]);
+        for used in ["tests/some.txt", "tests/machine/mod.rs", "src/bin/sorts.rs"] {
+            let used = format!("crates/carrick-ladder/{used}");
+            assert_eq!(near(&[&used]), [""; 0], "a test only uses {used}");
+        }
+        assert_eq!(near(&["scripts/mistakes.sh"]), [""; 0]);
     }
 
     /// Our own files and tests.
@@ -1402,6 +1484,28 @@ carrick_wire::mistakes! {
         }
     }
 
+    /// The runner says these names to a test that tries only some of each case, and all of a case that is alone.
+    #[test]
+    fn a_change_of_facts_names_its_program() {
+        let facts = "crates/carrick-ladder/programs/facts";
+        let change = change(&[
+            &format!("{facts}/one_position.rs"),
+            &format!("{facts}/again.rs"),
+            "crates/carrick-ladder/programs/wait4.rs",
+            "crates/carrick-ladder/programs/shared.rs",
+            "crates/carrick-ladder/programs/forks.x86_64",
+            "crates/carrick-ladder/src/facts.rs",
+            "docs/facts/hello.rs",
+        ]);
+        let mut programs = change.programs();
+        programs.sort();
+        assert_eq!(
+            programs,
+            ["again", "one_position", "wait4"],
+            "who has changed"
+        );
+    }
+
     /// The runner runs a test only for its mistakes. If all of those are left out, one that runs nowhere else has to run all the same.
     #[test]
     fn a_test_that_only_a_planted_build_runs_isnt_left_alone() {
@@ -1444,14 +1548,25 @@ carrick_wire::mistakes! {
         let part = Asked {
             what: some("1/2"),
             since: some("HEAD^1"),
-            all: false,
+            ..Asked::default()
         };
         assert_eq!(read("1/2 --since HEAD^1"), Ok(part.clone()));
-        assert_eq!(
-            read("--since HEAD^1 1/2 --all"),
-            Ok(Asked { all: true, ..part })
-        );
-        for wrong in ["--since", "--all", "1/2 2/2", "--sinc x", "miri --since x"] {
+        let all = Asked {
+            all: true,
+            ..part.clone()
+        };
+        assert_eq!(read("--since HEAD^1 1/2 --all"), Ok(all));
+        let near = Asked { near: true, ..part };
+        assert_eq!(read("1/2 --near --since HEAD^1"), Ok(near));
+        for wrong in [
+            "--since",
+            "--all",
+            "1/2 2/2",
+            "--sinc x",
+            "miri --since x",
+            "--near",
+            "--since x --near --all",
+        ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
         }
     }

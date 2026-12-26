@@ -14,7 +14,6 @@ pub const PROGRAM: Program = Program::ours(
         may_never_end: Some(
             "it waits for a word from each child, and has the pipe's other end itself",
         ),
-        may_miss: &[OPENAT],
         ..Facts::of(Case {
             brings: &["another"],
             ..Case::plain("another")

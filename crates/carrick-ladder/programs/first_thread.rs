@@ -248,6 +248,8 @@ fn signals() {
         until(|| how_many() == 1);
         parent.say();
         until(|| how_many() == 2);
+        // Its parent has a line of its own to write first.
+        parent.hear();
         say_heard(b"  the thread that is left has heard ");
         exit(4)
     });
@@ -259,6 +261,7 @@ fn signals() {
         call(TGKILL, [child, child, SIGUSR2]),
     );
     say_must(b"  kill, another signal ", call(KILL, [child, SIGURG]));
+    its.say();
     say(b"  its end ", end_of(child).into());
     its.close();
 
