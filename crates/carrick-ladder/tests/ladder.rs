@@ -535,6 +535,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
+        // `prctl` writes a name.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -542,6 +543,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Waitid
         | Call::Pipe
         | Call::Pipe2
+        | Call::Prctl
         | Call::ArchPrctl
         | Call::GetRobustList
         | Call::Getrandom
@@ -611,9 +613,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The mask and the actions are its own, and it never asks for them.
         Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
-        // It makes no files, has one thread, and leaves no core. Nor does it open anything, and only the fourth argument of `prlimit64`
-        // is a place to write to. It passes three.
-        Call::Umask | Call::Prctl | Call::SetRobustList | Call::Prlimit64 => false,
+        // It can only wake somebody so far, and nobody waits.
+        Call::Futex => false,
+        // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
+        // to. It passes three.
+        Call::Umask | Call::SetRobustList | Call::Prlimit64 => false,
         // Without a signal frame on the stack, `rt_sigreturn` ends the program with SIGSEGV.
         Call::RtSigreturn => true,
         // Nobody has written these.

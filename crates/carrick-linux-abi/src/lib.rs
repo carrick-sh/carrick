@@ -44,6 +44,7 @@ mod pid;
 mod prctl;
 mod program;
 mod records;
+mod script;
 mod signal;
 mod stack;
 mod status;
@@ -74,7 +75,7 @@ pub use mapping::{
 };
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
-pub use payload::{File, First, Payload, Told};
+pub use payload::{First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
@@ -83,8 +84,11 @@ pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
     ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
 };
-pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
+pub use program::{
+    BadProgram, HEAD, LONGEST_PATH, MOST_SEGMENTS, More, Parsed, Part, Program, path_of_interpreter,
+};
 pub use records::*;
+pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};

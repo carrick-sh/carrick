@@ -160,22 +160,30 @@ fn a_file_ends_before_its_last_place() {
         assert_eq!(room, [file, other], "{pages:?} from {from:?}")
     }
 }
-/// Asked on Linux 6.12, one flag after the other, for a file. Bits 2, 3, 8, 18 and 19 aren't here, because they are EINVAL or
-/// depend on the file system for every kind.
+/// Asked one by one, on both CPUs *(records of `mapflags-file`)*. The other kinds take any flag. Bits 6 and 7 are flags on x86-64 alone.
+/// For `MAP_SYNC`, bit 19, that depends on the file system, and none of ours can do it. The kinds are bits 0 to 3, and bit 5 says that
+/// there is no file.
 #[test]
 fn validate_knows_some_flags() {
-    const UNKNOWN: [u32; 9] = [9, 10, 20, 21, 22, 23, 24, 25, 31];
-    let known = [4, 7, 11, 12, 13, 14, 15, 16, 17, 26, 27, 28, 29, 30];
-    for (kind, asks) in [(1, false), (2, false), (3, true)] {
-        let special = |bit: u32| {
-            let raw = kind | 1 << bit;
-            MapFlags::<X86_64>::from_any_arg(raw).is_special_for_a_file()
-        };
-        for bit in known {
-            assert!(!special(bit), "kind {kind} with bit {bit}")
-        }
-        for bit in UNKNOWN {
-            assert_eq!(special(bit), asks, "kind {kind} with bit {bit}")
+    knows_all_but::<X86_64>("x86-64", &[9, 10, 19, 20, 21, 22, 23, 24, 25, 31]);
+    knows_all_but::<Aarch64>("arm64", &[6, 7, 9, 10, 19, 20, 21, 22, 23, 24, 25, 31]);
+}
+fn knows_all_but<C: Cpu>(cpu: &str, unknown: &[u64]) {
+    // A file, and large pages without one.
+    for of in [0, 0x4_0020_u64] {
+        for bit in (4..32).filter(|bit| *bit != 5) {
+            let kind = |kind: u64| MapFlags::<C>::from_any_arg(kind | of | 1u64 << bit).kind();
+            let validates = match unknown.contains(&bit) {
+                true => Err(Errno::EOPNOTSUPP),
+                false => Ok(MapKind::Shared),
+            };
+            assert_eq!(kind(1), Ok(MapKind::Shared), "kind 1 with bit {bit}");
+            assert_eq!(kind(2), Ok(MapKind::Private), "kind 2 with bit {bit}");
+            assert_eq!(
+                kind(3),
+                validates,
+                "kind 3 with bit {bit} and {of:#x} on {cpu}"
+            );
         }
     }
 }
@@ -295,23 +303,26 @@ fn what_the_flags_of_mmap_say() {
     fn on<C: Cpu>() {
         let flags = MapFlags::<C>::from_any_arg;
         for (raw, kind) in [
-            (0, None),
-            (1, Some(MapKind::Shared)),
-            (2, Some(MapKind::Private)),
-            (3, Some(MapKind::Shared)),
-            (4, None),
-            (8, Some(MapKind::Droppable)),
-            (10, None),
-            (15, None),
+            (0, Err(Errno::EINVAL)),
+            (1, Ok(MapKind::Shared)),
+            (2, Ok(MapKind::Private)),
+            (3, Ok(MapKind::Shared)),
+            (4, Err(Errno::EINVAL)),
+            (8, Err(Errno::EINVAL)),
+            (10, Err(Errno::EINVAL)),
+            (15, Err(Errno::EINVAL)),
         ] {
             assert_eq!(flags(raw).kind(), kind, "what {raw:#x} is");
-            assert_eq!(
-                flags(raw | 0xffff_ffff_0010_4110).kind(),
-                kind,
-                "{raw:#x} and more"
-            );
-            // `MAP_SHARED_VALIDATE` refuses that.
-            let zeros = kind.filter(|_| raw != 3);
+            let more = raw | 0xffff_ffff_0000_4110;
+            assert_eq!(flags(more).kind(), kind, "{raw:#x} and more");
+            let large = flags(raw | 0x4_0020);
+            assert_eq!(large.kind(), kind, "{raw:#x} of large pages");
+            // Small pages without a file are another matter.
+            let zeros = match raw {
+                3 => Err(Errno::EINVAL),
+                8 => Ok(MapKind::Droppable),
+                _ => kind,
+            };
             assert_eq!(flags(raw | 0x20).kind(), zeros, "{raw:#x} of zeros");
         }
         for (raw, place) in [
@@ -355,15 +366,16 @@ fn what_the_flags_of_mmap_say() {
                 "how large a page of {raw:#x} is"
             );
         }
-        // Growing down. And what changes nothing: a page that stays, one that comes at once, and one for a stack.
-        assert!(flags(0x122).is_special() && !flags(0x2_a022).is_special());
+        // And what changes nothing: a page that stays, one that comes at once, and one for a stack.
+        assert!(flags(0x122).grows_down() && !flags(0x2_a022).grows_down());
+        assert!(!flags(0x2_a022).has_to_be_low());
     }
     on::<X86_64>();
     on::<Aarch64>();
-    assert!(MapFlags::<X86_64>::from_any_arg(0x62).is_special());
+    assert!(MapFlags::<X86_64>::from_any_arg(0x62).has_to_be_low());
     // Low, but at a place that the program says itself.
-    assert!(!MapFlags::<X86_64>::from_any_arg(0x72).is_special());
-    assert!(!MapFlags::<Aarch64>::from_any_arg(0x62).is_special());
+    assert!(!MapFlags::<X86_64>::from_any_arg(0x72).has_to_be_low());
+    assert!(!MapFlags::<Aarch64>::from_any_arg(0x62).has_to_be_low());
     // 64 KB and 32 MB.
     for (raw, pages) in [(0x4004_0022, 16), (0x6404_0022, 8192)] {
         let x86 = MapFlags::<X86_64>::from_any_arg(raw).page_size();

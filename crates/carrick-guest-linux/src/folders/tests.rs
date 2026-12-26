@@ -11,12 +11,12 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Host, Step},
-    hosted::{self, ROOM, Slow, launch_in, linux_files, only_one_is_at, stop},
+    hosted::{
+        self, File, LinuxLaunch, ROOM, Slow, launch_linux_in, linux_files, only_one_is_at, stop,
+    },
 };
-use carrick_linux::{About, Contents, Device, Image, Packer, Special, TreePath};
-use carrick_linux_abi::{
-    EntryHead, Errno, Features, File, Gid, Inode, LINUX, Mode, StatX86, Uid, x86_64::*,
-};
+use carrick_linux::{About, Contents, Device, Packer, Special, TreePath};
+use carrick_linux_abi::{EntryHead, Errno, Features, Gid, Inode, Mode, StatX86, Uid, x86_64::*};
 use carrick_wire::{Cursor, News, WallTime, bytes_of};
 use core::{iter, mem};
 use std::{
@@ -37,7 +37,7 @@ const NO_MORE: i64 = 0;
 /// What is in `/all` beside its files.
 const OTHERS: [&str; 7] = [".", "..", "a disk", "a folder", "a link", "a pipe", "null"];
 /// `/empty`, and `/all` with these files and one thing of each other kind.
-fn tree(files: impl Iterator<Item = String>) -> Image {
+fn tree(files: impl Iterator<Item = String>) -> Packer<'static> {
     let mut packer = Packer::new();
     let about = About {
         user: Uid(0),
@@ -65,7 +65,7 @@ fn tree(files: impl Iterator<Item = String>) -> Image {
         let done = packer.file(&path(&format!("/all/{name}")), about, bytes);
         done.expect("it's new")
     }
-    Image::of(packer).expect("room for it")
+    packer
 }
 /// Names of 1 to 255 bytes.
 fn of_any_length() -> impl Iterator<Item = String> {
@@ -119,7 +119,7 @@ fn names(all: &[Entry]) -> Vec<&str> {
     all.iter().map(|entry| &*entry.name).collect()
 }
 /// A program that opens a folder, lists it so many times, and writes the whole buffer after each.
-fn lists(folder: &str, room: u32, times: usize) -> Vec<u8> {
+fn lists(folder: &str, room: u32, times: usize) -> LinuxLaunch {
     let mut texts = Texts::default();
     let (path, to) = (texts.at(folder), DATA + PAGE as u32);
     let steps = [
@@ -149,12 +149,11 @@ fn listed(room: u32, (out, answers): (Vec<u8>, Vec<i64>)) -> Vec<Vec<Entry>> {
 fn a_list_with_each_size_of_buffer() {
     alone("folders::tests::a_list_with_each_size_of_buffer", || {
         let mut host = boot_on(1);
-        let image = tree(of_any_length());
-        let there = host.map_image(image.file());
+        let image = || tree(of_any_length());
         let large = 64 << 10;
         let whole = listed(
             large,
-            runs_in(&mut host, Some(&there), 1, &lists("/all", large, 2)),
+            runs_in(&mut host, image(), 1, &lists("/all", large, 2)),
         );
         let [all, nothing] = &whole[..] else {
             unreachable!("two lists")
@@ -175,7 +174,7 @@ fn a_list_with_each_size_of_buffer() {
             let times = want.len().div_ceil((room as usize / 280).max(1)) + 1;
             let lists = listed(
                 room,
-                runs_in(&mut host, Some(&there), job, &lists("/all", room, times)),
+                runs_in(&mut host, image(), job, &lists("/all", room, times)),
             );
             assert!(
                 lists.last().is_some_and(Vec::is_empty),
@@ -186,7 +185,7 @@ fn a_list_with_each_size_of_buffer() {
         }
         let two = listed(
             280,
-            runs_in(&mut host, Some(&there), 100, &lists("/empty", 280, 2)),
+            runs_in(&mut host, image(), 100, &lists("/empty", 280, 2)),
         );
         assert_eq!(names(&two[0]), [".", ".."]);
         assert!(two[1].is_empty());
@@ -200,11 +199,10 @@ fn an_entry_says_what_the_file_is() {
     alone("folders::tests::an_entry_says_what_the_file_is", || {
         const STAT: u32 = size_of::<StatX86>() as u32;
         let mut host = boot_on(1);
-        let image = tree(["one", "two", "three"].map(String::from).into_iter());
-        let there = host.map_image(image.file());
+        let image = || tree(["one", "two", "three"].map(String::from).into_iter());
         let list = listed(
             4096,
-            runs_in(&mut host, Some(&there), 1, &lists("/all", 4096, 1)),
+            runs_in(&mut host, image(), 1, &lists("/all", 4096, 1)),
         );
         let [all] = &list[..] else {
             unreachable!("one list")
@@ -241,7 +239,7 @@ fn an_entry_says_what_the_file_is() {
             ])
         }
         assert!(texts.0.len() < 1024);
-        let (out, answers) = runs_in(&mut host, Some(&there), 2, &program(&steps, &texts.0));
+        let (out, answers) = runs_in(&mut host, image(), 2, &program(&steps, &texts.0));
         let answers = answers[1..].chunks(5);
         let next = all.iter().skip(1).map(Some).chain([None]);
         let (said, rest) = out.as_chunks::<{ STAT as usize + 32 }>();
@@ -285,8 +283,6 @@ fn two_processes_list_one_folder() {
             let file = packer.file(&path, about, Contents::Here(Vec::new()));
             file.expect("it's new")
         }
-        let image = Image::of(packer).expect("room for it");
-
         let mut texts = Texts::default();
         let (path, to) = (texts.at("/all"), DATA + PAGE as u32);
         let steps = [
@@ -304,10 +300,9 @@ fn two_processes_list_one_folder() {
         let program = file_with(&steps, &texts.0, 2 * PAGE);
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(2);
-        let there = host.map_image(image.file());
         host.hold(to.into());
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        launch_linux_in(&mut host, packer, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, to.into());
         host.let_go(to.into());
@@ -332,15 +327,14 @@ fn a_long_list_is_one_answer() {
     alone("folders::tests::a_long_list_is_one_answer", || {
         const FILES: usize = 3000;
         let mut host = boot_on(1);
-        let image = tree((0..FILES).map(|n| format!("{n}")));
-        let there = host.map_image(image.file());
+        let image = || tree((0..FILES).map(|n| format!("{n}")));
         let mut want: Vec<_> = (0..FILES).map(|n| format!("{n}")).collect();
         want.extend(OTHERS.map(String::from));
         // The order of an image, and `.` and `..` come first in that too.
         want.sort();
         let room = 32 * want.len() as u32;
         let all = lists("/all", room, 2);
-        let all = runs_in(&mut host, Some(&there), 1, &all);
+        let all = runs_in(&mut host, image(), 1, &all);
         let long = want.iter().map(|name| EntryHead::whole(name.len()));
         assert_eq!(all.1[1], long.sum::<usize>() as i64, "in one answer");
         let all = listed(room, all);
@@ -365,7 +359,7 @@ fn a_long_list_is_one_answer() {
         ];
         let program = file_with(&steps, &texts.0, IN_MEMORY);
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
-        let some = runs_in(&mut host, Some(&there), 2, &program);
+        let some = runs_in(&mut host, image(), 2, &program);
         let some = listed(LEN as u32, some);
         let some: Vec<_> = some.iter().map(|list| names(list)).collect();
         let want: Vec<_> = want.chunks(SOME).collect();
@@ -403,7 +397,6 @@ fn a_child_seeks_back(when: When) {
         When::InThePause => 1,
     });
     let image = tree((0..600).map(|n| format!("{n}")));
-    let there = host.map_image(image.file());
     let mut texts = Texts::default();
     let (path, gate) = (texts.at("/all"), DATA + 1024);
     let to = DATA + PAGE as u32;
@@ -438,7 +431,7 @@ fn a_child_seeks_back(when: When) {
     host.hold(gate.into());
     host.hold(second.into());
     let mut slow = Slow::new(hosted::ROOM);
-    launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+    launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
     slow.serve(&mut host, |_, _| ());
     match when {
         When::InTheCopy => {
@@ -490,8 +483,6 @@ fn whoever_waits_for_a_folder_hears_a_signal() {
         "folders::tests::whoever_waits_for_a_folder_hears_a_signal",
         || {
             let mut host = boot_on(3);
-            let image = tree((0..10).map(|n| format!("{n}")));
-            let there = host.map_image(image.file());
             let to = DATA + PAGE as u32;
             // The other one has a buffer where nobody is held.
             let other = to + 2048;
@@ -523,7 +514,8 @@ fn whoever_waits_for_a_folder_hears_a_signal() {
                     host.hold(place.into())
                 }
                 let mut slow = Slow::new(ROOM);
-                launch_in(&mut host, LINUX, Some(&there), job, [0, 1, 0], &program);
+                let image = tree((0..10).map(|n| format!("{n}")));
+                launch_linux_in(&mut host, image, job, [0, 1, 0], &program);
                 slow.serve(&mut host, |_, _| ());
                 let at = |host: &Host| {
                     let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -563,12 +555,11 @@ fn a_long_list_is_killed() {
         const NAMES: usize = 3000;
         let mut host = boot_on(1);
         let image = tree((0..NAMES).map(|n| format!("{n}")));
-        let there = host.map_image(image.file());
         let to = DATA + PAGE as u32;
         let program = lists("/all", 32 * NAMES as u32, 1);
         // 256 names fit into 8 KiB.
         let soon = to + (16 << 10);
-        let news = killed_at(&mut host, Some(&there), 1, &program, &[to], soon, "a list");
+        let news = killed_at(&mut host, image, 1, &program, &[to], soon, "a list");
         assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
         stop(host)
     })
@@ -599,14 +590,13 @@ fn a_signal_ends_a_long_list() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(2);
         let image = tree((0..NAMES).map(|n| format!("{n}")));
-        let there = host.map_image(image.file());
         // 256 names fit into 8 KiB.
         let soon = to + (16 << 10);
         for place in [parent, to, soon] {
             host.hold(place.into())
         }
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         both_are_at(&host, [parent, to]);
         host.let_go(parent.into());
@@ -651,13 +641,12 @@ fn a_handler_keeps_a_long_list_whole() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(2);
         let image = tree((0..NAMES).map(|n| format!("{n}")));
-        let there = host.map_image(image.file());
         let soon = to + (16 << 10);
         for place in [parent, to, soon] {
             host.hold(place.into())
         }
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         both_are_at(&host, [parent, to]);
         host.let_go(parent.into());
@@ -698,8 +687,6 @@ fn whoever_waits_for_a_folder_keeps_going_beside_a_handler() {
         "folders::tests::whoever_waits_for_a_folder_keeps_going_beside_a_handler",
         || {
             let mut host = boot_on(3);
-            let image = tree((0..10).map(|n| format!("{n}")));
-            let there = host.map_image(image.file());
             let to = DATA + PAGE as u32;
             let other = to + 2048;
             let (action_at, handled_at) = (DATA + 512, DATA + 600);
@@ -740,7 +727,8 @@ fn whoever_waits_for_a_folder_keeps_going_beside_a_handler() {
                     host.hold(place.into())
                 }
                 let mut slow = Slow::new(ROOM);
-                launch_in(&mut host, LINUX, Some(&there), job, [0, 1, 0], &program);
+                let image = tree((0..10).map(|n| format!("{n}")));
+                launch_linux_in(&mut host, image, job, [0, 1, 0], &program);
                 slow.serve(&mut host, |_, _| ());
                 let at = |host: &Host| {
                     let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -856,8 +844,7 @@ fn linux_said_it_of_each_mistake() {
         let steps = rows.map(|(_, step, _)| step);
         let mut host = boot_on(1);
         let image = tree(iter::once("one".into()));
-        let there = host.map_image(image.file());
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (_, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
         for ((what, _, want), said) in rows.iter().zip(&answers) {
             assert_eq!(said, want, "{what}")
         }

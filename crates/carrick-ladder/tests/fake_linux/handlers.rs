@@ -90,7 +90,7 @@ fn a_handler_runs_at_every_way_out() {
             all.back(WRONG, SAVED_EXTRA as u32);
             all.ends();
 
-            launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
             slow.serve(&mut host, |_, _| ());
             check_end("syscall", slow.news.last(), 1);
         }
@@ -121,7 +121,7 @@ fn a_handler_runs_at_every_way_out() {
 
             host.hold(FIRST);
             host.hold(SECOND);
-            launch_as(&mut host, LINUX, 2, [0; 3], &program(&all.0, begins.0));
+            launch_linux(&mut host, 2, [0; 3], &program(&all.0, begins.0));
             slow.serve(&mut host, |_, _| ());
             host.let_go(FIRST);
             host.let_go(SECOND);
@@ -160,7 +160,7 @@ fn a_handler_runs_at_every_way_out() {
 
             host.hold(FAULT_PAGE.into());
             host.hold(SECOND);
-            launch_as(&mut host, LINUX, 3, [0; 3], &program(&all.0, begins.0));
+            launch_linux(&mut host, 3, [0; 3], &program(&all.0, begins.0));
             slow.serve(&mut host, |_, _| ());
             let held = |host: &Host| {
                 let mut at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -184,12 +184,12 @@ fn a_handler_runs_at_every_way_out() {
 /// no kernel memory: tested both for lazy frame-buffer allocation and for faulting a new stack page.
 #[test]
 fn a_frame_runs_out_of_memory_anywhere() {
-    fn run_oom_case(host: &mut Host, slow: &mut Slow, job_base: u32, prog: &[u8]) {
+    fn run_oom_case(host: &mut Host, slow: &mut Slow, job_base: u32, prog: &LinuxLaunch) {
         let thief_job = job_base + 1;
         for at in [FIRST, SECOND, HERE, THERE] {
             host.hold(at);
         }
-        launch_as(host, LINUX, job_base, [0, 1, 0], prog);
+        launch_linux(host, job_base, [0, 1, 0], prog);
         slow.serve(host, |_, _| ());
         only_one_is_at(host, FIRST);
 
@@ -305,7 +305,7 @@ fn a_kill_while_a_frame_is_written() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(SECOND_PAGE);
         host.hold(SECOND);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let held = |host: &Host| {
             let mut at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -434,7 +434,7 @@ fn a_shared_frame_changes_while_it_is_read() {
         host.hold(FIRST);
         host.hold(SECOND);
         host.hold(FPSTATE_AT);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let held = |host: &Host| {
             let mut at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -503,7 +503,7 @@ fn a_handler_cannot_block_sigkill_on_return() {
 
     alone("handlers::a_handler_cannot_block_sigkill_on_return", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             slow.news.last(),
@@ -590,7 +590,7 @@ fn a_long_call_keeps_a_handlers_signal() {
         for at in [WITHIN, SECOND, LAST] {
             host.hold(at);
         }
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         // Child is paused at WITHIN inside getrandom; let parent send SIGUSR1.
         host.let_go(SECOND);

@@ -18,16 +18,19 @@ nobody has tested whether it is enough.
 A program starts if its file is
 
 - a 64-bit ELF file for the CPU of the host, x86-64 or arm64,
-- static, so that it needs no `ld.so`,
-- linked for fixed addresses, or able to go anywhere (a "static PIE"),
+- linked for fixed addresses, or able to go anywhere,
 - and small enough for the limits below.
+
+If it names an interpreter, such as `ld.so`, that is another file of the image, and the same
+goes for it. It's loaded too, and begins first. A script with `#!` in its first line is run
+by the program that it names.
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
 others in there are killed. Its stack can grow to 8 MiB.
 
-It can run other programs with `execve`. There are no images yet, so you bring their files
-with the launch, each with a path (`Program::brings`). They come under the same rules.
+It is a file of an image, and so is all that it can see. It can run other programs of that
+image with `execve`, and they come under the same rules.
 
 A page of its memory is there once the program touches it, so it may have more than the
 machine. A program isn't started, with `StartError::NoMemory`, if
@@ -147,7 +150,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`brk`:** All of it.
 
-- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE` for memory without a file, with `MAP_GROWSDOWN` or `MAP_32BIT`, and for a file with `MAP_SYNC`, or with a flag that `MAP_SHARED_VALIDATE` doesn't know. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
+- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
 
 - **`munmap`:** All of it.
 
@@ -178,6 +181,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`tgkill`:** The same.
 
 - **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
+
+- **`futex`:** Only `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without. It answers 0, because nobody can wait yet. Any other operation is ENOSYS, and counted as unknown. The C library wakes others in programs with one thread too, and ends the program if it hears ENOSYS.
 
 - **`set_robust_list`:** It remembers the list, and nobody looks at it. That needs threads.
 
@@ -213,7 +218,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`time`, only on x86-64:** All of it.
 
-- **`execve`:** It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
+- **`execve`:** It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
 - **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`, which does nothing (below, "A child in its parent's memory"). `CLONE_VM` with `CLONE_VFORK`, and none of those three, is `vfork`, on a stack of its own too: so do glibc's `posix_spawn`, `system` and `popen` ask when `clone3` answers ENOSYS. ENOSYS for every other flag.
 
@@ -259,6 +264,7 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 
 | Operation | What it does |
 |---|---|
+| `PR_SET_NAME` `PR_GET_NAME` | What the thread is called, at most 15 bytes. A new program has the last part of the path that somebody has run, and a script has its own, not its interpreter's. A child has its parent's |
 | `PR_SET_DUMPABLE` `PR_GET_DUMPABLE` | Whether the process may leave a core file. After `execve` it may. A process that has ended keeps what it was at its end, whatever others in the same memory say after that (Linux 6.12: `vforks` with `others`). Nobody writes one yet |
 | `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the process more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
 | `PR_SET_CHILD_SUBREAPER` `PR_GET_CHILD_SUBREAPER` | Orphans from below come to this process, and not to process 1. A child doesn't have it, and the next program does |
@@ -276,8 +282,9 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 ## Container images
 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
-can map. It also takes along what the image says about how to start its program. **Carrick can't start
-a program from an image yet.**
+can map. It also takes along what the image says about how to start its program, and that is
+["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
+tried so far, and most others still ask for something that is missing.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -466,12 +473,8 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A program with more than the limit doesn't start. Linux 6.12 has the same limit, and newer ones take more.
   *Why:* Each part is compared with all the others, so a file with very many could keep the kernel busy.
 
-- **Zeros around the parts of a program.**
-  A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there.
-  *Why:* A part is mapped as if it were alone. The specification leaves this open.
-
 - **`execve` looks at the whole file first.**
-  If something in it is wrong, `execve` answers ENOEXEC and the old program goes on. For some mistakes Linux notices only when the old program is gone. Then it ends the process with SIGSEGV.
+  If something in it is wrong, `execve` answers ENOEXEC and the old program goes on, and with a wrong interpreter it's ELIBBAD. For some mistakes Linux notices only when the old program is gone. Then it ends the process with SIGSEGV. And if a program with a wrong part names an interpreter that isn't there, it's ENOEXEC and not ENOENT.
   *Why:* Whoever asked hears what is wrong.
 
 - **`execve` of a program that is too large for its limits.**
@@ -507,7 +510,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A pipe that has nothing in it isn't readable.
 
 - **An answer whose end is in a bad address, on arm64.**
-  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl` and `FIONREAD` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl`, `FIONREAD`, `PR_GET_PDEATHSIG` and `PR_GET_CHILD_SUBREAPER` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
   *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
 
 - **A child gets both ends of a new pipe, or neither.**
@@ -721,10 +724,13 @@ Nobody has chosen these for good. Don't rely on them.
   Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others.
 
 - **Two parts of a program in one page.**
-  It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part.
+  It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part. The same goes for an interpreter that can't go anywhere else, and lies on the program.
+
+- **Where an interpreter goes.**
+  One that can go anywhere is put close below the stack, at an address that all of its parts are content with. Linux doesn't always keep an alignment above 4 KiB. And if the lowest address in its file isn't 0, Linux 6.12 leaves it there.
 
 - **Files that say something odd.**
-  A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it.
+  A program doesn't start if one of its parts goes on behind the end of the file, if it has no part at all or begins outside the user half, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. The same goes for one whose interpreter can go anywhere, and starts so far behind its own beginning that this is outside the user half. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it.
 
 - **A full disk.**
   With `Stdio::Inherit` into a file, a `write` succeeds before the bytes are on the disk. If that fails, a later `write` answers EIO, whatever the reason was. If there is no later one, the program never hears of it. On Linux the `write` itself answers ENOSPC.
@@ -750,6 +756,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **`poll` on an output that nobody reads.**
   If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits.
 
+- **A wake where nobody can write.**
+  `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG` answers 0 in a page of the program's own memory that it can only read. Linux 6.12 says EFAULT. Nobody can have a lock there.
+
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
 
@@ -758,6 +767,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
+
+- **A file that runs as its owner or its group.**
+  The bits for that do nothing: whoever runs the file stays root, and `AT_SECURE` is 0. On Linux it gets the file's owner or group (`AT_EUID`, `AT_EGID`), and if that is another one than before, `AT_SECURE` is 1. In Debian `chage` is such a file.
 
 - **A link with several names.**
   `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names.

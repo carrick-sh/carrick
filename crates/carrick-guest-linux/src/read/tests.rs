@@ -11,10 +11,10 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{ROOM, Slow, launch_in, linux_files, only_one_is_at, stop},
+    hosted::{File, ROOM, Slow, launch_linux_in, linux_files, only_one_is_at, stop},
 };
-use carrick_linux::{About, Contents, Image, Packer, TreePath};
-use carrick_linux_abi::{Errno, Features, File, Gid, Iovec, LINUX, Mode, Uid, Word, x86_64::*};
+use carrick_linux::{About, Contents, Packer, TreePath};
+use carrick_linux_abi::{Errno, Features, Gid, Iovec, Mode, Uid, Word, x86_64::*};
 use carrick_wire::{Cursor, News, WallTime, bytes_of};
 use core::{iter, mem};
 use std::vec::Vec;
@@ -30,7 +30,7 @@ const NEXT_DATA: u32 = 3;
 const NEXT_HOLE: u32 = 4;
 
 /// One folder, a link to it, and one file in which each word says how many are before it.
-pub(crate) fn numbers(words: usize) -> Image {
+pub(crate) fn numbers(words: usize) -> Packer<'static> {
     let mut packer = Packer::new();
     let about = About {
         user: Uid(0),
@@ -50,7 +50,7 @@ pub(crate) fn numbers(words: usize) -> Image {
     packer
         .file(&path("/numbers"), about, bytes)
         .expect("so is that");
-    Image::of(packer).expect("room for it")
+    packer
 }
 /// The words of what a program has written.
 pub(crate) fn words(out: &[u8]) -> Vec<u64> {
@@ -82,8 +82,7 @@ fn the_child_reads_on() {
         let steps = [&open, &two_words(FILE)[..], &both].concat();
         let mut host = boot_on(2);
         let image = numbers(512);
-        let there = host.map_image(image.file());
-        let (out, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (out, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
         let [first, child, parent, another, dup] = [[0, 1], [2, 3], [4, 5], [0, 1], [6, 7]];
         let want = [first, child, parent, another, dup].concat();
         assert_eq!(
@@ -125,10 +124,9 @@ fn two_processes_share_a_position() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(2);
         let image = numbers(2 * TIMES * WORDS as usize);
-        let there = host.map_image(image.file());
         host.hold(to.into());
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         both_are_at(&host, [to, to]);
         host.let_go(to.into());
@@ -165,13 +163,12 @@ fn a_hole_sets_the_position_back() {
             linux_files(Features::default(), &[File::unnamed(&program)])
         };
         let mut host = boot_on(2);
-        let image = numbers(1024);
-        let there = host.map_image(image.file());
+        let image = || numbers(1024);
 
         let all_of_it = call(SYS_READ, [FILE, end, 10]);
         let readv = call(SYS_READV, [FILE, DATA + 2048, 2]);
         let steps = [open, into_the_hole, place, all_of_it, place, readv, place];
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps));
+        let (_, answers) = runs_in(&mut host, image(), 1, &program(&steps));
         let fault = no(Errno::EFAULT);
         assert_eq!(
             answers[..5],
@@ -186,7 +183,7 @@ fn a_hole_sets_the_position_back() {
         host.hold(child.into());
         host.hold(to.into());
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 2, [0; 3], &program(&steps));
+        launch_linux_in(&mut host, image(), 2, [0; 3], &program(&steps));
         slow.serve(&mut host, |_, _| ());
         both_are_at(&host, [child, to]);
         host.let_go(child.into());
@@ -221,8 +218,7 @@ fn a_hole_behind_the_first_stretch() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(1);
         let image = numbers(3 * LEN as usize / 8);
-        let there = host.map_image(image.file());
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program);
+        let (_, answers) = runs_in(&mut host, image, 1, &program);
         let want = [FILE.into(), FITS, FITS, FITS];
         assert_eq!(answers, want, "what fitted into both stretches counts");
         stop(host)
@@ -242,9 +238,8 @@ fn a_long_read_is_killed() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(1);
         let image = numbers(LEN as usize / 8);
-        let there = host.map_image(image.file());
         let soon = to + (2 << 20);
-        let news = killed_at(&mut host, Some(&there), 1, &program, &[to], soon, "reading");
+        let news = killed_at(&mut host, image, 1, &program, &[to], soon, "reading");
         assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
         stop(host)
     })
@@ -275,13 +270,12 @@ fn a_signal_ends_a_long_read() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(2);
         let image = numbers(LEN as usize / 8);
-        let there = host.map_image(image.file());
         let soon = to + (2 << 20);
         for place in [parent, to, soon] {
             host.hold(place.into())
         }
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         both_are_at(&host, [parent, to]);
         host.let_go(parent.into());
@@ -331,13 +325,12 @@ fn a_handler_keeps_a_long_read_whole() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(2);
         let image = numbers(LEN as usize / 8);
-        let there = host.map_image(image.file());
         let soon = to + (2 << 20);
         for place in [parent, to, soon] {
             host.hold(place.into())
         }
         let mut slow = Slow::new(ROOM);
-        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         both_are_at(&host, [parent, to]);
         host.let_go(parent.into());
@@ -406,9 +399,8 @@ fn a_read_never_goes_behind_the_last_place() {
                 both.map(|(first, then)| [&first[..], &then.map(|(_, step, _)| step)].concat());
             let mut host = boot_on(1);
             let image = numbers(64);
-            let there = host.map_image(image.file());
             let program = program(&steps.concat(), &texts.0);
-            let (_, answers) = runs_in(&mut host, Some(&there), 1, &program);
+            let (_, answers) = runs_in(&mut host, image, 1, &program);
             let (of_each, rest) = answers.as_chunks::<{ 1 + SEEKS as usize + 5 }>();
             assert_eq!((of_each.len(), rest.len()), (2, 0));
             for (which, ((_, then), answers)) in both.iter().zip(of_each).enumerate() {
@@ -497,8 +489,7 @@ fn a_seek_says_where_it_goes() {
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);
         let image = numbers(WORDS);
-        let there = host.map_image(image.file());
-        let (out, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (out, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
         for ((what, _, want), answer) in all.iter().zip(&answers) {
             assert_eq!(answer, want, "{what}")
         }

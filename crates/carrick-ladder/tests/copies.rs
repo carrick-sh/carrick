@@ -223,12 +223,10 @@ mod on_carrick {
     use carrick::{Machine, System};
     use carrick_arch::PAGE;
     use carrick_bare::{HangLimit, alone, build_kernel};
-    use carrick_elf::Machine as Cpu;
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
-        run::{launch_file, watched},
+        run::{launch_file, parsed, watched},
     };
-    use carrick_linux_abi::Program;
     use carrick_wire::{Count, How};
     use std::time::Duration;
 
@@ -241,14 +239,9 @@ mod on_carrick {
         alone(LIMIT, || {
             let host = TargetArch::host().expect("one of our two CPUs");
             let file = committed_bytes(&ASKS, host).expect("its file");
-            let (cpu, write) = if cfg!(target_arch = "x86_64") {
-                (Cpu::X86_64, 1)
-            } else {
-                (Cpu::AARCH64, 64)
-            };
-            let program = Program::parse(&file, cpu).expect("a program");
+            let write = if cfg!(target_arch = "x86_64") { 1 } else { 64 };
             // Its own buffer, which ends with the program.
-            let last = program.parts().last().expect("it has a buffer");
+            let last = parsed(&file).parts().last().expect("it has a buffer");
             let from = last.pages.end() - 4 * PAGE as u64;
             let kernel = build_kernel("carrick-ladder", "kernel-test");
             let life = |len: usize| {
