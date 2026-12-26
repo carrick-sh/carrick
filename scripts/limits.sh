@@ -2,11 +2,14 @@
 # Warns of each job that has used more than 70% of its `timeout-minutes`. GitHub stops a job at its limit, and then
 # nobody hears what it would have said. So a job that comes close has to be split before that.
 #
+# And it fails if another job has failed, was cancelled or never began. So whoever lands something has one job to look at.
+# RESULTS says how each of them ended, as `toJSON(needs)` in the workflow. Only a job that is for documents alone may be skipped.
+#
 # In CI it is the job `limits`, the last one of checks.yml. `limits.sh RUN` looks at any run, with the limits that this
 # tree has. `limits.sh - WORKFLOW` takes the times from its input, a line for each job: the seconds, or `-`, and its name.
 #
-# That GitHub doesn't answer is no error. What the workflow file itself lacks is: a limit, or a job that `limits` has to
-# wait for.
+# That GitHub doesn't answer is no error. What the workflow file itself lacks is: a limit, a job that `limits` has to wait for,
+# or the results.
 set -eu
 cd "$(dirname "$0")/.."
 run=${1:-$GITHUB_RUN_ID}
@@ -27,6 +30,7 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
         if (/^jobs:/) in_jobs = 1
         if (in_jobs && /^  [a-z0-9-]+:$/) { job = $1; sub(/:/, "", job); limit[job] = 0 }
         if (/^    timeout-minutes: [0-9]+/) limit[job] = $2
+        if (/^    if: needs.what.outputs.code == .false.$/) for_documents[job] = 1
         if (/^    needs: / && job == "limits") { needs = $0 " "; gsub(/[^a-z0-9-]+/, " ", needs) }
         next
     }
@@ -48,5 +52,18 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
             if ("limits" in limit && job != "limits" && !index(needs, " " job " ")) wrong("limits does not wait for " job)
         }
         if (!looked && !silent) wrong("there is no job to look at")
+        # Each job has a line with its name, and one further in with its result.
+        lines = split(ENVIRON["RESULTS"], line, "\n")
+        for (i = 1; i <= lines; i++) {
+            split(line[i], word, "\"")
+            if (line[i] ~ /^  "[a-z0-9-]+": [{]$/) job = word[2]
+            if (line[i] ~ /^    "result": "/) result[job] = word[4]
+        }
+        for (job in limit) {
+            if (job == "limits" || !(ours || lines)) continue
+            if (!(job in result)) wrong("nobody says how " job " ended")
+            else if (result[job] == "skipped" && job in for_documents) continue
+            else if (result[job] != "success") wrong(job " did not pass: " result[job])
+        }
         exit bad
     }' "$workflow" -
