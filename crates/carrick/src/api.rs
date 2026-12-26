@@ -282,12 +282,15 @@ impl Builder {
     /// The most memory, in bytes, that idle CPUs may keep ready ahead of time so a program's first
     /// touch finds host-backed zero pages. This is an upper bound and no promise: the kernel never
     /// keeps more than a quarter of [`Builder::memory`], and may keep less when memory is short or
-    /// when rounding down to host-backed batches (2 MiB on x86-64, 16 KiB on arm64).
+    /// when rounding down to host-backed batches (2 MiB on x86-64, 16 KiB on arm64; on x86-64
+    /// anything below 2 MiB keeps nothing ready).
     ///
-    /// Zero turns it off: idle CPUs do no background work, nothing is woken to refill it, and no
-    /// memory is brought in ahead of time. On x86-64 with 1 GiB of RAM, an idle machine holds
-    /// around 40 MiB with the default (the kernel's own tables plus up to 32 MiB kept ready) and
-    /// around 10 MiB with zero.
+    /// By default an idle machine keeps up to 192 MiB ready (capped at a quarter of RAM) so first
+    /// use of memory stays under twice Docker's time on a running Mac; see #5138 for the study and
+    /// ideas to cut that idle cost. Zero turns it off: idle CPUs do no background work, nothing is
+    /// woken to refill it, and no memory is brought in ahead of time. On x86-64 with 1 GiB of RAM,
+    /// an idle machine holds around 200 MiB with the default (the kernel's own tables plus up to
+    /// 192 MiB kept ready) and around 10 MiB with zero.
     pub fn ready_memory(mut self, bytes: u64) -> Builder {
         self.ready_memory = Some(bytes);
         self

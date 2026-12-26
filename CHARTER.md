@@ -64,10 +64,11 @@ commit.
     container images are cached.
 12. **At most twice as slow as Docker.** On KVM and on a Mac, a program takes at
     most twice as long as it does on native Linux in Docker, on the same host.
-    Work counts, such as trips to the host for each call, are exact and block
-    every change. The comparison with Docker runs at the end of each slice, and
-    a slice that misses the target can't close. A shared host folder is compared
-    with the same folder shared into Docker.
+    It counts for the first use of memory too, on a machine that is already
+    running (owner, 2026-12-26). Work counts, such as trips to the host for each
+    call, are exact and block every change. The comparison with Docker runs at
+    the end of each slice, and a slice that misses the target can't close. A
+    shared host folder is compared with the same folder shared into Docker.
 13. **Soft CPUs have a time limit instead.** They must finish the first proof,
     the compile included, inside a limit that is set once there are
     measurements.

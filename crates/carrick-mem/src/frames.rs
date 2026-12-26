@@ -164,10 +164,14 @@ impl<S: Sys> Memory<S> {
 /// A run is at most 2 MiB.
 const LARGEST: u8 = 9;
 /// Minimum stock of ready (pre-touched or returned) frames when RAM allows (#4821).
-/// Kept as one named constant so 32, 48 and 64 MiB can be measured directly.
-pub const STOCK_FLOOR: Pages = Pages((32 << 20) / PAGE);
-/// Maximum stock of ready frames (#4821).
-pub const STOCK_CEILING: Pages = Pages((128 << 20) / PAGE);
+/// 192 MiB holds the first use of memory (64 and 512 MiB) under twice Docker's time on an M4,
+/// where each new 16 KiB stage-2 fault costs ~1.1 µs in macOS. It costs up to 192 MiB of host
+/// RAM in each idle machine (capped at a quarter of RAM; embedders can set less or 0 with
+/// `Builder::ready_memory`); see #5138 for the study and eight ideas to cut that idle cost.
+pub const STOCK_FLOOR: Pages = Pages((192 << 20) / PAGE);
+/// Maximum stock of ready frames (#4821); scales with `out / 2` up to this ceiling (still capped
+/// at a quarter of RAM). See #5138.
+pub const STOCK_CEILING: Pages = Pages((256 << 20) / PAGE);
 /// How much memory idle CPUs may keep ready ahead of time (#4821).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StockLimit {

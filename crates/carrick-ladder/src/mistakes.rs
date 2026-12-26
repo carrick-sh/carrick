@@ -390,6 +390,9 @@ carrick_wire::mistakes! {
     /// What the first touch took is still in what is said to be the rounds alone.
     TheFirstTouchStaysIn => ["carrick-ladder times::tests::the_first_touch_is_said_by_itself"
         says "assertion `left == right` failed"];
+    /// Brand-new machine `first-touch` drops its watch, so a regression passes as good.
+    FirstTouchWatchIgnored => ["carrick-ladder times::tests::first_touch_watch_keeps_brand_new_machines_from_getting_worse"
+        says "brand-new first-touch watch must refuse regressions"];
     /// The first touch is timed once in a turn. That is over in a few milliseconds, and Linux counts what others had in tens of them.
     OneStartIsATurn => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
     /// `first-touch-later` runs for every 64 MiB fork variant instead of once per large size (64 and 512 MiB).

@@ -5863,6 +5863,81 @@ fn stock_default_scales_between_floor_and_ceiling() {
     })
 }
 
+/// With `STOCK_FLOOR = 192 MiB`, small machines (16, 32 and 64 MiB) still cap ready memory at a
+/// quarter of their RAM, fill and rest cleanly, and refuse no earlier than without stock (#4821).
+fn check_small_machine_stock_cap(name: &str, mib: u64) {
+    use carrick_mem::{STOCK_CEILING, STOCK_FLOOR};
+
+    alone(name, || {
+        assert_eq!(
+            STOCK_FLOOR,
+            Pages((192 << 20) / PAGE),
+            "owner decided STOCK_FLOOR is 192 MiB"
+        );
+        assert!(
+            STOCK_CEILING >= STOCK_FLOOR,
+            "STOCK_CEILING must not be lower than STOCK_FLOOR"
+        );
+        once(mib << 20, |cx| {
+            let frames = &memory().frames;
+            let step = FakeCpu::STOCK_STEP.0;
+            let all = frames.all().0;
+            let quarter = Pages(all / 4);
+            let initial = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                initial.target, quarter,
+                "{mib} MiB machine must cap stock target at all / 4 (not STOCK_FLOOR)"
+            );
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            let rested = frames.stock_stats(&mut cx.at.lend());
+            assert!(!rested.filling, "{mib} MiB machine did not rest");
+            assert!(
+                rested.stocked.0 > 0 && rested.stocked <= quarter,
+                "{mib} MiB machine stocked out of bounds: {rested:?} (quarter={quarter:?})"
+            );
+            assert!(
+                rested.ready.0 <= quarter.0 && rested.ready.0 + step > quarter.0,
+                "{mib} MiB machine did not fill within one step of quarter RAM: {rested:?}"
+            );
+            // Every frame of the machine is still allocatable (0 frames lost to stock).
+            let mut held = Vec::with_capacity(all);
+            while let Ok(frame) = frames.take(&mut cx.at) {
+                held.push(frame);
+            }
+            assert_eq!(
+                held.len(),
+                all,
+                "{mib} MiB machine lost frames to stock: got {} of {all}",
+                held.len()
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "small machine stock cap")
+        })
+    })
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_16_mib_caps_at_quarter_ram() {
+    check_small_machine_stock_cap("stock_default_16_mib_caps_at_quarter_ram", 16);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_32_mib_caps_at_quarter_ram() {
+    check_small_machine_stock_cap("stock_default_32_mib_caps_at_quarter_ram", 32);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_64_mib_caps_at_quarter_ram() {
+    check_small_machine_stock_cap("stock_default_64_mib_caps_at_quarter_ram", 64);
+}
+
 /// Stocking never touches the last 1/16 free-memory reserve.
 #[test]
 fn stock_keeps_free_reserve() {

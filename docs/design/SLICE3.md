@@ -660,6 +660,8 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 *Tests:* `a_block_goes_in_one` counts the flushes and how often the lock is taken, on real CPUs and on the fake one. `more_than_64_pages_go_in_turns` and `a_kill_ends_a_change_within_a_turn` have both ways, and `what_is_gone_costs_nothing` has blocks that become empty beside something that nobody has touched. On the fake one, `a_touch_waits_for_a_list_that_goes_at_a_copy` has the copy. *Planted:* `AListTellsNobody`, `OnlyASharedBlockGoesWhole`, `EachFrameGoesByItself`, `AllGoInOneHold`, `NeighboursLoseTheirRest`, `WhatOthersHaveGoesToo`, `AListGoesBeforeItsPages`.
 
+**An idle machine keeps 192 MiB ready** (#4821, owner decision 2026-12-26). On an M4, each first touch of host memory costs a ~1.1 µs stage-2 fault in macOS for every 16 KiB, so a program that touches 64 or 512 MiB of never-used memory exceeds twice Docker's time unless idle CPUs have pre-touched a stock of zero frames ahead of time (`STOCK_FLOOR = 192 MiB`, `STOCK_CEILING = 256 MiB`, capped at a quarter of RAM; embedders can set less or 0 with `Builder::ready_memory`). That costs up to 192 MiB of host RAM per idle machine; see #5138 for the study and eight ideas to cut that idle cost.
+
 **Code on arm64.** `publish_code` has to run before a page is first mapped executable (`crates/carrick-arch/src/lib.rs:90`). For an image's page, that is before its first use by any program of the machine. The page never changes afterwards, so once is enough. *The first cut does it each time that an entry with `execute` is made,* like today. Section 4, item 2 decides whether a bit for each page of the image is worth it.
 
 **Linux's `mmap` of a descriptor,** in `memory.rs`. It gets the file with `Files::get`, asks its `Node` for `object`, both before any lock. Then it maps the object inside `Space::change`, as it does for memory without a file. A private mapping has its `Promise` as such memory has: `NotYet`, and what `opens` says once somebody may write there. A shared one is `Waived`. The order of mistakes for anonymous memory is in `SLICE2.md` 2.0. For files *(asked)*:
@@ -1408,7 +1410,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 - **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. 3.4 has it as a test of the memory alone. Here they are Linux programs.
 - **CLEAN** after 2,000 starts from the image.
 - **The exact counts** of `DESIGN.md`, section 7, "Speed", and 3.6: no request to open and read a file; for an `execve`, the budget.
-- **Timed against Docker,** on the same host, taking turns, never at the same moment, with what #4761 built: `starts`, a short pipeline again and again, and Debian's `true` again and again. Each takes at most twice as long.
+- **Timed against Docker,** on the same host, taking turns, never at the same moment, with what #4761 built: `starts`, a short pipeline again and again, and Debian's `true` again and again. Each takes at most twice as long. For the first use of memory, the 2x limit counts on a machine that is already running (`first-touch-later-each`, backed by 192 MiB kept ready; see #5138), while brand-new `first-touch` is watched against getting worse than now (2.8x for 64 MiB from 2.4x, 3.8x for 512 MiB from 3.3x on an M4, 26 December 2026).
 
 **Handlers: the demonstration is the same with them and without.** A thin version of them, a handler in a process with one thread, is built beside this slice as a piece of its own. The demonstration doesn't wait for it, whichever of the two is ready first. So one line in the ladder's `programs.rs` says how it stands, and nothing else in this slice looks at it:
 
@@ -1535,7 +1537,7 @@ It closes when
 
 - the demonstration runs 1,000 times on both hosts, with two CPUs, in both images,
 - every program on the list says what its record says, with an `UnknownCall` count of 0, the three that need handlers too (3.13),
-- the exact counts hold, and each timed program takes at most twice Docker's time,
+- the exact counts hold, and each timed program takes at most twice Docker's time (for first use of memory, on an already-running machine via `first-touch-later-each`, while brand-new `first-touch` stays within its watch; see #5138),
 - `escape` finds no way out, and no changed byte of a packed file stops the kernel,
 - "not yet" and "no memory" have been tried at each place of 3.12,
 - each planted mistake is found by the test that it names,
