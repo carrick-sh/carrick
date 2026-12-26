@@ -203,7 +203,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 
-- **`futex`:** Only `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without. It answers 0, because nobody can wait yet. Any other operation is ENOSYS, and counted as unknown. The C library wakes others in programs with one thread too, and ends the program if it hears ENOSYS.
+- **`futex`:** Sleeps and wakes at a number (`FUTEX_WAIT`, `FUTEX_WAKE` and both with bits), moves sleepers to another one (`FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`), and changes a number on the way (`FUTEX_WAKE_OP`). It works in one process and across shared memory. Locks that know their owner (`FUTEX_LOCK_PI` and its family) are ENOSYS, and counted as unknown.
 
 - **`set_robust_list`:** It remembers the list, and nobody looks at it. That needs threads.
 
@@ -831,9 +831,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **`poll` on an output that nobody reads.**
   If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits.
-
-- **A wake where nobody can write.**
-  `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG` answers 0 in a page of the program's own memory that it can only read. Linux 6.12 says EFAULT. Nobody can have a lock there.
 
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
