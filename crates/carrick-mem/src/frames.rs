@@ -537,7 +537,10 @@ struct FreeFrames<S: Sys> {
     /// Bare: a count of runs.
     runs_out: u64,
     line: Line,
+    /// How often pages have got a note so far that maybe nobody uses them.
     unused: CameAlong,
+    /// A look that began at this count has found that nobody has such a page any more.
+    all_used: CameAlong,
     from: PhantomData<fn() -> S>,
 }
 /// Everybody who has found no frame stands in line, and this is all that decides when there is no memory (#4964):
@@ -660,12 +663,32 @@ enum Answer<S: Sys> {
     LooksAgain,
     Refused,
 }
-/// So many times somebody has got more than the one frame that he needed, since a look at all spaces has found that nobody has such a
-/// page any more. 0 says that there is none. The number itself says nothing: only whether something has happened since.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CameAlong(u64);
+/// How often pages have come to a place with a note that maybe nobody uses them ([`PageSlot::unused`](crate::list::PageSlot::unused)).
+/// They came along with another one, or have moved there.
+///
+/// It goes up in the hold of the space's list that puts them there. Not before that: a look that comes in between doesn't find them, and
+/// has seen the new count. It never goes down, so whoever sees the same count twice knows that nothing came in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CameAlong {
+    /// With pages that nobody else had, so they could go back.
+    ///
+    /// Bare: a count of times.
+    own: u64,
+    /// With pages that others had too. Those can't go back yet, so nobody looks again for them before it's refused. Otherwise it would
+    /// look for as long as a program moves such pages to and fro.
+    ///
+    /// Bare: a count of times.
+    held: u64,
+}
 impl CameAlong {
-    pub(crate) const NONE: CameAlong = CameAlong(0);
+    const NONE: CameAlong = CameAlong { own: 0, held: 0 };
+}
+/// Whether a page can go back if nobody has used it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unused {
+    Own,
+    /// Another space has it too.
+    Held,
 }
 impl<S: Sys> State for FreeFrames<S> {
     type Want = Wish;
@@ -725,7 +748,7 @@ impl<S: Sys> State for FreeFrames<S> {
         } else {
             Refill::Quiet
         };
-        let has_seen_all = |seen| seen == self.unused || wrong!(OneLookIsEnough);
+        let has_seen_all = |seen: CameAlong| seen.own == self.unused.own || wrong!(OneLookIsEnough);
         match found {
             Some(found) => Answer::Has(found, refill),
             None if wish.has_looked.is_none_or(has_seen_all) => {
@@ -764,8 +787,8 @@ impl<S: Sys> FreeFrames<S> {
         if matches!(owners, Owners::Each) {
             let others = run.first.0 + 1..run.first.0 + (1 << run.n);
             others.for_each(|frame| frames.set(Frame(frame), Now::Out));
-            if run.n > 0 {
-                self.unused.0 += 1
+            if run.n > 0 && wrong!(PagesCountBeforeTheyAreThere) {
+                self.unused.own += 1
             }
         }
         Some((run, used))
@@ -919,6 +942,7 @@ impl<S: Sys> Frames<S> {
                     ends: 0,
                 },
                 unused: CameAlong::NONE,
+                all_used: CameAlong::NONE,
                 from: PhantomData,
             }),
             gives: S::U64::new(0),
@@ -1035,16 +1059,29 @@ impl<S: Sys> Frames<S> {
             )
         }
     }
-    /// None if nobody has a page that came along with another one, and that nobody has looked at since.
-    pub(crate) fn may_have_unused<H: MaySleep>(&self, at: &mut At<'_, H>) -> CameAlong {
-        self.free.with(at, |free, _| free.unused)
+    /// What there has been of such pages so far, and whether somebody may still have one.
+    pub(crate) fn may_have_unused<H: MaySleep>(&self, at: &mut At<'_, H>) -> (CameAlong, bool) {
+        self.free
+            .with(at, |free, _| (free.unused, free.unused != free.all_used))
     }
     /// Somebody has looked at all of them that there were when the count was this.
     pub(crate) fn has_no_unused<H: MaySleep>(&self, at: &mut At<'_, H>, seen: CameAlong) {
         self.free.with(at, |free, _| {
-            if free.unused == seen {
-                free.unused = CameAlong::NONE
+            if wrong!(TheCountBeginsAnew) {
+                if free.unused == seen {
+                    (free.unused, free.all_used) = (CameAlong::NONE, CameAlong::NONE)
+                }
+                return;
             }
+            // Another look that began later may be done already.
+            free.all_used = free.all_used.max(seen)
+        })
+    }
+    /// Pages come to a place where a look for them may have been already. Its caller has the space's list all the while.
+    pub(crate) fn more_unused<H: MaySleep>(&self, at: &mut At<'_, H>, which: Unused) {
+        self.free.with(at, |free, _| match which {
+            Unused::Held if !wrong!(HeldPagesCountAsOwn) => free.unused.held += 1,
+            Unused::Own | Unused::Held => free.unused.own += 1,
         })
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.

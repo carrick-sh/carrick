@@ -2,6 +2,7 @@
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     Vacant,
+    frames::Unused,
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
@@ -1930,6 +1931,12 @@ impl<S: Sys> Space<S> {
         while let Some(turn) = turns.next(&layout.front) {
             self.change_turn(at, &mut layout.front, turn, To::Gone, old)
         }
+        if let Some(which) = layout.front.which_unused(step.from)
+            && !wrong!(NobodyHearsOfAMove)
+            && !(which == Unused::Held && wrong!(NobodyHearsOfAHeldPage))
+        {
+            S::memory().frames.more_unused(at, which)
+        }
         let nr = BlockNr::of(step.from.start);
         if layout.front.moves(&step, |nr| moves.comes_to(nr)) {
             let tables = layout.front.tables_without(nr);
@@ -2659,6 +2666,9 @@ impl<S: Sys> Space<S> {
             came.0 += 1
         }
         if came.0 > 0 {
+            if !wrong!(PagesCountBeforeTheyAreThere) {
+                S::memory().frames.more_unused(at, Unused::Own)
+            }
             self.enter(
                 at,
                 me,
