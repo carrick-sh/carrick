@@ -171,15 +171,22 @@ fn both_at_once(_: &CStr) {
 }
 /// The page says that this counts as one second. On Linux 6.12 and 7.0 it doesn't.
 fn no_second_at_all(_: &CStr) {
-    let word = Pipe::new();
+    let (ready, word) = (Pipe::new(), Pipe::new());
     let child = Child::new(|| {
-        let word = word.reader();
+        let (ready, word) = (ready.writer(), word.reader());
         hears_it();
+        ready.give(0);
         // It computes only once it has the limit. If its parent can't set that, nobody gives it the word, and it stops.
-        word.take();
+        // The limit is 0 seconds, so SIGXCPU may interrupt `read` before the parent gives the word.
+        let mut got = 0;
+        let answer = retried(|| word.read_to(&mut got));
+        if answer != 8 {
+            stop(b"  nobody gives it a number. `read` said ", answer)
+        }
         computes()
     });
-    let word = word.writer();
+    let (ready, word) = (ready.reader(), word.writer());
+    ready.take();
     may_compute(child.0, 0, 1);
     word.give(0);
     child.say_end()
