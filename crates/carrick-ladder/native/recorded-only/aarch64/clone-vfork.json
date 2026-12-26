@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "aarch64",
-  "program_sha256": "08b6b0aee54a93ba3c35e664c1a93e36152ce3ea0310fc12d835f82094e70644",
+  "program_sha256": "2abdae96bf8aec34134023b9187937f627c6d3ed3094350bc86398bc47639b09",
   "args": [
     "vfork"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 284,
-  "stdout_sha256": "21a3d17afe51fd6a474edb12352b6930f94f00f738b5de1bb2d20ae3f3b78bd2",
-  "stdout": "CLONE_VFORK. Its child takes a while\n  its child is through with it 1\n  the same with CLONE_VM 1\n  its child runs another program after a while\n    it's through with this one 1\n    it hasn't ended 0\n  another thread goes on meanwhile. The child waits for it\n    the thread has said 3\n",
+  "stdout_bytes": 652,
+  "stdout_sha256": "186fab7fd67ff6b42b375478ac7ca7474ff1ae046be3a9a4c9b63b6da4fad9b6",
+  "stdout": "CLONE_VFORK. Its child takes a while\n  its child is through with it 1\n  the same with CLONE_VM 1\n  its child runs another program after a while\n    it's through with this one 1\n    it hasn't ended 0\n  another thread goes on meanwhile. The child waits for it\n    the thread has said 3\n  its child has a thread, and leaves alone\n    its thread is through before this one goes on 0\n    the child has ended 0\n  its child has a thread, and that leaves alone\n    the child is through before this one goes on 1\n  a process waits for its child, and another thread of it says 7 with `exit_group`\n    its end 1792\n    its child goes on, and has another parent 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8d2d968f73731616952ebb3079e0c83c5e87d3238e008128f19d1534e166eb98",
+    "by_sha256": "2c2f3717f0a3d552b9a496ff90edda34393b718909cc08ff6042f804813c7cf7",
     "noticed": [
       24,
       57,
@@ -30,6 +30,7 @@
       64,
       98,
       101,
+      173,
       220,
       221,
       222,
