@@ -1836,6 +1836,7 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
             // It keeps the block there. Else that would go back as well, and nobody has to flush for a block.
             let beside = va(here.start.get() + (PAGES * PAGE) as u64);
             map(cx, &space, Some(beside), 1, READ).expect("room");
+            get(cx, &space, beside.get(), &mut [0]).expect("it may be read");
             let mut gone = UNMAPPED.stays(cx.rounds());
             for round in 1..=cx.rounds() {
                 map(cx, &space, Some(here.start), PAGES, WRITE).expect("room");

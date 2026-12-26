@@ -3,7 +3,7 @@
   "arch": "aarch64",
   "args": [
     "-c",
-    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\ntrap 'echo the end' EXIT\n(exit 3)"
+    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\nseq 1000 | sort -n | cksum\nls /none; echo $?\ntrap 'echo the end' EXIT\n(exit 3)"
   ],
   "env": [
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -19,14 +19,14 @@
     "kind": "exited",
     "code": 3
   },
-  "stdout_bytes": 102,
-  "stdout_sha256": "6835b8b303441e580a732da1650057210121f71b08adde25f835d3b118de99f2",
-  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/bash\nroot:x:0:0:root:/root:/bin/bash\nthe end\n",
-  "stderr_bytes": 0,
-  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": "",
+  "stdout_bytes": 120,
+  "stdout_sha256": "911cce3f43c8eacef1b9f99514c93318c762664f4748151ebb8614b33cefa19f",
+  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/bash\nroot:x:0:0:root:/root:/bin/bash\n1830648734 3893\n2\nthe end\n",
+  "stderr_bytes": 53,
+  "stderr_sha256": "9f269fb0f28d8c295c9387321309622c5d3ee1a0c350b2af4864d2c125d9ae01",
+  "stderr": "ls: cannot access '/none': No such file or directory\n",
   "refused": {
-    "by_sha256": "6202f84ddd03f1c52154f2655b779c97f80038130a55d60fcf0277e6b6a3579d",
+    "by_sha256": "705106707fe78365eaeb1037c843fba66d22b3063cfd4b959d703c04ac4a8233",
     "noticed": [
       17,
       24,
@@ -40,6 +40,7 @@
       64,
       79,
       80,
+      179,
       220,
       221,
       222,
@@ -47,12 +48,16 @@
       260
     ],
     "unnoticed": [
+      29,
+      43,
       48,
       96,
       99,
+      123,
       134,
       135,
       160,
+      167,
       172,
       173,
       174,
@@ -61,8 +66,10 @@
       177,
       214,
       215,
+      223,
       261,
       278,
+      291,
       293
     ]
   }

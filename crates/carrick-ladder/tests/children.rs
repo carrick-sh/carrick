@@ -7,9 +7,14 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
+    early::SLICES,
     meetings::{Meetings, Met, Place},
     named,
-    native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
+    native::{
+        Conversation, Linux, NativeRecord, RecordStatus, RunDigest, compare_run, early_record_of,
+        record_of,
+    },
+    packed::ForCarrick,
     programs::{self, Case, TargetArch},
     run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
@@ -351,11 +356,11 @@ fn a_signal_at_any_moment() {
     })
 }
 /// `kill` reaches a group whether or not its leader is there, and everybody in every session. Whoever forks as it comes takes all its
-/// children along: the program says so itself, and that some were in the middle of it. With one CPU nobody would be.
+/// children along: the program says so itself, and that some were in the middle of it.
 #[test]
 fn a_signal_reaches_a_whole_group() {
     alone(|| {
-        for cpus in [2, 4] {
+        for cpus in [1, 2, 4] {
             as_on_linux(cpus, case("packs"));
         }
     })
@@ -766,6 +771,268 @@ fn is_our_input(file: &impl AsRawFd) {
 fn an_input_comes_through_a_pipe() {
     comes_through_a_pipe("reads_input")
 }
+/// A program reading a named pipe (FIFO) as its standard input hears its end whether that came before the read, came
+/// while the program waited, or followed a full stream of bytes.
+#[test]
+fn an_input_comes_through_a_named_pipe() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    struct TempFifo(PathBuf);
+    impl TempFifo {
+        fn new(tag: &str) -> TempFifo {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("carrick-children-{tag}-{}-{n}", std::process::id()));
+            drop(std::fs::remove_file(&path));
+            let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path");
+            // SAFETY: `c_path` is NUL-terminated and creates a temporary FIFO for this test.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) };
+            assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+            TempFifo(path)
+        }
+    }
+    impl Drop for TempFifo {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+    fn clear_nonblock(file: &File) {
+        let fd = file.as_raw_fd();
+        // SAFETY: `F_GETFL` and `F_SETFL` operate on an open descriptor owned by this test.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0, "F_GETFL: {}", io::Error::last_os_error());
+            assert_eq!(
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK),
+                0,
+                "F_SETFL: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+    fn open_fifo_pair(fifo: &TempFifo, reader_nonblock: bool) -> (File, File) {
+        let reader = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo.0)
+            .expect("open fifo reader");
+        let writer = File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo.0)
+            .expect("open fifo writer");
+        if !reader_nonblock {
+            clear_nonblock(&reader);
+        }
+        clear_nonblock(&writer);
+        (reader, writer)
+    }
+    fn wait_output_within(
+        machine: &Machine,
+        running: Running,
+        limit: Duration,
+        why: &str,
+    ) -> carrick::Output {
+        let (tell, ended) = channel();
+        let waits = thread::spawn(move || {
+            let _ = tell.send(running.wait_with_output());
+        });
+        match ended.recv_timeout(limit) {
+            Ok(output) => {
+                waits.join().expect("wait thread");
+                output.expect("it runs")
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let cpus = machine.give_up();
+                let _ = waits.join();
+                panic!("{why} after {limit:?}\n{cpus}")
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("wait thread panicked"),
+        }
+    }
+
+    alone(|| {
+        const WAIT: Duration = Duration::from_secs(15);
+
+        // 1. The end came before the program started reading (blocking and non-blocking reader).
+        for nonblock in [false, true] {
+            let fifo = TempFifo::new("before");
+            let (reader, writer) = open_fifo_pair(&fifo, nonblock);
+            drop(writer);
+            let machine = machine(1, 64 << 20);
+            is_our_input(&reader);
+            drop(reader);
+            let running = machine.run(reads(Stdin::Inherit)).expect("a launch");
+            let output = wait_output_within(
+                &machine,
+                running,
+                WAIT,
+                "a program didn't hear a named pipe's end that came before the read",
+            );
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert!(
+                said.contains("ten 0\n"),
+                "expected EOF on first read (nonblock={nonblock}), got:\n{said}"
+            );
+            stop(machine);
+        }
+
+        // 2. The end comes while the program waits for more bytes.
+        {
+            let fifo = TempFifo::new("during");
+            let (reader, mut writer) = open_fifo_pair(&fifo, false);
+            let machine = machine(1, 64 << 20);
+            is_our_input(&reader);
+            drop(reader);
+            let mut running = machine
+                .run(LaunchSpec {
+                    stdout: Stdio::Piped,
+                    ..reads(Stdin::Inherit)
+                })
+                .expect("a launch");
+            let out = BufReader::new(running.take_stdout().expect("a pipe"));
+            let (tell_line, lines) = channel();
+            let reader_thread = thread::spawn(move || {
+                for line in out.lines() {
+                    let line = line.expect("text");
+                    if tell_line.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // `reads_input` reads 10 bytes, prints `none 0`, and then blocks in `readv(0, ..., 8)`.
+            writer
+                .write_all(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+                .expect("write first 10");
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match lines.recv_timeout(left) {
+                    Ok(line) if line == "none 0" => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        let cpus = machine.give_up();
+                        panic!(
+                            "reads_input didn't reach `none 0` before closing the named pipe\n{cpus}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                matches!(
+                    lines.recv_timeout(Duration::from_millis(50)),
+                    Err(RecvTimeoutError::Timeout)
+                ),
+                "reads_input proceeded before the named pipe's writer closed"
+            );
+            drop(writer);
+            let deadline = Instant::now() + WAIT;
+            let mut saw_eof = false;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match lines.recv_timeout(left) {
+                    Ok(line) => {
+                        if line == "into two 0" {
+                            saw_eof = true;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let cpus = machine.give_up();
+                        panic!(
+                            "a program waiting on a named pipe didn't hear the named pipe's end after {WAIT:?}\n{cpus}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_eof, "reads_input didn't see `into two 0` on EOF");
+            reader_thread.join().expect("stdout reader");
+            let _end = running.wait().expect("it runs");
+            stop(machine);
+        }
+
+        // 3. Full 200,000-byte run through a named pipe matches real Linux.
+        let case = case("reads_input");
+        let all = case.input.bytes().expect("it has some");
+        let linux = record_of(case, host()).expect("its record");
+        for (cpus, piece) in [(1, all.len()), (2, 100)] {
+            let fifo = TempFifo::new("stream");
+            let (reader, mut writes) = open_fifo_pair(&fifo, false);
+            let machine = machine(cpus, 64 << 20);
+            is_our_input(&reader);
+            drop(reader);
+            let running = machine.run(gets(case, Stdin::Inherit)).expect("a launch");
+            let all = all.clone();
+            let writer = thread::spawn(move || {
+                all.chunks(piece)
+                    .try_for_each(|some| writes.write_all(some))
+            });
+            let output = wait_output_within(
+                &machine,
+                running,
+                Duration::from_secs(20),
+                "a program reading a named pipe didn't hear the named pipe's end",
+            );
+            writer.join().unwrap().expect("it reads all of it");
+            let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+            let here = RunDigest::of(status(output.end), out, err);
+            compare_run(&linux, &linux.kernel, &here).expect("as on Linux");
+            stop(machine);
+        }
+
+        // 4. `hears_letters` over a named pipe: guest `O_NONBLOCK` (`EAGAIN`), `FIONREAD`, children sharing the same
+        //    input, killed waiters, 200,000 bytes, and EOF match real Linux.
+        {
+            let arch = host();
+            let (early, case) = SLICES
+                .iter()
+                .find_map(|early| {
+                    early
+                        .run(arch)
+                        .find(|case| case.name == "hears_letters")
+                        .map(|case| (early, case))
+                })
+                .expect("hears_letters case");
+            let image = ForCarrick::new(early, arch).expect("its image");
+            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+            let linux = early_record_of(case, arch, &now).expect("its record");
+            for cpus in [1, 2] {
+                let fifo = TempFifo::new("hears-letters");
+                let (reader, writer) = open_fifo_pair(&fifo, false);
+                let machine = machine(cpus, 256 << 20);
+                is_our_input(&reader);
+                drop(reader);
+                let mut launch = image.launch(case);
+                launch.stdin = Stdin::Inherit;
+                launch.stdout = Stdio::Piped;
+                let mut running = machine.run(launch).expect("a launch");
+                let says = running.take_stdout().expect("a pipe");
+                let talk = thread::spawn(move || {
+                    let mut talk = Conversation::new(says, writer);
+                    let mut said = Vec::new();
+                    talk.read_to_end(&mut said).map(|_| said)
+                });
+                let mut output = wait_output_within(
+                    &machine,
+                    running,
+                    Duration::from_secs(30),
+                    "hears_letters over a named pipe didn't finish",
+                );
+                output.stdout.bytes = talk.join().expect("conversation thread").expect("a pipe");
+                let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+                let here = RunDigest::of(status(output.end), out, err);
+                compare_run(&linux, &linux.kernel, &here).expect("as on Linux");
+                stop(machine);
+            }
+        }
+    })
+}
 /// One that only counts them for a while gets all pieces too, up to nearly 64 KiB.
 #[test]
 fn an_input_that_nobody_reads_goes_on() {
@@ -1051,8 +1318,10 @@ fn kernel_memory_comes_back() {
 }
 /// So many rounds of `costs`.
 const ROUNDS: u64 = 100;
-/// What [`ROUNDS`] rounds cost.
+/// What some rounds cost.
 struct Rounds {
+    /// So many.
+    rounds: i64,
     /// What a machine has done for twice as many, less what one has done for so many. So what it does once isn't in here.
     more: [i64; Count::ALL],
     /// All that the one with twice as many has done, from its boot to its end.
@@ -1068,7 +1337,17 @@ impl Rounds {
     /// code. So the list with the code gets one page more while both processes have it, and whoever sends that byte needs a list of
     /// its own. That happens once, however many rounds there are.
     fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> ([u64; 2], u64)) -> Rounds {
-        let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
+        Self::so_many(ROUNDS, cpus, what, pages, copied)
+    }
+    /// The same, for what takes long.
+    fn so_many(
+        rounds: u64,
+        cpus: u32,
+        what: &str,
+        pages: &[u64],
+        copied: impl Fn(u64) -> ([u64; 2], u64),
+    ) -> Rounds {
+        let [some, twice] = [rounds, 2 * rounds].map(|rounds| {
             let machine = machine(cpus, 64 << 20);
             let numbers: Vec<_> = iter::once(&rounds)
                 .chain(pages)
@@ -1085,6 +1364,7 @@ impl Rounds {
             without_who_was_first(&stop(machine), cpus, copied, both_write)
         });
         Rounds {
+            rounds: rounds as i64,
             more: array::from_fn(|n| twice.kernel[n] as i64 - some.kernel[n] as i64),
             whole: twice,
         }
@@ -1094,11 +1374,14 @@ impl Rounds {
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
         let wrong = want.iter().filter_map(|&(what, want)| {
             let did = self.more[what as usize];
-            let each = did as f64 / ROUNDS as f64;
-            (did != want * ROUNDS as i64)
+            let each = did as f64 / self.rounds as f64;
+            (did != want * self.rounds)
                 .then(|| format!("\n{what:?}: {each} in each round, and not {want}"))
         });
-        Self::nothing_is(wrong.collect(), &format!("{ROUNDS} rounds of {name}"))
+        Self::nothing_is(
+            wrong.collect(),
+            &format!("{} rounds of {name}", self.rounds),
+        )
     }
     /// So many turns are enough for each round, and so many more for all that `costs` does only once. It's for more than one CPU,
     /// where the number depends on who is faster.
@@ -1113,7 +1396,7 @@ impl Rounds {
     /// many shows, for both.
     #[track_caller]
     fn cost_at_most(&self, name: &str, once: i64, most: i64) {
-        let rounds = 2 * ROUNDS as i64;
+        let rounds = 2 * self.rounds;
         let most_of_all = rounds * most + TURNS_OF_A_LAUNCH + once;
         let wrong = [Count::Switch, Count::Wake].into_iter().filter_map(|what| {
             let did = self.whole.kernel[what as usize] as i64;
@@ -1255,6 +1538,61 @@ fn a_fork_costs_exactly_this() {
                 rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
                 rounds.on(cpus, &name, TURNS)
             }
+        }
+    })
+}
+/// What a shell pays for `$(program)`: a pipe, a fork, an `execve`, a byte through the pipe, and the end of both. As above, no number comes
+/// from a run. `tests/images/closing.rs` has the same for programs of Debian, and those need an image from a registry.
+///
+/// The program is `costs` itself. Its code is one page, its words are another one, and both are pages of the image. So are the 2 MiB in which
+/// they are, and its stack is elsewhere.
+#[test]
+fn a_start_costs_exactly_this() {
+    // The child reads one page before its `execve` that its parent never does: the word that the new program gets. So it needs a list of
+    // its own for the pages near the code, and another one for its stack, as after any fork.
+    let copies = 1;
+    let lists = 2;
+    let tables = 2 * TABLES;
+    let byte = 1;
+    let a_fork = 1 + lists + tables + byte + copies;
+    // The new program's space, its lists and its tables. The one page that it writes to is its stack, and its strings are in there too.
+    let a_program = 1 + lists + tables + 1;
+    let frames = a_fork + a_program;
+    let cost = [
+        // The parent's `pipe2`, `clone`, two of `close`, two of `read`, and `wait4`. The child's `dup3`, `execve`, `write` and `exit_group`.
+        (Count::Call, 7 + 4),
+        // The parent's stack. The child's code and its stack, and then the new program's code. Its stack is there: the kernel has written
+        // the strings to it. And whatever only the kernel reads for a program is no fault of the CPU's.
+        (Count::Fault, 1 + 2 + 1),
+        // As after any fork: all the parent's entries at once, and then the one for its stack. The new program is in a space that no CPU
+        // has ever run in. So an `execve` has nothing to flush, however large the program is.
+        (Count::Flush, 1 + 1),
+        (Count::PageCopied, copies),
+        (Count::ListCopied, lists),
+        (Count::FrameOut, frames),
+        (Count::FrameBack, frames),
+        // An `execve` goes on with the stack that the kernel has for this thread.
+        (Count::StackOut, 1),
+        (Count::StackBack, 1),
+    ];
+    // On one CPU the parent sleeps for the byte, and by the time it goes on the child has ended.
+    const TURNS: Turns = Turns {
+        alone: 2,
+        // As for a fork, and the parent also waits once for the end of the pipe. The child doesn't: whoever closes a pipe only says so,
+        // and never waits until somebody has looked.
+        most: 2 + SLEEPS_FOR_A_BYTE + 1,
+        once: 0,
+    };
+    // Our own arm64 CPU takes 0.15 s for each.
+    const STARTS: u64 = 25;
+    alone(move || {
+        for cpus in [1, 2] {
+            let rounds = Rounds::so_many(STARTS, cpus, "exec", &[], |rounds| {
+                ([rounds * copies as u64, rounds * lists as u64], rounds)
+            });
+            let name = format!("exec on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.on(cpus, &name, TURNS)
         }
     })
 }

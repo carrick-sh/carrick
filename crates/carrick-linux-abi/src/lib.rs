@@ -95,7 +95,7 @@ pub use program::{
 pub use records::*;
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
-pub use socket::{NoFamily, SocketKind};
+pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
