@@ -13,8 +13,11 @@ use core::{
 };
 
 mod shared;
+mod shared_in_call;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_in_call::*;
 use shared_signals::*;
 
 const EVENTFD2: u64 = number(290, 19);

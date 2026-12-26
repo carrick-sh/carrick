@@ -11,8 +11,11 @@
 use core::ptr::addr_of_mut;
 
 mod shared;
+mod shared_in_call;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_in_call::*;
 use shared_signals::*;
 
 const DUP3: u64 = number(292, 24);
