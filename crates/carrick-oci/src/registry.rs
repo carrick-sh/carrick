@@ -13,9 +13,10 @@ use serde::Deserialize;
 use std::{
     io::{self, Read},
     sync::Arc,
+    time::Duration,
 };
 use ureq::{
-    Agent, Body,
+    Agent, Body, Timeout,
     http::{
         HeaderMap, HeaderValue, Response, StatusCode, Uri,
         header::{ACCEPT, AUTHORIZATION, LOCATION, WWW_AUTHENTICATE},
@@ -66,7 +67,7 @@ impl Registry {
             host,
             repository: name.repository().to_owned(),
             limits,
-            patience: Patience::new(limits.silence),
+            patience: Patience::new(limits),
             plain: None,
             secure: None,
             token: None,
@@ -76,25 +77,30 @@ impl Registry {
     /// The manifest, or the list of manifests, that has this tag or digest. Nobody has checked it yet.
     pub(crate) fn manifest(&mut self, which: &str) -> Result<Vec<u8>, Error> {
         let path = format!("/v2/{}/manifests/{which}", self.repository);
-        let answer = self.get(&path, &manifest::kinds())?;
-        self.short(answer, "a manifest", Limits::DOCUMENT)
+        let (answer, server) = self.get(&path, &manifest::kinds())?;
+        self.short(answer, &server, "a manifest", Limits::DOCUMENT)
     }
 
     /// A blob's bytes, as they come. Nobody has checked them yet.
     pub(crate) fn blob(&mut self, digest: &Digest) -> Result<impl Read + use<>, Error> {
         let path = format!("/v2/{}/blobs/{digest}", self.repository);
-        let answer = self.get(&path, "application/octet-stream")?;
+        let (answer, _) = self.get(&path, "application/octet-stream")?;
         let body = answer.into_body().into_reader();
         Ok(Pieces::new(body, self.patience.clone()))
     }
 
+    /// Whether the whole pull still has time left.
+    pub(crate) fn check_time(&self) -> Result<(), Error> {
+        self.pull_left(&self.host).map(|_| ())
+    }
+
     /// What became of a pull whose bytes stopped coming.
     pub(crate) fn failed(&self, why: io::Error) -> Error {
-        unreachable(&self.host, ureq::Error::from(why))
+        self.error(&self.host, ureq::Error::from(why))
     }
 
     /// Asks, goes where the registry sends us, and gets a token when it wants one.
-    fn get(&mut self, path: &str, accept: &str) -> Result<Response<Body>, Error> {
+    fn get(&mut self, path: &str, accept: &str) -> Result<(Response<Body>, String), Error> {
         let mut at = self.beside(&self.home, path)?;
         let mut redirects = 0..REDIRECTS;
         // A token may run out between two layers. So whoever is refused gets a new one, once for each question.
@@ -109,7 +115,7 @@ impl Registry {
             let token = token.map(|token| token.0.clone());
             let answer = self.ask(&at, accept, token)?;
             match answer.status() {
-                StatusCode::OK => return Ok(answer),
+                StatusCode::OK => return Ok((answer, host(&at))),
                 StatusCode::MOVED_PERMANENTLY
                 | StatusCode::FOUND
                 | StatusCode::SEE_OTHER
@@ -148,12 +154,19 @@ impl Registry {
         accept: &str,
         token: Option<HeaderValue>,
     ) -> Result<Response<Body>, Error> {
+        let server = host(at);
         self.patience.begins();
+        let pull = self.pull_left(&server)?;
         let mut question = self.agent(at)?.get(at).header(ACCEPT, accept);
         if let Some(token) = token {
             question = question.header(AUTHORIZATION, token);
         }
-        question.call().map_err(|why| unreachable(&host(at), why))
+        question
+            .config()
+            .timeout_global(pull)
+            .build()
+            .call()
+            .map_err(|why| self.error(&server, why))
     }
 
     /// Gets a token from the server that the registry names. We have no login, so it learns nothing about us.
@@ -172,17 +185,23 @@ impl Registry {
         let realm = self.beside(&self.home, &bearer.realm)?;
         let server = host(&realm);
         self.patience.begins();
+        let pull = self.pull_left(&server)?;
         let mut question = self.agent(&realm)?.get(&realm);
         for (key, value) in [("service", bearer.service), ("scope", bearer.scope)] {
             if let Some(value) = value {
                 question = question.query(key, value);
             }
         }
-        let answer = question.call().map_err(|why| unreachable(&server, why))?;
+        let answer = question
+            .config()
+            .timeout_global(pull)
+            .build()
+            .call()
+            .map_err(|why| self.error(&server, why))?;
         if answer.status() != StatusCode::OK {
             return Err(no(&server, &format!("it answered {}", answer.status())));
         }
-        let answer = self.short(answer, "a token", TOKEN)?;
+        let answer = self.short(answer, &server, "a token", TOKEN)?;
         // What serde says about bad JSON may have a part of the token in it.
         let answer: Answer = serde_json::from_slice(&answer).map_err(|why| {
             if wrong!(SaysWhatTheTokenIs) {
@@ -208,11 +227,33 @@ impl Registry {
             why,
         }
     }
+    fn pull_left(&self, server: &str) -> Result<Option<Duration>, Error> {
+        self.patience
+            .pull_left()
+            .map_err(|why| self.error(server, why))
+    }
+    fn error(&self, server: &str, why: ureq::Error) -> Error {
+        if let ureq::Error::Timeout(kind) = why {
+            if kind == Timeout::Global || self.patience.is_pull_over() {
+                return Error::TookTooLong {
+                    most: self.limits.pull,
+                };
+            }
+            return Error::Silent {
+                host: server.to_owned(),
+            };
+        }
+        Error::Unreachable {
+            host: server.to_owned(),
+            why: excerpt(&why.to_string()),
+        }
+    }
 
     /// All of an answer that should be short.
     fn short(
         &self,
         answer: Response<Body>,
+        server: &str,
         what: &'static str,
         most: u64,
     ) -> Result<Vec<u8>, Error> {
@@ -228,7 +269,7 @@ impl Registry {
             .into_reader()
             .take(most.saturating_add(1));
         some.read_to_end(&mut bytes)
-            .map_err(|why| self.failed(why))?;
+            .map_err(|why| self.error(server, ureq::Error::from(why)))?;
         if some.limit() == 0 {
             return Err(Error::TooBig { what, most });
         }
@@ -299,17 +340,6 @@ fn beside(here: &Uri, to: &str) -> Result<Uri, &'static str> {
 
 fn host(at: &Uri) -> String {
     at.authority().map(ToString::to_string).unwrap_or_default()
-}
-
-fn unreachable(host: &str, why: ureq::Error) -> Error {
-    let host = host.to_owned();
-    if let ureq::Error::Timeout(_) = why {
-        return Error::Silent { host };
-    }
-    Error::Unreachable {
-        host,
-        why: excerpt(&why.to_string()),
-    }
 }
 
 fn tls() -> Result<TlsConfig, Error> {

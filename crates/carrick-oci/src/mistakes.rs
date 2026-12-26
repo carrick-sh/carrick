@@ -82,6 +82,12 @@ carrick_wire::mistakes! {
     ABodyHasNoDeadline => ["carrick-oci hostile::a_registry_that_drips_is_given_up" says "we waited for these to the end"];
     /// Whoever watches hears of nothing before the next piece of a layer is whole.
     NobodyLooksUp => ["carrick-oci hostile::a_slow_layer_can_be_stopped" says "nobody could stop it"];
+    /// A watcher's own pause in the middle of a piece counts against the registry's silence limit.
+    WatcherCountsAsSilence => ["carrick-oci hostile::a_watchers_pause_is_not_the_servers_silence"
+        says "the watcher's pause counted against the registry"];
+    /// A pull has no deadline of its own, so steady pieces, redirects or layers can keep it going for ever.
+    APullHasNoDeadline => ["carrick-oci hostile::a_pull_has_a_time_limit"
+        says "the pull went on past its limit"];
     /// Nobody looks at the certificate of a server. Then anybody on the way can be the registry.
     AnyCertificateWillDo => ["carrick-oci secure::only_the_right_certificate_will_do" says "wrong with these certificates"];
     /// A manifest is checked less strictly.

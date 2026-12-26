@@ -1,5 +1,6 @@
 //! How long we wait for a registry: one clock, right above the socket. TLS and HTTP come on top of it, so whatever they
-//! read has the same deadline.
+//! read has the same deadlines: one for silence (paused while the watcher runs) and one for the whole pull.
+use crate::Limits;
 use carrick_wire::wrong;
 use std::{
     io::{self, ErrorKind, Read},
@@ -17,9 +18,13 @@ pub(crate) struct Patience(Arc<Mutex<Clock>>);
 
 #[derive(Debug)]
 struct Clock {
-    limit: Duration,
-    /// `None` is a time that no clock reaches.
-    until: Option<Instant>,
+    silence: Duration,
+    /// Active deadline for the current silence window. `None` is a time that no clock reaches.
+    silence_until: Option<Instant>,
+    /// Remaining `silence` time saved while the watcher runs between `WouldBlock` and the next read.
+    paused: Option<Duration>,
+    /// Deadline for the whole pull, fixed when the pull starts. `None` is a time that no clock reaches.
+    pull_until: Option<Instant>,
     heard: Heard,
 }
 
@@ -34,10 +39,13 @@ enum Heard {
 }
 
 impl Patience {
-    pub(crate) fn new(limit: Duration) -> Patience {
+    pub(crate) fn new(limits: Limits) -> Patience {
+        let now = Instant::now();
         let clock = Clock {
-            limit,
-            until: Instant::now().checked_add(limit),
+            silence: limits.silence,
+            silence_until: now.checked_add(limits.silence),
+            paused: None,
+            pull_until: now.checked_add(limits.pull),
             heard: Heard::Unasked,
         };
         Patience(Arc::new(Mutex::new(clock)))
@@ -45,40 +53,103 @@ impl Patience {
     fn clock(&self) -> MutexGuard<'_, Clock> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// From now on the registry has all of its time again.
+    /// From now on the registry has all of its `silence` time again.
     pub(crate) fn begins(&self) {
         let mut clock = self.clock();
-        clock.until = Instant::now().checked_add(clock.limit);
+        clock.silence_until = Instant::now().checked_add(clock.silence);
+        clock.paused = None;
         clock.heard = Heard::Unasked;
     }
-    /// What is left of it, for somebody who may have a limit of their own.
-    fn left(&self, theirs: NextTimeout) -> Result<NextTimeout, Error> {
-        let Some(until) = self.clock().until else {
-            return Ok(theirs);
+    /// Saves what remains of `silence` while the watcher runs, so the watcher's own time doesn't count against the server.
+    fn pauses(&self) {
+        if wrong!(WatcherCountsAsSilence) {
+            return;
+        }
+        let mut clock = self.clock();
+        let now = Instant::now();
+        clock.paused = clock
+            .silence_until
+            .map(|until| until.saturating_duration_since(now));
+    }
+    /// Restores the `silence` deadline after the watcher returns.
+    fn resumes(&self) {
+        let mut clock = self.clock();
+        if let Some(left) = clock.paused.take() {
+            clock.silence_until = Instant::now().checked_add(left);
+        }
+    }
+    /// What remains of the whole pull's time, or `Err(Timeout::Global)` once it is over.
+    pub(crate) fn pull_left(&self) -> Result<Option<Duration>, Error> {
+        if wrong!(APullHasNoDeadline) {
+            return Ok(None);
+        }
+        let Some(until) = self.clock().pull_until else {
+            return Ok(None);
         };
         let left = until.saturating_duration_since(Instant::now());
-        if wrong!(DripsForEver) {
-            return Ok(theirs);
-        }
         if left.is_zero() {
-            return Err(Error::Timeout(Timeout::PerRead));
+            return Err(Error::Timeout(Timeout::Global));
         }
-        let (after, reason) = (time::Duration::Exact(left), Timeout::PerRead);
-        if after < theirs.after {
-            return Ok(NextTimeout {
-                after,
-                reason,
-                ..theirs
-            });
+        Ok(Some(left))
+    }
+    /// Whether the whole pull's time is already over.
+    pub(crate) fn is_pull_over(&self) -> bool {
+        if wrong!(APullHasNoDeadline) {
+            return false;
+        }
+        let Some(until) = self.clock().pull_until else {
+            return false;
+        };
+        until.saturating_duration_since(Instant::now()).is_zero()
+    }
+    /// What is left of both clocks, for somebody who may have a limit of their own.
+    fn left(&self, mut theirs: NextTimeout) -> Result<NextTimeout, Error> {
+        let now = Instant::now();
+        let (silence_until, pull_until) = {
+            let clock = self.clock();
+            (clock.silence_until, clock.pull_until)
+        };
+        if !wrong!(APullHasNoDeadline)
+            && let Some(until) = pull_until
+        {
+            let left = until.saturating_duration_since(now);
+            if left.is_zero() {
+                return Err(Error::Timeout(Timeout::Global));
+            }
+            let after = time::Duration::Exact(left);
+            if after < theirs.after {
+                theirs = NextTimeout {
+                    after,
+                    reason: Timeout::Global,
+                    ..theirs
+                };
+            }
+        }
+        if !wrong!(DripsForEver)
+            && let Some(until) = silence_until
+        {
+            let left = until.saturating_duration_since(now);
+            if left.is_zero() {
+                return Err(Error::Timeout(Timeout::PerRead));
+            }
+            let after = time::Duration::Exact(left);
+            if after < theirs.after {
+                theirs = NextTimeout {
+                    after,
+                    reason: Timeout::PerRead,
+                    ..theirs
+                };
+            }
         }
         Ok(theirs)
     }
 }
 
-/// A layer, piece by piece. The registry has all of its time for each piece.
+/// A layer, piece by piece. The registry has all of its `silence` time for each piece, while the pull's own deadline
+/// still runs across all of them.
 ///
 /// A read ends with [`ErrorKind::WouldBlock`] if something has come and no piece is whole yet. The next one goes on from
-/// there, and the time does too. So whoever reads can look up in between.
+/// there, with the `silence` clock paused in between so the watcher's own time does not count against the registry.
 pub(crate) struct Pieces<R> {
     from: R,
     patience: Patience,
@@ -98,8 +169,11 @@ impl<R: Read> Pieces<R> {
 
 impl<R: Read> Read for Pieces<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.patience.pull_left().map_err(Error::into_io)?;
         if !self.goes_on || wrong!(ABodyHasNoDeadline) {
             self.patience.begins();
+        } else {
+            self.patience.resumes();
         }
         self.patience.clock().heard = if wrong!(NobodyLooksUp) {
             Heard::Unasked
@@ -108,6 +182,9 @@ impl<R: Read> Read for Pieces<R> {
         };
         let got = self.from.read(buf);
         self.goes_on = matches!(&got, Err(why) if why.kind() == ErrorKind::WouldBlock);
+        if self.goes_on {
+            self.patience.pauses();
+        }
         got
     }
 }
