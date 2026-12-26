@@ -1574,6 +1574,8 @@ Where it can, a test arranges the meeting and counts it (`carrick_bare::Meeting`
 
 ## 7. The end of the slice
 
+**Closed on 2026-12-26,** at `7f096374ac` on `main`. [The comment on #4395](https://github.com/carrick-sh/carrick/issues/4395#issuecomment-8105473274) says where each line was shown, and has the times against Docker.
+
 It closes when
 
 - the demonstration runs 1,000 times on both hosts, with two CPUs, in both images,
