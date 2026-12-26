@@ -165,6 +165,7 @@ fn a_child_has_new_pages_of_its_own() {
 fn whoever_needs_memory_gets_what_came_along() {
     passes("whoever_needs_memory_gets_what_came_along", 1);
 }
+/// No mistake: KVM bare run of `unused::pages_unmapped_without_memory_come_back`, which `LeftBehindPagesStay` names.
 #[test]
 fn pages_unmapped_without_memory_come_back() {
     passes("pages_unmapped_without_memory_come_back", 1);
