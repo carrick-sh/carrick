@@ -47,9 +47,10 @@ pub trait Sys: Platform {
         true
     }
     /// How many pages of an image one fault may bring: the one that somebody reads, and those around it. A power of two, and no
-    /// more than a page table has. 1 brings no other, until programs have been measured with more (SLICE3.md, section 4, item 1).
+    /// more than a page table has. 1 brings no other. With 8, a shell on KVM that starts Debian's `true` again and again takes 0.80 times as
+    /// many cycles as with 1, and with 16 or 32 no fewer than that (SLICE3.md, section 4, item 1).
     fn pages_at_once() -> Pages {
-        Pages(1)
+        Pages(8)
     }
     /// The running thread is in the middle of something long, such as a change of a gigabyte. This CPU does what others want of
     /// it, and then it's their turn. It may be another CPU on which this one goes on.
