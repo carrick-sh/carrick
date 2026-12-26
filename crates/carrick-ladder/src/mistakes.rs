@@ -273,6 +273,20 @@ carrick_wire::mistakes! {
     AWholeFileIsEverywhere => ["carrick-ladder a_test_that_a_mac_lacks_is_named" says "nobody misses it"];
     /// A test in a module is read as one beside it. So no list names it as we do, and whatever is wrong with it stays unseen.
     AModuleHasNoName => ["carrick-ladder whoever_reads_finds_what_the_compiler_finds" says "the compiler has other tests"];
+    /// Every program of a package starts under Miri, for a single test. That takes minutes.
+    EveryProgramStarts => ["carrick-ladder only_the_program_with_the_test_starts" says "they all start"];
+    /// Somebody renames a test that Miri runs, and hears of it only from CI.
+    ATestThatMiriRanHasGone => ["carrick-ladder under_miri::tests::a_test_that_miri_should_run_is_there"
+        says "Miri runs what isn't there"];
+    /// A test stands behind the last part, below our lists of mistakes. `miri.sh` never comes to it, and all is well.
+    NobodyReadsBehindTheMistakes => ["carrick-ladder under_miri::tests::a_test_behind_the_mistakes_is_an_error"
+        says "it counts as one that runs"];
+    /// A test is for Miri only, and stands in no part. So nobody ever runs it.
+    NobodyWaitsForMiri => ["carrick-ladder under_miri::tests::a_test_that_only_miri_runs_is_missed"
+        says "nobody misses it"];
+    /// The workflow has no step any more for what Miri looks at, and all is well.
+    APartOfMirisIsForgotten => ["carrick-ladder under_miri::tests::a_workflow_that_forgets_miri_is_an_error"
+        says "nobody misses `"];
     /// A test's folder is still there when the test is over.
     AFolderStays => ["carrick-ladder folder::tests::nothing_is_left_of_a_folder" says "stays behind"];
     /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.

@@ -1,0 +1,183 @@
+# What Miri looks at. `scripts/miri.sh PART` runs one part, and CI runs each part on a machine of its own.
+#
+#   [PART] FLAGS                what Miri is told for the tests below it
+#   PACKAGE PROGRAM TEST        a test in tests/PROGRAM.rs. `lib` is the crate itself, and `*` is every test there
+#
+# A part has a machine of its own, so short tests share one. It may stand here more than once, with other flags. A new one needs no
+# change of the workflow. `under_miri.rs` in carrick-ladder looks that every test here exists, and that a test which only Miri
+# runs is here.
+#
+# -Zmiri-ignore-leaks: a fake machine lives as long as its process, so nobody frees it.
+# -Zmiri-many-seeds=0..4: in 4 different orders.
+# -Zmiri-disable-isolation: it may read a file, such as a packed image.
+
+# Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
+[threads] -Zmiri-env-forward=STORM_SECS
+carrick-sync errand *
+carrick-sync park *
+carrick-sync spin *
+carrick-sync storm *
+[threads] -Zmiri-env-forward=STORM_SECS -Zmiri-tree-borrows
+carrick-sync errand *
+carrick-sync park *
+carrick-sync spin *
+carrick-sync storm *
+
+# A helper that ordered memory would hide a missing barrier from the tests that use it.
+[threads]
+carrick-bare meeting *
+
+# Kernel threads that really change their CPU. A switch orders nothing by itself, and only Miri can tell.
+[threads] -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
+carrick-ladder fake_threads a_kernel_starts_as_on_a_real_cpu
+carrick-ladder fake_threads a_stack_lives_twice
+carrick-ladder fake_threads two_cpus_switch_threads
+carrick-ladder fake_threads whatever_isnt_done_is_the_result
+
+# Whoever drops the last reference has to see what the others did, and no x86-64 CPU shows it if not.
+[threads] -Zmiri-ignore-leaks
+carrick-ladder last_count the_last_count_on_a_frame_sees_what_the_others_did
+carrick-ladder last_count the_last_owner_sees_what_the_others_did
+carrick-ladder last_count the_last_ref_sees_what_the_others_did
+
+[memory-1] -Zmiri-ignore-leaks
+carrick-ladder fake_memory a_heap_that_doesnt_add_up_is_named
+carrick-ladder fake_memory a_killer_finds_whoever_stays
+carrick-ladder fake_memory a_map_keeps_its_order
+carrick-ladder fake_memory a_ref_dropped_under_a_lock
+carrick-ladder fake_memory a_stack_in_use_is_measured_too
+
+# Two CPUs that meet in a program's memory. `rows::both_find_the_same_new_page` isn't here: it takes more than 25 minutes, and each
+# of its CPUs has a space of its own, so no two of them ever meet.
+[memory-2] -Zmiri-ignore-leaks
+carrick-ladder fake_memory rows::parent_and_child_write_at_once
+carrick-ladder fake_memory rows::two_cpus_break_one_page
+carrick-ladder fake_memory rows::two_forks_of_one_space
+[memory-1] -Zmiri-ignore-leaks
+carrick-ladder fake_memory rows::a_writer_of_shared_memory_goes_on
+carrick-ladder fake_memory rows::two_bring_one_page_at_once
+
+# Packed images, damaged ones too, through the pointers that lead into them.
+# `each_word_changed` isn't here: it asks more than a thousand images, and each takes seconds. Neither are three tests of `images`:
+# `each_program_reads_its_own_image` takes minutes, and Miri can't start the process that a kernel stops in the two others,
+# `a_launch_with_an_image_in_ram_stops_the_kernel` and `a_kill_with_an_image_stops_the_kernel`.
+[files] -Zmiri-ignore-leaks -Zmiri-disable-isolation
+carrick-ladder files a_folder_says_the_way_to_it
+carrick-ladder files a_lookup_never_leaves_its_folder
+carrick-ladder files a_read_ends_with_the_file
+carrick-ladder files a_tree_has_its_images_number
+carrick-ladder files a_zero_in_a_link_is_damage
+carrick-ladder files another_kind_is_an_answer
+carrick-ladder files any_numbers_get_an_answer
+carrick-ladder files attr_says_what_was_packed
+carrick-ladder files every_name_is_found_and_no_other
+carrick-ladder files list_goes_on_where_it_was
+carrick-ladder files names_out_of_order_are_noticed
+carrick-ladder files the_roots_parent_is_the_root
+carrick-ladder files two_wrong_numbers_are_damage
+carrick-ladder files without_memory_nothing_is_damaged
+carrick-ladder images a_piece_ends_with_its_image
+carrick-ladder images an_image_is_in_its_area
+carrick-ladder images each_image_has_another_number
+
+# The fake CPU, in 32 different orders.
+[threads] -Zmiri-ignore-leaks -Zmiri-many-seeds=0..32
+carrick-ladder fake_cpu a_cpu_is_told_nothing_that_nobody_promised
+carrick-ladder fake_cpu a_seat_may_go_before_queue_returns
+carrick-ladder fake_cpu a_thread_sleeps_until_it_is_queued
+carrick-ladder fake_cpu an_alarm_and_a_wake_are_both_there
+carrick-ladder fake_cpu an_alarm_comes_in_time_and_once
+carrick-ladder fake_cpu each_cpu_has_an_alarm_of_its_own
+carrick-ladder fake_cpu idle_returns_for_a_wake_that_came_first
+carrick-ladder fake_cpu memory_is_where_it_should_be
+carrick-ladder fake_cpu no_wake_falls_between_the_last_look_and_the_sleep
+carrick-ladder fake_cpu run_returns_once_nothing_is_left
+carrick-ladder fake_cpu the_drain_list_follows_the_cpu
+
+# Its page tables and its programs. `a_copy_stops_at_a_hole` alone takes a third of the time.
+[programs] -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
+carrick-ladder fake_programs a_copy_stops_at_a_hole
+carrick-ladder fake_programs a_cpu_may_look_before_a_page_is_used
+carrick-ladder fake_programs a_page_that_may_not_run_faults
+carrick-ladder fake_programs a_register_stays_until_the_kernel_loads_another
+carrick-ladder fake_programs a_write_needs_the_right_to_write
+[programs] -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
+carrick-ladder fake_programs a_flush_is_for_what_changed_before_it
+carrick-ladder fake_programs a_flush_that_began_earlier_leaves_a_new_page
+carrick-ladder fake_programs a_new_page_is_there_once_it_is_published
+carrick-ladder fake_programs a_new_page_may_be_there_too_early
+carrick-ladder fake_programs a_program_does_its_steps
+carrick-ladder fake_programs a_program_may_come_back_for_nothing
+carrick-ladder fake_programs a_stale_translation_is_used_until_the_flush
+carrick-ladder fake_programs code_runs_as_it_was_published
+carrick-ladder fake_programs nobody_is_left_in_an_old_page
+
+# The kernel that ships, whole, with a host, on CPUs that promise no more than a real one. The borrow rules would
+# take minutes for the table of slots alone, so they are off here and below. The parts for memory and threads have them.
+[kernel] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-guest-linux lib pipe::tests::a_reader_beside_a_copy_into_the_last_page
+carrick-guest-linux lib pipe::tests::small_writes_stay_whole
+carrick-guest-linux lib pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep
+carrick-ladder fake_kernel a_call_wakes_the_kernels_own_thread
+carrick-ladder fake_kernel a_cpu_that_wakes_waits_for_the_one_that_looks
+carrick-ladder fake_kernel a_kill_meets_a_programs_own_end
+carrick-ladder fake_kernel a_thread_is_whole_on_the_next_cpu
+carrick-ladder fake_kernel an_old_space_goes_beside_a_busy_cpu
+[streams-1] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder streams a_host_that_closes_beside_a_writer
+carrick-ladder streams two_writers_keep_their_lines_whole
+[streams-2] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder streams a_host_that_answers_in_any_order
+carrick-ladder streams a_turn_that_ends_without_room
+carrick-ladder streams the_last_end_closes_after_the_bytes
+[inputs] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder inputs a_close_overtakes_a_recv
+carrick-ladder inputs a_million_bytes_in_few_requests
+carrick-ladder inputs a_reader_is_killed_and_the_next_gets_its_bytes
+carrick-ladder inputs every_byte_once
+
+# This part took 17 minutes on GitHub, more than any other: both of its programs write more than their streams hold before they end.
+# It's one test, so only fewer orders or less to write would make it shorter.
+[jobs-1] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder jobs two_programs_that_end_at_once_are_both_reported
+
+[jobs-2] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder jobs a_command_comes_as_a_wait_ends
+carrick-ladder jobs stop_ends_everything_and_halts
+[jobs-3] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder jobs a_killed_writer_leaves_its_room
+carrick-ladder jobs a_stop_beside_a_launch
+carrick-ladder jobs kills_at_any_time
+[jobs-4] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-ladder jobs a_kill_while_every_cpu_computes
+carrick-ladder jobs a_killer_keeps_its_cpu
+carrick-ladder jobs a_program_kills_another_one
+carrick-ladder jobs an_answer_without_an_interrupt
+
+# A program starts from its image, or becomes another one. Two tests are enough for one machine.
+#
+# These aren't here, because none of them ends within ten minutes. They go through the same code below them, and carrick-guest-linux
+# has no unsafe code of its own:
+#   exec::tests   a_kill_ends_a_long_exec, a_kill_ends_a_long_load, a_kill_ends_a_program_of_many_parts,
+#                 an_exec_that_fails_changes_nothing, whose_page_it_is_decides
+#   chain::tests  a_new_program_has_a_name_of_its_own, a_relative_interpreter_is_where_the_caller_is,
+#                 a_script_is_run_by_another_file, a_scripts_strings_count_too
+#   load::tests   a_long_program_costs_what_a_short_one_does
+# `chain::tests::an_interpreter_counts_for_the_limits` had no end after 15 minutes on a busy machine, and
+# `chain::tests::a_container_begins_where_it_says` none after 400 seconds, with one order. Nobody has tried
+# `chain::tests::an_interpreter_may_start_where_it_has_no_code` yet.
+[execve-1] -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-guest-linux lib calls::a_name_ends_at_its_zero
+carrick-guest-linux lib chain::tests::a_mistake_on_the_way_leaves_the_old_program
+[execve-2] -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-guest-linux lib chain::tests::an_interpreter_gets_its_base
+carrick-guest-linux lib exec::tests::an_argument_goes_while_it_is_copied
+[execve-3] -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-guest-linux lib load::tests::whoever_asks_for_no_program_goes_on
+carrick-guest-linux lib load::tests::without_an_image_nothing_starts
+[execve-4] -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+carrick-guest-linux lib chain::tests::a_damaged_file_leaves_the_old_program
+carrick-guest-linux lib load::tests::a_part_shows_its_file
+
+# The mistakes that show only under Miri. The job `mistakes` leaves them out.
+[mistakes]

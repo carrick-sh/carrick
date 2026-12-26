@@ -70,6 +70,8 @@ pub mod take;
 pub mod times;
 pub mod toy;
 #[cfg(not(target_os = "none"))]
+pub mod under_miri;
+#[cfg(not(target_os = "none"))]
 pub mod yardstick;
 
 /// The least that a pool can hold, for tests.
