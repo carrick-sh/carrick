@@ -368,7 +368,9 @@ fn share_word<W: FrameWord>(atom: &W) {
 /// Whether more than one owner has the frame (masking out [`Word::MARKED`]).
 fn is_shared_word<W: FrameWord>(atom: &W) -> bool {
     let order = order!(Acquire, TheLastOwnerDoesntLook);
-    (atom.load(order).0 & Word::COUNT) > 1
+    let cur = atom.load(order);
+    check(cur.read() == Now::Out, "PAGE: a frame's count is wrong");
+    (cur.0 & Word::COUNT) > 1
 }
 
 const LOST: &str = "PAGE: a frame got lost";
