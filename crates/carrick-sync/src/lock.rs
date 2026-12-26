@@ -1,8 +1,8 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, drain::queue_woken, gate::Goes, level::spins, order,
-    wrong,
+    Prompt, RawLock, Slot, Spin, State, Until, check, drain::queue_woken, gate::Goes, level::spins,
+    order, wrong,
 };
 use core::{
     convert::Infallible,
@@ -137,6 +137,25 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         {
             ptr::from_ref(self) < ptr::from_ref(other)
         }
+    }
+    /// For whoever holds a later lock than this one, where all spinlocks are one. So nobody can change the value just now, and
+    /// the order of the locks doesn't matter: nothing is taken.
+    ///
+    /// # Safety
+    /// The caller isn't in a hold of this lock, whose holder may change the value.
+    pub(crate) unsafe fn look_beside<H: Spin, R>(
+        &self,
+        _: &At<'_, H>,
+        f: impl FnOnce(&T) -> R,
+    ) -> R {
+        const {
+            check(
+                P::Lock::ONE,
+                "whoever holds another lock doesn't hold this one",
+            )
+        };
+        // SAFETY: we hold the one lock, and the rest is the caller's.
+        self.value.read(|v| f(unsafe { &*v }))
     }
     /// For a destructor, which has the value to itself.
     pub(crate) fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
