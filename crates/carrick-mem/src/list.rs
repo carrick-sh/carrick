@@ -1,5 +1,9 @@
 //! The pages of 2 MiB, which a parent and its children may have together.
-use crate::{Counted, PageRef, Sys, frames::bury_list, space::Settled};
+use crate::{
+    Counted, PageRef, Sys,
+    frames::{Marked, bury_list},
+    space::Settled,
+};
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
 use carrick_wire::{check, laid_out, must, wrong};
 use core::{hint, marker::PhantomData, mem::ManuallyDrop, ops::Range};
@@ -64,6 +68,20 @@ impl<S: Sys> List<S> {
             from: PhantomData,
         }
     }
+    /// The same list for one more space, only if another space still has it too (preserving any mark).
+    /// Returns `None` if this space is now the sole owner, so the caller can settle left-behind pages first.
+    pub(crate) fn share_if_shared(list: &Settled<'_, S>) -> Option<List<S>> {
+        let frame = list.list().frame;
+        S::memory().frames.share_if_shared(frame).then_some(List {
+            frame,
+            from: PhantomData,
+        })
+    }
+    /// Notes on this list's frame word that a space left unmapped pages behind in it (#5045).
+    /// Returns [`Marked::Alone`] if no other space has it any more, or [`Marked::Shared`] once marked while shared.
+    pub(crate) fn mark(&self) -> Marked {
+        S::memory().frames.mark_list(self.frame)
+    }
     /// For a mistake: one space less has it, though that goes on reading.
     #[cfg(carrick_planted)]
     pub(crate) fn goes_too_early(&self) {
@@ -94,7 +112,7 @@ impl<S: Sys> Drop for List<S> {
     fn drop(&mut self) {
         #[cfg(carrick_planted)]
         self.goes_wrong();
-        if !S::memory().frames.let_go(self.frame) {
+        if !S::memory().frames.let_go_list(self.frame) {
             return;
         }
         let slots = S::A::window(self.frame).cast::<PageSlot<S>>();

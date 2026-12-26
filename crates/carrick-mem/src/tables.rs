@@ -134,8 +134,14 @@ impl<S: Sys> Tables<S> {
         })
     }
     /// From now on so many tables are missing on the way to `va`, from the last one up. Nothing is in them any more. But a CPU
-    /// may still go through them, so `out` keeps them until all have flushed.
-    pub(crate) fn remove(&mut self, va: UserVa, Missing(n): Missing, out: &mut Shootdown<'_, S>) {
+    /// may still go through them, so `out` keeps them until all have flushed. Returns how many tables were removed.
+    pub(crate) fn remove(
+        &mut self,
+        va: UserVa,
+        Missing(n): Missing,
+        out: &mut Shootdown<'_, S>,
+    ) -> Pages {
+        let mut gone = Pages(0);
         for names_it in Above::TABLES.into_iter().rev().take(n) {
             let above = self.table_at(va, names_it);
             let entry = above.map(|above| NamesTable(entry_in::<S>(above, va, names_it)));
@@ -151,6 +157,7 @@ impl<S: Sys> Tables<S> {
             });
             check(is_empty, "PAGE: a page table goes, and something is in it");
             entry.set::<S>(None);
+            gone.0 += 1;
             // SAFETY: `entry` got it from `into_frame`, and nobody finds it again, because its only name is gone.
             let table = unsafe { Counted::<S>::from_frame(table) };
             if wrong!(ATableGoesBeforeTheFlush) {
@@ -165,6 +172,7 @@ impl<S: Sys> Tables<S> {
                 out.note(va)
             }
         }
+        gone
     }
     /// The entries for the pages of a turn, if their table is there.
     ///

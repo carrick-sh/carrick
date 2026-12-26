@@ -374,6 +374,57 @@ carrick_wire::mistakes! {
     /// Whoever looks for unused pages waits for a space's list, and still has the space before it. Everybody in line for memory may wait for
     /// that one, and one of them may have the list.
     ALookKeepsTheSpaceBefore => ["carrick-ladder unused::a_look_has_one_space_at_a_time" says "a space that somebody has looked through keeps"];
+    /// Pages unmapped from a shared list while memory is short are never marked to be reclaimed once alone (#5045).
+    LeftBehindPagesStay => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back"];
+    /// A fork forgets the left-behind bits of a shared block, so the child never reclaims them when the parent ends.
+    AChildForgetsLeftBehind => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back: via_child=true"];
+    /// A left-behind scan does not treat `moves.to` as mapped while `move_pages` is halfway, and drops moved pages.
+    ALeftBehindScanIgnoresMoves => ["carrick-ladder unused::a_left_behind_search_beside_a_move" says "only left-behind page 1025 goes back while move is halfway"];
+    /// A reclaim scan skips a space while `layout.moves` is set, so `mremap` fails with `NoMemory` even when its own space has left-behind pages (#5045).
+    AMoveSkipsItsOwnLeftBehind => ["carrick-ladder unused::a_move_reclaims_its_own_left_behind_pages" says "mremap reclaims its own left-behind pages"];
+    /// A left-behind scan ignores current mappings and drops pages at a place that was mapped again or is still mapped.
+    ALeftBehindScanIgnoresMappings => [
+        "carrick-ladder unused::a_stale_left_behind_bit_keeps_new_pages"
+            says "PAGE: a page table goes, and something is in it",
+        "carrick-ladder unused::a_left_behind_search_beside_a_map"
+            says "PAGE: a page table goes, and something is in it",
+        "carrick-ladder unused::a_left_behind_search_beside_a_fork"
+            says "PAGE: a page table goes, and something is in it"];
+    /// A marked shared list drops from two owners to one without setting its CPU's alone bit, so an already-asleep waiter never hears of it.
+    AListAloneDoesntCount => [
+        "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+    /// A marked shared list drops from two owners to one and sets its alone bit, but omits the wake (`gives_soon`), so an already-asleep waiter never hears of it.
+    AListAloneDoesntWake => [
+        "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+    /// Marking a list ignores that the other owner already dropped to one, leaving a stale mark and sending no wake (#5045).
+    AMarkIgnoresAlone => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "either mark or drop-to-one notifies, exactly once"];
+    /// Dropping a marked list from two owners to one forgets to report `MarkedAlone`, so nobody hears of it (#5045).
+    ADropToOneIgnoresMark => [
+        "carrick-mem frames::model::holds::mark_beside_drop_to_one"
+            says "either mark or drop-to-one notifies, exactly once",
+        "carrick-ladder unused::pages_unmapped_without_memory_come_back"
+            says "left-behind pages that came back"];
+    /// Dropping a marked list from two owners to one leaves `MARKED` set on count 1 (#5045).
+    ADropToOneLeavesMark => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "an alone list carries no stale mark"];
+    /// Marking a list uses relaxed atomic ordering instead of `AcqRel`/`Acquire` (#5045).
+    AMarkIsRelaxed => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "Causality violation"];
+    /// Forking a shared marked block shares blindly without checking whether the other owner just dropped to one (#5045).
+    AShareDoesntCheckIfStillShared => ["carrick-mem frames::model::holds::fork_beside_drop_to_one"
+        says "a shared left-behind block lost its mark"];
+    /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
+    AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
+        says "fork settles unshared left-behind pages before sharing"];
+    /// A block whose list has become empty keeps its empty list frame and page tables until the space ends (#5045).
+    EmptyBlocksStay => [
+        "carrick-ladder unused::empty_blocks_go_after_left_behind_reclaim"
+            says "reclaiming empty blocks gives back data, lists, and page tables",
+        "carrick-ladder unused::an_unmap_gives_back_an_empty_block"
+            says "ordinary unmap gives back empty blocks when an untouched mapping stays"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
         "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];

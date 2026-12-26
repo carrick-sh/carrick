@@ -32,7 +32,7 @@ use core::{
     slice,
     sync::atomic::{
         AtomicU32,
-        Ordering::{Acquire, Relaxed, Release},
+        Ordering::{self, AcqRel, Acquire, Relaxed, Release},
         fence,
     },
 };
@@ -197,24 +197,178 @@ enum Now {
     /// [`is_shared`](Frames::is_shared) does. A run that is out counts as one.
     Out,
 }
-impl Now {
+/// One word of [`Frames::table`]: a frame's state, or its count of owners together with [`Word::MARKED`].
+///
+/// Only this type and the [`FrameWord`] helpers below touch [`Word::MARKED`].
+/// Invariant: a frame with count 1 is never marked (`MARKED` is only set while count >= 2, and cleared atomically on 2 -> 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Word(u32);
+impl Word {
     const FREE: u32 = 1 << 31;
-    /// Bare: a word of the table, and this makes the type of it.
-    const fn read(word: u32) -> Now {
-        match word {
+    /// Set on a shared [`List`](crate::list::List) frame when an unmap without memory left pages behind in it (#5045).
+    const MARKED: u32 = 1 << 30;
+    const COUNT: u32 = Self::MARKED - 1;
+    const fn read(self) -> Now {
+        match self.0 {
             0 => Now::Nothing,
-            n if n & Now::FREE != 0 => Now::Free(low_byte(n as u64)),
-            _ => Now::Out,
+            n if n & Self::FREE != 0 => Now::Free(low_byte(n as u64)),
+            n if n & Self::COUNT != 0 => Now::Out,
+            _ => Now::Nothing,
         }
     }
-    /// Bare: a word of the table.
-    const fn word(self) -> u32 {
-        match self {
+    const fn of(now: Now) -> Word {
+        Word(match now {
             Now::Nothing => 0,
-            Now::Free(n) => Now::FREE | n as u32,
+            Now::Free(n) => Self::FREE | n as u32,
             Now::Out => 1,
+        })
+    }
+}
+/// An atomic table word: [`AtomicU32`] in the kernel, and loom's in the model.
+trait FrameWord {
+    fn load(&self, order: Ordering) -> Word;
+    fn fetch_add(&self, delta: Word, order: Ordering) -> Word;
+    fn compare_exchange_weak(
+        &self,
+        current: Word,
+        new: Word,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<Word, Word>;
+    fn fence(order: Ordering);
+}
+impl FrameWord for AtomicU32 {
+    #[inline]
+    fn load(&self, order: Ordering) -> Word {
+        Word(self.load(order))
+    }
+    #[inline]
+    fn fetch_add(&self, delta: Word, order: Ordering) -> Word {
+        Word(self.fetch_add(delta.0, order))
+    }
+    #[inline]
+    fn compare_exchange_weak(
+        &self,
+        current: Word,
+        new: Word,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<Word, Word> {
+        self.compare_exchange_weak(current.0, new.0, success, failure)
+            .map(Word)
+            .map_err(Word)
+    }
+    #[inline]
+    fn fence(order: Ordering) {
+        fence(order)
+    }
+}
+/// What [`Frames::mark_list`] found when marking a shared list frame for left-behind pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Marked {
+    /// Another space dropped its count concurrently and this space is now alone; the caller must notify [`Frames::more_unused`].
+    Alone,
+    /// The mark is set while at least two spaces still share the list; whoever drops it from 2 to 1 will clear it and notify.
+    Shared,
+}
+/// What [`let_go_list_word`] found when dropping one owner from a list frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListDrop {
+    /// That was the last owner (1 -> 0).
+    Last,
+    /// A marked list just dropped from 2 owners to 1 (`MARKED | 2 -> 1`).
+    MarkedAlone,
+    /// Either still shared (>= 2), or dropped from 2 to 1 without a mark.
+    Other,
+}
+/// Marks a shared list frame as holding left-behind pages (only while count >= 2).
+fn mark_list_word<W: FrameWord>(atom: &W) -> Marked {
+    let load = order!(Acquire, AMarkIsRelaxed);
+    let success = order!(AcqRel, AMarkIsRelaxed);
+    let failure = order!(Acquire, AMarkIsRelaxed);
+    let mut cur = atom.load(load);
+    loop {
+        check(cur.read() == Now::Out, "PAGE: a frame's count is wrong");
+        let count = cur.0 & Word::COUNT;
+        if count == 1 && !wrong!(AMarkIgnoresAlone) {
+            return Marked::Alone;
+        }
+        if cur.0 & Word::MARKED != 0 {
+            return Marked::Shared;
+        }
+        match atom.compare_exchange_weak(cur, Word(cur.0 | Word::MARKED), success, failure) {
+            Ok(_) => return Marked::Shared,
+            Err(now) => cur = now,
         }
     }
+}
+/// Drops one owner from a list frame, clearing [`Word::MARKED`] atomically on 2 -> 1.
+fn let_go_list_word<W: FrameWord>(atom: &W) -> ListDrop {
+    let order = order!(Release, AFrameGoesInSilence);
+    let mut cur = atom.load(Relaxed);
+    loop {
+        check(
+            cur.read() == Now::Out,
+            "PAGE: a frame came back that wasn't out",
+        );
+        let count = cur.0 & Word::COUNT;
+        let was_marked = cur.0 & Word::MARKED != 0;
+        let clears = count == 1 || (count == 2 && !wrong!(ADropToOneLeavesMark));
+        let next = if clears {
+            Word(count - 1)
+        } else {
+            Word(cur.0 - 1)
+        };
+        match atom.compare_exchange_weak(cur, next, order, Relaxed) {
+            Ok(_) => {
+                if count == 1 {
+                    if !wrong!(TheLastOnAFrameLooksAtNothing) {
+                        W::fence(Acquire);
+                    }
+                    return ListDrop::Last;
+                }
+                if count == 2 && was_marked && !wrong!(ADropToOneIgnoresMark) {
+                    W::fence(Acquire);
+                    return ListDrop::MarkedAlone;
+                }
+                return ListDrop::Other;
+            }
+            Err(now) => cur = now,
+        }
+    }
+}
+/// One more owner on a list frame, only if another space still has it too (count >= 2, preserving [`Word::MARKED`]).
+/// Returns `false` if this space is now alone (count == 1), acquiring what the last dropper released.
+fn share_if_shared_word<W: FrameWord>(atom: &W) -> bool {
+    if wrong!(AShareDoesntCheckIfStillShared) {
+        share_word(atom);
+        return true;
+    }
+    let mut cur = atom.load(Acquire);
+    loop {
+        let count = cur.0 & Word::COUNT;
+        let fits = cur.read() == Now::Out && count < Word::COUNT;
+        check(fits, "PAGE: a frame's count is wrong");
+        if count == 1 {
+            return false;
+        }
+        match atom.compare_exchange_weak(cur, Word(cur.0 + 1), Relaxed, Acquire) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+}
+/// One more owner on a frame (preserving [`Word::MARKED`]).
+fn share_word<W: FrameWord>(atom: &W) {
+    let old = atom.fetch_add(Word(1), Relaxed);
+    let count = old.0 & Word::COUNT;
+    let fits = old.read() == Now::Out && count < Word::COUNT;
+    check(fits, "PAGE: a frame's count is wrong")
+}
+/// Whether more than one owner has the frame (masking out [`Word::MARKED`]).
+fn is_shared_word<W: FrameWord>(atom: &W) -> bool {
+    let order = order!(Acquire, TheLastOwnerDoesntLook);
+    (atom.load(order).0 & Word::COUNT) > 1
 }
 
 const LOST: &str = "PAGE: a frame got lost";
@@ -302,6 +456,9 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU that has memory on its way back: [`Line`]. A CPU sets its own under whatever lock it has, and takes it back
     /// under the lock of `free`.
     gives: S::U64,
+    /// A bit for each CPU on which a marked shared list just dropped from 2 owners to 1, with no frame freed.
+    /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused` so waiters look again.
+    alone: S::U64,
     is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
@@ -475,12 +632,14 @@ impl<S: Sys> State for FreeFrames<S> {
         let Lengths([least, _]) = wish.lengths;
         let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
+        let looks_again =
+            wish.has_looked.is_some_and(|seen| seen != self.unused) && !wrong!(OneLookIsEnough);
         let mut waits_for = self.line.waits_for;
         if wrong!(WaitsUntilNobodyGives) {
             waits_for = S::memory().frames.gives.load(Relaxed)
         }
         let nobody_looks = self.looking == 0 || wrong!(NobodyWaitsForWhoLooks);
-        is_there || waits_for == 0 && self.line.ends == 0 && nobody_looks
+        is_there || looks_again || waits_for == 0 && self.line.ends == 0 && nobody_looks
     }
     fn take(&mut self, wish: &Wish) -> Answer<S> {
         let found = self.longest(wish.lengths, wish.owners);
@@ -614,6 +773,7 @@ impl<S: Sys> Frames<S> {
                 from: PhantomData,
             }),
             gives: S::U64::new(0),
+            alone: S::U64::new(0),
             is_gone: Gone {
                 thread: S::U64::new(0),
                 space: S::U64::new(0),
@@ -1049,7 +1209,7 @@ impl<S: Sys> Frames<S> {
     }
     /// `None` if it isn't one of ours.
     fn now(&self, frame: Frame) -> Option<Now> {
-        Some(Now::read(self.word(frame)?.load(Relaxed)))
+        Some(Word(self.word(frame)?.load(Relaxed)).read())
     }
     /// It is in a free run, so the poison is in it. That comes some time after its last count has gone.
     #[cfg(carrick_planted)]
@@ -1058,7 +1218,7 @@ impl<S: Sys> Frames<S> {
         (0..=LARGEST).any(|n| self.now(run(n)) == Some(Now::Free(n)))
     }
     fn set(&self, frame: Frame, now: Now) {
-        self.count_of(frame).store(now.word(), Relaxed)
+        self.count_of(frame).store(Word::of(now).0, Relaxed)
     }
     fn count_of(&self, frame: Frame) -> &'static AtomicU32 {
         must(self.word(frame), "this frame isn't ours to count")
@@ -1067,27 +1227,51 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn let_go(&self, frame: Frame) -> bool {
         // As for a `Ref`: the next owner's writes come after all of ours.
         let order = order!(Release, AFrameGoesInSilence);
-        let old = self.count_of(frame).fetch_sub(1, order);
+        let old = Word(self.count_of(frame).fetch_sub(1, order));
         check(
-            Now::read(old) == Now::Out,
+            old.read() == Now::Out && old.0 & Word::MARKED == 0,
             "PAGE: a frame came back that wasn't out",
         );
-        if old == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
+        if old.0 == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
             fence(Acquire);
         }
-        old == 1
+        old.0 == 1
+    }
+    /// Marks a shared list frame as having left-behind pages. Returns [`Marked::Alone`] if the other owner dropped
+    /// concurrently so the caller notifies [`Frames::more_unused`]; otherwise [`Word::MARKED`] is set while shared.
+    pub(crate) fn mark_list(&self, frame: Frame) -> Marked {
+        mark_list_word(self.count_of(frame))
+    }
+    /// One less has a shared list. True if that was the last one; if a marked list dropped from 2 to 1, notes that this CPU
+    /// made it unshared so waiters in line look again at drain time even when no frame comes free.
+    pub(crate) fn let_go_list(&self, frame: Frame) -> bool {
+        match let_go_list_word(self.count_of(frame)) {
+            ListDrop::Last => true,
+            ListDrop::MarkedAlone => {
+                let cpu = 1 << S::A::cpu().id.0;
+                if !wrong!(AListAloneDoesntCount) {
+                    self.alone.set_bits(cpu, Relaxed);
+                }
+                if !wrong!(AListAloneDoesntWake) {
+                    gives_soon::<S>();
+                }
+                false
+            }
+            ListDrop::Other => false,
+        }
     }
     /// One more has it.
     pub(crate) fn share(&self, frame: Frame) {
-        let old = self.count_of(frame).fetch_add(1, Relaxed);
-        let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
-        check(fits, "PAGE: a frame's count is wrong")
+        share_word(self.count_of(frame))
+    }
+    /// One more has a list frame, only if another space still has it too (count >= 2).
+    pub(crate) fn share_if_shared(&self, frame: Frame) -> bool {
+        share_if_shared_word(self.count_of(frame))
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
     /// there.
     pub(crate) fn is_shared(&self, frame: Frame) -> bool {
-        let order = order!(Acquire, TheLastOwnerDoesntLook);
-        self.count_of(frame).load(order) > 1
+        is_shared_word(self.count_of(frame))
     }
 }
 
@@ -1307,6 +1491,10 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     let cpu = 1 << id;
     if !wrong!(ACpuGivesForEver) {
         frames.gives.clear_bits(cpu, Relaxed);
+    }
+    if frames.alone.load(Relaxed) & cpu != 0 {
+        frames.alone.clear_bits(cpu, Relaxed);
+        free.unused.0 += 1;
     }
     for whose in [Whose::AThreads, Whose::ASpaces] {
         let is_gone = frames.is_gone.of(whose);
@@ -1592,5 +1780,231 @@ impl<S: Sys> PageRef<S> {
             PageRef::Ram(page) | PageRef::Everybodys(page) => page.frame(),
             PageRef::Image(frame) => *frame,
         }
+    }
+}
+
+/// The `MARKED` bit protocol on a list frame's table word under loom (#5045).
+///
+/// Runs the exact [`mark_list_word`], [`let_go_list_word`], [`share_if_shared_word`], [`share_word`], and
+/// [`is_shared_word`] helpers that ship in the kernel against loom's atomics, in every order.
+#[cfg(test)]
+mod model {
+    extern crate std;
+    use super::{
+        FrameWord, ListDrop, Marked, Word, is_shared_word, let_go_list_word, mark_list_word,
+        share_if_shared_word, share_word,
+    };
+    use loom::{
+        cell::UnsafeCell,
+        sync::{
+            Arc,
+            atomic::{
+                AtomicU32,
+                Ordering::{self, Relaxed},
+                fence,
+            },
+        },
+        thread,
+    };
+
+    mod holds {
+        carrick_model::scenarios! {
+            mark_beside_drop_to_one = super::mark_beside_drop_to_one, None;
+            mark_beside_two_drops = super::mark_beside_two_drops, None;
+            fork_beside_drop_to_one = super::fork_beside_drop_to_one, None;
+        }
+    }
+
+    impl FrameWord for AtomicU32 {
+        fn load(&self, order: Ordering) -> Word {
+            Word(self.load(order))
+        }
+        fn fetch_add(&self, delta: Word, order: Ordering) -> Word {
+            Word(self.fetch_add(delta.0, order))
+        }
+        fn compare_exchange_weak(
+            &self,
+            current: Word,
+            new: Word,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<Word, Word> {
+            self.compare_exchange_weak(current.0, new.0, success, failure)
+                .map(Word)
+                .map_err(Word)
+        }
+        fn fence(order: Ordering) {
+            fence(order)
+        }
+    }
+
+    struct Race {
+        word: AtomicU32,
+        left_behind: UnsafeCell<bool>,
+        other_done: UnsafeCell<bool>,
+        notified: AtomicU32,
+    }
+    // SAFETY: `left_behind` is written by the marker before `mark_list_word` and read only when `let_go_list_word`
+    // sees `MarkedAlone`; `other_done` is written by the dropper before `let_go_list_word` and read only when
+    // `mark_list_word` sees `Alone`. That synchronization is what this model checks.
+    unsafe impl Sync for Race {}
+
+    /// An unmap marks a shared list while the other owner drops its count from 2 to 1.
+    /// In every order: either the marker sees `Alone` and notifies, or the dropper sees `MarkedAlone` and notifies,
+    /// with release-acquire visibility of the other side's state and no stale `MARKED` bit left on count 1.
+    fn mark_beside_drop_to_one() {
+        let race = Arc::new(Race {
+            word: AtomicU32::new(2),
+            left_behind: UnsafeCell::new(false),
+            other_done: UnsafeCell::new(false),
+            notified: AtomicU32::new(0),
+        });
+        let dropper = {
+            let race = race.clone();
+            thread::spawn(move || {
+                // SAFETY: only the dropper writes `other_done`, before dropping its count from 2 to 1.
+                race.other_done.with_mut(|done| unsafe { *done = true });
+                match let_go_list_word(&race.word) {
+                    ListDrop::Last => panic!("two owners started, dropper cannot be last"),
+                    ListDrop::MarkedAlone => {
+                        // SAFETY: synchronized with the marker's AcqRel CAS via `let_go_list_word`'s Acquire fence.
+                        let saw = race.left_behind.with(|lb| unsafe { *lb });
+                        assert!(saw, "dropper saw mark without marker's left_behind");
+                        race.notified.fetch_add(1, Relaxed);
+                    }
+                    ListDrop::Other => {}
+                }
+            })
+        };
+        // SAFETY: only the marker writes `left_behind`, before calling `mark_list_word`.
+        race.left_behind.with_mut(|lb| unsafe { *lb = true });
+        match mark_list_word(&race.word) {
+            Marked::Alone => {
+                // SAFETY: synchronized with the dropper's Release CAS via `mark_list_word`'s Acquire load.
+                let saw = race.other_done.with(|done| unsafe { *done });
+                assert!(saw, "marker saw alone without dropper's work");
+                race.notified.fetch_add(1, Relaxed);
+            }
+            Marked::Shared => {}
+        }
+        dropper.join().expect("dropper finishes");
+        assert_eq!(
+            race.notified.load(Relaxed),
+            1,
+            "either mark or drop-to-one notifies, exactly once"
+        );
+        assert_eq!(
+            race.word.load(Relaxed),
+            1,
+            "an alone list carries no stale mark"
+        );
+        assert!(!is_shared_word(&race.word), "one owner left is not shared");
+        assert_eq!(
+            let_go_list_word(&race.word),
+            ListDrop::Last,
+            "final drop frees the list"
+        );
+        assert_eq!(race.word.load(Relaxed), 0);
+    }
+
+    /// Three owners share a list: one marks it while the other two drop (3 -> 2 -> 1).
+    /// `MARKED` survives 3 -> 2 and is cleared atomically on 2 -> 1, notifying exactly once.
+    fn mark_beside_two_drops() {
+        let word = Arc::new(AtomicU32::new(3));
+        let notified = Arc::new(AtomicU32::new(0));
+        let drops = [0, 1].map(|_| {
+            let word = word.clone();
+            let notified = notified.clone();
+            thread::spawn(move || match let_go_list_word(&*word) {
+                ListDrop::Last => panic!("marker still holds a count"),
+                ListDrop::MarkedAlone => {
+                    notified.fetch_add(1, Relaxed);
+                }
+                ListDrop::Other => {}
+            })
+        });
+        if mark_list_word(&*word) == Marked::Alone {
+            notified.fetch_add(1, Relaxed);
+        }
+        for drop in drops {
+            drop.join().expect("dropper finishes");
+        }
+        assert_eq!(
+            notified.load(Relaxed),
+            1,
+            "mark or the drop from 2 to 1 notifies, once"
+        );
+        assert_eq!(word.load(Relaxed), 1, "an alone list carries no stale mark");
+        assert_eq!(let_go_list_word(&*word), ListDrop::Last);
+        assert_eq!(word.load(Relaxed), 0);
+    }
+
+    /// A fork attempts `share_if_shared_word` on a shared marked block (`MARKED | 2`) while the other owner
+    /// drops to 1 (`MARKED | 2 -> 1`). Either the fork keeps the mark while sharing (`MARKED | 3`), or it sees
+    /// count 1, settles its left-behind turns first, and shares cleanly (`1 -> 2`).
+    fn fork_beside_drop_to_one() {
+        struct ForkRace {
+            word: AtomicU32,
+            other_done: UnsafeCell<bool>,
+            notified: AtomicU32,
+        }
+        // SAFETY: `other_done` is written before Child 1 drops and read only if Parent observes count 1 via Acquire.
+        unsafe impl Sync for ForkRace {}
+
+        let race = Arc::new(ForkRace {
+            word: AtomicU32::new(Word::MARKED | 2),
+            other_done: UnsafeCell::new(false),
+            notified: AtomicU32::new(0),
+        });
+        let child1 = {
+            let race = race.clone();
+            thread::spawn(move || {
+                // SAFETY: only Child 1 writes `other_done`, before dropping its count.
+                race.other_done.with_mut(|done| unsafe { *done = true });
+                match let_go_list_word(&race.word) {
+                    ListDrop::Last => panic!("parent still holds a count"),
+                    ListDrop::MarkedAlone => {
+                        race.notified.fetch_add(1, Relaxed);
+                    }
+                    ListDrop::Other => {}
+                }
+            })
+        };
+        let shared_marked = share_if_shared_word(&race.word);
+        if shared_marked {
+            // While Child 2 is alive alongside Parent, count >= 2, so `MARKED` must still be set.
+            assert_ne!(
+                race.word.load(Relaxed) & Word::MARKED,
+                0,
+                "a shared left-behind block lost its mark"
+            );
+        } else {
+            // Child 1 already dropped to 1; Parent acquires its work, settles left_behind, then shares cleanly.
+            // SAFETY: synchronized with Child 1's Release CAS via `share_if_shared_word`'s Acquire load.
+            let saw = race.other_done.with(|done| unsafe { *done });
+            assert!(saw, "fork saw alone without child1's work");
+            share_word(&race.word);
+        }
+        // Now Child 2 drops its count.
+        match let_go_list_word(&race.word) {
+            ListDrop::Last => panic!("parent still holds a count"),
+            ListDrop::MarkedAlone => {
+                race.notified.fetch_add(1, Relaxed);
+            }
+            ListDrop::Other => {}
+        }
+        child1.join().expect("child1 finishes");
+        assert_eq!(
+            race.notified.load(Relaxed),
+            1,
+            "the marked list notifies once when it becomes alone"
+        );
+        assert_eq!(
+            race.word.load(Relaxed),
+            1,
+            "an alone list carries no stale mark"
+        );
+        assert_eq!(let_go_list_word(&race.word), ListDrop::Last);
+        assert_eq!(race.word.load(Relaxed), 0);
     }
 }
