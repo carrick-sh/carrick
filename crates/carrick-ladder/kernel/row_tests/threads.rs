@@ -517,9 +517,18 @@ impl Row<'_, '_, '_> {
         self.wait_for_stacks(OURS);
         let frames = &Machine::memory().frames;
         let other = 1 - Cpu::cpu().id.0;
-        spin_until_or("other CPU never went idle", || {
-            last_event(other) == Event::Idle as u32
+        let is_asleep = || last_event(other) == Event::Idle as u32;
+        spin_until_or("other CPU never went idle", is_asleep);
+        // Run one short thread on `other` while we stay awake so any wake left over from the
+        // initial `each_cpu_runs_one` barrier is consumed before we check that `other` stays quiet.
+        let before_sync = trace_of(other).next.load(Acquire);
+        let sync = self.launch(Does::End(StartError::BadProgram));
+        spin_until_or("sync thread never ran on other CPU", || {
+            trace_of(other).next.load(Acquire) > before_sync
+                && left(Count::StackOut, Count::StackBack) == OURS
+                && is_asleep()
         });
+        self.end_of(&sync);
         let before = frames.stock_stats(&mut self.at.lend());
         assert!(
             before.target == Pages(0)
