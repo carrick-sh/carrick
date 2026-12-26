@@ -2378,46 +2378,15 @@ impl<S: Sys> Space<S> {
                         None => None,
                     }
                 }
-                Next::List(from) => match ours.front.blocks.starting_at(&from) {
-                    Some((&nr, block)) if !wrong!(ChildGetsEmptyPages) => {
+                Next::List(from) => match ours.front.block_from(from) {
+                    Some(nr) if !wrong!(ChildGetsEmptyPages) => {
                         let goes = theirs.first_in(nr.range()).is_some();
                         let mut next = nr.next();
                         if goes || wrong!(ACopyHasEveryBlock) {
-                            if let Some(list) = block.settled() {
-                                if block.has_any_left_behind() {
-                                    if block.list.is_shared() {
-                                        let place = match half.block_room.take() {
-                                            Some(place) => place,
-                                            None => Vacant::at_once(at).map_err(Lacks::List)?,
-                                        };
-                                        if let Some(shared) = block.share_if_shared() {
-                                            theirs.front.add(nr, place, shared)
-                                        } else {
-                                            half.block_room = Some(place);
-                                            steps += self.settles_one(at, ours, nr);
-                                            next = nr
-                                        }
-                                    } else if wrong!(AForkSharesUnsharedLeftBehind) {
-                                        let place = match half.block_room.take() {
-                                            Some(place) => place,
-                                            None => Vacant::at_once(at).map_err(Lacks::List)?,
-                                        };
-                                        theirs.front.add(nr, place, Block::new(List::share(&list)))
-                                    } else {
-                                        steps += self.settles_one(at, ours, nr);
-                                        next = nr
-                                    }
-                                } else {
-                                    let place = match half.block_room.take() {
-                                        Some(place) => place,
-                                        None => Vacant::at_once(at).map_err(Lacks::List)?,
-                                    };
-                                    theirs.front.add(nr, place, Block::new(List::share(&list)))
-                                }
-                            } else {
-                                steps += self.settles_one(at, ours, nr);
-                                next = nr
-                            }
+                            let (more, then) =
+                                self.copy_block(at, ours, theirs, &mut half.block_room, nr)?;
+                            steps += more;
+                            next = then;
                         }
                         if wrong!(AChildMissesABlock) {
                             next = next.next()
@@ -2448,6 +2417,42 @@ impl<S: Sys> Space<S> {
             half.next = goes_to.or_else(|| next.stage_behind())
         }
         Ok(())
+    }
+    /// Shares block `nr` into `theirs` if settled (keeping `MARKED` and `left_behind` for a shared marked block),
+    /// or settles one `unused` / unshared `left_behind` turn first. Returns `(steps, next_block)`.
+    ///
+    /// Bare: a count of steps.
+    #[inline(never)]
+    fn copy_block(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        ours: &mut Layout<S>,
+        theirs: &mut Layout<S>,
+        block_room: &mut Option<BlockRoom<S>>,
+        nr: BlockNr,
+    ) -> Result<(usize, BlockNr), Stops<NoFork>> {
+        let block = must(ours.front.blocks.get(&nr), NO_SLOT);
+        let ready = block.settled().is_some()
+            && (!block.has_any_left_behind()
+                || block.list.is_shared()
+                || wrong!(AForkSharesUnsharedLeftBehind));
+        if ready {
+            let place = match block_room.take() {
+                Some(place) => place,
+                None => Vacant::at_once(at).map_err(Lacks::List)?,
+            };
+            let shared = if block.has_any_left_behind() && !wrong!(AForkSharesUnsharedLeftBehind) {
+                block.share_if_shared()
+            } else {
+                Some(Block::new(List::share(&must(block.settled(), TWO_OWNERS))))
+            };
+            if let Some(shared) = shared {
+                theirs.front.add(nr, place, shared);
+                return Ok((0, nr.next()));
+            }
+            *block_room = Some(place);
+        }
+        Ok((self.settles_one(at, ours, nr), nr))
     }
     /// This space gets a list of its own for the block, and a test build looks at every entry there once more.
     fn own_list(
