@@ -3,13 +3,15 @@
 #   miri.sh PART        the tests of that part
 #   miri.sh TEST        one test of the list, by its name
 #   miri.sh parts       the names of all parts, as CI wants them
+#   miri.sh times 1/20  how long each test takes that is in no part, though its program is in the list: the first of 20 shares.
+#                       It only measures (#4994). One without an end after ten minutes is `late`, and only a red one is an error.
 #   miri.sh install     the compiler that has Miri
 # Each test has a process of its own, because Miri can't start one and a fake machine lives as long as its process.
 set -eu
 cd "$(dirname "$0")/.."
 nightly=nightly-2026-12-22
 list=scripts/miri.list
-[ $# -eq 1 ] || { echo "miri.sh PART, TEST, parts or install" >&2; exit 1; }
+[ $# -eq 1 ] || [ "$#$1" = 2times ] || { echo "miri.sh PART, TEST, parts, times N/M or install" >&2; exit 1; }
 asked=$1
 
 case $asked in
@@ -23,6 +25,13 @@ esac
 
 # How long the storm of carrick-sync lasts. Only its tests are told.
 export STORM_SECS=2
+# What Cargo calls a program of the list.
+option() {
+    case $1 in
+    lib) echo --lib ;;
+    *) echo "--test=$1" ;;
+    esac
+}
 # Runs a test with the flags of its part: PACKAGE PROGRAM TEST
 run() {
     # A name that isn't there would run nothing and pass. So we look for "running 1 test": the lines that come after it are
@@ -32,10 +41,7 @@ run() {
     *) set -- "$1" "$2" --exact --include-ignored --nocapture "$3" ;;
     esac
     package=$1
-    case $2 in
-    lib) program=--lib ;;
-    *) program=--test=$2 ;;
-    esac
+    program=$(option "$2")
     shift 2
     out=$(MIRIFLAGS=$flags cargo +$nightly miri test --locked -p "$package" "$program" -- "$@" </dev/null 2>&1) ||
         { echo "$out"; echo "$line: failed" >&2; exit 1; }
@@ -47,6 +53,42 @@ run() {
     echo "$line: did not run" >&2
     exit 1
 }
+
+# Prints a line for each test that nobody has put into a part: `time SECONDS RESULT PACKAGE PROGRAM TEST`.
+measure() {
+    share=${1%/*} of=${1#*/} number=0 red=0
+    all=$(mktemp)
+    # Each program whose tests have a name in the list, with the flags of its last part. The compiler says which tests it has.
+    awk '/^\[/ { flags = $0; sub(/^[^]]*\]/, "", flags) }
+        /^[^#[]/ && NF == 3 && $3 != "*" { its[$1 " " $2] = flags }
+        END { for (program in its) print program, its[program] }' $list | sort |
+        while read -r package program flags; do
+            tests=$(MIRIFLAGS=$flags cargo +$nightly miri test --locked -p "$package" "$(option "$program")" -- --list </dev/null)
+            echo "$tests" | sed -n 's/: test$//p' | while read -r test; do
+                grep -qxF "$package $program $test" $list || echo "$package $program $test $flags"
+            done
+        done >"$all"
+    while read -r package program test flags; do
+        number=$((number + 1))
+        [ $((number % of)) -eq $((share % of)) ] || continue
+        begin=$(date +%s)
+        end=0
+        out=$(MIRIFLAGS=$flags timeout 600 cargo +$nightly miri test --locked -p "$package" "$(option "$program")" -- \
+            --exact --nocapture "$test" </dev/null 2>&1) || end=$?
+        case "$end$out" in
+        0*"1 ignored"*) result=ignored ;;
+        0*"running 1 test"*) result=passed ;;
+        124*) result=late ;;
+        *"Miri can't start a process"*) result=process ;;
+        *) result=red red=1 && echo "$out" ;;
+        esac
+        echo "time $(($(date +%s) - begin)) $result $package $program $test"
+    done <"$all"
+    rm "$all"
+    [ $number -gt 0 ] || { echo "each test is in a part" >&2; exit 1; }
+    exit $red
+}
+if [ "$asked" = times ]; then measure "$2"; fi
 
 ran=no
 # The last line may lack its end. Then `read` has the line, and says that there is no more.

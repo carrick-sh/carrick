@@ -271,18 +271,31 @@ p t only_miri_runs_it
         )
     }
 
-    /// The script itself, with a list of ours and somebody who stands in for Cargo.
-    #[test]
+    /// The script itself, with a list of ours and somebody who stands in for Cargo. What it says, whether all is well, and which tests
+    /// Cargo has run.
     #[cfg(unix)]
-    fn the_last_line_needs_no_end() {
+    fn script(list: &str, asked: &[&str]) -> (String, bool, String) {
         use std::{env, process::Command};
         const SCRIPT: &str = include_str!("../../../scripts/miri.sh");
-        const CARGO: &str =
-            "#!/bin/sh\necho running 1 test\nfor test; do :; done\necho \"$test\" >>ran\n";
+        /// It has a test for each way to end.
+        const CARGO: &str = "\
+#!/bin/sh
+for test; do :; done
+case $test in
+--list) printf '%s: test\\n' first last passes breaks stops ignored; exit ;;
+esac
+echo \"$test\" >>ran
+echo running 1 test
+case $test in
+breaks) echo undefined behaviour; exit 1 ;;
+stops) echo \"Miri can't start a process, and this one stops\"; exit 1 ;;
+ignored) echo 'test result: ok. 0 passed; 0 failed; 1 ignored' ;;
+esac
+";
         let root = Folder::new("miri-sh").expect("a folder");
         for (name, text) in [
             ("scripts/miri.sh", SCRIPT),
-            ("scripts/miri.list", "[one] -Zflag\np t first\np t last"),
+            ("scripts/miri.list", list),
             ("bin/cargo", CARGO),
         ] {
             let path = root.join(name);
@@ -297,10 +310,54 @@ p t only_miri_runs_it
             sh.output().expect("sh")
         };
         assert!(run(&["-c", "chmod +x bin/cargo"]).status.success());
-        let out = run(&["scripts/miri.sh", "one"]);
-        assert!(out.status.success(), "{out:?}");
-        let ran = fs::read_to_string(root.join("ran")).expect("what ran");
-        assert_eq!(ran, "first\nlast\n", "it says that all is well: {out:?}")
+        let out = run(&[&["scripts/miri.sh"], asked].concat());
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).expect("text");
+        let ran = fs::read_to_string(root.join("ran")).unwrap_or_default();
+        (said, out.status.success(), ran)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_last_line_needs_no_end() {
+        let (said, good, ran) = script("[one] -Zflag\np t first\np t last", &["one"]);
+        assert!(good, "{said}");
+        assert_eq!(ran, "first\nlast\n", "it says that all is well: {said}")
+    }
+
+    /// Whoever wants to know how long the others take gets a line for each, also behind one that is red.
+    #[test]
+    #[cfg(unix)]
+    fn a_test_in_no_part_has_a_time() {
+        let list = "[one] -Zflag\np t first\np t last\nq whole *\n[mistakes]\n";
+        let (said, good, ran) = script(list, &["times", "1/1"]);
+        let results = |said: &str| -> Vec<String> {
+            let lines = said.lines().filter_map(|line| line.strip_prefix("time "));
+            // Without the seconds.
+            let lines = lines.filter_map(|line| line.split_once(' '));
+            lines.map(|(_, result)| result.to_owned()).collect()
+        };
+        let all = [
+            "passed p t passes",
+            "red p t breaks",
+            "process p t stops",
+            "ignored p t ignored",
+        ];
+        assert_eq!(results(&said), all, "{said}");
+        assert_eq!(ran, "passes\nbreaks\nstops\nignored\n");
+        assert!(
+            !good && said.contains("undefined behaviour"),
+            "nobody hears of it: {said}"
+        );
+        // Two machines share them, and each of them says how its own ended.
+        let [one, other] = ["1/2", "2/2"].map(|share| script(list, &["times", share]));
+        assert_eq!(
+            (results(&one.0), one.1),
+            (vec![all[0].to_owned(), all[2].to_owned()], true)
+        );
+        assert_eq!(
+            (results(&other.0), other.1),
+            (vec![all[1].to_owned(), all[3].to_owned()], false)
+        );
     }
 
     #[test]
