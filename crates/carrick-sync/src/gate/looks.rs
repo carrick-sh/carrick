@@ -276,7 +276,8 @@ struct One<W> {
 }
 /// Two gates and those who wait there, and the same once more as simple lists.
 struct Both<T: State, L: Spin> {
-    gates: Kept<[Gate<T, L, Alone>; 2]>,
+    /// Each in a box of its own, because those who wait lead to it, and nobody else may borrow it alone meanwhile.
+    gates: Kept<[Box<Gate<T, L, Alone>>; 2]>,
     all: Kept<Vec<Sleeps<T, L>>>,
     lists: [Vec<One<T::Want>>; 2],
     /// Whoever is in no queue any more and hasn't gone on yet, and whether it has what it wanted.
@@ -289,7 +290,7 @@ where
 {
     fn new(state: impl Fn() -> T) -> Self {
         Both {
-            gates: Kept::new([Gate::new(state()), Gate::new(state())]),
+            gates: Kept::new([(); 2].map(|()| Box::new(Gate::new(state())))),
             all: Kept::new((0..FEW).map(|_| Sleeper::new()).collect()),
             lists: [Vec::new(), Vec::new()],
             out: Vec::new(),
@@ -298,7 +299,7 @@ where
     }
     fn gate(&self, at: usize) -> &'static Gate<T, L, Alone> {
         // SAFETY: the gates go last, when nobody waits any more.
-        unsafe { &*ptr::from_ref(&self.gates[at]) }
+        unsafe { &*ptr::from_ref(&*self.gates[at]) }
     }
     /// Somebody who is free waits at this gate, and the list has it `behind` so many. `None` if it needn't wait.
     fn waits(&mut self, at: usize, wants: T::Want, behind: Option<usize>, random: &mut Random) {
