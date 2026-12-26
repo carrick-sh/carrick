@@ -1222,6 +1222,18 @@ pub(crate) fn mremap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    mremap_in(&cx.space, &mut cx.at, &cx.me, me.about(), args)
+}
+fn mremap_in<S: Sys>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    about: &About<S>,
+    args: MremapArgs<CpuOf<S>>,
+) -> Result<UserVa, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let (flags, from) = (args.flags.read()?, args.at.read());
     let (old, new) = (args.old.read().or_none(), args.new.read().or_none());
     let is_other = matches!(flags, MoveFlags::LeavesZeros { .. }) && new != old;
@@ -1229,14 +1241,12 @@ where
         return Err(Errno::EINVAL.into());
     }
     let start = from.start().ok_or(Errno::EFAULT)?;
-    let about = me.about();
     let early = EarlyPolicy {
-        most: wrong!(LimitsReadBeforeChange).then(|| Most::of_about(about, &mut cx.at)),
+        most: wrong!(LimitsReadBeforeChange).then(|| Most::of_about(about, at)),
         locked: None,
         no_new_code: None,
     };
-    let me = &cx.me;
-    let (goes, moved) = cx.space.change(&mut cx.at, me, |all, at| {
+    let (goes, moved) = space.change(at, me, |all, at| {
         let most = early.most(about, at);
         let page = VaRange {
             start,
@@ -1260,10 +1270,18 @@ where
         if new == old && place.is_none() {
             return Ok((start, None));
         }
-        mremap_move(all, at, me, most, (start, stretch, old, new), place, flags)
+        mremap_move(
+            all,
+            at,
+            me,
+            about,
+            most,
+            (start, stretch, old, new),
+            (place, flags),
+        )
     })?;
-    if let Some(pages) = moved {
-        about.its_way_back_moves(&mut cx.at, pages, goes)
+    if let Some(pages) = moved.filter(|_| wrong!(WayBackMovesOutsideChange)) {
+        about.its_way_back_moves(at, pages, goes)
     }
     Ok(goes)
 }
@@ -1271,10 +1289,10 @@ fn mremap_move<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
+    about: &About<S>,
     most: Most,
     (start, stretch, old, new): (UserVa, Stretch, Length, Length),
-    place: Option<VaRange>,
-    flags: MoveFlags,
+    (place, flags): (Option<VaRange>, MoveFlags),
 ) -> Result<(UserVa, Option<VaRange>), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
@@ -1297,6 +1315,9 @@ where
         None if new < old => start,
         None => longer(all, at, me, most, its, pages.ok_or(Errno::ENOMEM), flags)?,
     };
+    if !wrong!(WayBackMovesOutsideChange) {
+        about.its_way_back_moves(at, its, goes)
+    }
     // Last, because it needs no memory any more: it's in no mapping with what goes.
     let cut_off = UserVa::new(its.end()).map(|start| VaRange::up_to(start, range.end()));
     let cut_off = cut_off.filter(|cut_off| cut_off.pages.0 > 0);

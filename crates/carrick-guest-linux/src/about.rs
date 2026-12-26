@@ -243,7 +243,7 @@ impl<S: Sys> About<S> {
             .with(at, |all, at| all.memory.memory().says(at, says))
     }
     /// Where a handler of its program goes back to if it brings no way of its own.
-    pub(crate) fn way_back(&self, at: &mut At<'_, Top>) -> Option<UserVa> {
+    pub(crate) fn way_back<H: Level>(&self, at: &mut At<'_, H>) -> Option<UserVa> {
         self.all
             .with(at, |all, at| all.memory.memory().way_back(at))
     }
@@ -256,7 +256,12 @@ impl<S: Sys> About<S> {
     }
     /// These pages are in another place now, from there on. If its handlers go back to one of them, they find it there. So does arm64's Linux
     /// *(record: `moved_way_back`)*.
-    pub(crate) fn its_way_back_moves(&self, at: &mut At<'_, Top>, pages: VaRange, to: UserVa) {
+    pub(crate) fn its_way_back_moves<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        pages: VaRange,
+        to: UserVa,
+    ) {
         let moves = |old: UserVa| {
             let behind = old.get().checked_sub(pages.start.get());
             let behind = behind.filter(|behind| *behind < pages.pages.bytes());

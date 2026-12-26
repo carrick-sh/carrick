@@ -210,4 +210,7 @@ carrick_wire::mistakes! {
     /// `mmap`, `mprotect`, `brk`, or `mremap` reads `RLIMIT_AS`/`RLIMIT_DATA` before taking `Space::change`.
     LimitsReadBeforeChange => ["carrick-ladder shared::memory_limits_are_checked_inside_space_change"
         says "mmap after RLIMIT_AS lowered: queued call used stale policy"];
+    /// `mremap` updates arm64's `way_back` after releasing `Space::change`, letting concurrent remaps reorder.
+    WayBackMovesOutsideChange => ["carrick-guest-linux memory::tests::way_back_moves_inside_space_change"
+        says "way_back moved outside Space::change"];
 }

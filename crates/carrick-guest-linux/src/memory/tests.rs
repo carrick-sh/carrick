@@ -645,3 +645,406 @@ fn a_childs_write_reaches_its_parent() {
         stop(host)
     })
 }
+
+/// Two concurrent `mremap`s (`A -> B` then `B -> C`) on a shared address space whose arm64
+/// sigreturn page (`way_back`) starts at `A`: `mremap` must update `way_back` inside
+/// `Space::change` before releasing `ChangeL`, so `B -> C` sees `Some(B)` and moves it to
+/// `Some(C)` instead of leaving `way_back` stuck at unmapped `B`.
+#[test]
+fn way_back_moves_inside_space_change() {
+    use super::{MremapArgs, mremap_in};
+    use crate::{
+        Arg, Arguments,
+        about::{About, OfTheMemory},
+    };
+    use carrick_arch::{Pages, Rights, UserVa, VaRange};
+    use carrick_kernel::{
+        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, run,
+    };
+    use carrick_ladder::{
+        fake_cpu::{FakeCpu, Host, stops_at},
+        hosted::{EXITED, boot_with, code, launch_as},
+        toy::{Toy, map_pages},
+    };
+    use carrick_linux_abi::X86_64;
+    use carrick_mem::{AccessError, Pool, Pooled, Ref, Transfer, UserRange, as_dyn};
+    use carrick_sync::{
+        Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
+    };
+    use carrick_wire::{PersonalityName, Racy, StartError};
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::vec;
+
+    type Fakes = Real<FakeCpu>;
+
+    const WAY_BACK: PersonalityName = PersonalityName::of(b"wayback");
+    const CODE_VA: u64 = 0x1_0000;
+    const DATA_VA: u64 = 0x2_0000;
+    const FIRST: u64 = DATA_VA + 0x100;
+    const SECOND: u64 = DATA_VA + 0x108;
+    const HOLD_SPACE: u64 = Host::A_TESTS_OWN + 10;
+    const AFTER_HOLD: u64 = Host::A_TESTS_OWN + 11;
+
+    const PAGE_A: u64 = 0x1000_0000;
+    const PAGE_B: u64 = 0x1001_0000;
+    const PAGE_C: u64 = 0x1002_0000;
+    const MREMAP_MAYMOVE_FIXED: u64 = 1 | 2;
+
+    const CALL_MAP_PAGE: u64 = 1;
+    const CALL_SPAWN: u64 = 2;
+    const CALL_HOLD_CHANGE: u64 = 3;
+    const CALL_REMAP_AB: u64 = 4;
+    const CALL_REMAP_BC: u64 = 5;
+    const CALL_WAIT_BC: u64 = 6;
+    const CALL_WAIT_AB: u64 = 7;
+    const CALL_RECORD_FINAL: u64 = 8;
+    const CALL_EXIT_THREAD: u64 = 9;
+    const CALL_EXIT_PROCESS: u64 = 10;
+
+    static SEEN_AFTER_BC: AtomicU64 = AtomicU64::new(0);
+    static FINAL_WAY_BACK: AtomicU64 = AtomicU64::new(0);
+
+    struct NoLaw;
+    impl Law for NoLaw {
+        fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+    }
+
+    struct Flag(bool);
+    impl State for Flag {
+        type Want = ();
+        type Got = ();
+        const NAME: &'static str = "way_back test flag";
+        fn ready(&self, _: &()) -> bool {
+            self.0
+        }
+        fn take(&mut self, _: &()) {}
+    }
+
+    struct WayBackHost {
+        toy: Toy<Fakes>,
+        of_memory: Pool<OfTheMemory<Fakes>>,
+        abouts: Pool<About<Fakes>>,
+        threads: Pool<WayBackThread>,
+        commit_lock: Locked<NoLaw, FamilyL, Fakes>,
+        done_bc: Gate<Flag, ObjectL, Fakes>,
+        done_ab: Gate<Flag, ObjectL, Fakes>,
+    }
+
+    struct WayBackThread {
+        host: &'static WayBackHost,
+        about: Ref<About<Fakes>>,
+    }
+    impl Pooled for WayBackThread {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+
+    impl Personality<Fakes> for WayBackHost {
+        fn name(&self) -> PersonalityName {
+            WAY_BACK
+        }
+        fn admit(
+            &'static self,
+            at: &mut At<'_, Top>,
+            what: &Launch<Fakes>,
+        ) -> Result<Roles<Fakes>, StartError> {
+            let process = self.toy.admit(at, what)?.process;
+            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A))?;
+            let about = Ref::new(at, &self.abouts, About::first(mem))?;
+            let thread = Ref::new(at, &self.threads, WayBackThread { host: self, about })?;
+            Ok(Roles {
+                process,
+                thread: as_dyn!(thread, dyn ThreadRole<Fakes>),
+            })
+        }
+        fn audit(&self, _: &mut AllIdle<'_, Fakes>) -> Result<(), Finding> {
+            Ok(())
+        }
+    }
+
+    impl ThreadRole<Fakes> for WayBackThread {
+        fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+            let rw = Rights {
+                write: true,
+                execute: false,
+            };
+            let rx = Rights {
+                write: false,
+                execute: true,
+            };
+            let code_range = VaRange {
+                start: UserVa::new(CODE_VA).unwrap(),
+                pages: Pages(1),
+            };
+            let data_range = VaRange {
+                start: UserVa::new(DATA_VA).unwrap(),
+                pages: Pages(1),
+            };
+            map_pages(&cx.space, &mut cx.at, &cx.me, code_range, rw)?;
+            map_pages(&cx.space, &mut cx.at, &cx.me, data_range, rw)?;
+            let mut copy = vec![0u8; PAGE];
+            copy[..what.payload.len()].copy_from_slice(&what.payload);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test loader, not a Linux syscall"
+            )]
+            let to = UserRange::new(CODE_VA, copy.len()).ok_or(StartError::BadProgram)?;
+            Transfer::new(&cx.space, to)
+                .put(&mut cx.at, &cx.me, &Racy::of(&mut copy))
+                .map_err(|e| match e {
+                    AccessError::Killed(_) => StartError::Killed,
+                    AccessError::NoMemory => StartError::NoMemory,
+                    AccessError::Fault { .. } => StartError::BadProgram,
+                })?;
+            cx.space
+                .change(&mut cx.at, &cx.me, |all, at| {
+                    all.protect(at, &cx.me, code_range, |_| {
+                        Some(carrick_mem::Allowed {
+                            rights: Some(rx),
+                            mark: carrick_mem::Mark(0),
+                        })
+                    })
+                })
+                .map_err(StartError::from)?;
+            cx.regs().pc = CODE_VA;
+            cx.regs().sp = DATA_VA + PAGE as u64;
+            Ok(())
+        }
+        fn syscall(&self, cx: &mut Cx<'_, Fakes>, _: u16) {
+            let [n, one, two] = cx.regs().call;
+            match n {
+                CALL_MAP_PAGE => {
+                    let range = VaRange {
+                        start: UserVa::new(one).unwrap(),
+                        pages: Pages(1),
+                    };
+                    let rx = Rights {
+                        write: false,
+                        execute: true,
+                    };
+                    map_pages(&cx.space, &mut cx.at, &cx.me, range, rx).unwrap();
+                }
+                CALL_SPAWN => {
+                    let role = Ref::new(
+                        &mut cx.at,
+                        &self.host.threads,
+                        WayBackThread {
+                            host: self.host,
+                            about: self.about.clone(),
+                        },
+                    )
+                    .unwrap();
+                    let role = as_dyn!(role, dyn ThreadRole<Fakes>);
+                    let ready = cx
+                        .sibling(role, |regs, _| {
+                            regs.pc = one;
+                        })
+                        .unwrap();
+                    self.host
+                        .commit_lock
+                        .with(&mut cx.at, |_, at| {
+                            ready.commit(at, |_| Ok::<_, Killed>(()))
+                        })
+                        .unwrap();
+                }
+                CALL_HOLD_CHANGE => {
+                    cx.space
+                        .change(&mut cx.at, &cx.me, |_, _| {
+                            stops_at(HOLD_SPACE);
+                            Ok::<_, Killed>(())
+                        })
+                        .unwrap();
+                    stops_at(AFTER_HOLD);
+                }
+                CALL_REMAP_AB => {
+                    let args = MremapArgs::<X86_64>::of(
+                        [one, PAGE as u64, PAGE as u64, MREMAP_MAYMOVE_FIXED, two, 0].map(Arg::new),
+                    );
+                    let got = mremap_in(&cx.space, &mut cx.at, &cx.me, &self.about, args)
+                        .ok()
+                        .expect("mremap A -> B succeeded");
+                    assert_eq!(got.get(), two);
+                    self.host.done_ab.with(&mut cx.at, |flag, _| flag.0 = true);
+                }
+                CALL_REMAP_BC => {
+                    let args = MremapArgs::<X86_64>::of(
+                        [one, PAGE as u64, PAGE as u64, MREMAP_MAYMOVE_FIXED, two, 0].map(Arg::new),
+                    );
+                    let got = mremap_in(&cx.space, &mut cx.at, &cx.me, &self.about, args)
+                        .ok()
+                        .expect("mremap B -> C succeeded");
+                    assert_eq!(got.get(), two);
+                    let seen = self.about.way_back(&mut cx.at).map_or(0, |va| va.get());
+                    SEEN_AFTER_BC.store(seen, SeqCst);
+                    self.host.done_bc.with(&mut cx.at, |flag, _| flag.0 = true);
+                }
+                CALL_WAIT_BC => {
+                    self.host
+                        .done_bc
+                        .wait(&mut cx.at, &cx.me, (), Until::default())
+                        .unwrap();
+                }
+                CALL_WAIT_AB => {
+                    self.host
+                        .done_ab
+                        .wait(&mut cx.at, &cx.me, (), Until::default())
+                        .unwrap();
+                }
+                CALL_RECORD_FINAL => {
+                    let seen = self.about.way_back(&mut cx.at).map_or(0, |va| va.get());
+                    FINAL_WAY_BACK.store(seen, SeqCst);
+                }
+                CALL_EXIT_THREAD => {
+                    cx.end_thread(End {
+                        how: How::Exited,
+                        code: 0,
+                    });
+                }
+                CALL_EXIT_PROCESS => {
+                    cx.end_process(End {
+                        how: How::Exited,
+                        code: 0,
+                    });
+                }
+                other => panic!("unexpected test call {other}"),
+            }
+        }
+        fn trouble(&self, _: &mut Cx<'_, Fakes>, trouble: carrick_kernel::Trouble) {
+            panic!("unexpected trouble: {trouble:?}")
+        }
+        fn attention(&self, _: &mut Cx<'_, Fakes>, _: Alerts) {}
+        fn ending(&self, _: &mut Exiting<'_, Fakes>) {}
+    }
+
+    alone("memory::tests::way_back_moves_inside_space_change", || {
+        SEEN_AFTER_BC.store(0, SeqCst);
+        FINAL_WAY_BACK.store(0, SeqCst);
+
+        // Layout: main (steps 0..8), worker_ab (steps 8..11), worker_bc (steps 11..14).
+        let worker_ab_pc = CODE_VA + 8 * Step::LEN;
+        let worker_bc_pc = CODE_VA + 11 * Step::LEN;
+        let steps = [
+            // main (0..8)
+            Step::Call([CALL_MAP_PAGE, PAGE_A, 0]),
+            Step::Call([CALL_SPAWN, worker_ab_pc, 0]),
+            Step::Call([CALL_SPAWN, worker_bc_pc, 0]),
+            Step::Call([CALL_HOLD_CHANGE, 0, 0]),
+            Step::Call([CALL_WAIT_BC, 0, 0]),
+            Step::Call([CALL_WAIT_AB, 0, 0]),
+            Step::Call([CALL_RECORD_FINAL, 0, 0]),
+            Step::Call([CALL_EXIT_PROCESS, 0, 0]),
+            // worker_ab (8..11)
+            Step::Load(FIRST),
+            Step::Call([CALL_REMAP_AB, PAGE_A, PAGE_B]),
+            Step::Call([CALL_EXIT_THREAD, 0, 0]),
+            // worker_bc (11..14)
+            Step::Load(SECOND),
+            Step::Call([CALL_REMAP_BC, PAGE_B, PAGE_C]),
+            Step::Call([CALL_EXIT_THREAD, 0, 0]),
+        ];
+        let bytes = code(&steps);
+        let mut host = boot_with(3, 16 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(
+                    at,
+                    WayBackHost {
+                        toy: Toy::new(|| ()),
+                        of_memory: Pool::new::<Fakes>(),
+                        abouts: Pool::new::<Fakes>(),
+                        threads: Pool::new::<Fakes>(),
+                        commit_lock: Locked::new(NoLaw),
+                        done_bc: Gate::new(Flag(false)),
+                        done_ab: Gate::new(Flag(false)),
+                    },
+                )
+            })
+        });
+        let mut slow = Slow::new(ROOM);
+        for place in [HOLD_SPACE, FIRST, SECOND, AFTER_HOLD] {
+            host.hold(place);
+        }
+        launch_as(&mut host, WAY_BACK, 1, [0; 3], &bytes);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let cpu_of = |place| {
+            held.iter()
+                .find(|(_, at)| *at == place)
+                .map(|(cpu, _)| *cpu)
+        };
+        let c_main = cpu_of(HOLD_SPACE).expect("main thread holding ChangeL");
+        let c_ab = cpu_of(FIRST).expect("worker_ab held at FIRST");
+        let c_bc = cpu_of(SECOND).expect("worker_bc held at SECOND");
+
+        // Queue worker_ab first, then worker_bc second, on ChangeL's FIFO mutex.
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            host.held().len(),
+            2,
+            "worker_ab should be sleeping on ChangeL"
+        );
+
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            host.held(),
+            vec![(c_main, HOLD_SPACE)],
+            "both workers should be sleeping on ChangeL"
+        );
+
+        // Hold whichever idle CPU wakes up for worker_ab right when worker_ab unlocks ChangeL
+        // and calls wake() for worker_bc.
+        host.hold_waker(c_ab);
+        host.hold_waker(c_bc);
+        host.let_go(HOLD_SPACE);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        assert!(
+            held.iter()
+                .any(|&(cpu, at)| cpu == c_main && at == AFTER_HOLD),
+            "main thread should reach AFTER_HOLD: {held:x?}"
+        );
+        let waker = held
+            .iter()
+            .find(|&&(cpu, _)| cpu == c_ab || cpu == c_bc)
+            .copied()
+            .expect("worker_ab should stop at wake() right after releasing ChangeL");
+        assert_eq!(
+            SEEN_AFTER_BC.load(SeqCst),
+            0,
+            "worker_bc must not have run before AFTER_HOLD is released"
+        );
+
+        // Disarm hold_waker on the still-idle CPU so only worker_ab's CPU stays frozen at wake().
+        let other = if waker.0 == c_ab { c_bc } else { c_ab };
+        host.let_go_waker(other);
+
+        // Release main thread: it sleeps on done_bc, freeing c_main to pick up worker_bc from
+        // the shared run queue and run B -> C to completion while worker_ab is frozen at wake().
+        host.let_go(AFTER_HOLD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            host.held(),
+            vec![waker],
+            "only worker_ab should remain held after worker_bc completes"
+        );
+        assert_ne!(
+            SEEN_AFTER_BC.load(SeqCst),
+            0,
+            "worker_bc should have finished while worker_ab was frozen after Space::change"
+        );
+
+        // Now let worker_ab finish after Space::change.
+        host.let_go_waker(waker.0);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{:?}", slow.news);
+        stop(host);
+
+        let seen_after_bc = SEEN_AFTER_BC.load(SeqCst);
+        let final_way_back = FINAL_WAY_BACK.load(SeqCst);
+        assert_eq!(
+            (seen_after_bc, final_way_back),
+            (PAGE_C, PAGE_C),
+            "way_back moved outside Space::change"
+        );
+    })
+}
