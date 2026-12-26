@@ -115,6 +115,9 @@ pub struct Facts {
     pub after: Option<After>,
     /// Why it may wait for ever if it loses a child, or a call of a child has no memory. On Linux it would too.
     pub may_never_end: Option<&'static str>,
+    /// Why it may ask for the same thing for ever if there is never memory for that again. If the next try gets it, the program goes on and
+    /// ends, and that is asked for all the same. `tests/stumble.rs` says so once a program doesn't do that any more.
+    pub may_ask_for_ever: Option<&'static str>,
     /// Nobody listens to its calls yet.
     pub unheard: Option<NotYetHeard>,
     /// Why it says the same if Linux refuses it any call but `exit` and `exit_group`.
@@ -141,6 +144,7 @@ impl Facts {
             stumbles: Stumbles::AsTimeAllows,
             after: None,
             may_never_end: None,
+            may_ask_for_ever: None,
             unheard: None,
             needs_nothing: None,
             needs_nothing_on_arm64: None,
@@ -447,6 +451,7 @@ pub mod check {
             facts.otherwise_on_arm64,
             facts.too_slow_on_soft_arm64,
             facts.may_never_end,
+            facts.may_ask_for_ever,
             facts.needs_nothing,
             facts.needs_nothing_on_arm64,
             facts.makes_millions,
