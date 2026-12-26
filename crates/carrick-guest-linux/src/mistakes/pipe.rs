@@ -44,12 +44,18 @@ carrick_wire::mistakes! {
     ASmallPipeLosesPages => ["carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
-        "carrick-ladder storm" says "lines of children: 0"];
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0"];
     /// The last writer goes, and no reader hears of it.
     HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
     /// The last reader goes, and no writer hears of it.
     HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
+    /// A `poll` asks for nothing, so only the end is news for it. It hears of the first byte.
+    APollForTheEndHearsOfBytes => [
+        "carrick-guest-linux pipe::tests::what_comes_as_a_poller_falls_asleep" says "for which nobody asks",
+        "carrick-ladder polls::a_poll_sleeps_until_something_comes" says "nobody asks for bytes, and the last writer goes"];
+    /// Whoever polls has a place in the line. Those behind it wait until it goes, though there is something for them.
+    APollStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3"];
     /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
     OnlyTheFirstPageIsReady => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read"];
 }

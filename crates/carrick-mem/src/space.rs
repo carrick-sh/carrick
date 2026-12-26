@@ -2,7 +2,7 @@
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     Vacant, Whose,
-    frames::{NotAtOnce, Nr},
+    frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
@@ -130,6 +130,16 @@ struct Layout<S: Sys> {
     /// still write, and nothing here may change. So whoever needs a change waits in the same way.
     is_forking: bool,
 }
+/// Which phase of [`Space::relocate`] is active while `layout.moves` is `Some`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveStage {
+    /// Clearing `moves.to` (`go_over(Becomes::Empty)`) and allocating mapping rooms; no destination block is prepared yet.
+    Clearing,
+    /// Preparing destination blocks in `moves.to` (`make_step_ready`); no page has moved yet, and prepared empty blocks in `moves.to` must stay.
+    Preparing,
+    /// Pages are moving into `moves.to` (`move_pages`) before `arrive` records the new mapping.
+    Moving,
+}
 /// A mapping goes from one place to another, which may be longer. The two don't overlap.
 ///
 /// Its pages go a block at a time, and only then do the list of mappings and everybody else hear of it. In between a touch at
@@ -138,8 +148,7 @@ struct Layout<S: Sys> {
 struct Moves {
     from: VaRange,
     to: VaRange,
-    /// True once `make_step_ready` starts preparing destination blocks in `to`, so empty blocks in `to` stay until `arrive` or `give_up`.
-    is_preparing: bool,
+    stage: MoveStage,
 }
 /// The pages that go in one hold of the list. They are in one block, and come into one.
 struct Step {
@@ -157,12 +166,18 @@ impl Moves {
         (apart && from.pages <= to.pages).then_some(Moves {
             from,
             to,
-            is_preparing: false,
+            stage: MoveStage::Clearing,
         })
+    }
+    /// Whether pages may already sit in `self.to` before `arrive` records the new mapping.
+    fn is_moving(&self) -> bool {
+        self.stage == MoveStage::Moving
     }
     /// Whether an empty block at `nr` must stay because `make_ready` or `move_pages` needs it for `self.to`.
     fn keeps_empty(&self, nr: BlockNr) -> bool {
-        self.is_preparing && self.comes_to(nr)
+        self.stage != MoveStage::Clearing
+            && self.comes_to(nr)
+            && !wrong!(ALookDropsAMovesTargetBlock)
     }
     fn has(&self, va: UserVa) -> bool {
         let is_in = |range: &VaRange| range.start <= va && va.get() < range.end();
@@ -1042,6 +1057,30 @@ struct Block<S: Sys> {
     ///
     /// Bare: one bit for each turn.
     unused: u8,
+    /// A bit for each turn that *may* hold pages left behind in `list` with no mapping reaching them (#5045).
+    ///
+    /// Because a bit says "maybe", it may be stale (for example, if something was mapped at that place again
+    /// before the reclaim search came).
+    ///
+    /// **Who sets bits:**
+    /// - [`Front::take_out`] (via [`Space::pages_go`]) when unmapping under `NoMemory` leaves pages in a shared
+    ///   `list` (marking the list's frame word with `MARKED`, or calling [`Frames::more_unused`] if the other owner
+    ///   dropped concurrently).
+    /// - [`Block::share_if_shared`] during a fork on a still-shared marked block, copying `left_behind` to the
+    ///   child's block (unshared blocks settle their `left_behind` turns before sharing).
+    ///
+    /// A whole-block move in [`Front::moves`] carries `left_behind` along inside its [`Block`].
+    ///
+    /// **Who clears bits:**
+    /// - [`Block::new`] initializes it to `0`.
+    /// - [`Front::gets`] (called by [`Layout::own`]) clears it to `0` when copying only currently mapped ranges
+    ///   into a fresh private `list`.
+    /// - [`Front::settled_left_behind`] (called by [`Space::reclaim_left_behind`]) clears bit `turn` after
+    ///   checking `layout.mappings` and dropping every unmapped slot in that turn.
+    /// - [`Front::remove`] drops the whole block.
+    ///
+    /// Bare: one bit for each turn.
+    left_behind: u8,
 }
 /// Which block, counted from address 0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1101,6 +1140,15 @@ fn copy_page<S: Sys>(old: Copied, new: &Counted<S>) {
         S::A::window(old.from).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
     };
     S::count(Count::PageCopied)
+}
+/// What [`Front::take_out`] did for one turn.
+enum Taken {
+    Nothing,
+    Took,
+    /// Pages stayed in a shared list whose frame word is now marked.
+    LeftBehindShared,
+    /// Pages stayed in a list whose other owner dropped concurrently, so the caller notifies `more_unused`.
+    LeftBehindAlone,
 }
 /// What a space has of its own for one page.
 enum Found {
@@ -1265,9 +1313,12 @@ impl<S: Sys> Front<S> {
             is_open,
         }
     }
-    /// The block has another list from now on. Returns the old one.
+    /// The block has another list from now on (copying only mapped ranges), so no left-behind pages remain.
+    /// Returns the old list.
     fn gets(&mut self, nr: BlockNr, list: List<S>) -> List<S> {
-        mem::replace(&mut must(self.blocks.get_mut(&nr), NO_SLOT).list, list)
+        let block = must(self.blocks.get_mut(&nr), NO_SLOT);
+        block.left_behind = 0;
+        mem::replace(&mut block.list, list)
     }
     /// Another page is there from now on. No entry has the old one any more, but a CPU may still use it, so
     /// `out` keeps it until every CPU has flushed. This is the only way to a page's end while its space lives (PAGE).
@@ -1278,12 +1329,29 @@ impl<S: Sys> Front<S> {
         }
         check(out.add(old).is_ok(), "there is room for this part")
     }
-    /// Nobody has touched the pages of this turn from now on. If another space has their list too, they stay in it, and no
-    /// mapping may reach them ([`Rooms::lists`]). Returns whether a page was there and went.
-    fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) -> bool {
+    /// Nobody has touched the pages of this turn from now on. If another space has their list too, they stay in it,
+    /// marked in `block.left_behind` so they can be reclaimed once the list is unshared ([`Rooms::lists`]).
+    fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) -> Taken {
         let block = must(self.blocks.get_mut(&BlockNr::of(turn.start)), NO_SLOT);
-        let slots = block.list.slots_mut();
-        let slots = slots.and_then(|slots| slots.get_mut(place(turn.start)..));
+        let first = place(turn.start);
+        let Some(slots) = block.list.slots_mut() else {
+            let mut bits = 0u8;
+            for (i, slot) in slots_of(&block.list, turn).iter().enumerate() {
+                S::step();
+                if slot.frame().is_some() {
+                    bits |= 1 << ((first + i) / AT_ONCE);
+                }
+            }
+            if bits == 0 || wrong!(LeftBehindPagesStay) {
+                return Taken::Nothing;
+            }
+            block.note_left_behind(bits);
+            return match block.list.mark() {
+                Marked::Shared => Taken::LeftBehindShared,
+                Marked::Alone => Taken::LeftBehindAlone,
+            };
+        };
+        let slots = slots.get_mut(first..);
         let mut took = false;
         for slot in slots.into_iter().flatten().take(turn.pages.0) {
             S::step();
@@ -1292,7 +1360,7 @@ impl<S: Sys> Front<S> {
                 took = true
             }
         }
-        took
+        if took { Taken::Took } else { Taken::Nothing }
     }
     /// Only if no other space has its list.
     fn slot_mut(&mut self, va: UserVa) -> &mut PageSlot<S> {
@@ -1760,13 +1828,21 @@ impl<S: Sys> Space<S> {
     ) {
         let Piece { range, is_whole } = piece;
         let mut turns = Turns(Some(range), AT_ONCE);
+        let mut left_behind_alone = false;
         while let Some(turn) = turns.next(&layout.front) {
             self.tables.with(at, |tables, _| {
                 tables.change(layout.front.turn(turn), To::Gone, old);
                 if !is_whole && !wrong!(HeapKeepsOldBytes) {
-                    rooms.has_taken |= layout.front.take_out(turn, old)
+                    match layout.front.take_out(turn, old) {
+                        Taken::Nothing | Taken::LeftBehindShared => {}
+                        Taken::Took => rooms.has_taken = true,
+                        Taken::LeftBehindAlone => left_behind_alone = true,
+                    }
                 }
             })
+        }
+        if left_behind_alone {
+            S::memory().frames.more_unused(at)
         }
     }
     /// The blocks of `range` go if no mapping reaches into them any more, and with them the page tables that nobody needs
@@ -2018,7 +2094,7 @@ impl<S: Sys> Space<S> {
         list: &mut Option<List<S>>,
     ) -> Result<Option<VaRange>, LacksBlock> {
         if let Some(now) = &mut layout.moves {
-            now.is_preparing = true;
+            now.stage = MoveStage::Preparing;
         }
         let left = moves.behind_whole_blocks(left);
         let Some(step) = left.and_then(|left| moves.step(left, &layout.front)) else {
@@ -2130,6 +2206,9 @@ impl<S: Sys> Space<S> {
         }
         if layout.front.has_unused(step.from) && !wrong!(NobodyHearsOfAMove) {
             S::memory().frames.more_unused(at)
+        }
+        if let Some(now) = &mut layout.moves {
+            now.stage = MoveStage::Moving;
         }
         let nr = BlockNr::of(step.from.start);
         if layout.front.moves(&step, |nr| moves.comes_to(nr)) {
@@ -2390,21 +2469,15 @@ impl<S: Sys> Space<S> {
                         None => None,
                     }
                 }
-                Next::List(from) => match ours.front.blocks.starting_at(&from) {
-                    Some((&nr, block)) if !wrong!(ChildGetsEmptyPages) => {
+                Next::List(from) => match ours.front.block_from(from) {
+                    Some(nr) if !wrong!(ChildGetsEmptyPages) => {
                         let goes = theirs.first_in(nr.range()).is_some();
                         let mut next = nr.next();
                         if goes || wrong!(ACopyHasEveryBlock) {
-                            if let Some(list) = block.settled() {
-                                let place = match half.block_room.take() {
-                                    Some(place) => place,
-                                    None => Vacant::at_once(at).map_err(Lacks::List)?,
-                                };
-                                theirs.front.add(nr, place, Block::new(List::share(&list)))
-                            } else {
-                                steps += self.settles_one(at, ours, nr);
-                                next = nr
-                            }
+                            let (more, then) =
+                                self.copy_block(at, ours, theirs, &mut half.block_room, nr)?;
+                            steps += more;
+                            next = then;
                         }
                         if wrong!(AChildMissesABlock) {
                             next = next.next()
@@ -2435,6 +2508,42 @@ impl<S: Sys> Space<S> {
             half.next = goes_to.or_else(|| next.stage_behind())
         }
         Ok(())
+    }
+    /// Shares block `nr` into `theirs` if settled (keeping `MARKED` and `left_behind` for a shared marked block),
+    /// or settles one `unused` / unshared `left_behind` turn first. Returns `(steps, next_block)`.
+    ///
+    /// Bare: a count of steps.
+    #[inline(never)]
+    fn copy_block(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        ours: &mut Layout<S>,
+        theirs: &mut Layout<S>,
+        block_room: &mut Option<BlockRoom<S>>,
+        nr: BlockNr,
+    ) -> Result<(usize, BlockNr), Stops<NoFork>> {
+        let block = must(ours.front.blocks.get(&nr), NO_SLOT);
+        let ready = block.settled().is_some()
+            && (!block.has_any_left_behind()
+                || block.list.is_shared()
+                || wrong!(AForkSharesUnsharedLeftBehind));
+        if ready {
+            let place = match block_room.take() {
+                Some(place) => place,
+                None => Vacant::at_once(at).map_err(Lacks::List)?,
+            };
+            let shared = if block.has_any_left_behind() && !wrong!(AForkSharesUnsharedLeftBehind) {
+                block.share_if_shared()
+            } else {
+                Some(Block::new(List::share(&must(block.settled(), TWO_OWNERS))))
+            };
+            if let Some(shared) = shared {
+                theirs.front.add(nr, place, shared);
+                return Ok((0, nr.next()));
+            }
+            *block_room = Some(place);
+        }
+        Ok((self.settles_one(at, ours, nr), nr))
     }
     /// This space gets a list of its own for the block, and a test build looks at every entry there once more.
     fn own_list(

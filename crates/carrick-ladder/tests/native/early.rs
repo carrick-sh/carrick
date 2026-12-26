@@ -3,6 +3,7 @@
 
 use carrick_ladder::{
     early::{self, Early, Image, Later, SLICES, TRIED, Until},
+    facts::{self, Origin},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
     programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, recorded, slice_2},
     refused::{
@@ -36,7 +37,11 @@ fn the_lists_are_the_page() {
         let query = super::on_the_page(slice);
         let its = || SLICES.iter().filter(|early| early.slice == slice);
         let cases = its().flat_map(|early| early.cases(TargetArch::Aarch64));
-        let is_old = |spec: &Spec| matches!(spec.kind, ProgramKind::Std(_));
+        // Two of ours need a C library too, and the page doesn't know them.
+        let is_old = |spec: &Spec| {
+            let mut its = facts::programs().filter(|program| program.origin == Origin::Old);
+            its.any(|program| program.spec.name == spec.name)
+        };
         let old = cases.filter(|case| case.ours().is_some_and(is_old));
         let cases = old.map(|case| case.program);
         let not_ready = its().flat_map(|early| early.not_ready);

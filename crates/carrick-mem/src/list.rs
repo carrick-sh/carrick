@@ -1,5 +1,9 @@
 //! The pages of 2 MiB, which a parent and its children may have together.
-use crate::{Counted, PageRef, Sys, frames::bury_list, space::Settled};
+use crate::{
+    Counted, PageRef, Sys,
+    frames::{ListCount, Marked, bury_list},
+    space::Settled,
+};
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
 use carrick_wire::{check, laid_out, must, wrong};
 use core::{hint, marker::PhantomData, mem::ManuallyDrop, ops::Range};
@@ -17,20 +21,19 @@ pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
 /// The pages of shared memory are in there like all others, and are counted like them. An object has lists of the same kind for
 /// its own, and never shares them.
 pub(crate) struct List<S: Sys> {
-    frame: Frame,
-    from: PhantomData<fn() -> S>,
+    count: ListCount<S>,
 }
 impl<S: Sys> List<S> {
+    fn from_count(count: ListCount<S>) -> List<S> {
+        List { count }
+    }
     /// Without pages. The frame is new, so it's all zeros, and those are empty places.
     pub(crate) fn new(frame: Counted<S>) -> List<S> {
-        List {
-            frame: frame.into_frame(),
-            from: PhantomData,
-        }
+        List::from_count(frame.into_list())
     }
     /// Does another space have it, too? If not, whatever the others did with it is over, and this sees it.
     pub(crate) fn is_shared(&self) -> bool {
-        S::memory().frames.is_shared(self.frame) && !wrong!(NobodyCounts)
+        S::memory().frames.is_shared(self.count.frame()) && !wrong!(NobodyCounts)
     }
     pub(crate) fn others(&self) -> Others<'_, S> {
         Others {
@@ -40,7 +43,7 @@ impl<S: Sys> List<S> {
     }
     pub(crate) fn slots(&self) -> &[PageSlot<S>; SLOTS] {
         // SAFETY: the frame has been a list since `new`. Whoever writes there has it alone, and holds it by `&mut`.
-        unsafe { S::A::window(self.frame).cast().as_ref() }
+        unsafe { S::A::window(self.count.frame()).cast().as_ref() }
     }
     /// Is no page in it?
     pub(crate) fn is_empty(&self) -> bool {
@@ -52,25 +55,36 @@ impl<S: Sys> List<S> {
             return None;
         }
         // SAFETY: as above, and nobody else has a count on it. So nobody gets one either, but from this one.
-        Some(unsafe { S::A::window(self.frame).cast().as_mut() })
+        Some(unsafe { S::A::window(self.count.frame()).cast().as_mut() })
     }
     /// The same list for one more space, which is why nobody may still have to look at any of its pages. From now on nobody may write to any of its pages but those that are everybody's, so
     /// every CPU has to forget that it could before the other space is used (PAGE).
     pub(crate) fn share(list: &Settled<'_, S>) -> List<S> {
-        let frame = list.list().frame;
-        S::memory().frames.share(frame);
-        List {
-            frame,
-            from: PhantomData,
+        List::from_count(S::memory().frames.share_list(&list.list().count))
+    }
+    /// The same list for one more space, only if another space still has it too (preserving any mark).
+    /// Returns `None` if this space is now the sole owner, so the caller can settle left-behind pages first.
+    pub(crate) fn share_if_shared(list: &Settled<'_, S>) -> Option<List<S>> {
+        let count = S::memory().frames.share_list_if_shared(&list.list().count);
+        #[cfg(carrick_planted)]
+        if count.is_none() && wrong!(AShareDropsOnMiss) {
+            drop(List::<S>::from_count(ListCount::uncounted(
+                list.list().count.frame(),
+            )));
         }
+        count.map(List::from_count)
+    }
+    /// Notes on this list's frame word that a space left unmapped pages behind in it (#5045).
+    /// Returns [`Marked::Alone`] if no other space has it any more, or [`Marked::Shared`] once marked while shared.
+    pub(crate) fn mark(&self) -> Marked {
+        S::memory().frames.mark_list(&self.count)
     }
     /// For a mistake: one space less has it, though that goes on reading.
     #[cfg(carrick_planted)]
     pub(crate) fn goes_too_early(&self) {
-        drop(List::<S> {
-            frame: self.frame,
-            from: PhantomData,
-        });
+        drop(List::<S>::from_count(ListCount::uncounted(
+            self.count.frame(),
+        )));
         dawdle(self)
     }
     /// Names the pages that `old` has in these places, and counts each once more. Nothing was there in this one, and no other
@@ -94,10 +108,11 @@ impl<S: Sys> Drop for List<S> {
     fn drop(&mut self) {
         #[cfg(carrick_planted)]
         self.goes_wrong();
-        if !S::memory().frames.let_go(self.frame) {
+        if !S::memory().frames.let_go_list(&self.count) {
             return;
         }
-        let slots = S::A::window(self.frame).cast::<PageSlot<S>>();
+        let frame = self.count.frame();
+        let slots = S::A::window(frame).cast::<PageSlot<S>>();
         let pages = (0..SLOTS).filter_map(|place| {
             #[expect(
                 clippy::disallowed_methods,
@@ -109,7 +124,7 @@ impl<S: Sys> Drop for List<S> {
             page.counted().filter(|_| !wrong!(LooksIfItsTheLast))
         });
         // SAFETY: as above, and each place is read just before its page comes out.
-        unsafe { bury_list::<S>(self.frame, pages) }
+        unsafe { bury_list::<S>(frame, pages) }
     }
 }
 #[cfg(carrick_planted)]
@@ -120,7 +135,7 @@ impl<S: Sys> List<S> {
         if wrong!(TheFirstEmptiesTheList) || is_last {
             // SAFETY: none. That's the mistake.
             let slots: &mut [PageSlot<S>; SLOTS] =
-                unsafe { S::A::window(self.frame).cast().as_mut() };
+                unsafe { S::A::window(self.count.frame()).cast().as_mut() };
             slots.fill_with(PageSlot::empty)
         }
         if wrong!(LooksIfItsTheLast) {

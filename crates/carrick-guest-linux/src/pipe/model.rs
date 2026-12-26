@@ -36,6 +36,8 @@ enum Shape {
     /// A free page is given to whoever sleeps, and is filled without a turn. A read that mustn't wait doesn't wait for
     /// a turn either.
     HandedOver,
+    /// Ours, but whoever polls sleeps in the line, like a reader or a writer.
+    PollsInLine,
 }
 /// One call. `waits` is false with `O_NONBLOCK`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -50,8 +52,13 @@ enum Does {
         most: usize,
         waits: bool,
     },
+    /// Until there is something for this side, or nobody has the other side any more. Without `asks`, only until that.
+    Poll {
+        side: usize,
+        asks: bool,
+    },
 }
-use Does::{Read, Write};
+use Does::{Poll, Read, Write};
 fn write(n: usize) -> Does {
     let (good, waits) = (n, true);
     Write { n, good, waits }
@@ -59,14 +66,29 @@ fn write(n: usize) -> Does {
 fn read(most: usize) -> Does {
     Read { most, waits: true }
 }
+/// What a poll says: the sum of these.
+const THERE: usize = 1;
+const GONE: usize = 2;
+fn poll(side: usize) -> Does {
+    Poll { side, asks: true }
+}
+fn poll_for_the_end(side: usize) -> Does {
+    Poll { side, asks: false }
+}
 impl Does {
     fn now(mut self) -> Does {
-        let (Write { waits, .. } | Read { waits, .. }) = &mut self;
-        *waits = false;
+        match &mut self {
+            Write { waits, .. } | Read { waits, .. } => *waits = false,
+            Poll { .. } => panic!("such a poll only looks, and the model has none"),
+        }
         self
     }
     fn side(self) -> usize {
-        usize::from(matches!(self, Read { .. }))
+        match self {
+            Write { .. } => WRITERS,
+            Read { .. } => READERS,
+            Poll { side, .. } => side,
+        }
     }
 }
 const WRITERS: usize = 0;
@@ -235,11 +257,45 @@ impl Pipe {
         }
     }
 
+    /// What a sleeper of each side goes by. Linux's go by the pipe itself. If they went by our signal, a signal that never comes would
+    /// look right.
+    fn sees(&self, shape: Shape) -> [bool; 2] {
+        match shape {
+            Shape::Whole | Shape::TwoTurns | Shape::HandedOver => [self.free > 0, self.readable()],
+            Shape::OneTurn
+            | Shape::FailsInSilence
+            | Shape::LooksAfterABreath
+            | Shape::PollsInLine => self.there,
+        }
+    }
+    fn has_a_first(&self, side: usize) -> bool {
+        let first = |p: &Program| p.front && p.todo.first().is_some_and(|does| does.side() == side);
+        self.programs.iter().any(first)
+    }
+    /// It looks and says what it sees, or it sleeps. That is one step, because it queues in the hold in which it looks. It needs no turn.
+    fn polls(&self, who: usize, side: usize, asks: bool, shape: Shape) -> Option<Pipe> {
+        let mut next = self.clone();
+        if shape == Shape::PollsInLine && !self.programs[who].front {
+            next.programs[who].front = true;
+            return (!self.has_a_first(side)).then_some(next);
+        }
+        let (there, gone) = (self.sees(shape)[side], self.gone(1 - side));
+        if !(gone || asks && there) {
+            return None;
+        }
+        next.programs[who].done = THERE * usize::from(there) + GONE * usize::from(gone);
+        next.ends(who, Ok(()));
+        Some(next)
+    }
+
     /// The next step of this program, unless it has to wait.
     fn step(&self, who: usize, shape: Shape) -> Option<Pipe> {
         let program = &self.programs[who];
         let does = *program.todo.first().filter(|_| !program.dead)?;
         let side = does.side();
+        if let Poll { asks, .. } = does {
+            return self.polls(who, side, asks, shape);
+        }
         let two = matches!(shape, Shape::TwoTurns | Shape::HandedOver);
         let turn = if two { side } else { 0 };
         let mut next = self.clone();
@@ -256,9 +312,7 @@ impl Pipe {
                 next.programs[who].step = Step::Looks
             }
             Step::Lines => {
-                let first =
-                    |p: &Program| p.front && p.todo.first().is_some_and(|does| does.side() == side);
-                if self.programs.iter().any(first) {
+                if self.has_a_first(side) {
                     return None;
                 }
                 next.programs[who].front = true;
@@ -266,14 +320,7 @@ impl Pipe {
                 next.programs[who].step = Step::Begins
             }
             Step::Sleeps => {
-                // Linux's sleepers go by the pipe itself. If they went by our signal, a signal that never comes would look
-                // right.
-                let there = if two || shape == Shape::Whole {
-                    [self.free > 0, self.readable()]
-                } else {
-                    self.there
-                };
-                if !there[side] && !self.gone(1 - side) {
+                if !self.sees(shape)[side] && !self.gone(1 - side) {
                     return None;
                 }
                 next.programs[who].step = Step::Begins
@@ -281,6 +328,7 @@ impl Pipe {
             Step::Looks | Step::Given | Step::Copies { .. } => match does {
                 Read { most, waits } => next.reads(who, most, waits),
                 Write { n, good, waits } => next.writes(who, n, good, waits, shape),
+                Poll { .. } => unreachable!("it has no turn"),
             },
         }
         next.hand_over(shape);
@@ -473,7 +521,7 @@ fn ends(shape: Shape, start: &Pipe) -> BTreeSet<End> {
             ends.insert(pipe.end());
         }
         let then = match shape {
-            Shape::OneTurn => Some(Step::Lines),
+            Shape::OneTurn | Shape::PollsInLine => Some(Step::Lines),
             Shape::LooksAfterABreath => Some(Step::Begins),
             Shape::Whole | Shape::TwoTurns | Shape::FailsInSilence | Shape::HandedOver => None,
         };
@@ -559,6 +607,24 @@ fn starts() -> Vec<(String, Pipe)> {
                 Pipe::new(before, &[a, &[read(5), read(5)], &[waits, waits]]),
             )
         }
+        // One polls, and then does what it was told. Somebody else may have been faster.
+        let (reads, writes) = (
+            [poll(READERS), read(4).now()],
+            [poll(WRITERS), write(1).now()],
+        );
+        for (name, polls) in [("reads", &reads[..]), ("writes", &writes)] {
+            let name = std::format!("one polls and {name}, behind {before}");
+            add(
+                &name,
+                Pipe::new(before, &[long, &[read(5), read(8)], polls]),
+            )
+        }
+        // One hears only of the end, and holds up nobody.
+        for side in [READERS, WRITERS] {
+            let (polls, others) = (&[poll_for_the_end(side)][..], &[read(3), read(6)]);
+            let name = std::format!("one waits for the end of side {side}, behind {before}");
+            add(&name, Pipe::new(before, &[long, others, polls]))
+        }
         // A buffer with a hole.
         for good in 0..=PAGE + 2 {
             let hole = Write {
@@ -588,8 +654,8 @@ fn one_turn_is_as_good_as_linux() {
     }
     assert!(tried > 800, "only {tried} starts")
 }
-/// The two mistakes that the review found (#4697), one that this model found in the first mend, a signal that is missing, and
-/// a breath in the wrong place.
+/// The two mistakes that the review found (#4697), one that this model found in the first mend, a signal that is missing, a breath in
+/// the wrong place, and a poll that stands in the way of others.
 #[test]
 fn other_shapes_are_found_out() {
     let sleeps = |end: &End, who: usize| end.0[who].2 == "sleeps for ever";
@@ -620,6 +686,10 @@ fn other_shapes_are_found_out() {
     let start = Pipe::new(0, &[&[write(1)], &long, &[read(PAGE)]]);
     let hangs = wrong(Shape::LooksAfterABreath, &start);
     assert!(hangs.iter().any(|end| sleeps(end, 0)), "{hangs:#?}");
+    // One polls for the end only. A reader comes after it, and never gets the byte that is there.
+    let start = Pipe::new(0, &[&[write(1)], &[read(1)], &[poll_for_the_end(READERS)]]);
+    let hangs = wrong(Shape::PollsInLine, &start);
+    assert!(hangs.iter().any(|end| sleeps(end, 1)), "{hangs:#?}");
     // Two readers, and the last writer has gone.
     let start = Pipe::new(3, &[&[read(3)], &[read(3).now()]]).closes();
     let again = wrong(Shape::HandedOver, &start);
