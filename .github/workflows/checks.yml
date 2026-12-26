@@ -153,6 +153,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # What `main` has is the first parent of the merge that is checked out here.
+          fetch-depth: 2
       # Hosted runners have KVM, but only root may open it.
       - run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -161,7 +163,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
-      - run: scripts/mistakes.sh ${{ matrix.part }}
+      # A pull request tries what its change can reach, and a batch tries them all (#5011).
+      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}
       # The product doesn't check whether a Shootdown was dropped. It flushes then. The test is ignored in any
       # other build, so look that it ran.
       - if: matrix.part == '2/3'

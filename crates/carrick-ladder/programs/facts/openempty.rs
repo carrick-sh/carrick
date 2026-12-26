@@ -3,8 +3,8 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::old(
     "std-slice3",
     "openempty",
-    &[Facts {
-        due: Due::With(Slice(3)),
-        ..Facts::of(Case::plain("openempty"))
-    }],
+    &[Facts::of(Case {
+        files: Files::Image,
+        ..Case::plain("openempty")
+    })],
 );
