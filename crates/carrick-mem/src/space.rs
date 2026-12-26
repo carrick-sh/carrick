@@ -15,7 +15,9 @@ use carrick_sync::{
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, ptr::null, sync::atomic};
 
+mod nearby;
 mod unused;
+use nearby::Nearby;
 pub(crate) use unused::Looked;
 
 pub struct Space<S: Sys> {
@@ -545,13 +547,13 @@ impl<S: Sys> Layout<S> {
             must(mapping, "it was there just now").is_touched = true
         }
     }
-    /// How many pages the first touch of `page` brings, that one included, which is number `n` of `mapping`. They are as many as
-    /// already lie right before it, up to [`NEW_AT_ONCE`]. So whoever goes through new memory in order takes few faults, and whoever
-    /// touches a page here and there gets one for each.
+    /// How many pages the first touch of `page` brings, that one included. They are as many as already lie right before it, up to
+    /// [`NEW_AT_ONCE`]. So whoever goes through new memory in order takes few faults, and whoever touches a page here and there gets
+    /// one for each.
     ///
-    /// They end with the mapping and with the block, and before the first page that is there. Only memory that begins as zeros
-    /// comes like that, and only if nobody may run it: code is published page by page.
-    fn new_pages(&self, mapping: &Mapping<S>, Pages(n): Pages, page: UserVa) -> Pages {
+    /// They are all `nearby`, and end before the first page that is there. Only memory that begins as zeros comes like that, and only
+    /// if nobody may run it: code is published page by page.
+    fn new_pages(&self, mapping: &Mapping<S>, nearby: Nearby, page: UserVa) -> Pages {
         const ALONE: Pages = Pages(1);
         let is_code = mapping.rights.is_some_and(|rights| rights.execute);
         let is_code = is_code && !wrong!(NewCodeComesInMany);
@@ -563,12 +565,8 @@ impl<S: Sys> Layout<S> {
         };
         let (before, from_here) = block.list.slots().split_at(place(page));
         let is_there = |slot: &&PageSlot<S>| slot.frame().is_some();
-        let in_mapping = if wrong!(AnothersPagesCount) {
-            NEW_AT_ONCE
-        } else {
-            n
-        };
-        let before = before.iter().rev().take(in_mapping.min(NEW_AT_ONCE));
+        let Pages(ours) = nearby.before(page);
+        let before = before.iter().rev().take(ours.min(NEW_AT_ONCE));
         let many = if wrong!(ATouchAlwaysBringsMany) {
             NEW_AT_ONCE
         } else {
@@ -579,11 +577,7 @@ impl<S: Sys> Layout<S> {
         } else {
             many
         };
-        let many = if wrong!(NewPagesGoTooFar) {
-            many
-        } else {
-            many.min(mapping.pages.0 - n)
-        };
+        let Pages(many) = nearby.from(page, Pages(many)).range().pages;
         let from_here = from_here.iter().take(many);
         let free = if wrong!(NewPagesCoverAnother) {
             from_here.count()
@@ -2448,9 +2442,14 @@ impl<S: Sys> Space<S> {
             return Err(NotYet::AChangeIsOver);
         }
         let (start, mapping, rights) = layout.allows(va, access).ok_or(NO)?;
-        let pages = mapping.pages;
         let n = index((va.get() - start.get()) / PAGE as u64);
-        let page = page_of(VaRange { start, pages }, n);
+        let page = page_of(
+            VaRange {
+                start,
+                pages: mapping.pages,
+            },
+            n,
+        );
         let there = self.tables.with(at, |tables, _| tables.look(page));
         let trusts = wrong!(ATouchLooksOnce) && has.pages.left().0 > 0;
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
@@ -2469,6 +2468,7 @@ impl<S: Sys> Space<S> {
         if layout.is_forking && !wrong!(ATouchGoesOnBesideAFork) {
             return Err(NotYet::AChangeIsOver);
         }
+        let nearby = layout.nearby(start, mapping, page);
         let mut found = layout.front.find(page);
         if trusts && !matches!(found, Found::NoBlock) {
             found = Found::Nothing
@@ -2498,7 +2498,7 @@ impl<S: Sys> Space<S> {
             }
         };
         needs.pages = match does {
-            Does::Fill(None) => layout.new_pages(mapping, Pages(n), page),
+            Does::Fill(None) => layout.new_pages(mapping, nearby, page),
             Does::Fill(Some(_)) => Pages(1),
             Does::Keep | Does::Show(_) => Pages(0),
         };
@@ -2520,22 +2520,18 @@ impl<S: Sys> Space<S> {
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
         self.put_page(at, &mut layout.front, page, rights, does, has);
         if is_an_images {
-            self.show_neighbours(at, me, layout, page, rights)
+            self.show_neighbours(at, me, layout, page, nearby, rights)
         }
         let many = if wrong!(NobodyLooksAgain) {
             Pages(1 + has.pages.left().0)
         } else {
             needs.pages
         };
-        let new = VaRange {
-            start: page,
-            pages: many,
-        };
+        let new = nearby.from(page, many);
         self.show_new(at, me, &mut layout.front, new, rights, has);
         // The page was there, and only its entry wasn't. So it is with the others, if this is a new child.
         if was_there && (!writes || wrong!(AWriteBringsToo)) {
-            let mapped = VaRange { start, pages };
-            self.bring_neighbours(at, me, &mut layout.front, mapped, page, rights)
+            self.bring_neighbours(at, me, &mut layout.front, nearby, rights)
         }
         Ok(layout.front.frame(page))
     }
@@ -2593,8 +2589,8 @@ impl<S: Sys> Space<S> {
             *layout.front.slot_mut(page) = PageSlot::empty()
         }
     }
-    /// Somebody reads a page of an image for the first time. The pages around it come too, as far as they are the same mapping's
-    /// and the file's, and their places are empty.
+    /// Somebody reads a page of an image for the first time. The pages around it come too, as far as they are `nearby` and the
+    /// file's, and their places are empty.
     ///
     /// It takes no memory: they have their block together with that page. Whoever writes brings only that one page: the first write
     /// to a page that is there already is a flush.
@@ -2604,6 +2600,7 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         layout: &mut Layout<S>,
         page: UserVa,
+        nearby: Nearby,
         rights: Rights,
     ) {
         let many = S::pages_at_once();
@@ -2614,16 +2611,8 @@ impl<S: Sys> Space<S> {
         let Some((start, mapping)) = layout.mappings.up_to(&page) else {
             return;
         };
-        let around = page.get() & !(many.bytes() - 1);
-        let end = around + many.bytes();
-        let end = if wrong!(NeighboursGoTooFar) {
-            end
-        } else {
-            end.min(end_of(*start, mapping.pages))
-        };
-        let first = UserVa::new(around).map_or(*start, |around| around.max(*start));
-        let around = VaRange::up_to(first, end);
-        for va in each_page(around) {
+        let around = nearby.in_row(page, many);
+        for va in each_page(around.range()) {
             let is_free = matches!(layout.front.find(va), Found::Nothing);
             if va == page || !is_free && !wrong!(NeighboursCoverAnOwnPage) {
                 continue;
@@ -2650,11 +2639,11 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         me: &Current<'_, S>,
         front: &mut Front<S>,
-        new: VaRange,
+        new: Nearby,
         rights: Rights,
         has: &mut Supplies<S>,
     ) {
-        let Some(others) = behind(new, Pages(1)) else {
+        let Some(others) = behind(new.range(), Pages(1)) else {
             return;
         };
         let mut came = Pages(0);
@@ -2669,20 +2658,11 @@ impl<S: Sys> Space<S> {
             if !wrong!(PagesCountBeforeTheyAreThere) {
                 S::memory().frames.more_unused(at, Unused::Own)
             }
-            self.enter(
-                at,
-                me,
-                front,
-                VaRange {
-                    pages: came,
-                    ..others
-                },
-                rights,
-            )
+            self.enter(at, me, front, new.from(others.start, came), rights)
         }
     }
-    /// Somebody has read `page` or run it, and it was there without an entry. Now all others get one that are there too, in its
-    /// block and in the same mapping. Otherwise a child that reads what its parent has would take a fault for each.
+    /// Somebody has read a page or run it, and it was there without an entry. Now all others get one that are there too and `nearby`.
+    /// Otherwise a child that reads what its parent has would take a fault for each.
     ///
     /// It takes no memory. A write brings its own page only: whoever writes to a page that has an entry already, and that others have
     /// too, has to flush.
@@ -2691,22 +2671,13 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         me: &Current<'_, S>,
         front: &mut Front<S>,
-        mapped: VaRange,
-        page: UserVa,
+        nearby: Nearby,
         rights: Rights,
     ) {
         if wrong!(ReadBringsOnlyItself) {
             return;
         }
-        let block = BlockNr::of(page);
-        let first = block.start().max(mapped.start);
-        let end = end_of(block.start(), Pages(SLOTS)).min(mapped.end());
-        let around = if wrong!(ReadGoesPastTheMapping) {
-            block.range()
-        } else {
-            VaRange::up_to(first, end)
-        };
-        self.enter(at, me, front, around, rights)
+        self.enter(at, me, front, nearby, rights)
     }
     /// All pages of `around` that are there get an entry, if they have none. They are in one block, and somebody has just touched one
     /// of them. So they have a page table. And nobody flushes, because no CPU remembers that there was nothing.
@@ -2715,10 +2686,10 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         me: &Current<'_, S>,
         front: &mut Front<S>,
-        around: VaRange,
+        around: Nearby,
         rights: Rights,
     ) {
-        let mut turns = Turns(Some(around), AT_ONCE);
+        let mut turns = Turns(Some(around.range()), AT_ONCE);
         while let Some(turn) = turns.next(front) {
             // Whoever is killed needs none of them, and has the page that it asked for.
             if me.word().alive().is_err() && !wrong!(AReadIsDeaf) {

@@ -171,6 +171,7 @@ mod rows {
         a_move_to_the_next_pages: 5;
         a_longer_mapping_is_one: 5;
         a_touch_beside_a_move: 100;
+        new_pages_stay_out_of_a_move: move_tests::BESIDE_A_MOVE;
         the_heap_grows_and_shrinks: 40;
         a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
@@ -4134,25 +4135,52 @@ fn a_cut_mappings_code_is_published() {
         })
     })
 }
-/// The product does what it can: whoever forgets a `Shootdown` there still flushes, before any page has a new
-/// owner. A checked build stops instead. So this needs one without debug assertions, and with the mistake in it.
-#[test]
-#[cfg_attr(
-    any(debug_assertions, not(carrick_planted)),
-    ignore = "it needs --release and --cfg carrick_planted"
-)]
-fn a_dropped_shootdown_still_flushes() {
-    alone("a_dropped_shootdown_still_flushes", || {
+/// What the product does, which has no debug assertions. So these need a build without them, and with a mistake in it.
+mod product {
+    use super::*;
+
+    fn plants(#[cfg(carrick_planted)] mistake: u32) {
         #[cfg(carrick_planted)]
-        assert!(carrick_wire::plant(
-            carrick_mem::mistakes::ShootdownIsDropped
-        ));
-        on(2, 64 << 20, 1_000, |cx| {
-            let row = "an_unmapped_page_is_gone_everywhere";
-            assert!(space_tests::row(cx, row));
-            memory_tests::check(cx)
+        assert!(carrick_wire::plant(mistake))
+    }
+    /// It does what it can: whoever forgets a `Shootdown` there still flushes, before any page has a new owner. A checked build stops
+    /// instead.
+    #[test]
+    #[cfg_attr(
+        any(debug_assertions, not(carrick_planted)),
+        ignore = "it needs --release and --cfg carrick_planted"
+    )]
+    fn a_dropped_shootdown_still_flushes() {
+        alone("product::a_dropped_shootdown_still_flushes", || {
+            plants(
+                #[cfg(carrick_planted)]
+                carrick_mem::mistakes::ShootdownIsDropped,
+            );
+            on(2, 64 << 20, 1_000, |cx| {
+                let row = "an_unmapped_page_is_gone_everywhere";
+                assert!(space_tests::row(cx, row));
+                memory_tests::check(cx)
+            })
         })
-    })
+    }
+    /// It stops before a page table goes in which a page still has its entry.
+    #[test]
+    #[cfg_attr(
+        any(debug_assertions, not(carrick_planted)),
+        ignore = "it needs --release and --cfg carrick_planted"
+    )]
+    fn a_page_table_goes_empty() {
+        let why = "PAGE: a page table goes, and something is in it";
+        stops("product::a_page_table_goes_empty", why, || {
+            plants(
+                #[cfg(carrick_planted)]
+                carrick_mem::mistakes::ABlockGoesWithItsFirstMapping,
+            );
+            on(2, 64 << 20, 1, |cx| {
+                assert!(space_tests::row(cx, "what_is_gone_costs_nothing"))
+            })
+        })
+    }
 }
 /// Thousands of others don't make it slow to find a place. It used to go past them all, and that took 5,400
 /// times as long as with a given place.
