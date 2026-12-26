@@ -484,7 +484,7 @@ fn nothing_is_left_of_two_thousand_starts() {
 /// Two programs have different code at the same address, from other pages of one image. They take turns 100,000 times, and each runs
 /// its own. On one CPU they follow each other there, and on two they change CPUs too.
 #[test]
-fn different_code_at_one_address() {
+fn two_programs_with_other_code_take_turns() {
     const TURNS: &str = "100000";
     alone(|| {
         let mut listed = programs::slice_2(host());
