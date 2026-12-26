@@ -773,10 +773,13 @@ impl<'a> Rule<'a> {
                     why.push(Why::NoTest(test.to_owned()))
                 }
                 let of_file = |(file, what): (&File, &What)| {
-                    self.reaches(file, what, test_is).map(|why| match why {
-                        Why::Test(file) if !itself(&file) => Why::Names(file),
-                        why => why,
-                    })
+                    let why = self.reaches(file, what, test_is)?;
+                    if let Why::Test(file) = &why
+                        && !itself(file)
+                    {
+                        return Some(Why::Names(file.clone()));
+                    }
+                    Some(why)
                 };
                 why.extend(known.iter().filter_map(of_file).min())
             }
