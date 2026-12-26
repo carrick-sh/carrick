@@ -1,7 +1,7 @@
 {
   "program": "cuts",
   "arch": "aarch64",
-  "program_sha256": "7bdb0897338e011e80bf4a0add451768058cdf960f0bc489ea6a2ebaea3ef607",
+  "program_sha256": "8bb6dd43323ea9667934729963595a65b8d949f2d18ba2ce9262b742ec873942",
   "args": [
     "last-signal"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "faf0bd95de3054d606490bd5b76a6cd3548b68483cf9791fd453a8dfd4a76161",
+    "by_sha256": "0fc417945cdbd51817b1c171483e96e2b5a86907fcd376b518bfad932ca748c8",
     "noticed": [
       57,
       59,

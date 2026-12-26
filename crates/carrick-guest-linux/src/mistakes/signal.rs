@@ -103,6 +103,10 @@ carrick_wire::mistakes! {
     TheOldMaskIsLost => [
         "carrick-kernel model::sleeps::one::a_child_ends_beside_a_sleep" says "what it held back before",
         "carrick-ladder cuts::a_sleeps_mask_is_gone_behind_it" says "how the parent ended"];
+    /// A `ppoll` has found something, and the program goes on with the set that was for the sleep alone. So a shell that reads a line takes a
+    /// signal in the middle of its own work.
+    ASleepKeepsItsMask => ["carrick-ladder polls::a_byte_wins_over_what_a_poll_lets_through"
+        says "ppoll lets the signal through: true"];
     /// A handler with `SA_RESTART` runs in the middle of a `read`, and that answers EINTR. Most programs don't expect it.
     RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART"];
     /// A handler without `SA_RESTART` runs in the middle of a `read`, and that sleeps on. So Ctrl-C ends no prompt.

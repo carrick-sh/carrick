@@ -1,0 +1,36 @@
+{
+  "program": "polls_one",
+  "arch": "x86_64",
+  "program_sha256": "fd07f78e403544e4fe1221cc2e3535c81da47007a8fcae9d103d5c5113e0d999",
+  "args": [
+    "old"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1009,
+  "stdout_sha256": "5060aad7a5f75f8efd1752818757c5f99052b3ba9551f58be04aac4d6ba1161e",
+  "stdout": "nothing is in a pipe\n  a number comes 1\n    found 1\n  it asks for POLLRDNORM too 1\n    found 65\n  its reads don't wait 1\n    found 1\nthe last one who could write goes\n  without a word 1\n    found 16\n  the same, and nobody asks for anything 1\n    found 16\n  with a number for which nobody asks 1\n    found 16\na pipe has no room\n  somebody reads all of it 1\n    found 4\n  it asks for POLLWRNORM too 1\n    found 260\n  somebody reads a page 1\n    found 4\nthe last one who could read goes\n  it asks for room 1\n    found 8\n  it asks for nothing 1\n    found 8\ntwo children have the same open file. One of them polls, and the other one closes it\n  and gives a number 1\n    found 1\n  and reads a page 1\n    found 4\ntwo children poll, and one number comes\n  one has found 17\n  one has found 17\nthe list is where the program may only read\n  a number comes -14\na child polls, and its parent sends it a signal\n  SIGTERM: its status is 15\n  SIGKILL: its status is 9\n  SIGURG and SIGCONT, and then a number: it has found 17\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5af7a98b2e8da78dac269672bdaacb20581fb2d4eebb7909eead5506eabc8374",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      56,
+      61,
+      62,
+      72,
+      293
+    ],
+    "unnoticed": []
+  }
+}

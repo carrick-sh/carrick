@@ -1,7 +1,7 @@
 {
   "program": "cuts",
   "arch": "aarch64",
-  "program_sha256": "7bdb0897338e011e80bf4a0add451768058cdf960f0bc489ea6a2ebaea3ef607",
+  "program_sha256": "8bb6dd43323ea9667934729963595a65b8d949f2d18ba2ce9262b742ec873942",
   "args": [
     "never"
   ],
