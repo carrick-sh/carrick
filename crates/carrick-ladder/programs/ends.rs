@@ -243,6 +243,12 @@ extern "C" fn main(stack: *const u64) -> ! {
     let digits = all.iter();
     let all = digits.fold(0, |all, digit| 10 * all + u64::from(digit - b'0'));
 
+    // Open and close one pipe before counting so every way to end — including `kill`, which opens
+    // a pipe for every second child — begins with the same two closed low descriptor places.
+    let [from, to] = pipe();
+    must(call(CLOSE, [from]));
+    must(call(CLOSE, [to]));
+
     let mut well = 0;
     let mut wait_for = |children: u64| {
         for _ in 0..children * how.ends() {

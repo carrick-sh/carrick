@@ -124,6 +124,7 @@ arguments! {
 }
 /// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order. If the
 /// buffers have no bytes, it's 0, also for a folder. There `read` of 0 bytes is EISDIR.
+#[inline(never)]
 pub(crate) fn readv<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -180,7 +181,7 @@ fn take<S: Sys>(
             });
             got.map(ByteCount::capped)
         }
-        What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
+        What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
             let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
@@ -482,7 +483,7 @@ pub(crate) fn ioctl<S: Sys>(
         }
         Control::Ready => {
             let ready = match file.what() {
-                What::File(file, next) => read::left(cx, me, file, next)?,
+                What::File(node, next) => read::left(cx, me, &file, node, next)?,
                 What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());

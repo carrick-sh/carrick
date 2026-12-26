@@ -1,0 +1,36 @@
+{
+  "program": "whose_child",
+  "arch": "x86_64",
+  "program_sha256": "2a0386ac4084667b01425236573fd8b8ade0a6f8ea37a5669a093d9292e9ea9c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 597,
+  "stdout_sha256": "a53e1e05ad060a164f8b2b0359e9ecca52e1faeea31cd9bc5cedb6a53a2b7a0a",
+  "stdout": "a child has ended\n  handlers that have run 1\n    it tells of the child 1\n      how it has ended 7\nand SIGCHLD is sent to the process\n  handlers that have run 1\n    it tells of the child 1\n      how it has ended 7\nand SIGCHLD is sent to the thread\n  handlers that have run 2\n    it tells of the child 0\n    it tells of the child 1\n      how it has ended 7\nand SIGCHLD was ignored in between\n  handlers that have run 0\nand it was ignored, and then sent to the process\n  handlers that have run 1\n    it tells of the child 0\nand it was sent to the process, and then ignored\n  handlers that have run 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "06697053568e93b4898bac3ecaa98f38ed2d5226596cb1f8b81fead886fd4afb",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      186,
+      200,
+      247
+    ],
+    "unnoticed": []
+  }
+}

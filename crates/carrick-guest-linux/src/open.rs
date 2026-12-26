@@ -9,20 +9,21 @@ use crate::{
     files,
     linux::{Early, LinuxThread},
     load::Steps,
+    node::Node,
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, early, find, may, node_of, path_of, walk_end,
+        Found, Last, Path, There, Wanted, Wants, Who, find, may, node_of, path_of, walk_end,
         way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{Kind, Node};
+use carrick_files::Kind;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
     OpenFlags, Owner, Position, RelativeTo,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex, Until};
+use carrick_sync::{Locked, Mutex};
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -99,7 +100,7 @@ where
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC) && !wrong!(OpenatForgetsCloexec));
     let mut number = None;
-    open.open_new(
+    let got = open.open_new(
         cx,
         |cx| &mut cx.at,
         numbers,
@@ -110,7 +111,11 @@ where
             let file = Ref::new(&mut cx.at, &linux.files, file).or(Err(Errno::ENOMEM))?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
-    )?;
+    );
+    if got.is_err() && number.is_some() && wrong!(AnOpenKeepsItsNumber) {
+        let _kept = open.dup(&mut cx.at, Fd::STDIN, numbers, CloseOnExec(false));
+    }
+    got?;
     Ok(must(number, "it has a number, or it isn't open"))
 }
 /// What becomes of the last name.
@@ -133,6 +138,8 @@ fn opened<S: Sys, C: Cpu>(
     let kind = found.there.as_ref().map(|there| there.attr.kind);
     let kind = at_the_end(how, flags, kind, found.wants)?;
     let there = found.there()?;
+    #[cfg(carrick_planted)]
+    let kept_attr = there.attr;
     let begin = Next(Position::START);
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.node), Access::Neither),
@@ -155,7 +162,10 @@ fn opened<S: Sys, C: Cpu>(
         How::Nameless { .. } => return Err(Errno::EROFS.into()),
     };
     let (now, kept) = remembered(flags);
-    Ok(OpenFile::opened(what, access, now, kept))
+    let open = OpenFile::opened(what, access, now, kept);
+    #[cfg(carrick_planted)]
+    let open = open.with_kept_attr(kept_attr);
+    Ok(open)
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
@@ -274,8 +284,9 @@ pub(crate) fn fchdir<S: Sys>(
         return Err(Errno::EBADF.into());
     }
     let node = node_of(&file).ok_or(Errno::ENOTDIR)?;
-    let attr = node.attr(&mut cx.at, &cx.me, Until::default());
-    let attr = attr.map_err(|why| early(cx, me, why, Errno::ENOTDIR))?;
+    let attr = node
+        .attr(cx, me)
+        .map_err(|why| why.into_early(Errno::ENOTDIR))?;
     goes_into(cx, me, There { node, attr })
 }
 /// The process is there from now on, if that is a folder that it may go through.
@@ -303,7 +314,7 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let place = me.process.paths.now(&mut cx.at);
-    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, me, why))?;
+    let way = way_to(&mut Steps::new(cx, me), place).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }
@@ -347,8 +358,8 @@ fn way_of<S: Sys>(
         Some(path) => link_at(cx, me, folder, path)?,
         None => itself(cx, me, folder)?,
     };
-    let way = link.target(&mut cx.at, &cx.me, Until::default());
-    let way = way.map_err(|why| early(cx, me, why, Errno::ENOENT))?;
+    let way = link.target(cx, me);
+    let way = way.map_err(|why| why.into_early(Errno::ENOENT))?;
     put(cx, to.first(way.len())?, &way)
 }
 fn link_at<S: Sys>(

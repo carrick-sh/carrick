@@ -242,6 +242,10 @@ carrick_wire::mistakes! {
     AWalkKeepsItsCpu => [
         "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Walked",
         "carrick-ladder a_long_change_gives_way" says "a long change gives way: Advises"];
+    /// Somebody asks whether a page of shared memory is there, and hears only of those that this space has touched itself.
+    OnlyItsOwnPagesAreThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// The same of a page of an image, which is always there.
+    AnImagesPagesArentThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
     /// Whoever looks for a mapping goes over all of them in one hold of the list.
     ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
         says "how often it gives way: Searched"];
@@ -954,4 +958,20 @@ carrick_wire::mistakes! {
     /// to there, shows it again.
     AMoveMeetsWhatWasThere => ["carrick-ladder moves::nothing_old_is_seen_again" says "after a move"];
     AGrownPartIsOld => ["carrick-ladder moves::nothing_old_is_seen_again" says "in a mapping that got longer"];
+    /// A page fault over an object skips the planted wait gate, so stumble and kills can't stop there.
+    AnObjectPageNeverWaits => [
+        "carrick-ladder objects::pauses::an_object_page_waits_without_the_layout" says "object page wait",
+        "carrick-ladder a_kill_ends_file_and_page_waits" says "one_position has no object-page waits"];
+    /// After a page fault meets a fork, mprotect, or mremap, it waits for the object page while still holding `Space::change`.
+    APageWaitHoldsChange => [
+        "carrick-ladder objects::pauses::an_object_page_wait_holds_no_change_lock"
+            says "unmap blocked on ChangeL across object page wait"];
+    /// Waiting for an object page keeps list and page-table frames pinned instead of giving back all cached supplies.
+    APageWaitKeepsSupplies => [
+        "carrick-ladder objects::pauses::an_object_page_wait_keeps_no_supplies"
+            says "kept 4 frames pinned while parked"];
+    /// Waiting for an object page uses `Until::default()` and ignores fatal signals like SIGQUIT.
+    APageWaitIsDeafToSignals => [
+        "carrick-guest-linux paths::tests::a_fatal_signal_ends_a_page_wait"
+            says "signal did not end the wait"];
 }

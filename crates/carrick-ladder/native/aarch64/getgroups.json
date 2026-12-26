@@ -1,0 +1,26 @@
+{
+  "program": "getgroups",
+  "arch": "aarch64",
+  "program_sha256": "a092c5f5c8da66ec2816f780b07d312259bbf9290b82f9ef9c9ee13dff4e0fbf",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 523,
+  "stdout_sha256": "bff4b0caa26ff83039d0aab9dac4744815ba3e560c20819110a4c4e18620e524",
+  "stdout": "the groups of a program\n  how many 1\n  with room for more 1\n    0\n  nothing behind them 1\nmore or less room\n  none, and no place 1\n  one too few -22\n  exactly enough 1\n  far too much 1\n  the largest number that isn't negative 1\n  less than none -22\n  the smallest number -22\n  none, and an upper half 1\nno place\n  nothing is there -14\n  the kernel's -14\n  one may only read there -14\n  has anybody written there 0\n  less than none, and no place -22\na child\n  how many 1\n  with room for more 1\n    0\n  nothing behind them 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b04397ec4c9a9a6e5c2d928610cd20a75f848ea3a6ba392aab291c25493b5dbb",
+    "noticed": [
+      64,
+      158,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

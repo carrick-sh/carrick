@@ -498,3 +498,73 @@ fn a_seek_says_where_it_goes() {
         stop(host)
     })
 }
+
+/// An open file never caches its attributes or size from `open`: `fstat`, `read`, `pread64`,
+/// `lseek(SEEK_END)`, and `ioctl(FIONREAD)` each ask `carrick-files::Node::attr` anew.
+#[cfg(carrick_planted)]
+#[test]
+fn an_open_file_asks_its_attributes_each_time() {
+    use carrick_files::later::{Op, count};
+    const FIONREAD: u32 = 0x541b;
+    alone(
+        "read::tests::an_open_file_asks_its_attributes_each_time",
+        || {
+            let mut texts = Texts::default();
+            let path = texts.at("/numbers");
+            let buf = DATA + 1024;
+            let gates: [u32; 6] = core::array::from_fn(|i| DATA + 2048 + (i as u32) * 8);
+            let steps = [
+                call(SYS_OPEN, [path, 0]),
+                Step::Load(gates[0].into()),
+                call(SYS_FSTAT, [FILE, buf]),
+                Step::Load(gates[1].into()),
+                call(SYS_READ, [FILE, buf, 16]),
+                Step::Load(gates[2].into()),
+                call(SYS_PREAD64, [FILE, buf, 16, 0]),
+                Step::Load(gates[3].into()),
+                call(SYS_LSEEK, [FILE, 0, END]),
+                Step::Load(gates[4].into()),
+                call(SYS_IOCTL, [FILE, FIONREAD, buf]),
+                Step::Load(gates[5].into()),
+            ];
+            let mut host = boot_on(1);
+            for gate in gates {
+                host.hold(gate.into());
+            }
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(
+                &mut host,
+                numbers(64),
+                1,
+                [0, 1, 0],
+                &program(&steps, &texts.0),
+            );
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 1, "stopped after open");
+            let calls = [
+                "fstat",
+                "read",
+                "pread64",
+                "lseek(SEEK_END)",
+                "ioctl(FIONREAD)",
+            ];
+            for (i, name) in calls.iter().enumerate() {
+                let before = count(Op::Attr);
+                host.let_go(gates[i].into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(host.held().len(), 1, "stopped after {name}");
+                let after = count(Op::Attr);
+                assert!(
+                    after > before,
+                    "{name} asks the file's attributes each time (before={before}, after={after})"
+                );
+            }
+            host.let_go(gates[5].into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+            let answers = mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+            assert_eq!(answers, [FILE.into(), 0, 16, 16, 64 * 8, 0]);
+            stop(host)
+        },
+    )
+}

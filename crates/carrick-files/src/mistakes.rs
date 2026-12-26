@@ -30,8 +30,14 @@ carrick_wire::mistakes! {
     ALinkHasNoSize => ["carrick-ladder attr_says_what_was_packed" says "what link is"];
     /// A program that copies a tree doesn't see that two names are one file, and copies it twice.
     EachFileHasOneName => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
+    /// A tree has one file less than there are, because its root has no name.
+    NobodyCountsTheRoot => ["carrick-ladder whatever_is_in_a_tree_knows_how_much_there_is" says "how much there is around /"];
     /// A text or a folder can be started as a program.
     AnythingRuns => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
     /// When memory runs out, a program hears that its image is broken.
     NoMemoryIsDamage => ["carrick-ladder without_memory_nothing_is_damaged" says "no memory for a link's way"];
+    /// A file operation skips the planted wait gate, so stumble and kills can't stop there.
+    AFileWaitIsSkipped => [
+        "carrick-ladder every_file_op_waits_and_hears_a_kill" says "waits at",
+        "carrick-ladder a_kill_ends_file_and_page_waits" says "folder_numbers has no file waits"];
 }

@@ -99,6 +99,9 @@ pub struct Memory<S: Sys> {
     pub(crate) objects: Pool<MemObject<S>>,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
+    /// Always-open gate for slice 3 file and object-page waits (3.12).
+    #[cfg(carrick_planted)]
+    pub later: crate::later::Later<S>,
 }
 impl<S: Sys> Memory<S> {
     /// Takes the start of `free` for two tables of its own: a bit for each place that a stack can have, and 4 bytes for
@@ -122,6 +125,8 @@ impl<S: Sys> Memory<S> {
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
             images,
+            #[cfg(carrick_planted)]
+            later: crate::later::Later::new(),
         }
     }
     /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor

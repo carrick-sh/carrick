@@ -2,9 +2,9 @@
 //! of a page that one may only read. `half_there` asks real Linux about each of these, and on arm64 only about those that are whole there
 //! too.
 use crate::{
-    ChildTid, ControlNumber, CpuMask, FdWord, InAnInt, ParentTid, PollEvents, Rlimit, Seconds,
-    SigAction, SigChild, SigStack, SigWhat, SignalSet, StatArm, StatX86, Statx, Sysinfo,
-    ThreadName, TimeSpec, TimeVal, TimeZone, Utsname, WaitStatus, Word,
+    ChildTid, ControlNumber, CpuMask, FdWord, Gid, InAnInt, InMemory, ParentTid, PollEvents,
+    Rlimit, Seconds, SigAction, SigChild, SigStack, SigWhat, SignalSet, StatArm, StatX86, Statfs,
+    Statx, Sysinfo, ThreadName, TimeSpec, TimeVal, TimeZone, Utsname, WaitStatus, Word,
 };
 use carrick_wire::{Record, check};
 
@@ -27,9 +27,9 @@ macro_rules! gives {
     )*)*};
 }
 gives! {
-    u8: [FdWord; 2] CpuMask Rlimit SigAction SigStack SignalSet StatArm StatX86 Statx Sysinfo ThreadName TimeSpec TimeZone
-        Utsname;
+    u8: [FdWord; 2] CpuMask InMemory Rlimit SigAction SigStack SignalSet StatArm StatX86 Statfs Statx Sysinfo ThreadName TimeSpec
+        TimeZone Utsname;
     u16: PollEvents;
-    u32: ChildTid ControlNumber InAnInt ParentTid SigChild SigWhat WaitStatus;
+    u32: ChildTid [Gid; 1] ControlNumber InAnInt ParentTid SigChild SigWhat WaitStatus;
     u64: Seconds TimeVal Word;
 }
