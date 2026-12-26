@@ -28,6 +28,14 @@ impl Law for Links {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
+/// Which way somebody goes through a list.
+#[derive(Clone, Copy)]
+pub(crate) enum Way {
+    /// From the oldest on. It meets those too that come meanwhile.
+    ToTheNewest,
+    /// From the newest on. So whatever comes meanwhile is behind it, and it comes to an end however many do.
+    ToTheOldest,
+}
 /// It takes a lock of its own for each step, and calls nothing meanwhile but `live`.
 pub(crate) trait List: Sync {
     /// # Safety
@@ -36,10 +44,11 @@ pub(crate) trait List: Sync {
     /// # Safety
     /// `old` is in this list.
     unsafe fn leave(&self, at: &mut At<'_, Drain>, old: NonNull<Links>);
-    /// The first one after `last` that is `live`, or the first of all. `last` is in this list.
-    fn after(
+    /// The first one that is `live` on the way from `last`, or from where the way begins. `last` is in this list.
+    fn next(
         &self,
         at: &mut At<'_, Drain>,
+        way: Way,
         last: Option<NonNull<Links>>,
         live: &dyn Fn(NonNull<Links>) -> bool,
     ) -> Option<NonNull<Links>>;
@@ -74,20 +83,25 @@ impl<S: Sys> List for Live<S> {
             }
         })
     }
-    fn after(
+    fn next(
         &self,
         at: &mut At<'_, Drain>,
+        way: Way,
         last: Option<NonNull<Links>>,
         live: &dyn Fn(NonNull<Links>) -> bool,
     ) -> Option<NonNull<Links>> {
         self.0.with(at, |ends, _| {
+            let from = |links: &Links| match way {
+                Way::ToTheNewest => links.after.get(),
+                Way::ToTheOldest => links.before.get(),
+            };
             // SAFETY: as above.
-            let after = |links: NonNull<Links>| unsafe { links.as_ref() }.after.get();
-            let mut next = last.map_or(ends.after.get(), after);
+            let behind = |links: NonNull<Links>| from(unsafe { links.as_ref() });
+            let mut next = last.map_or_else(|| from(ends), behind);
             while let Some(links) = next
                 && !live(links)
             {
-                next = after(links)
+                next = behind(links)
             }
             next
         })

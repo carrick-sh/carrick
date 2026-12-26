@@ -156,6 +156,28 @@ pub mod must_not_compile {
     /// ```
     pub mod allocate_under_a_spinlock {}
 
+    /// Whoever finds no memory looks through the lists of all spaces for pages that nobody has used. With one of them, nobody could.
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Frames;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, frames: &Frames<Fake>, at: &mut At<ChangeL>, me: &Current<Fake>) {
+    ///     layout.write(at, me, |_, at| frames.take(at).is_ok());
+    /// }
+    /// ```
+    /// Before it:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Frames;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, frames: &Frames<Fake>, at: &mut At<ChangeL>, me: &Current<Fake>) {
+    ///     let new = frames.take(at);
+    ///     layout.write(at, me, |_, _| new.is_ok());
+    /// }
+    /// let _: fn(&_, &_, &mut At<ChangeL>, &Current<Fake>) = f;
+    /// ```
+    pub mod allocate_under_the_layout_lock {}
+
     /// ```compile_fail,E0061
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_kernel::{Loan, OldSpace};

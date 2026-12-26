@@ -2,11 +2,11 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Sys,
-    frames::{Got, Run, may_run_out, on_its_way},
+    frames::{Got, Known, NotAtOnce, Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
-use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
+use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
@@ -117,7 +117,7 @@ impl<S: Sys> Heap<S> {
         Ok(())
     }
     /// It holds anything, because whoever had it last didn't clean up.
-    pub(crate) fn take<H: MaySleep>(
+    pub(crate) fn take<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         from: &Frames<S>,
@@ -126,6 +126,42 @@ impl<S: Sys> Heap<S> {
         if !wrong!(APieceComesUnasked) {
             may_run_out::<S>()?
         }
+        self.take_asked(at, from, size)
+    }
+    /// The same if there is one right now, for whoever has a space's list.
+    pub(crate) fn take_at_once<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &Frames<S>,
+        size: Size,
+    ) -> Result<Piece<S>, NotAtOnce> {
+        may_run_out::<S>()?;
+        let piece = match self.spare_piece(at, from, size) {
+            Some(piece) => piece,
+            None => {
+                let run = from.one_at_once(at)?;
+                self.cut(at, from, size, run)
+            }
+        };
+        Ok(Heap::goes_out(piece, size))
+    }
+    /// There was none at once, and now its taker has let go of the list.
+    pub(crate) fn take_after<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &Frames<S>,
+        size: Size,
+        why: NotAtOnce,
+    ) -> Result<Piece<S>, NoMemory> {
+        why.may_come()?;
+        self.take_asked(at, from, size)
+    }
+    fn take_asked<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &Frames<S>,
+        size: Size,
+    ) -> Result<Piece<S>, NoMemory> {
         let piece = match self.spare_piece(at, from, size) {
             Some(piece) => piece,
             None => {
@@ -141,14 +177,18 @@ impl<S: Sys> Heap<S> {
                 }
             }
         };
+        Ok(Heap::goes_out(piece, size))
+    }
+    /// It was spare, or is the first of a new page.
+    fn goes_out(piece: NonNull<u8>, size: Size) -> Piece<S> {
         // SAFETY: it was spare, and now it's ours.
         unsafe { check_poison(piece, size.bytes()) };
         S::count(Count::PieceOut);
-        Ok(Piece {
+        Piece {
             at: piece,
             size,
             from: PhantomData,
-        })
+        }
     }
     fn spare_piece<H: MaySleep>(
         &self,
@@ -207,7 +247,10 @@ impl<S: Sys> Heap<S> {
             unsafe { spare.pieces.push(piece) }
             let out = spare.out.checked_sub(1);
             spare.out = must(out, "PAGE: a piece came back that wasn't out");
-            check(!frames.let_go(page), "PAGE: a piece without a page");
+            check(
+                !frames.let_go(page, Known::Nothing),
+                "PAGE: a piece without a page",
+            );
             if frames.is_shared(page) {
                 return false;
             }
@@ -299,7 +342,7 @@ pub(crate) enum Room<S: Sys> {
 }
 impl<S: Sys> Room<S> {
     /// It holds anything.
-    pub(crate) fn new<H: MaySleep>(at: &mut At<'_, H>, what: Layout) -> Result<Self, NoMemory> {
+    pub(crate) fn new<H: MayAllocate>(at: &mut At<'_, H>, what: Layout) -> Result<Self, NoMemory> {
         let memory = S::memory();
         if let Some(size) = Size::of(what) {
             return Ok(Room::Piece(memory.heap.take(at, &memory.frames, size)?));

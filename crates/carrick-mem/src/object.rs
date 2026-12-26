@@ -5,7 +5,7 @@ use crate::{
     space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, MayWaitForever, PagesL};
+use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, PagesL};
 use carrick_wire::{check, image::FileBytes, must, wrong};
 use core::ptr;
 
@@ -192,7 +192,7 @@ pub(crate) struct Everybodys<'a, S: Sys> {
 /// An object's list for 2 MiB without pages, and its place among the others. Both are taken before the lock.
 pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
 impl<S: Sys> NewBlock<S> {
-    pub(crate) fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
+    pub(crate) fn take<H: MayAllocate>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
         let room = Vacant::new(at)?;
         Ok(NewBlock(room, List::new(S::memory().frames.take(at)?)))
     }

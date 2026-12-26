@@ -86,7 +86,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **LEAVE** | A thread is a member of its process until its last act. The end status travels with the event | Type: `Members`, `Sole`, `Closed(End)`. Test: exec beside a sibling at each stage of leaving |
 | **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed. Nobody lets go of the list of mappings before that, unless the list says that a longer change isn't over | Type: `Tables` is private. Check: a dropped `Shootdown`, and `LayoutLock` each time that somebody lets go of the list. Test: freed frames are poisoned |
 | **RANK** | Locks have one order, and no sleep happens under a spinlock. **Releasing takes the token too:** nothing that owns a place in a gate is released by `Drop` | Type: the wrong order doesn't build, and nor does a spinlock at a level that may sleep. Check: a forgotten release |
-| **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
+| **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed and nobody has a space's list. If there is no memory, somebody looks through all those lists for pages that nobody has used | Type: constructors take `&mut At<H: MayAllocate>`, and name the machine whose memory they use. With a list, a thread hears only whether there is some at once: `NotAtOnce` can't become `NoMemory` |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality. `carrick-wire` may hold one file of numbers per CPU, because both sides of the VM need them | Test: `cargo metadata`, and the kernel file's symbols |
 | **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. A Linux call declares its arguments with `arguments!`, and two of them that change places don't build. Lint: `arithmetic_side_effects`, and `bare.rs` for signatures and fields |
@@ -400,21 +400,21 @@ pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn
 pub struct Memory<S: Sys> { pub frames: Frames<S>, pub stacks: Stacks<S>, /* private: the heap, and the pools of `Space` and `MemObject` */ }
 impl<S: Sys> Memory<S> {  // slice 1: `new` had the boot record; the last two are new
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S>;  // unused frames, still zero. Takes the first ones for its own table
-    pub fn keep<T: Send + Sync + 'static, H: MaySleep>(&'static self, at: &mut At<H>, v: T) -> Result<&'static T, NoMemory>;  // for ever
-    pub fn keep_zeroed<T: carrick_wire::Atomics + 'static, H: MaySleep>(&'static self, at: &mut At<H>, n: usize) -> Result<&'static [T], NoMemory>;
+    pub fn keep<T: Send + Sync + 'static, H: MayAllocate>(&'static self, at: &mut At<H>, v: T) -> Result<&'static T, NoMemory>;  // for ever
+    pub fn keep_zeroed<T: carrick_wire::Atomics + 'static, H: MayAllocate>(&'static self, at: &mut At<H>, n: usize) -> Result<&'static [T], NoMemory>;
     pub unsafe fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check: all other CPUs are idle
 }
-impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // zeroed
+impl<S: Sys> Frames<S> { pub fn take<H: MayAllocate>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // zeroed
 impl<S: Sys> Stacks<S> {
-    pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<KernelStack, NoMemory>;
+    pub fn take<H: MayAllocate>(&self, at: &mut At<H>) -> Result<KernelStack, NoMemory>;
     pub fn give(&self, at: &mut At<Drain>, stack: KernelStack);
 }
 pub trait Pooled: Send + Sync + 'static { fn last(&mut self, at: &mut At<Drain>); }  // its last `Ref` has gone
-impl<T: Pooled> Ref<T> { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
+impl<T: Pooled> Ref<T> { pub fn new<H: MayWaitForever>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
 impl<T: Pooled> Pool<T> {
     pub const fn new<S: Sys>() -> Pool<T>;  pub fn live(&self) -> usize;
     /// With a list of the live ones, for whoever has to look at each: two pointers more for an object, and a short lock.
-    pub fn listed<S: Sys, H: MaySleep>(at: &mut At<H>) -> Result<Pool<T>, NoMemory>;
+    pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<H>) -> Result<Pool<T>, NoMemory>;
     pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
 }
 
@@ -454,7 +454,7 @@ pub enum AccessError { Killed(Killed), NoMemory, Fault { done: usize } }  // sli
 // private to the crate, slice 1
 struct Heap<S: Sys> { sizes: [Locked<OneSize, HeapL, S>; 7] }  // 64 to 4,096 bytes. Every pool takes from here
 struct Run<S: Sys> { first: Frame, n: u8, .. }  // 2ⁿ neighbours with one owner, n up to 9
-impl<S: Sys> Frames<S> { fn take_run<H: MaySleep>(&self, at: &mut At<H>, n: u8) -> Result<Run<S>, NoMemory>; }
+impl<S: Sys> Frames<S> { fn take_run<H: MayAllocate>(&self, at: &mut At<H>, n: u8) -> Result<Run<S>, NoMemory>; }
 struct PageSlot<S: Sys> { word: u64, .. }  // an `Option<PageRef>` in 8 bytes: 0, or twice the frame's number, plus 1 for an image's
 pub struct Shootdown<'s, S: Sys> { space: &'s Space<S>, range: Option<VaRange>, pages: [PageSlot<S>; 64], used: usize }
 impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut At<H>); }  // doesn't build while a spinlock is held. Empty after it

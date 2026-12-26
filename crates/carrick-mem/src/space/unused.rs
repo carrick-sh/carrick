@@ -13,8 +13,17 @@
 //! still zeros. The space's list is held alone from the first look to the last, and whoever touches the page meanwhile waits for it.
 //!
 //! **Whoever is refused has seen them all.** A look lets go of the list between two turns, and meanwhile pages may come to where it has
-//! been: with a touch, or with a move. Each time that they do, a count goes up in the same hold ([`CameAlong`]). So the look hears of it
+//! been: with a touch, or with a move. Each time that they do, a count goes up in the same hold ([`CameAlong`](crate::frames::CameAlong)). So the look hears of it
 //! in the end, and nobody is refused before another one.
+//!
+//! Two spaces may have such a page, after a fork. It can't go back then, because that would bring no memory, and it could as soon as one
+//! of the two lets go of it. That counts as well, and a look that has met such a page hears of that too.
+//!
+//! **And it comes to an end.** It goes from the newest space to the oldest, so it never meets one that was made after it began. While
+//! somebody looks, no fork shares such a page: it first gives back what its own space hasn't used
+//! ([`gives_back_first`](Space::gives_back_first)). So each of them can stop being shared once, and not once for each child of a program
+//! that has one after the other. A fork that was on its way already has its space in the list. If the look was there before the pages,
+//! it hears of them as of a move.
 //!
 //! Several CPUs may look at the same time. Whoever comes to a space second finds no note where the first one was. But the first one's CPU
 //! has said by then that it gives memory, so the second one waits for that in line.
@@ -23,7 +32,7 @@
     reason = "a program may write to the page while somebody reads it"
 )]
 use super::*;
-use crate::frames::{CameAlong, Memory};
+use crate::frames::{Memory, Seen};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Once so many have gone back, whoever needs memory tries again.
@@ -34,7 +43,7 @@ pub(crate) enum Looked {
     /// Some have gone back, so there may be memory now.
     GaveBack,
     /// Somebody has used each of them that there were at that count, or more than one space has it.
-    AllAreUsed(CameAlong),
+    AllAreUsed(Seen),
     /// It was killed before it had seen them all.
     IsKilled,
 }
@@ -75,7 +84,11 @@ impl<S: Sys> Memory<S> {
     /// It isn't a part of its caller's frame, because hardly anybody comes here.
     #[inline(never)]
     pub(crate) fn gives_back_unused(&self, at: &mut At<'_, ChangeL>) -> Looked {
-        let (seen, some_are_left) = self.frames.may_have_unused(at);
+        let (came, some_are_left) = self.frames.may_have_unused(at);
+        let seen = Seen {
+            came,
+            met_held: false,
+        };
         if !some_are_left || wrong!(NobodyLooksForUnusedPages) {
             return Looked::AllAreUsed(seen);
         }
@@ -85,12 +98,18 @@ impl<S: Sys> Memory<S> {
         &self,
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
-        seen: CameAlong,
+        mut seen: Seen,
     ) -> Looked {
         let mut finds = Finds::nothing();
         let mut last: Option<Ref<Space<S>>> = None;
         let ended = loop {
-            let Some(space) = S::memory().spaces.after(&mut at.lend(), last.as_ref()) else {
+            let (spaces, at) = (&S::memory().spaces, &mut *at);
+            let next = if wrong!(ALookMeetsWhatCameLater) {
+                spaces.after(&mut at.lend(), last.as_ref())
+            } else {
+                spaces.before(&mut at.lend(), last.as_ref())
+            };
+            let Some(space) = next else {
                 break Looked::AllAreUsed(seen);
             };
             // It has one space at a time. The one before may be a refused program's, and then all in line for memory wait until it has
@@ -110,20 +129,43 @@ impl<S: Sys> Memory<S> {
                 break Looked::AllAreUsed(seen);
             }
         };
-        if let Looked::AllAreUsed(seen) = ended
-            && (!finds.is_held || wrong!(AHeldPageIsForgotten))
-        {
-            self.frames.has_no_unused(at, seen)
+        let is_through = matches!(ended, Looked::AllAreUsed(_));
+        if is_through && (!finds.is_held || wrong!(AHeldPageIsForgotten)) {
+            self.frames.has_no_unused(at, seen.came)
         }
         if finds.gone > Pages(0) {
             // They're on their way back on this CPU, and somebody waits for them.
             S::pauses(at);
             return Looked::GaveBack;
         }
-        ended
+        seen.met_held = finds.is_held;
+        if is_through {
+            Looked::AllAreUsed(seen)
+        } else {
+            ended
+        }
     }
 }
 impl<S: Sys> Space<S> {
+    /// For a fork, before it shares anything. Its caller has `change`.
+    ///
+    /// Somebody may have met pages that this space and an older child have, and now they are ours alone. If they were shared again before
+    /// the next look, that wouldn't get them either, and so on with each child.
+    pub(super) fn gives_back_first(
+        &self,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+    ) -> Result<(), Killed> {
+        if !S::memory().frames.somebody_looks(at) || wrong!(AForkSharesWhatSomebodyWants) {
+            return Ok(());
+        }
+        let mut finds = Finds::nothing();
+        self.gives_back_unused(at, me, &mut finds)?;
+        if finds.gone > Pages(0) {
+            S::pauses(at)
+        }
+        Ok(())
+    }
     /// One turn in each hold of the list, or a few blocks without such a page. After as many holds as 2 MiB have turns, it's the others'
     /// turn.
     fn gives_back_unused(
@@ -238,28 +280,19 @@ impl<S: Sys> Block<S> {
         Block {
             list,
             is_open: false,
-            unused: 0,
         }
     }
-    /// The same for a child, which has the same pages. Whichever of the two is left in the end can give back what nobody has used.
+    /// The same for a child, which has the same pages.
     pub(super) fn share(&self) -> Block<S> {
-        Block {
-            list: self.list.share(),
-            is_open: false,
-            unused: if wrong!(AChildForgetsWhatCameAlong) {
-                0
-            } else {
-                self.unused
-            },
-        }
+        Block::new(self.list.share())
     }
     /// Bare: which of the turns of a block.
     pub(super) fn has_unused(&mut self, turn: usize) {
-        self.unused |= 1 << turn
+        self.list.has_unused(turn)
     }
     /// Maybe: a look has gone by since, or they have moved away.
     pub(super) fn has_any_unused(&self) -> bool {
-        self.unused != 0
+        self.list.unused() != 0
     }
     /// Pages have moved here, and some of them may be such pages. The notes where they were go with the next look.
     pub(super) fn notes_unused(&mut self, pages: VaRange) {
@@ -274,7 +307,7 @@ impl<S: Sys> Block<S> {
     ///
     /// Bare: which of the turns of a block.
     fn first_unused(&self, from: usize) -> Option<usize> {
-        (from..SLOTS / AT_ONCE).find(|turn| self.unused & 1 << turn != 0)
+        (from..SLOTS / AT_ONCE).find(|turn| self.list.unused() & 1 << turn != 0)
     }
 }
 impl<S: Sys> Front<S> {
@@ -340,7 +373,7 @@ impl<S: Sys> Front<S> {
     }
     /// Bare: which of the turns of a block.
     fn settled(&mut self, nr: BlockNr, turn: usize) {
-        must(self.blocks.get_mut(&nr), NO_SLOT).unused &= !(1 << turn)
+        must(self.blocks.get_mut(&nr), NO_SLOT).list.settled(turn)
     }
     /// All in one block, whose list no other space has.
     fn slots_mut(&mut self, turn: VaRange) -> &mut [PageSlot<S>] {

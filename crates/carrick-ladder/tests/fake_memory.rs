@@ -38,7 +38,7 @@ use carrick_mem::{
     MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pool, Pooled, Ref, Source, Sys,
     TouchError, Transfer, Vacant,
 };
-use carrick_sync::{At, Current, Drain, Law, LayoutL, Level, Locked, ObjectL, Top, Word};
+use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
@@ -4896,12 +4896,14 @@ impl Needs {
         }
     }
 }
-/// All that is free, for as long as somebody has this. It leaves the spaces alone: whoever has a space's list doesn't look for pages in
-/// others that came along.
+/// All that is free, for as long as somebody has this. It leaves the spaces alone, with all that came along there.
 fn all_frames(cx: &mut Cx) -> Vec<Counted<Fake>> {
     cx.drain();
-    let mut at = cx.at.lend::<LayoutL>();
-    iter::from_fn(|| memory().frames.take(&mut at).ok()).collect()
+    let next = || {
+        let is_there = memory().frames.free(&mut cx.at.lend()) > Pages(0);
+        is_there.then(|| memory().frames.take(&mut cx.at).expect("it's free"))
+    };
+    iter::from_fn(next).collect()
 }
 /// A space with so many pages, on no CPU.
 fn large(cx: &mut Cx, n: usize) -> Ref<Space> {

@@ -370,8 +370,8 @@ carrick_wire::mistakes! {
     /// Whoever looks for unused pages waits for a space's list, and still has the space before it. Everybody in line for memory may wait for
     /// that one, and one of them may have the list.
     ALookKeepsTheSpaceBefore => ["carrick-ladder unused::a_look_has_one_space_at_a_time" says "a space that somebody has looked through keeps"];
-    /// A page that a child has too can't go yet, and nobody looks at it ever again.
-    AHeldPageIsForgotten => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
+    /// A page that a child has too can't go yet. So whoever comes next needn't look, and doesn't hear that the child lets go of it.
+    AHeldPageIsForgotten => ["carrick-ladder unused::pages_of_two_become_ones_own" says "it was refused, and"];
     /// The same goes for one that a child has got with its list.
     AChildForgetsWhatCameAlong => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
@@ -404,6 +404,34 @@ carrick_wire::mistakes! {
     ASharedListCountsAsOwn => ["carrick-ladder unused::nobody_looks_again_for_pages_of_two" says "it looks again, for pages that can't go back"];
     /// After a look that found nothing the count is 0 again. A longer look sees the same number as at its beginning, and new pages came.
     TheCountBeginsAnew => ["carrick-ladder unused::a_look_ends_long_after_another" says "it was refused, and there are"];
+    /// Two programs have such pages, and somebody who looks for memory meets them. Then one of the two lets go of them, and he is refused:
+    /// nobody says that they could go back now.
+    NobodyHearsWhatIsAlone => ["carrick-ladder unused::pages_of_two_become_ones_own" says "it was refused, and"];
+    /// The CPU that lets go of them says so only once its list is empty, and nobody in line waits for that.
+    NobodyWaitsForWhatIsAlone => ["carrick-ladder unused::pages_of_two_become_ones_own" says "it was refused, and"];
+    /// Such pages move to where somebody has looked, and then they are only one program's. He hasn't met them, so he is refused.
+    OnlyWhatItMetCanBeAlone => ["carrick-ladder unused::pages_of_two_move_past_a_look" says "pages that moved past a look, and had two owners"];
+    /// Whoever needs memory looks again each time that such pages are only one program's from then on, also if he has met none that two have.
+    EverybodyLooksForWhatIsAlone => ["carrick-ladder unused::nobody_looks_again_for_what_he_has_met_alone"
+        says "it looks again, for pages that it has met"];
+    /// Somebody looks for memory, and a program has one child after the other. Each of them gets such pages too, before he has them.
+    AForkSharesWhatSomebodyWants => ["carrick-ladder unused::a_look_ends_beside_a_loop_of_forks"
+        says "it goes on looking as long as a program has children"];
+    /// The same, and each child comes behind all the others. So he never comes to the last one.
+    ALookMeetsWhatCameLater => ["carrick-ladder unused::a_look_ends_beside_a_loop_of_forks"
+        says "it goes on looking as long as a program has children"];
+    /// A child gets such pages after somebody has looked through it, and its parent lets go of them. Nobody tells him.
+    NobodyHearsOfAChild => ["carrick-ladder unused::a_child_gets_its_pages_past_a_look" says "it was refused, and a child has"];
+    /// A program ends while somebody looks through its space. All that it had goes when the look is over, and others are refused before that.
+    NobodyWaitsForWhoLooks => ["carrick-ladder unused::a_program_ends_in_the_middle_of_a_look"
+        says "it was refused, and a program has just ended"];
+    /// The same, and they are refused as the look is over, before its CPU has given anything back.
+    WhoHasLookedGivesNothing => ["carrick-ladder unused::a_program_ends_in_the_middle_of_a_look"
+        says "it was refused, and a program has just ended"];
+    /// Nobody has an unused page, and somebody has seen that. Whoever asks for memory next goes through all spaces again.
+    EachRefusalLooksAgain => ["carrick-ladder unused::whoever_is_refused_again_doesnt_look" says "nothing has come since the last look"];
+    /// A call that maps, unmaps or moves finds no memory in the middle of its work, where it can't look for such pages. So it fails.
+    AChangeIsRefusedAtOnce => ["carrick-ladder unused::a_change_gets_what_came_along" says "a change was refused after"];
     /// A look beside a change of rights doesn't flush for itself.
     ALookBesideAChangeDoesntFlush => ["carrick-ladder unused::a_look_beside_a_change_of_rights_flushes" says "a page is still there"];
     /// A fork finds no memory in the middle of its work, where it can't look for such pages. So it fails.

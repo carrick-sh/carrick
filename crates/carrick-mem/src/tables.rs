@@ -10,7 +10,7 @@ use crate::{
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
-use carrick_sync::{At, Law, Level, MaySleep};
+use carrick_sync::{At, Law, Level, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::{self, ManuallyDrop},
@@ -353,7 +353,7 @@ impl<S: Sys> Spare<S> {
         self.0.len()
     }
     /// Until there are so many. If one is missing, those that came stay here.
-    pub(crate) fn fill<H: MaySleep>(
+    pub(crate) fn fill<H: MayAllocate>(
         &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,
