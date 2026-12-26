@@ -213,6 +213,15 @@ carrick_wire::mistakes! {
     OutputsUseStrictRule => ["carrick stdio::tests::outputs_to_one_file_are_one_stream" says "outputs to the same file became two streams"];
     /// Every round starts from the smallest `InputId`, so an earlier ready input starves later ones.
     FirstInputAlwaysWins => ["carrick tap::tests::inputs_take_fair_turns" says "the first input took every turn before the second"];
+    /// Only the first waiter of each lent input is passed to `poll`, so an earlier reader of a named pipe misses its end behind a later open.
+    OnlyFrontWaiterIsPolled => ["carrick tap::tests::a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open"
+        says "an earlier reader of a named pipe missed its end"];
+    /// Leftover bytes are capped at 16 across active and dormant inputs alike, evicting by age even when a program still waits for them.
+    ActiveInputLosesItsRest => ["carrick tap::tests::active_inputs_keep_their_leftover_bytes_past_sixteen"
+        says "a live input lost its leftover bytes"];
+    /// A read that returns `WouldBlock` does not advance the round-robin turn, letting that input starve later ones.
+    WouldBlockKeepsTurn => ["carrick tap::tests::a_wouldblock_read_moves_the_turn_on"
+        says "WouldBlock kept the turn and starved the next input"];
     /// A second `Recv` of an input comes beside the first, and the host takes it.
     TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
         "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];
