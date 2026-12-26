@@ -98,8 +98,17 @@ impl Host {
     }
     /// The same for a CPU that is about to ring for the host, and this for each CPU.
     pub(super) const RINGS: u64 = Host::WOKEN + MAX_CPUS as u64;
+    /// The same for a CPU that is about to activate a space, and this for each CPU.
+    pub(super) const ACTIVATES: u64 = Host::RINGS + MAX_CPUS as u64;
     /// From here on the places are a test's own, for [`stops_at`].
-    pub const A_TESTS_OWN: u64 = Host::RINGS + MAX_CPUS as u64;
+    pub const A_TESTS_OWN: u64 = Host::ACTIVATES + MAX_CPUS as u64;
+    /// From now on this CPU stops when it's about to activate a space. It has no locks there.
+    pub fn hold_activates(&mut self, cpu: CpuId) {
+        self.hold(Host::ACTIVATES + u64::from(cpu.0))
+    }
+    pub fn let_go_activates(&mut self, cpu: CpuId) {
+        self.let_go(Host::ACTIVATES + u64::from(cpu.0))
+    }
     /// From now on this CPU stops when it's about to ring. The host hears nothing of what lies in its outbox then, and other CPUs go
     /// on. It has no locks there.
     pub fn hold_bell(&mut self, cpu: CpuId) {

@@ -20,7 +20,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "mprotect-file",
                 args: &["file"],
-                files: Files::Image,
+                files: Files::Of(Image::Small),
                 ..Case::plain("mprotect")
             })
         },

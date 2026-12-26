@@ -338,6 +338,8 @@ pub enum Stop<E> {
     /// There is no room for a block, even without any other.
     NoRoom(ArenaError),
     BadExit(usize),
+    /// A panic ended this CPU while it was running; its instruction may be done by half, so it never runs again.
+    Broken,
 }
 
 /// Guest-engine work performed during one bounded run.
@@ -471,6 +473,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
             Stop::Execute(ref e) => write!(f, "fails at: host launch {e:?}"),
             Stop::NoRoom(refused) => write!(f, "fails at: room for a block: {refused:?}"),
             Stop::BadExit(i) => write!(f, "fails at: exit index {i} outside the block"),
+            Stop::Broken => write!(f, "is broken after a panic"),
         }
     }
 }
@@ -1320,6 +1323,43 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
     reason = "each is a part of the CPU, and `Cpu` puts them together"
 )]
 pub fn run<'ram, X: ExecuteBlock>(
+    cpu: &mut CpuState,
+    monitor: &mut ExclusiveMonitor,
+    memory: &mut (dyn RunMemory<'ram> + '_),
+    executor: &mut X,
+    limits: BlockLimits,
+    budget: u64,
+    control: &RunControl,
+    dispatch_cache: &mut DispatchCache<X::Code>,
+) -> Report<X::Error> {
+    if cpu.broken {
+        return Report {
+            blocks: 0,
+            work: RunWork::default(),
+            undefined_el0_deliveries: 0,
+            pc: cpu.pc,
+            stop: Stop::Broken,
+        };
+    }
+    carrick_soft::guard_panic(cpu, |cpu| {
+        run_inner(
+            cpu,
+            monitor,
+            memory,
+            executor,
+            limits,
+            budget,
+            control,
+            dispatch_cache,
+        )
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a part of the CPU, and `Cpu` puts them together"
+)]
+fn run_inner<'ram, X: ExecuteBlock>(
     cpu: &mut CpuState,
     monitor: &mut ExclusiveMonitor,
     memory: &mut (dyn RunMemory<'ram> + '_),
@@ -5489,5 +5529,197 @@ mod tests {
             r_keep.work.stage1_walks, 0,
             "unrelated KEEP_VA outside 1 GiB leaf must stay warm with 0 stage-1 walks"
         );
+    }
+
+    /// A panic in memory, in a handler-executed instruction, in the block executor, or in the
+    /// counter callback leaves the CPU broken so every subsequent `run` does nothing and keeps
+    /// every register unchanged.
+    #[test]
+    fn a_cpu_that_panicked_never_runs_again() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::AtomicBool;
+
+        struct PanickingMemory {
+            inner: Flat,
+            fetch_fuse: AtomicBool,
+            write_fuse: AtomicBool,
+        }
+        impl RunMemory<'_> for PanickingMemory {}
+        impl GuestMemory for PanickingMemory {
+            fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+                self.inner.read(a, bytes)
+            }
+            fn fetch(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+                assert!(
+                    !self.fetch_fuse.swap(false, Ordering::SeqCst),
+                    "fetch fuse blown"
+                );
+                self.inner.fetch(a, bytes)
+            }
+            fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+                assert!(
+                    !self.write_fuse.swap(false, Ordering::SeqCst),
+                    "write fuse blown"
+                );
+                self.inner.write(a, bytes)
+            }
+        }
+
+        struct PanickingExecutor {
+            fuse: AtomicBool,
+        }
+        impl ExecuteBlock for PanickingExecutor {
+            type Error = &'static str;
+            type Code = TranslatedBlock;
+            fn prepare(
+                &mut self,
+                block: &TranslatedBlock,
+                arena: &CodeArena,
+                most: HostBytes,
+            ) -> Result<TranslatedBlock, ArenaError> {
+                GuestSemantics.prepare(block, arena, most)
+            }
+            fn execute(
+                &mut self,
+                kept: &KeptBlock,
+                block: &TranslatedBlock,
+                cpu: &mut CpuState,
+            ) -> Result<usize, &'static str> {
+                assert!(
+                    !self.fuse.swap(false, Ordering::SeqCst),
+                    "executor fuse blown"
+                );
+                GuestSemantics.execute(kept, block, cpu)
+            }
+        }
+
+        static COUNTER_FUSE: AtomicBool = AtomicBool::new(false);
+        fn panicking_counter() -> u64 {
+            assert!(
+                !COUNTER_FUSE.swap(false, Ordering::SeqCst),
+                "counter fuse blown"
+            );
+            42
+        }
+
+        const MOVZ_X0_1: u32 = 0xd280_0020;
+        const ADD_X0_X0_1: u32 = 0x9100_0400;
+        const STR_X0_X1: u32 = 0xf900_0020;
+        const MRS_X0_CNTPCT: u32 = 0xd53b_e020;
+
+        enum Kind {
+            FetchMemory,
+            HandlerWriteMemory,
+            ExecutorCallback,
+            CounterLoopCallback,
+            CounterHandlerCallback,
+        }
+
+        for kind in [
+            Kind::FetchMemory,
+            Kind::HandlerWriteMemory,
+            Kind::ExecutorCallback,
+            Kind::CounterLoopCallback,
+            Kind::CounterHandlerCallback,
+        ] {
+            let mut mem = PanickingMemory {
+                inner: Flat::default(),
+                fetch_fuse: AtomicBool::new(matches!(kind, Kind::FetchMemory)),
+                write_fuse: AtomicBool::new(matches!(kind, Kind::HandlerWriteMemory)),
+            };
+            let code: &[u32] = match kind {
+                Kind::FetchMemory | Kind::ExecutorCallback | Kind::CounterLoopCallback => {
+                    &[MOVZ_X0_1, ADD_X0_X0_1]
+                }
+                Kind::HandlerWriteMemory => &[STR_X0_X1, MOVZ_X0_1],
+                Kind::CounterHandlerCallback => &[MRS_X0_CNTPCT, MOVZ_X0_1],
+            };
+            mem.inner.code(ENTRY, code);
+            let mut cpu = el1();
+            cpu.write_operand(
+                crate::OperandRegister::Gpr(crate::Gpr::new(1).unwrap()),
+                crate::state::RegisterValue(0x9000),
+            );
+            if matches!(
+                kind,
+                Kind::CounterLoopCallback | Kind::CounterHandlerCallback
+            ) {
+                cpu.counter = crate::state::CounterSource::provider(panicking_counter, 0);
+                COUNTER_FUSE.store(true, Ordering::SeqCst);
+            }
+            if matches!(kind, Kind::CounterLoopCallback) {
+                cpu.pstate.daif = crate::state::InterruptMasks(0);
+                cpu.named.cntvctl = crate::state::SystemValue(1);
+                cpu.named.cntvcval = crate::state::SystemValue(100);
+            }
+            let mut monitor = ExclusiveMonitor::default();
+            let mut exec = PanickingExecutor {
+                fuse: AtomicBool::new(matches!(kind, Kind::ExecutorCallback)),
+            };
+            let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
+            let control = RunControl::default();
+
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                run(
+                    &mut cpu,
+                    &mut monitor,
+                    &mut mem,
+                    &mut exec,
+                    BlockLimits::default(),
+                    4,
+                    &control,
+                    &mut cache,
+                )
+            }));
+            assert!(caught.is_err(), "expected panic");
+            let at_panic = cpu.clone();
+
+            // Retry with normal control, with a pending kick, and with an unmasked IRQ.
+            let r1 = run(
+                &mut cpu,
+                &mut monitor,
+                &mut mem,
+                &mut exec,
+                BlockLimits::default(),
+                4,
+                &control,
+                &mut cache,
+            );
+            assert_eq!(r1.stop, Stop::Broken, "it ran again after a panic");
+            assert_eq!(r1.blocks, 0, "it ran again after a panic");
+            assert_eq!(cpu, at_panic, "registers changed after a panic");
+
+            control.kick();
+            let r2 = run(
+                &mut cpu,
+                &mut monitor,
+                &mut mem,
+                &mut exec,
+                BlockLimits::default(),
+                4,
+                &control,
+                &mut cache,
+            );
+            assert_eq!(r2.stop, Stop::Broken, "it ran again after a panic");
+            assert_eq!(r2.blocks, 0, "it ran again after a panic");
+            assert_eq!(cpu, at_panic, "registers changed after a panic");
+
+            cpu.pstate.daif = crate::state::InterruptMasks(0);
+            let with_irq = cpu.clone();
+            control.request_irq();
+            let r3 = run(
+                &mut cpu,
+                &mut monitor,
+                &mut mem,
+                &mut exec,
+                BlockLimits::default(),
+                4,
+                &control,
+                &mut cache,
+            );
+            assert_eq!(r3.stop, Stop::Broken, "it ran again after a panic");
+            assert_eq!(r3.blocks, 0, "it ran again after a panic");
+            assert_eq!(cpu, with_irq, "IRQ ran on a broken CPU");
+        }
     }
 }

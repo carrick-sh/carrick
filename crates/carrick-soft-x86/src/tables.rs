@@ -234,6 +234,7 @@ fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
                             } else {
                                 0
                             };
+                        let mut retries = 0u32;
                         while cur & needed != needed {
                             if words
                                 .compare_exchange(pa, cur, cur | needed)
@@ -241,6 +242,12 @@ fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
                             {
                                 cur |= needed;
                                 break;
+                            }
+                            if carrick_wire::wrong!(WalkCapsCasRetries) {
+                                retries += 1;
+                                if retries >= 64 {
+                                    return Err(HardwareFaultClass::NotPresent);
+                                }
                             }
                             let next =
                                 words.load(pa).map_err(HardwareFaultClass::DescriptorLoad)?;
