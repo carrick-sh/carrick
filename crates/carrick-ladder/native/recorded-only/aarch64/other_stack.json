@@ -1,0 +1,37 @@
+{
+  "program": "other_stack",
+  "arch": "aarch64",
+  "program_sha256": "a4d9209be97c21a51186d1b95f45db44cc49a8d6edbfb096f5c3caf42a71a6e5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1762,
+  "stdout_sha256": "d5d6f1849d3b559bc80a87b332b068d82d66306613c9118f7534644eaba914bd",
+  "stdout": "handlers run on the other stack\n    the first handler's frame\n      flags 0\n      at 1\n      size 65536\n    the frame of the one over it\n      flags 0\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nhandlers run on the program's own\n    the first handler's frame\n      flags 0\n      at 1\n      size 65536\n    the frame of the one over it\n      flags 0\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nSS_AUTODISARM, and handlers run on the other stack\n    the first handler's frame\n      flags 2147483648\n      at 1\n      size 65536\n    the frame of the one over it\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\na handler on the other stack\n    it writes another one into its frame\n      flags 0\n      at 2\n      size 65536\n    it writes SS_DISABLE\n      flags 2\n      at 0\n      size 0\n    a wrong flag\n      flags 0\n      at 1\n      size 65536\n    one that is too small\n      flags 0\n      at 1\n      size 65536\na handler on the program's own\n    it writes another one into its frame\n      flags 0\n      at 2\n      size 65536\n    it writes SS_DISABLE\n      flags 2\n      at 0\n      size 0\n    a wrong flag\n      flags 0\n      at 1\n      size 65536\n    one that is too small\n      flags 0\n      at 1\n      size 65536\na frame on the other stack, for a signal that comes while the thread is on it\n  it ends 64 bytes above the end of the stack\n    the handler has run, and its frame is at the same place 1\n    it ends with 0\n  it ends just there\n    the handler has run, and its frame is at the same place 1\n    it ends with 0\n  it ends 64 bytes below\n    the handler has run, and its frame is at the same place 1\n    it ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6f43fb5905afaf784048ccd86cf666df48b5c48fffec2d2f8fc3ff0473344ce6",
+    "noticed": [
+      64,
+      129,
+      131,
+      132,
+      134,
+      135,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

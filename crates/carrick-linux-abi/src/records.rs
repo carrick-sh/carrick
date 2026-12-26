@@ -71,6 +71,10 @@ record! {
 }
 impl Word {
     pub const ZERO: Word = Word(0);
+    /// `Some` if this word is a canonical user-half address.
+    pub const fn user_va(self) -> Option<UserVa> {
+        UserVa::new(self.0)
+    }
 }
 /// Any number is one.
 ///
@@ -1061,6 +1065,10 @@ impl SigAction {
             ..self
         }
     }
+    /// Restorer address as a register value (for arm64 `x30`). Any 64-bit value is safe in `x30`.
+    pub const fn restorer_reg(&self) -> crate::RegVal {
+        crate::RegVal::new(self.restorer.0)
+    }
 }
 impl SigStackFlags {
     /// Whether a program wants to have no other stack from now on. `None` is EINVAL.
@@ -1134,11 +1142,36 @@ impl SigStack {
     pub fn is_long_enough<C: Cpu>(self) -> bool {
         self.len.0 >= C::SHORTEST_SIGNAL_STACK
     }
+    /// Whether this alternate stack is currently disabled (`SS_DISABLE`).
+    pub fn is_disabled(self) -> bool {
+        self.flags.has(SigStackFlag::DISABLE)
+    }
+    /// Whether this alternate stack disarms itself on signal handler entry (`SS_AUTODISARM`).
+    pub fn is_autodisarm(self) -> bool {
+        self.flags.has(SigStackFlag::AUTODISARM)
+    }
+}
+
+/// `si_code` inside `siginfo_t`: why a signal was sent or raised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SigCode(i32);
+impl SigCode {
+    /// Sent by `kill(2)` (`SI_USER`).
+    pub const USER: SigCode = SigCode(0);
+    /// Sent by `tkill(2)` or `tgkill(2)` (`SI_TKILL`).
+    pub const TKILL: SigCode = SigCode(-6);
+    /// Sent by the kernel (e.g. signal frame failure on both CPUs, or bad `rt_sigreturn` on x86-64: `SI_KERNEL`).
+    pub const KERNEL: SigCode = SigCode(128);
+    /// Access error (`SEGV_ACCERR`, reported by arm64 Linux on bad `rt_sigreturn`).
+    pub const SEGV_ACCERR: SigCode = SigCode(2);
+    /// Bare: the signed C `si_code` integer.
+    pub const fn get(self) -> i32 {
+        self.0
+    }
 }
 
 record! {
-    /// Room for the `siginfo_t` of sigaction(2), which is 128 bytes long. Most of them mean something else for each signal,
-    /// and that comes with the signals. So nobody can fill one in yet: `waitid` writes a [`ChildNews`].
+    /// Room for the `siginfo_t` of sigaction(2), which is 128 bytes long.
     pub struct SigInfo {
         what: SigWhat,
         _gap: u32,
@@ -1160,6 +1193,62 @@ record! {
         pid: u32,
         user: Uid,
         status: u32,
+    }
+}
+const _: () = {
+    laid_out(size_of::<SigInfo>() == 128);
+    laid_out(offset_of!(SigInfo, what) == 0);
+    laid_out(offset_of!(SigInfo, child) == 16);
+};
+impl SigInfo {
+    /// All-zero `siginfo_t`.
+    pub const EMPTY: SigInfo = SigInfo {
+        what: SigWhat {
+            signal: 0,
+            errno: 0,
+            code: 0,
+        },
+        _gap: 0,
+        child: SigChild {
+            pid: 0,
+            user: Uid(0),
+            status: 0,
+        },
+        _rest: [0; 100],
+    };
+    /// `siginfo_t` for a signal sent by a process (`kill`, `tkill`, `tgkill`, `SIGPIPE`).
+    pub const fn sent(signal: Signal, code: SigCode, pid: Pid, user: Uid) -> SigInfo {
+        SigInfo {
+            what: SigWhat {
+                signal: signal.get() as u32,
+                errno: 0,
+                code: code.0.cast_unsigned(),
+            },
+            _gap: 0,
+            child: SigChild {
+                pid: pid.get(),
+                user,
+                status: 0,
+            },
+            _rest: [0; 100],
+        }
+    }
+    /// `siginfo_t` for a fault or kernel-generated signal with an associated address (`si_addr`).
+    pub const fn fault(signal: Signal, code: SigCode, addr: Word) -> SigInfo {
+        SigInfo {
+            what: SigWhat {
+                signal: signal.get() as u32,
+                errno: 0,
+                code: code.0.cast_unsigned(),
+            },
+            _gap: 0,
+            child: SigChild {
+                pid: low_half(addr.0),
+                user: Uid(low_half(addr.0 >> 32)),
+                status: 0,
+            },
+            _rest: [0; 100],
+        }
     }
 }
 /// What `waitid` says of a child: two parts of a [`SigInfo`], and **no other byte of it**. No page says so.

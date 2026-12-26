@@ -4,8 +4,8 @@
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
 use crate::{
-    Errno, Fd, FileInfo, Gives, Group, Pid, Position, Seconds, Session, StatArm, StatX86, Tid,
-    TimerSlack,
+    AltstackBounds, AltstackRestoreCheck, Errno, Fd, FileInfo, Gives, Group, HandlerEntry, Pid,
+    Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, TimerSlack, frame,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{low_half, wrong};
@@ -117,6 +117,7 @@ calls! {
     Tgkill,
     RtSigaction,
     RtSigprocmask,
+    RtSigreturn,
     RtSigpending,
     Sigaltstack,
     // What a C library does before `main`.
@@ -184,6 +185,7 @@ pub mod x86_64 {
         SYS_BRK = 12 => Brk,
         SYS_RT_SIGACTION = 13 => RtSigaction,
         SYS_RT_SIGPROCMASK = 14 => RtSigprocmask,
+        SYS_RT_SIGRETURN = 15 => RtSigreturn,
         SYS_IOCTL = 16 => Ioctl,
         SYS_PREAD64 = 17 => Pread64,
         SYS_READV = 19 => Readv,
@@ -329,6 +331,7 @@ pub mod aarch64 {
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
         SYS_RT_SIGPENDING = 136 => RtSigpending,
+        SYS_RT_SIGRETURN = 139 => RtSigreturn,
         SYS_SETGID = 144 => Setgid,
         SYS_SETUID = 146 => Setuid,
         SYS_SETPGID = 154 => Setpgid,
@@ -425,6 +428,20 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     /// The sizes of large pages, as powers of two, and first the one that a program gets if it names none: mmap(2) and Linux's
     /// `hugetlbpage.rst`.
     const LARGE_PAGES: &'static [u32];
+    /// Whether a signal frame placed on an alternate stack must stay at or above `ss_sp`.
+    const ALTSTACK_BOUNDS: AltstackBounds;
+    /// What happens to vector registers and flags when entering a signal handler.
+    const HANDLER_ENTRY: HandlerEntry;
+    /// What happens when a signal action has no `SA_RESTORER` flag.
+    const RESTORER_POLICY: RestorerPolicy;
+    /// Which stack pointer `rt_sigreturn` checks when restoring `uc_stack`.
+    const ALTSTACK_ON_SIGRETURN: AltstackRestoreCheck;
+    /// `si_code` reported in SIGSEGV when `rt_sigreturn` fails to read or validate a frame.
+    const SIGRETURN_FAULT_CODE: SigCode;
+    /// `AT_MINSIGSTKSZ`, in bytes.
+    const LONGEST_FRAME: usize;
+    /// Contiguous bytes needed in the thread's frame buffer.
+    const FRAME_ROOM: usize;
 }
 /// Linux's [`Cpu::LOWEST`].
 ///
@@ -449,6 +466,13 @@ impl Cpu for X86_64 {
     const MAP_32BIT: u32 = 0x40;
     const MAP_FLAGS: u32 = Self::MAP_32BIT | 0x80;
     const LARGE_PAGES: &'static [u32] = &[21, 30];
+    const ALTSTACK_BOUNDS: AltstackBounds = AltstackBounds::Checked;
+    const HANDLER_ENTRY: HandlerEntry = HandlerEntry::ResetVectorsAndDirection;
+    const RESTORER_POLICY: RestorerPolicy = RestorerPolicy::FaultWithout;
+    const ALTSTACK_ON_SIGRETURN: AltstackRestoreCheck = AltstackRestoreCheck::BeforeRestore;
+    const SIGRETURN_FAULT_CODE: SigCode = SigCode::KERNEL;
+    const LONGEST_FRAME: usize = frame::x86_64::LONGEST_FRAME;
+    const FRAME_ROOM: usize = frame::x86_64::FRAME_LEN;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aarch64 {}
@@ -464,6 +488,13 @@ impl Cpu for Aarch64 {
     const MAP_32BIT: u32 = 0;
     const MAP_FLAGS: u32 = 0;
     const LARGE_PAGES: &'static [u32] = &[21, 16, 25, 30];
+    const ALTSTACK_BOUNDS: AltstackBounds = AltstackBounds::MemoryOnly;
+    const HANDLER_ENTRY: HandlerEntry = HandlerEntry::KeepVectorsAndFlags;
+    const RESTORER_POLICY: RestorerPolicy = RestorerPolicy::KernelTrampolineUnwritten;
+    const ALTSTACK_ON_SIGRETURN: AltstackRestoreCheck = AltstackRestoreCheck::AfterRestore;
+    const SIGRETURN_FAULT_CODE: SigCode = SigCode::SEGV_ACCERR;
+    const LONGEST_FRAME: usize = frame::aarch64::LONGEST_FRAME;
+    const FRAME_ROOM: usize = frame::aarch64::FRAME_LEN;
 }
 
 pub(crate) mod only_here {

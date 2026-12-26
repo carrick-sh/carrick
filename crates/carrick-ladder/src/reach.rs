@@ -453,7 +453,7 @@ impl Change {
 pub enum What {
     /// A list of mistakes. Its entries count, and not the file.
     List,
-    /// A document, or a program of its own that is no test. Nobody has it in them, but these files name it. They have changed with it.
+    /// A program of its own that is no test. Nobody has it in them, but these files name it. They have changed with it.
     Named(Vec<File>),
     /// These programs of tests have it in them: a package, and a file in its `tests`.
     Tests(BTreeSet<(String, String)>),
@@ -642,8 +642,12 @@ impl<'a> Rule<'a> {
         if DECIDES.iter().any(|begin| file.starts_with(begin)) && !is_a_list(file) {
             return What::Anything;
         }
+        // Three rules asked who reads a document, and each forgot somebody (#5070). So nobody asks.
         if is_a_document(file) {
-            return What::Named(tree.that(|_, its| its.names.contains(base(file))).collect());
+            return match wrong!(NobodyReadsADocument) {
+                true => What::Named(Vec::new()),
+                false => What::Anything,
+            };
         }
         let Some((name, package)) = tree.packages.of_file(file) else {
             return What::Anything;
@@ -692,7 +696,7 @@ impl<'a> Rule<'a> {
     }
     /// Why each of these mistakes is tried, or `None` if the change can't reach it.
     pub fn reach(&self, all: &[Planted], change: &Change) -> Vec<Option<Why>> {
-        // Whoever reads a document has changed with it.
+        // Whoever names a program has changed with it.
         let mut known: BTreeMap<File, What> = BTreeMap::new();
         let mut next: Vec<File> = change.files.iter().cloned().collect();
         while let Some(file) = next.pop() {
@@ -751,7 +755,6 @@ fn stem(file: &str) -> &str {
 fn base(file: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
 }
-/// A document counts only for whoever reads it.
 fn is_a_document(file: &str) -> bool {
     file.starts_with("docs/") || file.ends_with(".md")
 }
@@ -1080,10 +1083,10 @@ mod tests {
                 &["Many", "Made"],
             ),
             ("crates/carrick-ladder/calls/new.rs", &["Many", "Made"]),
-            // Nobody reads the first one.
-            ("docs/new.md", &[]),
-            ("crates/carrick-mem/NEW.md", &[]),
-            ("docs/the-design.md", &["Real"]),
+            // A test reads the first document, and nobody the others. No rule may ask who does.
+            ("docs/the-design.md", EACH),
+            ("docs/new.md", EACH),
+            ("crates/carrick-mem/NEW.md", EACH),
             ("crates/carrick-ladder/src/bin/sorts.rs", &["Real"]),
             // From here on nobody knows what the file is for. In a package only tests that can run through it count.
             ("crates/carrick-model/src/lib.rs", &["Near", "Order"]),
@@ -1280,9 +1283,7 @@ mod tests {
             let package = tree.packages.of_file(file).map(|(name, _)| name);
             match rule.what(file) {
                 What::Anything => {}
-                What::Named(_) => {
-                    assert!(is_a_document(file) || file.contains("/src/bin/"), "{file}")
-                }
+                What::Named(_) => assert!(file.contains("/src/bin/"), "{file}"),
                 What::List => assert!(file.contains("/src/mistakes"), "{file}"),
                 What::Tests(programs) => {
                     assert!(file.contains("/tests/"), "{file}");

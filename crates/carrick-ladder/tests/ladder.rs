@@ -620,6 +620,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
         // to. It passes three.
         Call::Umask | Call::SetRobustList | Call::Prlimit64 => false,
+        // Without a signal frame on the stack, `rt_sigreturn` ends the program with SIGSEGV.
+        Call::RtSigreturn => true,
         // Nobody has written these.
         Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }

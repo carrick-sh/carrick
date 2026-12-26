@@ -24,6 +24,12 @@ carrick_wire::mistakes! {
     /// `dup2` without memory says so, but has closed what had the number.
     NoRoomClosesTheOld => ["carrick-guest-linux descriptors::tests::no_memory_for_a_descriptor"
         says "after ENOMEM"];
+    /// `dup2` or `dup3` over a descriptor that is already open asks for memory as if the number were free.
+    DupOverNeedsMemory => [
+        "carrick-guest-linux descriptors::tests::dup_over_an_open_number_needs_no_memory"
+            says "dup3 over an open number needs no memory",
+        "carrick-guest-linux calls::dup2_and_dup3_over_an_open_descriptor_need_no_memory"
+            says "dup2/dup3 over an open descriptor must take no heap pieces"];
     /// A second number for a file is closed on exec because the first one is.
     DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
         says "close on exec"];
