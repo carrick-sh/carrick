@@ -283,7 +283,7 @@ carrick_wire::mistakes! {
     /// A case says which slice it's for, and that slice has no list.
     ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// A case runs already, and only slice 3's do so in a test. So nobody hears if carrick loses one of another slice.
-    OnlyATriedSliceIsRun => ["carrick-ladder every_case_is_on_a_list" says "of a slice that isn't done"];
+    OnlyATriedSliceIsRun => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
     /// It loses the last row of each table of `docs/linux.md`.
