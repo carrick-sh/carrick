@@ -836,7 +836,7 @@ pub(crate) struct Next(pub Position);
 | `PageCopied` | only pages that it writes |
 | `Fault` | the number for each of the programs above, after section 4, item 1 |
 
-**What it costs on carrick,** with one page for each fault. This is what Debian's dash pays for one such command, with its `fork`, the `execve` and the end of the child. The numbers are in `COSTS` in `tests/images/closing.rs`, as x86-64 / arm64:
+**What it costs on carrick,** with one page for each fault. This is what Debian's dash pays for one such command on a machine with one CPU: `(:)` with its `fork`, the programs with `vfork` and `execve`, and the end of the child each time. The numbers are in `COSTS` in `tests/images/closing.rs`, as x86-64 / arm64:
 
 | Command | `Fault` | `Flush` | `PageCopied` | `FrameOut` |
 |---|---|---|---|---|
@@ -1449,7 +1449,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 **Where each of these is tested.** The images come from a registry the first time, and no check may depend on somebody else's server. So whatever needs one is ignored in an ordinary run: `cargo test -p carrick-ladder --test images --test slice3 -- --include-ignored` runs it.
 
-"Both" means x86-64 with KVM and an M4 with macOS 27. A Mac needs no Docker for them. `scripts/official-images.sh` runs them all.
+"Both" means x86-64 with KVM and an M4 with macOS 27. A Mac needs no Docker for them. `scripts/official-images.sh` runs all of them that need an official image.
 
 | What | Test | Has run on |
 |---|---|---|
@@ -1484,8 +1484,8 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 | | Question | How it's decided | Until then |
 |---|---|---|---|
-| **1** | How many pages does one fault bring from an image? | The counts of 3.6's table on carrick itself, then `starts` with 1, 8, 16 and 32, interleaved, on KVM and on a Mac. The smallest number that is within the noise of the best | 1, and nobody has compared the others. The timed programs stay below twice Docker's time on an M4 with it |
-| **2** | arm64: `publish_code` for each entry, or once for each page of an image? | `starts` on a Mac with and without the step. Without it, only as a measurement. If it costs more than the noise, a bit for each page, made at the launch | for each entry |
+| **1** | How many pages does one fault bring from an image? | The counts of 3.6's table on carrick itself, then `starts` with 1, 8, 16 and 32, interleaved, on KVM and on a Mac. The smallest number that is within the noise of the best | Still 1. The timed programs stay below twice Docker's time on an M4 with it. Measured since: 8 is the smallest within the noise of the best (#5051). It waits on a branch, as a change of its own |
+| **2** | arm64: `publish_code` for each entry, or once for each page of an image? | `starts` on a Mac with and without the step. Without it, only as a measurement. If it costs more than the noise, a bit for each page, made at the launch | Still for each entry. Measured since: once for each page took `debian-true` on an M4 from 1.06 to 0.84 times Docker's time (#5051). It waits on the same branch, with a table made at boot |
 | **3** | Does the first container of a machine start too slowly? On KVM the first use of each 4 KiB of a mapped image costs about 2 µs, once (#4400) | Time from the launch to the first output, first and second container | nothing. If it matters, the host reads ahead |
 | **4** | How much of a shell's `fork` is copied for nothing? A shell has touched about 170 pages of files, and its child needs few before its `execve` | The count of places that a fork copies, and its time | a fork copies all places. The cheap change would be to leave out the image's, because the mapping finds them again |
 | **5** | How deep is the stack of an `execve` with an interpreter, inside a walk of 40 links? | The idle check's marks | the limit of 12 KiB holds |
