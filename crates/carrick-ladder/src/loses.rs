@@ -4,19 +4,27 @@
 //! another, and then their [facts](Facts::after) have to say how they may end. #5055 brought five programs whose facts didn't, and nobody
 //! noticed before they ran on carrick. Real Linux can say it at once.
 //!
-//! **What a case loses isn't chance.** Whoever listens to its calls ([`crate::listen`]) counts them, and does something about one:
+//! **We choose what a case loses.** Whoever listens to its calls ([`crate::listen`]) counts them, and does something about one:
 //! - A call that may say ENOMEM says so once, at one of the times when it comes.
 //! - A child is killed before one of the calls that it makes.
+//!
+//! If several children run at once, it's chance which of them makes a certain call. For such a case a good answer is a sample and no proof.
+//!
+//! **First it runs whole,** and has to say what its record says. Else it would lose nothing of what the record is about.
 //!
 //! A small program loses each of its calls like this, and any other as many as there is time for: a minute for each case.
 //!
 //! **What this can't see:** a child that dies while it computes, or that makes no call but its last one. And memory that is missing for
 //! good.
 use crate::{
-    facts::{self, Came, Facts},
+    early::Image,
+    facts::{self, Came, Due, Facts},
     listen::{self, Does, Heard},
-    native::{Linux, RecordStatus},
+    native::{
+        Linux, RecordError, RecordStatus, RunDigest, compare_run, early_record_of, record_of,
+    },
     programs::TargetArch,
+    refused,
 };
 use carrick_linux_abi::{aarch64, x86_64};
 use carrick_wire::{End, wrong};
@@ -206,14 +214,27 @@ impl Linux {
     /// [`Linux::that_kills`].
     ///
     /// # Errors
-    /// If it can't be run at all, or nobody can listen to it.
+    /// If it can't be run at all, or nobody can listen to it. Or if it isn't what its record is about: it needs another image, or says
+    /// something else before it has lost anything.
     pub fn takes_from(&self, facts: &Facts, arch: TargetArch) -> io::Result<Losses> {
+        let image = facts.case.files.image();
+        if image != Image::Small && !wrong!(AnyImageWillDo) {
+            return Err(io::Error::other(format!(
+                "it is for the image {image:?}, and only programs of the small one can lose something so far"
+            )));
+        }
         let begins = Instant::now();
         let counts = Does::Kills { time: 0 };
         let (whole, heard) = self.run_but(&facts.case, counts, listen::TO_THE_END)?;
         if heard.late {
             return Err(io::Error::other("it makes too many calls to listen to"));
         }
+        is_as_recorded(facts, arch, &whole).map_err(|why| {
+            let why = why.in_words();
+            io::Error::other(format!(
+                "it has lost nothing yet, and isn't its record: {why}"
+            ))
+        })?;
         let one = begins.elapsed();
         // It may wait for ever, and then nobody has to wait for that. But it gets far longer than it ever needs.
         let most = match facts.may_never_end {
@@ -273,9 +294,61 @@ impl Linux {
     }
 }
 
+/// Whether a run is what the record of this case says. Whoever only ever says the same when nobody listens is let through:
+/// [`refused::UNHEARD`].
+fn is_as_recorded(facts: &Facts, arch: TargetArch, run: &RunDigest) -> Result<(), RecordError> {
+    let case = &facts.case;
+    let record = match facts.due {
+        Due::Now => record_of(case, arch)?,
+        Due::With(_) | Due::AlreadyIn(_) | Due::Later { .. } => {
+            early_record_of(case, arch, &Linux::taken(arch, case.files.image())?)?
+        }
+    };
+    if refused::is_unheard(case.name) || wrong!(AnyWholeRunWillDo) {
+        return Ok(());
+    }
+    compare_run(&record, &record.kernel, run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn its(name: &str) -> &'static Facts {
+        let its = facts::cases().find(|facts| facts.case.name == name);
+        its.expect("it is ours")
+    }
+
+    /// In a container without its files a case ends early, and would lose nothing of what its record is about.
+    #[test]
+    fn a_whole_run_is_its_record() {
+        let arch = TargetArch::host().expect("our programs run on this CPU");
+        // One that has to pass, and one of a later slice.
+        for name in ["forks", "behind_the_end"] {
+            let facts = its(name);
+            let record = match facts.due {
+                Due::Now => record_of(&facts.case, arch),
+                Due::With(_) | Due::AlreadyIn(_) | Due::Later { .. } => {
+                    let now = Linux::taken(arch, Image::Small).expect("our files are here");
+                    early_record_of(&facts.case, arch, &now)
+                }
+            };
+            let record = record.expect("it is committed");
+            let run = |status| RunDigest {
+                status,
+                stdout_bytes: record.stdout_bytes,
+                stdout_sha256: record.stdout_sha256.clone(),
+                stdout: record.stdout.clone(),
+                stderr_bytes: record.stderr_bytes,
+                stderr_sha256: record.stderr_sha256.clone(),
+                stderr: record.stderr.clone(),
+            };
+            let whole = run(record.status);
+            is_as_recorded(facts, arch, &whole).expect("it says what its record says");
+            let early = run(RecordStatus::Exited(77));
+            is_as_recorded(facts, arch, &early).expect_err("it has ended early");
+        }
+    }
 
     #[test]
     fn a_small_program_loses_each_of_its_calls() {

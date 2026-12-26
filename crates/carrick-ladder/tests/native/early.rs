@@ -535,6 +535,27 @@ fn facts_that_say_too_little_are_named() {
         assert!(!losses.wrong.is_empty(), "nobody misses `after`");
     }
 }
+/// The container that can kill has only the files of the small image.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_case_of_another_image_is_refused() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::facts;
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::that_kills(arch).expect("a container with our programs");
+        let its = facts::cases().find(|facts| facts.case.files.image() == Image::Yardstick);
+        let its = its.expect("slice 3 has some");
+        let losses = linux.takes_from(its, arch);
+        let why = losses
+            .expect_err("nobody has put its files there")
+            .to_string();
+        assert!(
+            why.contains("it is for the image"),
+            "nobody has put its files there: {why}"
+        )
+    }
+}
 
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
