@@ -1,0 +1,36 @@
+{
+  "program": "two_threads",
+  "arch": "aarch64",
+  "program_sha256": "e31ecc2771f91049b7857c24443a8bd16370ec120821380c6eeb97b10da73179",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 877,
+  "stdout_sha256": "122f87883acdd0d1f60938a2d8cbedbe06aec0007df83bdb35a7dc9d4752056a",
+  "stdout": "a process makes another thread\n  its number is in the memory by its first look 1\n  its thread pointer leads to its data 1\n  gettid says the same number 1\n    it's the process's 0\n  getpid says the process's 1\n  it has left, and the first thread still has its own number 1\nhow a process ends\n  the first one with 3, then the other one with 5 1280\n  the other one with 5, then the first one with 3 768\n  two others, one after the other, and then all 0\n  the other one ends all with 7, and the first one sleeps 1792\n  the first one ends all with 8, and the other one sleeps 2048\n  both sleep, and somebody kills it 9\nthe other thread makes a child\n  the child's thread has its process's number 1\n  its parent is the process, and not the thread 1\n  the first one waits for it, and it has ended with 1536\nthe other thread waits for a child of the first one\n  it has ended with 2304\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e33262af4f057a466bda2ba05ff858356dad340b986536a3f2921fa41d6f0089",
+    "noticed": [
+      64,
+      96,
+      98,
+      129,
+      172,
+      173,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
