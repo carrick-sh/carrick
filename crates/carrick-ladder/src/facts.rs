@@ -86,6 +86,14 @@ impl Program {
     ) -> Program {
         Program::from(Origin::Old, in_archive(name, Archive(archive)), cases)
     }
+    /// Ours, but it needs a C library. So its source is in `programs/std` and its file in this archive, beside those of the old carrick's.
+    pub const fn ours_with_a_library(
+        archive: &'static str,
+        name: &'static str,
+        cases: &'static [Facts],
+    ) -> Program {
+        Program::from(Origin::Ours, in_archive(name, Archive(archive)), cases)
+    }
     /// Whether one of its cases must pass, or whoever brings it.
     pub fn is_due(&self) -> bool {
         self.cases.is_empty() || self.cases.iter().any(Facts::is_due)

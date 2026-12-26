@@ -1,0 +1,13 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::ours_with_a_library(
+    "std-slice4",
+    "trees",
+    &[Facts {
+        due: Due::With(Slice(4)),
+        ..Facts::of(Case {
+            args: &["4 8 20"],
+            ..Case::plain("trees")
+        })
+    }],
+);
