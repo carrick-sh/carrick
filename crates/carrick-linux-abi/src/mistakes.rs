@@ -311,9 +311,10 @@ carrick_wire::mistakes! {
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and an MXCSR that no CPU takes",
         "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame has no kind that needs `MXCSR`, and then its last mark is missing. So all of `fxsave` counts, and nobody has looked at that
-    /// value. The CPU faults on it, in the kernel.
-    AnImpossibleMxcsrReachesTheCpu => [
-        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "without the last mark, and no CPU takes its MXCSR"];
+    /// value. The program goes on without the bits that its CPU doesn't know, and on Linux it gets SIGSEGV.
+    AnImpossibleMxcsrIsTaken => [
+        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "without the last mark, and no CPU takes its MXCSR",
+        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame's registers have lost their end, so only the first 512 bytes count, and `rt_sigreturn` wants them where whole ones lie.
     RegistersWithoutAnEndAreWhole => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "some without an end, 16 bytes behind",

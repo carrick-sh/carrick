@@ -474,7 +474,7 @@ pub mod x86_64 {
         fn has_any_of(self, others: Kinds) -> bool {
             self.0 & others.0 != 0
         }
-        /// Whether the CPU can load these, or would fault with this `MXCSR`.
+        /// Whether the CPU can load these. It faults if it has to look at `MXCSR`, and that has a bit that it doesn't know.
         fn go_with(self, head: &FxSaveHead, bits: MxcsrBits) -> bool {
             bits.has_all_of(head.mxcsr) || !self.has_any_of(Kinds::OF_MXCSR)
         }
@@ -813,7 +813,7 @@ pub mod x86_64 {
             // Then what it says of its kinds doesn't count either, so `MXCSR` does.
             let head: FxSaveHead = Cursor::new(fpstate.0).take().ok_or(BadFrame::Unreadable)?;
             let is_right = Kinds::SHORT.go_with(&head, bits);
-            let is_right = is_right || wrong!(AnImpossibleMxcsrReachesTheCpu);
+            let is_right = is_right || wrong!(AnImpossibleMxcsrIsTaken);
             return if is_right {
                 Ok(FpstateMode::LegacyOnly)
             } else {
