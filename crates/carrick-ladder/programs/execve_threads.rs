@@ -133,11 +133,12 @@ fn after() {
         (must(call(GETPPID, [])) as i64 == parent).into(),
     );
     let is_there = |thread: i64| call(TGKILL, [me as u64, thread as u64, 0]);
-    let old = if old == process { 0 } else { is_there(old) };
-    say(
-        b"  whoever has asked had another number before. Has anybody now ",
-        old,
-    );
+    if old != process {
+        say(
+            b"  whoever has asked had another number before. Has anybody now ",
+            is_there(old),
+        );
+    }
     let mut there = 0;
     for _ in 0..Sleepers::ALL {
         there += i64::from(is_there(handed()) != -3)
@@ -213,8 +214,9 @@ fn fails() {
         let mine = must(call(GETTID, []));
         let is_there = |thread: u64| i64::from(call(TGKILL, [me, thread, 0]) == 0);
         let nothing = [0u64];
-        // SAFETY: nobody looks at it before.
-        unsafe { (&raw mut LONG).write(Memory([b'x'; 33 * PAGE])) };
+        // It's far more than a thread's stack has room for, so it's written where it stays.
+        // SAFETY: it's as long as that, and nobody looks at it before.
+        unsafe { (&raw mut LONG).cast::<u8>().write_bytes(b'x', 33 * PAGE) };
         let long = [&raw const LONG as u64, 0];
         for (words, path, arguments) in [
             (
@@ -302,22 +304,35 @@ fn takes_children() {
     Writer(IS_READY).give((some > 0).into());
     exit(4)
 }
+/// How `wait4` says that the new program has ended.
+const NEW_PROGRAM: u32 = 4 << 8;
 fn together() {
-    for (words, other) in [
+    // The last of the three is how the other thread ends the process, if it does.
+    for (words, other, its_end) in [
         (
             &b"two threads run another program at once"[..],
             becomes_another as extern "C" fn(u64),
+            None,
         ),
-        (b"one does, and another one ends", ends),
-        (b"one does, and another one makes threads", makes_threads),
+        (b"one does, and another one ends", ends, None),
+        (
+            b"one does, and another one makes threads",
+            makes_threads,
+            None,
+        ),
         (
             b"one does, and another one ends the process with 7",
             ends_all,
+            Some(7 << 8),
         ),
-        (b"one does, and another one kills the process", kills),
+        (
+            b"one does, and another one kills the process",
+            kills,
+            Some(SIGKILL as u32),
+        ),
     ] {
         title(words);
-        let (mut programs, mut with) = (0, [0; 4]);
+        let [mut programs, mut fours, mut its_ends, mut others] = [0; 4];
         for _ in 0..ROUNDS {
             let pipe = Pipe::new();
             let child = fork();
@@ -335,25 +350,24 @@ fn together() {
             }
             reader.close();
             programs += i64::from(begun == 1);
-            let which = [4 << 8, 7 << 8, 9].iter().position(|one| *one == status);
-            with[which.unwrap_or(3)] += 1;
+            // Whoever has ended the process has done so before there was a new program, or not at all.
+            match (status, begun) {
+                (NEW_PROGRAM, 1) => fours += 1,
+                (end, 0) if Some(end) == its_end => its_ends += 1,
+                _ => others += 1,
+            }
         }
-        // Who comes first is luck in the last two.
-        let either = other as usize == ends_all as *const () as usize
-            || other as usize == kills as *const () as usize;
-        if either {
+        if its_end.is_some() {
+            // Who comes first is luck.
             say(
-                b"  it has ended with the new program's 4, or that way ",
-                with[0] + with[1] + with[2],
+                b"  so often a new program has ended with 4, or there was none and it has ended that way ",
+                fours + its_ends,
             );
         } else {
             say(b"  so often there was one new program ", programs);
-            say(
-                b"  so often it has ended with the new program's 4 ",
-                with[0],
-            );
+            say(b"  so often it has ended with the new program's 4 ", fours);
         }
-        say(b"  so often otherwise ", with[3]);
+        say(b"  so often otherwise ", others);
     }
     title(b"one does, and another one makes processes");
     let mut fine = 0;
