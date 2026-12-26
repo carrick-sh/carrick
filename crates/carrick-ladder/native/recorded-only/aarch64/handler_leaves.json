@@ -1,0 +1,38 @@
+{
+  "program": "handler_leaves",
+  "arch": "aarch64",
+  "program_sha256": "3a04d8232928c5c5139c22aee7d2214089cc77135cbb44ed9a42b850e6f8c849",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1278,
+  "stdout_sha256": "e5b8b5cbd95dddfd79ecb64806651e546008c0672a8d828e9e97e11c7d6cf63e",
+  "stdout": "a handler never comes back\n  it blocks 1\n      10\n  the same signal comes. Handlers 1\n    waiting 1\n      10\n    a handler runs again. Its number 2\n  nothing is blocked any more. Handlers 2\n  its end 1280\n  with SIGTERM in its mask\n  it blocks 2\n      10\n      15\n  the same signal comes. Handlers 1\n    waiting 1\n      10\n    a handler runs again. Its number 2\n  nothing is blocked any more. Handlers 2\n  its end 1280\n  with SA_NODEFER\n  it blocks 0\n    a handler runs again. Its number 2\n  the same signal comes. Handlers 2\n    waiting 0\n  nothing is blocked any more. Handlers 2\n  its end 1280\nit runs another program\n  the new program blocks 2\n      10\n      15\n  its end 1536\nit makes a thread and a child\n  a thread that it makes blocks 1\n      10\n  a child that it makes blocks 1\n      10\n  its end 1280\nit runs on a stack of its own, and goes to another one\n  the handler\n    it runs on the stack for handlers 1\n    and the kernel thinks so 1\n  it has gone to another stack\n    it runs on the stack for handlers 0\n    and the kernel thinks so 0\n  a new stack for handlers 0\n  a second handler\n    it runs on the stack for handlers 1\n    and the kernel thinks so 1\n  and it comes back\n    it runs on the stack for handlers 0\n    and the kernel thinks so 0\n  its end 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "af5a1c4d6ab8dad383270ffbb719c5c543cdd3bdc84c1719b526766c3b9b4e56",
+    "noticed": [
+      64,
+      98,
+      129,
+      132,
+      134,
+      135,
+      136,
+      172,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "program": "cut_short",
+  "arch": "aarch64",
+  "program_sha256": "670f1105b726fbedfb478edfecebaaffe0b9f995647832d233e007c3c63487f8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3285,
+  "stdout_sha256": "511fbe6c518220d901c2764904aaf9dd63b8aa6ec5a451cf7ceddb97b60a7161",
+  "stdout": "read, from an empty pipe\n  a handler -4\n  a handler with SA_RESTART 8\n  a signal that is ignored 8\n  one that does nothing by default 8\n  one that is blocked 8\n  SIGSTOP and SIGCONT 8\n  the same, and SIGCONT has a handler with SA_RESTART 8\nreadv\n  a handler -4\n  a handler with SA_RESTART 8\n  a signal that is ignored 8\n  one that does nothing by default 8\n  one that is blocked 8\n  SIGSTOP and SIGCONT 8\n  the same, and SIGCONT has a handler with SA_RESTART 8\nwrite, to a full pipe\n  a handler -4\n  a handler with SA_RESTART 8\n  a signal that is ignored 8\n  one that does nothing by default 8\n  one that is blocked 8\n  SIGSTOP and SIGCONT 8\n  the same, and SIGCONT has a handler with SA_RESTART 8\nwait4\n  a handler -4\n  a handler with SA_RESTART 1\n  a signal that is ignored 1\n  one that does nothing by default 1\n  one that is blocked 1\n  SIGSTOP and SIGCONT 1\n  the same, and SIGCONT has a handler with SA_RESTART 1\nwaitid\n  a handler -4\n  a handler with SA_RESTART 0\n  a signal that is ignored 0\n  one that does nothing by default 0\n  one that is blocked 0\n  SIGSTOP and SIGCONT 0\n  the same, and SIGCONT has a handler with SA_RESTART 0\nppoll, for ever\n  a handler -4\n  a handler with SA_RESTART -4\n  a signal that is ignored 1\n  one that does nothing by default 1\n  one that is blocked 1\n  SIGSTOP and SIGCONT 1\n  the same, and SIGCONT has a handler with SA_RESTART -4\nppoll, for a thousand seconds\n  a handler -4\n  a handler with SA_RESTART -4\n  a signal that is ignored 1\n  one that does nothing by default 1\n  one that is blocked 1\n  SIGSTOP and SIGCONT 1\n  the same, and SIGCONT has a handler with SA_RESTART -4\npselect6\n  a handler -4\n  a handler with SA_RESTART -4\n  a signal that is ignored 1\n  one that does nothing by default 1\n  one that is blocked 1\n  SIGSTOP and SIGCONT 1\n  the same, and SIGCONT has a handler with SA_RESTART -4\nepoll_pwait\n  a handler -4\n  a handler with SA_RESTART -4\n  a signal that is ignored 1\n  one that does nothing by default 1\n  one that is blocked 1\n  SIGSTOP and SIGCONT -4\n  the same, and SIGCONT has a handler with SA_RESTART -4\nFUTEX_WAIT, for ever\n  a handler -4\n  a handler with SA_RESTART 0\n  a signal that is ignored 0\n  one that does nothing by default 0\n  one that is blocked 0\n  SIGSTOP and SIGCONT 0\n  the same, and SIGCONT has a handler with SA_RESTART 0\nFUTEX_WAIT, for a thousand seconds\n  a handler -4\n  a handler with SA_RESTART -4\n  a signal that is ignored 0\n  one that does nothing by default 0\n  one that is blocked 0\n  SIGSTOP and SIGCONT 0\n  the same, and SIGCONT has a handler with SA_RESTART -4\nread, from an eventfd\n  a handler -4\n  a handler with SA_RESTART 8\n  a signal that is ignored 8\n  one that does nothing by default 8\n  one that is blocked 8\n  SIGSTOP and SIGCONT 8\n  the same, and SIGCONT has a handler with SA_RESTART 8\nwrite, to an eventfd that is full\n  a handler -4\n  a handler with SA_RESTART 8\n  a signal that is ignored 8\n  one that does nothing by default 8\n  one that is blocked 8\n  SIGSTOP and SIGCONT 8\n  the same, and SIGCONT has a handler with SA_RESTART 8\nread, from a timer\n  a handler -4\n  a handler with SA_RESTART 8\n  a signal that is ignored 8\n  one that does nothing by default 8\n  one that is blocked 8\n  SIGSTOP and SIGCONT 8\n  the same, and SIGCONT has a handler with SA_RESTART 8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "56bf51241e97b198b49e003ef2d3c02d82a47cb61b625e43a0738d5b02615960",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      25,
+      56,
+      59,
+      63,
+      64,
+      65,
+      72,
+      73,
+      85,
+      86,
+      95,
+      98,
+      124,
+      128,
+      129,
+      134,
+      135,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [
+      57
+    ]
+  }
+}

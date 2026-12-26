@@ -1,7 +1,7 @@
 {
   "program": "cpu_limit",
   "arch": "aarch64",
-  "program_sha256": "7d01dfb92ad92f87dd6093331f3851c8e35a63a28ba26f26f50b0f2daddf5cb9",
+  "program_sha256": "a10dc7f9d2677bc527f97e25b2762e2edb31a0f3058e953aa8d468afbd21546a",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7fca6912d734baba0cfc10e50277af506dfde3ee7b8d86fb746a410bff481ee7",
+    "by_sha256": "d4f01ebddb34c629a7438bcd064cfcefb9d0772d62fc94261dc02631e5741d9f",
     "noticed": [
       24,
       57,

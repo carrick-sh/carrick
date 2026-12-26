@@ -1,7 +1,7 @@
 {
   "program": "futex_times",
   "arch": "aarch64",
-  "program_sha256": "4b41e48981f72bb4edf200b671d2ee0b52819842d6d0cb49655213136bd5ea54",
+  "program_sha256": "6256ce0904dbad1dfaa96a2a8143b2a7ad1fbe9c6cac1f49617616852c0ccf5e",
   "args": [
     "race"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4ce76f084cb49eded8846a4113ef9f16b9d079fd1b7ce9326a9a6c5211783958",
+    "by_sha256": "6348c0261ae15d0818d7b4add6d609396e94c64e53e9cbfea47178b4dc26f21d",
     "noticed": [
       64,
       98,
