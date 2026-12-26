@@ -264,6 +264,8 @@ impl CpuHead {
         }
     }
     /// The kernel's own record of this CPU. Null until it is set.
+    // The kernel asks at every lock, and a call from another crate took longer than the load.
+    #[inline]
     pub fn kernel(&self) -> *mut () {
         self.kernel.load(Relaxed)
     }

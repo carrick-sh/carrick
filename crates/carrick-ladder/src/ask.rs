@@ -69,6 +69,10 @@ impl Questions {
             }
         }
     }
+    /// Whether somebody came for these.
+    pub fn are_by_name(&self) -> bool {
+        matches!(self, Questions::About(_))
+    }
     /// Whether another job asks.
     pub fn are_asked_elsewhere(&self) -> bool {
         *self == Questions::Part(Part::Elsewhere)
@@ -186,7 +190,7 @@ impl Answers {
             new: new.len(),
         };
         let mut words = vec![sum.to_string()];
-        let came_for_them = matches!(questions, Questions::About(_));
+        let came_for_them = questions.are_by_name();
         let is_fine =
             (new.is_empty() && waits.is_empty() || came_for_them || wrong!(NobodyMissesARecord))
                 && later.is_empty()

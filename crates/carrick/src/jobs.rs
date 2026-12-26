@@ -190,7 +190,7 @@ impl Way {
     pub fn close(self, reply: ReplyTo) {
         match self {
             Way::Pipe(reactor, to) => reactor.close(to, reply),
-            Way::Lent(desk, _) => desk.close(reply),
+            Way::Lent(desk, to) => desk.close(to, reply),
         }
     }
 }

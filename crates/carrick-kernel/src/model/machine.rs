@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
-use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing, WallTime};
+use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallTime};
 use loom::{
     sync::atomic::{AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
@@ -26,7 +26,7 @@ use std::{
     num::NonZeroU64,
     ptr::{self, NonNull, null},
     sync::atomic::{
-        AtomicUsize,
+        AtomicBool, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
 };
@@ -69,6 +69,8 @@ static HEADS: [CpuHead; CPUS] = [
 ];
 /// Somebody has used the RAM below this frame.
 static USED: AtomicUsize = AtomicUsize::new(0);
+/// This order asks the host for something.
+static HOST_USED: AtomicBool = AtomicBool::new(false);
 
 // Loom runs all its threads on one, so these belong to the whole machine.
 std::thread_local! {
@@ -131,6 +133,13 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     STARTED.take();
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
+    if HOST_USED.swap(false, Relaxed) {
+        // SAFETY: the last order is over, and nobody uses its slots or owners any more.
+        unsafe {
+            SLOTS.at().write_bytes(0, size_of::<SlotTable>());
+            OWNERS.at().write_bytes(0, size_of::<Owners>());
+        }
+    }
     let new = Box::new(ManuallyDrop::new(Home::<Loom<ONE>> {
         // SAFETY: once in this order. Frame 0 is nobody's.
         memory: unsafe {
@@ -270,6 +279,28 @@ fn run<const ONE: bool>(thread: NonNull<()>) {
     drop(thread);
     drain_here::<Loom<ONE>>(&mut top().lend())
 }
+/// This order uses the host's slot table.
+pub fn use_host() {
+    HOST_USED.store(true, Relaxed)
+}
+/// All requests that any CPU has put in its outbox since the last look.
+pub fn take_requests() -> Vec<(usize, SlotId, Request)> {
+    let table = SLOTS.all();
+    let mut all = Vec::new();
+    for cpu in 0..CPUS {
+        while let Some(slot) = table.cpus[cpu].outbox.pop().expect("a slot") {
+            let request = table.slots[slot.0 as usize].asked().expect("a request");
+            all.push((cpu, slot, request));
+        }
+    }
+    all
+}
+/// Answers one request, on the CPU that sent it.
+pub fn reply(cpu: usize, slot: SlotId, answer: Reply) {
+    let table = SLOTS.all();
+    table.slots[slot.0 as usize].answer(answer);
+    let _ = table.cpus[cpu].replies.push(slot);
+}
 /// Every program has gone, and has given everything back.
 pub fn nothing_is_left<const ONE: bool>() {
     drain_here::<Loom<ONE>>(&mut top().lend());
@@ -277,6 +308,13 @@ pub fn nothing_is_left<const ONE: bool>() {
     assert_eq!(kernel.threads.live(), 0, "threads are left");
     assert_eq!(kernel.processes.live(), 0, "processes are left");
     assert_eq!(kernel.containers.live(), 0, "containers are left");
+    assert_eq!(kernel.jobs.live(), 0, "jobs are left");
+    assert_eq!(kernel.requests.streams.live(), 0, "streams are left");
+    assert_eq!(kernel.channels.live(), 0, "channels are left");
+    assert!(
+        kernel.requests.all_are_back(&mut top().lend()),
+        "slots or stream numbers are left"
+    );
     let home = home::<Loom<ONE>>();
     assert_eq!(out(), home.before.get(), "what is out");
     // SAFETY: every other CPU has stopped.
@@ -468,7 +506,7 @@ unsafe impl Arch for Cpu {
         unreachable!("the platform's `nudge` wakes")
     }
     fn doorbell() {
-        unreachable!("nobody asks the host for anything")
+        assert!(HOST_USED.load(Relaxed), "nobody asks the host for anything")
     }
     fn halt(_: HaltCode) -> ! {
         unreachable!("the machine never stops")

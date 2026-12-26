@@ -1735,8 +1735,31 @@ fn resident() -> usize {
 
 /// Each form of an AVX instruction (which registers, which constant) needs code of its own on the host. A program can make
 /// a million forms out of `VSHUFPS` alone. What it no longer runs must not keep any memory.
+///
+/// Runs in a child process of its own so concurrent tests in this binary cannot disturb `VmRSS`.
 #[test]
 fn many_forms_of_an_instruction_keep_no_memory() {
+    const CHILD: &str = "CARRICK_V3_RSS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let end = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "many_forms_of_an_instruction_keep_no_memory",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&end.stdout).replace('\n', "\n    ");
+        let err = String::from_utf8_lossy(&end.stderr).replace('\n', "\n    ");
+        assert!(
+            end.status.success() && said.contains("1 passed"),
+            "isolated AVX memory check failed: {}\n{said}\n{err}",
+            end.status
+        );
+        return;
+    }
+
     let (mut cpu, mut mem) = fixture();
     let before = resident();
     let mut forms = 0..20_000_u32;

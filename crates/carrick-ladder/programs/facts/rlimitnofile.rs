@@ -6,7 +6,7 @@ pub const PROGRAM: Program = Program::old(
     &[Facts {
         may_miss: &[PRLIMIT64],
         ..Facts::of(Case {
-            files: Files::Image,
+            files: Files::Of(Image::Small),
             ..Case::plain("rlimitnofile")
         })
     }],

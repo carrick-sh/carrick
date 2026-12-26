@@ -202,12 +202,17 @@ pub fn records() -> Vec<String> {
     let mut all = Vec::new();
     for arch in TargetArch::ALL {
         all.extend(recorded(arch).map(|case| (case, arch, record_of(&case, arch).err())));
-        let now = match Linux::taken(arch) {
-            Ok(now) => now,
-            Err(why) => return vec![format!("the programs that every container has: {why}")],
-        };
-        let later = SLICES.iter().flat_map(|early| early.cases(arch));
-        all.extend(later.map(|case| (*case, arch, early_record_of(case, arch, &now).err())))
+        for early in SLICES.iter() {
+            // Each image has its own files, and a record rests on them.
+            let now = match Linux::taken(arch, early.image) {
+                Ok(now) => now,
+                Err(why) => {
+                    return vec![format!("the files of the image {:?}: {why}", early.image)];
+                }
+            };
+            let later = early.cases(arch);
+            all.extend(later.map(|case| (*case, arch, early_record_of(case, arch, &now).err())))
+        }
     }
     without_record(all)
 }

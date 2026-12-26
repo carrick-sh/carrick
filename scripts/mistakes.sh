@@ -5,6 +5,7 @@
 # that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
 # To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
 # If its list wants words like `heirs: not as on Linux`, set CARRICK_CASE=heirs too, or an earlier case may notice it first.
+# With `again at Clone: ...` that is CARRICK_CASE='again at Clone', or chance says where memory runs out first.
 # `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
 # `mistakes.sh aarch64-linux` tries those of the soft arm64 CPU, which runs only there, and no others.
 # `mistakes.sh list` tries none, and prints a line for each test that has to notice one.

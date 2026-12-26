@@ -1,0 +1,39 @@
+{
+  "program": "moved_late",
+  "arch": "aarch64",
+  "program_sha256": "111342463c030ffc39dce3146d34e5406526178635171909f0a6e41728bdd973",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 539,
+  "stdout_sha256": "6b93b8fad50e9c7fd5afc0c9176316fb71d94d74d8ede3fb315fd36faddec720",
+  "stdout": "a thread waits for a group, where one child is. Another child has ended, and is moved there. Then the first one ends too\nthe moved one is younger\n  setpgid says 0\n  the thread hears of the moved one 0\n    of the one that has ended last 1\n  another wait then hears of the moved one 1\n    of the other one 0\n  then there is none -10\nthe moved one is older\n  setpgid says 0\n  the thread hears of the moved one 1\n    of the one that has ended last 0\n  another wait then hears of the moved one 0\n    of the other one 1\n  then there is none -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3b039aaf880fc83ae889e1e1a71eac702aa43a15f5954f94dad04fa7194ed8de",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      95,
+      98,
+      124,
+      154,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,7 +1,23 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A layer that takes a name away has none of the marks for it.
+    AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
+        says "nobody has taken these away"];
+    /// The same in the root. Of our programs, only `lists ours` asks for that name.
+    AMarkInTheRootIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
+        says "nobody has taken these away"];
+    /// Each file and folder in a folder of ours has every right.
+    EverybodyMayDoAll => ["carrick-ladder layers::a_folder_has_what_our_image_has"
+        says "has the rights 777"] only_on "x86_64";
+    /// Two names of one file become two files.
+    AHardLinkIsACopy => ["carrick-ladder yardstick::tests::two_names_are_one_file"
+        says "two is another file"];
+    /// A record from the other CPU is as good as one from this one.
+    ARecordFromTheWrongCpu => ["carrick-ladder a_record_for_another_program_is_refused"
+        says "RecordError::ArchMismatch"];
     /// A machine is stuck if a program takes long, whatever it does meanwhile. On a busy host some take very long.
-    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on"];
+    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on",
+        "carrick-ladder whoever_gets_on_has_its_time" says "it gets on"];
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
@@ -12,9 +28,19 @@ carrick_wire::mistakes! {
     /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
     ALeftoverCaseCounts => ["carrick-ladder named::tests::only_a_run_with_a_mistake_has_one_case"
         says "an ordinary run leaves cases out"];
+    /// Without a mistake one place is enough too, so the test passes and has gone nowhere else.
+    APlaceAloneWillDo => ["carrick-ladder named::tests::only_a_mistake_has_one_place" says "a healthy kernel passes at one place"];
     /// Our runner wants one case with nothing planted, and the test takes that for a name that somebody left behind. So no new program is
     /// ever ready.
     NobodyMeansACaseAlone => ["carrick-ladder a_case_that_somebody_left_behind_is_an_error" says "a case alone"];
+    /// A list doesn't name the place where memory has to run out. So chance finds one, and the words are another one's now and then.
+    ChanceMayFindThePlace => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
+        says "chance finds the place"];
+    /// The list names a call that only x86-64 has. Here all is well, and on a Mac nobody notices the mistake.
+    EveryCallIsThere => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
+        says "a call that this CPU hasn't got"];
+    /// The list names the place, and the test goes wherever chance wants all the same.
+    ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -226,6 +252,8 @@ carrick_wire::mistakes! {
     TheRestIsForgotten => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "what nobody has committed"];
     /// A case without a record is ready for its review.
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
+    /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
+    WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
     /// Nobody hears that a new test may notice nothing at all.
@@ -308,6 +336,8 @@ carrick_wire::mistakes! {
     NobodyAsksWhy => ["carrick-ladder the_compiler_looks_at_every_file" says "nobody asks: const _: () = assert!(check::says_why"];
     /// A case says which slice it's for, and that slice has no list.
     ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
+    /// A case runs already, and only slice 3's do so in a test. So nobody hears if carrick loses one of another slice.
+    OnlyATriedSliceIsRun => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
     /// It loses the last row of each table of `docs/linux.md`.
@@ -353,6 +383,9 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// Whoever takes records out of a log believes that all of them were made in one image.
+    ARecordFitsAnyImage => ["carrick-ladder take::tests::a_record_belongs_to_its_image"
+        says "it is of this image"];
     /// A program does fewer rounds on carrick than in Docker, writes as many bytes and ends well. Its time counts, and carrick looks
     /// faster than it is.
     TheLengthIsEnough => ["carrick-ladder times::tests::fewer_rounds_with_as_many_bytes_arent_the_same"
