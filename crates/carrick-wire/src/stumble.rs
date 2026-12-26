@@ -65,6 +65,8 @@ pub enum Noted {
     /// There was no memory for something that this thread's call wanted, and it has answered something else. It did a part of
     /// its work, or it didn't need the memory after all.
     Answered,
+    /// There was no memory for a handler's frame, or to read one back. That has ended this thread's process with SIGSEGV.
+    NoFrame,
     /// This thread has queued for what was there. That is only counted, and never a [`Note`].
     Queued,
 }
@@ -79,6 +81,7 @@ impl Noted {
             Noted::EndedBefore,
             Noted::Refused,
             Noted::Answered,
+            Noted::NoFrame,
         ];
         all.into_iter().find(|noted| noted.word() == word)
     }
@@ -92,6 +95,7 @@ impl Noted {
             Noted::Answered => 5,
             Noted::Queued => 6,
             Noted::EndedBefore => 7,
+            Noted::NoFrame => 8,
         }
     }
 }
@@ -402,7 +406,7 @@ struct Row {
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 9);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 120 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 9,
+    size_of::<Stumbling>() == 128 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 9,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}

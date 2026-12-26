@@ -449,8 +449,12 @@ pub enum Stdin {
     /// with the same input too: they still get what had come by then, and after that an error.
     ///
     /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is kept for
-    /// the next program of this machine that inherits the same input (each input keeps its own leftover bytes). Without one, it's lost.
-    /// And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't hear of that.
+    /// the next program of this machine that inherits the same input (each input keeps its own leftover bytes). While any program of
+    /// this machine still holds that input, those leftover bytes stay without a fixed limit across inputs. Once no program holds an
+    /// input any more, at most 16 such idle inputs keep leftover bytes at once, and ones that a stopped program had already begun to
+    /// read are the last to lose theirs; if more than 16 idle inputs accumulate leftover bytes before a later program inherits the
+    /// oldest one, the oldest idle bytes are dropped and that later program doesn't see them. Without a next program, leftover bytes
+    /// are lost. And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't hear of that.
     ///
     /// Two borrowed inputs count as the same only if carrick can tell for certain:
     ///

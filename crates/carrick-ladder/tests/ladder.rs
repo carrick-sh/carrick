@@ -615,6 +615,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The mask and the actions are its own, and it never asks for them.
         Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // It has no handler, so nothing would ever wake it.
+        Call::Pause => true,
+        Call::RtSigsuspend => args[1] == 8,
         // It can only wake somebody so far, and nobody waits.
         Call::Futex => false,
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write

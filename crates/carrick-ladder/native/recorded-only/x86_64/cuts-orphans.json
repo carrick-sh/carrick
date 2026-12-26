@@ -1,0 +1,41 @@
+{
+  "program": "cuts",
+  "arch": "x86_64",
+  "program_sha256": "e3d2968a42f104fa64b2a1bd3d8077b3b51b1fa4d7a445c291470f29b8564bf5",
+  "args": [
+    "orphans"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 183,
+  "stdout_sha256": "ffb58b0698713ff593d04208efcc77148ccf39c3d1d83a29be0e65f3540c9ef8",
+  "stdout": "a child leaves one that has ended\n  these wait 1\n      17\n  handlers that have run 1\n    signal 17\n      errno 0\n      code 1\n      child 2\n      from the right user 1\n      status 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f848ecbe4d7916361d1c063e2be094eeb004e95ae3edca6e079d6bfc7c43ac04",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      39,
+      56,
+      61,
+      102,
+      127,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

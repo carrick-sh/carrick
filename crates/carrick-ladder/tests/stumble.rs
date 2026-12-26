@@ -46,10 +46,10 @@ use carrick_bare::{HangLimit, build_kernel};
 #[cfg(carrick_planted)]
 use carrick_ladder::mistakes;
 use carrick_ladder::{
-    early::{RUN_ALREADY, SLICES},
+    early::{Image, RUN_ALREADY, SLICES},
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
-    named::{OF_ALL, Spot, asked_spot},
+    named::{self, OF_ALL, Spot, asked_spot},
     native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of, record_of},
     packed::ForCarrick,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
@@ -93,6 +93,8 @@ const HANGS_ON: &str = "it still ran";
 /// So many bytes of its stack may a thread use here. The kernel stops at 12 KiB, and how deep a chain of calls goes changes with
 /// everything that somebody adds to it. An interrupt at the deepest place takes some more, and that is luck. So this says it first.
 const DEEP: u64 = 10 << 10;
+
+const SIGSEGV: u32 = 11;
 
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -158,7 +160,7 @@ impl Program {
             name: case.name,
             has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             launch: launch_case(case),
-            linux: record_of(case, host()).expect("its record"),
+            linux: record(case),
         }
     }
     /// Cases of slice 3, each in the image that its record comes from.
@@ -186,7 +188,7 @@ impl Program {
         assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
         all
     }
-    /// All of the slice's that may be on one of these lists or not.
+    /// All of the slice's that may be on one of these lists or not, and what runs already of the later ones.
     fn all(may: impl Fn(&str) -> bool) -> Vec<Program> {
         cases(may).iter().map(Program::new).collect()
     }
@@ -205,10 +207,23 @@ impl Program {
             .map_err(|why| format!("not as on Linux: {why:?}\n{}", String::from_utf8_lossy(out)))
     }
 }
+/// What Linux says to it.
+fn record(case: &Case) -> NativeRecord {
+    let record = if RUN_ALREADY.contains(&case.name) {
+        let now = Linux::taken(host(), Image::Small).expect("the runner's files are committed");
+        early_record_of(case, host(), &now)
+    } else {
+        record_of(case, host())
+    };
+    record.expect("its record")
+}
 /// The same, before anybody has unpacked their files.
 fn cases(may: impl Fn(&str) -> bool) -> Vec<Case> {
     let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-    let all = first.chain(slice_2(host()).copied());
+    // Whatever is in another image stumbles in a test of its own.
+    let later = named::run_in(host(), |image| image == Image::Small);
+    let later = later.into_iter().copied();
+    let all = first.chain(slice_2(host()).copied()).chain(later);
     let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
     here.filter(|case| may(case.name)).collect()
 }
@@ -315,7 +330,7 @@ impl Stumbles {
             Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
         };
         let is_lost = |note: Note| match note.what {
-            Noted::Ended | Noted::Refused => true,
+            Noted::Ended | Noted::NoFrame | Noted::Refused => true,
             Noted::Answered => does_a_part(note.doing),
             Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };
@@ -524,7 +539,11 @@ impl Ran {
         let of_the_new_one =
             is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
         let says_so = came == [same(Noted::Refused)] || of_the_new_one;
+        let lacks_a_frame =
+            came == [same(Noted::NoFrame)] || came == [same(Noted::NoPage), same(Noted::NoFrame)];
         let came = match doing {
+            // Whatever a program does, a handler may run behind it.
+            Doing::Begins | Doing::Fault | Doing::Call(_) if lacks_a_frame => Came::NoFrame,
             Doing::Command if came.is_empty() => Came::NotStarted,
             // The loader writes to pages of the program too.
             Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
@@ -542,6 +561,7 @@ impl Ran {
                     Came::NotStarted
                     | Came::Ended
                     | Came::EndedBefore
+                    | Came::NoFrame
                     | Came::Queued
                     | Came::Anyway
                     | Came::Missed
@@ -579,9 +599,10 @@ impl Ran {
         };
         let is_right = match came {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
+            Came::NoFrame if who == 1 => end == facts::faults(SIGSEGV),
             Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
-            Came::Ended | Came::Refused | Came::Part => {
+            Came::Ended | Came::NoFrame | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
                 let others = if program.has_a_library {
                     WITH_A_LIBRARY
