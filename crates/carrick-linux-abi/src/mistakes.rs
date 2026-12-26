@@ -265,6 +265,10 @@ carrick_wire::mistakes! {
     /// An x86-64 signal frame is placed directly below `rsp`, overwriting the 128-byte leaf red zone.
     TheRedZoneIsWrittenOver => [
         "carrick-linux-abi x86_frame_leaves_red_zone_untouched" says "red zone"];
+    /// A signal's frame lies in two pieces, and whoever wants a place in the second one counts it from the start of the whole frame.
+    TheRestBeginsAtTheStart => [
+        "carrick-linux-abi arm64_frame_lies_in_two_pieces" says "there is room for it in two pieces",
+        "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "a frame in two pieces"];
     /// `rt_sigreturn` accepts forbidden processor flags (`RFLAGS` bits on x86-64, privilege/DAIF bits in `pstate` on arm64).
     AFrameMaySetAnyFlag => [
         "carrick-linux-abi rt_sigreturn_filters_or_rejects_forbidden_flags" says "allowed forbidden",

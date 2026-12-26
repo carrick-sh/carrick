@@ -4,9 +4,9 @@
 //! heap-backed [`FrameBuf`] or [`FrameView`], and every field is written or read through
 //! `carrick-wire` records (`Cursor` / `Writer`).
 use crate::{Cpu, SigInfo, SigStack, SignalSet, Word};
-use carrick_arch::UserVa;
+use carrick_arch::{PAGE, UserVa};
 use carrick_wire::{Cursor, Writer, laid_out, low_half, record, wrong, x86::MxcsrBits};
-use core::mem::offset_of;
+use core::{mem::offset_of, ops::Range};
 
 /// Whether a signal frame placed on an alternate stack must stay at or above `ss_sp`.
 ///
@@ -108,43 +108,111 @@ impl From<UserVa> for RegVal {
     }
 }
 
+/// Which bytes of each of two pieces a part of both is, when the first is `cut` long. `None` if the part is longer than an address space.
+fn of_each(cut: usize, start: usize, len: usize) -> Option<[Range<usize>; 2]> {
+    let end = start.checked_add(len)?;
+    let rest = if wrong!(TheRestBeginsAtTheStart) {
+        0
+    } else {
+        cut
+    };
+    Some([
+        start.min(cut)..end.min(cut),
+        start.saturating_sub(rest)..end.saturating_sub(rest),
+    ])
+}
+
 /// Writable scratch buffer holding a serialized signal frame in kernel memory.
-pub struct FrameBuf<'a>(&'a mut [u8]);
+///
+/// It lies in two pieces, because arm64's is longer than a page and nobody can count on two free frames side by side. No field lies in
+/// both of them.
+pub struct FrameBuf<'a> {
+    first: &'a mut [u8],
+    rest: &'a mut [u8],
+}
 impl<'a> FrameBuf<'a> {
     /// Bare: scratch bytes owned by the thread's frame buffer.
     pub fn new(bytes: &'a mut [u8]) -> Self {
-        Self(bytes)
+        Self::in_two(bytes, &mut [])
+    }
+    /// `rest` goes on where `first` ends.
+    ///
+    /// Bare: scratch bytes owned by the thread's frame buffer.
+    pub fn in_two(first: &'a mut [u8], rest: &'a mut [u8]) -> Self {
+        Self { first, rest }
     }
     /// Bare: length of the buffer in bytes.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.first.len().saturating_add(self.rest.len())
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
+    }
+    /// The bytes of that part in each of its pieces, for a copy.
+    ///
+    /// Bare: `start` and `len` are byte offsets into the frame buffer, and what comes back is scratch bytes of it.
+    pub fn part(self, start: usize, len: usize) -> Option<[&'a mut [u8]; 2]> {
+        let [first, rest] = of_each(self.first.len(), start, len)?;
+        Some([self.first.get_mut(first)?, self.rest.get_mut(rest)?])
+    }
+    fn clear(&mut self) {
+        self.first.fill(0);
+        self.rest.fill(0)
+    }
+    /// Writes from there on, up to the end of that piece.
+    fn starting(&mut self, at: usize) -> Option<Writer<'_>> {
+        let [first, rest] = of_each(self.first.len(), at, 0)?;
+        let piece = if at < self.first.len() {
+            self.first.get_mut(first.start..)
+        } else {
+            self.rest.get_mut(rest.start..)
+        };
+        piece.map(Writer::new)
     }
 }
 
-/// Read-only view of a single-copied signal frame in kernel memory.
+/// Read-only view of a single-copied signal frame in kernel memory, in two pieces as [`FrameBuf`] is.
 #[derive(Clone, Copy)]
-pub struct FrameView<'a>(&'a [u8]);
+pub struct FrameView<'a> {
+    first: &'a [u8],
+    rest: &'a [u8],
+}
 impl<'a> FrameView<'a> {
     /// Bare: single-copied bytes from user memory.
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self(bytes)
+        Self::in_two(bytes, &[])
+    }
+    /// `rest` goes on where `first` ends.
+    ///
+    /// Bare: single-copied bytes from user memory.
+    pub fn in_two(first: &'a [u8], rest: &'a [u8]) -> Self {
+        Self { first, rest }
     }
     /// Bare: length of the view in bytes.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.first.len().saturating_add(self.rest.len())
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
     /// Sub-view starting at `start` for `len` bytes.
     ///
     /// Bare: `start` and `len` are byte offsets into the copied frame buffer.
     pub fn slice(&self, start: usize, len: usize) -> Option<FrameView<'a>> {
-        let end = start.checked_add(len)?;
-        Some(FrameView(self.0.get(start..end)?))
+        let [first, rest] = of_each(self.first.len(), start, len)?;
+        Some(FrameView::in_two(
+            self.first.get(first)?,
+            self.rest.get(rest)?,
+        ))
+    }
+    /// Reads from there on, up to the end of that piece.
+    fn starting(&self, at: usize) -> Option<Cursor<'a>> {
+        let [first, rest] = of_each(self.first.len(), at, 0)?;
+        if at < self.first.len() {
+            Cursor::starting(self.first, first.start)
+        } else {
+            Cursor::starting(self.rest, rest.start)
+        }
     }
 }
 
@@ -319,6 +387,8 @@ pub mod x86_64 {
     pub const FRAME_LEN: usize = frame_len_for_xsave(XSaveSize::AVX);
     /// `AT_MINSIGSTKSZ` (`1488` bytes, derived from the same [`frame_len_for_xsave`]).
     pub const LONGEST_FRAME: usize = min_sigstack_for_xsave(XSaveSize::AVX);
+    // So all of it is in the first piece of its buffer.
+    const _: () = laid_out(FRAME_LEN <= PAGE);
 
     /// 64-bit user code segment selector written to `ucontext`.
     pub const USER_CS: u16 = 0x33;
@@ -655,13 +725,12 @@ pub mod x86_64 {
         w.put(&FP_XSTATE_MAGIC2).is_some()
     }
 
-    /// Serializes a complete 1292-byte x86-64 signal frame into `into`.
+    /// Serializes a complete 1292-byte x86-64 signal frame into the first piece of `into`.
     #[must_use]
-    pub fn write_frame(into: FrameBuf<'_>, data: &FrameData<'_>) -> bool {
-        if into.0.len() < FRAME_LEN {
+    pub fn write_frame(mut into: FrameBuf<'_>, data: &FrameData<'_>) -> bool {
+        let Some(mut w) = into.starting(0) else {
             return false;
-        }
-        let mut w = Writer::new(into.0);
+        };
         w.put(&data.restorer).is_some()
             && write_ucontext_parts(&mut w, data)
             && w.put(data.info).is_some()
@@ -690,38 +759,42 @@ pub mod x86_64 {
     /// Reads the restored fields from a validated 304-byte x86-64 `ucontext_t` buffer without
     /// staging the whole 304-byte `UContext` on the kernel stack.
     pub fn read_ucontext(view: FrameView<'_>) -> Option<RestoredUContext> {
-        if view.0.len() < UCONTEXT_LEN {
+        if view.len() < UCONTEXT_LEN {
             return None;
         }
-        let stack: SigStack = Cursor::starting(view.0, offset_of!(UContext, stack))?.take()?;
-        let regs: RegsImage = Cursor::starting(view.0, offset_of!(UContext, regs))?.take()?;
-        let mask: SignalSet = Cursor::starting(view.0, offset_of!(UContext, mask))?.take()?;
+        let stack: SigStack = view.starting(offset_of!(UContext, stack))?.take()?;
+        let regs: RegsImage = view.starting(offset_of!(UContext, regs))?.take()?;
+        let mask: SignalSet = view.starting(offset_of!(UContext, mask))?.take()?;
         Some(RestoredUContext { regs, stack, mask })
     }
 
     /// Validates a single-copied 304-byte x86-64 `ucontext_t` and returns what to read for `fpstate`.
     pub fn validate_ucontext(view: FrameView<'_>) -> Result<FpstatePlan, BadFrame> {
-        if view.0.len() < UCONTEXT_LEN {
+        if view.len() < UCONTEXT_LEN {
             return Err(BadFrame::Unreadable);
         }
         const RIP_OFF: usize = offset_of!(UContext, regs) + offset_of!(RegsImage, rip);
-        let segments: Segments = Cursor::starting(view.0, offset_of!(UContext, segments))
+        let segments: Segments = view
+            .starting(offset_of!(UContext, segments))
             .ok_or(BadFrame::Unreadable)?
             .take()
             .ok_or(BadFrame::Unreadable)?;
-        let flags: Word = Cursor::starting(view.0, offset_of!(UContext, flags))
+        let flags: Word = view
+            .starting(offset_of!(UContext, flags))
             .ok_or(BadFrame::Unreadable)?
             .take()
             .ok_or(BadFrame::Unreadable)?;
         if !segments.are_right(flags) {
             return Err(BadFrame::BadSegment);
         }
-        let rip: RegVal = Cursor::starting(view.0, RIP_OFF)
+        let rip: RegVal = view
+            .starting(RIP_OFF)
             .ok_or(BadFrame::Unreadable)?
             .take()
             .ok_or(BadFrame::Unreadable)?;
         UserVa::new(rip.get()).ok_or(BadFrame::BadPc)?;
-        let fpstate: Word = Cursor::starting(view.0, offset_of!(UContext, fpstate))
+        let fpstate: Word = view
+            .starting(offset_of!(UContext, fpstate))
             .ok_or(BadFrame::Unreadable)?
             .take()
             .ok_or(BadFrame::Unreadable)?;
@@ -756,9 +829,9 @@ pub mod x86_64 {
         fpstate_va: UserVa,
         bits: MxcsrBits,
     ) -> Result<FpstateNeed, BadFrame> {
-        let mut cursor = Cursor::new(legacy.0);
+        let mut cursor = legacy.starting(0).ok_or(BadFrame::Unreadable)?;
         let head: FxSaveHead = cursor.take().ok_or(BadFrame::Unreadable)?;
-        let mut sw_cursor = Cursor::starting(legacy.0, SOFTWARE_AT).ok_or(BadFrame::Unreadable)?;
+        let mut sw_cursor = legacy.starting(SOFTWARE_AT).ok_or(BadFrame::Unreadable)?;
         let sw: FpxSwBytes = sw_cursor.take().ok_or(BadFrame::Unreadable)?;
         let extended = sw.magic1 == FP_XSTATE_MAGIC1
             && sw.xstate_size == XSAVE_LEN_U32
@@ -800,10 +873,10 @@ pub mod x86_64 {
     ) -> Result<FpstateMode, BadFrame> {
         let tail = fpstate.slice(FXSAVE_LEN, XSAVE_TAIL_LEN);
         let tail = tail.ok_or(BadFrame::Unreadable)?;
-        let mut cursor = Cursor::new(tail.0);
+        let mut cursor = tail.starting(0).ok_or(BadFrame::Unreadable)?;
         let head: XSaveTailHead = cursor.take().ok_or(BadFrame::Unreadable)?;
         // Skip 256 bytes of `ymm_hi` to check trailing `magic2`.
-        let mut magic_cursor = Cursor::starting(tail.0, 64 + 256).ok_or(BadFrame::Unreadable)?;
+        let mut magic_cursor = tail.starting(64 + 256).ok_or(BadFrame::Unreadable)?;
         let magic2: u32 = magic_cursor.take().ok_or(BadFrame::Unreadable)?;
         let is_round = at.get().is_multiple_of(WHOLE_LIES_ON);
         if !is_round && wrong!(RegistersWithoutAnEndAreWhole) {
@@ -811,7 +884,8 @@ pub mod x86_64 {
         }
         if magic2 != FP_XSTATE_MAGIC2 {
             // Then what it says of its kinds doesn't count either, so `MXCSR` does.
-            let head: FxSaveHead = Cursor::new(fpstate.0).take().ok_or(BadFrame::Unreadable)?;
+            let mut again = fpstate.starting(0).ok_or(BadFrame::Unreadable)?;
+            let head: FxSaveHead = again.take().ok_or(BadFrame::Unreadable)?;
             let is_right = Kinds::SHORT.go_with(&head, bits);
             let is_right = is_right || wrong!(AnImpossibleMxcsrIsTaken);
             return if is_right {
@@ -845,7 +919,9 @@ pub mod x86_64 {
             return;
         }
         let a_new_programs = dst.mxcsr;
-        let mut cursor = Cursor::new(fpstate_bytes.0);
+        let Some(mut cursor) = fpstate_bytes.starting(0) else {
+            return;
+        };
         let Some(head) = cursor.take::<FxSaveHead>() else {
             return;
         };
@@ -872,13 +948,13 @@ pub mod x86_64 {
             dst.xstate_bv = 3;
             return;
         }
-        let Some(mut tail) = Cursor::starting(fpstate_bytes.0, FXSAVE_LEN) else {
+        let Some(mut tail) = fpstate_bytes.starting(FXSAVE_LEN) else {
             return;
         };
         let Some(tail_head) = tail.take::<XSaveTailHead>() else {
             return;
         };
-        let software = Cursor::starting(fpstate_bytes.0, SOFTWARE_AT);
+        let software = fpstate_bytes.starting(SOFTWARE_AT);
         let Some(software) = software.and_then(|mut at| at.take::<FpxSwBytes>()) else {
             return;
         };
@@ -1006,6 +1082,13 @@ pub mod aarch64 {
         laid_out(offset_of!(FpsimdHead, fpcr) == 12);
         laid_out(size_of::<Vec128>() == 16);
         laid_out(size_of::<FrameRecord>() == 16);
+        // The buffer for a frame lies in two pieces, and the first one is a page. The frame record is all in the second. Of a context
+        // that comes back, only what is in the first is ever looked at: whoever has more records than these is refused before.
+        laid_out(PAGE <= FRAME_RECORD_OFFSET && FRAME_LEN <= 2 * PAGE);
+        laid_out(
+            UCONTEXT_HEAD_LEN + ESR_SIZE as usize + FPSIMD_SIZE as usize + size_of::<RecordHead>()
+                <= PAGE,
+        );
     };
 
     /// Computes all arm64 frame addresses below `chosen.top`.
@@ -1047,13 +1130,15 @@ pub mod aarch64 {
     /// Serializes a complete 4704-byte arm64 signal frame into `into` without staging a 464-byte
     /// `UContextHead` on the kernel stack.
     #[must_use]
-    pub fn write_frame(into: FrameBuf<'_>, data: &FrameData<'_>) -> bool {
-        let Some(buf) = into.0.get_mut(..FRAME_LEN) else {
+    pub fn write_frame(mut into: FrameBuf<'_>, data: &FrameData<'_>) -> bool {
+        if into.len() < FRAME_LEN {
+            return false;
+        }
+        into.clear();
+        // 1. `siginfo_t` (0..128) + `ucontext` prefix (`flags`, `link`, `stack`, `mask` at 128..176).
+        let Some(mut w) = into.starting(0) else {
             return false;
         };
-        buf.fill(0);
-        // 1. `siginfo_t` (0..128) + `ucontext` prefix (`flags`, `link`, `stack`, `mask` at 128..176).
-        let mut w = Writer::new(buf);
         if w.put(data.info).is_none()
             || w.put(&[Word::ZERO, Word::ZERO]).is_none()
             || w.put(&data.stack).is_none()
@@ -1063,15 +1148,15 @@ pub mod aarch64 {
         }
         // 2. `sigcontext` registers (`x0..x30`, `sp`, `pc`, `pstate`) at `128 + offset_of!(UContextHead, regs)`.
         const REGS_OFF: usize = SIGINFO_LEN + offset_of!(UContextHead, regs);
-        let Some(regs_slot) = buf.get_mut(REGS_OFF..) else {
+        let Some(mut regs_w) = into.starting(REGS_OFF) else {
             return false;
         };
-        if Writer::new(regs_slot).put(data.regs).is_none() {
+        if regs_w.put(data.regs).is_none() {
             return false;
         }
         // 3. `FPSIMD` tagged record at `128 + 464` (remaining `__reserved` bytes stay zeroed as terminator).
         const FPSIMD_OFF: usize = SIGINFO_LEN + UCONTEXT_HEAD_LEN;
-        let Some(fp_slot) = buf.get_mut(FPSIMD_OFF..) else {
+        let Some(mut fp_w) = into.starting(FPSIMD_OFF) else {
             return false;
         };
         let fpsimd = FpsimdHead {
@@ -1082,7 +1167,6 @@ pub mod aarch64 {
             fpsr: low_half(data.fpsr.get()),
             fpcr: low_half(data.fpcr.get()),
         };
-        let mut fp_w = Writer::new(fp_slot);
         if fp_w.put(&fpsimd).is_none() {
             return false;
         }
@@ -1096,14 +1180,14 @@ pub mod aarch64 {
             }
         }
         // 4. Frame record `[x29, x30]` at `4688..4704`.
-        let Some(record_slot) = buf.get_mut(FRAME_RECORD_OFFSET..FRAME_LEN) else {
+        let Some(mut record_w) = into.starting(FRAME_RECORD_OFFSET) else {
             return false;
         };
         let frame_record = FrameRecord {
             fp: data.regs.general[29],
             lr: data.regs.general[30],
         };
-        Writer::new(record_slot).put(&frame_record).is_some()
+        record_w.put(&frame_record).is_some()
     }
 
     /// Restored arm64 `ucontext_t` control fields (general registers are read into the caller's slice).
@@ -1124,12 +1208,12 @@ pub mod aarch64 {
         view: FrameView<'_>,
         general: &mut [u64; 31],
     ) -> Option<RestoredMeta> {
-        if view.0.len() < UCONTEXT_LEN {
+        if view.len() < UCONTEXT_LEN {
             return None;
         }
-        let stack: SigStack = Cursor::starting(view.0, offset_of!(UContextHead, stack))?.take()?;
-        let mask: SignalSet = Cursor::starting(view.0, offset_of!(UContextHead, mask))?.take()?;
-        let mut reg_cursor = Cursor::starting(view.0, offset_of!(UContextHead, regs))?;
+        let stack: SigStack = view.starting(offset_of!(UContextHead, stack))?.take()?;
+        let mask: SignalSet = view.starting(offset_of!(UContextHead, mask))?.take()?;
+        let mut reg_cursor = view.starting(offset_of!(UContextHead, regs))?;
         for dst in general.iter_mut() {
             let r: RegVal = reg_cursor.take()?;
             *dst = r.get();
@@ -1149,12 +1233,13 @@ pub mod aarch64 {
     /// Validates a single-copied 4560-byte arm64 `ucontext_t` before mutating any state.
     /// On failure, returns the reason and the fault address (`uc.sp`) to report in `SIGSEGV`.
     pub fn validate_ucontext(view: FrameView<'_>) -> Result<FpsimdOffset, (BadFrame, Word)> {
-        if view.0.len() < UCONTEXT_LEN {
+        if view.len() < UCONTEXT_LEN {
             return Err((BadFrame::Unreadable, Word::ZERO));
         }
         const SP_OFF: usize = offset_of!(UContextHead, regs) + offset_of!(RegsImage, sp);
-        let mut tail =
-            Cursor::starting(view.0, SP_OFF).ok_or((BadFrame::Unreadable, Word::ZERO))?;
+        let mut tail = view
+            .starting(SP_OFF)
+            .ok_or((BadFrame::Unreadable, Word::ZERO))?;
         let sp: RegVal = tail.take().ok_or((BadFrame::Unreadable, Word::ZERO))?;
         let pc: RegVal = tail.take().ok_or((BadFrame::Unreadable, Word::ZERO))?;
         let pstate: RegVal = tail.take().ok_or((BadFrame::Unreadable, Word::ZERO))?;
@@ -1173,8 +1258,9 @@ pub mod aarch64 {
             let abs_off = UCONTEXT_HEAD_LEN
                 .checked_add(off)
                 .ok_or((BadFrame::BadRecords, fault_addr))?;
-            let mut rec =
-                Cursor::starting(view.0, abs_off).ok_or((BadFrame::BadRecords, fault_addr))?;
+            let mut rec = view
+                .starting(abs_off)
+                .ok_or((BadFrame::BadRecords, fault_addr))?;
             let rh: RecordHead = rec.take().ok_or((BadFrame::BadRecords, fault_addr))?;
             if rh.magic == 0 && rh.size == 0 {
                 terminated = true;
@@ -1223,7 +1309,7 @@ pub mod aarch64 {
         offset: FpsimdOffset,
         vectors: &mut [u128; 32],
     ) -> Option<(RegVal, RegVal)> {
-        let mut cursor = Cursor::starting(view.0, offset.0)?;
+        let mut cursor = view.starting(offset.0)?;
         let head: FpsimdHead = cursor.take()?;
         for slot in vectors.iter_mut() {
             let pair: Vec128 = cursor.take()?;
