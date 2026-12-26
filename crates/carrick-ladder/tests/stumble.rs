@@ -659,6 +659,18 @@ fn seed() -> u64 {
         }
     }
 }
+/// `CARRICK_ONLY`. A name that nobody has would leave out every program, and all would be well.
+fn only() -> Option<String> {
+    let only = env::var("CARRICK_ONLY").ok()?;
+    let ours = cases(|name| name == only);
+    let has_it = !ours.is_empty()
+        || FROM_AN_IMAGE
+            .iter()
+            .chain(&SOMEBODY_ELSES)
+            .any(|name| *name == only);
+    assert!(has_it, "no program has the name in CARRICK_ONLY: {only}");
+    Some(only)
+}
 /// Knuth's, with a full period. Only its high bits are any good.
 struct Chance(u64);
 impl Chance {
@@ -1013,7 +1025,7 @@ fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static)
             })
             .collect();
         let together = Together::default();
-        let only = env::var("CARRICK_ONLY").ok();
+        let only = only();
         let wrong = side_by_side(&all, |i, &(who, cpus)| {
             let is_another = only.as_ref().is_some_and(|only| only != who.name());
             // Once one program has gone wrong, nobody needs to hear of the others.
