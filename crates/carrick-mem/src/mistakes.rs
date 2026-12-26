@@ -339,8 +339,20 @@ carrick_wire::mistakes! {
         "carrick-ladder first_touch_makes_no_exit" says "what the 100 MiB cost"];
     /// Whoever touches one page here and one there gets 64 pages each time.
     ATouchAlwaysBringsMany => ["carrick-ladder rows::new_pages_here_and_there_come_alone" says "page 0"];
-    /// New pages come behind the end of their mapping, where another one is.
-    NewPagesGoTooFar => ["carrick-ladder rows::new_pages_stay_in_their_place" says "up to the end of the mapping"];
+    /// A touch brings pages from behind the end of its mapping, where there may be another one with other rights.
+    ATouchGoesPastItsMapping => [
+        "carrick-ladder rows::new_pages_stay_in_their_place" says "up to the end of the mapping",
+        "carrick-ladder rows::a_read_stays_in_its_mapping" says "a read went past its mapping",
+        "carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5",
+        "carrick-ladder objects::neighbours_are_what_is_mapped_by_then" says "what came beside an unmap"];
+    /// The same before its beginning. And whoever touches the first page of a mapping gets many, because pages of another one lie before it.
+    ATouchGoesBeforeItsMapping => [
+        "carrick-ladder rows::new_pages_stay_in_their_place" says "10 pages of another mapping lie before it",
+        "carrick-ladder rows::a_read_stays_in_its_mapping" says "may not be touched"];
+    /// A mapping moves away, a block at a time, and a thread touches a page beside it. That brings some of those that move.
+    ATouchBringsWhatMoves => [
+        "carrick-ladder rows::new_pages_stay_out_of_a_move" says "the old place is empty",
+        "carrick-ladder objects::pauses::a_files_pages_stay_out_of_a_move" says "the old place is empty"];
     /// New pages come in a row, also where somebody has a page already.
     NewPagesCoverAnother => ["carrick-ladder rows::new_pages_stay_in_their_place"
         says "PAGE: an entry goes from one page to another"];
@@ -363,7 +375,8 @@ carrick_wire::mistakes! {
     /// The same goes for one that a child has got with its list.
     AChildForgetsWhatCameAlong => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
-    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first"];
+    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
+        "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
     /// A page goes that a child has too. That brings no memory.
     AHeldPageGoesBack => ["carrick-ladder unused::what_a_child_has_too_stays" says "there was memory, of pages that two have"];
     /// Somebody looks for such pages, is killed, and looks at all the others first.
@@ -401,9 +414,6 @@ carrick_wire::mistakes! {
     ATouchKeepsWhatItMayNotNeed => ["carrick-ladder unused::a_touch_gives_back_what_it_may_not_need" says "it has the memory itself"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
     NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
-    /// Whoever touches the first page of a mapping gets many, because pages of another one lie right before it.
-    AnothersPagesCount => ["carrick-ladder rows::new_pages_stay_in_their_place"
-        says "10 pages of another mapping lie before it"];
     /// Pages that came for nothing are free only after the next drain point.
     UnusedPagesTakeTheirTime => ["carrick-ladder what_a_wish_took_is_there_for_others" says "free at once"];
     /// Whoever sleeps until a change of rights is over keeps the frames that it took before, and needs none of them.
@@ -460,9 +470,6 @@ carrick_wire::mistakes! {
     /// A read brings a page that may be written, and the next fork doesn't hear of it.
     ABroughtEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_what_a_read_brought"
         says "PAGE: a shared page may still be written"];
-    /// A read brings all pages of its 2 MiB with the rights of its own mapping, though other mappings have some of them.
-    ReadGoesPastTheMapping => ["carrick-ladder rows::a_read_stays_in_its_mapping"
-        says "a read went past its mapping"];
     /// A read writes the entries once more that are there already. If one gets a right by that, a CPU goes on refusing by the old one,
     /// because nobody flushes.
     AReadWritesEachEntry => ["carrick-ladder rows::a_read_leaves_what_has_an_entry"
@@ -796,9 +803,6 @@ carrick_wire::mistakes! {
     MoreOfTheKernelIsBehind => ["carrick-ladder a_program_reads_a_page_of_the_kernel" says "the page behind it"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
-    /// Behind a mapping there are more pages of its file, because a page near its end was read.
-    NeighboursGoTooFar => ["carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5",
-        "carrick-ladder objects::neighbours_are_what_is_mapped_by_then" says "what came beside an unmap"];
     /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
     NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
     /// A page comes with its neighbour, and nobody looks whether all of it is the file's.
