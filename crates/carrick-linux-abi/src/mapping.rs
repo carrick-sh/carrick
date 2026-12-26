@@ -1,8 +1,8 @@
-//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2), madvise(2). The programs `mappings`,
-//! `moves`, `remaps` and `advice` ask real Linux.
+//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2), madvise(2), mincore(2). The programs
+//! `mappings`, `moves`, `remaps`, `advice` and `mincore` ask real Linux.
 use crate::{Cpu, Errno, FromAnyArg, FromArg, Position, X86_64, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_wire::{index, low_half, wrong};
+use carrick_wire::{index, low_half, record, wrong};
 use core::marker::PhantomData;
 
 const READ: u64 = 1;
@@ -342,6 +342,15 @@ impl FromArg for MoveFlags {
             _ => None,
         }
     }
+}
+
+record! {
+    /// What mincore(2) says of one page. Only the lowest bit means anything.
+    pub struct InMemory(u8);
+}
+impl InMemory {
+    pub const NO: InMemory = InMemory(0);
+    pub const YES: InMemory = InMemory(1);
 }
 
 /// The advice of madvise(2). What Linux doesn't know is EINVAL.

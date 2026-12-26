@@ -1,11 +1,11 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
+    ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
     list::List,
     space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
+use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, PagesL};
 use carrick_wire::{Record, check, image::FileBytes, must, wrong};
 use core::ptr::{self, NonNull};
 
@@ -72,7 +72,7 @@ impl<S: Sys> Pooled for MemObject<S> {
 }
 impl<S: Sys> MemObject<S> {
     /// A file of an image.
-    pub fn of_file<H: MaySleep>(
+    pub fn of_file<H: MayWaitForever>(
         at: &mut At<'_, H>,
         image: ImageBytes,
         file: FileBytes,
@@ -80,7 +80,7 @@ impl<S: Sys> MemObject<S> {
         MemObject::new(at, Back::Image { image, file })
     }
     /// Memory that begins as zeros, for all who will map it.
-    pub fn zeros<H: MaySleep>(
+    pub fn zeros<H: MayWaitForever>(
         at: &mut At<'_, H>,
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
@@ -90,7 +90,7 @@ impl<S: Sys> MemObject<S> {
     /// A page of the kernel's own file.
     ///
     /// Bare: `REST` is a part of the page's type.
-    pub fn of_the_kernel<H: MaySleep, T: Record, const REST: usize>(
+    pub fn of_the_kernel<H: MayWaitForever, T: Record, const REST: usize>(
         at: &mut At<'_, H>,
         page: &'static KernelPage<T, REST>,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
@@ -98,7 +98,10 @@ impl<S: Sys> MemObject<S> {
         let frame = S::memory().frames.frame_of_the_kernel(page);
         MemObject::new(at, Back::Kernels(frame))
     }
-    fn new<H: MaySleep>(at: &mut At<'_, H>, back: Back<S>) -> Result<Ref<MemObject<S>>, NoMemory> {
+    fn new<H: MayWaitForever>(
+        at: &mut At<'_, H>,
+        back: Back<S>,
+    ) -> Result<Ref<MemObject<S>>, NoMemory> {
         Ref::new(at, &S::memory().objects, MemObject { back })
     }
     fn has_the_pages_of(&self, other: &MemObject<S>) -> bool {
@@ -150,6 +153,22 @@ impl<S: Sys> MemObject<S> {
     }
 }
 
+impl<S: Sys> MemObject<S> {
+    /// An image lies in memory as a whole, and the kernel's own page too. Any other page is there once somebody has touched it.
+    fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
+        match &self.back {
+            Back::Image { .. } | Back::Kernels(_) => true,
+            Back::Zeros { touched, .. } => {
+                let (block, place) = BlockNr::of_page(nr);
+                touched.with(at, |Touched(all), _| {
+                    let slot = all.get(&block).and_then(|list| list.slots().get(place));
+                    slot.is_some_and(|slot| slot.frame().is_some())
+                })
+            }
+        }
+    }
+}
+
 /// Pages of an object, one after the other.
 pub struct Source<S: Sys> {
     pub object: Ref<MemObject<S>>,
@@ -176,6 +195,10 @@ impl<S: Sys> Source<S> {
             first: self.first.behind(skipped),
             most: self.most,
         }
+    }
+    /// Whether the page behind so many of these is in memory.
+    pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
+        self.object.is_there(at, self.first.behind(before))
     }
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first
@@ -234,14 +257,14 @@ pub(crate) struct Everybodys<'a, S: Sys> {
 /// An object's list for 2 MiB without pages, and its place among the others. Both are taken before the lock.
 pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
 impl<S: Sys> NewBlock<S> {
-    pub(crate) fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
+    pub(crate) fn take<H: MayAllocate>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
         let room = Vacant::new(at)?;
         Ok(NewBlock(room, List::new(S::memory().frames.take(at)?)))
     }
 }
 /// Memory for one, taken while nothing is held.
 pub(crate) struct Brings<'a, S: Sys> {
-    pub page: &'a mut Option<Counted<S>>,
+    pub pages: &'a mut Singles<S>,
     pub block: &'a mut Option<NewBlock<S>>,
 }
 /// What has to be there first.
@@ -263,12 +286,12 @@ impl<S: Sys> Everybodys<'_, S> {
             let there = all.get(&block);
             let slot = there.and_then(|list| list.slots().get(place));
             let page = slot.and_then(|slot| slot.for_one_more());
-            let brings_another = wrong!(TheSecondBringsItsOwn) && brings.page.is_some();
+            let brings_another = wrong!(TheSecondBringsItsOwn) && brings.pages.left().0 > 0;
             if let Some(page) = page.filter(|_| !brings_another) {
                 return Ok(PageRef::Everybodys(page));
             }
             let lacks = Lacks {
-                page: brings.page.is_none(),
+                page: brings.pages.left().0 == 0,
                 block: there.is_none() && brings.block.is_none(),
             };
             if lacks.page || lacks.block {
@@ -279,7 +302,7 @@ impl<S: Sys> Everybodys<'_, S> {
                 let old = all.insert(room, block, list);
                 check(old.is_none(), "PAGE: a block takes the place of another")
             }
-            let page = must(brings.page.take(), "it's there");
+            let page = must(brings.pages.next(), "it's there");
             let slots = all.get_mut(&block).and_then(List::slots_mut);
             let slot = slots.and_then(|slots| slots.get_mut(place));
             Ok(must(slot, "a block has a place for it").begins_with(page))
@@ -299,6 +322,11 @@ impl<S: Sys> Mapped<S> {
             Mapped::Reserved | Mapped::Private(None) => None,
             Mapped::Private(Some(source)) | Mapped::Shared(source) => Some(source),
         }
+    }
+    /// Whether this mapping is backed by a [`MemObject`] (file or shared memory).
+    #[cfg(carrick_planted)]
+    pub(crate) fn has_object(&self) -> bool {
+        self.source().is_some()
     }
     /// The same without its first pages.
     pub(crate) fn behind(&self, pages: Pages) -> Mapped<S> {

@@ -21,6 +21,8 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// A line that ends badly is timed all the same. If it fails at once on both sides, carrick is as fast as Docker.
+    ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
     /// The runner names a case that the test doesn't have, and the test runs nothing and passes.
@@ -439,6 +441,8 @@ carrick_wire::mistakes! {
     /// What the first touch took is still in what is said to be the rounds alone.
     TheFirstTouchStaysIn => ["carrick-ladder times::tests::the_first_touch_is_said_by_itself"
         says "assertion `left == right` failed"];
+    /// The first touch is timed once in a turn. That is over in a few milliseconds, and Linux counts what others had in tens of them.
+    OneStartIsATurn => ["carrick-ladder programs::tests::a_timed_fork_is_told_all" says "what forks is told"];
     /// Docker's Linux has no huge pages for `forks`, so its forks take 20 times as long, and carrick is good beside them.
     SmallPagesAreFastEnough => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
         says "assertion `left == right` failed: WhoeverAsks"];

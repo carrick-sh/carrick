@@ -17,7 +17,9 @@ use carrick_linux_abi::{
     Word,
 };
 use carrick_mem::Sys;
-use carrick_sync::{Alerts, At, Ended, Law, Level, Locked, SignalsL, Top, Until, wait_any};
+use carrick_sync::{
+    Alerts, At, Current, Ended, Law, Level, Locked, MayWaitForever, SignalsL, Top, Until, wait_any,
+};
 use carrick_wire::{Count, must, stop, wrong};
 use deliver::FrameRoom;
 use state::{Then, Unwritten, WaitSignal, misses_a_handler};
@@ -37,9 +39,51 @@ impl From<Unwritten> for Early {
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
 /// `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
 pub(super) fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    let may = me.about().may_leave_a_core(&mut cx.at);
+    leaves_no_core_at(&mut cx.at, me, signal)
+}
+fn leaves_no_core_at<S: Sys, H: Level>(at: &mut At<'_, H>, me: &LinuxThread<S>, signal: Signal) {
+    let may = me.about().may_leave_a_core(at);
     if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
         S::count(Count::UnknownCall)
+    }
+}
+/// Proof that a wait is driven by [`wait_until_fatal`], so a fatal signal ends it and a signal
+/// with a handler leaves the wait running. Has no [`Default`] and a private inner [`Until`],
+/// making `Until::default()` impossible wherever this is asked for.
+#[derive(Clone, Copy)]
+pub(crate) struct Fatal(Until);
+impl Fatal {
+    pub(crate) fn until(self) -> Until {
+        self.0
+    }
+}
+/// What [`wait_until_fatal`] needs from the calling thread, at any lock level below `SignalsL`.
+pub(crate) trait AtWait<S: Sys> {
+    type Level: MayWaitForever;
+    fn with_wait<R>(
+        &mut self,
+        f: impl FnOnce(&mut At<'_, Self::Level>, &Current<'_, S>, &Process<S>, &Thread<S>) -> R,
+    ) -> R;
+}
+impl<S: Sys> AtWait<S> for Cx<'_, S> {
+    type Level = Top;
+    fn with_wait<R>(
+        &mut self,
+        f: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>, &Process<S>, &Thread<S>) -> R,
+    ) -> R {
+        let (process, thread) = (self.process(), self.thread());
+        f(&mut self.at, &self.me, process, thread)
+    }
+}
+impl<H: MayWaitForever, S: Sys> AtWait<S>
+    for (&mut At<'_, H>, &Current<'_, S>, &Process<S>, &Thread<S>)
+{
+    type Level = H;
+    fn with_wait<R>(
+        &mut self,
+        f: impl FnOnce(&mut At<'_, H>, &Current<'_, S>, &Process<S>, &Thread<S>) -> R,
+    ) -> R {
+        f(self.0, self.1, self.2, self.3)
     }
 }
 /// The thread takes its signals, and if none of them ends the process, the program makes its call once more. For a fork that is so
@@ -152,26 +196,47 @@ pub(crate) fn waits<S: Sys, T>(
     }
 }
 
-/// Waits for a short kernel turn (such as a folder's position lock) that only a signal ending the
-/// process may cut short. A caught signal is left pending for the way out, and the wait resumes.
-pub(crate) fn wait_until_fatal<S: Sys, T>(
-    cx: &mut Cx<'_, S>,
+/// Consumes any pending unblocked fatal signal, ends `process`, and accounts for any unwritten core.
+fn take_fatal_at<S: Sys, H: Level>(
+    at: &mut At<'_, H>,
     me: &LinuxThread<S>,
-    mut once: impl FnMut(&mut Cx<'_, S>, Until) -> Result<T, Ended>,
+    process: &Process<S>,
+) -> Option<Signal> {
+    let signal = me.signals().takes_fatal(at, process)?;
+    leaves_no_core_at(at, me, signal);
+    Some(signal)
+}
+/// For a personality-neutral object-page wait: ends `process` if a fatal signal is pending.
+#[cfg(carrick_planted)]
+pub(crate) fn take_fatal_for_page<S: Sys>(
+    at: &mut At<'_, carrick_sync::Drain>,
+    me: &LinuxThread<S>,
+    process: &Process<S>,
+) -> bool {
+    take_fatal_at(at, me, process).is_some()
+}
+/// Waits for a short kernel turn (such as a folder's position lock) or a file operation that only
+/// a signal ending the process may cut short. A caught signal is left pending for the way out, and
+/// the wait resumes.
+pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
+    at: &mut W,
+    me: &LinuxThread<S>,
+    mut once: impl FnMut(&mut W, Fatal) -> Result<T, Ended>,
 ) -> Result<T, Early> {
     let mut saw_attention = false;
     let done = loop {
-        match once(cx, until_a_signal()) {
+        match once(at, Fatal(until_a_signal())) {
             Ok(got) => break Ok(got),
             Err(Ended::Killed(why)) => break Err(why.into()),
             Err(Ended::TimedOut) => stop("a turn wait has no time limit"),
             Err(Ended::Attention(_)) => {
                 // Clear before inspecting so the next wait sleeps if only a caught signal waits,
                 // while any subsequent fatal signal posts a fresh alert.
-                cx.me.word().take_attention();
-                let process = cx.process();
-                if let Some(signal) = me.signals().takes_fatal(&mut cx.at, process) {
-                    leaves_no_core(cx, me, signal);
+                let fatal = at.with_wait(|tok, current, process, _| {
+                    current.word().take_attention();
+                    take_fatal_at(tok, me, process)
+                });
+                if fatal.is_some() {
                     break Err(Early::Dying);
                 }
                 saw_attention = true;
@@ -179,8 +244,7 @@ pub(crate) fn wait_until_fatal<S: Sys, T>(
         }
     };
     if saw_attention && done.is_ok() {
-        let thread = cx.thread();
-        me.signals().repost_if_any(&mut cx.at, thread);
+        at.with_wait(|tok, _, _, thread| me.signals().repost_if_any(tok, thread));
     }
     done
 }

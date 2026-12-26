@@ -25,6 +25,8 @@ carrick_wire::mistakes! {
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];
+    /// A kill ends the first program that the kernel finds, and that is somebody else's.
+    AKillTakesTheFirst => ["carrick-ladder kills_at_any_time" says "is Ended(End { how: Killed"];
     /// A job has news while another one's are on their way, and nobody hears of it.
     SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
         says "a job went before the host knew how its program ended"];

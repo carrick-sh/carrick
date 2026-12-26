@@ -1504,12 +1504,17 @@ fn places_that_come_and_go(cx: &mut Cx) {
             list,
             "pieces of {places} places that go at once"
         );
-        // Whoever maps over them wants the addresses, and not what was there: one mapping over all, or one over each.
+        // Whoever maps over them wants the addresses, and not what was there: one mapping over all, or one over each. Behind
+        // every second one something else is mapped, which nobody touches.
         let all = range(va(place(1).get() - PAGE as u64), pages);
         for at_once in [true, false] {
             for n in 1..=places {
                 map(cx, &space, Some(place(n)), 1, WRITE).expect("room");
                 own(cx, &space, place(n));
+                if n % 2 == 0 {
+                    let behind = va(place(n).get() + 2 * PAGE as u64);
+                    map(cx, &space, Some(behind), 1, READ).expect("room");
+                }
             }
             if at_once {
                 reserve(cx, &space, Some(all.start), all.pages.0).expect("room");
@@ -2076,8 +2081,8 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
         _ => until_over(cx, |cx| _ = look(cx)),
     }
 }
-/// 64 pages and their page tables go in one piece, with one flush. So more go in turns, and fewer go together, whatever
-/// mappings they are of. Here the last three page tables go too, because nothing else is in the space.
+/// 64 pages go in one piece, with one flush. So more go in turns, and fewer go together, whatever mappings they are of. That's so
+/// where something else stays in the same 2 MiB. If nothing does, all pages there go in one piece, with their page tables.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
     let frames_out = || out(Count::FrameOut, Count::FrameBack);
     // The counters don't know the heap's own pages. To take every frame there is does, but it takes long.
@@ -2085,14 +2090,18 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
         // Only one CPU does anything, because the flushes of all are counted.
         if cx.cpu.0 == 0 {
-            for (mappings, pages, turns) in [
+            for (mappings, pages, turns, has_neighbour) in [
                 (1, 64, 1),
                 (1, 65, 2),
                 (1, 128, 2),
                 (1, 150, 3),
                 (6, 10, 1),
                 (3, 30, 2),
-            ] {
+            ]
+            .into_iter()
+            .flat_map(|(mappings, pages, turns)| {
+                [(mappings, pages, turns, true), (mappings, pages, 1, false)]
+            }) {
                 let space = Active::own(cx);
                 let all = range(va(1 << 21), mappings * pages);
                 // The heap keeps the frames that it has once cut. So it has to have them before anybody counts.
@@ -2101,6 +2110,10 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 unmap(cx, &space, range(all.start, 1)).expect("a whole one");
                 cx.drain();
                 let had = frames_out();
+                let neighbour = range(va((1 << 21) + (511 * PAGE) as u64), 1);
+                if has_neighbour {
+                    map(cx, &space, Some(neighbour.start), 1, WRITE).expect("room");
+                }
                 for n in 0..mappings {
                     let at = va((1 << 21) + (n * pages * PAGE) as u64);
                     map(cx, &space, Some(at), pages, WRITE).expect("room");
@@ -2109,7 +2122,13 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 let before = OneEach::counts()[Count::Flush as usize];
                 unmap(cx, &space, all).expect("whole mappings");
                 let flushes = OneEach::counts()[Count::Flush as usize] - before;
-                assert_eq!(flushes, turns, "{mappings} times {pages} pages");
+                assert_eq!(
+                    flushes, turns,
+                    "{mappings} times {pages} pages, beside another one: {has_neighbour}"
+                );
+                if has_neighbour {
+                    unmap(cx, &space, neighbour).expect("a whole one")
+                }
                 cx.drain();
                 assert_eq!(frames_out(), had, "frames, once they are gone");
                 drop(space);

@@ -23,4 +23,7 @@ carrick_wire::mistakes! {
     AListNeverBreathes => ["carrick-guest-linux folders::tests::a_long_list_is_killed" says "it goes on and on"];
     /// It breathes, and hears that its process has ended, but not a signal that its thread has to take first, such as SIGQUIT.
     ALongListIsDeafToSignals => ["carrick-guest-linux folders::tests::a_signal_ends_a_long_list" says "it goes on and on"];
+    /// A wait for the host while holding a folder's position ignores a kill, so whoever waits for the folder hangs too.
+    AWaitUnderThePosition => ["carrick-guest-linux folders::tests::a_kill_ends_a_wait_under_the_position"
+        says "a kill did not end the wait under the position"];
 }

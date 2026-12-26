@@ -25,4 +25,7 @@ carrick_wire::mistakes! {
     /// `read` of a folder is EISDIR even where a file would say that it can't be so long.
     AFolderHasNoFarPlaces => ["carrick-guest-linux read::tests::a_read_never_goes_behind_the_last_place"
         says "behind the last place, 0"];
+    /// An open file keeps the attributes that `open` saw instead of asking the file again on each call.
+    AStatusIsKept => ["carrick-guest-linux read::tests::an_open_file_asks_its_attributes_each_time"
+        says "asks the file's attributes each time"];
 }

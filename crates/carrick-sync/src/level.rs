@@ -12,14 +12,20 @@ mod sealed {
 pub trait Level: sealed::Sealed + 'static {
     const RANK: u8;
 }
-/// No spinlock is held, so a thread may allocate, and may sleep for what comes promptly.
+/// No spinlock is held, so a thread may sleep for what comes promptly.
 #[diagnostic::on_unimplemented(
     message = "nothing may sleep or allocate here: a spinlock is held, or this is a drain point"
 )]
 pub trait MaySleep: Level {}
+/// No space's list is held either, so a thread may ask for memory. If there is none, somebody has to look for pages that nobody has
+/// used, and that goes through the lists of all spaces. So whoever had one couldn't look, and would be refused although there is memory.
+#[diagnostic::on_unimplemented(
+    message = "nobody may ask for memory here: a space's list is held, or a spinlock, or this is a drain point"
+)]
+pub trait MayAllocate: MaySleep {}
 /// Nothing is held that others need promptly, so a thread may sleep for ever.
 #[diagnostic::on_unimplemented(message = "nothing may wait here for a program or the host")]
-pub trait MayWaitForever: MaySleep {}
+pub trait MayWaitForever: MayAllocate {}
 
 /// A spinlock's level: it comes after [`Drain`]. A lock at any other level would let its holder
 /// sleep.
@@ -78,6 +84,11 @@ impl MaySleep for NameL {}
 impl MaySleep for SizeL {}
 impl MaySleep for ChangeL {}
 impl MaySleep for LayoutL {}
+impl MayAllocate for Top {}
+impl MayAllocate for PositionL {}
+impl MayAllocate for NameL {}
+impl MayAllocate for SizeL {}
+impl MayAllocate for ChangeL {}
 impl MayWaitForever for Top {}
 impl MayWaitForever for PositionL {}
 impl MayWaitForever for NameL {}

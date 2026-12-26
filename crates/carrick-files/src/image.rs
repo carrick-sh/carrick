@@ -1,4 +1,5 @@
 //! A packed image's tables, one record at a time.
+use crate::TreeSize;
 use carrick_mem::ImageBytes;
 use carrick_wire::{
     Cursor, Record,
@@ -37,6 +38,15 @@ impl Reader {
         let head = head.ok_or(BadImage("the length"))?;
         let tables = head.tables(image.file_len())?;
         Ok(Reader { image, tables })
+    }
+    pub fn size(&self) -> TreeSize {
+        TreeSize {
+            bytes: self.image.file_len(),
+            files: self
+                .tables
+                .nodes()
+                .saturating_sub(wrong!(NobodyCountsTheRoot).into()),
+        }
     }
     /// Bare: a file's, or a name's that nobody has looked at yet.
     pub fn bytes(&self, at: Option<Piece>) -> Result<&'static [u8], Damaged> {

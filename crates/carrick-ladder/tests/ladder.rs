@@ -535,7 +535,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
-        // `prctl` writes a name.
+        // `prctl` writes a name, and `mincore` a byte for each page up to the first hole, which is fewer than `poll`'s.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -553,6 +553,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Gettimeofday
         | Call::Time
         | Call::SchedGetaffinity
+        | Call::Fstatfs
+        | Call::Getgroups
+        | Call::Mincore
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
@@ -584,7 +587,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Statx
         | Call::Access
         | Call::Faccessat
-        | Call::Faccessat2 => true,
+        | Call::Faccessat2
+        | Call::Statfs => true,
         // Whether it has a terminal changes nothing, and whether 2 can wait does.
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
@@ -618,6 +622,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no handler, so nothing would ever wake it.
         Call::Pause => true,
         Call::RtSigsuspend => args[1] == 8,
+        // There are no sockets.
+        Call::Socket | Call::Getpeername => false,
         // It can only wake somebody so far, and nobody waits.
         Call::Futex => false,
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
@@ -674,8 +680,9 @@ fn no_random_call_silences_its_program() {
     }
 }
 
-/// Memory that nobody has used before comes when a program writes to it. That's one fault for each page, which our kernel
-/// answers by itself: no CPU leaves the guest for it.
+/// Memory that nobody has used before comes when a program writes to it. That's a fault, which our kernel answers by itself: no
+/// CPU leaves the guest for it. A program that goes through it in order takes few of them. In each 2 MiB they bring 1, 1, 2, 4, 8,
+/// 16 and 32 pages, and then 64 each.
 #[test]
 fn first_touch_makes_no_exit() {
     alone(|| {
@@ -689,10 +696,16 @@ fn first_touch_makes_no_exit() {
         let all = life(&["each"], b"25600 pages\n");
         let mut want = life(&["none"], b"00000 pages\n");
         const PAGES: u64 = 25_600;
+        // 14 for each whole 2 MiB. It begins a few pages after such a border, and elsewhere on each kind of CPU.
+        const FAULTS: u64 = if cfg!(target_arch = "x86_64") {
+            707
+        } else {
+            711
+        };
         // Each 2 MiB needs a page table and a block of the set, and the heap has two pieces for those.
         const AROUND: u64 = 2 * PAGES.div_ceil(512);
         for (what, more) in [
-            (Count::Fault, PAGES),
+            (Count::Fault, FAULTS),
             (Count::FrameOut, PAGES + AROUND),
             (Count::FrameBack, PAGES + AROUND),
             (Count::PieceOut, AROUND),
