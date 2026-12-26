@@ -5,6 +5,9 @@
 //! So what the child has must stand still, though the parent's threads go on writing to the same pages at that very moment, and the parent
 //! must keep all that they write.
 //!
+//! A fork counts if the threads have gone on between the moment just before it and the moment just after it. Most of the time that is
+//! while it runs. No program can know it any better.
+//!
 //! The child's pages aren't all of one moment: Linux copies one after the other, and the threads go on meanwhile. So nobody asks whether
 //! two pages fit together.
 
@@ -96,12 +99,13 @@ fn main(start: Start) {
             exit(10 + u64::from(moved) + 2 * u64::from(older))
         }
         let has_met = rounds() != at_first;
-        let end = end_of(child) >> 8;
-        if !(10..14).contains(&end) {
-            stop(b"  a child has ended with the status ", (end << 8).into())
+        let end = end_of(child);
+        let says = (end >> 8).wrapping_sub(10);
+        if says > 3 || end & 0xff != 0 {
+            stop(b"  a child has ended with the status ", end.into())
         }
-        moves += i64::from(end & 1 != 0);
-        back += i64::from((end - 10) & 2 != 0);
+        moves += i64::from(says & 1 != 0);
+        back += i64::from(says & 2 != 0);
         has_met.into()
     });
     STOP.store(1, Ordering::SeqCst);

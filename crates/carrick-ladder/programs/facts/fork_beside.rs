@@ -1,5 +1,6 @@
 use crate::facts::*;
 
+// It counts a fork if the threads have gone on between the moment before it and the moment after it. That is near it, and no more.
 pub const PROGRAM: Program = Program::manual(
     "fork_beside",
     &[Facts {

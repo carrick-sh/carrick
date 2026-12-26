@@ -4,6 +4,9 @@
 //! Several threads that change what is mapped, all at the same moment: mmap(2), munmap(2), mprotect(2). Allocators do that all day. The
 //! pages say what one call does. Here nobody may get what somebody else has, and nobody's change may be lost.
 //!
+//! A call counts if it has begun while another one had begun and wasn't done, seen from this program. Most of the time both are in the kernel
+//! then. No program can know it any better.
+//!
 //! - `maps_beside` lets each thread map and give back for itself.
 //! - `maps_beside one` lets all threads change parts of one mapping, and ask for one address.
 
