@@ -247,3 +247,97 @@ fn random_steps_do_what_linux_says() {
         });
     })
 }
+/// With 200 threads in one process, process-wide delivery, `pass_on_signals`, and `SIG_IGN` `for_thread` clearing
+/// all run in 64-thread portions so no single `SignalsL` hold approaches the 6,000-step limit.
+#[test]
+fn portioned_delivery_keeps_holds_short() {
+    const THREADS: u32 = 200;
+    const LIMIT: u64 = 2_000;
+    alone("signal::state::tests::portioned_delivery_keeps_holds_short", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+            let usr1 = Signal::SIGUSR1;
+            let usr2 = Signal::SIGUSR2;
+            it.wants(
+                at,
+                usr1,
+                SigAction {
+                    handler: 0x1000.into(),
+                    ..SigAction::NONE
+                },
+            );
+            // Block usr1 and usr2 on thread 1, then add 199 more threads; only the last thread (TID 200) unblocks usr1.
+            it.all.with(at, |all, _| {
+                let one = all.one_mut(Tid::FIRST);
+                one.held_back = SignalSet::from(usr1).with(usr2.into());
+            });
+            for n in 2..=THREADS {
+                let tid = Tid::new(n).expect("a tid");
+                let place = Vacant::new(at).expect("memory");
+                let mask = if n == THREADS {
+                    SignalSet::from(usr2)
+                } else {
+                    SignalSet::from(usr1).with(usr2.into())
+                };
+                it.all.with(at, |all, _| {
+                    let mut one = OfOne::empty(mask, None);
+                    one.for_thread = usr2.into();
+                    all.each.insert(place, tid, one);
+                });
+            }
+            // 1. Portioned process-wide delivery of SIGUSR1 across 200 threads.
+            let (portions, steps) = Fake::longest_hold(|| {
+                let mut after = None;
+                let mut portions = 0u32;
+                loop {
+                    portions += 1;
+                    let delivered = it.all.with(at, |all, _| {
+                        let mut budget = Budget::ONE_HOLD;
+                        all.gets_portion(usr1, To::Process, after, &mut budget).1
+                    });
+                    match delivered {
+                        Delivered::Done { .. } => break portions,
+                        Delivered::More { after: next, .. } => after = Some(next),
+                    }
+                }
+            });
+            assert_eq!(portions, 4, "200 threads take 4 portions of 64");
+            assert!(
+                steps < LIMIT,
+                "portioned delivery hold took {steps} steps (limit {LIMIT})"
+            );
+            // 2. Portioned pass_on_signals across 200 threads.
+            let ((), pass_steps) = Fake::longest_hold(|| {
+                it.pass_on_signals(at, Tid::FIRST, usr1.into());
+            });
+            assert!(
+                pass_steps < LIMIT,
+                "pass_on_signals hold took {pass_steps} steps (limit {LIMIT})"
+            );
+            // 3. Portioned SIG_IGN clearing of for_thread across all 200 threads (N9).
+            let (_, clear_steps) = Fake::longest_hold(|| {
+                it.wants(
+                    at,
+                    usr2,
+                    SigAction {
+                        handler: SigAction::IGNORE,
+                        ..SigAction::NONE
+                    },
+                )
+            });
+            assert!(
+                clear_steps < LIMIT,
+                "SIG_IGN for_thread clear hold took {clear_steps} steps (limit {LIMIT})"
+            );
+            for n in 2..=THREADS {
+                let tid = Tid::new(n).expect("a tid");
+                assert!(
+                    !it.waiting(at, tid).has(usr2),
+                    "SIG_IGN cleared SIGUSR2 from thread {n}"
+                );
+            }
+            drop(it);
+            own_errands(&mut at.lend())
+        });
+    })
+}
