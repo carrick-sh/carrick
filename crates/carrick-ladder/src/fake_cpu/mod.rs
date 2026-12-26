@@ -943,19 +943,21 @@ unsafe impl Arch for FakeCpu {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         looks();
-        let one = machine().cpu(here());
-        if one.watch_frame.load(Acquire) == frame.0 {
-            let hook = {
-                let mut slot = one.on_frame.lock().expect("a panic ends the process");
-                if slot.as_ref().is_some_and(|(want, _)| *want == frame) {
-                    one.watch_frame.store(u64::MAX, Release);
-                    slot.take().map(|(_, hook)| hook)
-                } else {
-                    None
+        if let Some(cpu) = HERE.get() {
+            let one = machine().cpu(cpu);
+            if one.watch_frame.load(Acquire) == frame.0 {
+                let hook = {
+                    let mut slot = one.on_frame.lock().expect("a panic ends the process");
+                    if slot.as_ref().is_some_and(|(want, _)| *want == frame) {
+                        one.watch_frame.store(u64::MAX, Release);
+                        slot.take().map(|(_, hook)| hook)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(hook) = hook {
+                    hook();
                 }
-            };
-            if let Some(hook) = hook {
-                hook();
             }
         }
         if !machine().is_an_images(frame) {
