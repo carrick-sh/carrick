@@ -354,6 +354,18 @@ fn an_image_that_is_too_large_is_refused() {
     );
 }
 
+/// An image has at most 512 layers; Docker's own limit is 128.
+#[test]
+fn an_image_with_too_many_layers_is_refused() {
+    let (registry, folder) = (Registry::new(), Folder::new());
+    let names: Vec<String> = (0..513).map(|n| format!("layer-{n}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let made = image(CPU, &refs);
+    registry.add("a", "1", &made);
+    let _why = refused(&registry, &folder);
+    assert_eq!(Registry::count(&registry.asked(), "/blobs/"), 0);
+}
+
 /// The only names that the store uses are digests, and these aren't.
 #[test]
 fn a_name_that_leads_out_is_refused() {
@@ -943,6 +955,34 @@ fn an_error_body_is_not_read() {
         .unwrap_err();
     assert!(matches!(why, Error::Refused { .. }), "{why}");
     held.lock().unwrap().clear();
+}
+
+/// Setting `silence` or `pull` to `Duration::MAX` switches the limit off and never panics.
+#[test]
+fn unlimited_times_do_not_panic() {
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["one"]));
+    let store = Store::open(folder.path()).unwrap();
+    for limits in [
+        Limits {
+            silence: Duration::MAX,
+            ..Limits::default()
+        },
+        Limits {
+            pull: Duration::MAX,
+            ..Limits::default()
+        },
+        Limits {
+            silence: Duration::MAX,
+            pull: Duration::MAX,
+            ..Limits::default()
+        },
+    ] {
+        let pulled = store
+            .pull(&name(&registry, "a:1"), CPU, &limits, &mut on)
+            .unwrap();
+        assert_eq!(contents(&pulled), ["one"]);
+    }
 }
 
 /// An error goes to somebody's terminal, and part of its text is the registry's.
