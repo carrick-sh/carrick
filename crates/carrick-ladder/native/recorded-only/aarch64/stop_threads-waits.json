@@ -1,0 +1,44 @@
+{
+  "program": "stop_threads",
+  "arch": "aarch64",
+  "program_sha256": "0880fa6f9842993de49839c3a3df11992c9564bc113e39a3e5b1aaf2aff9aa84",
+  "args": [
+    "waits"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 763,
+  "stdout_sha256": "ae6c0b73215c61f1c45b0a7763972acdd8873cd26202776ee5dfb26687b7e3cd",
+  "stdout": "waitid, for a child that stops and goes on\n  before anything, WNOHANG 0\n    nothing has happened 1\n  it gets SIGSTOP. WSTOPPED and WNOWAIT 0\n    it's this child 1\n    the code 5\n    the status 19\n  WSTOPPED 0\n    it's this child 1\n    the code 5\n    the status 19\n  once more, WNOHANG 0\n    nothing has happened 1\n  it gets SIGCONT. WCONTINUED and WNOWAIT 0\n    it's this child 1\n    the code 6\n    the status 18\n  WCONTINUED 0\n    it's this child 1\n    the code 6\n    the status 18\n  once more, WNOHANG 0\n    nothing has happened 1\n  it gets SIGKILL. WEXITED 0\n    it's this child 1\n    the code 2\n    the status 9\ntwo threads wait for a child that is stopped, and then killed\n  so many have heard of the stop 1\n  after the kill, of the stop 1\n    of the kill 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ab38d5eb6cdf32547f56ba49bee37bd0eb433440804a66eda87e0cb76ff381ec",
+    "noticed": [
+      56,
+      59,
+      63,
+      64,
+      95,
+      98,
+      124,
+      129,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [
+      57
+    ]
+  }
+}
