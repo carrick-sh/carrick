@@ -489,7 +489,11 @@ impl Ran {
         };
         // A page can need more than its own frame: up to three tables, a block of its set, and two pieces of the heap for these.
         // What had come before the missing one has gone back. The kernel counts the frames among that.
-        if doing == Doing::Fault && self.unused + 2 < place.step.into() {
+        //
+        // The first page of 2 MiB of shared memory needs a block of the object's too. So of the first six things that come for
+        // it, three are pieces of the heap: a place for either block, and one for the tables. Only these are behind it.
+        let pieces = if place.step < 6 { 2 } else { 3 };
+        if doing == Doing::Fault && self.unused + pieces < place.step.into() {
             let (step, unused) = (place.step, self.unused);
             return Err(format!(
                 "{step} things had come for a page, and {unused} frames went back unused: {self}"

@@ -1,7 +1,8 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
+    early,
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
+    programs::{Case, Files, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
@@ -94,7 +95,9 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     let file = file(spec);
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Std(_) => {
-            let image = kept(spec.name, Form::First, || vec![runs(spec.name, file)]);
+            let image = kept(spec.name, Form::First, || {
+                image_of(vec![runs(spec.name, file)])
+            });
             linux(features, image, spec.name, args)
         }
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
@@ -203,12 +206,12 @@ pub fn packed(mut packer: Packer<'_>, files: Vec<InRoot>) -> Image {
     Image::of(packer).expect("room for an image")
 }
 /// One image for each case, however often it runs. A machine keeps every image that it has seen.
-fn kept(name: &str, form: Form, files: impl FnOnce() -> Vec<InRoot>) -> Image {
+fn kept(name: &str, form: Form, image: impl FnOnce() -> Image) -> Image {
     static ALL: Mutex<Option<HashMap<(String, Form), Image>>> = Mutex::new(None);
     let mut all = ALL.lock().expect("a panic ends the test");
     let all = all.get_or_insert_default();
-    let image = all.entry((name.into(), form));
-    image.or_insert_with(|| image_of(files())).clone()
+    let its = all.entry((name.into(), form));
+    its.or_insert_with(image).clone()
 }
 /// Starts what `first` says, with these variables and no others. A [`Container`] starts each program by the first of its arguments, and
 /// gives it Docker's variables too.
@@ -261,9 +264,40 @@ fn started(case: &Case) -> (Image, Vec<CString>) {
     if runs.form == Form::Execed && wrong!(NobodyBecomesAProgram) {
         runs.form = Form::Child;
     }
-    let image = kept(case.name, runs.form, || files(&runs));
+    let image = kept(case.name, runs.form, || match runs.files {
+        Files::NotAsked => image_of(files(&runs)),
+        Files::Image => packed(what_linux_has(), [files(&runs), shells()].concat()),
+    });
     let args = runs.started();
     (image, args.iter().map(|arg| text(arg)).collect())
+}
+/// What `Linux::in_an_image` puts there for real Linux. Docker adds the names of the machine and the null device to that, and carrick
+/// does it by itself: [`Packer`].
+fn what_linux_has() -> Packer<'static> {
+    let about = About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(0o755),
+        modified: WallTime(0),
+    };
+    let at = |path: &str| TreePath::new(format!("/{path}")).expect("a name");
+    let mut all = Packer::new();
+    for folder in early::FOLDERS {
+        let there = all.folder(&at(folder), about);
+        there.expect("no file has its name")
+    }
+    for (path, text) in early::TEXTS {
+        let text = Contents::Here(text.as_bytes().to_vec());
+        let there = all.file(&at(path), about, text);
+        there.expect("nothing else is there")
+    }
+    all
+}
+/// And the programs that old ones look for.
+fn shells() -> Vec<InRoot> {
+    let all = early::PROGRAMS.iter();
+    all.map(|(path, name)| runs(path, file(named(name))))
+        .collect()
 }
 /// What lies at `/` then. Its own file comes first.
 fn files(case: &Case) -> Vec<InRoot> {

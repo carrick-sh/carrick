@@ -24,7 +24,7 @@ carrick_wire::mistakes! {
     /// A new program is called as the old one was.
     ANewProgramKeepsTheOldName => ["carrick-guest-linux chain::tests::a_new_program_has_a_name_of_its_own" says "is called"];
     /// A child has no name until it gives itself one.
-    AChildHasNoName => ["carrick-ladder a_thread_is_called_as_on_linux" says "what `prctl` says of names"];
+    AChildHasNoName => ["carrick-ladder programs_from_the_manuals" says "prctl: not as on Linux"];
     /// A process leaves no core file, and another one hears all the same where its robust list is.
     EverybodyMayLook => ["carrick-ladder programs_from_the_manuals" says "robust_list-others: not as on Linux"];
     /// It doesn't hear that of itself either, if it asks by its number.

@@ -1179,7 +1179,7 @@ impl<S: Sys> Space<S> {
         self.last.one_more(at)
     }
     /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
-    /// is next in line for memory then waits until this space has been taken apart, but only if no other program has it.
+    /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.
     pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
         self.last.one_less(at, note)
     }
