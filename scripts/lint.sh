@@ -7,6 +7,8 @@
 # that every crate is linted as it says. A new word, target or set of flags goes into its tables too.
 set -eu
 cd "$(dirname "$0")/.."
+# `cargo fmt` doesn't know the ladder's programs, because no crate has them as modules.
+rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
 all="-D warnings -A clippy::todo"
 # Tests may stop, cast, index and throw away as they like. The other rules hold for them too, BYTES above all.
 tests="$all -A clippy::unwrap_used -A clippy::let_underscore_must_use -A clippy::mem_forget
