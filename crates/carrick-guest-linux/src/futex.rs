@@ -165,7 +165,10 @@ fn key<S: Sys>(cx: &mut Cx<'_, S>, number: FutexPlace, of: FutexOf) -> Result<Ke
         FutexOf::ThisProcess if !wrong!(PrivateFindsAll) => Ok(Key::Private(space, at)),
         FutexOf::All if wrong!(NobodyLooksForTheNumber) => Ok(Key::Private(space, at)),
         FutexOf::ThisProcess | FutexOf::All => {
-            let (whose, _) = cx.space.whose(&mut cx.at, &cx.me, at).ok_or(Errno::EFAULT)?;
+            let (whose, _) = cx
+                .space
+                .whose(&mut cx.at, &cx.me, at)
+                .ok_or(Errno::EFAULT)?;
             Ok(Key::of_all(space, at, whose))
         }
     }
