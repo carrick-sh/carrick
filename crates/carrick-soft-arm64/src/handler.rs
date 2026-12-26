@@ -1054,15 +1054,6 @@ impl DataAccessor {
             DataAccess::Read
         };
         let misaligned = align > 1 && !address.is_multiple_of(align);
-        if !mmu::enabled(cpu) {
-            if misaligned {
-                return Err(MemoryAccessError::Alignment {
-                    access: fault_access,
-                    address: VirtualAddress(address),
-                });
-            }
-            return Ok(([(address, len), (0, 0)], 1));
-        }
         let first = (PAGE - (address & (PAGE - 1))) as usize;
         let (pa, mem_type) = mmu::translate_with_type(cpu, memory, address, access, self.class)?;
         if misaligned && mem_type.is_device() {
@@ -1101,9 +1092,6 @@ impl DataAccessor {
         address: u64,
         access: LeafAccess,
     ) -> Result<u64, MemoryAccessError> {
-        if !mmu::enabled(cpu) {
-            return Ok(address);
-        }
         let (pa, _) = mmu::translate_with_type(cpu, memory, address, access, self.class)?;
         Ok(pa)
     }

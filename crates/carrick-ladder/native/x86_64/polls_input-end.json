@@ -1,0 +1,31 @@
+{
+  "program": "polls_input",
+  "arch": "x86_64",
+  "program_sha256": "848ca8d29a8d64ce01d3cc7f8e543503837ed8b3eed592f1362a3fdbab738ddf",
+  "args": [
+    "end"
+  ],
+  "input": {
+    "Counted": 200000
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 132,
+  "stdout_sha256": "247e0519668ba08821090f4645aa60c39480674a9285bbc0621f9585d2840227",
+  "stdout": "everything is read, and then the end\nbehind the end\n  POLLIN, for ever 1\n    events 16\n  nothing, for ever 1\n    events 16\n  read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5bf5345fbf435396b336f9d7c90c6c13797eb1c3784583c166170cf28d2b8c3b",
+    "noticed": [
+      0,
+      1,
+      271
+    ],
+    "unnoticed": []
+  }
+}

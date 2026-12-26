@@ -251,3 +251,92 @@ fn pipe_behind_the_name(folder: &Folder) -> PathBuf {
     }
     unreachable!()
 }
+
+/// A pull that waited for `blobs.lock` checks `Limits::pull` as soon as the lock is free; waiting for `names.lock` at
+/// the end still finishes naming the image.
+#[test]
+fn a_pull_checks_its_limit_after_blobs_lock() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["one"]));
+    let store = Store::open(folder.path()).unwrap();
+    let target = name(&registry, "a:1");
+    // Put every blob in the store already, so nothing needs the registry after `blobs.lock` unless checked.
+    drop(pull(&store, &registry, "a:1").unwrap());
+    store.remove(&target.to_string()).unwrap();
+
+    let pull_limit = Duration::from_secs(1);
+    let limits = Limits {
+        pull: pull_limit,
+        ..Limits::default()
+    };
+
+    let hold_past_limit = |lock_name: &str, count_after_waits: bool| {
+        let lock_path = folder.path().join(lock_name);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (waits_tx, waits_rx) = mpsc::channel::<Instant>();
+        let mut waited = false;
+        let mut after_waits = 0usize;
+        let pulled = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let file = File::options()
+                    .create(true)
+                    .append(true)
+                    .open(&lock_path)
+                    .unwrap();
+                file.lock().unwrap();
+                ready_tx.send(()).unwrap();
+                if let Ok(at_waits) = waits_rx.recv() {
+                    // `Registry::new` ran before `Step::Waits`, so `at_waits + pull_limit` is strictly past the deadline.
+                    let until = at_waits + pull_limit + Duration::from_millis(50);
+                    while let Some(left) = until.checked_duration_since(Instant::now()) {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "that time goes by is the event"
+                        )]
+                        std::thread::sleep(left);
+                    }
+                }
+                file.unlock().unwrap();
+            });
+            ready_rx.recv().unwrap();
+            let mut waits_tx = Some(waits_tx);
+            let result = store.pull(&target, CPU, &limits, &mut |step| {
+                if step == Step::Waits {
+                    waited = true;
+                    if let Some(tx) = waits_tx.take() {
+                        let _ = tx.send(Instant::now());
+                    }
+                } else if waited && count_after_waits {
+                    after_waits += 1;
+                }
+                ControlFlow::Continue(())
+            });
+            drop(waits_tx);
+            result
+        });
+        (pulled, waited, after_waits)
+    };
+
+    // 1. Holding `blobs.lock` past `Limits::pull`: the pull stops right after the lock is free.
+    let (pulled, waited, after_waits) = hold_past_limit("blobs.lock", true);
+    assert!(waited, "the pull never waited for blobs.lock");
+    assert_eq!(after_waits, 0, "the pull went on after blobs.lock");
+    let why = pulled.expect_err("the pull went on after blobs.lock");
+    assert!(
+        matches!(why, Error::TookTooLong { most } if most == pull_limit),
+        "{why}"
+    );
+    assert!(store.image(&target, CPU).unwrap().is_none());
+
+    // 2. Holding `names.lock` past `Limits::pull`: every blob is already on disk, so naming still finishes.
+    let (pulled, waited, _) = hold_past_limit("names.lock", false);
+    assert!(waited, "the pull never waited for names.lock");
+    let pulled = pulled.expect("waiting for names.lock should still finish naming the image");
+    assert_eq!(contents(&pulled), ["one"]);
+    assert_eq!(there(&store, &registry, "a:1").unwrap(), ["one"]);
+}

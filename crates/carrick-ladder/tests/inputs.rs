@@ -1,16 +1,31 @@
 //! Standard input, with a host that brings bytes when a test says so, or never. The kernel is the one that ships, on the fake
 //! CPU. The programs are the toy's.
+use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_kernel::{
+    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Personality, Process, ProcessRole,
+    Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
+};
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{Asked, Host, Step},
+    fake_cpu::{Asked, FakeCpu, Host, Step},
+    hoard::{Free, Hoard},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, ROOM, Slow, THERE, WAIT, boot, code,
-        in_pieces, kill, launch, only_one_is_at, refused, stop,
+        CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, ROOM, Slow, THERE, WAIT, boot, boot_with,
+        code, in_pieces, kill, launch, launch_as, only_one_is_at, refused, stop,
     },
     toy::{COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
-use carrick_wire::{Count, Cursor, HostError, News, Request, bytes_of};
-use std::iter;
+use carrick_mem::{
+    Allowed, Goes, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
+    as_dyn,
+};
+use carrick_sync::{
+    At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
+};
+use carrick_wire::{
+    Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, bytes_of,
+};
+use std::{iter, sync::Mutex};
 
 /// The toy's second page, and where that ends.
 const BUFFER: u64 = CODE + 4096;
@@ -475,6 +490,613 @@ fn a_million_bytes_in_few_requests() {
             "how often it asks for bytes"
         );
         assert_eq!(slow.news, [LOADED, (1, EXITED)]);
+        stop(host)
+    })
+}
+
+/// What a [`Stream::read`] or [`Stream::write`] returned when interrupted in the middle of copying two pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidOutcome {
+    Ok(usize),
+    Killed,
+    NoMemory,
+    Other,
+}
+
+const MID: PersonalityName = PersonalityName::of(b"mid");
+const MID_RAM: u64 = 64 << 20;
+const MID_MANY: u64 = 0x7000_0000;
+const MID_FAR: u64 = 0xa000_0000;
+const MID_BLOCK: u64 = 2 << 20;
+const MID_BLOCKS: usize = 20;
+const MID_PAIRS: usize = 22;
+const MID_PAGES: usize = 2 * PAGE + 10;
+
+const MID_SETUP: u64 = 1;
+const MID_FORK: u64 = 2;
+const MID_COPY: u64 = 3;
+const MID_KILL_READER: u64 = 4;
+const MID_DRAIN: u64 = 5;
+const MID_EXIT: u64 = 6;
+const MID_WRITE_AFTER: u64 = 7;
+const MID_MIDDLE: u64 = 8;
+const MID_KILL_MIDDLE: u64 = 10;
+const MID_PREPARE_BIG: u64 = 11;
+
+struct MidFamily;
+impl Law for MidFamily {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+struct MidStdio<S: Sys>([Option<Ref<Stream<S>>>; 3]);
+impl<S: Sys> Law for MidStdio<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+struct MidSlots<S: Sys> {
+    reader: Option<Ref<Process<S>>>,
+    middle: Option<Ref<Process<S>>>,
+}
+impl<S: Sys> Law for MidSlots<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+struct WakeFlag(bool);
+impl State for WakeFlag {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "mid gate";
+    fn ready(&self, (): &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, (): &()) {}
+}
+struct MidPersonality<S: Sys> {
+    processes: Pool<MidProcess<S>>,
+    threads: Pool<MidThread<S>>,
+    slots: Locked<MidSlots<S>, ObjectL, S>,
+    family: Locked<MidFamily, FamilyL, S>,
+    reader_ready: Gate<WakeFlag, ObjectL, S>,
+    reader_go: Gate<WakeFlag, ObjectL, S>,
+    reader_done: Gate<WakeFlag, ObjectL, S>,
+    killer_ready: Gate<WakeFlag, ObjectL, S>,
+    killer_go: Gate<WakeFlag, ObjectL, S>,
+    kill_middle: Gate<WakeFlag, ObjectL, S>,
+}
+struct MidProcess<S: Sys> {
+    stdio: Locked<MidStdio<S>, ObjectL, S>,
+}
+impl<S: Sys> Pooled for MidProcess<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> ProcessRole<S> for MidProcess<S> {
+    fn ending(&self, cx: &mut LastOut<'_, S>, _: End) {
+        let _ = self
+            .stdio
+            .with(&mut cx.at(), |stdio, _| std::mem::take(&mut stdio.0));
+    }
+    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
+    fn oom_weight(&self) -> u8 {
+        0
+    }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
+    fn describe(&self, _: &mut StallReport) {}
+}
+struct MidThread<S: Sys> {
+    kind: &'static MidPersonality<S>,
+    process: Ref<MidProcess<S>>,
+}
+impl<S: Sys> Pooled for MidThread<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> MidPersonality<S> {
+    fn new() -> Self {
+        MidPersonality {
+            processes: Pool::new::<S>(),
+            threads: Pool::new::<S>(),
+            slots: Locked::new(MidSlots {
+                reader: None,
+                middle: None,
+            }),
+            family: Locked::new(MidFamily),
+            reader_ready: Gate::new(WakeFlag(false)),
+            reader_go: Gate::new(WakeFlag(false)),
+            reader_done: Gate::new(WakeFlag(false)),
+            killer_ready: Gate::new(WakeFlag(false)),
+            killer_go: Gate::new(WakeFlag(false)),
+            kill_middle: Gate::new(WakeFlag(false)),
+        }
+    }
+    fn roles(
+        &'static self,
+        at: &mut At<'_, Top>,
+        stdio: [Option<Ref<Stream<S>>>; 3],
+    ) -> Result<Roles<S>, NoMemory>
+    where
+        S: Sys<A = FakeCpu>,
+    {
+        let process = Ref::new(
+            at,
+            &self.processes,
+            MidProcess {
+                stdio: Locked::new(MidStdio(stdio)),
+            },
+        )?;
+        let thread = Ref::new(
+            at,
+            &self.threads,
+            MidThread {
+                kind: self,
+                process: process.clone(),
+            },
+        )?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<S>),
+            thread: as_dyn!(thread, dyn ThreadRole<S>),
+        })
+    }
+}
+
+static LAST_OUTCOME: Mutex<Option<MidOutcome>> = Mutex::new(None);
+
+fn record_outcome(result: Result<usize, StreamEnd>) {
+    let got = match result {
+        Ok(n) => MidOutcome::Ok(n),
+        Err(StreamEnd::Ended(Ended::Killed(_))) => MidOutcome::Killed,
+        Err(StreamEnd::NoMemory) => MidOutcome::NoMemory,
+        Err(_) => MidOutcome::Other,
+    };
+    *LAST_OUTCOME.lock().expect("outcome lock") = Some(got);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test says itself where its bytes are"
+)]
+fn mid_range(at: u64, len: usize) -> UserRange {
+    UserRange::new(at, len).expect("in the user half")
+}
+
+fn mid_map<S: Sys>(cx: &mut Cx<'_, S>, start: u64, pages: usize, write: bool) {
+    let range = VaRange {
+        start: UserVa::new(start).expect("user va"),
+        pages: Pages(pages),
+    };
+    let rights = Some(Rights {
+        write,
+        execute: false,
+    });
+    let new = NewMapping {
+        rights,
+        mark: Mark(0),
+        what: Mapped::Private(None),
+    };
+    cx.space
+        .change(&mut cx.at, &cx.me, |all, at| {
+            all.map(at, &cx.me, range, new)
+        })
+        .expect("map");
+}
+
+impl<S: Sys> Personality<S> for MidPersonality<S>
+where
+    S: Sys<A = FakeCpu>,
+{
+    fn name(&self) -> PersonalityName {
+        MID
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        Ok(self.roles(at, what.stdio.clone())?)
+    }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
+}
+
+impl<S: Sys> ThreadRole<S> for MidThread<S>
+where
+    S: Sys<A = FakeCpu>,
+{
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let range = VaRange {
+            start: UserVa::new(CODE).expect("code va"),
+            pages: Pages(1),
+        };
+        let new = NewMapping {
+            rights: Some(Rights {
+                write: true,
+                execute: false,
+            }),
+            mark: Mark(0),
+            what: Mapped::Private(None),
+        };
+        cx.space
+            .change(&mut cx.at, &cx.me, |all, at| {
+                all.map(at, &cx.me, range, new)
+            })
+            .expect("code map");
+        let bytes = &*what.payload;
+        let to = mid_range(CODE, bytes.len());
+        let mut transfer = Transfer::new(&cx.space, to);
+        transfer
+            .put_bytes(&mut cx.at, &cx.me, bytes)
+            .expect("write code");
+        cx.space
+            .change(&mut cx.at, &cx.me, |all, at| {
+                all.protect(at, &cx.me, range, |_| {
+                    Some(Allowed {
+                        rights: Some(Rights {
+                            write: false,
+                            execute: true,
+                        }),
+                        mark: Mark(0),
+                    })
+                })
+            })
+            .expect("code exec");
+        cx.regs().pc = CODE;
+        Ok(())
+    }
+    fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        let [call, a, b] = cx.regs().call;
+        let stdio = self
+            .process
+            .stdio
+            .with(&mut cx.at, |stdio, _| stdio.0.clone());
+        let fork_at = |cx: &mut Cx<'_, S>, pc: u64, with_stdio: bool| -> Ref<Process<S>> {
+            let s = if with_stdio {
+                stdio.clone()
+            } else {
+                [None, None, None]
+            };
+            let roles = self.kind.roles(&mut cx.at, s).expect("roles");
+            let ready = cx
+                .fork(roles, |_| Goes::Too, |regs| regs.pc = pc)
+                .expect("fork");
+            let forked = self
+                .kind
+                .family
+                .with(&mut cx.at, |_, at| {
+                    ready.commit(at, |_| Ok::<_, Killed>(()))
+                })
+                .expect("commit");
+            forked.process
+        };
+        let lend_at = |cx: &mut Cx<'_, S>, pc: u64| -> Ref<Process<S>> {
+            let roles = self.kind.roles(&mut cx.at, stdio.clone()).expect("roles");
+            let ready = cx.lend(roles, |regs| regs.pc = pc).expect("lend");
+            let forked = self
+                .kind
+                .family
+                .with(&mut cx.at, |_, at| {
+                    ready.commit(at, |_| Ok::<_, Killed>(()))
+                })
+                .expect("commit");
+            forked.process
+        };
+        match call {
+            MID_SETUP => {
+                // Map FAR (3 pages) and touch page 0 so page 0 is mapped writable while page 1 is untouched.
+                mid_map(cx, MID_FAR, 3, true);
+                let page0 = mid_range(MID_FAR, PAGE);
+                Transfer::new(&cx.space, page0)
+                    .put_bytes(&mut cx.at, &cx.me, &[b'z'; PAGE])
+                    .expect("touch page0");
+                if let Some(input) = &stdio[0] {
+                    // Consume 1 byte so the host brings the full input into the stream's ring buffer before FORK.
+                    let one = mid_range(MID_FAR, 1);
+                    let mut to = Transfer::new(&cx.space, one);
+                    let got = input.read(&mut cx.at, &cx.me, &mut to, Until::default());
+                    assert_eq!(got.expect("first byte"), 1);
+                }
+                if a != 0 {
+                    // Spawn reader-killer and middle-killer with tiny spaces before mapping the 20 blocks.
+                    let _ = fork_at(cx, a, false);
+                    let _ = fork_at(cx, b, false);
+                }
+            }
+            MID_PREPARE_BIG => {
+                // Map 20 touched blocks + 22 alternating pairs so `fork` takes two pieces and sets `layout.is_forking`.
+                mid_map(cx, MID_MANY, MID_BLOCKS * (MID_BLOCK as usize / PAGE), true);
+                for n in 0..MID_BLOCKS {
+                    let at = MID_MANY + (n as u64) * MID_BLOCK;
+                    let one = mid_range(at, 1);
+                    Transfer::new(&cx.space, one)
+                        .put_bytes(&mut cx.at, &cx.me, &[1])
+                        .expect("touch block");
+                }
+                for n in 0..(2 * MID_PAIRS) {
+                    let at =
+                        MID_MANY + (MID_BLOCKS as u64 + 1) * MID_BLOCK + (n as u64) * (PAGE as u64);
+                    mid_map(cx, at, 1, n % 2 == 1);
+                }
+                // Break COW on FAR page 0 (from the helper forks above) so page 0 is writable while page 1 is untouched.
+                let page0 = mid_range(MID_FAR, PAGE);
+                Transfer::new(&cx.space, page0)
+                    .put_bytes(&mut cx.at, &cx.me, &[b'z'; PAGE])
+                    .expect("own page0");
+                // Lend our space to `middle`, and wait until `killer` kills `middle` (leaving us and `reader` in one space).
+                let middle_pc = a;
+                let middle = lend_at(cx, middle_pc);
+                self.kind
+                    .slots
+                    .with(&mut cx.at, |slots, _| slots.middle = Some(middle));
+                let _ = cx.has_it_back();
+            }
+            MID_MIDDLE => {
+                let reader_pc = a;
+                let reader = lend_at(cx, reader_pc);
+                self.kind
+                    .slots
+                    .with(&mut cx.at, |slots, _| slots.reader = Some(reader));
+                self.kind
+                    .kill_middle
+                    .with(&mut cx.at, |flag, _| flag.0 = true);
+                let _ = cx.has_it_back();
+            }
+            MID_KILL_MIDDLE => {
+                let _ = self
+                    .kind
+                    .kill_middle
+                    .wait(&mut cx.at, &cx.me, (), Until::default());
+                let middle = self
+                    .kind
+                    .slots
+                    .with(&mut cx.at, |slots, _| slots.middle.take())
+                    .expect("middle process");
+                middle.end(&mut cx.at, Kill::Asked);
+            }
+            MID_FORK => {
+                // Wait until both `reader` and `killer` are asleep on their gates, then wake them in strict FIFO order
+                // (`reader` before `killer`) right before our multi-piece `fork` yields behind them on 1 CPU.
+                let exit_pc = a;
+                let _ = self
+                    .kind
+                    .killer_ready
+                    .wait(&mut cx.at, &cx.me, (), Until::default());
+                let _ = self
+                    .kind
+                    .reader_ready
+                    .wait(&mut cx.at, &cx.me, (), Until::default());
+                self.kind
+                    .reader_go
+                    .with(&mut cx.at, |flag, _| flag.0 = true);
+                self.kind
+                    .killer_go
+                    .with(&mut cx.at, |flag, _| flag.0 = true);
+                let _ = fork_at(cx, exit_pc, false);
+                let _ = self
+                    .kind
+                    .reader_done
+                    .wait(&mut cx.at, &cx.me, (), Until::default());
+            }
+            MID_COPY => match a {
+                0 => {
+                    // Signal ready and wait until `MID_FORK` puts us first on the run queue behind piece 1 of `fork`.
+                    self.kind
+                        .reader_ready
+                        .with(&mut cx.at, |flag, _| flag.0 = true);
+                    let _ = self
+                        .kind
+                        .reader_go
+                        .wait(&mut cx.at, &cx.me, (), Until::default());
+                    let input = stdio[0].as_ref().expect("input");
+                    let range = mid_range(MID_FAR, MID_PAGES);
+                    let mut to = Transfer::new(&cx.space, range);
+                    record_outcome(input.read(&mut cx.at, &cx.me, &mut to, Until::default()));
+                    self.kind
+                        .reader_done
+                        .with(&mut cx.at, |flag, _| flag.0 = true);
+                }
+                1 => {
+                    self.kind
+                        .reader_ready
+                        .with(&mut cx.at, |flag, _| flag.0 = true);
+                    let _ = self
+                        .kind
+                        .reader_go
+                        .wait(&mut cx.at, &cx.me, (), Until::default());
+                    let out = stdio[1].as_ref().expect("output");
+                    let range = mid_range(MID_FAR, 2 * PAGE);
+                    let mut from = Transfer::new(&cx.space, range);
+                    record_outcome(out.write(&mut cx.at, &cx.me, &mut from, Until::default()));
+                    self.kind
+                        .reader_done
+                        .with(&mut cx.at, |flag, _| flag.0 = true);
+                }
+                2 => {
+                    let out = stdio[1].as_ref().expect("output");
+                    let mut hoard = Hoard::<S>::new(&mut cx.at, MID_RAM);
+                    hoard.leave(&mut cx.at, Free::SideBySide(0), None, None);
+                    let range = mid_range(MID_FAR, 2 * PAGE);
+                    let mut from = Transfer::new(&cx.space, range);
+                    record_outcome(out.write(&mut cx.at, &cx.me, &mut from, Until::default()));
+                    hoard.give_back(&mut cx.at);
+                }
+                _ => unreachable!("mode"),
+            },
+            MID_KILL_READER => {
+                self.kind
+                    .killer_ready
+                    .with(&mut cx.at, |flag, _| flag.0 = true);
+                let _ = self
+                    .kind
+                    .killer_go
+                    .wait(&mut cx.at, &cx.me, (), Until::default());
+                let reader = self
+                    .kind
+                    .slots
+                    .with(&mut cx.at, |slots, _| slots.reader.take())
+                    .expect("reader process");
+                reader.end(&mut cx.at, Kill::Asked);
+            }
+            MID_DRAIN => {
+                let input = stdio[0].as_ref().expect("input");
+                let out = stdio[1].as_ref().expect("output");
+                loop {
+                    let range = mid_range(MID_FAR, PAGE);
+                    let mut to = Transfer::new(&cx.space, range);
+                    let n = input
+                        .read(&mut cx.at, &cx.me, &mut to, Until::default())
+                        .expect("drain read");
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = mid_range(MID_FAR, n);
+                    let mut from = Transfer::new(&cx.space, slice);
+                    let wrote = out
+                        .write(&mut cx.at, &cx.me, &mut from, Until::default())
+                        .expect("drain write");
+                    assert_eq!(wrote, n);
+                }
+            }
+            MID_WRITE_AFTER => {
+                let out = stdio[1].as_ref().expect("output");
+                let msg = b"after";
+                let range = mid_range(MID_FAR, msg.len());
+                Transfer::new(&cx.space, range)
+                    .put_bytes(&mut cx.at, &cx.me, msg)
+                    .expect("write msg");
+                let mut from = Transfer::new(&cx.space, range);
+                let wrote = out
+                    .write(&mut cx.at, &cx.me, &mut from, Until::default())
+                    .expect("write after");
+                assert_eq!(wrote, msg.len());
+            }
+            MID_EXIT => cx.end_process(End {
+                how: How::Exited,
+                code: 0,
+            }),
+            _ => unreachable!("unknown mid call {call}"),
+        }
+    }
+    fn trouble(&self, _: &mut Cx<'_, S>, t: carrick_kernel::Trouble) {
+        panic!("unexpected trouble: {t:?}")
+    }
+    fn attention(&self, _: &mut Cx<'_, S>, _: carrick_sync::Alerts) {}
+    fn ending(&self, _: &mut Exiting<'_, S>) {}
+}
+
+fn boot_mid(cpus: u32) -> Host {
+    boot_with(cpus, MID_RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            type S = Real<FakeCpu>;
+            kinds.add(at, MidPersonality::<S>::new())
+        })
+    })
+}
+
+/// A `Stream::read` (or `Stream::write`) that is killed after copying its first page must return `Ended(Killed)`, not a partial
+/// count. For a read, the dead reader's copied page must not come a second time to another reader, and the rest must stay.
+fn copy_killed_in_the_middle(name: &str, mode: u64) {
+    let middle_pc = CODE + 5 * Step::LEN;
+    let reader_pc = CODE + 7 * Step::LEN;
+    let killer_pc = CODE + 9 * Step::LEN;
+    let kill_middle_pc = CODE + 11 * Step::LEN;
+    let exit_pc = CODE + 12 * Step::LEN;
+    let steps = [
+        // 0..5: holder / changer (process 1 — stays alive to drain remaining input / write after)
+        Step::Call([MID_SETUP, killer_pc, kill_middle_pc]),
+        Step::Call([MID_PREPARE_BIG, middle_pc, 0]),
+        Step::Call([MID_FORK, exit_pc, 0]),
+        Step::Call([
+            if mode == 0 {
+                MID_DRAIN
+            } else {
+                MID_WRITE_AFTER
+            },
+            0,
+            0,
+        ]),
+        Step::Call([MID_EXIT, 0, 0]),
+        // 5..7: middle (lends to reader, then killed by middle-killer)
+        Step::Call([MID_MIDDLE, reader_pc, 0]),
+        Step::Call([MID_EXIT, 0, 0]),
+        // 7..9: reader
+        Step::Call([MID_COPY, mode, 0]),
+        Step::Call([MID_EXIT, 0, 0]),
+        // 9..11: reader-killer
+        Step::Call([MID_KILL_READER, 0, 0]),
+        Step::Call([MID_EXIT, 0, 0]),
+        // 11..13: middle-killer (falls through to shared exit at 12)
+        Step::Call([MID_KILL_MIDDLE, 0, 0]),
+        // 12: shared exit (middle-killer and fork_child)
+        Step::Call([MID_EXIT, 0, 0]),
+    ];
+    alone(name, || {
+        *LAST_OUTCOME.lock().expect("outcome lock") = None;
+        let input: Vec<u8> = (0..=250).cycle().take(1 + MID_PAGES).collect();
+        let (mut host, mut slow) = (boot_mid(1), Slow::new(ROOM));
+        if mode == 0 {
+            slow.input.push_back(input.clone());
+        }
+        let offers = if mode == 0 { [1, 2, 0] } else { [0, 1, 0] };
+        launch_as(&mut host, MID, 1, offers, &code(&steps));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            *LAST_OUTCOME.lock().expect("outcome lock"),
+            Some(MidOutcome::Killed),
+            "a killed copy returned a partial count"
+        );
+        assert_eq!(slow.news, [LOADED, (1, EXITED)]);
+        if mode == 0 {
+            assert_eq!(
+                slow.closed.concat(),
+                &input[1 + PAGE..],
+                "dead reader's page came twice, or the rest was lost"
+            );
+        } else {
+            let want = [&[b'z'; PAGE][..], b"after"].concat();
+            assert_eq!(
+                slow.closed.concat(),
+                want,
+                "first page did not go out before the kill, or a later writer never got its turn"
+            );
+        }
+        stop(host)
+    })
+}
+
+#[test]
+fn a_read_killed_in_the_middle_of_a_copy() {
+    copy_killed_in_the_middle("a_read_killed_in_the_middle_of_a_copy", 0)
+}
+
+#[test]
+fn a_write_killed_in_the_middle_of_a_copy() {
+    copy_killed_in_the_middle("a_write_killed_in_the_middle_of_a_copy", 1)
+}
+
+/// A `Stream::write` of more than `WHOLE` bytes whose second page has no memory returns `NoMemory`, not a partial count,
+/// and still releases its turn.
+#[test]
+fn a_write_with_memory_for_one_page() {
+    let steps = [
+        Step::Call([MID_SETUP, 0, 0]),
+        Step::Call([MID_COPY, 2, 0]),
+        Step::Call([MID_WRITE_AFTER, 0, 0]),
+        Step::Call([MID_EXIT, 0, 0]),
+    ];
+    alone("a_write_with_memory_for_one_page", || {
+        *LAST_OUTCOME.lock().expect("outcome lock") = None;
+        let (mut host, mut slow) = (boot_mid(1), Slow::new(ROOM));
+        launch_as(&mut host, MID, 1, [0, 1, 0], &code(&steps));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            *LAST_OUTCOME.lock().expect("outcome lock"),
+            Some(MidOutcome::NoMemory),
+            "no memory during a write returned a partial count"
+        );
+        assert_eq!(slow.news, [LOADED, (1, EXITED)]);
+        let want = [&[b'z'; PAGE][..], b"after"].concat();
+        assert_eq!(
+            slow.closed.concat(),
+            want,
+            "first page did not go out before no memory, or the turn was not released"
+        );
         stop(host)
     })
 }
