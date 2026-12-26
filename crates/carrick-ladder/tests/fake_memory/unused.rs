@@ -2509,3 +2509,73 @@ fn a_look_beside_a_move_keeps_its_block() {
         })
     })
 }
+
+/// A fork that settles an unshared block whose left-behind pages still belong to another list (and/or sit among
+/// many one-page mappings) counts every mapping lookup and dropped slot toward its hold budget, pausing after
+/// each turn instead of doing all 8 turns in one hold (#5045).
+#[test]
+fn a_fork_settles_shared_left_behind_in_turns() {
+    alone("unused::a_fork_settles_shared_left_behind_in_turns", || {
+        once(16 << 20, |cx| {
+            const BLOCKS: u64 = 2;
+            const TOTAL: u64 = BLOCKS * 512;
+            for checkerboard in [false, true] {
+                let name = format!("checkerboard={checkerboard}");
+                let space = Active::own(cx);
+                if checkerboard {
+                    for p in 0..TOTAL {
+                        let new = carrick_mem::NewMapping {
+                            rights: Some(WRITE),
+                            mark: carrick_mem::Mark((p % 2) as u8),
+                            what: carrick_mem::Mapped::Private(None),
+                        };
+                        space_tests::map_at(cx, &space, Some(pages(p, 1).start), 1, new)
+                            .expect("room");
+                    }
+                } else {
+                    map(cx, &space, Some(pages(0, 1).start), TOTAL as usize, WRITE).expect("room");
+                }
+                for p in (0..TOTAL).rev() {
+                    write(cx, &space, pages(p, 1).start, (p as u8) | 1).expect("written");
+                }
+                let first = shared_tests::fork(cx, &space);
+                let others = all_frames(cx);
+                if checkerboard {
+                    for p in (1..TOTAL).step_by(2) {
+                        unmap(cx, &space, pages(p, 1)).expect("unmap needs no memory");
+                    }
+                } else {
+                    for b in 0..BLOCKS {
+                        unmap(cx, &space, pages(b * 512 + 1, 511)).expect("unmap needs no memory");
+                    }
+                }
+                drop(others);
+                cx.drain();
+                // Make `first` take its own lists so `space`'s lists become unshared while every unmapped
+                // page still has frame count 2 (`frames.is_shared(frame) == true`).
+                for b in 0..BLOCKS {
+                    space_tests::put(cx, &first, pages(b * 512, 1).start.get(), &mut [9])
+                        .expect("first owns block");
+                }
+                cx.drain();
+                let mut pauses = 0u32;
+                let second = at_each_pause(|| pauses += 1, || shared_tests::fork(cx, &space));
+                // 2 blocks * 8 turns = 16 turns; with 1 turn per hold during `Next::List`, at least 16 pauses
+                // occur in `Next::List` alone (plus `Next::Mapping` for checkerboard).
+                let mapping_pauses = if checkerboard {
+                    (TOTAL / 2 / 64) as u32
+                } else {
+                    0
+                };
+                let min_pauses = mapping_pauses + (BLOCKS as u32) * 8;
+                assert!(
+                    pauses >= min_pauses,
+                    "holds of a fork settling shared left-behind turns: {pauses}, wanted at least {min_pauses} ({name})"
+                );
+                drop((second, first, space));
+                cx.drain();
+                nothing_is_out(cx, &name)
+            }
+        })
+    })
+}

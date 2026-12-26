@@ -427,6 +427,9 @@ carrick_wire::mistakes! {
     /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
     AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
         says "fork settles unshared left-behind pages before sharing"];
+    /// A fork settling left-behind turns ignores mapping lookups and shared-frame slot drops in its hold budget, doing all 8 turns in one hold (#5045).
+    ALeftBehindTurnCountsOnlyGone => ["carrick-ladder unused::a_fork_settles_shared_left_behind_in_turns"
+        says "holds of a fork settling shared left-behind turns"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
         "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
