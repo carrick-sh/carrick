@@ -1,0 +1,55 @@
+{
+  "program": "bin/ls",
+  "arch": "aarch64",
+  "args": [
+    "/usr"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 51,
+  "stdout_sha256": "2716bd9b4c6a5d8e6acfab567366ba4a639938201dfad57700d0ca420574e9de",
+  "stdout": "bin\ngames\ninclude\nlib\nlibexec\nlocal\nsbin\nshare\nsrc\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ca352c59c674315fcf04ef5e082d4a8c339be8094f3c67367720a1cf9030920b",
+    "noticed": [
+      56,
+      57,
+      61,
+      63,
+      64,
+      80,
+      222,
+      226
+    ],
+    "unnoticed": [
+      29,
+      43,
+      48,
+      96,
+      99,
+      160,
+      167,
+      214,
+      215,
+      261,
+      278,
+      291,
+      293
+    ]
+  }
+}

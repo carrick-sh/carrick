@@ -1,0 +1,41 @@
+{
+  "program": "cuts",
+  "arch": "aarch64",
+  "program_sha256": "7bdb0897338e011e80bf4a0add451768058cdf960f0bc489ea6a2ebaea3ef607",
+  "args": [
+    "last-signal"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 443,
+  "stdout_sha256": "595131a81767bb4861ee57fad9beb82b44eaff26b0c4ec66d601504dd80676b3",
+  "stdout": "a child's last signal is SIGUSR1\n  handlers that have run 1\n    signal 10\n      errno 0\n      code 1\n      child 1\n      from the right user 1\n      status 7\nit leaves one that has ended\n  these wait 2\n      10\n      17\n  handlers that have run 2\n    signal 10\n      errno 0\n      code 1\n      child 1\n      from the right user 1\n      status 7\n    signal 17\n      errno 0\n      code 1\n      child 2\n      from the right user 1\n      status 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "faf0bd95de3054d606490bd5b76a6cd3548b68483cf9791fd453a8dfd4a76161",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      134,
+      135,
+      136,
+      172,
+      174,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

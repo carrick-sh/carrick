@@ -266,10 +266,14 @@ mod x86_impl {
                 }
             }
             SigreturnStage::ExtendedFp => {
+                let fpstate = abi::validate_ucontext(room).map_err(err)?;
+                let abi::FpstatePlan::LegacyAt(fp_va) = fpstate else {
+                    return Ok(SigreturnStep::Ready(RestoreVectors::Reset));
+                };
                 let tail = room
                     .slice(abi::UCONTEXT_LEN + abi::FXSAVE_LEN, abi::XSAVE_TAIL_LEN)
                     .ok_or(FAIL)?;
-                match abi::validate_fpstate_tail(tail).map_err(err)? {
+                match abi::validate_fpstate_tail(tail, fp_va).map_err(err)? {
                     abi::FpstateMode::Reset => Ok(SigreturnStep::Ready(RestoreVectors::Reset)),
                     abi::FpstateMode::LegacyOnly => {
                         Ok(SigreturnStep::Ready(RestoreVectors::Legacy))

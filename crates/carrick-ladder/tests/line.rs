@@ -966,3 +966,137 @@ fn a_machine_has_enough_memory_or_is_refused() {
         }
     })
 }
+
+/// A failed start doesn't stand in line behind other streams.
+#[test]
+fn a_failed_start_doesnt_stand_in_line_behind_other_streams() {
+    use std::{
+        env,
+        io::Write,
+        os::fd::AsFd,
+        process::{Command, Stdio as HostStdio},
+    };
+    const THERE: &str = "CARRICK_LINE_OF_ITS_OWN";
+    if env::var_os(THERE).is_none() {
+        LazyLock::force(&KERNEL);
+        let output = Command::new(env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "a_failed_start_doesnt_stand_in_line_behind_other_streams",
+                "--nocapture",
+            ])
+            .env(THERE, "1")
+            .stdin(HostStdio::null())
+            .stdout(HostStdio::null())
+            .stderr(HostStdio::piped())
+            .output()
+            .expect("spawn child test");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}: {stderr}", output.status);
+        return;
+    }
+
+    alone(|| {
+        let (mut pipe_reader, mut pipe_writer) = io::pipe().expect("stdout pipe");
+        let raw = pipe_writer.as_raw_fd();
+        // SAFETY: `F_GETFL` only inspects our newly opened pipe write end.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        assert!(flags >= 0, "F_GETFL: {}", io::Error::last_os_error());
+        // SAFETY: `F_SETFL` sets `O_NONBLOCK` on our newly opened pipe write end.
+        let set_nb = unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_eq!(set_nb, 0, "set O_NONBLOCK: {}", io::Error::last_os_error());
+        let chunk = [b'.'; 4096];
+        let mut filled = 0usize;
+        loop {
+            match pipe_writer.write(&chunk) {
+                Ok(0) => panic!("pipe took zero bytes"),
+                Ok(n) => filled += n,
+                Err(why) if why.kind() == io::ErrorKind::WouldBlock => break,
+                Err(why) => panic!("fill pipe: {why}"),
+            }
+        }
+        assert!(filled >= 4096, "pipe held only {filled} bytes");
+        // SAFETY: restore blocking mode on our pipe write end before lending it.
+        let clr_nb = unsafe { libc::fcntl(raw, libc::F_SETFL, flags) };
+        assert_eq!(
+            clr_nb,
+            0,
+            "clear O_NONBLOCK: {}",
+            io::Error::last_os_error()
+        );
+
+        let with_stdout = |f: &dyn Fn() -> Running| -> Running {
+            let saved = io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("dup stdout");
+            // SAFETY: this child process owns fd 1 and restores it before returning.
+            assert_eq!(unsafe { libc::dup2(raw, 1) }, 1);
+            let running = f();
+            // SAFETY: restore original fd 1.
+            assert_eq!(unsafe { libc::dup2(saved.as_raw_fd(), 1) }, 1);
+            running
+        };
+
+        let machine = with_cpus(1);
+        let mut good = with_stdout(&|| {
+            machine
+                .run(LaunchSpec {
+                    stdout: Stdio::Inherit,
+                    stderr: Stdio::Piped,
+                    ..program("toy_hello")
+                })
+                .expect("launch good")
+        });
+        // On one CPU, `toy_hello`'s stdout `Send` precedes its stderr `Close` in the outbox, so
+        // stderr reaching EOF proves the stdout write is already in the host's line.
+        let mut err = Vec::new();
+        good.take_stderr()
+            .expect("stderr pipe")
+            .read_to_end(&mut err)
+            .expect("wait for stderr EOF");
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+
+        let bad = with_stdout(&|| {
+            machine
+                .run(LaunchSpec {
+                    stdout: Stdio::Inherit,
+                    ..LaunchSpec::new(TOY, vec![0; 1 << 19])
+                })
+                .expect("launch bad")
+        });
+        let got = bad.wait();
+        assert!(
+            matches!(got, Err(Error::NotStarted(StartError::BadProgram))),
+            "expected NotStarted(BadProgram), got {got:?}"
+        );
+
+        let killed = with_stdout(&|| {
+            machine
+                .run(LaunchSpec {
+                    stdout: Stdio::Inherit,
+                    ..LaunchSpec::new(TOY, Vec::new())
+                })
+                .expect("launch waiting")
+        });
+        says_hello(&machine);
+        killed.kill().expect("kill waiting");
+        let got = killed.wait();
+        assert!(
+            matches!(got, Err(Error::NotStarted(StartError::Killed))),
+            "expected NotStarted(Killed), got {got:?}"
+        );
+
+        drop(pipe_writer);
+        let mut pad = vec![0u8; filled];
+        pipe_reader.read_exact(&mut pad).expect("drain padding");
+        let mut line = [0u8; b"hello from toy\n".len()];
+        pipe_reader.read_exact(&mut line).expect("read good output");
+        assert_eq!(&line, b"hello from toy\n");
+        assert_eq!(good.wait().expect("good ends"), EXITED);
+        assert_eq!(left(&stop(machine)), NOTHING);
+        let mut extra = Vec::new();
+        pipe_reader.read_to_end(&mut extra).expect("pipe EOF");
+        assert!(extra.is_empty(), "unexpected trailing output: {extra:?}");
+    })
+}

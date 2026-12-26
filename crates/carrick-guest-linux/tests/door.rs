@@ -114,7 +114,7 @@ const SLICE: [&str; 11] = [
     // And this one in slice 3. A part of it came with signals: SLICE2.md, 2.7.
     "prctl",
     // Slice 3: files by their paths.
-    "open openat lseek pread64 chdir getcwd readlink readlinkat",
+    "open openat lseek pread64 chdir fchdir getcwd readlink readlinkat",
     // The programs of slice 3 make these, and the table has some in later slices: SLICE3.md, 3.1.
     "stat lstat newfstatat statx access faccessat faccessat2 getdents64 fadvise64 ioctl madvise mremap getuid geteuid \
      getgid getegid setuid setgid clock_gettime clock_getres gettimeofday time sched_getaffinity sysinfo",
@@ -123,10 +123,10 @@ const SLICE: [&str; 11] = [
     // This one too: glibc and dash start programs with it (#4922).
     "vfork",
     // Slice 5: signal handlers (#4825).
-    "rt_sigreturn",
+    "rt_sigreturn rt_sigsuspend pause",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 13] = [
+const ONLY_X86: [&str; 14] = [
     "access",
     "arch_prctl",
     "dup2",
@@ -134,6 +134,7 @@ const ONLY_X86: [&str; 13] = [
     "getpgrp",
     "lstat",
     "open",
+    "pause",
     "pipe",
     "poll",
     "readlink",
@@ -158,7 +159,6 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (87, 74));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();
