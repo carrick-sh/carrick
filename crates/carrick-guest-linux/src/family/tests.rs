@@ -14,7 +14,6 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD};
 use carrick_sync::{Node, Observer};
-use carrick_wire::Count;
 use std::{
     collections::BTreeMap,
     iter,
@@ -1955,33 +1954,40 @@ fn a_signal_to_a_group_while_a_parent_leaves() {
         })
     })
 }
-/// Two processes have a handler for the signal that they want at their parent's end. That one would run when the signal comes, and nobody
-/// has written it, so it's counted. The second one ends before its signal has come. So it waits until its parent has left, and hears of that
-/// meanwhile. But no handler of it runs any more, and nothing is counted.
+/// Two processes hold back the signal that they want at their parent's end. The first one lives on and finds it waiting. The second
+/// one ends before its signal has come: it waits until its parent has left, and hears of that meanwhile. Because it has ended already,
+/// no signal is queued for it.
 #[test]
 fn whoever_leaves_hears_nothing() {
     alone("family::tests::whoever_leaves_hears_nothing", || {
         first_process(|at, first| {
-            // Without a handler it does nothing, so the first one lives on.
             const IT: Signal = Signal::SIGCHLD;
             let parent = has_a_child(at, first);
             let children: Vec<_> = (0..=AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
             let (lives, ends) = (&children[0], &children[AT_ONCE]);
             for one in [lives, ends] {
-                let handler = SigAction {
-                    handler: 0x1000.into(),
-                    ..SigAction::NONE
-                };
-                one.signals.wants(at, IT, handler);
+                one.signals.holds_back(at, IT);
                 one.hears_of_its_parent(at, AtItsParentsEnd(Some(IT)))
             }
-            let handlers = || Fake::counts()[Count::HandlerMissed as usize];
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
             assert!(!hold.is_done, "all of them go in one hold");
-            assert_eq!(handlers(), 1, "handlers that would have run in the one that lives");
+            assert_eq!(
+                lives.signals.waiting(at),
+                IT.into(),
+                "the one that lives has heard of its parent"
+            );
+            assert_eq!(
+                ends.signals.waiting(at),
+                SignalSet::EMPTY,
+                "the second one hasn't yet"
+            );
             goes(ends, &mut at.lend(), end_of(ends.pid));
-            assert_eq!(handlers(), 1, "handlers that would have run");
+            assert_eq!(
+                ends.signals.waiting(at),
+                SignalSet::EMPTY,
+                "the one that ended heard nothing"
+            );
             for one in children.iter().take(AT_ONCE) {
                 goes(one, &mut at.lend(), end_of(one.pid))
             }

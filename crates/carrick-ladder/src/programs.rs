@@ -4,7 +4,12 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::{early, facts, forms, times::HUGE_FROM, toy::MAX_CODE};
+use crate::{
+    early::{self, Image},
+    facts, forms,
+    times::HUGE_FROM,
+    toy::MAX_CODE,
+};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -190,6 +195,10 @@ const IN_A_CHILD: Spec = Spec {
 };
 /// Ends with 0. It is `/bin/true` for the programs that are only recorded.
 pub const NOTHING: Spec = linux("nothing");
+/// Says how it was started. The scripts of our own image want it: [`yardstick`](crate::yardstick).
+pub const INTERPRETS: Spec = linux("interprets");
+/// Keeps the standard input for a program that reads it, because [`START`] and [`REFUSES`] open `/dev/null` in its place.
+pub const KEEPS_INPUT: Spec = linux("keeps_input");
 
 /// Slice 2, children: the programs of our own.
 pub static CHILDREN: LazyLock<Vec<Spec>> = LazyLock::new(|| facts::due(facts::Origin::Ours));
@@ -235,6 +244,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
+        &INTERPRETS,
+        &KEEPS_INPUT,
         &RUNS_IT,
         &IN_A_CHILD,
     ];
@@ -265,7 +276,9 @@ impl Form {
 pub struct Case {
     /// The record's file has this name.
     pub name: &'static str,
+    /// One of ours, by its name. Or [`Case::is_ours`] says no, and this is a path in the image: somebody else's program.
     pub program: &'static str,
+    pub is_ours: bool,
     /// Behind its name.
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
@@ -282,8 +295,17 @@ pub enum Files {
     /// It doesn't ask. On carrick it has no image, so it can't open anything. On Linux all our programs are there, and what Docker adds.
     #[default]
     NotAsked,
-    /// Those of [`early`]: itself, a few folders and files, a shell, and what Docker adds. The machine has a name too.
-    Image,
+    /// Itself, all of this image, and what Docker adds. The machine has a name too.
+    Of(Image),
+}
+impl Files {
+    /// The image that a case runs in as long as its slice is early. On real Linux each of them has one.
+    pub fn image(self) -> Image {
+        match self {
+            Files::NotAsked => Image::Small,
+            Files::Of(image) => image,
+        }
+    }
 }
 /// What a program finds on its descriptor 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,11 +316,13 @@ pub enum Input {
     /// So many bytes through a pipe, and then the end. Each byte is its place modulo 251, which is a prime. So one that is lost,
     /// doubled or moved shows, also if a whole page or a whole ring is.
     Counted(u32),
+    /// Whoever runs it answers each of its lines `more N` with so many letters, and closes it after the line `the end`.
+    Letters,
 }
 impl Input {
     pub fn bytes(self) -> Option<Vec<u8>> {
         match self {
-            Input::Nothing => None,
+            Input::Nothing | Input::Letters => None,
             Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
         }
     }
@@ -312,6 +336,7 @@ impl Case {
         Case {
             name: program,
             program,
+            is_ours: true,
             args: &[],
             env: &[],
             brings: &[],
@@ -350,13 +375,21 @@ impl Case {
     }
     /// That one's arguments. The first is its path.
     pub fn started(&self) -> Vec<String> {
+        self.started_in("/")
+    }
+    /// The same where our own programs are in this folder. Its name ends with a slash.
+    pub fn started_in(&self, ours: &str) -> Vec<String> {
+        let folder = if self.is_ours { ours } else { "/" };
         let runs_it = match self.form {
             Form::First | Form::Child => None,
             Form::Execed => Some(RUNS_IT.name),
         };
         let paths = runs_it.into_iter().chain([self.program]);
         let args = self.args.iter().map(|&arg| arg.to_owned());
-        paths.map(|name| format!("/{name}")).chain(args).collect()
+        paths
+            .map(|name| format!("{folder}{name}"))
+            .chain(args)
+            .collect()
     }
     /// What else has to be there.
     pub fn beside_it(&self) -> impl Iterator<Item = &'static str> {
@@ -366,6 +399,10 @@ impl Case {
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+    /// The same, or nothing for somebody else's program.
+    pub fn ours(&self) -> Option<&'static Spec> {
+        self.is_ours.then(|| self.spec())
     }
 }
 /// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.

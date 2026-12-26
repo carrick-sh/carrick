@@ -1,0 +1,70 @@
+{
+  "program": "usr/bin/find",
+  "arch": "aarch64",
+  "args": [
+    "/usr/share/doc/base-files",
+    "-name",
+    "copyright",
+    "-exec",
+    "wc",
+    "-l",
+    "{}",
+    ";"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 39,
+  "stdout_sha256": "2d43721e12aec8e0b814e9d1df0d34e35e0809f549e5b0ddb6c0d20c304337a0",
+  "stdout": "44 /usr/share/doc/base-files/copyright\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4a2d306145cd1fcd9533080592ef2567517e6021f0c4ae1b6d97f93a17062047",
+    "noticed": [
+      25,
+      50,
+      56,
+      57,
+      61,
+      63,
+      64,
+      79,
+      80,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      29,
+      43,
+      44,
+      48,
+      96,
+      99,
+      134,
+      135,
+      160,
+      214,
+      215,
+      223,
+      261,
+      278,
+      293
+    ]
+  }
+}

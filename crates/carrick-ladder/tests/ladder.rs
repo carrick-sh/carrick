@@ -591,6 +591,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Getdents64 | Call::Fadvise64 => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
+        // None of them is a folder.
+        Call::Fchdir => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
@@ -618,6 +620,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
         // to. It passes three.
         Call::Umask | Call::SetRobustList | Call::Prlimit64 => false,
+        // Without a signal frame on the stack, `rt_sigreturn` ends the program with SIGSEGV.
+        Call::RtSigreturn => true,
         // Nobody has written these.
         Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }

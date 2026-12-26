@@ -51,7 +51,7 @@ impl Mul<u32> for HangLimit {
 /// How much longer our own arm64 CPU has. It's the only one on arm64 Linux.
 ///
 /// The limits were chosen for real CPUs. On GitHub's Arm machines, the longest case of `forms.rs` takes 12 to 21.2 s there, and
-/// its limit is 20 s. The longest test of `line.rs` takes 16 to 25 s and more, and has 30 s. The same work takes up to 1.7
+/// its limit was 20 s then. The longest test of `line.rs` takes 16 to 25 s and more, and has 30 s. The same work takes up to 1.7
 /// times as long on one of those machines as on another. With this, the slowest that anybody has seen needs little more than a
 /// third of its time.
 const SLOWER: u32 = 3;

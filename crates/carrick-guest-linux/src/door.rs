@@ -43,7 +43,16 @@ where
             }
             Errno::ENOSYS.into()
         }
-        Err(Early::Dying) => return,
+        Err(Early::Dying | Early::Moved) => return,
+        Err(Early::Again) => {
+            if wrong!(ACallIsMadeAgainAfterItsAnswer) {
+                cx.regs().answer(Errno::EINTR.into());
+            }
+            if !wrong!(ACallIsntMadeAgain) {
+                cx.regs().again()
+            }
+            return;
+        }
     };
     S::notes(Noted::Answered);
     cx.regs().answer(answer)
@@ -101,6 +110,7 @@ where
         Call::Open
         | Call::Openat
         | Call::Chdir
+        | Call::Fchdir
         | Call::Getcwd
         | Call::Readlink
         | Call::Readlinkat
@@ -127,6 +137,7 @@ where
         Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
+        Call::RtSigreturn => Err(signal::rt_sigreturn(cx, me)),
         Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 
@@ -178,6 +189,7 @@ where
         Call::Open => passed.to(|args| open::open(cx, me, args)),
         Call::Openat => passed.to(|args| open::openat(cx, me, args)),
         Call::Chdir => passed.to(|args| open::chdir(cx, me, args)),
+        Call::Fchdir => passed.to(|args| open::fchdir(cx, me, args)),
         Call::Getcwd => passed.to(|args| open::getcwd(cx, me, args)),
         Call::Readlink => passed.to(|args| open::readlink(cx, me, args)),
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),

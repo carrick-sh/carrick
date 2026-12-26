@@ -100,20 +100,27 @@ pub fn say_who_is_unheard() -> String {
 }
 
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
-pub static NEED_NOTHING: LazyLock<Vec<&str>> =
+static NEED_NOTHING: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|facts| facts.needs_nothing.is_some()));
+static NEED_NOTHING_ON_ARM64: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|facts| facts.needs_nothing_on_arm64.is_some()));
+/// Whether a case does the same on this CPU, whichever of its calls is refused.
+pub fn needs_nothing(name: &str, arch: TargetArch) -> bool {
+    NEED_NOTHING.contains(&name)
+        || arch == TargetArch::Aarch64 && NEED_NOTHING_ON_ARM64.contains(&name)
+}
 
 /// The cases that make millions of calls, too many for `refuses` to hear them all. Their source is one loop with one call, so
 /// what it does hear is all there is.
 pub static MILLIONS: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|facts| facts.makes_millions.is_some()));
 
-/// `write`. Nothing else prints in our programs, and for many it is the last call that they make.
-const WRITE: Number = both(1, 64);
+/// `write` and `writev`. Nothing else prints, and for many programs it is the last call that they make.
+const PRINT: [Number; 2] = [both(1, 64), both(20, 66)];
 /// Whether a call is missing from what `refuses calls` heard of a program that printed something: then it lost the last one.
 pub fn lost_the_last(calls: &[u32], arch: TargetArch) -> bool {
-    let write = WRITE.on(arch).expect("both CPUs have it");
-    !calls.contains(&write) && !wrong!(ALostCallIsFine)
+    let mut print = PRINT.iter().filter_map(|call| call.on(arch));
+    !print.any(|call| calls.contains(&call)) && !wrong!(ALostCallIsFine)
 }
 
 /// Who may miss a call without saying so.
@@ -234,14 +241,18 @@ pub fn name(call: u32, arch: TargetArch) -> String {
     let one = all.find(|one| one.call.on(arch) == Some(call));
     one.map_or_else(|| format!("call {call}"), |one| one.name.to_owned())
 }
-/// Whether this case may print its record on a Linux without this call.
+/// Whether this case may print its record on a Linux without this call. Somebody else's program may do what it likes: its record then says
+/// which calls decide whether it works.
 pub fn needs_no_notice(case: &Case, call: u32, arch: TargetArch) -> io::Result<bool> {
+    let Some(spec) = case.ours() else {
+        return Ok(true);
+    };
     for one in EXCEPTIONS.iter() {
         if one.call.on(arch) != Some(call) {
             continue;
         }
         let may = match one.whose {
-            Libraries => !asks_itself(&fs::read_to_string(source_path(case.spec()))?, one.name),
+            Libraries => !asks_itself(&fs::read_to_string(source_path(spec))?, one.name),
             Cases(cases) => cases.contains(&case.name),
         };
         if may {

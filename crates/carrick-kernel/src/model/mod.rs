@@ -75,6 +75,7 @@ mod exits;
 mod family;
 mod forks;
 mod heap;
+mod launches;
 mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
 mod linux_family;
@@ -89,6 +90,7 @@ mod memory;
 )]
 mod platform;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
+#[expect(dead_code, reason = "no scenario delivers signal handlers yet")]
 mod signal;
 use linux_family::Remains;
 /// How long a program's first stack is. No order depends on it.
