@@ -139,6 +139,26 @@ fn is_ready() -> Result<bool, String> {
     report.asks("each new test has a planted mistake, or a reason", || {
         unnamed(&since.new, &all)
     });
+    report.asks("scripts/mistakes.sh list", || {
+        match starts("scripts/mistakes.sh", &["list"]).output() {
+            Ok(out) if out.status.success() => Vec::new(),
+            Ok(out) => {
+                let mut words = Vec::new();
+                for bytes in [&out.stderr, &out.stdout] {
+                    let text = String::from_utf8_lossy(bytes);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        words.push(text.to_owned());
+                    }
+                }
+                if words.is_empty() {
+                    words.push(format!("{}", out.status));
+                }
+                words
+            }
+            Err(why) => vec![format!("it can't start: {why}")],
+        }
+    });
     let change = Change::since(&base, &root, &all)?;
     let programs = change.programs();
     for case in named::waits(&programs, arch) {

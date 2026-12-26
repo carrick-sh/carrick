@@ -619,7 +619,7 @@ impl Timed {
     const fn touches(name: &'static str, count: u32, who: Who, way: Way) -> Timed {
         const MIB: u32 = 256;
         let (rounds, takes) = match way {
-            Way::InOrder => (Rounds(100), MIB),
+            Way::InOrder => (Rounds(300), MIB),
             // They want no huge pages, so nobody has to give them any.
             Way::Apart => (Rounds(60), 0),
         };
@@ -1274,17 +1274,17 @@ mod tests {
             format!("{}: {word}", timed.name)
         });
         let want = [
-            "touches-1: 100 256 1 threads in-order",
-            "touches-2: 100 256 2 threads in-order",
-            "touches-4: 100 256 4 threads in-order",
-            "touches-8: 100 256 8 threads in-order",
+            "touches-1: 300 256 1 threads in-order",
+            "touches-2: 300 256 2 threads in-order",
+            "touches-4: 300 256 4 threads in-order",
+            "touches-8: 300 256 8 threads in-order",
             "touches-1-apart: 60 256 1 threads apart",
             "touches-2-apart: 60 256 2 threads apart",
             "touches-4-apart: 60 256 4 threads apart",
             "touches-8-apart: 60 256 8 threads apart",
-            "touches-2-processes: 100 256 2 processes in-order",
-            "touches-4-processes: 100 256 4 processes in-order",
-            "touches-8-processes: 100 256 8 processes in-order",
+            "touches-2-processes: 300 256 2 processes in-order",
+            "touches-4-processes: 300 256 4 processes in-order",
+            "touches-8-processes: 300 256 8 processes in-order",
             "touches-2-processes-apart: 60 256 2 processes apart",
             "touches-4-processes-apart: 60 256 4 processes apart",
             "touches-8-processes-apart: 60 256 8 processes apart",

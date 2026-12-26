@@ -40,6 +40,7 @@ fn no_change_is_lost() {
 
 /// The operations for a lock that knows its owner, and two newer calls that wait for a number too. Nobody has written those, so a program
 /// hears ENOSYS, and each one is counted.
+/// No mistake: checks that each unwritten futex operation and newer futex syscall answers ENOSYS and is counted.
 #[test]
 fn what_nobody_has_written_is_counted() {
     alone("futex::tests::what_nobody_has_written_is_counted", || {
