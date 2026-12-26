@@ -164,6 +164,7 @@ mod tests {
     }
 
     /// Or `ships` would leave out nothing, or the wrong one, and say so only on a machine with a hypervisor.
+    /// No mistake: it looks at the list itself, and only somebody who writes a wrong line there can make one
     #[test]
     fn whoever_is_left_out_is_there() {
         let (tests, programs) = (
@@ -208,6 +209,7 @@ mod tests {
     }
 
     /// Or it runs only when somebody thinks of it, and that is how #5110 began.
+    /// No mistake: it looks at GitHub's two files, and nothing of ours runs in them
     #[test]
     fn each_change_and_each_night_run_it() {
         let workflows = [
