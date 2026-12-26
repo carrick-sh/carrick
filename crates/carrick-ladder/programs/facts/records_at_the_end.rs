@@ -11,6 +11,10 @@ pub const PROGRAM: Program = Program::manual(
         otherwise_on_arm64: Some(
             "`waitid` writes nothing there if its record goes past the end, and says EFAULT. On x86-64 it writes the numbers that fit",
         ),
+        after: After::ends(
+            &[exits(0), exits(1)],
+            "it looks for the last page that it may have, and ENOMEM only says that this isn't it",
+        ),
         ..Facts::of(Case::plain("records_at_the_end"))
     }],
 );

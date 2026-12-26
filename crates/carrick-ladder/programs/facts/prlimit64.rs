@@ -32,6 +32,10 @@ pub const PROGRAM: Program = Program::manual(
                 until: Until::AProgramNeedsIt,
                 why: "it asks for memory that grows down (`MAP_GROWSDOWN`)",
             },
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and ENOMEM is one of the answers",
+            ),
             ..Facts::of(Case {
                 name: "prlimit64-memory-more",
                 args: &["memory-more"],

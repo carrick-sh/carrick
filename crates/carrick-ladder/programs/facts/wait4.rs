@@ -97,6 +97,11 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how a child has ended, and goes on",
+            ),
+            may_never_end: Some("it waits for a signal that a lost child would have sent"),
             ..Facts::of(Case {
                 name: "wait4-signals",
                 args: &["signals"],
@@ -106,6 +111,10 @@ pub const PROGRAM: Program = Program::manual(
         // Together with `getrusage`.
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how a child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "wait4-usage",
                 args: &["usage"],

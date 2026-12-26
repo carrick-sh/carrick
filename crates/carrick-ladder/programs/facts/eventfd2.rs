@@ -5,6 +5,10 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case::plain("eventfd2"))
         },
         Facts {
@@ -18,6 +22,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            may_never_end: Some("it waits for what a child writes or reads"),
             ..Facts::of(Case {
                 name: "eventfd2-waits",
                 args: &["waits"],

@@ -8,10 +8,18 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case::plain("exit_group"))
         },
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it counts what comes of each round, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "exit_group-together",
                 args: &["together"],

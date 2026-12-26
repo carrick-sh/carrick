@@ -5,11 +5,19 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case::plain("clone"))
         },
         Facts {
             due: Due::With(Slice(4)),
             otherwise_on_arm64: Some("the CPUs differ"),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-old",
                 args: &["old"],
@@ -27,6 +35,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-parent",
                 args: &["parent"],
@@ -35,6 +47,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-pidfd",
                 args: &["pidfd"],
@@ -43,6 +59,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-shares",
                 args: &["shares"],
@@ -51,6 +71,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-signals",
                 args: &["signals"],
@@ -59,6 +83,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what a call has answered, or how a child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-threads",
                 args: &["threads"],

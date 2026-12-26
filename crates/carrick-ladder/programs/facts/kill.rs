@@ -12,6 +12,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "kill-default",
                 args: &["default"],
@@ -20,6 +24,11 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each signal has answered and how each child has ended, and goes on",
+            ),
+            may_never_end: Some("a child waits for a word that the other one would have written"),
             ..Facts::of(Case {
                 name: "kill-groups",
                 args: &["groups"],
