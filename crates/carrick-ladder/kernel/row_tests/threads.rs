@@ -1,8 +1,8 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
-    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, IS_KEPT, MOST_TURNS, Machine,
-    NOBODY, OURS, ROW, Row, last_event, late, left, record, ring_at, round_done, rounds, shared,
-    spin_until, takes_a_busy_lock, total, trace_of, turn,
+    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, IS_KEPT, LEFT_BELL, MOST_TURNS,
+    Machine, NOBODY, NOBODYS_TIME, OURS, ROW, Row, TAKEN_BACK, last_event, late, left, record,
+    ring_at, round_done, rounds, shared, spin_until, takes_a_busy_lock, total, trace_of, turn,
 };
 use carrick_arch::{Arch, CpuId, KernelStack};
 use carrick_kernel::Launch;
@@ -11,7 +11,7 @@ use carrick_ladder::{
     one_each::Cpu,
 };
 use carrick_mem::{Bytes, Sys};
-use carrick_sync::{Platform, SpinLock, Ticks, Until};
+use carrick_sync::{Keep, Platform, SpinLock, Ticks, Until};
 use carrick_wire::{Count, End, Event, How, StartError, bytes_of};
 use core::{
     cell::Cell,
@@ -33,6 +33,7 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
         "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
+        "a_time_that_is_taken_back_keeps_nobody" => row.a_time_that_is_taken_back_keeps_nobody(),
         "a_time_on_another_cpus_clock" => row.together([0, 1].map(Does::SharesAClock)),
         _ => return false,
     }
@@ -254,6 +255,25 @@ impl Row<'_, '_, '_> {
             "each alarm was late, the quickest by {} us",
             quickest * 1_000 / ms
         );
+    }
+    /// The other CPU sleeps, and its alarm is set for a time that is far away. We take back whatever waits for that, and nobody
+    /// tells that CPU. Then all is over, and `quiet` looks whether the machine has waited for the alarm.
+    ///
+    /// We never sleep before that. So the program is on the other CPU, and nothing wakes that one once it sleeps.
+    fn a_time_that_is_taken_back_keeps_nobody(&mut self) {
+        self.wait_for_stacks(OURS);
+        let there = 1 - Cpu::cpu().id.0;
+        let bell = self.bell(false);
+        LEFT_BELL.store(bell.clone().into_raw().as_ptr(), Release);
+        let other = self.launch(Does::LeavesATime);
+        spin_until(|| NOBODYS_TIME.load(Acquire) != 0);
+        spin_until(|| last_event(there) == Event::Idle as u32);
+        self.end_of(&other);
+        // SAFETY: no clock ever goes away.
+        let clock = unsafe { &*bell.clock.load(Relaxed) };
+        TAKEN_BACK.store(Cpu::now().0, Relaxed);
+        clock.withdraw(self.at, &bell.node);
+        round_done()
     }
     /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
     ///

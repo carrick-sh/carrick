@@ -1,0 +1,36 @@
+{
+  "program": "robust_ends",
+  "arch": "x86_64",
+  "program_sha256": "736d151846d3777e70bc9fcff67d8eb7aff10e8cfc5794d6cefa2768b9130bc8",
+  "args": [
+    "lists"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1109,
+  "stdout_sha256": "749ccb20eaef898023ea9cc30f319c5feb999642e719e484f8786e3977548a82",
+  "stdout": "three thousand locks\n  so many are marked 2048\n  the first 10\n  the last 1\nthree locks in a circle, which never comes back to the list\n  so many are marked 3\nthe second lock says that the next one is where nothing is\n  the first 10\n  the second 10\n  the third, which nobody finds 1\n  the one that it was about to take 1\nthe second lock belongs to somebody else\n  it 1\n  the third 10\nthe second lock is nobody's\n  it 0\n  the third 10\nthe second lock has FUTEX_OWNER_DIED from its last owner\n  it 10\nthe second lock is where one may only read\n  the first 10\n  it 1\n  the third 1\n  the one that it was about to take 1\nthe numbers stand before their entries\n  the first 10\n  the second 10\nthe numbers are at an odd address\n  one 1\n  one that it was about to take 1\na list that isn't there\n  at address 0 2048\n  where nothing is 2048\n  in the kernel's memory 2048\nan empty list, and a lock that it was about to take\n  the lock 10\nthe lock that it was about to give back is in the list still\n  it 110\n  the other one 10\nthe addresses have the lowest bit, as for locks with priorities\n  the first 10\n  the second 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bdfa04ebf5a0610dca55aabdd5e9d5b9665576554ce468a080d03d8273d55353",
+    "noticed": [
+      1,
+      9,
+      10,
+      56,
+      61,
+      186,
+      273
+    ],
+    "unnoticed": []
+  }
+}
