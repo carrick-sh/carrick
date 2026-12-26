@@ -104,7 +104,7 @@ impl<S: Sys> Futexes<S> {
         for next in &mut all.racks[1..] {
             *next = rack(at)?
         }
-        kinds.random(at, &mut all.secret);
+        all.secret = kinds.random(at);
         Ok(all)
     }
     fn of(&self, key: &Key) -> &'static Futex<Key, S> {

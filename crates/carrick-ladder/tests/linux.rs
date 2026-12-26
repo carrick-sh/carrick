@@ -2681,12 +2681,18 @@ mod on_carrick {
     /// With the seed or an old key, whoever reads the kernel's memory can work out what programs got long before.
     #[test]
     fn no_old_key_is_left() {
-        // The first block of ChaCha20 with a key of zeros: RFC 8439, A.1, test vector 1. Half of it is the second
-        // key, and the other half is the first program's own.
+        // Whoever asks gets half of a block, and the other half is the next key. The first block of ChaCha20 with a key of zeros: RFC 8439,
+        // A.1, test vector 1. Its second half goes to the table of futexes, before any program.
         #[rustfmt::skip]
         const FIRST: [[u32; 8]; 2] = [
             [0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653, 0xb819d2bd, 0x1aed8da0, 0xccef36a8, 0xc70d778b],
             [0x7c5941da, 0x8d485751, 0x3fe02477, 0x374ad8b8, 0xf4b8436a, 0x1ca11815, 0x69b687c3, 0x8665eeb2],
+        ];
+        // The first block with the key that this leaves. A few lines of Python say so, written from section 2.3, and `FIRST` too.
+        #[rustfmt::skip]
+        const SECOND: [[u32; 8]; 2] = [
+            [0xff14fdb0, 0xa1bda096, 0x0829c354, 0x33659c2c, 0x73944cbb, 0x13de5dbf, 0xacc9828f, 0x58d95355],
+            [0x28adbdaf, 0xdb3cb945, 0x6364feb2, 0x2a16fed2, 0xe6f6e0da, 0x4249f076, 0x05cef518, 0x5c9fe796],
         ];
         alone(|| {
             for kernel in [&BOTH, &SHIPS] {
@@ -2705,8 +2711,11 @@ mod on_carrick {
                 let seed = std::array::from_fn(|n| 0x9e37_79b9_u32.wrapping_mul(n as u32 + 1));
                 gone(&after(&seed, 1), &seed, "the seed");
 
-                let [next, own] = &FIRST;
                 let one = after(&[0; 8], 1);
+                let [first, tables] = &FIRST;
+                gone(&one, first, "the first key of all");
+                gone(&one, tables, "the futexes' own key");
+                let [next, own] = &SECOND;
                 // The kernel needs this one, so it shows that a key is found where there is one.
                 let there = traces(&one, next);
                 assert_eq!(there.len(), 7, "seven pairs of the next key: {there:x?}");
