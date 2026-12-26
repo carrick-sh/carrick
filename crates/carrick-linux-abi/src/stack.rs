@@ -67,6 +67,8 @@ impl AuxKey {
     pub const HWCAP2: AuxKey = AuxKey(26);
     /// Where the path of the program's file is, just as whoever started it wrote it.
     pub const EXECFN: AuxKey = AuxKey(31);
+    /// Minimum stack size needed to deliver a signal frame: `AT_MINSIGSTKSZ`.
+    pub const MINSIGSTKSZ: AuxKey = AuxKey(51);
 }
 
 /// What a program is told that the CPU can do. What each bit means depends on the CPU. Whatever is `None` is left out.
@@ -117,6 +119,7 @@ pub struct FirstStack<'a> {
     program: &'a Program<'a>,
     platform: &'static CStr,
     can: CpuCan,
+    min_sig_stack: Word,
     /// Bare: bytes that mean nothing to anybody.
     random: [u8; 16],
     /// From `sp` to the end.
@@ -139,6 +142,7 @@ impl<'a> FirstStack<'a> {
         program: &'a Program<'a>,
         platform: &'static CStr,
         can: CpuCan,
+        min_sig_stack: Word,
         random: [u8; 16],
     ) -> Option<FirstStack<'a>> {
         let has_none = told.args == 0;
@@ -173,6 +177,7 @@ impl<'a> FirstStack<'a> {
             program,
             platform,
             can,
+            min_sig_stack,
             random,
             len,
             zeros: len.checked_sub(used)?,
@@ -312,12 +317,13 @@ impl<'a> FirstStack<'a> {
             (AuxKey::RANDOM, random_at.into()),
             (AuxKey::EXECFN, path_at.into()),
             (AuxKey::PLATFORM, platform_at.into()),
+            (AuxKey::MINSIGSTKSZ, self.min_sig_stack),
             (AuxKey::NULL, Word::ZERO),
         ];
         put_record(ends, to, entries.map(|(key, value)| Aux { key, value }))
     }
 }
-const ENTRIES: usize = 17;
+const ENTRIES: usize = 18;
 /// How many zeros are behind the last string. So the stack ends with them, at the end of a page.
 pub const BEHIND: usize = 8;
 

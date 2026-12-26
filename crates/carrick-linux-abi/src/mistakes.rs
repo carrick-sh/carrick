@@ -262,4 +262,17 @@ carrick_wire::mistakes! {
     ASecondCountsOnceItIsOver => [
         "carrick-linux-abi a_machine_says_what_it_is" says "how long it's up",
         "carrick-ladder a_program_hears_what_its_machine_has" says "how long it's up"];
+    /// An x86-64 signal frame is placed directly below `rsp`, overwriting the 128-byte leaf red zone.
+    TheRedZoneIsWrittenOver => [
+        "carrick-linux-abi x86_frame_leaves_red_zone_untouched" says "red zone"];
+    /// `rt_sigreturn` accepts forbidden processor flags (`RFLAGS` bits on x86-64, privilege/DAIF bits in `pstate` on arm64).
+    AFrameMaySetAnyFlag => [
+        "carrick-linux-abi rt_sigreturn_filters_or_rejects_forbidden_flags" says "allowed forbidden",
+        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux"];
+    /// A frame may end just where the other stack does. x86-64 Linux says that it has no room there.
+    AFrameMayFillItsStack => [
+        "carrick-linux-abi x86_and_arm64_altstack_bounds_follow_each_cpu" says "it ends just where the stack does"];
+    /// AMD's CPUs have one bit more in `MXCSR`. A program has set it, and ends when its handler returns.
+    EveryCpuHas16Bits => [
+        "carrick-linux-abi forged_x86_and_arm64_frames_are_rejected" says "bit 17 of a CPU that has it"];
 }
