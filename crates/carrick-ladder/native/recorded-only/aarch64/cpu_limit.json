@@ -1,7 +1,7 @@
 {
   "program": "cpu_limit",
   "arch": "aarch64",
-  "program_sha256": "7d01dfb92ad92f87dd6093331f3851c8e35a63a28ba26f26f50b0f2daddf5cb9",
+  "program_sha256": "a10dc7f9d2677bc527f97e25b2762e2edb31a0f3058e953aa8d468afbd21546a",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "693288745df29820886d2123cd736c909afbd66ff60ad43e97199c812289af2f",
+    "by_sha256": "9e1a4e55c12d7217268de7beadff519ccecb13b9cd516060f0aa34f1042ba2a5",
     "noticed": [
       24,
       57,
