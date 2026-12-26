@@ -162,7 +162,18 @@ fn start(
     let len = Payload::write(&first, args, env, &mut *buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let (platform, can) = (Regs::PLATFORM, Regs::can());
-    let stack = FirstStack::new(payload.told(), PATH, what.program, platform, can, RANDOM);
+    let min_sig_stack = carrick_linux_abi::Word::from(
+        <<Regs as LinuxRegs>::Cpu as carrick_linux_abi::Cpu>::LONGEST_FRAME as u64,
+    );
+    let stack = FirstStack::new(
+        payload.told(),
+        PATH,
+        what.program,
+        platform,
+        can,
+        min_sig_stack,
+        RANDOM,
+    );
     let stack = stack.expect("short");
     let mut strings = Brought(payload.strings());
     let start = place(&space, cx, what.object, None, &stack, &mut strings);
@@ -575,6 +586,9 @@ fn run_out(cx: &mut Cx) {
             &program,
             Regs::PLATFORM,
             CpuCan::default(),
+            carrick_linux_abi::Word::from(
+                <<Regs as LinuxRegs>::Cpu as carrick_linux_abi::Cpu>::LONGEST_FRAME as u64,
+            ),
             RANDOM,
         )
         .expect("short");

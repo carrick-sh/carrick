@@ -28,6 +28,8 @@ use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
     bytes_of,
 };
+#[path = "fake_linux/handlers.rs"]
+mod handlers;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 
@@ -200,6 +202,10 @@ const MREMAP: u64 = 25;
 const BRK: u64 = 12;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
+const RT_SIGRETURN: u64 = 15;
+const SA_RESTORER: u64 = 0x0400_0000;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const HANDLED: u64 = OWN + 0x500;
 const READV: u64 = 19;
 const WRITEV: u64 = 20;
 const PIPE: u64 = 22;
@@ -429,6 +435,19 @@ impl Family {
         let back = self.here().0 - WRONG.0;
         let n = u64::MAX << 32 | status;
         self.0.push(Step::Until { back, n })
+    }
+    /// Code for a handler that stores `mark` at `at` and returns through `rt_sigreturn`.
+    fn handler_marks(&mut self, at: u64, mark: u64) -> Begin {
+        let h = self.here();
+        self.0.push(Step::Store(at, mark));
+        self.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+        h
+    }
+    /// Installs `handler` for `signal` with `SA_RESTORER | flags` and `mask`.
+    fn catches(&mut self, signal: Signal, handler: Begin, flags: u64, mask: u64) {
+        let entry = AT + handler.0 * Step::LEN;
+        self.puts(&[entry, SA_RESTORER | flags, entry, mask]);
+        self.does(action(signal, TAKES, 0));
     }
     /// It makes this call, and has to get this number.
     fn is_told(&mut self, call: u64, number: u32) {
@@ -1201,52 +1220,45 @@ fn what_a_child_sends_is_counted() {
         stop(one.host)
     })
 }
-/// A program has a handler for a signal that somebody sends. It doesn't run before slice 5: the signal does what it would do without
-/// one, and that is counted once, when the handler would run. SIGQUIT counts only when the process takes it, and SIGTERM when it's
-/// sent. SIGWINCH does nothing.
+/// A program has a handler for a signal that somebody sends. It runs on the way out when the signal isn't held back,
+/// returns via `rt_sigreturn`, and leaves `HandlerMissed` at 0.
 #[test]
-fn a_handler_for_a_sent_signal_is_counted() {
+fn a_handler_for_a_sent_signal_runs() {
     const CHILD: u32 = 2;
-    const NOTHING: u64 = 0;
-    let rows = [
-        (Signal::SIGTERM, SIGTERM),
-        (Signal::SIGQUIT, SIGQUIT),
-        (Signal::SIGWINCH, NOTHING),
-    ];
-    alone("a_handler_for_a_sent_signal_is_counted", || {
+    let rows = [Signal::SIGTERM, Signal::SIGQUIT, Signal::SIGWINCH];
+    alone("a_handler_for_a_sent_signal_runs", || {
         let mut one = OneByOne::new();
-        for (signal, ends_it) in rows {
+        for signal in rows {
             let mut gaps = |holds_it_back, lets_it_through| {
                 let mut all = Family::new();
+                let handler = all.handler_marks(HANDLED, 1);
                 let child = all.here();
-                all.puts(&[0x1111, 0, 0, 0]);
-                all.does(action(signal, TAKES, 0));
+                all.0.push(Step::Store(HANDLED, 0));
+                all.catches(signal, handler, 0, 0);
                 all.puts(&[1 << (signal.get() - 1)]);
                 if holds_it_back {
                     all.does(hold_back(TAKES, 0))
                 }
-                // Nobody reads the answer if the signal ends it.
-                all.0
-                    .push(Step::Call([KILL, CHILD.into(), signal.get().into()]));
-                if lets_it_through {
-                    all.0.push(Step::Call(let_through(TAKES)))
+                all.asks([KILL, CHILD.into(), signal.get().into()], ().into());
+                if holds_it_back {
+                    all.finds_at(HANDLED, 0);
                 }
+                if lets_it_through {
+                    all.does(let_through(TAKES))
+                }
+                let ran = u64::from(!holds_it_back || lets_it_through);
+                all.finds_at(HANDLED, ran);
                 all.ends();
                 let begins = all.here();
                 all.forks(child, CHILD);
-                let lives = holds_it_back && !lets_it_through;
-                all.waits_for_one_that(CHILD, if lives { 0 } else { ends_it });
+                all.waits_for_a_good_one(CHILD);
                 all.ends();
                 one.gaps_of(&all, begins)
             };
-            assert_eq!(
-                gaps(false, false),
-                Gaps::handlers(1),
-                "{signal:?}, and it's sent"
-            );
+            assert_eq!(gaps(false, false), Gaps::NONE, "{signal:?}, and it's sent");
             assert_eq!(
                 gaps(true, true),
-                Gaps::handlers(1),
+                Gaps::NONE,
                 "{signal:?}, once it's let through"
             );
             assert_eq!(
@@ -3287,6 +3299,172 @@ fn a_signal_ends_a_pipes_wait() {
         stop(one.host)
     })
 }
+/// A child sleeps in a call, and a signal comes that does nothing by itself, but the program has a handler. The handler runs
+/// and returns through `rt_sigreturn`. If nothing has come of the call so far, it is made again (step c distinguishes
+/// `SA_RESTART` vs EINTR). If a write has a part done, that is its answer: pipe(7) and signal(7).
+#[test]
+fn a_handler_cuts_a_wait_short() {
+    let number = u64::from(Signal::SIGWINCH.get());
+    // What the child does, and how its parent helps it afterwards.
+    type Does<'a> = &'a dyn Fn(&mut Family);
+    let reads = |all: &mut Family| all.moves(READ, [3, 1], FAR, bytes(1));
+    let gives = |all: &mut Family| all.moves(WRITE, [4, 1], FAR, bytes(1));
+    let fills = |all: &mut Family| all.moves(WRITE, [4, FULL as u32], FAR, bytes(FULL));
+    let writes = |all: &mut Family| {
+        all.moves(WRITE, [4, PAGE as u32], FAR, bytes(PAGE));
+    };
+    let writes_more = |all: &mut Family| {
+        let len = (FULL + PAGE) as u32;
+        all.moves(WRITE, [4, len], FAR, bytes(FULL))
+    };
+    let takes = |all: &mut Family| all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    let nothing = |_: &mut Family| ();
+    let rows: [(_, Does, Does, Does); 3] = [
+        ("in a read", &nothing, &reads, &gives),
+        ("in a write", &fills, &writes, &takes),
+        ("in the middle of a write", &nothing, &writes_more, &nothing),
+    ];
+    alone("a_handler_cuts_a_wait_short", || {
+        let mut one = OneByOne::new();
+        let mut goes = |name, child: &dyn Fn(&mut Family) -> Begin, first: Does, helps: Does| {
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+            let child = child(&mut all);
+            let begins = all.here();
+            all.0.push(Step::Store(HANDLED, 0));
+            all.catches(Signal::SIGWINCH, handler, 0, 0);
+            all.pipes(OWN, 0, [3, 4]);
+            first(&mut all);
+            all.forks(child, 2);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, number]);
+            all.comes_to(SECOND);
+            helps(&mut all);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+            assert_eq!(end, EXITED, "{name}: how the parent ended");
+            assert_eq!(gaps, Gaps::NONE, "{name}: no missed handlers")
+        };
+        for (name, first, sleeps, helps) in rows {
+            let child = |all: &mut Family| {
+                let begins = all.here();
+                sleeps(all);
+                all.finds_at(HANDLED, 1);
+                all.ends();
+                begins
+            };
+            goes(name, &child, first, helps)
+        }
+        let waits = |all: &mut Family| {
+            let grandchild = all.here();
+            reads(all);
+            all.ends();
+            let begins = all.here();
+            all.forks(grandchild, 3);
+            all.waits_for_a_good_one(3);
+            all.finds_at(HANDLED, 1);
+            all.ends();
+            begins
+        };
+        goes("in a wait for a child", &waits, &nothing, &gives);
+        stop(one.host)
+    })
+}
+/// The same in a read of the input: a handler cuts the wait short, runs and returns, and the read is made again once bytes arrive.
+#[test]
+fn a_handler_cuts_a_read_of_the_input_short() {
+    let number = u64::from(Signal::SIGWINCH.get());
+    alone("a_handler_cuts_a_read_of_the_input_short", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let mut all = Family::new();
+        let handler = all.handler_marks(HANDLED, 1);
+        let child = all.here();
+        all.moves(READ, [0, 100], OWN, bytes(4));
+        all.finds_at(HANDLED, 1);
+        all.ends();
+        let begins = all.here();
+        all.0.push(Step::Store(HANDLED, 0));
+        all.catches(Signal::SIGWINCH, handler, 0, 0);
+        all.moves(READ, [0, 1], OWN, bytes(1));
+        all.forks(child, 2);
+        all.comes_to(FIRST);
+        all.does([KILL, 2, number]);
+        all.comes_to(SECOND);
+        all.waits_for_a_good_one(2);
+        all.ends();
+        host.hold(FIRST);
+        host.hold(SECOND);
+        let program = program(&all.0, begins.0);
+        launch_linux(&mut host, 1, [1, 0, 0], &program);
+        let first = slow.keep_the_recv(&mut host);
+        host.brings(first, b"1");
+        let recv = slow.keep_the_recv(&mut host);
+        only_one_is_at(&host, FIRST);
+        let calls_before = host.counts()[Count::Call as usize];
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        // The parent called `kill`, the child's handler returned via `rt_sigreturn`, and its `read` was made again.
+        assert_eq!(
+            host.counts()[Count::Call as usize] - calls_before,
+            3,
+            "the read was cut short, the handler returned, and the read was made again"
+        );
+        host.brings(recv, b"late");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let handlers = host.counts()[Count::HandlerMissed as usize];
+        assert_eq!(handlers, 0, "no missed handlers");
+        stop(host)
+    })
+}
+/// The same in a long write to the host, which takes nothing. As much as there is room for is on its way, and that is the answer. The
+/// handler runs on the way out, the program writes the rest itself, and the host gets each byte once.
+#[test]
+fn a_handler_cuts_a_write_short() {
+    const ROOM: usize = 16 * PAGE;
+    let number = u64::from(Signal::SIGWINCH.get());
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let child = all.here();
+    all.moves(WRITE, [1, (ROOM + PAGE) as u32], FAR, bytes(ROOM));
+    all.finds_at(HANDLED, 1);
+    all.moves(WRITE, [1, PAGE as u32], FAR + ROOM as u64, bytes(PAGE));
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGWINCH, handler, 0, 0);
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.does([KILL, 2, number]);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_handler_cuts_a_write_short", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        host.hold(FIRST);
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
+        let sends = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
+        let mut sent = slow.keep(&mut host, sends);
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        sent.extend(slow.keep(&mut host, sends));
+        for asked in sent {
+            slow.take(&mut host, asked)
+        }
+        slow.serve(&mut host, |_, _| ());
+        let got: Vec<_> = slow.closed.iter().chain(slow.open.values()).collect();
+        let whole = [vec![7; PAGE], vec![0; ROOM]].concat();
+        let lens: Vec<_> = got.iter().map(|got| got.len()).collect();
+        assert_eq!(lens, [whole.len()], "what the host got");
+        assert!(*got[0] == whole, "what the host got is in another order");
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let handlers = host.counts()[Count::HandlerMissed as usize];
+        assert_eq!(handlers, 0, "no missed handlers");
+        stop(host)
+    })
+}
 /// A child sleeps until somebody brings its input, and a signal ends it there. What comes after that is for the next one who reads.
 #[test]
 fn a_signal_ends_a_read_of_the_input() {
@@ -4766,28 +4944,76 @@ fn a_signal_to_the_one_that_forks() {
         assert_eq!(quits_beside_a_fork(2), [LATER], "there is no new child")
     })
 }
+/// The program has a handler for the signal to everybody. That would run now, and then the fork begins again, whatever the handler's
+/// flags say: a fork never answers EINTR. So there is one new child, and it isn't the one that was begun first.
+#[test]
+fn a_handler_comes_before_a_fork() {
+    alone("a_handler_comes_before_a_fork", || {
+        let handled = Beside {
+            signal: Signal::SIGWINCH.get().into(),
+            ends_it: 0,
+            new: 4,
+            ..Beside::quits(u32::MAX.into())
+        };
+        assert_eq!(beside_a_fork(handled), [LATER], "there is no new child")
+    })
+}
 const LATER: u64 = SECOND + 8;
 /// `kill`'s -2, which is the group that process 2 has made.
 const ITS_GROUP: u64 = -2i32 as u32 as u64;
-/// Where the new child is after that, if there is one. Process 1 doesn't end before that, or it would take the child along.
 fn quits_beside_a_fork(whom: u64) -> Vec<u64> {
+    beside_a_fork(Beside::quits(whom))
+}
+/// Process 1 sends this signal, and process 2 is in the middle of a fork.
+struct Beside {
+    signal: u64,
+    whom: u64,
+    /// What process 1 hears of process 2 when that has ended: wait(2).
+    ends_it: u64,
+    /// The new child's number, if there is one.
+    new: u32,
+}
+impl Beside {
+    fn quits(whom: u64) -> Beside {
+        Beside {
+            signal: SIGQUIT,
+            whom,
+            ends_it: SIGQUIT,
+            new: 3,
+        }
+    }
+}
+/// Where the new child is after that, if there is one. Process 1 doesn't end before that, or it would take the child along.
+fn beside_a_fork(this: Beside) -> Vec<u64> {
     const LAST: u64 = LATER + 8;
     let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
     let grandchild = all.here();
+    all.is_told(GETPID, this.new);
+    if this.ends_it == 0 {
+        all.finds_at(HANDLED, 1);
+    }
     all.comes_to(LATER);
     all.ends();
     let child = all.here();
-    if whom == ITS_GROUP {
+    if this.whom == ITS_GROUP {
         all.asks([SETPGID, 0, 0], ().into())
     }
     all.comes_to(FIRST);
-    all.forks(grandchild, 3);
+    all.forks(grandchild, this.new);
+    if this.ends_it == 0 {
+        all.finds_at(HANDLED, 1);
+    }
     all.ends();
     let begins = all.here();
+    if this.ends_it == 0 {
+        all.0.push(Step::Store(HANDLED, 0));
+        all.catches(Signal::SIGWINCH, handler, 0, 0);
+    }
     all.forks(child, 2);
     all.comes_to(SECOND);
-    all.asks([KILL, whom, SIGQUIT], ().into());
-    all.waits_for_one_that(2, SIGQUIT);
+    all.asks([KILL, this.whom, this.signal], ().into());
+    all.waits_for_one_that(2, this.ends_it);
     all.comes_to(LAST);
     all.ends();
     let (mut host, mut slow) = (linux(), Slow::new(PAGE));

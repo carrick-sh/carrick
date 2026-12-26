@@ -4,6 +4,7 @@ extern crate std;
 use crate::{
     calls::{
         ANSWERS, DATA, ENDED, PAGE, Texts, boot_on, call, file_with, forks, no, program, runs_in,
+        with_handler,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
 };
@@ -607,6 +608,170 @@ fn a_signal_ends_a_long_list() {
         assert_eq!(slow.closed[0], bytes_of(&SIGQUIT), "its status");
         stop(host)
     })
+}
+
+/// A caught signal arrives while a child is mid-copy inside `getdents64` on 3000 names.
+/// `signal::breathe` leaves the caught signal pending so no names are lost and the handler runs
+/// on the way out after `getdents64` returns its full byte count.
+#[test]
+fn a_handler_keeps_a_long_list_whole() {
+    const NAMES: usize = 3000;
+    const ROOM_FOR_ALL: u32 = 32 * NAMES as u32;
+    const CHILD: u32 = 2;
+    const SIGUSR1: u32 = 10;
+    alone("folders::tests::a_handler_keeps_a_long_list_whole", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/all");
+        let (action_at, handled_at, parent, status) =
+            (DATA + 512, DATA + 600, DATA + 1024, DATA + 2048);
+        let to = DATA + PAGE as u32;
+        let child = [
+            call(SYS_GETDENTS64, [FOLDER, to, ROOM_FOR_ALL]),
+            call(SYS_WRITE, [1, handled_at, 8]),
+        ];
+        let kills = [
+            Step::Load(parent.into()),
+            call(SYS_KILL, [CHILD, SIGUSR1]),
+            call(SYS_WAIT4, [CHILD, status, 0, 0]),
+            call(SYS_WRITE, [1, status, 4]),
+        ];
+        let body = [&[call(SYS_OPEN, [path, 0])], &forks(&child, &kills)[..]].concat();
+        let steps = with_handler(SIGUSR1, action_at, handled_at, &body);
+        let program = file_with(&steps, &texts.0, PAGE + ROOM_FOR_ALL as usize);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let image = tree((0..NAMES).map(|n| format!("{n}")));
+        let soon = to + (16 << 10);
+        for place in [parent, to, soon] {
+            host.hold(place.into())
+        }
+        let mut slow = Slow::new(ROOM);
+        launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [parent, to]);
+        host.let_go(parent.into());
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, soon.into());
+        host.let_go(soon.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        let out: Vec<u8> = slow.closed.iter().flatten().copied().collect();
+        // Child wrote `handled_at = 1` (8 bytes) and parent wrote child's wait status `0` (4 bytes).
+        assert_eq!(out, [bytes_of(&1u64), bytes_of(&0u32)].concat());
+        let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+        let eintr = no(Errno::EINTR);
+        assert!(
+            !answers.contains(&eintr),
+            "getdents64 must not answer EINTR: {answers:?}"
+        );
+        assert!(
+            answers.iter().any(|&a| a > 70_000),
+            "getdents64 returned the whole 3000-entry listing: {answers:?}"
+        );
+        stop(host)
+    })
+}
+
+/// A child waiting for a folder's turn (`getdents64`, `lseek`, or `read` on a folder) receives a
+/// caught signal while another process holds the turn. `wait_until_fatal` keeps waiting for the
+/// turn, answers normally (never `EINTR`), and runs the handler on the way out.
+#[test]
+fn whoever_waits_for_a_folder_keeps_going_beside_a_handler() {
+    const LISTS: u32 = 2;
+    const WAITS: u32 = 3;
+    const SIGUSR1: u32 = 10;
+    const LEN: u32 = 1000;
+    alone(
+        "folders::tests::whoever_waits_for_a_folder_keeps_going_beside_a_handler",
+        || {
+            let mut host = boot_on(3);
+            let to = DATA + PAGE as u32;
+            let other = to + 2048;
+            let (action_at, handled_at) = (DATA + 512, DATA + 600);
+            let (waits, kills, status) = (DATA + 1024, DATA + 1032, DATA + 1048);
+            let list = |to| call(SYS_GETDENTS64, [FOLDER, to, LEN]);
+            let rows = [
+                ("a list", list(other), None),
+                ("a seek", call(SYS_LSEEK, [FOLDER, 0, SET]), Some(0i64)),
+                (
+                    "a read",
+                    call(SYS_READ, [FOLDER, other, LEN]),
+                    Some(no(Errno::EISDIR)),
+                ),
+            ];
+            for (job, (what, step, exact_answer)) in (1..).zip(rows) {
+                let _ = mem::take(&mut *ANSWERS.lock().unwrap());
+                let mut texts = Texts::default();
+                let path = texts.at("/all");
+                let parent = [
+                    Step::Load(kills.into()),
+                    call(SYS_KILL, [WAITS, SIGUSR1]),
+                    call(SYS_WAIT4, [WAITS, status, 0, 0]),
+                    call(SYS_WRITE, [1, status, 4]),
+                    call(SYS_WAIT4, [LISTS, status, 0, 0]),
+                    call(SYS_WRITE, [1, status, 4]),
+                ];
+                let waiter = [
+                    Step::Load(waits.into()),
+                    step,
+                    call(SYS_WRITE, [1, handled_at, 8]),
+                ];
+                let both = forks(&waiter, &parent);
+                let body = [&[call(SYS_OPEN, [path, 0])], &forks(&[list(to)], &both)[..]].concat();
+                let steps = with_handler(SIGUSR1, action_at, handled_at, &body);
+                let program = file_with(&steps, &texts.0, 2 * PAGE);
+                let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+                for place in [waits, kills, to] {
+                    host.hold(place.into())
+                }
+                let mut slow = Slow::new(ROOM);
+                let image = tree((0..10).map(|n| format!("{n}")));
+                launch_linux_in(&mut host, image, job, [0, 1, 0], &program);
+                slow.serve(&mut host, |_, _| ());
+                let at = |host: &Host| {
+                    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                    held.sort();
+                    held
+                };
+                assert_eq!(at(&host), [waits, kills, to].map(u64::from), "{what}");
+                host.let_go(waits.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(at(&host), [kills, to].map(u64::from), "{what} waits");
+                host.let_go(kills.into());
+                slow.serve(&mut host, |_, _| ());
+                // Unlike fatal signals, the waiter stays asleep waiting for LISTS (at `to`),
+                // so only LISTS is held and WAITS has not exited with EINTR.
+                assert_eq!(
+                    at(&host),
+                    [u64::from(to)],
+                    "{what}: caught signal did not interrupt turn wait"
+                );
+                host.let_go(to.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job, ENDED)), "{what}");
+                let out: Vec<u8> = slow.closed.iter().flatten().copied().collect();
+                assert_eq!(
+                    out,
+                    [bytes_of(&1u64), bytes_of(&[0u32, 0u32])].concat(),
+                    "{what}: handler ran after turn completed and both exited 0"
+                );
+                let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+                assert!(
+                    !answers.contains(&no(Errno::EINTR)),
+                    "{what}: answered EINTR: {answers:?}"
+                );
+                if let Some(want) = exact_answer {
+                    assert!(
+                        answers.contains(&want),
+                        "{what}: expected answer {want} in {answers:?}"
+                    );
+                }
+            }
+            stop(host)
+        },
+    )
 }
 
 /// What Linux 6.12.115 said to `whatfiles lists`: a program with too little room, or a hole where the names go, or something that

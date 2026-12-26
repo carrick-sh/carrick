@@ -161,8 +161,8 @@ carrick_wire::mistakes! {
     /// A signal comes to a whole group while a parent leaves process 1 its children. Those that are on their way don't get it.
     OrphansOnTheirWayAreMissed => [
         "carrick-guest-linux family::tests::a_signal_to_a_group_while_a_parent_leaves" says "who is in the group"];
-    /// A process has ended and waits until its parent has left. It hears of its parent's end, and that is counted as a handler that would run.
-    TheDeadStillHear => ["carrick-guest-linux family::tests::whoever_leaves_hears_nothing" says "handlers that would have run"];
+    /// A process has ended and waits until its parent has left. It hears of its parent's end, and keeps that signal waiting.
+    TheDeadStillHear => ["carrick-guest-linux family::tests::whoever_leaves_hears_nothing" says "the one that ended heard nothing"];
     /// Somebody else has done the last step for a process that ends. Its parent waits for it, and a new process gets its number. The first
     /// one then takes that one for itself, and out of the family.
     ANumberIsEnough => ["carrick-guest-linux family::tests::leaving_is_one_step" says "and it hasn't ended"];

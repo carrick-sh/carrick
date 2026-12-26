@@ -1,6 +1,9 @@
 //! What a program can see of its CPU.
 use carrick_arch::{UserRegs, UserVa};
-use carrick_wire::{laid_out, x86::XSave};
+use carrick_wire::{
+    laid_out, wrong,
+    x86::{MxcsrBits, XSave},
+};
 
 /// The bits of `RFLAGS` that a program can set for itself: the six conditions, single steps, the
 /// direction of string instructions, a nested task, alignment checks, and the test for CPUID.
@@ -79,14 +82,28 @@ impl Extra {
         &self.vectors
     }
     /// Takes any `XSave` image, such as one that a program has changed. What the CPU would refuse to
-    /// load is cleared: unsupported `MXCSR` control bits, unknown `XSTATE_BV` bits, `XCOMP_BV`, and
+    /// load is cleared: each bit of `MXCSR` that this CPU doesn't have, unknown `XSTATE_BV` bits, `XCOMP_BV`, and
     /// reserved header bytes.
     pub fn set_vectors(&mut self, from: &XSave) {
-        self.vectors = *from;
-        self.vectors.mxcsr &= 0xffff;
+        self.set_vectors_with(|dst| *dst = *from);
+    }
+    /// Populates the `XSave` image in place without placing an 832-byte `XSave` on the caller's stack,
+    /// then clears every bit that `XRSTOR` would refuse to load.
+    pub fn set_vectors_with(&mut self, write: impl FnOnce(&mut XSave)) {
+        // Only the CPU says which bits it has, so nobody else's word for that comes in.
+        let (said, bits) = (self.vectors.mxcsr_mask, MxcsrBits::of(&self.vectors));
+        write(&mut self.vectors);
+        if !wrong!(AProgramSaysWhatTheCpuHas) {
+            self.vectors.mxcsr_mask = said;
+        }
+        self.vectors.mxcsr &= bits.get();
         self.vectors.xstate_bv &= u64::from(Self::PARTS);
         self.vectors.xcomp_bv = 0;
         self.vectors.header_reserved = [0; 48];
+    }
+    /// Resets x87, SSE and AVX registers to a fresh program's state while keeping segment bases and selectors.
+    pub fn reset_vectors(&mut self) {
+        self.vectors = XSave::default();
     }
 }
 #[cfg(test)]
@@ -115,5 +132,27 @@ mod tests {
         assert_eq!(got.header_reserved, [0; 48]);
         assert_eq!(got.xmm[3], [0x1122_3344, 0x5566_7788]);
         assert_eq!(got.ymm_hi[15], [0xdead_beef, 0xcafe_babe]);
+
+        // Bit 17 is there if the CPU has said so, and not if the image does.
+        let bit_17 = XSave {
+            mxcsr: 0x2_1f80,
+            mxcsr_mask: 0x2_ffff,
+            ..XSave::default()
+        };
+        extra.vectors.mxcsr_mask = 0xffff;
+        extra.set_vectors(&bit_17);
+        assert_eq!(extra.vectors().mxcsr, 0x1f80, "a CPU without bit 17");
+        extra.set_vectors(&bit_17);
+        assert_eq!(extra.vectors().mxcsr, 0x1f80, "it has believed the image");
+        extra.vectors.mxcsr_mask = 0x2_ffff;
+        extra.set_vectors(&bit_17);
+        assert_eq!(extra.vectors().mxcsr, 0x2_1f80, "a CPU with bit 17");
+
+        extra.fs_base = 0x1234_5678;
+        extra.gs_base = 0x8765_4321;
+        extra.reset_vectors();
+        assert_eq!(*extra.vectors(), XSave::default());
+        assert_eq!(extra.fs_base, 0x1234_5678);
+        assert_eq!(extra.gs_base, 0x8765_4321);
     }
 }
