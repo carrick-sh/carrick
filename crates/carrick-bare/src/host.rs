@@ -113,7 +113,13 @@ pub const KERNEL: &str = "CARRICK_KERNEL";
 fn asked_profile(asked: Option<&OsStr>) -> &'static str {
     match asked {
         None => "checked",
-        Some(ships) if ships == "ships" && !wrong!(NobodyBootsWhatShips) => "release",
+        Some(ships) if ships == "ships" => {
+            if wrong!(NobodyBootsWhatShips) {
+                "checked"
+            } else {
+                "release"
+            }
+        }
         Some(other) => panic!("{KERNEL} is {other:?}, and we know only `ships`"),
     }
 }
