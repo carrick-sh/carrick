@@ -356,11 +356,11 @@ fn a_signal_at_any_moment() {
     })
 }
 /// `kill` reaches a group whether or not its leader is there, and everybody in every session. Whoever forks as it comes takes all its
-/// children along: the program says so itself, and that some were in the middle of it. With one CPU nobody would be.
+/// children along: the program says so itself, and that some were in the middle of it.
 #[test]
 fn a_signal_reaches_a_whole_group() {
     alone(|| {
-        for cpus in [2, 4] {
+        for cpus in [1, 2, 4] {
             as_on_linux(cpus, case("packs"));
         }
     })
