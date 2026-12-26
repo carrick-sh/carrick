@@ -1,7 +1,5 @@
 //! Builds one of the ladder's own kernel files, and starts machines with it.
-use carrick_bare::{
-    End, Shared, TestKernel, TestSpec, build_kernel, passes_on_bell as bell_on, run_told,
-};
+use carrick_bare::{End, Shared, TestKernel, TestSpec, build_kernel, passes_on_bell as bell_on};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -50,11 +48,10 @@ pub fn passes_on_bell(
     println!("{test}: {end}");
     end
 }
-/// Runs a test with a modified boot record and asserts that it halts cleanly with `HaltCode::DONE`.
-pub fn passes_told(kernel: &TestKernel, test: &str, cpus: u32, change: fn(&mut BootRecord)) -> End {
-    let end = alone(|| run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
+/// Runs a test with a modified boot record and returns its [`End`].
+pub fn run_told(kernel: &TestKernel, test: &str, cpus: u32, change: fn(&mut BootRecord)) -> End {
+    let end = alone(|| carrick_bare::run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
     println!("{test}: {end}");
-    assert_eq!(end.halt, HaltCode::DONE, "{end}");
     end
 }
 /// The guest itself stops the machine. Returns what the CPU that did so has left.
@@ -70,7 +67,7 @@ pub fn stops_with(
     cpus: u32,
     change: fn(&mut BootRecord),
 ) -> Vec<Crash> {
-    let end = alone(|| run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
+    let end = run_told(kernel, test, cpus, change);
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     end.crashes
 }

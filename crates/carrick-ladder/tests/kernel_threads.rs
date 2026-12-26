@@ -114,9 +114,10 @@ fn stock_changes_no_refusal_limit() {
 }
 #[test]
 fn ready_memory_zero_does_no_stock_work() {
-    let end = machine::passes_told(&KERNEL, "ready_memory_zero_does_no_stock_work", 2, |rec| {
+    let end = machine::run_told(&KERNEL, "ready_memory_zero_does_no_stock_work", 2, |rec| {
         rec.ready_memory = 0;
     });
+    assert_eq!(end.halt, carrick_machine::HaltCode::DONE, "{end}");
     println!(
         "ready_memory(0): allocated and freed {} frames with 0 stock steps and 0 wakes",
         end.out[1]
