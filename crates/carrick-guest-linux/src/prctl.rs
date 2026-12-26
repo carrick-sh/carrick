@@ -70,16 +70,8 @@ pub(crate) fn prctl<S: Sys>(
             done()
         }
         Prctl::Dumpable => about.its_memory(at, |its| its.dumpable).into(),
-        Prctl::SetName => {
-            let name = name_at(cx, value.text())?;
-            about.is_called(&mut cx.at, name);
-            done()
-        }
-        Prctl::Name => {
-            let name = about.name(at);
-            value.place().put(cx, name)?;
-            done()
-        }
+        Prctl::SetName => return sets_name(cx, me, value),
+        Prctl::Name => return name(cx, me, value),
         Prctl::SetKeepsRights => {
             let keeps: KeepsRights = one_of(value)?;
             about.itself(at, |itself| itself.keeps_rights = keeps);
@@ -162,6 +154,18 @@ fn unwritten<S: Sys>() -> Early {
 }
 fn one_of<T: FromArg>(value: Arg) -> Result<T, Errno> {
     value.read(Errno::EINVAL)
+}
+/// PR_SET_NAME(2const). Neither this nor [`name`] is an arm above: they would be too much for its stack.
+fn sets_name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, at: Arg) -> Result<Answer, Early> {
+    let name = name_at(cx, at.text())?;
+    me.about().is_called(&mut cx.at, name);
+    Ok(done())
+}
+/// PR_GET_NAME(2const).
+fn name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, to: Arg) -> Result<Answer, Early> {
+    let name = me.about().name(&mut cx.at);
+    to.place().put(cx, name)?;
+    Ok(done())
 }
 /// Linux looks at no more bytes than a name can have. So what is behind them may be a hole.
 fn name_at<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ThreadName, NotCopied> {
