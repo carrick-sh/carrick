@@ -1,44 +1,59 @@
 //! Random bytes for every program, all from the one seed that the machine got.
 //!
-//! They are ChaCha20's, from RFC 8439. Each request takes one block under the lock. Half of it is the next key,
-//! so what is kept here never tells what somebody got before. The other half is a key for this request alone,
-//! which makes its bytes outside the lock. So a long request holds up nobody.
+//! They are ChaCha20's, from RFC 8439. Each request makes one block while the key is its own. Half of it is the next
+//! key, so what is kept here never tells what somebody got before. The other half is a key for this request alone,
+//! which makes its bytes afterwards. So a long request holds up nobody.
+//!
+//! Only another request waits for the block. The kernel's lock is open meanwhile: with it closed, every CPU that wanted
+//! anything at all waited for the cipher.
 //!
 //! **An old key is nowhere in memory.** The seed goes straight from its place into the first key, and leaves
 //! zeros. Every key and every block stays where it was made, and is wiped when it's done.
 #![deny(clippy::todo)]
 use carrick_mem::Sys;
-use carrick_sync::{At, Law, Level, Locked, ObjectL};
-use carrick_wire::{Seed, bytes_of, wrong};
+use carrick_sync::{At, Current, LayoutL, MaySleep, RwMutex};
+use carrick_wire::{Seed, bytes_of, must, wrong};
 use core::ptr;
 
 pub(crate) struct Random<S: Sys> {
-    next: Locked<Key, ObjectL, S>,
+    next: RwMutex<Key, LayoutL, S>,
 }
 impl<S: Sys> Random<S> {
     /// It has no key until [`begin`](Self::begin). First it moves to its place for good, and with a key it would
     /// leave a copy behind.
     pub(crate) fn new() -> Self {
         Random {
-            next: Locked::new(Key([0; 8])),
+            next: RwMutex::new(Key([0; 8])),
         }
     }
-    pub(crate) fn begin<H: Level>(&self, at: &mut At<'_, H>, seed: &Seed) {
-        self.next.with(at, |next, _| seed.take(&mut next.0))
+    pub(crate) fn begin<H: MaySleep>(&self, at: &mut At<'_, H>, seed: &Seed) {
+        let begun = self.next.write_now(at, |next, _| seed.take(&mut next.0));
+        must(begun, "nobody asks before there is a kernel")
     }
     /// Bare: random bytes, which mean nothing until the caller says so.
-    pub(crate) fn fill<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
+    pub(crate) fn fill<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        into: &mut [u8],
+    ) {
         let mut mine = Key([0; 8]);
-        self.next.with(at, |next, _| next.another(&mut mine));
+        if wrong!(TheKeyIsLeftToTheNext) {
+            let mut copy = Key([0; 8]);
+            self.next.read(at, me, |next, _| copy.0 = next.0);
+            self.next.write(at, me, |next, at| {
+                copy.another(&mut mine, at);
+                next.0 = copy.0
+            });
+        } else {
+            self.next
+                .write(at, me, |next, at| next.another(&mut mine, at))
+        }
         mine.fill(into)
     }
 }
 
 struct Key([u32; 8]);
-impl Law for Key {
-    /// Nobody waits for a key.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
-}
 impl Drop for Key {
     fn drop(&mut self) {
         wipe(&mut self.0)
@@ -46,7 +61,9 @@ impl Drop for Key {
 }
 impl Key {
     /// Turns into the next key, and makes `other` one that nobody else gets.
-    fn another(&mut self, other: &mut Key) {
+    ///
+    /// That is a lot of work. So whoever calls it shows a level that may sleep, which nobody has inside of a spinlock.
+    fn another<L: MaySleep>(&mut self, other: &mut Key, _: &At<'_, L>) {
         let mut block = Block([[0; 4]; 4]);
         self.block(0, &mut block);
         let mut unused = [0; 8];
@@ -207,11 +224,13 @@ mod tests {
     #[test]
     fn no_two_requests_have_a_key_in_common() {
         let (mut keys, mut own) = (read(&VECTORS[0].0), read(&VECTORS[2].0));
+        // SAFETY: this thread has no other, and holds nothing.
+        let at = unsafe { At::enter() };
         for want in [
             VECTORS[0].2,
             block(&Key(VECTORS[0].2[..8].try_into().unwrap()), 0),
         ] {
-            keys.another(&mut own);
+            keys.another(&mut own, &at);
             assert_eq!((&keys.0[..], &own.0[..]), want.split_at(8));
         }
     }

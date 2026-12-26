@@ -233,7 +233,7 @@ fn random_bytes<S: Sys>(
         rest = later;
         let ours = must(bytes.get_mut(..piece.len()), "a piece is no longer");
         if done == 0 || !wrong!(EveryPieceIsTheSame) {
-            cx.kernel().random(&mut cx.at, ours)
+            cx.kernel().random(&mut cx.at, &cx.me, ours)
         }
         let mut to = Transfer::new(&cx.space, piece);
         match to.put(&mut cx.at, &cx.me, &Racy::of(ours)) {

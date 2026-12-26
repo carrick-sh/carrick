@@ -110,6 +110,9 @@ carrick_wire::mistakes! {
     /// `try_briefly` keeps retrying even after someone else has queued.
     TryBriefIgnoresQueue => ["carrick-sync model::locks::many::readers_behind_a_writer"
         says "try_briefly spun while a writer was queued"];
+    /// Whoever can't wait writes at once, even if somebody else reads.
+    WriteNowAsksNobody => ["carrick-sync model::locks::many::readers_share"
+        says "currently reading from cell"];
     /// `Ended::by` reports an attention alert before a kill.
     AttentionBeforeKill => ["carrick-sync model::threads::many::kill_comes_first"
         says "Err(Attention(Attention(Alerts(2))))"];

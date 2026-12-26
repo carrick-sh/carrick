@@ -15,7 +15,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MaySleep, MembersL, ObjectL, SpinLock,
+    Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, check, index, must,
@@ -255,8 +256,8 @@ impl<S: Sys> Kernel<S> {
     /// Fills it with random bytes that nobody else gets.
     ///
     /// Bare: random bytes, which mean nothing until the caller says so.
-    pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
-        self.random.fill(at, into)
+    pub fn random<H: MaySleep>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, into: &mut [u8]) {
+        self.random.fill(at, me, into)
     }
     /// How many processes run, in all containers and of every kind. One that has ended counts no more, though its parent may not have
     /// waited for it. It's exact once all CPUs are idle.

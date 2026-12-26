@@ -269,6 +269,22 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             self.value.with(|v| f(unsafe { &mut *v }, at))
         })
     }
+    /// For a kernel that begins: no thread runs yet, so nobody could wait. `None` means that somebody has it.
+    pub fn write_now<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut T, &mut At<'_, LayoutL>) -> R,
+    ) -> Option<R> {
+        let has_it = self.turn.try_now(at, &Share::Write).is_some();
+        if !has_it && !wrong!(WriteNowAsksNobody) {
+            return None;
+        }
+        let mut inner = at.take::<LayoutL>();
+        // SAFETY: the turn is ours alone.
+        let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
+        self.turn.with(at, |t, _| t.give_back(Share::Write));
+        Some(r)
+    }
     fn with_turn<H: MaySleep, R>(
         &self,
         at: &mut At<'_, H>,

@@ -88,6 +88,7 @@ mod memory;
     reason = "`carrick-sync`'s own scenarios use more of it"
 )]
 mod platform;
+mod random;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
 mod signal;
 use linux_family::Remains;

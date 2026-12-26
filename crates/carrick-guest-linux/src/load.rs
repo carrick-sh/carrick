@@ -114,7 +114,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let mut random = [0; 16];
-    cx.kernel().random(&mut cx.at, &mut random);
+    cx.kernel().random(&mut cx.at, &cx.me, &mut random);
     if wrong!(HalfOfThemAreZero) {
         random.iter_mut().skip(8).for_each(|byte| *byte = 0)
     }

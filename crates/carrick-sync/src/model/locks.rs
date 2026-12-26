@@ -185,11 +185,16 @@ fn readers_share<const ONE: bool>() {
     let first = go!([w, g, m] {
         m.read(&mut top(), &w.me(0), |_, at| g.wait_prompt(at, &w.me(0), ()))
     });
+    until_parked(1);
+    let now = m.write_now(&mut top(), |_, _| ());
+    assert_eq!(now, None, "somebody reads, and it writes");
     m.read(&mut top(), &w.me(1), |_, at| {
         g.with(at, |e, _| e.0 = Some(1))
     });
     m.write(&mut top(), &w.me(1), |_, _| ());
     assert_eq!(join(first), 1);
+    let now = [(); 2].map(|()| m.write_now(&mut top(), |_, _| ()));
+    assert_eq!(now, [Some(()); 2], "nobody has it");
 }
 /// A reader inside, a writer queued, then a second reader. The second reader must not spin while
 /// the writer is queued, and the writer goes before it.
