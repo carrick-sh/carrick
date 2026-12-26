@@ -82,14 +82,13 @@ pub(crate) fn audit<S: Sys>(
         let AllIdle { at, report, .. } = idle;
         let has_stack = (checks.has_stack)(thread.seat());
         have_one += usize::from(has_stack);
-        // Its first thread has a process's number in the container, and slice 2 has no others.
-        let is_committed = (thread.program.as_ref())
-            .is_some_and(|program| program.process.container().has(at, thread.id()));
+        let is_committed =
+            (thread.program.as_ref()).is_some_and(|program| program.process.has(at, thread.id()));
         report.about(format_args!("thread {} waits for ", thread.id().0));
         // SAFETY: that's what an `AllIdle` says, and the run queue's lock has carried over what each CPU did.
         match unsafe { thread.word().check(at, report) } {
             // It is new, or has been woken, and no CPU has it. One that has left its stack for good is only a record.
-            // Or it's a child that its parent hasn't committed yet, and then nobody may queue it.
+            // Or its maker hasn't committed it yet, and then nobody may queue it.
             Waits::No
                 if has_stack
                     && ((checks.is_started)(thread.seat())
@@ -113,9 +112,10 @@ pub(crate) fn audit<S: Sys>(
     }
     idle.each(kernel.containers, Container::audit)?;
     idle.each(kernel.processes, |process, idle| {
-        if let Some(thread) = process.is_lost(&mut idle.at()) {
+        if process.is_lost(&mut idle.at()) {
+            let first = process.id().first_thread().0;
             idle.report
-                .about(format_args!("the process of thread {}", thread.0));
+                .about(format_args!("the process of thread {first}"));
             return Err(Finding("a process is in no container"));
         }
         if let Some(thread) = process.not_told(&mut idle.at()) {

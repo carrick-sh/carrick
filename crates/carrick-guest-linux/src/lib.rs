@@ -42,6 +42,7 @@ mod descriptors;
 mod door;
 mod exec;
 mod family;
+mod farewell;
 mod file_systems;
 mod files;
 mod folders;

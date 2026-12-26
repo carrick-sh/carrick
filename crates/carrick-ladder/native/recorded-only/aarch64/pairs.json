@@ -1,0 +1,34 @@
+{
+  "program": "pairs",
+  "arch": "aarch64",
+  "program_sha256": "b2dc4a0bb99f178901d8ddbb7f240fb61c6998be0146721a418180dec7b68a10",
+  "args": [
+    "1000 4"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 112,
+  "stdout_sha256": "431ce97ef3ac2eace4d6ce1a55fb88690f77e1dcb54e9320d7938339c3b9213a",
+  "stdout": "so often each has given it to the other one: 1000\nso many pairs: 4\n  and in so many of them the sum is right: 4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "62e4a88ae2e21d2e2f8326fa0d9832adede68b4345f83152522214cc8847ebfa",
+    "noticed": [
+      64,
+      98,
+      124,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

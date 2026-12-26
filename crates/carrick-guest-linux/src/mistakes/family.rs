@@ -363,4 +363,10 @@ carrick_wire::mistakes! {
     NoSignalIsSigchld => [
         "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
+    /// Whoever names a second thread of a process hears that nobody has that number.
+    NobodyHasASecondThread => ["carrick-ladder threads::a_threads_number_goes_last"
+        says "who has the thread's number"];
+    /// A thread has gone, and its number still stands for its process.
+    AThreadsNumberStaysTaken => ["carrick-ladder threads::a_threads_number_goes_last"
+        says "a number is still taken, and the whole family has gone"];
 }

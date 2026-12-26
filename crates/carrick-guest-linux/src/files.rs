@@ -678,7 +678,7 @@ fn sleeps<S: Sys>(
         && !wrong!(APollForgetsItsMask)
     {
         let thread = cx.thread();
-        me.signals().suspends(&mut cx.at, these, thread)
+        me.signals().suspends(&mut cx.at, these, thread)?;
     }
     let cut = if wrong!(APollIsMadeAgain) {
         Cut::Restarts

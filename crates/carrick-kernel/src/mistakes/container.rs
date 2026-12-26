@@ -32,4 +32,7 @@ carrick_wire::mistakes! {
     /// A process forks as its container is being ended. It hears of that, but not why.
     TellsNoReason => ["carrick-ladder a_container_ends_as_a_process_forks"
         says "why the one that forks has ended"];
+    /// The end of a container tells 16 processes in one hold, however many threads each has.
+    AContainerCountsProcesses => ["carrick-ladder a_container_ends_in_small_holds"
+        says "LEAVE: the end of a container tells too many threads in one hold"];
 }

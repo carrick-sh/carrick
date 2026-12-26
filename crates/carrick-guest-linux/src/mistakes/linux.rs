@@ -31,4 +31,7 @@ carrick_wire::mistakes! {
     /// It closes some of them, and its parent hears of the end while the others are still open.
     AnEndStopsAtItsFirstPause => ["carrick-ladder the_last_of_many_closes_beside_the_parent"
         says "is still open for the host"];
+    /// A thread gives its number back, and only then clears the word where that is. Somebody else may have the number by then.
+    TheNumberGoesFirst => ["carrick-ladder threads::a_threads_number_goes_last"
+        says "who has the thread's number"];
 }
