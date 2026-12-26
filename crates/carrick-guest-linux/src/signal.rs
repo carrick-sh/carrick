@@ -579,7 +579,7 @@ pub(crate) fn rt_sigsuspend<S: Sys>(
     args.mask_len.read()?;
     let these = args.mask.read().get(cx)?;
     let thread = cx.thread();
-    me.signals().suspends(&mut cx.at, these, thread);
+    me.signals().suspends(&mut cx.at, these, thread)?;
     pause(cx, me)
 }
 /// pause(2). Only x86-64 has it, and elsewhere the C library asks `rt_sigsuspend` or `ppoll`.

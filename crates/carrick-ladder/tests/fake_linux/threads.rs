@@ -458,3 +458,28 @@ fn what_isnt_written_is_counted() {
         stop(host)
     })
 }
+/// A process has one mask for all its threads until 4.8. So only one of them can sleep with another one, and the next is told that
+/// nobody has written that. The first one sleeps on.
+#[test]
+fn only_one_thread_sleeps_with_a_mask() {
+    let a_sleep = [cuts::RT_SIGSUSPEND, TAKES.into(), SET.into()];
+    let mut all = Family::new();
+    let second = all.here();
+    all.does(a_sleep);
+    let begins = all.here();
+    all.0.push(Step::Store(TAKES.into(), 0));
+    all.adds(second, 2, NUMBER);
+    all.does([SCHED_YIELD, 0, 0]);
+    all.asks(a_sleep, Errno::ENOSYS.into());
+    all.ends();
+    alone("threads::only_one_thread_sleeps_with_a_mask", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, 1, "what is counted");
+        stop(host)
+    })
+}

@@ -758,7 +758,7 @@ Nobody has chosen these for good. Don't rely on them.
   As nothing ever stops, a parent that sleeps in `vfork` can't be stopped either.
 
 - **All threads of a process share one mask,** and what waits for one of them waits for all.
-  On Linux each thread has a set of signals of its own that it holds back, and signals of its own that wait. Here `rt_sigprocmask` changes the set for the whole process, and `tkill` sends to the process. A signal wakes only the first thread.
+  On Linux each thread has a set of signals of its own that it holds back, and signals of its own that wait. Here `rt_sigprocmask` changes the set for the whole process, and `tkill` sends to the process. A signal wakes only the first thread. While one thread sleeps in `rt_sigsuspend`, that call answers ENOSYS to the others.
   *Why:* It isn't written yet. Slice 4 brings it, and until then programs whose threads only compute and wait for each other can run.
 
 - **The last word of a thread that is killed** can be missing.

@@ -71,7 +71,8 @@ fn a_sleep_until_a_handler<const ONE: bool>() {
         let [child] = all_but_leave::<ONE>().try_into().ok().expect("one child");
         let rest = leaves_beside::<ONE>(child);
         let thread = cx.thread().clone();
-        (its.member().signals).suspends(&mut cx.at, SignalSet::EMPTY, &thread);
+        let sleeps = (its.member().signals).suspends(&mut cx.at, SignalSet::EMPTY, &thread);
+        assert!(sleeps.is_ok(), "nobody else sleeps like that");
         let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
         assert!(
             matches!(slept, Err(Ended::Attention(_))),
