@@ -1,0 +1,36 @@
+{
+  "program": "moved_way_back",
+  "arch": "aarch64",
+  "program_sha256": "dfdb406d38be7379f800ebbf5f7998b69572c0271516f0944251382544f29e98",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 359,
+  "stdout_sha256": "4c365db8b253257a24ecf734cb0ef5e64fc6760470589481064d4b198511fceb",
+  "stdout": "a program without SA_RESTORER moves the page where its handlers go back\n  mremap has moved it 1\n  a handler of its child, which comes later\n    its way back is in the new place 1\n    its way back is in the old place 0\n    it ends with 768\n  a handler of its own\n    its way back is in the new place 1\n    its way back is in the old place 0\n  it ends with 768\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "521337648580d4a15df17db22ed52d8f0a6bac2ab7dd21193332c9eafe51f994",
+    "noticed": [
+      64,
+      129,
+      134,
+      135,
+      167,
+      172,
+      216,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

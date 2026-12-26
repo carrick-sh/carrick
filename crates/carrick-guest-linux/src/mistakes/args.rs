@@ -35,4 +35,7 @@ carrick_wire::mistakes! {
     /// A `Place` refuses a record as a whole if its end goes past the user half, even when Linux writes it number by number (#5040).
     ARecordAtTheEndWantsAllItsRoom => ["carrick-ladder records_at_the_end_write_what_fits"
         says "records at the end of the user half didn't match x86-64 Linux"];
+    /// Even a short `writev` or `readv` list asks the heap for memory instead of staying on the stack.
+    SmallPiecesNeedMemory => ["carrick-guest-linux calls::small_writev_and_readv_need_no_memory"
+        says "small writev and readv must take no heap pieces"];
 }

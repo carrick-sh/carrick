@@ -83,6 +83,14 @@ pub struct Attr {
     /// What only the kind that wrote it understands.
     pub owner: OwnerBytes,
 }
+/// How much is in a whole tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeSize {
+    /// Bare: how many bytes it takes where it is, all names and what goes with them included.
+    pub bytes: u64,
+    /// Bare: how many files, folders, links and devices there are.
+    pub files: u64,
+}
 /// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
 /// and which one, says nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,10 +202,14 @@ impl<S: Sys> Node<S> {
 
     pub fn attr<H: MayWaitForever>(
         &self,
-        _at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
-        _until: Until,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
     ) -> Result<Attr, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::Attr, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (at, me, until);
         let (node, what) = self.reader()?.node(self.nr)?;
         let facts = node.facts();
         Ok(Attr {
@@ -220,14 +232,32 @@ impl<S: Sys> Node<S> {
         })
     }
 
+    /// About the tree that it's in, and the same for all that is in there.
+    pub fn whole_tree<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<TreeSize, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::WholeTree, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (at, me, until);
+        Ok(self.reader()?.size())
+    }
+
     /// What has this name in a folder. `None` if nothing has. It never follows a link.
     pub fn lookup<H: MayWaitForever>(
         &self,
-        _at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
         name: Name<'_>,
-        _until: Until,
+        until: Until,
     ) -> Result<Option<Node<S>>, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::Lookup, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (at, me, until);
         let (image, folder) = self.folder()?;
         let Some((name, to)) = image.find(folder, name)? else {
             return Ok(None);
@@ -239,9 +269,13 @@ impl<S: Sys> Node<S> {
     pub fn called<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
-        _until: Until,
+        me: &Current<'_, S>,
+        until: Until,
     ) -> Result<Option<Called<S>>, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::Called, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (me, until);
         let (image, folder) = self.folder()?;
         let Some((above, name)) = image.above(folder)? else {
             return Ok(None);
@@ -253,10 +287,14 @@ impl<S: Sys> Node<S> {
     /// The folder that a folder is in. The root's is the root.
     pub fn parent<H: MayWaitForever>(
         &self,
-        _at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
-        _until: Until,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
     ) -> Result<Node<S>, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::Parent, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (at, me, until);
         let (_, folder) = self.folder()?;
         if self.nr == NodeNr::ROOT && wrong!(TheRootHasNoParent) {
             return Err(FileEnd::Damaged);
@@ -271,9 +309,21 @@ impl<S: Sys> Node<S> {
     pub fn list<H: MayWaitForever, B>(
         &self,
         at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
+        me: &Current<'_, S>,
         after: Mark,
-        _until: Until,
+        until: Until,
+        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::List, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (me, until);
+        self.list_now(at, after, each)
+    }
+    fn list_now<H: MayWaitForever, B>(
+        &self,
+        at: &mut At<'_, H>,
+        after: Mark,
         mut each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>, FileEnd> {
         let (image, folder) = self.folder()?;
@@ -324,8 +374,12 @@ impl<S: Sys> Node<S> {
         me: &Current<'_, S>,
         from: u64,
         to: &mut Transfer<'_, S, L>,
-        _until: Until,
+        until: Until,
     ) -> Result<usize, ReadEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::Read, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = until;
         let rest = behind(self.content()?, from);
         let wanted = to.left();
         let some = rest.get(..wanted).unwrap_or(rest);
@@ -340,12 +394,16 @@ impl<S: Sys> Node<S> {
     /// Bare: a place in the file, and bytes that mean something only to the caller.
     pub fn look_at<H: MayWaitForever>(
         &self,
-        _at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
         from: u64,
         to: &mut [u8],
-        _until: Until,
+        until: Until,
     ) -> Result<usize, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::LookAt, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (at, me, until);
         let rest = behind(self.content()?, from);
         let some = rest.get(..to.len()).unwrap_or(rest);
         if let Some(to) = to.get_mut(..some.len()) {
@@ -368,9 +426,13 @@ impl<S: Sys> Node<S> {
     pub fn target<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-        _me: &Current<'_, S>,
-        _until: Until,
+        me: &Current<'_, S>,
+        until: Until,
     ) -> Result<Bytes<S>, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, me, crate::later::Op::Target, until)?;
+        #[cfg(not(carrick_planted))]
+        let _ = (me, until);
         let image = self.reader()?;
         let way = match image.node(self.nr)?.1 {
             What::Link(way) => image.bytes(Some(way))?,

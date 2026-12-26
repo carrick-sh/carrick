@@ -52,9 +52,10 @@ pub(crate) fn write<S: Sys>(
 arguments! {
     pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): PieceList }
 }
-/// writev(2). The list can be 16 KiB, so it never goes on the stack.
+/// writev(2). The list can be 16 KiB, so only a few pieces go on the stack and longer lists use the heap.
 ///
 /// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), where the list is (EFAULT), and then what is in it.
+#[inline(never)]
 pub(crate) fn writev<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

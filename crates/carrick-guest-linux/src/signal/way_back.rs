@@ -3,6 +3,7 @@
 //! On x86-64 such a handler can't run at all, and Linux sends SIGSEGV instead. On arm64 a C library needn't bring one, and glibc doesn't.
 //! There Linux maps a page of its own into each program, and so does this. It's a page of the kernel's file. So all programs have one
 //! together, none may write to it, and it takes no memory. A program may take it out, as on Linux. Then the end of its next handler is a SIGSEGV.
+//! If it moves the page to another place, its handlers go back there.
 //!
 //! Where a program has it is up to its memory: [`About::way_back`](crate::about::About::way_back).
 use crate::{

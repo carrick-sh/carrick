@@ -1,7 +1,7 @@
 {
   "program": "half_there",
   "arch": "aarch64",
-  "program_sha256": "c361f8a4879424de48a065c136b6775adc820dc106d45dbffdf59db89ceebb7a",
+  "program_sha256": "4c28df9478a0f42763d18c04c1409bc3f52d0ff9a301bff90607b6672981bbe4",
   "args": [
     "x86"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "50c612e227f3f6a005074f14bc102070777f080c0e95b7a6c5604bb0aef48a86",
+    "by_sha256": "ceda8eec7d98c56a107f060a2b155cf2f24475776c8a0b6034b064e683a64a4e",
     "noticed": [
       64
     ],

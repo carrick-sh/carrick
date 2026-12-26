@@ -5,9 +5,9 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, clock, exec, files, folders, futex,
+    attributes, clock, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, prctl, process, read, signal, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, sockets, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -125,12 +125,18 @@ where
         | Call::Faccessat
         | Call::Faccessat2
         | Call::Getdents64
+        | Call::Statfs
+        | Call::Fstatfs
         | Call::Ioctl
         | Call::Fadvise64 => about_a_file(cx, me, call, passed),
 
-        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap | Call::Madvise => {
-            to_memory(cx, me, call, passed)
-        }
+        Call::Brk
+        | Call::Mmap
+        | Call::Munmap
+        | Call::Mprotect
+        | Call::Mremap
+        | Call::Madvise
+        | Call::Mincore => to_memory(cx, me, call, passed),
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
@@ -159,6 +165,9 @@ where
         | Call::Getegid
         | Call::Setuid
         | Call::Setgid
+        | Call::Getgroups
+        | Call::Socket
+        | Call::Getpeername
         | Call::SchedGetaffinity
         | Call::Sysinfo => who_and_where(cx, me, call, passed),
 
@@ -200,7 +209,7 @@ where
         _ => Err(Early::Unwritten),
     }
 }
-/// The calls of `attributes.rs` and `folders.rs`, and two of `files.rs` that move no bytes either.
+/// The calls of `attributes.rs`, `folders.rs` and `file_systems.rs`, and two of `files.rs` that move no bytes either.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "`go` names every call, and sends only these"
@@ -224,6 +233,8 @@ where
         Call::Faccessat => passed.to(|args| attributes::faccessat(cx, me, args)),
         Call::Faccessat2 => passed.to(|args| attributes::faccessat2(cx, me, args)),
         Call::Getdents64 => passed.to(|args| folders::getdents64(cx, me, args)),
+        Call::Statfs => passed.to(|args| file_systems::statfs(cx, me, args)),
+        Call::Fstatfs => passed.to(|args| file_systems::fstatfs(cx, me, args)),
         Call::Ioctl => passed.to(|args| files::ioctl(cx, me, args)),
         Call::Fadvise64 => passed.to(|args| files::fadvise64(cx, me, args)),
         _ => Err(Early::Unwritten),
@@ -279,10 +290,11 @@ where
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
         Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
         Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
+        Call::Mincore => passed.to(|args| memory::mincore::mincore(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }
-/// The calls of `users.rs` and `machine.rs`, for the same reason.
+/// The calls of `users.rs`, `sockets.rs` and `machine.rs`, for the same reason.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "`go` sends only these here, and has every call by name"
@@ -298,6 +310,9 @@ fn who_and_where<S: Sys>(
         Call::Getgid | Call::Getegid => answer(users::getgid()),
         Call::Setuid => passed.to(users::setuid),
         Call::Setgid => passed.to(users::setgid),
+        Call::Getgroups => passed.to(|args| users::getgroups(cx, args)),
+        Call::Socket => passed.to(sockets::socket),
+        Call::Getpeername => passed.to(|args| sockets::getpeername(cx, me, args)),
         Call::SchedGetaffinity => passed.to(|args| machine::sched_getaffinity(cx, me, args)),
         Call::Sysinfo => passed.to(|args| machine::sysinfo(cx, me, args)),
         _ => Err(Early::Unwritten),

@@ -1,0 +1,35 @@
+{
+  "program": "kinds_in_frames",
+  "arch": "x86_64",
+  "program_sha256": "d1b547de3f6852515d3341d235c59d351b8ad0011ab878fdf13de53d7761a708",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5525,
+  "stdout_sha256": "27aa6eb57d953febd0ee40ead37a129b697569891aeb279f8a4bd8f2a3ae43ce",
+  "stdout": "each kind in each of the two words\n  xfeatures has nothing\n    XSTATE_BV has nothing: 2222\n    XSTATE_BV has x87: 2222\n    XSTATE_BV has SSE: 2222\n    XSTATE_BV has x87 and SSE: 2222\n    XSTATE_BV has AVX: 2222\n    XSTATE_BV has x87 and AVX: 2222\n    XSTATE_BV has SSE and AVX: 2222\n    XSTATE_BV has all three: 2222\n    it ends with 0\n  xfeatures has x87\n    XSTATE_BV has nothing: 2222\n    XSTATE_BV has x87: 1222\n    XSTATE_BV has SSE: 2222\n    XSTATE_BV has x87 and SSE: 1222\n    XSTATE_BV has AVX: 2222\n    XSTATE_BV has x87 and AVX: 1222\n    XSTATE_BV has SSE and AVX: 2222\n    XSTATE_BV has all three: 1222\n    it ends with 0\n  xfeatures has SSE\n    XSTATE_BV has nothing: 2122\n    XSTATE_BV has x87: 2122\n    XSTATE_BV has SSE: 2112\n    XSTATE_BV has x87 and SSE: 2112\n    XSTATE_BV has AVX: 2122\n    XSTATE_BV has x87 and AVX: 2122\n    XSTATE_BV has SSE and AVX: 2112\n    XSTATE_BV has all three: 2112\n    it ends with 0\n  xfeatures has x87 and SSE\n    XSTATE_BV has nothing: 2122\n    XSTATE_BV has x87: 1122\n    XSTATE_BV has SSE: 2112\n    XSTATE_BV has x87 and SSE: 1112\n    XSTATE_BV has AVX: 2122\n    XSTATE_BV has x87 and AVX: 1122\n    XSTATE_BV has SSE and AVX: 2112\n    XSTATE_BV has all three: 1112\n    it ends with 0\n  xfeatures has AVX\n    XSTATE_BV has nothing: 2222\n    XSTATE_BV has x87: 2222\n    XSTATE_BV has SSE: 2222\n    XSTATE_BV has x87 and SSE: 2222\n    XSTATE_BV has AVX: 2221\n    XSTATE_BV has x87 and AVX: 2221\n    XSTATE_BV has SSE and AVX: 2221\n    XSTATE_BV has all three: 2221\n    it ends with 0\n  xfeatures has x87 and AVX\n    XSTATE_BV has nothing: 2222\n    XSTATE_BV has x87: 1222\n    XSTATE_BV has SSE: 2222\n    XSTATE_BV has x87 and SSE: 1222\n    XSTATE_BV has AVX: 2221\n    XSTATE_BV has x87 and AVX: 1221\n    XSTATE_BV has SSE and AVX: 2221\n    XSTATE_BV has all three: 1221\n    it ends with 0\n  xfeatures has SSE and AVX\n    XSTATE_BV has nothing: 2122\n    XSTATE_BV has x87: 2122\n    XSTATE_BV has SSE: 2112\n    XSTATE_BV has x87 and SSE: 2112\n    XSTATE_BV has AVX: 2121\n    XSTATE_BV has x87 and AVX: 2121\n    XSTATE_BV has SSE and AVX: 2111\n    XSTATE_BV has all three: 2111\n    it ends with 0\n  xfeatures has all three\n    XSTATE_BV has nothing: 2122\n    XSTATE_BV has x87: 1122\n    XSTATE_BV has SSE: 2112\n    XSTATE_BV has x87 and SSE: 1112\n    XSTATE_BV has AVX: 2121\n    XSTATE_BV has x87 and AVX: 1121\n    XSTATE_BV has SSE and AVX: 2111\n    XSTATE_BV has all three: 1111\n    it ends with 0\na bit that no CPU knows\n  in xfeatures\n    it goes on: 1111\n    it ends with 0\n  in xfeatures, and it has nothing else\n    it goes on: 2222\n    it ends with 0\n  in XSTATE_BV\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  in XSTATE_BV, and xfeatures has nothing\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  in both\n      it's refused with signal 11\n        code 128\n    it ends with 1280\nan MXCSR that no CPU takes\n  xfeatures has nothing\n    it goes on: 2222\n    it ends with 0\n  xfeatures has x87\n    it goes on: 1222\n    it ends with 0\n  xfeatures has SSE\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has x87 and SSE\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has AVX\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has x87 and AVX\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has SSE and AVX\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has all three\n      it's refused with signal 11\n        code 128\n    it ends with 1280\nthe same, and XSTATE_BV has nothing\n  xfeatures has nothing\n    it goes on: 2222\n    it ends with 0\n  xfeatures has x87\n    it goes on: 2222\n    it ends with 0\n  xfeatures has SSE\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has x87 and SSE\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has AVX\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has x87 and AVX\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has SSE and AVX\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has all three\n      it's refused with signal 11\n        code 128\n    it ends with 1280\nthe first magic number is missing\n  xfeatures has nothing\n    it goes on: 1112\n    it ends with 0\n  xfeatures has x87\n    it goes on: 1112\n    it ends with 0\n  xfeatures has all three\n    it goes on: 1112\n    it ends with 0\nthe first magic number is missing, and no CPU takes its MXCSR\n  xfeatures has nothing\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has x87\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has all three\n      it's refused with signal 11\n        code 128\n    it ends with 1280\nthe last magic number is missing\n  xfeatures has nothing\n    it goes on: 1112\n    it ends with 0\n  xfeatures has x87\n    it goes on: 1112\n    it ends with 0\n  xfeatures has all three\n    it goes on: 1112\n    it ends with 0\nthe last magic number is missing, and no CPU takes its MXCSR\n  xfeatures has nothing\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has x87\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n  xfeatures has all three\n      it's refused with signal 11\n        code 128\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "920e102b3335f2cfe1b5dcc937dbbce65eb897a6a8aa63779adaacdd95c8f15d",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      157,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}
