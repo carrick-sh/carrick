@@ -24,7 +24,7 @@ use carrick_wire::{
 use std::{
     hint::spin_loop,
     iter,
-    mem::replace,
+    mem::take,
     sync::{
         Mutex, OnceLock,
         atomic::{
@@ -744,6 +744,8 @@ const RUN_AND_EXIT: u8 = 4;
 const HOARD_FRAMES: u8 = 5;
 const ADMIT_AFTER_OPEN: u8 = 6;
 const WAKE_ADMIT: u8 = 7;
+const ADMIT_OOM: u8 = 8;
+const RETRY_36: u8 = 9;
 
 /// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
 struct AdmitGo(bool);
@@ -799,6 +801,16 @@ impl Personality<Machine> for Probe {
         if kind == ADMIT_FAILS {
             return Err(StartError::BadProgram);
         }
+        if kind == ADMIT_OOM {
+            let frames = &Machine::memory().frames;
+            let mut held = Vec::new();
+            loop {
+                match frames.take(at) {
+                    Ok(frame) => held.push(frame),
+                    Err(NoMemory) => return Err(StartError::NoMemory),
+                }
+            }
+        }
         if kind == ADMIT_AFTER_OPEN {
             // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
             drain_here::<Machine>(&mut at.lend());
@@ -827,9 +839,7 @@ impl Personality<Machine> for Probe {
 }
 impl ProcessRole<Machine> for ProbeRole {
     fn ending(&self, last: &mut LastOut<'_, Machine>, _: End) {
-        let old = self
-            .stdio
-            .with(&mut last.at(), |s, _| replace(&mut s.0, [None, None, None]));
+        let old = self.stdio.with(&mut last.at(), |s, _| take(&mut s.0));
         drop(old);
     }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
@@ -863,11 +873,14 @@ impl ThreadRole<Machine> for ProbeRole {
                 }
             }
             HOARD_FRAMES => {
+                // Map our own code/stack BEFORE taking all remaining frames so the exact count released stays free.
+                let code = code(&[LEAVE]);
+                load_code(cx, &code)?;
                 let frames = &Machine::memory().frames;
                 let mut held: Vec<Counted<Machine>> =
                     iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
-                // Put back two 16-frame aligned runs (enough for 2 streams = 32 frames) plus 16 frames for space/load,
-                // leaving fewer than 4 stream buffers free so a second 2-stream launch cannot run alongside a leak.
+                // Put back exactly three 16-frame aligned runs (48 frames = enough for 2 stream buffers of 16 frames
+                // each + space/load, and enough for RETRY_36 to take 36 frames only if neither 16-frame stream leaked).
                 held.sort_by_key(|f| f.frame().0);
                 let mut released_runs = 0;
                 let mut i = 0;
@@ -881,12 +894,20 @@ impl ThreadRole<Machine> for ProbeRole {
                     }
                 }
                 assert_eq!(released_runs, 3, "expected 3 contiguous 16-frame runs");
-                let code = code(&[LEAVE]);
-                load_code(cx, &code)?;
                 let never = Gate::<Never, ObjectL, Machine>::new(Never);
                 let _ = never.wait(&mut cx.at, &cx.me, (), Until::default());
                 drop(held);
                 Ok(())
+            }
+            RETRY_36 => {
+                let frames = &Machine::memory().frames;
+                let mut need = Vec::with_capacity(36);
+                for _ in 0..36 {
+                    need.push(frames.take(&mut cx.at)?);
+                }
+                drop(need);
+                let code = code(&[LEAVE]);
+                load_code(cx, &code)
             }
             RUN_AND_EXIT => {
                 let code = code(&[LEAVE]);
@@ -994,7 +1015,11 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                                 closes.len()
                             );
                         }
-                        other => panic!("unexpected request: {other:?}"),
+                        other @ (Request::Recv { .. }
+                        | Request::Send { .. }
+                        | Request::NextCommand { .. }) => {
+                            panic!("unexpected request: {other:?}")
+                        }
                     }
                 }
                 if hold_open {
@@ -1015,7 +1040,12 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                                     closes.len()
                                 );
                             }
-                            other => panic!("unexpected request after Open: {other:?}"),
+                            other @ (Request::Open { .. }
+                            | Request::Recv { .. }
+                            | Request::Send { .. }
+                            | Request::NextCommand { .. }) => {
+                                panic!("unexpected request after Open: {other:?}")
+                            }
                         }
                     }
                 }
@@ -1034,7 +1064,13 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                             reports.push((j, news));
                             host.answer(asked, DONE);
                         }
-                        other => panic!("unexpected request after Close: {other:?}"),
+                        other @ (Request::Open { .. }
+                        | Request::Close { .. }
+                        | Request::Recv { .. }
+                        | Request::Send { .. }
+                        | Request::NextCommand { .. }) => {
+                            panic!("unexpected request after Close: {other:?}")
+                        }
                     }
                 }
                 assert_eq!(
@@ -1068,7 +1104,14 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                     Request::Recv { stream, .. } if Some(stream) == waker_stream => {
                         held_recv = Some(asked);
                     }
-                    other => panic!("cpus={cpus} admit_after_open waker setup: {other:?}"),
+                    other @ (Request::Open { .. }
+                    | Request::Close { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. }) => {
+                        panic!("cpus={cpus} admit_after_open waker setup: {other:?}")
+                    }
                 }
             }
             let waker_stream = waker_stream.expect("waker stream opened");
@@ -1082,7 +1125,11 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                         opens += 1;
                         host.answer(asked, DONE);
                     }
-                    other => {
+                    other @ (Request::Close { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. }) => {
                         panic!("cpus={cpus} admit_after_open: unexpected before wake: {other:?}")
                     }
                 }
@@ -1110,7 +1157,10 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                             closes.len()
                         );
                     }
-                    other => {
+                    other @ (Request::Open { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }) => {
                         panic!("cpus={cpus} admit_after_open: unexpected after wake: {other:?}")
                     }
                 }
@@ -1137,7 +1187,12 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                         reports.push((j, news));
                         host.answer(asked, DONE);
                     }
-                    other => {
+                    other @ (Request::Open { .. }
+                    | Request::Close { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. }) => {
                         panic!("cpus={cpus} admit_after_open: unexpected after Close: {other:?}")
                     }
                 }
@@ -1154,7 +1209,13 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
             while let Some(asked) = host.next_request() {
                 match asked.request {
                     Request::Open { .. } => host.answer(asked, DONE),
-                    other => panic!("unexpected while load blocks: {other:?}"),
+                    other @ (Request::Close { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. }) => {
+                        panic!("unexpected while load blocks: {other:?}")
+                    }
                 }
             }
             kill(&mut host, job);
@@ -1167,7 +1228,12 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                             "cpus={cpus} load_killed stdio={stdio:?}: Report({j:?}, {news:?}) arrived before Close was answered"
                         );
                     }
-                    other => panic!("unexpected after kill: {other:?}"),
+                    other @ (Request::Open { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }) => {
+                        panic!("unexpected after kill: {other:?}")
+                    }
                 }
             }
             assert_eq!(
@@ -1185,7 +1251,13 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                         reports.push((j, news));
                         host.answer(asked, DONE);
                     }
-                    other => panic!("unexpected after kill Close: {other:?}"),
+                    other @ (Request::Open { .. }
+                    | Request::Close { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }) => {
+                        panic!("unexpected after kill Close: {other:?}")
+                    }
                 }
             }
             assert_eq!(
@@ -1206,7 +1278,11 @@ fn failed_launch_closes_its_streams(name: &str, cpus: u32) {
                         reports.push((j, news));
                         host.answer(asked, DONE);
                     }
-                    other => panic!("unexpected on refused Open: {other:?}"),
+                    other @ (Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }) => {
+                        panic!("unexpected on refused Open: {other:?}")
+                    }
                 }
             }
             assert_eq!(
@@ -1256,10 +1332,9 @@ fn failed_launch_frees_its_memory(name: &str, cpus: u32) {
             host.answer(asked, DONE);
         }
 
-        // Once `load` fails with NoMemory (2 streams), and once a 3-stream launch runs out of memory after opening
-        // its streams (before running).
+        // Once `load` fails with NoMemory (2 streams), and once `admit` fails with NoMemory after opening 2 streams.
         for (fail_job, retry_job, stdio, kind) in
-            [(3, 4, [1, 2, 0], LOAD_OOM), (5, 6, [1, 2, 3], RUN_AND_EXIT)]
+            [(3, 4, [1, 2, 0], LOAD_OOM), (5, 6, [1, 2, 0], ADMIT_OOM)]
         {
             launch_as(&mut host, PROBE, fail_job, stdio, &[kind]);
             let mut held_report = None;
@@ -1281,20 +1356,27 @@ fn failed_launch_frees_its_memory(name: &str, cpus: u32) {
                             News::NotStarted(StartError::NoMemory),
                             "cpus={cpus} job={fail_job}"
                         );
-                        assert!(
-                            saw_open >= 2 && saw_close == saw_open,
-                            "cpus={cpus} job={fail_job}: every opened stream closed before NotStarted (open={saw_open}, close={saw_close})"
+                        assert_eq!(
+                            (saw_open, saw_close),
+                            (2, 2),
+                            "cpus={cpus} job={fail_job}: both opened streams closed before NotStarted"
                         );
                         held_report = Some(asked);
                         break;
                     }
-                    other => panic!("unexpected for failing job {fail_job}: {other:?}"),
+                    other @ (Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. }) => {
+                        panic!("unexpected for failing job {fail_job}: {other:?}")
+                    }
                 }
             }
             let held_report = held_report.expect("NotStarted report arrived");
 
-            // Launch again AT ONCE before even answering the Report: the failed launch's memory must already be free.
-            launch_as(&mut host, PROBE, retry_job, [1, 2, 0], &[RUN_AND_EXIT]);
+            // Launch again AT ONCE before even answering the Report: `RETRY_36` needs 36 of the 48 free frames,
+            // which only fit if both 16-frame stream buffers and all `load`/`admit` frames are already back.
+            launch_as(&mut host, PROBE, retry_job, [0, 0, 0], &[RETRY_36]);
             host.answer(held_report, DONE);
             let mut retry_news = Vec::new();
             while let Some(asked) = host.next_request() {

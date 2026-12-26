@@ -19,7 +19,7 @@ use carrick_sync::{Alerts, At, Drain, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{
     End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError,
 };
-use std::mem::replace;
+use std::mem::take;
 
 scenarios! {
     load_fails_input = load_fails::<true, false, ONE>, Some(2);
@@ -88,10 +88,7 @@ impl<S: Sys> Personality<S> for Probe<S> {
 }
 impl<S: Sys> ProcessRole<S> for ProbeRole<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
-        let none = [None, None, None];
-        let old = self
-            .stdio
-            .with(&mut last.at(), |held, _| replace(&mut held.0, none));
+        let old = self.stdio.with(&mut last.at(), |held, _| take(&mut held.0));
         drop(old);
     }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}

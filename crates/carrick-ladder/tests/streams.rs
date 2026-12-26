@@ -1069,7 +1069,12 @@ fn embedder_launches_again_at_the_stream_limit(name: &str, cpus: u32) {
                         held_report = Some(asked);
                         break;
                     }
-                    other => panic!("cpus={cpus} {case}: unexpected {other:?}"),
+                    other @ (Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. }) => {
+                        panic!("cpus={cpus} {case}: unexpected {other:?}")
+                    }
                 }
             }
             let held_report = held_report.expect("NotStarted arrived");
