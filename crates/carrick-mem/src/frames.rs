@@ -31,7 +31,7 @@ use core::{
     ptr::NonNull,
     slice,
     sync::atomic::{
-        AtomicU32,
+        AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
         fence,
     },
@@ -87,6 +87,17 @@ pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
     }
 }
 
+/// Another one for each space and each new piece of shared memory. Nobody ever gets one that somebody had before, however long ago that
+/// was: at a billion in a second it would take 584 years.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Nr(pub(crate) u64);
+impl Nr {
+    pub(crate) fn new<S: Sys>() -> Nr {
+        // Nobody finds anything by it that another CPU has written.
+        Nr(S::memory().numbers.fetch_add(1, Relaxed))
+    }
+}
+
 /// The machine's memory. There is one, at [`Sys::memory`].
 pub struct Memory<S: Sys> {
     pub frames: Frames<S>,
@@ -97,6 +108,8 @@ pub struct Memory<S: Sys> {
     all_spaces: Live<S>,
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
+    /// How many [numbers](Nr) somebody has already.
+    numbers: AtomicU64,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
     /// Always-open gate for slice 3 file and object-page waits (3.12).
@@ -124,6 +137,7 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Links::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
+            numbers: AtomicU64::new(0),
             images,
             #[cfg(carrick_planted)]
             later: crate::later::Later::new(),

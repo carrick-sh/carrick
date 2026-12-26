@@ -3,7 +3,7 @@ use super::*;
 use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_mem::{Leaves, Part, Shows};
+use carrick_mem::{Leaves, Part, Shows, Whose};
 use carrick_sync::Until;
 use shared_tests::{dares, fork, glances, read, write};
 use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
@@ -499,6 +499,49 @@ fn two_images_stay_apart() {
             let was = read(cx, &space, va(place(n))).expect("it may be read").0;
             assert_eq!(was, text_at(name, n), "page {n}: a page of another image")
         }
+        drop(space);
+        cx.drain();
+    })
+}
+/// Each byte of a file is one place for all who have mapped it, from wherever, and whether for themselves or for all. Another file's isn't,
+/// also if it lies at the same place in another image.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn whose_a_place_in_a_file_is() {
+    alone_with_files("objects::whose_a_place_in_a_file_is", |cx| {
+        let one = Files::new(&[('a', text('a', 3 * PAGE)), ('b', text('b', 3 * PAGE))]);
+        let other = Files::new(&[('a', text('c', 3 * PAGE)), ('b', text('d', 3 * PAGE))]);
+        let space = Active::own(cx);
+        one.map(cx, &space, ('a', 0), pages(0, 4), WRITE);
+        one.map(cx, &space, ('a', 1), pages(10, 1), READ);
+        one.share(cx, &space, ('a', 1), pages(20, 1), READ, READ)
+            .expect("room");
+        one.map(cx, &space, ('b', 1), pages(30, 1), READ);
+        other.map(cx, &space, ('a', 1), pages(40, 1), READ);
+        let mut whose = |page: usize| {
+            let found = space.whose(&mut cx.at, &cx.me, va(place(page) + 9));
+            found.map(|(whose, _)| whose)
+        };
+        let Some(Whose::CopyOf(its)) = whose(1) else {
+            panic!("a private page of a file: {:?}", whose(1))
+        };
+        assert_eq!(
+            whose(10),
+            Some(Whose::CopyOf(its)),
+            "the same byte at another address"
+        );
+        assert_eq!(whose(20), Some(Whose::Shared(its)), "the same byte for all");
+        for (page, what) in [
+            (0, "another page"),
+            (30, "another file"),
+            (40, "a file of another image"),
+        ] {
+            let Some(Whose::CopyOf(another)) = whose(page) else {
+                panic!("a private page of a file: {:?}", whose(page))
+            };
+            assert_ne!(another, its, "{what}")
+        }
+        assert_eq!(whose(3), None, "behind the file");
         drop(space);
         cx.drain();
     })

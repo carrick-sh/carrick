@@ -24,7 +24,7 @@ mod transfer;
 pub use collections::*;
 pub use frames::*;
 pub use image::*;
-pub use object::{KernelPage, Mapped, MemObject, Source};
+pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;

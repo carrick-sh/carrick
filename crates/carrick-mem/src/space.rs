@@ -1,10 +1,10 @@
 //! Address spaces.
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
-    Vacant,
-    frames::NotAtOnce,
+    Vacant, Whose,
+    frames::{NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
-    object::{Below, Brings, Copied, NewBlock},
+    object::{Below, Brings, Copied, NewBlock, Within},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
@@ -13,7 +13,12 @@ use carrick_sync::{
     MayWaitForever, Mutex, RwMutex, TablesL, Top, Until,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
-use core::{iter, mem, ops::ControlFlow, ptr::null, sync::atomic};
+use core::{
+    iter, mem,
+    ops::ControlFlow,
+    ptr::{self, null},
+    sync::atomic,
+};
 
 mod nearby;
 mod there;
@@ -33,7 +38,13 @@ pub struct Space<S: Sys> {
     tables: Locked<Tables<S>, TablesL, S>,
     /// Behind all that has memory.
     last: Last<S>,
+    nr: SpaceNr,
 }
+/// Tells a space from all others, as long as the machine lives. A copy of a space is another one.
+///
+/// It keeps nothing: the space may have ended. An address would do as long as it's there, and then the next space gets that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceNr(Nr);
 /// The lock on a [`Layout`], and the only way to one.
 ///
 /// Whoever has the list goes by the page tables, and not by what a CPU remembers of them. So nobody lets go of it before every CPU has
@@ -559,6 +570,23 @@ impl<S: Sys> Layout<S> {
         let (start, mapping) = self.at(va)?;
         let rights = mapping.rights.filter(|rights| may(*rights, access))?;
         Some((start, mapping, rights))
+    }
+    fn whose(&self, va: UserVa) -> Option<(Whose, Rights)> {
+        const EVERYTHING: Rights = Rights {
+            write: true,
+            execute: true,
+        };
+        let (start, mapping) = self.at(va)?;
+        let rights = match mapping.rights {
+            None if wrong!(WhatIsShutIsSomebodys) => EVERYTHING,
+            rights => rights?,
+        };
+        let behind = va.get() - start.get();
+        let at = Within {
+            pages: Pages(index(behind / PAGE as u64)),
+            bytes: must((behind % PAGE as u64).try_into().ok(), "a page is small"),
+        };
+        Some((mapping.what.whose(at)?, rights))
     }
     /// A mapping like the one that has this page, from there on, and so many `pages` long. That may be more than there is.
     fn goes_on_from(&self, start: UserVa, pages: Pages) -> Mapping<S> {
@@ -1335,8 +1363,27 @@ impl<S: Sys> Space<S> {
             tables: Locked::new(Tables::new(table)),
             root,
             last: Last::new(),
+            nr: SpaceNr(Nr::new::<S>()),
         };
         Ref::new(at, &memory.spaces, space)
+    }
+    pub fn number(&self) -> SpaceNr {
+        if wrong!(ASpacesAddressIsItsNumber) {
+            return SpaceNr(Nr(ptr::from_ref(self).addr() as u64));
+        }
+        self.nr
+    }
+    /// Whose the byte at this address is, and what may be done there. `None` if nobody may read it: nothing is mapped, or not for that, or
+    /// what is mapped ends before.
+    ///
+    /// It looks at the list of mappings, and at no page. If another thread changes what is mapped, the answer may be old at once.
+    pub fn whose<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+    ) -> Option<(Whose, Rights)> {
+        self.layout.read(at, me, |layout, _| layout.whose(va))
     }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
