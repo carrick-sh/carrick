@@ -14,6 +14,9 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     fn begins(&self, _: &mut Cx<'_, S>) {}
     /// Puts the program of a launch into its process, on the first thread, which then enters user mode. Only that one's role is
     /// ever asked. If nothing may run, it says why.
+    ///
+    /// The vector state and the thread pointer are those after a reset when this begins, and the program begins with whatever
+    /// [`Cx::extra`] makes of them here.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
     ///

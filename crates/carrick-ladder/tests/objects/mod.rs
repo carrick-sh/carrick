@@ -1176,3 +1176,87 @@ fn a_reader_never_sees_the_images_page() {
         })
     })
 }
+
+/// Two independent spaces mapping the same file of one image touch its first page at the same moment:
+/// CPU 0 pauses inside `Space::with_page` via `Meeting` while CPU 1 completes its first read (zero copies)
+/// and private write (one copy), then CPU 0 finishes its first read (zero copies) and sees the untouched
+/// image byte.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn two_spaces_touch_an_image_page_together() {
+    static BOTH: Meeting = Meeting::new("two spaces touch one image page at once");
+    alone("objects::two_spaces_touch_an_image_page_together", || {
+        on(2, 32 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(1));
+            let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(1));
+            let long = text('a', 4 * PAGE);
+            static IMAGE: Mutex<Option<Files>> = Mutex::new(None);
+            if cx.cpu.0 == 0 {
+                *IMAGE.lock().expect("nobody panics") = Some(Files::new(&[('a', long.clone())]));
+            }
+            cx.meet();
+            let space = Active::own(cx);
+            {
+                let guard = IMAGE.lock().expect("nobody panics");
+                let files = guard.as_ref().expect("image mapped");
+                files.map(cx, &space, ('a', 0), pages(0, 4), WRITE);
+            }
+            cx.drain();
+            cx.meet();
+            if let Some(both) = &mut stays {
+                let copies_before = Fake::counts()[Count::PageCopied as usize];
+                let mut met = false;
+                let on_frame = || {
+                    if !met {
+                        met = true;
+                        both.stay();
+                    }
+                    false
+                };
+                let was = Fake::during_if(Place::Counts(Count::FrameOut), on_frame, || {
+                    read(cx, &space, va(place(0)))
+                })
+                .expect("it may be read");
+                assert!(met, "CPU 0 paused inside first touch");
+                assert_eq!(was, (long[0], 1), "CPU 0 sees untouched image byte");
+                assert_eq!(
+                    Fake::counts()[Count::PageCopied as usize] - copies_before,
+                    1,
+                    "only CPU 1's private write copies the image page"
+                );
+            } else if let Some(both) = &mut comes {
+                both.wait();
+                let copies_before = Fake::counts()[Count::PageCopied as usize];
+                let was = read(cx, &space, va(place(0))).expect("CPU 1 reads image page");
+                assert_eq!(was, (long[0], 1), "CPU 1 reads image byte");
+                assert_eq!(
+                    Fake::counts()[Count::PageCopied as usize],
+                    copies_before,
+                    "CPU 1 first read takes zero copies"
+                );
+                write(cx, &space, va(place(0)), 0xee).expect("CPU 1 private write");
+                assert_eq!(
+                    glances(va(place(0))),
+                    Some(0xee),
+                    "CPU 1 sees its own write"
+                );
+                assert_eq!(
+                    read(cx, &space, va(place(1))).expect("page 1").0,
+                    long[PAGE],
+                    "neighbour page unchanged"
+                );
+                both.come();
+            }
+            cx.meet();
+            drop(space);
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                drop(IMAGE.lock().expect("nobody panics").take());
+                cx.drain();
+                nothing_is_out(cx, "two spaces on one image");
+            }
+            cx.meet()
+        })
+    })
+}
