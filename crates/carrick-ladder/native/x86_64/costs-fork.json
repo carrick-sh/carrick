@@ -1,7 +1,7 @@
 {
   "program": "costs",
   "arch": "x86_64",
-  "program_sha256": "201dbbc5ed80f3f7f9ff15d68bc6162d8775b947fdce05a3607be6d5f8142942",
+  "program_sha256": "cdc784ffac5e24ce3d798616910055f590c2f7f4ed13863d3bb22d637df9406c",
   "args": [
     "fork",
     "100",
@@ -22,7 +22,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "65322bedc927cf086ea24d7de4f64cfac41cdf3c2b7ced35fd791a1df5375874",
+    "by_sha256": "7318f4a9e1da5d80680b9411b842e04e95a57d367709d7b8d67dadfe33595548",
     "noticed": [
       0,
       1,

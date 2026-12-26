@@ -279,4 +279,17 @@ carrick_wire::mistakes! {
     TheCommandGoesFirst => ["carrick-ladder a_program_reads_its_image" says "where there is nothing"] only_on "x86_64";
     /// Half of a machine's seed is always zero.
     HalfASeed => ["carrick api::tests::every_byte_of_a_seed_is_random" says "of a seed is always 0"];
+    /// On a Mac, waiting for descriptors uses `poll`, which never hears the end of a named pipe.
+    MacUsesPoll => [
+        "carrick reactor::tests::until_ready_hears_a_named_pipes_end" says "named pipe's end",
+        "carrick tap::tests::a_named_pipes_end_is_heard_before_and_during_a_read" says "named pipe's end",
+        "carrick tap::tests::a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open" says "named pipe's end",
+        "carrick-ladder an_input_comes_through_a_named_pipe" says "named pipe's end"] only_on "aarch64" only_waits 1;
+    /// On a Mac, `select` uses the legacy 1,024-descriptor entry point instead of `select$DARWIN_EXTSN`.
+    MacSelectStopsAt1024 => ["carrick reactor::tests::until_ready_works_past_1024_descriptors"
+        says "past 1024"] only_on "aarch64";
+    /// After one waiter of a named pipe reads EOF, sibling waiters that were already ready lose their end when `select` clears it.
+    PipeEofForgottenForSiblings => [
+        "carrick tap::tests::a_named_pipes_end_reaches_siblings_after_read_clears_readiness"
+            says "sibling waiters of a named pipe missed its end"];
 }

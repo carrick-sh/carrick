@@ -17,6 +17,8 @@ use crate::{
     threads::{self, Alarm},
 };
 use carrick_wire::{HostError, Reply, wrong};
+#[cfg(target_os = "macos")]
+use std::ptr;
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
@@ -514,11 +516,123 @@ pub(crate) fn dont_block(file: &impl AsRawFd) -> io::Result<()> {
     }
     Ok(())
 }
+/// Heap-allocated descriptor bitset for macOS `select$DARWIN_EXTSN`, sized in 32-bit words (`__int32_t` in Darwin's
+/// `fd_set`) with no 1,024-descriptor cap.
+#[cfg(any(test, target_os = "macos"))]
+struct FdSet {
+    words: Vec<u32>,
+}
+#[cfg(any(test, target_os = "macos"))]
+impl FdSet {
+    /// Minimum number of 32-bit words (`FD_SETSIZE / 32`, matching `size_of::<libc::fd_set>()`).
+    const MIN_WORDS: usize = 32;
+
+    fn for_nfds(nfds: usize) -> FdSet {
+        let words = nfds.div_ceil(32).max(Self::MIN_WORDS);
+        FdSet {
+            words: vec![0; words],
+        }
+    }
+    fn bit_position(fd: RawFd) -> Option<(usize, u32)> {
+        let fd = u32::try_from(fd).ok()?;
+        let index = usize::try_from(fd.checked_shr(5)?).ok()?;
+        let mask = 1u32.checked_shl(fd & 31)?;
+        Some((index, mask))
+    }
+    fn set(&mut self, fd: RawFd) {
+        if let Some((index, mask)) = Self::bit_position(fd)
+            && let Some(word) = self.words.get_mut(index)
+        {
+            *word |= mask;
+        }
+    }
+    fn contains(&self, fd: RawFd) -> bool {
+        Self::bit_position(fd)
+            .and_then(|(index, mask)| self.words.get(index).map(|&word| (word & mask) != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    fn as_mut_ptr(&mut self) -> *mut libc::fd_set {
+        self.words.as_mut_ptr().cast()
+    }
+}
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(align_of::<libc::fd_set>() == align_of::<u32>());
+    assert!(size_of::<libc::fd_set>() == 128);
+};
+/// Highest non-negative descriptor in `room` and `bytes` plus one, or `0` if none; `None` if `max_fd + 1` overflows.
+#[cfg(any(test, target_os = "macos"))]
+fn nfds_of(room: &[RawFd], bytes: &[RawFd]) -> Option<libc::c_int> {
+    let highest = room
+        .iter()
+        .chain(bytes.iter())
+        .copied()
+        .filter(|&fd| fd >= 0)
+        .max();
+    match highest {
+        Some(fd) => fd.checked_add(1),
+        None => Some(0),
+    }
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// Darwin's `_DARWIN_UNLIMITED_SELECT` entry point (`__DARWIN_EXTSN_C(select)` in `<sys/_select.h>`), which lifts
+    /// the 1,024-descriptor `FD_SETSIZE` cap when callers pass heap-allocated bitsets sized for `nfds`.
+    #[link_name = "select$DARWIN_EXTSN"]
+    fn darwin_select(
+        nfds: libc::c_int,
+        readfds: *mut libc::fd_set,
+        writefds: *mut libc::fd_set,
+        errorfds: *mut libc::fd_set,
+        timeout: *mut libc::timeval,
+    ) -> libc::c_int;
+}
+/// Whether a readiness check should sleep until a descriptor is ready or return immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Patience {
+    /// Sleep until at least one descriptor is ready.
+    Wait,
+    /// Report which descriptors are ready right now without sleeping.
+    Now,
+}
 /// Until one of these has room, or one of those has something to read. Or its other end has gone. Says of each whether
 /// it's so, in this order.
+///
+/// On macOS, `poll(2)` (and `kqueue(2)`) never report EOF when the last writer of a named pipe closes, whereas
+/// `select(2)` reports it immediately, both before and while waiting (#5112). So macOS waits with
+/// `select$DARWIN_EXTSN` and heap-allocated bitsets so more than 1,024 open descriptors don't fail with `EINVAL`.
 pub(crate) fn until_ready(
     room: impl IntoIterator<Item = RawFd>,
     bytes: impl IntoIterator<Item = RawFd>,
+) -> Vec<bool> {
+    wait_ready(room, bytes, Patience::Wait)
+}
+/// Like [`until_ready`], without sleeping if none of the descriptors are ready yet.
+pub(crate) fn try_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+) -> Vec<bool> {
+    wait_ready(room, bytes, Patience::Now)
+}
+fn wait_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+    patience: Patience,
+) -> Vec<bool> {
+    #[cfg(target_os = "macos")]
+    if !wrong!(MacUsesPoll) {
+        select_ready(room, bytes, patience)
+    } else {
+        poll_ready(room, bytes, patience)
+    }
+    #[cfg(not(target_os = "macos"))]
+    poll_ready(room, bytes, patience)
+}
+fn poll_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+    patience: Patience,
 ) -> Vec<bool> {
     let on = |events| {
         move |fd| libc::pollfd {
@@ -532,11 +646,110 @@ pub(crate) fn until_ready(
     let mut all: Vec<_> = room.chain(bytes).collect();
     // There are never so many.
     let len = libc::nfds_t::try_from(all.len()).unwrap_or(0);
+    let timeout = match patience {
+        Patience::Wait => -1,
+        Patience::Now => 0,
+    };
     // SAFETY: there are as many of them, and it changes nothing else.
-    let failed = unsafe { libc::poll(all.as_mut_ptr(), len, -1) } < 0;
+    let failed = unsafe { libc::poll(all.as_mut_ptr(), len, timeout) } < 0;
     // Then nobody knows, and the caller has to try each.
     let is_ready = |one: &libc::pollfd| failed || one.revents != 0;
     all.iter().map(is_ready).collect()
+}
+#[cfg(target_os = "macos")]
+fn select_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+    patience: Patience,
+) -> Vec<bool> {
+    let room: Vec<RawFd> = room.into_iter().collect();
+    let bytes: Vec<RawFd> = bytes.into_iter().collect();
+    let total = room.len().saturating_add(bytes.len());
+    let Some(nfds) = nfds_of(&room, &bytes) else {
+        return vec![true; total];
+    };
+    let Ok(nfds_usize) = usize::try_from(nfds) else {
+        return vec![true; total];
+    };
+    let mut write_set = (!room.is_empty()).then(|| {
+        let mut set = FdSet::for_nfds(nfds_usize);
+        for &fd in &room {
+            set.set(fd);
+        }
+        set
+    });
+    let mut read_set = (!bytes.is_empty()).then(|| {
+        let mut set = FdSet::for_nfds(nfds_usize);
+        for &fd in &bytes {
+            set.set(fd);
+        }
+        set
+    });
+    let read_ptr = read_set.as_mut().map_or(ptr::null_mut(), FdSet::as_mut_ptr);
+    let write_ptr = write_set
+        .as_mut()
+        .map_or(ptr::null_mut(), FdSet::as_mut_ptr);
+    let mut zero = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let timeout_ptr = match patience {
+        Patience::Wait => ptr::null_mut(),
+        Patience::Now => &raw mut zero,
+    };
+    let rc = if wrong!(MacSelectStopsAt1024) {
+        // SAFETY: `read_ptr` and `write_ptr` are either null or heap-allocated bitsets of at least
+        // `size_of::<libc::fd_set>()` bytes covering `0..nfds`; `errorfds` is null and `timeout_ptr` is null or `&mut zero`.
+        unsafe { libc::select(nfds, read_ptr, write_ptr, ptr::null_mut(), timeout_ptr) }
+    } else {
+        // SAFETY: `read_ptr` and `write_ptr` are either null or heap-allocated bitsets sized for `nfds`
+        // (and at least `size_of::<libc::fd_set>()` bytes); `errorfds` is null and `timeout_ptr` is null or `&mut zero`.
+        unsafe { darwin_select(nfds, read_ptr, write_ptr, ptr::null_mut(), timeout_ptr) }
+    };
+    let failed = rc < 0;
+    let mut ready = Vec::with_capacity(total);
+    for &fd in &room {
+        ready.push(failed || write_set.as_ref().is_some_and(|set| set.contains(fd)));
+    }
+    for &fd in &bytes {
+        ready.push(failed || read_set.as_ref().is_some_and(|set| set.contains(fd)));
+    }
+    ready
+}
+/// Whether `fd` is currently ready for reading or hangup without waiting.
+#[cfg(test)]
+pub(crate) fn is_readable_now(fd: RawFd) -> bool {
+    #[cfg(target_os = "macos")]
+    if !wrong!(MacUsesPoll) {
+        let nfds = fd.checked_add(1).expect("descriptor number");
+        let mut read_set = FdSet::for_nfds(usize::try_from(nfds).expect("non-negative descriptor"));
+        read_set.set(fd);
+        let mut zero = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        // SAFETY: `read_set` is heap-allocated and sized for `nfds`; `zero` is a valid zero timeout.
+        let rc = unsafe {
+            darwin_select(
+                nfds,
+                read_set.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut zero,
+            )
+        };
+        assert!(rc >= 0, "select: {}", io::Error::last_os_error());
+        return read_set.contains(fd);
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to one valid `pollfd` for an open descriptor.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    assert!(rc >= 0, "poll: {}", io::Error::last_os_error());
+    pfd.revents != 0
 }
 
 #[cfg(test)]
@@ -1115,5 +1328,516 @@ mod tests {
         assert_eq!(write_some(Takes(0, 0), b"").unwrap(), 0);
         let nothing = went(write_some(Takes(0, 0), b"four"));
         assert_eq!((nothing.count, nothing.error), (0, Some(HostError::Failed)));
+    }
+
+    /// Removes a temporary named pipe on drop so failed runs leave nothing behind.
+    struct TempFifo(std::path::PathBuf);
+    impl TempFifo {
+        fn new(tag: &str) -> TempFifo {
+            use std::{
+                ffi::CString,
+                os::unix::ffi::OsStrExt,
+                sync::atomic::{AtomicU64, Ordering},
+            };
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("carrick-reactor-{tag}-{}-{n}", std::process::id()));
+            drop(std::fs::remove_file(&path));
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is NUL-terminated and creates a temporary FIFO for this test.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) };
+            assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+            TempFifo(path)
+        }
+    }
+    impl Drop for TempFifo {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+    fn clear_nonblock(file: &std::fs::File) {
+        let fd = file.as_raw_fd();
+        // SAFETY: `F_GETFL` and `F_SETFL` operate on an open descriptor owned by this test.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0, "F_GETFL: {}", io::Error::last_os_error());
+            assert_eq!(
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK),
+                0,
+                "F_SETFL: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+    /// Opens both ends of a named pipe: the writer is non-blocking, and the reader blocks unless `reader_nonblock`.
+    fn open_fifo_pair(fifo: &TempFifo, reader_nonblock: bool) -> (std::fs::File, std::fs::File) {
+        use std::{fs::File, os::unix::fs::OpenOptionsExt};
+        let reader = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo.0)
+            .unwrap();
+        let writer = File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo.0)
+            .unwrap();
+        if !reader_nonblock {
+            clear_nonblock(&reader);
+        }
+        (reader, writer)
+    }
+    fn fill_until_would_block(writer: &mut impl Write) {
+        let buf = [b'x'; 4096];
+        loop {
+            match writer.write(&buf) {
+                Ok(0) => panic!("write returned 0 before filling the pipe"),
+                Ok(_) => {}
+                Err(why) if why.kind() == ErrorKind::WouldBlock => return,
+                Err(why) if why.kind() == ErrorKind::Interrupted => {}
+                Err(why) => panic!("unexpected write error while filling pipe: {why}"),
+            }
+        }
+    }
+    /// Runs `until_ready` on a helper thread with an extra quiet wake descriptor so a hang times out cleanly and a
+    /// syscall failure that marks every descriptor ready is caught immediately.
+    struct WaitingReady {
+        wake: Wake,
+        heard: Receiver<Vec<bool>>,
+        thread: Option<JoinHandle<()>>,
+    }
+    impl WaitingReady {
+        fn start(room: Vec<RawFd>, mut bytes: Vec<RawFd>) -> WaitingReady {
+            let (wake, woken) = Wake::new().unwrap();
+            bytes.push(woken.as_raw_fd());
+            let (begun, started) = mpsc::channel();
+            let (tell, heard) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                let _woken = woken;
+                let _ = begun.send(());
+                let ready = until_ready(room, bytes);
+                let _ = tell.send(ready);
+            });
+            started.recv().unwrap();
+            WaitingReady {
+                wake,
+                heard,
+                thread: Some(thread),
+            }
+        }
+        fn still_waiting(&self, limit: Duration) -> bool {
+            matches!(
+                self.heard.recv_timeout(limit),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        }
+        fn finish_within(mut self, limit: Duration) -> Option<Vec<bool>> {
+            match self.heard.recv_timeout(limit) {
+                Ok(mut ready) => {
+                    self.thread.take().unwrap().join().unwrap();
+                    let woken_ready = ready.pop().unwrap();
+                    assert!(
+                        !woken_ready,
+                        "until_ready failed and marked the quiet wake descriptor ready"
+                    );
+                    Some(ready)
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.wake.wake();
+                    self.thread.take().unwrap().join().unwrap();
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("until_ready helper thread panicked")
+                }
+            }
+        }
+    }
+    impl Drop for WaitingReady {
+        fn drop(&mut self) {
+            if let Some(thread) = self.thread.take() {
+                self.wake.wake();
+                drop(thread.join());
+            }
+        }
+    }
+
+    /// `until_ready` hears the end of a named pipe whether the last writer left before the wait or leaves while
+    /// `until_ready` is waiting, with or without prior data, and for both blocking and non-blocking readers.
+    #[test]
+    fn until_ready_hears_a_named_pipes_end() {
+        const WAIT: Duration = Duration::from_secs(3);
+        for nonblock in [false, true] {
+            // End before wait, nothing written.
+            {
+                let fifo = TempFifo::new("eof-before-empty");
+                let (mut reader, writer) = open_fifo_pair(&fifo, nonblock);
+                drop(writer);
+                let ready =
+                    WaitingReady::start(vec![], vec![reader.as_raw_fd()]).finish_within(WAIT);
+                assert_eq!(
+                    ready,
+                    Some(vec![true]),
+                    "until_ready didn't hear a named pipe's end before the wait (empty, nonblock={nonblock})"
+                );
+                assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+            }
+            // End before wait, after bytes were written and read out.
+            {
+                let fifo = TempFifo::new("eof-before-data");
+                let (mut reader, mut writer) = open_fifo_pair(&fifo, nonblock);
+                writer.write_all(b"hello").unwrap();
+                drop(writer);
+                let mut got = [0u8; 5];
+                reader.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"hello");
+                let ready =
+                    WaitingReady::start(vec![], vec![reader.as_raw_fd()]).finish_within(WAIT);
+                assert_eq!(
+                    ready,
+                    Some(vec![true]),
+                    "until_ready didn't hear a named pipe's end before the wait (after data, nonblock={nonblock})"
+                );
+                assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+            }
+            // End while waiting.
+            {
+                let fifo = TempFifo::new("eof-during");
+                let (mut reader, writer) = open_fifo_pair(&fifo, nonblock);
+                let waiting = WaitingReady::start(vec![], vec![reader.as_raw_fd()]);
+                assert!(
+                    waiting.still_waiting(Duration::from_millis(50)),
+                    "until_ready returned before the named pipe's writer closed (nonblock={nonblock})"
+                );
+                drop(writer);
+                let ready = waiting.finish_within(WAIT);
+                assert_eq!(
+                    ready,
+                    Some(vec![true]),
+                    "until_ready didn't hear a named pipe's end while waiting (nonblock={nonblock})"
+                );
+                assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+            }
+        }
+    }
+
+    /// `until_ready` hears when the reader of a full named pipe leaves, both before and during the wait.
+    #[test]
+    fn until_ready_hears_a_named_pipe_outputs_closed_reader() {
+        const WAIT: Duration = Duration::from_secs(3);
+        // Reader closed before wait.
+        {
+            let fifo = TempFifo::new("out-before");
+            let (reader, mut writer) = open_fifo_pair(&fifo, true);
+            fill_until_would_block(&mut writer);
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([writer.as_raw_fd()], [woken.as_raw_fd()]),
+                vec![false, true],
+                "a full named pipe must not look writable while its reader is open"
+            );
+            drop(reader);
+            let ready = WaitingReady::start(vec![writer.as_raw_fd()], vec![]).finish_within(WAIT);
+            assert_eq!(
+                ready,
+                Some(vec![true]),
+                "until_ready didn't hear a named pipe output's closed reader before the wait"
+            );
+            assert_eq!(
+                writer.write(b"x").unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+        }
+        // Reader closed while waiting.
+        {
+            let fifo = TempFifo::new("out-during");
+            let (reader, mut writer) = open_fifo_pair(&fifo, true);
+            fill_until_would_block(&mut writer);
+            let waiting = WaitingReady::start(vec![writer.as_raw_fd()], vec![]);
+            assert!(
+                waiting.still_waiting(Duration::from_millis(50)),
+                "until_ready returned before the named pipe's reader closed"
+            );
+            drop(reader);
+            let ready = waiting.finish_within(WAIT);
+            assert_eq!(
+                ready,
+                Some(vec![true]),
+                "until_ready didn't hear a named pipe output's closed reader while waiting"
+            );
+            assert_eq!(
+                writer.write(b"x").unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    /// Ordinary pipes, pseudoterminals, Unix sockets, and TCP sockets report readiness and hang-up through `until_ready`.
+    #[test]
+    fn until_ready_works_for_pipe_terminal_and_socket() {
+        use std::{
+            net::{TcpListener, TcpStream},
+            os::unix::net::UnixStream,
+        };
+        const WAIT: Duration = Duration::from_secs(3);
+
+        // Ordinary pipe: data, writer close while waiting, full write, space freed, reader close while waiting.
+        {
+            let (mut reader, mut writer) = new_pipe().unwrap();
+            dont_block(&writer).unwrap();
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([], [reader.as_raw_fd(), woken.as_raw_fd()]),
+                vec![false, true]
+            );
+            writer.write_all(b"p").unwrap();
+            assert_eq!(
+                WaitingReady::start(vec![], vec![reader.as_raw_fd()]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            let mut one = [0u8; 1];
+            reader.read_exact(&mut one).unwrap();
+            assert_eq!(&one, b"p");
+            let waiting = WaitingReady::start(vec![], vec![reader.as_raw_fd()]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(writer);
+            assert_eq!(waiting.finish_within(WAIT), Some(vec![true]));
+            assert_eq!(reader.read(&mut one).unwrap(), 0);
+
+            let (mut reader, mut writer) = new_pipe().unwrap();
+            dont_block(&writer).unwrap();
+            fill_until_would_block(&mut writer);
+            assert_eq!(
+                until_ready([writer.as_raw_fd()], [woken.as_raw_fd()]),
+                vec![false, true]
+            );
+            let mut drain = [0u8; 4096];
+            reader.read_exact(&mut drain).unwrap();
+            assert_eq!(
+                WaitingReady::start(vec![writer.as_raw_fd()], vec![]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            fill_until_would_block(&mut writer);
+            let waiting = WaitingReady::start(vec![writer.as_raw_fd()], vec![]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(reader);
+            assert_eq!(waiting.finish_within(WAIT), Some(vec![true]));
+        }
+
+        // Pseudoterminal: data from master, then master hang-up while waiting.
+        {
+            let (mut master, mut slave, _path) = crate::stdio::tests::pty_pair();
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([], [slave.as_raw_fd(), woken.as_raw_fd()]),
+                vec![false, true]
+            );
+            master.write_all(b"hi\n").unwrap();
+            assert_eq!(
+                WaitingReady::start(vec![], vec![slave.as_raw_fd()]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            let mut got = [0u8; 16];
+            let n = slave.read(&mut got).unwrap();
+            assert!(n > 0);
+            assert_eq!(
+                until_ready([], [slave.as_raw_fd(), woken.as_raw_fd()]),
+                vec![false, true]
+            );
+            let waiting = WaitingReady::start(vec![], vec![slave.as_raw_fd()]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(master);
+            assert_eq!(
+                waiting.finish_within(WAIT),
+                Some(vec![true]),
+                "until_ready didn't hear a terminal's master close"
+            );
+        }
+
+        // Unix stream socket: data, peer close while waiting, and writability.
+        {
+            let (mut a, mut b) = UnixStream::pair().unwrap();
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([], [a.as_raw_fd(), woken.as_raw_fd()]),
+                vec![false, true]
+            );
+            assert_eq!(
+                WaitingReady::start(vec![a.as_raw_fd()], vec![]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            b.write_all(b"u").unwrap();
+            assert_eq!(
+                WaitingReady::start(vec![], vec![a.as_raw_fd()]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            let mut one = [0u8; 1];
+            a.read_exact(&mut one).unwrap();
+            assert_eq!(&one, b"u");
+            let waiting = WaitingReady::start(vec![], vec![a.as_raw_fd()]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(b);
+            assert_eq!(waiting.finish_within(WAIT), Some(vec![true]));
+            assert_eq!(a.read(&mut one).unwrap(), 0);
+        }
+
+        // Loopback TCP socket: data, peer close while waiting, and writability.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([], [server.as_raw_fd(), woken.as_raw_fd()]),
+                vec![false, true]
+            );
+            assert_eq!(
+                WaitingReady::start(vec![server.as_raw_fd()], vec![]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            client.write_all(b"t").unwrap();
+            assert_eq!(
+                WaitingReady::start(vec![], vec![server.as_raw_fd()]).finish_within(WAIT),
+                Some(vec![true])
+            );
+            let mut one = [0u8; 1];
+            server.read_exact(&mut one).unwrap();
+            assert_eq!(&one, b"t");
+            let waiting = WaitingReady::start(vec![], vec![server.as_raw_fd()]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(client);
+            assert_eq!(waiting.finish_within(WAIT), Some(vec![true]));
+            assert_eq!(server.read(&mut one).unwrap(), 0);
+        }
+    }
+
+    /// Descriptors past `FD_SETSIZE` (1,024) work for both reading and writing without failing with `EINVAL`.
+    #[test]
+    fn until_ready_works_past_1024_descriptors() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        const TARGET_FD: RawFd = 1050;
+        const NEED_LIMIT: libc::rlim_t = 2048;
+        const WAIT: Duration = Duration::from_secs(3);
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid `rlimit` out-parameter.
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+        assert_eq!(got, 0, "getrlimit: {}", io::Error::last_os_error());
+        if limit.rlim_cur < NEED_LIMIT {
+            let target = NEED_LIMIT.min(limit.rlim_max);
+            assert!(
+                target > TARGET_FD as libc::rlim_t,
+                "RLIMIT_NOFILE hard limit ({}) is too low for a descriptor past 1024",
+                limit.rlim_max
+            );
+            limit.rlim_cur = target;
+            // SAFETY: `limit` holds valid soft/hard `RLIMIT_NOFILE` bounds.
+            let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+            assert_eq!(
+                set,
+                0,
+                "setrlimit(RLIMIT_NOFILE, {target}): {}",
+                io::Error::last_os_error()
+            );
+        }
+        let dup_above = |fd: RawFd| -> OwnedFd {
+            // SAFETY: `fd` is an open descriptor owned by this test.
+            let high = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, TARGET_FD) };
+            assert!(
+                high >= TARGET_FD,
+                "F_DUPFD_CLOEXEC({TARGET_FD}): {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: `high` is a newly duplicated descriptor owned exclusively by us.
+            unsafe { OwnedFd::from_raw_fd(high) }
+        };
+
+        // Read side: named pipe reader at fd >= 1050.
+        {
+            let fifo = TempFifo::new("high-fd-read");
+            let (reader, writer) = open_fifo_pair(&fifo, false);
+            let high_reader = dup_above(reader.as_raw_fd());
+            drop(reader);
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([], [high_reader.as_raw_fd(), woken.as_raw_fd()]),
+                vec![false, true],
+                "a read descriptor past 1024 broke select"
+            );
+            let waiting = WaitingReady::start(vec![], vec![high_reader.as_raw_fd()]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(writer);
+            assert_eq!(
+                waiting.finish_within(WAIT),
+                Some(vec![true]),
+                "a named pipe's end past 1024 wasn't heard"
+            );
+        }
+
+        // Write side: full named pipe writer at fd >= 1050 alongside a low read descriptor.
+        {
+            let fifo = TempFifo::new("high-fd-write");
+            let (reader, mut writer) = open_fifo_pair(&fifo, true);
+            fill_until_would_block(&mut writer);
+            let high_writer = dup_above(writer.as_raw_fd());
+            drop(writer);
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            assert_eq!(
+                until_ready([high_writer.as_raw_fd()], [woken.as_raw_fd()]),
+                vec![false, true],
+                "a write descriptor past 1024 broke select"
+            );
+            let waiting = WaitingReady::start(vec![high_writer.as_raw_fd()], vec![]);
+            assert!(waiting.still_waiting(Duration::from_millis(50)));
+            drop(reader);
+            assert_eq!(
+                waiting.finish_within(WAIT),
+                Some(vec![true]),
+                "a named pipe output's closed reader past 1024 wasn't heard"
+            );
+        }
+    }
+
+    /// `FdSet` and `nfds_of` handle word boundaries, negative descriptors, and descriptors past 1,024 cleanly.
+    #[test]
+    fn fd_set_handles_boundaries_and_descriptors_past_1024() {
+        assert_eq!(nfds_of(&[], &[]), Some(0));
+        assert_eq!(nfds_of(&[-1, -5], &[-2]), Some(0));
+        assert_eq!(nfds_of(&[0], &[]), Some(1));
+        assert_eq!(nfds_of(&[3, 1024], &[7]), Some(1025));
+        assert_eq!(nfds_of(&[RawFd::MAX], &[]), None);
+
+        let fds = [0, 1, 31, 32, 63, 64, 1023, 1024, 1050, 4095];
+        let mut set = FdSet::for_nfds(4096);
+        assert_eq!(set.words.len(), 128);
+        for &fd in &fds {
+            assert!(!set.contains(fd));
+            set.set(fd);
+            assert!(set.contains(fd));
+        }
+        set.set(-1);
+        set.set(4096);
+        assert!(!set.contains(-1));
+        assert!(!set.contains(4096));
+        assert!(!set.contains(2));
+        assert!(!set.contains(1025));
+        for &fd in &fds {
+            assert!(set.contains(fd));
+        }
+
+        let small = FdSet::for_nfds(1);
+        assert_eq!(small.words.len(), FdSet::MIN_WORDS);
     }
 }

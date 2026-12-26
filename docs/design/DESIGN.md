@@ -2,11 +2,11 @@
 
 For #4395. **Approved by the owner on 2026-12-22;** section 10 records what was decided. The speed target and three more rules followed the same day. Section 12 answers `critique.md` point by point. Builders start with `SLICES.md`. `core.md`, `machine.md`, `host.md`, `reuse.md` and `lessons.md` stay beside it as appendices. **Where they differ from this file, this file wins. What it doesn't mention stands as they have it,** such as the scheduler (`core.md` 9).
 
-The signatures of 4.1 to 4.8 compile, in `crates/`. The bare machine, both CPU layers and the wait primitive are built and have landed. Lines marked *slice 1* below are decided and not in the code yet. Their signatures were compiled against stubs: hosted, and for both bare targets with the real CPU layers. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
+The signatures of 4.1 to 4.8 compile, in `crates/`. Slices 1 to 3 are built. A mark such as *slice 1* below says which slice brought a line. Sizes, where they appear, are rough estimates for planning. They are not targets or limits. Measurements are from #4397, #4398, #4400 and #4403, and from a census of what the proof's programs call on Debian 13 x86-64 (`census.txt`, `census2.txt`).
 
 ## 1. The idea in one page
 
-**What it is.** A library that runs a small virtual machine inside your process. The VM runs carrick's own kernel, and that kernel runs unmodified Linux programs in as many containers as you like. NT programs can join them later. The VM uses KVM or HVF, or a soft CPU on Linux hosts that have neither.
+**What it is.** A library that runs a small virtual machine inside your process. The VM runs carrick's own kernel, and that kernel runs unmodified Linux programs in as many containers as you like. NT programs can join them later. The VM uses KVM on x86-64, HVF on a Mac, and a soft CPU on arm64 with Linux. One for x86-64 hosts without KVM is still to come.
 
 | | Owns |
 |---|---|
@@ -192,7 +192,7 @@ pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request,
 }
 
 // command.rs: what the embedder asks for, and what became of it (4.8)
-#[repr(C)] pub struct Command { verb: u32, job: JobId, personality: PersonalityName, stdio: [Offer; 3], payload: u32 }
+#[repr(C)] pub struct Command { verb: u32, job: JobId, personality: PersonalityName, stdio: [Offer; 3], payload: u32, image: u64, image_len: u64 }  // slice 3: where the job's image is. Both are 0 if it has none
 pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted(StartError), Ended(End) }
 
 // stop.rs and num.rs, slice 1
@@ -430,7 +430,7 @@ impl<S: Sys> Space<S> {
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
     /// The personality looks and changes, and nobody else changes anything meanwhile. Only a kill ends the wait for it.
     pub fn change<H: MayWaitForever, R, E: From<Killed>>(&self, at: &mut At<H>, me: &Current<S>, f: impl FnOnce(&mut Mappings<S>, &mut At<ChangeL>) -> Result<R, E>) -> Result<R, E>;
-    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>, goes: impl Fn(&Part) -> bool) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. It has the mappings that `goes` says. If it fails, no program sees a difference
+    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>, goes: impl FnMut(&Part) -> Goes) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. It has the mappings that `goes` says: `Too`, `StaysHere`, or `NoMemory` for no copy at all. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
 /// What `change` lends. Which rules a call has is the personality's business: whether a place may be replaced, how much it may promise.
@@ -509,7 +509,7 @@ impl<A: Arch> ForkReady<A> { pub fn commit<H: Spin, E: From<Killed>>(self, at: &
 impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch) -> Result<Ref<Process<A>>, StartError>; }
 ```
 
-- **A thread keeps one count on its space for its whole life,** in the field `cx.space`, which only `commit_space` changes. Counting at each call would make every thread of a process fight over one number. So objects that copy, such as `Stream::read` and `write`, take `at`, `me` and an `Until`, and never the whole `Cx`. File reads need that anyway, because they run while a file's position is locked.
+- **A thread keeps one count on its space for its whole life,** in the field `cx.space`, which only `commit_space` changes. Counting at each call would make every thread of a process fight over one number. So objects that copy, such as `Stream::read` and `write`, take `at`, `me` and an `Until`, and never the whole `Cx`. A list of a folder needs that anyway, because it copies while the folder's position is locked.
 - **The control thread has no program.** A `Thread` holds its process and role in `program: Option<Program>`, and only a thread that has one can make a `Cx`. So no code for programs can run on the control thread by mistake. *(slice 1)*
 - **A command from the host is carried out, however busy the programs are.** There are no time slices yet, so a program that computes keeps its CPU, and the control thread might never get one. But a command interrupts a CPU. On its way back to a program, that CPU looks whether another thread is ready. If so, `give_way` puts the program at the end of the run queue. The control thread goes to the front of it, and so does a thread that was killed, because both are done with the CPU soon and by themselves, and never wait for their turn twice. So does a thread that has waited for memory on its way back, for that one time: it may have a turn that others wait for (#4964). Nobody else does. Everything else is first come, first served. *(slice 1)*
   - **This isn't fairness.** Only an interrupt or a kill makes a program give way, so a new program may wait for as long as the others compute. Slice 2's `sched_yield` and slice 4's time slices leave the CPU by the same `give_way`.
@@ -549,7 +549,7 @@ pub trait Personality<A: Arch>: Send + Sync {
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
-pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3] }
+pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3], pub image: Option<ImageBytes> }
 ```
 
 | | Linux | NT, on paper |
@@ -633,7 +633,7 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
 ```rust
-let machine = Machine::new(linux(), Duration::from_secs(10))?;  // KVM or HVF, else the soft CPU
+let machine = Machine::new(linux(), Duration::from_secs(10))?;  // KVM or HVF, or the soft CPU on arm64 with Linux
 let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo", "hello"]).launch()?)?.wait_with_output()?;
 
 impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock, entropy
@@ -654,7 +654,7 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 *One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
 
-**A program can be started without some of Linux** (charter, decision 14). `Program::features` in `carrick-linux` says what it has, and the default is everything but `rseq`, which nobody has written yet. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
+**A program can be started without some of Linux** (charter, decision 14). `Container::features` in `carrick-linux` says what it has, and the default is everything but `rseq`, which nobody has written yet. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
 
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
@@ -696,14 +696,14 @@ By my arithmetic, 5,000 compiles that each open 300 project headers make 6 milli
 
 **What slices 1 to 8 mustn't rule out:**
 
-1. `Dir::lookup`, `Node::attr` and `Node::read` can wait and can end early, although an image's never do.
+1. `Node::lookup`, `Node::attr` and `Node::read` can wait and can end early, although an image's never do.
 2. Nobody outside `carrick-files` keeps a size, an attribute or a looked-up name.
 3. `exec` reads through a `Node` and maps a `MemObject`. It never uses an image's address.
 4. `resolve` can let go, wait for a page, and start again.
 5. Another host thread can read the outbox without an exit.
 6. A thread may one day ignore a kill for a while (charter decision 10), so exec, a container's end and `shutdown` all cope with one that stays.
 
-Slice 3 tests 1 and 4 by injection: every lookup, attribute and page says "not yet" once.
+Slice 3 tests 1 and 4 by injection: a lookup, an attribute or a page says "not yet" once (`SLICE3.md`, 3.12).
 
 ## 5. Six traces, end to end
 
@@ -711,17 +711,17 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **1. `write(1, "hi")`** (slice 1). `Arch::enter_user` returns `Trap::Syscall` → `ThreadRole::syscall`, where `self` is a `LinuxThread` → `sys_write` → descriptor table → `stream.out.wait(Turn)` → `Transfer::get` into the stream's buffer → `stream.out.with(commit)`, which grants the stream's own send node → at the drain point `Channel::granted` → `HostPort::start(send slot)` → `ring` → `Arch::doorbell` ⇒ `Bell::ring` copies the slot, parses it once, queues it, and the CPU goes back in. The reactor writes → `ReplyTo::send` → `Backend::interrupt` ⇒ `drain` → `stream.out.with(room is back)`. *One exit. Later writes, made while that `Send` is out, share the next.*
 
-**2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `sys_read` locks the file position (`PositionL`) → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock (shared), the mapping's private pages and `TablesL`, fills the entry and copies in that hold. *Ranks 8, 20, 70, 80. No exit: if the host has to read its disk, its own kernel does that underneath.*
+**2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `read` asks for the file's size → claims its stretch in one short hold of the position → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock (shared), the mapping's private pages and `TablesL`, fills the entry and copies in that hold. *Ranks 8, 20, 70, 80. No exit: if the host has to read its disk, its own kernel does that underneath.*
 
 **3. A dynamically linked program: fork, exec, exit** (slices 2 and 3).
 1. **Fork.** `Space::duplicate`: layout lock held alone → `Tables::change` → `Shootdown::release` → copy the page references. Under `FamilyL`: `ForkReady::commit`, which first asks the family whether a signal was sent to the whole group (4.6), and then looks for a kill → the family gets the child's process and thread. The child runs once that lock is open. Its tables are empty, so its first instruction faults and `resolve` fills the entry.
-2. **Exec.** `Dir::lookup` → build a new `Space`: the program and `ld.so` are private mappings over image pages, and the arguments come from the old space. All of that can fail harmlessly. Then `narrow` → `Sole` → `commit_space` → reset handlers, close `CLOEXEC` → `reopen` → `OldSpace::release(at)`, which frees a vfork parent.
+2. **Exec.** `Node::lookup` → build a new `Space`: the program and `ld.so` are private mappings over image pages, and the arguments come from the old space. All of that can fail harmlessly. Then `narrow` → `Sole` → `commit_space` → reset handlers, close `CLOEXEC` → `reopen` → `OldSpace::release(at)`, which frees a vfork parent.
 3. **`ld.so` runs.** A code page faults → `resolve` → `publish_code` if it's new → fill. A write to a data page copies it.
 4. **Exit.** `Cx::end_process(End { Exited, 0 })` → the order in 4.6 → the zombie goes into the parent's gate, which grants its `wait4` → `Closed` → it leaves its container. If it was the last one there, that grants the exit report's node.
 
 **4. A kill reaches a thread waiting for input that never comes** (slice 5). T sleeps in `stream.in.wait(Bytes)`. `sys_kill` → under `FamilyL`, `Process::end(Kill::Asked)` → the `KILL` bit goes into T's word, and T is queued to run. `wait` returns `Err(Killed)`, `?` carries it up, and `leave_kernel` starts the exit. The `Recv` still belongs to the stream, so a late reply harms nobody. *In slice 9, a thread renaming a file on the host waits for the answer instead. If none ever comes, the embedder can call `Folder::abandon()`: every waiting program gets an I/O error, and nobody learns whether the change happened (charter decision 10).*
 
-**5. Two Linux processes and one toy process share a file** (reading in slice 3, writing in 6). Linux walks a path, the toy uses a flat name, and both end in `carrick_files::Dir::lookup`, which returns the same `Ref<Node>`. A node has one `MemObject`, so what B writes, A's shared mapping shows at once, and the toy reads it through the same `Node::read`. The toy started a Linux child with `launch`. It calls `end(Kill::Asked)` and waits in `closed`; the code is 0, so no toy number looks like a Linux status.
+**5. Two Linux processes and one toy process share a file** (reading in slice 3, writing in 6). Linux walks a path, the toy uses a flat name, and both end in `carrick_files::Node::lookup`. A `Node` is a value that says which tree and which number, so both get the same one. All that is in an image comes from the same pages, whoever maps or reads it. A file that can be written needs one `MemObject` for everybody (slice 6): what B writes, A's shared mapping then shows at once, and the toy reads it through the same `Node::read`. The toy started a Linux child with `launch`. It calls `end(Kill::Asked)` and waits in `closed`; the code is 0, so no toy number looks like a Linux status.
 
 **6. Boot** (slice 1). `Machine::new` → `Backend::create` → copy the kernel file, write the boot record → one thread per `Seat`: `bind`, `all_bound`, `run(&sealed)` ⇒ the CPU leaf sets up its interrupt controller and calls `carrick_kernel::run::<X86>`. CPU 0 builds the `Kernel` and starts one **control thread**, which starts `NextCommand`. When that arrives, `Machine::new` returns. `run` maps the image and answers with a launch. The control thread calls `admit`, makes the process and its first thread, and posts the next `NextCommand`. The new thread runs `load`, reports, and enters user mode.
 
@@ -736,7 +736,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 | **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The soft CPU has had all of them since #4711 brought `CASP` | Nothing I expect |
 | **When a host edit shows** | **At every `read`, `stat` and `open`** (the owner's decision, 4.10) | An owner decision |
 
-**Also settled:** a kernel file lists its personalities. Nobody ran the embedder's commands, so there's a control thread. Nothing recorded who maps a page, so each `MemObject` lists its mappings. A socket had no slot left for `Close`, so streams have three. A `write` locks a file's position, then its size, so those have ranks 8 and 12, with names at 10. Stdout and stderr could swap order, so when both lead to one place they are one stream. The clock was refreshed on exits that rarely happen, so a host thread does it.
+**Also settled:** a kernel file lists its personalities. Nobody ran the embedder's commands, so there's a control thread. Nobody records who maps a page: slices 1 to 3 don't need it, so a `MemObject` has no list of its mappings. A socket had no slot left for `Close`, so streams have three. A `write` locks a file's position, then its size, so those have ranks 8 and 12, with names at 10. Stdout and stderr could swap order, so when both lead to one place they are one stream. The clock was refreshed on exits that rarely happen, so a host thread does it.
 
 ### 6.2 What we took from the critique's simpler design
 
@@ -747,7 +747,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 
 - *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machines that use it, and `docs/linux.md` says how. Nobody inside a machine can.
-- *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. HVF still needs its row. If it refuses, we read the packed file into RAM, and nothing else changes.
+- *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. On an M4 HVF runs Debian's and Alpine's programs from a mapped file.
 
 **Soft CPUs taking turns: no.** Both engines have a host thread for each CPU and run in parallel from the start. The owner decided that they count only then (section 7).
 
@@ -794,7 +794,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
 | **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |
 
-**`setpgid`, `getpgid`, `getpgrp`, `setsid` and `getsid` came earlier,** in slice 2, because a wait and a `kill` can mean a group (`SLICE2.md`, 2.6). #4438 still sorts by the table. The programs that use them are about job control, which is slice 5's. **`statfs`, `fstatfs`, `getgroups`, `socket`, `getpeername` and `mincore` came in slice 3,** because Debian's `ls`, `sed`, `grep`, `find`, `id` and `bash` ask for them (`SLICE3.md`, 3.11). `socket` only says that there is no family yet, so the socket calls of slice 7 stay there.
+**`setpgid`, `getpgid`, `getpgrp`, `setsid` and `getsid` came earlier,** in slice 2, because a wait and a `kill` can mean a group (`SLICE2.md`, 2.6). #4438 still sorts by the table. The programs that use them are about job control, which is slice 5's. **`statfs`, `fstatfs`, `getgroups`, `socket`, `getpeername` and `mincore` came in slice 3,** because Debian's `ls`, `sed`, `grep`, `find`, `id` and `bash` ask for them (`SLICE3.md`, 3.11). `socket` only says that there is no family yet, so the socket calls of slice 7 stay there. **Others came early too,** in part: `sched_getaffinity`, `setuid` and `setgid` for user 0, and `FUTEX_WAKE` in slice 3, and `tgkill` and `rt_sigreturn` with what slices 2 and 3 have of signals.
 
 **The files under `/proc`, `/sys` and `/dev`.** Each comes with the first slice whose job opens it. I traced those jobs on real Linux. The pipeline of slice 3 and the `sort` of slice 4 open none of them. `find`, `tar`, `cp`, `mv` and a build open three. `apt` with `tmux` and `nginx`, in a terminal, opens most of the others, and slice 7 also brings the rest of what the census saw. It never saw `/dev/fd/<n>`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, but bash opens them for `<(...)` and `>/dev/stderr`. They are links into `/proc/self/fd`, so they come with it. `sort_probes` sorts #4438's programs by this table, and stops at a file that isn't in it.
 
@@ -808,7 +808,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 `/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
 
-Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
+Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, a handler for a signal that somebody sends runs from slice 3 on and one for a fault from slice 5 on, `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
 **The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first. **Everything but `rseq` is on** unless somebody says otherwise: slice 4 writes that, and until then each C library would ask for it in vain at the start of each program, and be counted.
 
@@ -843,7 +843,7 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 - **The records are taken as carrick will run the program:** as process 1 of its own PID namespace, because eight programs answer differently there; with `/dev/null` as standard input; with files that root really owns, on a read-only root until slice 6; and with fixed limits.
 - **No vDSO, until a timed program needs one.** Every C library falls back to the system call when there is none. Slice 4 brings the clocks and measures: if clock calls alone put one of its timed programs over twice Docker's time, it builds the vDSO, and says so. Until then the seven programs that look for one are under "later", in no slice's list.
 
-**What such a program does before `main`,** traced on real Linux with today's Rust, built static with musl: `arch_prctl`, `set_tid_address`, `poll`, `rt_sigaction`, `sigaltstack`, `mmap`, `mprotect`, `rt_sigprocmask`, `brk`. So slice 2 has `poll` (`ppoll` on arm64) that looks and doesn't wait, and `sigaltstack` that remembers. Waiting in `poll`, and using that stack, stay in slice 5.
+**What such a program does before `main`,** traced on real Linux with today's Rust, built static with musl: `arch_prctl`, `set_tid_address`, `poll`, `rt_sigaction`, `sigaltstack`, `mmap`, `mprotect`, `rt_sigprocmask`, `brk`. So slice 2 has `poll` (`ppoll` on arm64) that looks and doesn't wait, and `sigaltstack` that remembers. Waiting in `poll` stays in slice 5. A handler uses that stack from slice 3 on.
 
 Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
@@ -905,9 +905,9 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Stop if* fork and then touching 64 MiB costs over twice native, even with the child's tables filled at its first read (#4821).
 
 **Slice 3. Programs from an image.**
-- *Built:* pack, map, read, names, exec of a file from the image (slice 2 has the rest of exec), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped.
+- *Built:* pack, map, read, names, exec of a file from the image (slice 2 has the rest of exec), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped. Beside it, a thin version of signal handlers: one thread, and signals that somebody sends (#4825).
 - *Faked:* read-only, everyone is root, `/dev/null` is the only device. `/dev/zero`, `/dev/full` and `/dev/urandom` come with slice 6.
-- *Must pass:* `execpipe`, row 8 without threads, the one-pipeline lines of row 25; different code at a colliding address, 100,000 times.
+- *Must pass:* row 8 without threads, the one-pipeline lines of row 25; different code at a colliding address, 100,000 times.
 - *Parallel:* the host side; `files`; Linux exec; Linux paths.
 - *Stop if* `files` needs something that only Linux wants.
 
@@ -920,7 +920,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
 **Slice 5. Signals.**
-- *Built:* handlers, restart, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
+- *Built:* the rest of handlers and restart, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
 - *Faked:* `/proc` has only what row 22 reads. No terminal, no sockets.
 - *Must pass:* rows 14 to 17, 21, 22; `killpgz`; S3, S9, S10; N1, N2, N9; a fork storm under a 1 ms profiling timer. Then row 24 without sockets, 30 minutes, twice as many threads as CPUs.
 - *Parallel:* signal state; frames for each CPU; job control; `poll` and `epoll`.
@@ -1030,7 +1030,7 @@ More than half of the new work is the Linux side. The census counts calls and no
 | 1 | The Linux side needs no mechanism that this design lacks | The census: 165 calls and 42 paths, all placed in a slice | Stop and design it. No shim |
 | 2 | The one way to wait is right, for threads and for objects | #4403's and 0.8's scenarios hold in every order that our corrected loom tries, up to their limits (#4444). Miri, 1.4 billion waits on the m4, the storms and 168 million sequences of operations don't rest on loom | Fix it before anything uses it |
 | 3 | One kernel lock lasts until slice 4, and contended sleeping locks are fast enough | On OS threads, trying briefly first came to 0.7 to 2 times `std` for a 1.7 µs hold, and 1.2 to 8 times for a very short one | Split the lock early, or add the offer (6.3) |
-| 4 | HVF runs code from a mapped file | KVM does, on bare metal | Read the image into RAM |
+| 4 | HVF runs code from a mapped file | It does, on an M4, and KVM on bare metal | Read the image into RAM |
 | 5 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |
 | 6 | The soft engines are correct in parallel inside a real kernel, and fast enough for `gcc` | With the fixes, x86 passes every row on one machine. arm64 passed on two, before its newest fix. Calls are far too slow | The proof waits for them. Slices don't |
 | 7 | Guest sockets over host sockets act like Linux | None. A prototype runs before slice 8 | A packet stack |
@@ -1072,7 +1072,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 
 - **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back. On a Mac that works only by unmapping and mapping again, which leaves a hole in the guest's view for about 15 µs per 2 MiB, so the kernel must hold the memory back until the host answers. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
-- **How many processes there may be:** `RLIMIT_NPROC` isn't for root on Linux, and every program here is root. So a program can set it, and it holds nobody. Whoever brings users also has to count for it, threads too. A container's own limit, which Linux has as `pids.max`, comes with slice 9 or later. Until then only the machine's memory is a limit, so one container that forks without end can use up the memory of the others.
+- **How many processes there may be:** `RLIMIT_NPROC` isn't for root on Linux, and every program here is root. So a program can set it, and it holds nobody. Whoever brings users also has to count for it, threads too. A container's own limit, which Linux has as `pids.max`, comes with slice 9 or later. Until then the limits are the machine's memory, and 32,704 places for the stacks that running processes need in the kernel, for all containers together. So one container that forks without end can use up the memory of the others.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.

@@ -4,7 +4,7 @@
 //! Whom `kill` reaches once there are groups and sessions: a group with and without its leader, one in which everybody has ended,
 //! the caller's own, and everybody in every session. And a group whose processes fork all the time as the signal comes.
 
-use core::{arch::asm, hint::spin_loop, panic::PanicInfo};
+use core::{arch::asm, panic::PanicInfo};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -39,6 +39,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 const WRITE: u64 = number(1, 64);
 const READ: u64 = number(0, 63);
 const PIPE2: u64 = number(293, 59);
+const CLOSE: u64 = number(3, 57);
 const GETPID: u64 = number(39, 172);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
@@ -276,9 +277,54 @@ fn sessions(quiet: &Quiet) {
     say(b"  nobody is left ", kill(EVERYBODY, 0));
 }
 
-/// Its leader forks so many children, and each of them forks one.
-const FORKS: i64 = 40;
-/// A signal comes to the whole group at some moment of that. None of them ever ends by itself.
+/// So many of a group fork at the same time.
+const FORKERS: usize = 4;
+/// Each of them has so many children at most.
+const AT_ONCE: usize = 4;
+/// A pipe with a byte for each new child. Its parent writes that, so nobody has to wait until the child runs.
+struct Births([u32; 2]);
+impl Births {
+    fn new() -> Births {
+        let mut ends = [0u32; 2];
+        must(call(PIPE2, [ends.as_mut_ptr() as u64, 0]));
+        Births(ends)
+    }
+    fn one_more(&self) {
+        must(call(WRITE, [self.0[1].into(), b".".as_ptr() as u64, 1]));
+    }
+    fn waits_for(&self, mut so_many: u64) {
+        let mut to = [0u8; 64];
+        while so_many > 0 {
+            let most = so_many.min(64);
+            so_many -= must(call(READ, [self.0[0].into(), to.as_mut_ptr() as u64, most]))
+        }
+    }
+    fn close(self) {
+        for end in self.0 {
+            must(call(CLOSE, [end.into()]));
+        }
+    }
+}
+/// It forks for as long as it lives. Before each new child it kills its oldest, so a group never becomes large.
+fn forks_for_ever(quiet: &Quiet, births: &Births) -> ! {
+    let mut all = [0; AT_ONCE];
+    loop {
+        for child in &mut all {
+            if *child != 0 {
+                must(kill(*child, SIGKILL));
+                must(call(WAIT4, [*child as u64]));
+            }
+            *child = fork();
+            if *child == 0 {
+                quiet.sleeps()
+            }
+            births.one_more()
+        }
+    }
+}
+/// A signal comes to a whole group while several in it fork. They never stop with that. So it always comes in the middle, however fast
+/// this machine is, and each time after another number of children. Nobody there ends by itself: a child sleeps until its parent
+/// kills it, or until the signal comes.
 ///
 /// In every other round it's SIGHUP, and then a second one comes. Whoever has got the first one is ended by it. So the second one ends
 /// only those that the first one has missed.
@@ -286,26 +332,23 @@ const FORKS: i64 = 40;
 /// In between it's SIGQUIT, which may leave a core file. So a process has to take it itself, and until then another one may end it:
 /// signal(7). If that one misses somebody, this program waits for ever.
 ///
-/// In the end it says how many were missed, and whether any group was cut short in the middle, because otherwise nothing has been
-/// shown.
+/// In the end it says how many were missed, and whether each group had children when its signal came, because otherwise nothing has
+/// been shown.
 fn as_they_fork(quiet: &Quiet) {
-    let (mut missed, mut in_the_middle) = (0, false);
+    let (mut missed, mut in_the_middle) = (0, true);
     for n in 0..200 {
+        let births = Births::new();
         let leader = fork();
         if leader == 0 {
             setpgid(0, 0);
-            for _ in 0..FORKS {
+            for _ in 1..FORKERS {
                 if fork() == 0 {
-                    fork();
-                    quiet.sleeps()
+                    break;
                 }
             }
-            quiet.sleeps()
+            forks_for_ever(quiet, &births)
         }
-        setpgid(leader, 0);
-        for _ in 0..n * 500 {
-            spin_loop()
-        }
+        births.waits_for(1 + n / 2 % 20);
         let first = if n % 2 == 0 { SIGHUP } else { SIGQUIT };
         must(kill(-leader, first));
         if first == SIGHUP {
@@ -318,9 +361,11 @@ fn as_they_fork(quiet: &Quiet) {
                 break;
             }
             all += 1;
-            missed += (u64::from(status) != first) as i64
+            // Whoever forked it may have killed it just before the signal came.
+            missed += ![first, SIGKILL].contains(&status.into()) as i64
         }
-        in_the_middle |= (2..1 + 2 * FORKS).contains(&all)
+        in_the_middle &= all > 1;
+        births.close()
     }
     say(b"missed as they forked ", missed);
     say(b"  some were in the middle ", in_the_middle.into());

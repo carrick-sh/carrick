@@ -1,8 +1,8 @@
 # Building slice 3: programs from an image
 
-**The plan for slice 3. Nothing in it waits for the owner.** A thin version of signal handlers is built beside this slice, as a piece of its own. The owner has decided that, and also that slice 3's demonstration doesn't wait for it (3.13). The rules for every piece are in `SLICES.md`, under "Rules for every piece". Read those first. "D4.5" is section 4.5 of `DESIGN.md`. Where I write "my choice", that is what we build, until a piece shows that it is wrong.
+**The plan for slice 3, and what was built.** All pieces of section 3 are on `main`. Each says how its part works, and where that isn't what the plan wanted. The order of the work, and who needs whom, is the plan's. A thin version of signal handlers is a piece of its own beside this slice, and slice 3's demonstration doesn't need it (3.13). The rules for every piece are in `SLICES.md`, under "Rules for every piece". Read those first. "D4.5" is section 4.5 of `DESIGN.md`. Where I write "my choice", that is what we built, unless a piece says otherwise.
 
-**What I looked at.** `main` at `a04301f3d5`, and slice 2's ten pull requests, all merged together for a trial. The first of them, #4769, has landed since. "After slice 2" means that merged tree. It builds, and nobody has run a program in it. #4710 has changed a lot since then. What stands here about its interface and about the first stack is from `c0c55db659`.
+**What the plan looked at.** `main` at `a04301f3d5`, and slice 2's ten pull requests, all merged together for a trial. "After slice 2" means that merged tree. A line number with either is of that time.
 
 **How far to trust a statement.**
 
@@ -14,7 +14,7 @@
 | *(inferred)* | I concluded it, and nobody has tried it |
 | *(record: NAME)* | 3.0 has asked. The answer is in the record with this name, in `native/recorded-only`, and the record says which Linux it was: 7.0 for arm64, and 6.12 or 7.0 for x86-64. A test asks GitHub's Linux, which is 7.0, again in every run, but not about the official images |
 
-Everything that was traced or asked comes from **7.0.14 on x86-64 only**. Carrick answers like 6.12 where they differ, and I couldn't ask 6.12, nor any arm64 machine. So 3.0 has asked both again, and its records decide. The programs about files said the same on 6.12 on x86-64 at that time. Since then they ask more, and their records are from 7.0. **I built nothing, so no signature here has been compiled.** That is what 3.1 is for.
+Everything that was traced or asked comes from **7.0.14 on x86-64 only**. Carrick answers like 6.12 where they differ, and I couldn't ask 6.12, nor any arm64 machine. So 3.0 has asked both again, and its records decide. The records of the programs about files are from 7.0. **The signatures here are the plan's.** Where one differs from the code, the code is right.
 
 ## 1. What will work
 
@@ -28,16 +28,16 @@ That means: images are unpacked and mapped, programs find files by their paths a
 - Everybody is root until slice 7. An image that names another user in its settings isn't started (3.8).
 - `/dev/null` is the only device, and `/proc` and `/sys` are empty folders.
 - A program with threads (slice 4).
-- A signal's handler, until the thin version of handlers has landed. **A shell's pipelines and its `$(...)` don't need one, but `command & wait` does.** 3.13 has both cases.
+- A handler for a fault, and other parts of signals that the thin version leaves out. **What a shell needs works:** pipelines and `$(...)` do without a handler, and `command & wait` has one. 3.13 has both cases.
 
 ### 1.1 What I found, and what it changes
 
 1. **Reading an image needs no request to the host, so no page of an image is ever missing.** The design has decided that (`DESIGN.md`, section 1, "Container images are memory", and the counts of section 7). The host packs the image into one file, maps it into the VM, and the kernel reads it in place. Where a wait for the host could come one day, in slice 9, this slice only keeps the way open and tests it by injection (3.12).
 2. **Dynamic linking belongs to this slice.** All four programs of the demonstration want an interpreter and `libc.so.6` *(traced)*. In Alpine too, `/bin/sh` is a dynamically linked program *(traced)*. So `PT_INTERP`, and `mmap` of a file, are needed here. What slice 4 adds are threads. The third trace in `DESIGN.md`, section 5, and `program.rs:8` say the same, though section 7 of the design shows "a dynamically linked `sort --parallel=4`" as slice 4's own.
-3. **Every shell that I traced has a handler for SIGCHLD,** and returns from it with `rt_sigreturn`, which comes with handlers and not with this slice: dash, and busybox as Alpine and Debian build it. I ran the demonstration on real Linux with a filter that swallows `rt_sigaction`, so that no handler was ever there. It still prints the right lines, in dash, bash and Alpine's shell *(asked)*. But in dash and in Alpine's shell `seq 3 & wait` never came back, and I stopped it after 5 seconds. With handlers it ends at once. In bash it ends without them too.
+3. **Every shell that I traced has a handler for SIGCHLD,** and returns from it with `rt_sigreturn`, which came with the thin version of handlers (#4825) and not with this slice: dash, and busybox as Alpine and Debian build it. I ran the demonstration on real Linux with a filter that swallows `rt_sigaction`, so that no handler was ever there. It still prints the right lines, in dash, bash and Alpine's shell *(asked)*. But in dash and in Alpine's shell `seq 3 & wait` never came back, and I stopped it after 5 seconds. With handlers it ends at once. In bash it ends without them too.
 4. **What an `execve` costs by F5's way grows with the size of the files.** It copies every byte of every part. Nearly all of that is never written: a start of `true` touches 142 pages of its files and its memory, and writes to 21 of them *(asked)*. So the budget comes from mapping instead of copying, and then from the number of page faults (3.6).
 5. **`execpipe` isn't this slice's.** `DESIGN.md` lists it here, under "Must pass", but it calls `nanosleep`, and its table of the programs that come later than their row puts it in slice 4 for that reason. The second is right.
-6. **Nobody has written glibc's `fork` yet.** glibc calls `clone` with `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` *(traced)*. After slice 2, `clone` still answers ENOSYS for both, and `docs/linux.md` says so *(code: `process.rs:60–62`, `:86–91` after slice 2)*. The comments there call it a part of 2.4, but none of the ten pull requests has it. Debian's shell can't start a single program without it. So it gets a builder before 3.1. 3.11 describes it.
+6. **glibc's `fork` needs more than slice 2 has.** glibc calls `clone` with `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` *(traced)*. Debian's shell can't start a single program without it. It was built before 3.1 (#4910), and 3.11 describes it.
 7. **Standard input is the first request that waits for somebody outside as long as they like.** Sockets need the same thing in slices 7 and 8. So 3.10 builds what both need, once. While folding that in I found a case where a correct kernel would stop the machine: a `Close` that overtakes a `Recv` (3.10).
 
 ## 2. A thin version first
@@ -100,7 +100,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | **3.12** | "Not yet" and "no memory" at each place of this slice | 3.5, 3.6, 3.7, 2.8 |
 | **3.13** | The demonstration, the exact counts, two containers, the comparison with Docker | all of them |
 
-**Three things get builders before 3.1,** because programs from an image can't do without them. "What gets a builder before 3.1", below, says how each of them stands.
+**Three things come before 3.1,** because programs from an image can't do without them. "What this rests on", below, has them.
 
 **Who could do what.** A step is only an order.
 
@@ -121,7 +121,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | Piece | Its first cut | Not yet |
 |---|---|---|
 | 3.2 | `Packer` with folders and files, `Image::pack`, the image in the launch | links, devices, what carrick puts over each image, `carrick-oci` |
-| 3.3 | `of_image`, `root`, `lookup`, `attr`, `read`, `look_at`, `object` | `target`, `list`, `called`, `parent` |
+| 3.3 | `Node::root_of`, `lookup`, `attr`, `read`, `look_at`, `object` | `target`, `list`, `called`, `parent` |
 | 3.4 | A page of a private mapping over an image: read, and copied at a write | neighbours, shared mappings, SIGBUS, `mmap` of a descriptor |
 | 3.5 | An absolute path without links and dots; `openat` and `open` for reading; `read` and `close` of a file | all the rest |
 | 3.6 | A static program: its parts are mappings of the file | interpreter, `#!`, `execve` itself |
@@ -145,38 +145,30 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 
 **Everything is written once for both CPUs,** but for call numbers, `struct stat`, a few flags of `open` such as `O_DIRECTORY` and `O_NOFOLLOW` (`call.rs:251`), and `publish_code`.
 
-**The soft CPUs** need `Backend::map_image`. The one for arm64 has it once #4772 has landed, and looks into the images with `Images::bytes` *(code: `carrick-soft-arm64/src/machine.rs:91` after slice 2)*. No program has run from an image there yet, so `first_file` is its first test too. For x86-64 I found no soft backend in the library, only in the ladder. Its images come with #4601, which makes it one. The fake CPU maps the file as a real machine does (3.1). Miri can't map one, so there the image is a copy in memory (`in_miri` in `carrick-machine/src/ram.rs`), and `files.rs` and `images.rs` run on it with fewer rounds.
+**The soft CPUs** need `Backend::map_image`. The one for arm64 has it, and looks into the images with `Images::bytes`. Every pull request runs programs from our own images there. For x86-64 there is no soft backend in the library, only in the ladder. Its images come with #4601, which makes it one. The fake CPU maps the file as a real machine does (3.1). Miri can't map one, so there the image is a copy in memory (`in_miri` in `carrick-machine/src/ram.rs`), and `files.rs` and `images.rs` run on it with fewer rounds.
 
 **Every write of the host into the guest's memory** goes through `GuestRam::write`, or ends with `GuestRam::wrote` before anybody hears of it (#4769). Otherwise a soft CPU may run what was there before. In this slice that concerns only 3.10. An image is mapped before the kernel knows its place, and never changes.
 
-### What this rests on, and isn't on `main` yet
+### What this rests on
 
-**Slice 2's ten pull requests, in the order in which they land.** What counts is: #4769 before #4772; F5, families and signals in this order; #4759 after every new call; #4735 last.
+Slice 2's ten pull requests are all on `main`. This slice takes from them:
 
-| | Pull request | What this slice takes from it | Who needs it |
-|---|---|---|---|
-| 1 | #4769, the host says where it has written. **Landed** | `GuestRam::write` and `wrote`, `Images::bytes` | 3.10; the soft CPU |
-| 2 | #4772, the soft arm64 CPU | Pull requests can try arm64 without a Mac. Its `map_image`, and its list `NOT_YET` | each new test file |
-| 3 | #4761, the comparison with Docker | How two programs are timed in turns | 3.13 |
-| 4 | #4771, the storm | nothing | |
-| 5 | #4743, F5, `execve` | `new_program_for`, then `narrow`, `commit_space`, `begin_again`, `reopen`; `Loader` and `Steps`, which hear a kill in a long load; `place`; `Launch::payload` as a `Ref<Bytes>`; `Case::brings` as a list | 3.1, 3.6 |
-| 6 | #4775, families | `Member::begins_again`: a parent can't move a child into another group after its `execve`, and the end of the new program sends SIGCHLD | 3.6, 3.11 |
-| 7 | #4756, signals | `until_a_signal`, `breathe`, SIGPIPE, and what an `execve` makes of handlers | 3.5, 3.6, 3.10, 3.13 |
-| 8 | #4710, memory calls | One set of pages for each space, by address, in blocks of 512; `Space::change`, which lends out `Mappings`: whoever has them looks, chooses a place and maps, and nobody else changes anything meanwhile; `NewMapping`, with a `Mark` that only Linux's side understands; `Promise` and `begin_heap`, which are Linux's and in its `memory.rs`; `with_page`, which looks, lets go, takes what is missing, and looks again; the first stack of 8 MiB | 3.4, 3.6, 3.9 |
-| 9 | #4759, missing memory | `Stumble::{NoMemory, WaitOnce}`, and the list that names every call | 3.1, 3.12 |
-| 10 | #4735, slice 4's programs | From then on each program's record says what it does without each of its calls | 3.0 |
-
-**3.1 starts after number 9,** because `Launch`, `place`, `NewMapping` and the list of all calls change until then. 3.0 needs none of them. If #4735 lands while 3.0 is at work, 3.0's records get the part `refused` before it, and nobody records twice.
-
-**What gets a builder before 3.1.** This slice can't close without these three:
-
-| What | Where it stands | Who needs it |
+| Pull request | What this slice takes from it | Who needs it |
 |---|---|---|
-| glibc's `fork`: `clone` with `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` | None of the ten pull requests has it. `clone` answers ENOSYS, and the code calls it a part of 2.4. 3.11 says how it's built. It starts once #4775 has landed | 3.13, and every glibc program that forks |
-| A first stack of 8 MiB | On `main` it has 128 KiB beside what is on it at the start (`ROOM` in `load.rs`). #4710 has the 8 MiB *(code: `STACK` in `load.rs` at `c0c55db659`)*: all of it is mapped from the start, each page comes with its first touch, and 1 MiB below it stays free. So it only has to land | programs from an image, which count on it |
-| #4711: an arm64 program may read the CPU's ID registers, and gets `AT_HWCAP` | An open issue | Debian's `true` on arm64, so 3.6's second step: C libraries choose their code by these |
+| #4769, the host says where it has written | `GuestRam::write` and `wrote`, `Images::bytes` | 3.10; the soft CPU |
+| #4772, the soft arm64 CPU | Pull requests can try arm64 without a Mac. Its `map_image`, and its list `NOT_YET` | each new test file |
+| #4761, the comparison with Docker | How two programs are timed in turns | 3.13 |
+| #4771, the storm | nothing | |
+| #4743, F5, `execve` | `new_program_for`, then `narrow`, `commit_space`, `begin_again`, `reopen`; `Loader` and `Steps`, which hear a kill in a long load; `place`; `Launch::payload` as a `Ref<Bytes>`; `Case::brings` as a list | 3.1, 3.6 |
+| #4775, families | `Member::begins_again`: a parent can't move a child into another group after its `execve`, and the end of the new program sends SIGCHLD | 3.6, 3.11 |
+| #4756, signals | `until_a_signal`, `breathe`, SIGPIPE, and what an `execve` makes of handlers | 3.5, 3.6, 3.10, 3.13 |
+| #4710, memory calls | One set of pages for each space, by address, in blocks of 512; `Space::change`, which lends out `Mappings`: whoever has them looks, chooses a place and maps, and nobody else changes anything meanwhile; `NewMapping`, with a `Mark` that only Linux's side understands; `Promise` and `begin_heap`, which are Linux's and in its `memory.rs`; `with_page`, which looks, lets go, takes what is missing, and looks again; the first stack of 8 MiB | 3.4, 3.6, 3.9 |
+| #4759, missing memory | `Stumble::{NoMemory, WaitOnce}` | 3.1, 3.12 |
+| #4735, slice 4's programs | Each program's record says what it does without each of its calls | 3.0 |
 
-**And one thing that 3.5 needs:** no fork comes between two files of one call (#4653). `Files::open_new` reserves numbers for that *(code: `descriptors.rs`)*, and 3.5 only uses it. The test for the rest is #4780, a draft.
+Programs from an image also need three things that no piece here builds, but for the first, which 3.11 describes: glibc's `fork` (`clone` with `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`, #4910); a first stack of 8 MiB, of which each page comes with its first touch, and 1 MiB below it stays free (#4710); and that an arm64 program may read the CPU's ID registers and gets `AT_HWCAP`, because C libraries choose their code by these (#4711).
+
+**And one thing that 3.5 needs:** no fork comes between two files of one call (#4653). `Files::open_new` reserves numbers for that *(code: `descriptors.rs`)*, and 3.5 only uses it.
 
 ### The rule for what isn't written yet
 
@@ -198,7 +190,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 | **Slice 7:** users | The permission check takes who asks. In this slice that is always root |
 | **Slices 7 and 8:** sockets | 3.10 builds the receiving half of a stream so that a connection can take it over: `Inbox` without a lock or a request in it, one gate for both directions, and a `Close` that may overtake what is out |
 
-**What a kill does while a read waits.** Today nothing here waits, but the order is fixed now: a `read` holds the file's position while it waits, a kill ends the wait with `Ended::Killed`, the position hasn't moved, the lock is given back, and the call returns `Early::Dying`. A second process that waits for the same position is killed the same way, because `Mutex::with` returns `Ended` (`crates/carrick-sync/src/lock.rs:176`). 3.12 tries both by injection.
+**What a kill does while a read waits.** Nothing here waits for a host yet, but what must hold is fixed. A `read` of a file has claimed its stretch and holds nothing (3.5). A kill ends its wait with `Ended::Killed`, and the call returns `Early::Dying`. A list of a folder has the folder's position while it waits (3.7), and a kill ends that wait too, so the next one gets its turn. 3.12 tries both by injection.
 
 ---
 
@@ -233,9 +225,9 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 **And one image of our own,** `yardstick`, that a test builds from a folder and from layers (`src/yardstick.rs`). It has links in chains and circles, hard links, an unreadable file, scripts, a folder with several thousand names, names of 255 bytes, and names that aren't UTF-8. In its folder form everybody's owner is whoever built it, and it can read everything, or it couldn't be packed. A Mac's file system can't hold all of these names in a folder, so there the test builds it with `Packer` alone.
 
-**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong. `scripts/official-images.sh` runs all tests that need these images, and no other command does. The night runs it. **No arm64 machine has run their programs on carrick yet.** The records for arm64 are real Linux's. GitHub's arm64 machines have no virtual machines, and an image becomes one archive with Docker's help, which a Mac may not have. A Mac without Docker needs the folder `archives` of an arm64 Linux with Docker where the script's first two tests have run, below the folder that `CARRICK_IMAGES` names. The archives' names come from the images' digests, so nobody has to rename them. Then `official-images.sh` runs the programs there on carrick. Once the ladder lets `carrick-oci` put the layers together, a Mac needs only the registry.
+**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong. `scripts/official-images.sh` runs all tests that need these images, and no other command does. The night runs it. **On arm64 only a Mac runs their programs on carrick,** and only when somebody starts the script there: 3.13 says what has run. The records for arm64 are real Linux's. GitHub's arm64 machines have no virtual machines. The tests put an image's layers together with `carrick-oci`, as carrick does for whoever runs an image, so a Mac needs only the registry, and no Docker. Whether Docker puts them together the same way is a question of its own: `crates/carrick-oci/tests/oci/docker.rs` compares the two on Linux.
 
-**Before 3.8 can pack layers,** 3.6 already needs Debian's `true`. So 3.0 also keeps each image as one archive, from `docker export`. As soon as 3.2 has landed, somebody unpacks it on Linux, as root, and `Image::pack` makes the packed file from that folder. `Image::open` reads that on any machine, also on a Mac: the file belongs to a CPU, and not to a host. It has root as everybody's owner, which doesn't matter yet. When 3.8 has landed, all of this goes.
+**Before 3.8 could pack layers,** 3.0 kept each image as one archive, from `docker export`, and the tests packed that. Nothing does this any more: 3.8's own way has taken its place.
 
 **arm64 is traced too,** in both images, on 7.0 *(traced, <https://github.com/carrick-sh/carrick/issues/4805#issuecomment-8038138377>)*. In the place of `access`, `stat`, `dup2`, `pipe` and `fork` it has `faccessat`, `newfstatat`, `dup3`, `pipe2` and `clone`. Three things differ otherwise:
 
@@ -283,7 +275,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 *Files:* the new crate `carrick-files`; in `carrick-mem` the types of 3.4; `carrick-wire/src/{boot,command,slot,record,end}.rs`; `carrick-kernel/src/{control,role}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `signal.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,payload}.rs`; the ladder's `tests/interface/`, `tests/stumble.rs`; and the lines elsewhere that name `Recv` or `Close` and wouldn't build otherwise (`stream.rs`, `jobs.rs`, the tests' hosts).
 
-**This piece writes types and stubs, and nothing that does something,** but for the four things at its end. What stands here as a signature is what I expect to compile, and I haven't compiled it. If one doesn't, change it here, and say so in the pull request.
+**This piece writes types and stubs, and nothing that does something,** but for the four things at its end. What stands here as a signature is the plan's, and the code may say it a little differently.
 
 **What an image is to the kernel.** The launch says where one is. That is neutral, so it's in the command and not in the payload that only Linux reads:
 
@@ -449,8 +441,8 @@ pub struct First<'a> {
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
 
 1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise. Since #4994 there is no such list: a call gets its file in `calls` when somebody writes it.
-2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
-3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen exactly as many. Until 3.10 it always has, and a kernel that says fewer or more is broken.
+2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. As an `UnknownCall` nobody could tell it from a call that isn't written. A stop and a core file go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
+3. **The kernel counts what `Close` says in `after`,** and the host checks it. How the host answers `Recv` and `Close` came with 3.10.
 4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
 
 *Tests:* `images.rs` and `line.rs` in the ladder take a launch with an image all the way to a program. 3.3 has a toy that opens a flat name, and 3.4 to 3.6 have the others: a Linux walk, and an `mmap` of a node.
@@ -615,7 +607,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 | the page is behind the end of the object | the program did something wrong: SIGBUS | the same |
 
 - **The code is ready for the first two rows.** `PageSlot` can already hold an image's page, which is never counted or freed, and `is_shared` says that it's everybody's (`crates/carrick-mem/src/frames.rs`, #4710). So a later write finds `Found::Shared` and copies, a fork shares it for nothing, and `munmap` takes it out like any other *(code)*.
-- **Cutting and joining.** 2.2 joins two neighbours that are alike in rights, mark and kind (`is_like` in `space.rs`, #4710). Two mappings of a file are alike only if they are of the same object, and the second goes on in it where the first ends. A part that is cut off begins further on in the object, so its `first` moves with it.
+- **Cutting and joining.** 2.2 joins two neighbours that are alike in rights, mark and kind (`goes_on_in` in `space.rs`). Two mappings of a file are alike only if they are of the same object, and the second goes on in it where the first ends. A part that is cut off begins further on in the object, so its `first` moves with it.
 - **What is new is that "shared" no longer always means "copy at a write".** In a shared mapping, all have the same frame, and all may write. A fork must not take `write` away there. `mapfixedfork` needs that.
 - **The place of a page says so, and not its mapping.** This plan wanted `repair` and `rights_now` to ask the mapping. Now there is a third kind of `PageRef` beside `Ram` and `Image`: `Everybodys`. The place is what a fork copies and what an entry is made from, so whoever has it needs nothing else, and no caller can forget to ask. That holds for a fork too: since #4915 it goes over blocks and not over mappings, and one block can have both kinds of pages. **They also share one list of places then.** So whoever asks if a page is only its own asks first if it's everybody's, and only then who else has the list.
 - **An empty file has a place, but maybe no page.** `/etc/resolv.conf` is empty and always the last. If the data fills its last block exactly, its place is the end of the image, and `ImageBytes::frame` finds nothing there. That isn't damage. Its object has no pages, and nobody asks for a frame.
@@ -627,7 +619,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 - **SIGBUS.** `Trouble` gets a second case, `PastTheEnd`. `rosharedbus` wants the signal. When the kernel itself copies there, it's EFAULT as before (mmap(2), and read(2) for the call). So `AccessError` stays as it is, and what a touch can end with is a type of its own, `TouchError`.
 - **The rest of a file's last page.** The packed file promises zeros there. If a damaged one has something else, the page isn't shown: the program gets a copy with the file's own bytes, and zeros behind them.
 
-**Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one number in one place, `Sys::pages_at_once`, and 1 means none. *Only a read brings them.* The first write to a page that is there already costs a flush, and to one that isn't it costs none. So a program that writes to its data gets only the page that it writes to. *A damaged last page doesn't come along* either: it's copied when somebody touches it.
+**Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one number in one place, `Sys::pages_at_once`, and 1 means none. The kernel uses 1. *Only a read brings them.* The first write to a page that is there already costs a flush, and to one that isn't it costs none. So a program that writes to its data gets only the page that it writes to. *A damaged last page doesn't come along* either: it's copied when somebody touches it.
 
 **How far a touch may go is said in one place,** `Layout::nearby` in `space/nearby.rs`: as far as the mapping, the 2 MiB, and whatever a move is taking away just now. Only it makes a `Nearby`, and whoever puts an entry beside the touched page needs one. That goes for a file's neighbours, for new memory, and for a new child that reads what its parent has.
 
@@ -807,7 +799,7 @@ pub(crate) struct Next(pub Position);
 - **`chdir`, `fchdir`, `getcwd`.** The working folder is a node. `fchdir` takes the one that a descriptor has, also after `O_PATH`. Whatever is no folder is ENOTDIR, a pipe too *(record: `fchdir`)*. It was meant for slice 6, but Debian's `find -exec` finds nothing if it's refused *(asked, #4941)*. `getcwd` goes up by `parent` and `called` to the process's root, and puts the names together from the last to the first. It returns the length with the zero. Too small a buffer is ERANGE, and that comes before a bad address. It gives up with ENAMETOOLONG above 4096 bytes, before both *(asked)*.
 - **`readlink`, `readlinkat`** cut without a word. A size of 0 is EINVAL, before anybody looks at the path.
 
-*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`, `a_descriptor_knows_whether_it_closes`; `a_program_goes_into_a_folder_and_reads_a_link`, `an_open_folder_is_a_place_to_go`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_hole_behind_the_first_stretch`, `a_long_read_is_killed`, `a_signal_ends_a_long_read`, `a_seek_says_where_it_goes`, `a_read_never_goes_behind_the_last_place`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `OnlyAPlaceIsAFolder`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `OpenatForgetsCloexec`, `ALinkToNothingIsNew`, `NoFollowFollows`, `AProcessCanBeInAFile`, `APlaceIsNoFolderToGoTo`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ALaterHoleTakesItsStretch`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `ALongReadIsDeafToSignals`, `PreadMovesThePosition`, `AFolderHasNoFarPlaces`, `NoBytesOfAFolder`. *Noticed by our programs too:* `O_CLOEXEC` that nobody keeps (`paths`), and zeros behind the bytes of a short read (`readfile`). Somebody changed these answers of real Linux on their way to the program, and it said something else than its record.
+*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`, `a_descriptor_knows_whether_it_closes`; `a_program_goes_into_a_folder_and_reads_a_link`, `an_open_folder_is_a_place_to_go`, `a_child_and_a_new_program_have_the_folder`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_hole_behind_the_first_stretch`, `a_long_read_is_killed`, `a_signal_ends_a_long_read`, `a_seek_says_where_it_goes`, `a_read_never_goes_behind_the_last_place`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `OnlyAPlaceIsAFolder`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `OpenatForgetsCloexec`, `ALinkToNothingIsNew`, `NoFollowFollows`, `AProcessCanBeInAFile`, `APlaceIsNoFolderToGoTo`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ALaterHoleTakesItsStretch`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `ALongReadIsDeafToSignals`, `PreadMovesThePosition`, `AFolderHasNoFarPlaces`, `NoBytesOfAFolder`. *Noticed by our programs too:* `O_CLOEXEC` that nobody keeps (`paths`), and zeros behind the bytes of a short read (`readfile`). Somebody changed these answers of real Linux on their way to the program, and it said something else than its record.
 
 *Leaves out:* `openat2`, `chroot`, mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 
@@ -819,9 +811,9 @@ pub(crate) struct Next(pub Position);
 
 *Files:* `carrick-guest-linux/src/{exec,load}.rs`; `carrick-linux-abi/src/{program,stack}.rs`.
 
-**What it costs now** *(code, #4743)*. `place` goes over the program's parts, and `put_part` maps each as new memory, copies all of its bytes in pieces of 512, and then sets its rights. So text that nobody will ever write is copied, and has a frame for each page. That was right for one small static program. It's wrong here: glibc's `libc.so.6` alone has 1,995,216 bytes.
+**Why the parts are mapped and not copied.** With F5's way (#4743) text that nobody will ever write is copied, and has a frame for each page. That was right for one small static program. It's wrong here: glibc's `libc.so.6` alone has 1,995,216 bytes.
 
-**What it will cost.** I took all pages of a program away, and counted what each start touches again *(asked: real Linux, Debian's programs, without their stacks)*:
+**What a start touches on Linux.** I took all pages of a program away, and counted what each start touches again *(asked: real Linux, Debian's programs, without their stacks)*:
 
 | Program | Pages touched | Written | Faults, if each brings one page | … 8 pages around | … 16 | … 32 |
 |---|---|---|---|---|---|---|
@@ -843,6 +835,18 @@ pub(crate) struct Next(pub Position);
 | `FrameOut` | the pages that it writes, its page tables, blocks and stack. The test has the number for one program, and a second program with ten times the text has the same |
 | `PageCopied` | only pages that it writes |
 | `Fault` | the number for each of the programs above, after section 4, item 1 |
+
+**What it costs on carrick,** with one page for each fault. This is what Debian's dash pays for one such command on a machine with one CPU: `(:)` with its `fork`, the programs with `vfork` and `execve`, and the end of the child each time. The numbers are in `COSTS` in `tests/images/closing.rs`, as x86-64 / arm64:
+
+| Command | `Fault` | `Flush` | `PageCopied` | `FrameOut` |
+|---|---|---|---|---|
+| `(:)`, a fork alone | 27 / 29 | 11 / 14 | 10 / 11 | 23 / 24 |
+| `/bin/true` | 135 / 117 | 6 / 11 | 11 / 10 | 35 / 32 |
+| `seq 1000` | 168 / 155 | 6 / 11 | 11 / 10 | 37 / 34 |
+| `head` | 181 / 165 | 6 / 11 | 11 / 10 | 38 / 35 |
+| `perl` | 513 / 463 | 10 / 15 | 32 / 31 | 124 / 130 |
+
+**Where the budget is held.** `a_start_costs_exactly_this` has all five for a start of our own `costs`, on one CPU and on two, and every pull request runs it. `what_a_start_costs` has them for programs of Debian, and runs at night, because those come from a registry.
 
 **What has to be cached to stay under Docker's time? Nothing new.** The image's pages are already in the machine's memory, and each start maps the same ones. *What I'd not build without a measurement:* a parsed form of the program's head (reading it is one look at a page that is there), and page tables that several programs share.
 
@@ -893,7 +897,7 @@ pub const HEAD: usize = 4096;
   - **A folder of `PATH` that doesn't begin with a slash** isn't one to look in. Docker refuses a program that it finds there.
   - **The program hears the name as somebody wrote it,** and `AT_EXECFN` is the path that was found.
   - **If the working folder isn't there, Docker makes it,** even on a read-only root. We can't until slice 6. Until then it's `StartError::NotFound`. For `docs/linux.md`.
-- **The first stack.** Its 8 MiB come with #4710. #4520 has the entries that are missing. For glibc and musl on x86-64, I saw none that they can't do without *(inferred: `rseq` and the vDSO are optional, and the loader finds its own place)*. On arm64 they need #4711, which gets its builder before 3.1.
+- **The first stack.** Its 8 MiB come with #4710. #4520 has the entries that are missing. For glibc and musl on x86-64, I saw none that they can't do without *(inferred: `rseq` and the vDSO are optional, and the loader finds its own place)*. On arm64 they need #4711.
 - **`execve` from a path** uses 3.5's walk. The error of the walk comes before those of the strings, as in F5. `execfatalstatus` and `execvenonutf8` are its yardstick, and `forkserial` with 2.4.
 - **STACK.** F5's deepest path takes about 9,430 bytes on x86-64 and 8,610 on arm64, of the 12 KiB that are allowed (#4743). The walk ends before the loading begins, so the two don't add up. The head and the interpreter's path go into the heap, not on the stack. An `execve` with an interpreter, and a launch with a script, take between 7 and 8 KiB on x86-64 *(measured on KVM, with `MOST` in `stacks.rs` at 7,168 and at 8,192)*. On arm64 nobody has measured it yet.
 
@@ -905,7 +909,7 @@ pub const HEAD: usize = 4096;
 
 *Leaves out:* a vDSO (D7: until slice 4 has measured clocks); `execveat`; exec beside other threads (slice 4); programs of other users (slice 7).
 
-*Done when* Debian's `true` and Alpine's run on both CPUs, 3.0's program `scripts` passes, and the budget's counts are exact. That program and its records come to `main` with #4833. Until then the tests in `chain/tests.rs` and in `tests/stack.rs` ask the same.
+*Done when* Debian's `true` and Alpine's run on both CPUs, 3.0's program `scripts` passes, and the budget's counts are exact. The tests in `chain/tests.rs` ask the same as `scripts`.
 
 ---
 
@@ -992,7 +996,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 - **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine, with `as_root()`. Once programs can run as others, that will mean the same as now.
 - **What nobody looks at yet:** the signal that ends the program, volumes and ports. A working folder that isn't in the image makes the start fail with `NotFound` (3.6). Docker makes one, as its documentation of `WORKDIR` says.
 
-**The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It has folders of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same one *(tried)*. If Rust's bare target isn't installed, the build stops with the command that installs it. Flags and profile of whoever builds the crate stay out: `-C overflow-checks=off` would give a kernel that doesn't stop when a number wraps, and nobody would hear of it *(tried)*. A Cargo config file in any folder above can say the same, so the script says each key of our own profile again, in a config file on the command line, which counts most. It uses `cargo install`, because `cargo build` first looks for every crate that our tests use, and asks the internet for them. The kernel needs none. Under Miri no machine can start, so there is no `linux()`. *Built on its own, before the layers.*
+**The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. A caller can still read a file from disk, with `System::from_kernel_file`. A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It has folders of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same one *(tried)*. If Rust's bare target isn't installed, the build stops with the command that installs it. Flags and profile of whoever builds the crate stay out: `-C overflow-checks=off` would give a kernel that doesn't stop when a number wraps, and nobody would hear of it *(tried)*. A Cargo config file in any folder above can say the same, so the script says each key of our own profile again, in a config file on the command line, which counts most. It uses `cargo install`, because `cargo build` first looks for every crate that our tests use, and asks the internet for them. The kernel needs none. Under Miri no machine can start, so there is no `linux()`. *Built on its own, before the layers.*
 
 *Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `whoever_packs_next_deletes_the_half`, `a_clean_up_waits_for_whoever_packs`, `a_clean_up_takes_what_nobody_can_name`, `a_packed_file_has_what_the_tree_has`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`, `HalvesPileUp`, `TwoPackAtOnce`, `TheNextFileWillDo`.
 
@@ -1006,11 +1010,11 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 *Files:* `carrick-mem/src/{space,list}.rs`, `carrick-guest-linux/src/memory.rs`, `carrick-linux-abi`'s flags and advice.
 
-*This plan is from 25 December 2026, and this text says what was built: `mremap`, and `madvise` on top of 3.4. Only a program's own data still waits for 3.5.* Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. Those questions are the programs `remaps` and `advice`, with records.
+*This text says what was built: `mremap`, and `madvise` on top of 3.4, also over a program's own data.* Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. Those questions are the programs `remaps` and `advice`, with records.
 
 **Who calls them** *(traced on Debian 13)*. `mremap` comes from glibc's `realloc`, always with `MREMAP_MAYMOVE` alone: 98 times in `bash -c 'x=$(seq 100000)'`, two or three times in dash, 57 times in a small Python program. Of all advice I saw only `MADV_DONTNEED` and `MADV_FREE`: in `sort` with a large file, `curl`, Python and `rustc`. `gcc`, `git`, `tar`, `xz` and `openssl` gave none.
 
-**So it comes in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing waited for the loader that maps a program from its image (3.6): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. `advice data` holds it to that.
+**So it came in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing needed the loader that maps a program from its image (3.6): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. `advice data` holds it to that.
 
 **We follow the newest stable Linux** (#4936). What may be different there is marked *(version)*. Real Linux 7.0 and 7.3 have been asked one of these questions, and 6.12 all of them.
 
@@ -1126,7 +1130,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 1. **An `mremap` that can't work changes nothing.** Linux may have emptied the new place and cut the end off by then. docs/linux.md says so.
 2. **A move that has begun goes on to its end,** also after a kill. A child of `vfork` has its parent's memory (#4923), and half a move would help neither. It lets go of its locks between two blocks. `munmap` in such a child has the same question, and #4923's builder knows. `forget` is like `munmap`: a kill stops it between two pieces.
-3. **The piece is split,** with `mremap` first and `madvise` after 3.4. The program's own data comes with 3.5.
+3. **The piece is split,** with `mremap` first and `madvise` after 3.4. The program's own data came with 3.6.
 4. **`MADV_DONTNEED` without memory for a list is EAGAIN,** and nothing has changed.
 5. **`WIPEONFORK` stays unwritten,** ENOSYS and counted. This was also decided for `DONTFORK`, but `mmapv8align` and `mmaptrimprotect` pass only if the answer is 0, and 3.4 leaves both to 3.9. They do what a trace of `node` showed, when it takes memory at its start. 0 without doing it would be a wrong answer, and doing it is a small thing. So it gets built, with `DOFORK`. `advice stays` asks for `DONTFORK` alone. `advice children` asks for both, and stays on the list of unfinished cases.
 
@@ -1154,7 +1158,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 | What is promised | `a_promise_is_for_one_mapping`, `promises_are_kept_as_a_list_says` | `AGrownPartIsFree`, `BothPlacesShareAPromise` and three more |
 | **`madvise`:** any `forget` in between leaves what the table says, for parent and child, also over a file or shared memory. A copy may leave mappings out | `random_moves_keep_every_byte`, `random_programs` | the next three rows have them |
 | Whoever forgets finds zeros, and its parent or child keeps the page. Without memory for a list nothing is forgotten | `a_relative_keeps_what_another_forgets` | `WhatIsForgottenMayStay` |
-| Whoever goes through such pages in order finds zeros, also in those that a touch before them has brought | `what_comes_in_order_after_a_forget_is_new` | none yet: a touch brings one new page until #4821 |
+| Whoever goes through such pages in order finds zeros, also in those that a touch before them has brought | `what_comes_in_order_after_a_forget_is_new` | none of its own |
 | All memory of the pages goes back, with the list and the page table of an empty block | `what_is_forgotten_goes_back` | `ForgottenBlocksStay` |
 | Once the call is back, no CPU reads what was there | `a_forgotten_page_is_gone_everywhere` | `AForgetDoesntFlush` |
 | It flushes as often as an `unmap`, and not at all if nobody has touched the pages | `a_forget_flushes_as_an_unmap_does` | none: the pieces are those of `unmap` |
@@ -1167,7 +1171,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 | A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `programs_from_the_manuals` with `advice stays` | `AChildGetsWhatStays` |
 | No memory is promised for it either. `DONTNEED` keeps a promise | `a_promise_is_for_one_mapping` | `WhatStaysIsPromisedToo` |
 
-*On KVM:* one row for a `realloc` that grows to 256 MiB, beside Docker, at the end of the slice.
+*Not built:* a row for a `realloc` that grows to 256 MiB, beside Docker on KVM.
 
 *Leaves out:* `msync` (slice 6), `mlock`, huge pages. `mincore` came with 3.11's small calls.
 
@@ -1210,7 +1214,7 @@ pub enum Found { Bytes { first: u64, count: u32 }, Nothing, Over, Broken(HostErr
 
 - **An input that nobody reads costs no `Recv`,** and carrick takes nothing from the embedder's terminal that no program has asked for. Only the ring is there from the start, 64 KiB as for an output.
 
-**One gate for a stream, and not two.** Today `Channel` has `out` and `incoming` *(code: `stream.rs`)*. But two things concern both directions: whether the host has opened the stream, because no `Recv` may go out before that, and whether any program still has it, because none may go out after that. With two gates, each would be two holds in an order that matters. With one it's one hold. A connection needs that too: its pending error belongs to both directions. So:
+**One gate for a stream, and not two.** Two things concern both directions: whether the host has opened the stream, because no `Recv` may go out before that, and whether any program still has it, because none may go out after that. With two gates, each would be two holds in an order that matters. With one it's one hold. A connection needs that too: its pending error belongs to both directions. So:
 
 ```rust
 pub(crate) struct Channel<S: Sys> {
@@ -1247,7 +1251,7 @@ pub enum Way { In, Out }
 
 *One node for both directions, and not two* (2026-12-24). Whatever the channel may ask for, it does the same with the answer, so one wait is enough. It also keeps a stream small. With a second node a channel had 584 bytes and took a piece of 1,024 from the heap, twice as much as before. `no_stream_left_is_no_memory` noticed: the memory came to an end before the numbers did.
 
-**A read** goes as a write does today:
+**A read** goes as a write does:
 
 1. It waits for its turn. One reader has it at a time, and the others queue for it. So two processes never mix their bytes, and nobody has to count who waits.
 2. If there is nothing, it says `want`, keeps the turn and waits for `Bytes`. The channel's own node hears that something may be asked for, and starts the `Recv`.
@@ -1259,7 +1263,7 @@ pub enum Way { In, Out }
 - **The end stays the end,** and each later `read` says 0 again. For a terminal that isn't so on Linux, but there are none until slice 7.
 - **A broken input is EIO,** each time, after the bytes that had come. It's never 0, because then half a file looks like a whole one. `write.rs`'s `early` makes EPIPE of `Closed`, so a read needs a line of its own.
 
-**Why `Recv` names a ring.** Until now it had one piece of memory (`into`). If the free part of the ring lies partly at its end and partly at its beginning, one piece could be a single byte. So it says ring, first byte and room, as `Send` says ring and first byte. The host fills one or two pieces with one call.
+**Why `Recv` names a ring,** and not one piece of memory. If the free part of the ring lies partly at its end and partly at its beginning, one piece could be a single byte. So it says ring, first byte and room, as `Send` says ring and first byte. The host fills one or two pieces with one call.
 
 **Why `Close` has a number.** This is the first time that two requests of a stream are out together: a `Recv` that nobody answers, and the `Close` that ends it. A stream's requests may start on different CPUs, and each CPU has an outbox of its own:
 
@@ -1334,9 +1338,9 @@ impl Room {
 
 *Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs`, `users.rs` and `machine.rs` (all new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
 
-**glibc's `fork` comes first,** as a pull request of its own that lands before 3.1 (#4910). glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
+**glibc's `fork` came first,** as a pull request of its own (#4910). glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
 
-- **`CLONE_CHILD_SETTID`:** the child has its own number at that place in *its* memory before its program goes on. The parent's memory doesn't change. A bad place is no error: the child is there, and nobody hears of it. `PlaceInTheChild` in `args.rs` is made for this, and has nobody who writes there yet *(code)*.
+- **`CLONE_CHILD_SETTID`:** the child has its own number at that place in *its* memory before its program goes on. The parent's memory doesn't change. A bad place is no error: the child is there, and nobody hears of it. `PlaceInTheChild` in `args.rs` is made for this *(code)*.
 - **How.** The parent puts the place into the child's `process::OfThread`. In the hold in which the family's `commit` makes the child known, it posts the child an alert of its own, `BEGINS`, beside 2.7's `SIGNAL`. A thread looks at its alerts before its program's first instruction (`may_go_on` in `thread.rs`), and `LinuxThread::attention` then takes the place out and writes there. So the child does it itself, on its own page, with its own copy at the first write. The core needs nothing new. `ThreadRole::begins` won't do, because only the first thread of a launch gets it *(code: `role.rs`)*.
 - **`CLONE_CHILD_CLEARTID`:** when the thread ends, the word becomes 0, but only if somebody else has the same memory (set_tid_address(2)). That means the whole of it: with only a shared mapping the word stays, as `forks_like_glibc-shared` has asked. Before slice 4 only `vfork` makes two programs with one memory. So it's accepted, and nothing is kept, as `set_tid_address` does today *(code: `start.rs`)*.
 - **`CLONE_PARENT_SETTID`:** the same number in the parent's memory, once the child is known and before its first instruction. So a child in the same memory, as threads will be in slice 4, finds it at its first look. Real Linux had it there 5,000 times of 5,000, and clone(2) only promises it before the call is back. And whoever else has the parent's memory never finds a number of nobody, though the parent is killed on the way: real Linux left 1,455 numbers after 3,300 kills, each with a child. So the child waits at a gate of its own (`begins` in `family.rs`), with the same alert, and the parent opens it once the number is there, or can't be. glibc's `fork` doesn't ask for it, but its yardstick does. A bad place is no error here either.
@@ -1374,9 +1378,9 @@ impl Room {
 | `rseq` | ENOSYS, and not counted (below) |
 | `getgroups` | Root's group, and no other. A program that has no room hears how many there are, whatever its place is. A negative room, or one that is too small, is EINVAL before the place is looked at *(asked)* |
 | `statfs` `fstatfs` | Which kind of file system, how large it is, and that nothing is free. A path's mistakes come before a bad place. `fstatfs` also takes a descriptor from `O_PATH` *(asked)*. An image has a kind of its own, because none of Linux's is like it: `docs/linux.md`. The device numbers are those that `stat` says |
-| `socket` | EAFNOSUPPORT for every family. An unknown flag beside the type is EINVAL before that *(asked)* |
+| `socket` | EAFNOSUPPORT for every family. An unknown flag beside the type is EINVAL before that. So is a type that there isn't, for a number that Linux could give a family *(asked)* |
 | `getpeername` | ENOTSOCK for whatever is open, and EBADF for the rest and for `O_PATH` *(asked)* |
-| `mincore` | One byte for each page. It looks at 64 pages in one hold of the list, writes what it has seen, and gives way after 2 MiB. So a hole is ENOMEM, and the program has what is before it *(asked)*. A range that isn't all in the user half is ENOMEM before anything is written, and a place that begins outside of it is EFAULT *(asked)*. No page comes by it, and it says nothing of others: a page of an image is always there, and one of shared memory is there for everybody |
+| `mincore` | One byte for each page. It looks at 64 pages in one hold of the list, writes what it has seen, and gives way after 2 MiB. So a hole is ENOMEM, and the program has what is before it *(asked)*. Before anything is written, a range that isn't all in the user half is ENOMEM, and then a place that isn't all in there is EFAULT, even for no page *(asked)*. No page comes by it, and it says nothing of others: a page of an image is always there, and one of shared memory is there for everybody |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
 - **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
@@ -1391,7 +1395,7 @@ impl Room {
 
 *Tests:* `a_clock_never_goes_back`: the clock stands still, and two CPUs show the same. `each_clock_shows_its_time`, to the nanosecond. `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. For the older calls `the_older_calls_show_the_wall_clock`, `a_bad_place_for_the_zone_keeps_the_time`, and `clocks older` on real Linux too. For the beginning `a_counter_begins_with_its_machine` in each backend, `two_cpus_never_see_time_go_back` on a Mac and on the soft CPU for arm64, `every_cpu_begins_at_the_same_tick` and `two_cpus_differ_as_the_hosts_do` on KVM, and `a_machines_clock_begins_with_it` with a program. For the loader `the_closest_look_counts`, and for the sum `a_year_is_right_to_the_nanosecond`. `users`, `sched_getaffinity` and `no_new_privs` ask real Linux about the calls that they are named after. How many CPUs there are, only the fake CPU's machine can say: `a_program_hears_of_each_cpu`. So it is with the memory and the processes of `sysinfo`: `a_program_hears_what_its_machine_has`. `linuxs_uptime_is_a_clock_too` and `a_machines_uptime_is_a_clock_too` compare its first number with the clock. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `EveryClockIsSlow`, `ABadClockIsABadAddress`, `AnyTimeIsCpuTime`, `MicrosecondsAreNanoseconds`, `TheZoneComesFirst`, `TheTimeIsOnlyAnswered`, `TheFirstLookCounts`, `ATickIsWholeNanoseconds`, `ItBeganWithTheHost`, `TheWallGoesByTheHosts`, `OnlyTheFirstCpuBegins`, `TheOtherCpusAreAhead`. For the other calls: `ADifferentUserIsFine`, `TheFirstCpuIsForgotten`, `ThereIsAWayBack`, `RseqIsOnAtFirst`, `ASecondCountsOnceItIsOver`, `AllMemoryIsFree`, `OnlyWhoeverAsksCounts`, and others beside them.
 
-*Tests of the six calls that Debian's programs ask for by the way:* `getgroups`, `statfs`, `no_sockets` and `mincore` ask real Linux, `statfs-links` asks it about links, and `half_there` about the record of `statfs`. What an image calls itself can't be a record, so `a_file_system_says_what_it_is` has it, and `whatever_is_in_a_tree_knows_how_much_there_is` counts its files. `a_long_change_gives_way` has a long `mincore`. *Planted:* `NoRoomIsTooLittle`, `LessThanNoRoomIsRoom`, `StatfsStopsAtALink`, `TheNullDeviceIsAPipe`, `AnImageCanBeWritten`, `BlocksAreBytes`, `NobodyCountsTheRoot`, `ASocketTakesAnyFlag`, `APlaceIsNoSocketEither`, `APageMayBeginAnywhere`, `NoPageIsAnywhere`, `AHoleHidesWhatIsBefore`, `ALookAtPagesNeverBreathes`, `OnlyItsOwnPagesAreThere`, `AnImagesPagesArentThere`.
+*Tests of the six calls that Debian's programs ask for by the way:* `getgroups`, `statfs`, `no_sockets` and `mincore` ask real Linux, `statfs-links` asks it about links, and `half_there` about the record of `statfs`. `records_at_the_end` asks what happens where the end of a record is no longer in the user half. What an image calls itself can't be a record, so `a_file_system_says_what_it_is` has it. `statfs_agrees_with_stat` compares its device with the one of `stat`, and `whatever_is_in_a_tree_knows_how_much_there_is` counts its files. `a_long_change_gives_way` has a `mincore` that takes long, and `mincore` one that takes four looks and says the right thing of each page. That a program which runs already makes no unknown call, is a rule of the official images' runner, and `whatever_runs_makes_no_unknown_call` holds it in each pull request. *Planted:* `NoRoomIsTooLittle`, `LessThanNoRoomIsRoom`, `StatfsStopsAtALink`, `TheNullDeviceIsAPipe`, `AnImageCanBeWritten`, `BlocksAreBytes`, `NobodyCountsTheRoot`, `ASocketTakesAnyFlag`, `APlaceIsNoSocketEither`, `APageMayBeginAnywhere`, `NoPageIsAnywhere`, `AHoleHidesWhatIsBefore`, `EachLookWritesOverTheLast`, `OnlyTheFirstLookSees`, `OnlyItsBeginningIsInTheHalf`, `AnyTypeIsOne`, `AnImageIsOnAnotherDevice`, `AnImageHasNoFiles`, `AnUnknownCallIsFine`, `ALookAtPagesNeverBreathes`, `OnlyItsOwnPagesAreThere`, `AnImagesPagesArentThere`.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 
@@ -1399,20 +1403,25 @@ impl Room {
 
 ### 3.12 "Not yet" and "no memory" (C)
 
-*Files:* `carrick-files/src/later.rs` (new, only in a planted build); the ladder's `tests/stumble.rs`.
+*Files:* `carrick-files/src/later.rs` and `carrick-mem/src/later.rs` (only in a planted build); the ladder's `tests/stumble.rs`.
 
 Slice 9's waits don't exist yet, so nothing would notice if somebody made them impossible. D4.10 wants every lookup, attribute and page to say "not yet" once.
 
 - **What 2.8 already has** (#4759, `tests/stumble.rs`): a run counts the places where a program could wait or ask for memory, and then one run for each place lets it stumble there, `Stumble::WaitOnce` or `Stumble::NoMemory`. This piece gives it new places, and new programs.
-- **A gate that is always open,** in `carrick-files`. In a planted build each of `lookup`, `parent`, `attr`, `read`, `look_at`, `target` and `list` waits there before it answers. 2.8's `Stumble::WaitOnce` makes the waiter queue, although it could go on. So 2.8's machinery finds the places by itself, and tries one after another. In every other build the gate isn't there.
-- **The same for a page of an object,** where 3.4 says that slice 9's wait goes.
+- **A gate that is always open.** It's in `carrick-mem`, and `carrick-files` names what waits there. In a planted build each of `lookup`, `called`, `parent`, `attr`, `whole_tree`, `read`, `look_at`, `target` and `list` waits there before it answers. 2.8's `Stumble::WaitOnce` makes the waiter queue, although it could go on. So 2.8's machinery finds the places by itself, and tries one after another. In every other build the gate isn't there.
+- **The same gate for a page of an object,** where 3.4 says that slice 9's wait goes.
 - **What must hold at each place:** the program's output is the same; a kill at that moment ends it; nothing is left behind (CLEAN); and nobody held a spinlock, the layout or a pipe's turn.
-- **What a call may say then** is in `without_memory`. By now no written call of this slice may still be in its last arm.
+- **What a call may say then** is in the call's file in `calls`.
 - **`Stumble::NoMemory`** needs nothing new. The new places are the path, each link, the reserved number, the open file, the object, and each part of an `execve`. A call says ENOMEM, and `open` leaves no number behind.
 
 *The runs:* `first_file`, `paths`, Debian's `true`, and the demonstration. The last has many places, so it takes a sample, chosen by 2.8's kinds. *Planted:* `AWaitUnderThePosition` that a kill doesn't end, `AStatusIsKept` (a size from before the wait), `AnOpenKeepsItsNumber`.
 
-*What is there since 3.6:* the runs, in `tests/stumble.rs`, for the places that 2.8 finds by itself: memory, and the waits that are there already. `first_file` and Debian's `true` stumble at each of theirs, and so does Alpine's `true`. `paths` has about 1,900 without memory. A pull request tries some of them, and the night 20 times as many. The demonstration runs in Alpine's image and in Debian's. The images' programs stumble only where somebody asks for that, because it may take a registry on the internet. *What is missing:* the gate in `carrick-files` and the one for a page of an object, and with them every wait for a file. `AWaitUnderThePosition` and `AStatusIsKept` need those.
+*What was built,* in `tests/stumble.rs`:
+
+- **Memory, and a wait at each place.** `a_program_from_an_image_stumbles` has `first_file` and `paths`. `a_program_of_an_official_image_stumbles` has Debian's and Alpine's `true`, two shells that start one program after another, and both demonstrations. Each program may do so much in a run. So where it has more places than that, a run tries a sample of them, and the night has 20 times the room, but not for the official images. `paths` has about 1,900 places without memory.
+- **A kill at a wait.** `a_kill_ends_file_and_page_waits` kills `first_file`, `paths` and six programs of ours at the first wait of each kind, but for those of the launch. `a_kill_ends_official_image_waits` does the same with the programs of the official images. A place where the file or the page isn't there yet is one of those waits.
+- **The three mistakes:** `a_kill_ends_a_wait_under_the_position`, `an_open_file_asks_its_attributes_each_time` and `a_failed_open_leaves_no_number_behind` notice them.
+- What needs an official image runs only with `scripts/official-images.sh`.
 
 *Done when* every place of the first three has been tried, both ways, and each kind of the fourth.
 
@@ -1420,11 +1429,11 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 ### 3.13 The demonstration, the counts and Docker (A)
 
-*Files:* the ladder: a new `tests/images.rs`, and `programs.rs`.
+*Files:* the ladder: `tests/images.rs`, `tests/images/closing.rs`, `tests/slice3.rs` and `src/programs.rs`.
 
 - **The demonstration,** in the Debian and the Alpine image, on KVM and on a Mac, with two CPUs, 1,000 times, and on a busy machine. Each time the right three lines and status 0. It's `sh -c 'seq 1000 | sort -rn | head -3'`, with each image's own `sh`.
 - **The lines with one pipeline of row 25,** and row 8 without its threads (`DESIGN.md`, section 7, slice 3, "Must pass").
-- **What a shell session needs beside pipelines,** in Debian's image: `id`, `find`, `find -exec`, and one program after another. They are cases already: `debian-id`, `debian-find`, `debian-find_exec` and `debian-one_by_one`, and `alpine-one_by_one`. They need 3.11's clocks, users, `vfork` and glibc's `fork`, and `find -exec` also needs `fchdir`. Each of them does what its record says now *(tried on x86-64, #4941)*.
+- **What a shell session needs beside pipelines,** in Debian's image: `id`, `find`, `find -exec`, and one program after another. They are cases already: `debian-id`, `debian-find`, `debian-find_exec` and `debian-one_by_one`, and `alpine-one_by_one`. They need 3.11's clocks, users, `vfork` and glibc's `fork`, and `find -exec` also needs `fchdir`. Each of them does what its record says.
 - **Standard input:** `sort` from the image sorts a megabyte that the embedder gives it, in each of the three ways of 3.10: as bytes, through a pipe, and as this process's own input.
 - **Two containers on one image:** one is killed while the other runs. The other's output is the same, and the image's bytes too.
 - **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. 3.4 has it as a test of the memory alone. Here they are Linux programs.
@@ -1432,27 +1441,29 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 - **The exact counts** of `DESIGN.md`, section 7, "Speed", and 3.6: no request to open and read a file; for an `execve`, the budget.
 - **Timed against Docker,** on the same host, taking turns, never at the same moment, with what #4761 built: `starts`, a short pipeline again and again, and Debian's `true` again and again. Each takes at most twice as long.
 
-**Handlers: the demonstration is the same with them and without.** A thin version of them, a handler in a process with one thread, was built beside this slice as a piece of its own (#4825), and landed before this piece. So every program of the slice has 0 for `UnknownCall`, but for Debian's seven above, and 0 for `HandlerMissed`. `waits_behind`, `waits_for_it` and `traps` (3.0) say what their records say.
+**Handlers: the demonstration is the same with them and without.** A thin version of them, a handler in a process with one thread, was built beside this slice as a piece of its own (#4825), and landed before this piece. So every program of the slice has 0 for `UnknownCall`, and 0 for `HandlerMissed`. `waits_behind`, `waits_for_it` and `traps` (3.0) say what their records say.
 
 - **`ppoll` that waits is called after all:** by `read` in Alpine's shell, if its input is open and says nothing yet. It gets ENOSYS until slice 5, and then that shell ends. *(traced)*
 - **Why it isn't wrong without them:** with `rt_sigaction` swallowed on real Linux, pipelines, `$(...)`, loops, `(exit 3)` and `trap … EXIT` came out right in dash and in bash, and pipelines and `$(...)` in Alpine's shell *(asked)*. SIGCHLD does nothing if nobody catches it.
-- **What the thin version needs for a shell** *(traced)*: a frame on the program's stack, `rt_sigreturn`, and for dash's `wait` also `rt_sigsuspend`, which section 7 of the design has in no row. This slice builds none of it.
+- **What the thin version needs for a shell** *(traced)*: a frame on the program's stack, `rt_sigreturn`, and for dash's `wait` also `rt_sigsuspend`, which section 7 of the design has in no row. All of it came with #4825.
 
 **Where each of these is tested.** The images come from a registry the first time, and no check may depend on somebody else's server. So whatever needs one is ignored in an ordinary run: `cargo test -p carrick-ladder --test images --test slice3 -- --include-ignored` runs it.
 
-| What | Test |
-|---|---|
-| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` |
-| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT` | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` |
-| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` |
-| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` |
-| Two containers on one image | `a_neighbour_is_killed` |
-| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` |
-| 2,000 starts | `nothing_is_left_of_two_thousand_starts` |
-| The counts | `what_a_start_costs`. How many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
-| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
+"Both" means x86-64 with KVM and an M4 with macOS 27. A Mac needs no Docker for them. `scripts/official-images.sh` runs all of them that need an official image.
 
-**The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured yet:
+| What | Test | Has run on |
+|---|---|---|
+| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` | both |
+| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT`, each byte that goes through a pipe, and standard error | the cases `debian-lines` and `alpine-lines`, in `programs_of_an_official_image` of `tests/slice3.rs` | both |
+| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` | both |
+| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` | both |
+| Two containers on one image | `a_neighbour_is_killed` | both |
+| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` | both |
+| 2,000 starts | `nothing_is_left_of_two_thousand_starts` | both |
+| The counts | `a_start_costs_exactly_this`, for a program of ours, in every run. `what_a_start_costs`, for Debian's: how many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest | both; the first one on x86-64 with KVM and on our own arm64 CPU |
+| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` | an M4, below |
+
+**The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured:
 
 | Row | M4 |
 |---|---|
@@ -1463,7 +1474,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 *For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*.
 
-*Tests:* all of this is tests. *Planted:* slice 2's `AHandlerIsForgotten`, which a pipeline must notice too; and the runner gets a record with a wrong line, and must say so.
+*Tests:* all of this is tests. *Planted:* `ChildrenEndUnheard`, which `lines_that_need_a_handler` notices; `AnExecTakesASpare`, which `a_start_costs_exactly_this` notices; and the runner gets a record with a wrong line, and must say so. Slice 2's `AHandlerIsForgotten` was meant here too. But it's only about handlers for faults, and none of these lines has one.
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 
@@ -1473,8 +1484,8 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 | | Question | How it's decided | Until then |
 |---|---|---|---|
-| **1** | How many pages does one fault bring from an image? | The counts of 3.6's table on carrick itself, then `starts` with 1, 8, 16 and 32, interleaved, on KVM and on a Mac. The smallest number that is within the noise of the best | 1. The code takes the number as a constant from the start |
-| **2** | arm64: `publish_code` for each entry, or once for each page of an image? | `starts` on a Mac with and without the step. Without it, only as a measurement. If it costs more than the noise, a bit for each page, made at the launch | for each entry |
+| **1** | How many pages does one fault bring from an image? | The counts of 3.6's table on carrick itself, then `starts` with 1, 8, 16 and 32, interleaved, on KVM and on a Mac. The smallest number that is within the noise of the best | Still 1. The timed programs stay below twice Docker's time on an M4 with it. Measured since: 8 is the smallest within the noise of the best (#5051). It waits on a branch, as a change of its own |
+| **2** | arm64: `publish_code` for each entry, or once for each page of an image? | `starts` on a Mac with and without the step. Without it, only as a measurement. If it costs more than the noise, a bit for each page, made at the launch | Still for each entry. Measured since: once for each page took `debian-true` on an M4 from 1.06 to 0.84 times Docker's time (#5051). It waits on the same branch, with a table made at boot |
 | **3** | Does the first container of a machine start too slowly? On KVM the first use of each 4 KiB of a mapped image costs about 2 µs, once (#4400) | Time from the launch to the first output, first and second container | nothing. If it matters, the host reads ahead |
 | **4** | How much of a shell's `fork` is copied for nothing? A shell has touched about 170 pages of files, and its child needs few before its `execve` | The count of places that a fork copies, and its time | a fork copies all places. The cheap change would be to leave out the image's, because the mapping finds them again |
 | **5** | How deep is the stack of an `execve` with an interpreter, inside a walk of 40 links? | The idle check's marks | the limit of 12 KiB holds |
@@ -1497,45 +1508,45 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 | `poll` that waits stays in slice 5 | Only one line that was traced needs it: `read` in Alpine's shell calls `ppoll` at a pipe that is still empty |
 | An image with another user isn't started | 3.8 |
 
-**What this changes in `DESIGN.md`** goes in there with a documentation pull request, once slice 2 has closed. Until then, where the two differ, this plan is the newer one. **There is no question for the owner.**
+**What this changes in `DESIGN.md`** is in there.
 
 ## 5. Where two CPUs meet
 
 | | They meet | What must hold | Test |
 |---|---|---|---|
-| **1** | Two programs touch the same page of an image for the first time | Nothing is shared but the page, and nobody counts or changes it. So there's no lock | `two_containers_one_image` |
+| **1** | Two programs touch the same page of an image for the first time | Nothing is shared but the page, and nobody counts or changes it. So there's no lock | `a_neighbour_is_killed` has two containers on one image, but doesn't arrange that they touch a page together |
 | **2** | arm64: one CPU publishes an image's page as code, another already runs it | The cache step ends before *this* CPU's entry is there. If a bit says "done", it's set after the step, so whoever doesn't see it does the step again | `different_code_at_one_address` |
 | **3** | Two processes touch the same new page of shared memory | Both bring a frame. `PagesL` lets one in, and the other takes that one and gives its own back | `two_bring_one_page_at_once` |
 | **4** | One process unmaps shared memory while another writes there | Each has its own count of the frame. It goes with the last one, after that space's flush | `a_writer_of_shared_memory_goes_on`, `the_last_one_frees_it` |
 | **5** | A fork, beside another process that writes to the same shared page | The page stays writable for all three, and nobody gets a copy | `a_writer_of_shared_memory_goes_on` |
 | **6** | Neighbours are entered while another thread of the space changes the list (from slice 4 on) | Both have the list alone (`LayoutL`), one after the other. Neighbours are chosen after it was taken | `neighbours_are_what_is_mapped_by_then`, on the fake CPU |
-| **7** | A parent and its child read one open file | The position's lock (rank 8) is held from the look at the position until it has moved. Between two stretches of a long `read` it's free, and the reader goes on only if nobody has moved the position. Each byte is read once | `two_processes_share_a_position` |
-| **8** | One reads while the other seeks | The same lock. The seek comes before or after a stretch, and never inside one | `a_seek_beside_a_read` |
-| **9** | A process waits for the position and is killed | `Mutex::with` ends, and the one that reads doesn't notice | 3.12 |
-| **10** | One closes a file while another reads it | Each has a `Ref` to the open file. It goes with the last | `a_close_beside_a_read` |
+| **7** | A parent and its child read one open file | A `read` claims its whole stretch in one short hold of the position's lock, and copies without it. Each byte is read once | `two_processes_share_a_position` |
+| **8** | One reads while the other seeks | The same lock. The seek comes before or after the claim. If the read then finds a hole, it sets the position back only if nobody has moved it | `a_hole_sets_the_position_back` |
+| **9** | A process waits for a folder's position and is killed | Its wait ends, and the one that lists doesn't notice | `a_kill_ends_a_wait_under_the_position` |
+| **10** | One closes a file while another reads it | Each has a `Ref` to the open file. It goes with the last | none of its own |
 | **11** | The host maps an image while the CPUs run | The command with its address leaves only after `map_image` has returned | `an_image_comes_while_programs_run` |
 | **12** | Two threads of the embedder launch the same image | The table's lock on the host is held while it's mapped. The second finds the first's | `one_image_is_mapped_once` |
-| **13** | Two processes of the host pack the same image, or one cleans up meanwhile | The store's lock. A name appears only when the file is whole. A deleted file stays as long as it's mapped | `two_processes_pack_once`, `clean_up_beside_a_launch` |
+| **13** | Two processes of the host pack the same image, or one cleans up meanwhile | The store's lock. A name appears only when the file is whole. A deleted file stays as long as it's mapped | `two_processes_pack_once`, `a_clean_up_waits_for_whoever_packs`, `a_clean_up_leaves_a_machine_its_image` |
 | **14** | The host answers a `Recv` while its reader is killed | The bytes belong to the stream, not to the reader. The turn goes to the next one, in the same hold | `a_reader_is_killed_and_the_next_gets_its_bytes` |
-| **15** | The host answers a `Recv` while the last reader closes | The host has seen as many requests as the `Close` says, so it waits for none. It answers the `Close` at once, though the kernel hasn't heard of the `Recv`'s answer yet | `a_container_ends_while_a_recv_is_out` |
+| **15** | The host answers a `Recv` while the last reader closes | The host has seen as many requests as the `Close` says, so it waits for none. It answers the `Close` at once, though the kernel hasn't heard of the `Recv`'s answer yet | `a_close_overtakes_a_recv`, `an_input_closes_at_once_or_waits_or_is_nonsense` |
 | **16** | Two processes read one input | One has the turn, and the other queues. One `Recv` at most, because there is one slot | `every_byte_once` |
 | **17** | `mremap` moves a page that another CPU still has in its TLB (from slice 4 on) | Old entries out, flush, new entries in, with the list held alone | `AMoveForgetsTheFlush`, on the fake CPU |
-| **18** | A kill, and a long `execve` | F5's `step` hears it between pieces. The new space goes, and the old one was never changed | `an_exec_is_killed_in_the_middle` |
+| **18** | A kill, and a long `execve` | F5's `step` hears it between pieces. The new space goes, and the old one was never changed | `a_kill_ends_a_long_exec`, `a_kill_ends_an_exec_at_each_wait` |
 | **19** | A `Close` from one CPU reaches the host before the `Recv` in another CPU's outbox | The `Close` says how many requests went out before it. The host has seen one fewer, and keeps the `Close`, without blocking that CPU's thread, until the `Recv` has come | `a_close_comes_before_the_recv_that_it_counts` for the kernel, `a_close_waits_for_a_recv_that_is_still_to_come` for the host |
 | **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | `either_cpu_hears_last_of_an_input` |
-| **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_it_is_open` |
+| **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_somebody_reads` |
 | **22** | A child of glibc's `fork` starts on another CPU while its parent is still in `clone` | The place and the alert are there before the family's lock opens, and the child runs only after that | `the_child_knows_its_number_first` |
-| **23** | Two processes list one folder with one descriptor | Each copies some names first. Whoever then finds the position where its names began moves it, in the same hold. The other one begins again from there | `two_processes_list_one_folder` |
+| **23** | Two processes list one folder with one descriptor | One has the position until its names are copied and it has moved. The other one waits for that, and goes on behind them | `two_processes_list_one_folder` |
 
-As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meeting`).
+Where it can, a test arranges the meeting and counts it (`carrick_bare::Meeting`).
 
 ### 5.1 Which locks are held together
 
 | Who | Locks, in their order |
 |---|---|
-| `read` of a file | position (8), then in the copy the layout (20) and the tables (80) |
-| `getdents64` | the folder's position, for a look and again to move it. In between it copies, with the layout (20) and the tables (80), and holds nothing else |
-| `lseek` | position (8) |
+| `read` of a file | position, for one short hold. Then the copy, without it: the layout (20) and the tables (80) |
+| `getdents64` | the folder's position (8), and in it the copy of up to 256 names: the layout (20) and the tables (80) |
+| `lseek` | the file's position, or a folder's (8) |
 | a walk | none while it looks. The root and the working folder are copied out under `ObjectL` (60) first |
 | a touch of a page over an image | layout (20), tables (80) |
 | a touch of shared memory | layout (20), the object's pages (75), tables (80) |
@@ -1544,22 +1555,20 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 | a read of standard input | the stream's gate (60), and never while it copies. The turn is a word in that gate, and whoever has it waits for nobody but the host. It neither breathes nor gives way |
 | `open` | the number is reserved under the table's lock, and the walk has none |
 
-**A program can point `read` at a mapping of the same file.** The position is held, and the copy faults and takes the layout. Nobody takes the position with the layout held, so that can't lock up.
+**A program can point `read` at a mapping of the same file,** or `getdents64` at one of any file. The copy faults and takes the layout. A list has its folder's position then. Nobody takes a position with the layout held, so that can't lock up.
 
-## 6. Where I'm least sure
+## 6. Where the plan was least sure
 
 1. **That glibc's loader needs nothing that I didn't see.** `strace` shows calls, but not what the loader does with `CPUID`, the auxiliary vector or the ID registers on arm64. That's why Debian's `true` comes second, right after `first_file`.
-2. **The number of faults.** I counted on real Linux what programs touch. What a fault on an image's page costs on carrick, nobody has measured, least of all on a Mac with several CPUs. If 16 pages at a time still aren't enough, the next step is to map all pages of a small part at once. That's the same code with another number.
-3. **All of arm64.** I have no trace from there. I expect other calls, but no other mechanism.
+2. **The number of faults.** *Answered on an M4:* with one page for each fault the timed programs take at most 1.4 times as long as in Docker (3.13). x86-64 on a real machine isn't measured. If it's too slow there, more pages at a time are the same code with another number (section 4, item 1).
+3. **All of arm64.** *Answered:* 3.0 has traces from there. The calls differ, and no mechanism does.
 4. **Where "shared" in `carrick-mem` silently means "copy at a write".** I found `repair` and `rights_now`. A fork, `protect` and `relocate` need the same look. Whoever builds 3.4 should search for each use of `is_shared` first.
 5. **That the packed file fits all images.** Extended attributes are dropped, and `security.capability` is one of them. A program that relies on it is one for slice 7. I haven't looked at how many images have any.
 6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 125 small images, in all three of its ways to unpack them (#4843). `docs/linux.md` has every one where carrick does something else, and why.
 7. **Whether slice 6's overlay fits `Node` as it is.** I think so: a node of scratch remembers which node of the image it covers. `critique.md`'s M20 asks what a mapping of a file sees after somebody writes to that file for the first time. On Linux's overlay it goes on seeing the old one, and I'd do the same. That's slice 6's to decide, and nothing here depends on it.
 8. **The wall clock on a Mac that sleeps.** Not looked at.
-9. **That a stream with one gate does all that it does with two.** I read `stream.rs` and its tests, and built nothing. That's why the output moves first, alone, with its tests unchanged (3.10).
-10. **Whether slice 2's ten pull requests work together.** They build together, and nobody has run a program in that tree. If one of them changes a name before it lands, as #4710 has done, 3.1 has the new one.
-
-**What I haven't looked at:** how the soft arm64 CPU reads from an image, beyond that it can; how HVF behaves when an image is mapped *while* its CPUs run (its test maps two images, and I read only that); programs in other images than these two; `carrick-oci`'s download, beyond its interface.
+9. **That a stream with one gate does all that it does with two.** *Answered:* it does (3.10).
+**What nobody has looked at:** programs in other images than these two.
 
 ## 7. The end of the slice
 

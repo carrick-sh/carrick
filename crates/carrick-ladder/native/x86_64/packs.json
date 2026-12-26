@@ -1,7 +1,7 @@
 {
   "program": "packs",
   "arch": "x86_64",
-  "program_sha256": "907f396fcdc60bdf61fda7fb3ee7d74fb1eadcc11f14784d462ef761a50919b9",
+  "program_sha256": "a64f0e2a6f98fe4debf7a5cf19d058f396022227eff979b32336d2bc90610050",
   "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
@@ -14,10 +14,11 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f22778fd86d8154b3521830c0c3b88135505ac23d477a5faff30d17f5dd5ae7e",
+    "by_sha256": "4d8f75cbcb3d9b58c6bf572a0bd76e8fb75423de7430c841343579cbf36a13a6",
     "noticed": [
       0,
       1,
+      3,
       39,
       56,
       61,
