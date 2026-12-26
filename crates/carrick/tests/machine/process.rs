@@ -340,18 +340,21 @@ fn with_pipes_for_ours<T>(launch: impl FnOnce() -> T) -> (T, [io::PipeReader; 2]
 /// The machine has gone with all of its memory, and all the while a thread of ours was still in its write. If a pipe had
 /// taken everything, that thread would have gone too, and nothing would be shown.
 fn only_the_hang_is_left(what: &str, before: &Threads) {
+    no_memory_is_left(what);
+    nothing_is_left(what);
+    assert_ne!(threads(), *before, "{what}: nothing hangs");
+}
+/// Our own CPUs have nothing else that anybody could see of a machine. Whoever finds none after a machine has to have found some before.
+pub(super) fn no_memory_is_left(what: &str) {
     let left = guest_memory();
     assert!(
         left.is_empty(),
         "{what}: guest memory is still there: {left:x?}"
     );
-    nothing_is_left(what);
-    assert_ne!(threads(), *before, "{what}: nothing hangs");
 }
-/// Every piece of this process's memory that may be a machine's, from where to where. Whoever finds none after a machine
-/// has to have found one before.
+/// Every piece of this process's memory that may be a machine's, from where to where.
 #[cfg(target_os = "linux")]
-fn guest_memory() -> Vec<(u64, u64)> {
+pub(super) fn guest_memory() -> Vec<(u64, u64)> {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let piece = |line: &str| {
         let (from, to) = line.split(' ').next()?.split_once('-')?;
@@ -363,7 +366,7 @@ fn guest_memory() -> Vec<(u64, u64)> {
 }
 /// There others have pieces of that size too, such as the allocator. But a forked child gets those.
 #[cfg(target_os = "macos")]
-fn guest_memory() -> Vec<(u64, u64)> {
+pub(super) fn guest_memory() -> Vec<(u64, u64)> {
     /// `VM_REGION_BASIC_INFO_64`, in so many words. The third says what a child gets.
     const BASIC: i32 = 9;
     const WORDS: u32 = 9;

@@ -120,6 +120,7 @@ const fn planted(name: &'static str, tests: &'static [Witness]) -> Planted {
         tests,
         only_on: None,
         only_waits: None,
+        soft_misses: None,
     }
 }
 /// It only waits, with so many cores busy.

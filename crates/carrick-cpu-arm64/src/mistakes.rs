@@ -8,7 +8,8 @@ carrick_wire::mistakes! {
     /// `finish_flush` skips `dsb ish; isb` after broadcast invalidations, so a reader copies a stale
     /// word before the invalidation completes (#4457).
     FlushSkipsBarrier => ["carrick-bare flush_waits_for_readers"
-        says "saw stale word"] only_on "aarch64";
+        says "saw stale word"] only_on "aarch64"
+        soft_misses "a `tlbi` there stops all other CPUs until they know of it, so nobody needs the barrier";
     /// A stack is unmapped, and no CPU is told.
     StacksAreNotFlushed => ["carrick-bare a_stack_takes_anothers_place"
         says "it still sees the stack that was there before"] only_on "aarch64";
@@ -57,7 +58,7 @@ carrick_wire::mistakes! {
     /// runs the first one's code.
     ///
     /// The CPU may forget such a page at any time. So now and then it's the first one that runs the second one's code.
-    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "one's code"] only_on "aarch64";
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "it runs another one's page"] only_on "aarch64";
     /// Something is mapped right below a thread's stack: a page that the kernel gives to somebody else. Whoever runs over the end of
     /// the stack writes there, and nobody hears of it before the next page.
     APageIsBelowTheStack => [

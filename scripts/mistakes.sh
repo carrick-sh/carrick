@@ -8,6 +8,8 @@
 # With `again at Clone: ...` that is CARRICK_CASE='again at Clone', or chance says where memory runs out first.
 # `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
 # `mistakes.sh aarch64-linux` tries those of the soft arm64 CPU, which runs only there, and no others.
+# `mistakes.sh soft-arm64` tries what a Mac tries with a machine, on that CPU, and wants to know why it misses any. That takes hours, so
+# `soft-arm64 1/8` is a part. The workflow `soft-mistakes` runs all of them.
 # `mistakes.sh list` tries none, and prints a line for each test that has to notice one.
 # `mistakes.sh 1/8`, `2/8` and so on share a whole run between machines, as CI does. Any number of parts will do.
 # `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.
@@ -28,7 +30,7 @@ arm="$planted -C target-feature=+lse"
 # soft arm64 CPU only its own, and a list needs none.
 case "${1-}" in
 miri | list) ;;
-aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
+aarch64-linux | soft-arm64) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
 *)
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare

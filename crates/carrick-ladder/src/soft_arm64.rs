@@ -3,10 +3,11 @@
 
 use crate::{
     facts,
+    plant::{Report, TestBinary},
     programs::Case,
     sources::{Build, Program, Test},
 };
-use carrick_wire::wrong;
+use carrick_wire::{Planted, Witness, wrong};
 use std::{collections::BTreeSet, sync::LazyLock};
 
 /// A file of tests, and the package that it belongs to.
@@ -265,3 +266,77 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("to_facts"),
     ladder("workflows"),
 ];
+
+/// Does the program `soft-arm64` run this one?
+fn runs_there(binary: &TestBinary) -> bool {
+    let is_a_file = |part: &Part| {
+        let mut its = part.files.iter();
+        its.any(|file| file.package == binary.package && file.name == binary.target)
+    };
+    let is_a_library = |part: &Part| {
+        part.libraries.contains(&&binary.package[..])
+            && binary.target == binary.package.replace('-', "_")
+    };
+    RUN.iter().any(|part| is_a_file(part) || is_a_library(part))
+}
+/// The packages that have such tests.
+pub fn packages() -> BTreeSet<&'static str> {
+    let files = RUN.iter().flat_map(|part| part.files);
+    let libraries = RUN.iter().flat_map(|part| part.libraries).copied();
+    files.map(|file| file.package).chain(libraries).collect()
+}
+/// Is this `package test::path` in one that starts a machine there?
+pub fn has_a_machine(binaries: &[TestBinary], test: &str) -> bool {
+    test.split_once(' ').is_some_and(|(package, path)| {
+        let mut its = (binaries.iter()).filter(|it| it.package == package && runs_there(it));
+        its.any(|it| it.tests.contains(path))
+    })
+}
+/// What a Mac tries on its machine, for our own CPU: each mistake with those of its tests that start one. The others say the same on
+/// any CPU, and the job `mistakes` runs them.
+pub fn tried_with_a_machine(all: &[Planted], binaries: &[TestBinary]) -> Vec<Planted> {
+    let on_a_mac = |mistake: &&Planted| mistake.only_on.is_none_or(|cpu| cpu == "aarch64");
+    let with_its_tests = |mistake: &Planted| {
+        let its = (mistake.tests.iter()).filter(|witness| has_a_machine(binaries, witness.test));
+        // They live for as long as the program that plants them.
+        let tests: &'static [Witness] = its.copied().collect::<Vec<_>>().leak();
+        (!tests.is_empty()).then_some(Planted { tests, ..*mistake })
+    };
+    (all.iter().filter(on_a_mac))
+        .filter_map(with_its_tests)
+        .collect()
+}
+/// What our own CPU doesn't notice has its reason in its list, [`Planted::soft_misses`], and nothing else has one. Then it's no error
+/// that nobody noticed it. Returns those that only a Mac notices.
+pub fn explained(all: &[Planted], report: &mut Report) -> Vec<(&'static str, &'static str)> {
+    let mut only_a_mac = Vec::new();
+    if report.not_tried > 0 {
+        return only_a_mac;
+    }
+    for &Planted {
+        name, soft_misses, ..
+    } in all
+    {
+        let is_noticed = report.noticed.contains(&name);
+        let is_its = |error: &String| error.split_once(": ").is_some_and(|(it, _)| it == name);
+        match soft_misses {
+            Some(why) if is_noticed && !wrong!(AnOldReasonStays) => report.errors.push(format!(
+                "{name}: our own arm64 CPU notices it. So it isn't true any more that {why:?}. Take that `soft_misses` away"
+            )),
+            Some(why) if !is_noticed => {
+                report.errors.retain(|error| !is_its(error));
+                only_a_mac.push((name, why))
+            }
+            None if !is_noticed && wrong!(AnyMissIsFine) => {
+                report.errors.retain(|error| !is_its(error))
+            }
+            None if !is_noticed => {
+                for error in report.errors.iter_mut().filter(|error| is_its(error)) {
+                    *error += "\nSo only a Mac notices this. Mend the test, or say why beside the mistake: `soft_misses \"the reason\"`"
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    only_a_mac
+}

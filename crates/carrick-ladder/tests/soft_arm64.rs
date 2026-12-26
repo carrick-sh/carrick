@@ -2,13 +2,20 @@
 //! missing there, and nobody would hear of it.
 use carrick_ladder::{
     folder::Folder,
+    plant::{Report, TestBinary},
     programs::{TargetArch, slice_2},
     soft_arm64::{
-        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, ignored, left_out, too_slow,
+        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, explained, ignored, left_out,
+        packages, too_slow, tried_with_a_machine,
     },
     sources::{Build, Program, Test, holds, inside, parts, tests_in},
 };
-use std::{collections::BTreeSet, fs, path::Path};
+use carrick_wire::{Planted, Witness};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// The packages that have such files, those of one CPU's own aside.
 const PACKAGES: [&str; 3] = ["carrick", "carrick-bare", "carrick-ladder"];
@@ -262,6 +269,104 @@ fn whoever_is_ignored_there_says_why() {
         }
     }
     assert_ne!(all, 0, "`stumble` has some, and nobody finds them");
+}
+
+/// Whatever a Mac tries with a machine, and only with those tests that have one.
+#[test]
+fn a_mac_and_our_own_cpu_try_the_same() {
+    let binary = |package: &str, target: &str, tests: &[&str]| TestBinary {
+        package: package.into(),
+        target: target.into(),
+        exe: PathBuf::new(),
+        manifest_dir: PathBuf::new(),
+        manifest_path: PathBuf::new(),
+        tests: tests.iter().map(|&test| test.to_owned()).collect(),
+        uses_vm: false,
+    };
+    let built = [
+        binary("carrick-bare", "arm64", &["a_row"]),
+        binary("carrick-bare", "carrick_bare", &["its::own"]),
+        binary("carrick-ladder", "space", &["a_program"]),
+        binary("carrick-ladder", "plant", &["no_machine"]),
+        binary("carrick-ladder", "carrick_ladder", &["no::machine"]),
+    ];
+    let by = |test| Witness { test, says: "" };
+    let on = |only_on, test| Planted {
+        name: test,
+        list: "",
+        tests: vec![by(test), by("carrick-ladder no_machine")].leak(),
+        only_on,
+        only_waits: None,
+        soft_misses: None,
+    };
+    let all = [
+        on(None, "carrick-bare a_row"),
+        on(Some("aarch64"), "carrick-ladder a_program"),
+        on(None, "carrick-bare its::own"),
+        on(None, "carrick-ladder no::machine"),
+        on(None, "carrick-bare a_program"),
+        on(Some("x86_64"), "carrick-bare a_row"),
+        on(Some("aarch64-linux"), "carrick-bare a_row"),
+        on(Some("miri"), "carrick-bare a_row"),
+    ];
+    let tried = tried_with_a_machine(&all, &built);
+    let names: Vec<_> = tried.iter().map(|mistake| mistake.name).collect();
+    assert_eq!(names, all[..3].iter().map(|it| it.name).collect::<Vec<_>>());
+    let tests: Vec<_> = tried.iter().map(|it| it.tests.len()).collect();
+    assert_eq!(tests, [1; 3], "a test without a machine is tried too");
+    assert_eq!(
+        packages().into_iter().collect::<Vec<_>>(),
+        ["carrick", "carrick-bare", "carrick-ladder"]
+    );
+}
+
+#[test]
+fn what_our_own_cpu_misses_says_why() {
+    let mistake = |name, soft_misses| Planted {
+        name,
+        list: "",
+        tests: &[],
+        only_on: None,
+        only_waits: None,
+        soft_misses,
+    };
+    let all = [
+        mistake("a::Noticed", None),
+        mistake("a::Missed", None),
+        mistake("a::Explained", Some("it has no caches")),
+        mistake("a::Old", Some("it had no timer")),
+    ];
+    let run = || Report {
+        noticed: vec!["a::Noticed", "a::Old"],
+        errors: vec![
+            "a::Missed: its test passes".into(),
+            "a::Explained: its test passes".into(),
+            "another list is wrong".into(),
+        ],
+        ..Report::default()
+    };
+    let mut report = run();
+    let only_a_mac = explained(&all, &mut report);
+    assert_eq!(only_a_mac, [("a::Explained", "it has no caches")]);
+    let errors = report.errors.join("\n");
+    assert!(
+        errors.contains("a::Missed: its test passes\nSo only a Mac notices this."),
+        "nobody has explained it: {errors}"
+    );
+    assert!(
+        errors.contains("a::Old: our own arm64 CPU notices it."),
+        "nobody takes the old reason away: {errors}"
+    );
+    assert!(errors.contains("another list is wrong"), "{errors}");
+    assert_eq!(report.errors.len(), 3, "{errors}");
+
+    // A test that doesn't pass with nothing planted says nothing about any of them.
+    let mut report = Report {
+        not_tried: 4,
+        ..run()
+    };
+    assert!(explained(&all, &mut report).is_empty());
+    assert_eq!(report.errors, run().errors);
 }
 
 /// A long test has a part, and the part with its file leaves it out. Whoever does only one of the two loses it, or runs it twice.

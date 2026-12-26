@@ -19,7 +19,10 @@ fn main() -> ExitCode {
         check_healthy, check_scheduled, forgotten, left_to_nobody, listed, parts_missing,
         run_built, share, slow_no_more, test_uses_vm, watch,
     };
-    use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
+    use carrick_ladder::reach::{
+        Asked, Change, Rule, SOFT, Tree, Why, left_alone, who_left_it_out,
+    };
+    use carrick_ladder::soft_arm64;
     use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
@@ -97,6 +100,7 @@ fn main() -> ExitCode {
 
     let Asked {
         what: asked,
+        part: of_soft,
         since,
         all: try_all,
     } = match Asked::read(env::args().skip(1)) {
@@ -134,10 +138,20 @@ fn main() -> ExitCode {
     let lane = LANES
         .iter()
         .find(|lane| asked.as_deref() == Some(lane.name));
-    let part = asked.as_deref().and_then(Part::named);
+    // What a Mac tries with a machine, on our own arm64 CPU.
+    let on_soft = asked.as_deref() == Some(SOFT);
+    let part = of_soft.as_deref().or(asked.as_deref());
+    let named = part;
+    let part = part.and_then(Part::named);
     let part = part.filter(|part| matches!(part, Part::OneOf { .. }));
     match asked.as_deref() {
         None => {}
+        Some(_) if on_soft => {
+            if cfg!(not(all(target_os = "linux", target_arch = "aarch64"))) {
+                eprintln!("`{SOFT}` runs only on arm64 Linux, or the tests would have another CPU");
+                return ExitCode::FAILURE;
+            }
+        }
         Some(_) if lane.is_some() || part.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") if since.is_some() => {
@@ -180,7 +194,7 @@ fn main() -> ExitCode {
             let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
             let lanes = lanes.join(", ");
             eprintln!(
-                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {other:?}"
+                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, `{SOFT}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {other:?}"
             );
             return ExitCode::FAILURE;
         }
@@ -216,7 +230,11 @@ fn main() -> ExitCode {
         }
     }
     let ours = part.unwrap_or(Part::All);
-    let all = share(all, ours, SLOW);
+    // Which of them have a machine there shows only in what has been built.
+    let mut all = match on_soft {
+        true => all,
+        false => share(all, ours, SLOW),
+    };
     // The parts share these too.
     let alone = ours.of(alone);
     if all.is_empty() && since.is_none() {
@@ -228,10 +246,8 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::from(!wrong.is_empty()));
     }
     only.extend(lane.map(|lane| format!("lane {}", lane.name)));
-    only.extend(
-        part.and(asked.as_deref())
-            .map(|part| format!("part {part}")),
-    );
+    only.extend(on_soft.then(|| "ones with a machine, on our own arm64 CPU".to_owned()));
+    only.extend(part.and(named).map(|part| format!("part {part}")));
     let only = (!only.is_empty()).then(|| only.join(", "));
 
     let cpu = if on_arm_linux {
@@ -240,14 +256,17 @@ fn main() -> ExitCode {
         env::consts::ARCH
     };
     let cargo = env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
-    let packages: BTreeSet<&str> = all
-        .iter()
-        .filter(|m| m.only_on.is_none_or(|only| only == cpu))
-        .flat_map(|m| m.tests)
-        .map(|w| w.test)
-        .chain(alone.iter().copied())
-        .map(|test| test.split_once(' ').expect("`package test::path`").0)
-        .collect();
+    let packages: BTreeSet<&str> = match on_soft {
+        true => soft_arm64::packages(),
+        false => all
+            .iter()
+            .filter(|m| m.only_on.is_none_or(|only| only == cpu))
+            .flat_map(|m| m.tests)
+            .map(|w| w.test)
+            .chain(alone.iter().copied())
+            .map(|test| test.split_once(' ').expect("`package test::path`").0)
+            .collect(),
+    };
 
     let started = Instant::now();
     #[cfg(target_os = "macos")]
@@ -298,7 +317,28 @@ fn main() -> ExitCode {
     );
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
-    let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
+    if on_soft {
+        let its = soft_arm64::tried_with_a_machine(&all, &binaries);
+        // Its test may have gone elsewhere, and then nobody would look at the reason again.
+        for mistake in all.iter().filter(|mistake| mistake.soft_misses.is_some()) {
+            if !its.iter().any(|it| it.name == mistake.name) {
+                wrong.push(format!(
+                    "{}: it says why our own arm64 CPU misses it, and no test of it has a machine there",
+                    mistake.name
+                ))
+            }
+        }
+        println!(
+            "{} of {} mistakes have a test with a machine there",
+            its.len(),
+            all.len()
+        );
+        all = share(its, ours, SLOW)
+    }
+    let is_vm = |test: &'static str| match on_soft {
+        true => soft_arm64::has_a_machine(&binaries, test),
+        false => test_uses_vm(&binaries, test),
+    };
     let run = |test: &str, plant: Option<&str>| -> Ran {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
@@ -321,6 +361,13 @@ fn main() -> ExitCode {
         check_scheduled(&all, &schedule, &run)
     };
     let wall = started.elapsed();
+    if on_soft {
+        let only_a_mac = soft_arm64::explained(&all, &mut report);
+        println!("\nOnly a Mac notices these, and each says why:");
+        for (name, why) in only_a_mac {
+            println!("  {name}: {why}")
+        }
+    }
     // So that everybody sees if the rule gets worse: this one has come through the pull request's own checks.
     if try_all {
         for error in &mut report.errors {
