@@ -38,6 +38,8 @@ pub mod meetings;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]
+pub mod named;
+#[cfg(not(target_os = "none"))]
 pub mod native;
 pub mod one_each;
 #[cfg(not(target_os = "none"))]

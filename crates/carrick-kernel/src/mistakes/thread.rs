@@ -35,9 +35,9 @@ carrick_wire::mistakes! {
     /// There is no memory for a page of one process, and every other in its container ends with it.
     NoMemoryEndsTheContainer => ["carrick-ladder memory_may_run_out_anywhere"
         says "nobody has said that this may come of it"];
-    /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once, and finds some.
-    NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere"
-        says "nobody has said that this may come of it"];
+    /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once. If there is some by
+    /// then, it gets it. If there is none from there on, it never ends, and every run tries both.
+    NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere" says "it still ran"];
     /// Whoever ends for want of memory asks for some on its way out. It would stand in line behind those that wait for its end.
     AnEndTakesMemory => ["carrick-ladder one_cpu_is_enough_for_an_end"
         says "PAGE: a program that ends for want of memory asks for more"];

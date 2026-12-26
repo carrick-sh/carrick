@@ -5,9 +5,23 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
+    AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// The runner names a case that the test doesn't have, and the test runs nothing and passes.
+    NobodyHasThisCase => ["carrick-ladder named::tests::a_case_that_nobody_has_is_no_pass" says "it would run nothing and pass"];
+    /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
+    ALeftoverCaseCounts => ["carrick-ladder named::tests::only_a_run_with_a_mistake_has_one_case"
+        says "an ordinary run leaves cases out"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
+    /// A test has found what is wrong, and goes on waiting for a program that never ends.
+    OneMistakeIsntEnough => ["carrick-ladder gets_on::tests::nobody_waits_in_vain" says "it is wrong anyway"];
+    /// One of the machines beside each other has found it, and doesn't tell the others.
+    ItKeepsItToItself => ["carrick-ladder nobody_waits_beside_a_mistake"
+        says "it still ran for 30s without a call or a fault"] only_waits 1;
+    /// A list says `only_waits` of a test without a machine, and nobody hears of it before a whole run ends red.
+    AnyoneMayOnlyWait => ["carrick-ladder whoever_only_waits_has_a_machine" says "nobody hears of it"];
     /// A drain list that belongs to the host thread. Whoever has the CPU next finds nothing on it.
     TheListIsTheThreads => ["carrick-ladder the_drain_list_follows_the_cpu"
         says "the list stayed with the thread"];
@@ -169,6 +183,9 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A document changes, and the rule takes it for one that nobody reads. What its readers notice is left out.
+    NobodyReadsADocument => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of docs/the-design.md"];
     /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
     /// mistake out.
     ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
