@@ -242,6 +242,14 @@ carrick_wire::mistakes! {
     NoSecondGrace => ["carrick process::a_late_reader_gets_all_of_it" says "nobody had time to read the rest"];
     /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
     CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
+    /// A `Close` of a lent output with nothing in line stands behind another stream's write.
+    CloseStandsBehindOtherStreams => [
+        "carrick stdio::tests::a_close_passes_another_streams_stuck_write"
+            says "a close with nothing in line waits behind another stream"];
+    /// A `Close` of a lent output is answered before that stream's own write has gone out.
+    CloseOvertakesOwnWrite => [
+        "carrick stdio::tests::a_close_waits_for_its_own_stuck_write"
+            says "a close passed its own stuck write"];
     /// Standard output and error go to one place in two streams, and overtake each other there.
     OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2"];
     /// A thread of ours still hangs in a write, and `shutdown` says that all is well.
