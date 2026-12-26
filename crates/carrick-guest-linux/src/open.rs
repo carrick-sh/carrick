@@ -284,7 +284,9 @@ pub(crate) fn fchdir<S: Sys>(
         return Err(Errno::EBADF.into());
     }
     let node = node_of(&file).ok_or(Errno::ENOTDIR)?;
-    let attr = node.attr(cx, me).map_err(|why| why.into_early(Errno::ENOTDIR))?;
+    let attr = node
+        .attr(cx, me)
+        .map_err(|why| why.into_early(Errno::ENOTDIR))?;
     goes_into(cx, me, There { node, attr })
 }
 /// The process is there from now on, if that is a folder that it may go through.

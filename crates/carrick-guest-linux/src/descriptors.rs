@@ -642,7 +642,10 @@ impl<S: Sys> Files<S> {
         while done < Self::IN_ONE_STRETCH || wrong!(ClosingIsOneStretch) {
             from = self.table.with(at, |table, _| {
                 let (fd, _) = if wrong!(AClosedLowNumberCostsAnExec) {
-                    table.all.starting_at(&from).map(|(&fd, entry)| (fd, entry))?
+                    table
+                        .all
+                        .starting_at(&from)
+                        .map(|(&fd, entry)| (fd, entry))?
                 } else {
                     table.next_taken(from)?
                 };

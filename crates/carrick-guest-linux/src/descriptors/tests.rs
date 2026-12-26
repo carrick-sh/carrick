@@ -908,13 +908,20 @@ fn no_memory_for_a_descriptor() {
             // A fork has copied past fd(64). Closing a high descriptor frees it in both, so inserting
             // into it goes to the child too: two rooms and a list.
             let high_limit = Limit(128);
-            assert_eq!(files.dup_over(at, fd(0), fd(64), high_limit, KEEPS), Ok(fd(64)));
-            assert_eq!(files.dup_over(at, fd(0), fd(65), high_limit, KEEPS), Ok(fd(65)));
+            assert_eq!(
+                files.dup_over(at, fd(0), fd(64), high_limit, KEEPS),
+                Ok(fd(64))
+            );
+            assert_eq!(
+                files.dup_over(at, fd(0), fd(65), high_limit, KEEPS),
+                Ok(fd(65))
+            );
             let mut copying = Copying::new(&files, at).expect("memory");
             assert!(piece(at, &mut copying, 4).is_none());
             assert_eq!(files.close(at, fd(64)), Ok(()));
             for rooms in 0..=3 {
-                let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(2), fd(64), high_limit, KEEPS);
+                let over =
+                    |at: &mut At<'_, Top>| files.dup_over(at, fd(2), fd(64), high_limit, KEEPS);
                 let got = with_rooms(at, rooms, over);
                 if rooms == 3 {
                     assert_eq!(got, Ok(fd(64)), "with {rooms} rooms, beside a fork");
@@ -924,10 +931,7 @@ fn no_memory_for_a_descriptor() {
                     );
                 } else {
                     assert_eq!(got, none, "with {rooms} rooms, beside a fork");
-                    assert_eq!(
-                        names(at, &files, &all),
-                        [(0, 0), (1, 1), (2, 2), (65, 0)]
-                    );
+                    assert_eq!(names(at, &files, &all), [(0, 0), (1, 1), (2, 2), (65, 0)]);
                 }
             }
             // Now that one runs out of memory, and nobody has to help it any more.
@@ -1602,13 +1606,18 @@ fn a_closed_low_number_keeps_its_place() {
                         );
                         assert_eq!(files.close(at, fd(1)), Ok(()));
                         // open_new (reserve + fill) back into closed fd 1 needs no memory.
-                        let opened = files.open_new(at, |at| at, from(0), |_, [got]| {
-                            assert_eq!(got, fd(1));
-                            Ok::<_, Errno>([Descriptor {
-                                file: all[1].clone(),
-                                closes: KEEPS,
-                            }])
-                        });
+                        let opened = files.open_new(
+                            at,
+                            |at| at,
+                            from(0),
+                            |_, [got]| {
+                                assert_eq!(got, fd(1));
+                                Ok::<_, Errno>([Descriptor {
+                                    file: all[1].clone(),
+                                    closes: KEEPS,
+                                }])
+                            },
+                        );
                         assert_eq!(
                             opened,
                             Ok(()),
