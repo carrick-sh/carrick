@@ -44,7 +44,7 @@ That means: programs with threads run, whether they use glibc or musl. Threads w
 
 ## 2. A thin version first
 
-**The program.** `first_thread` is one Rust file without a library, for both CPUs. It maps a stack, and calls `clone` with `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`. The new thread reads a number through its thread pointer, writes it to where both can see it, and ends with a raw `exit(3)`. The first one waits at the word that `CLONE_CHILD_CLEARTID` names until it's 0, prints the number, and ends with 0. If only the thread's end ended the process, the status would be 3 and there would be no line.
+**The program** is `two_threads` in the ladder. This plan calls it `first_thread`, but the ladder has given that name to another one, which asks what is left of a process once its first thread has gone. That one also needs a mask for each thread (4.8) and an `execve` from the second thread (4.9). The small one is one Rust file without a library, for both CPUs. It maps a stack, and calls `clone` with `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`. The new thread reads a number through its thread pointer, writes it to where both can see it, and ends with a raw `exit(3)`. The first one waits at the word that `CLONE_CHILD_CLEARTID` names until it's 0, prints the number, and ends with 0. If only the thread's end ended the process, the status would be 3 and there would be no line.
 
 **The path.** The kernel makes a second thread in the same process and the same memory. In one step it becomes known and may run. The first thread falls asleep at a futex, if the word isn't 0 yet. The second leaves: it clears the word, wakes whoever waits there, lets go of the memory, and takes itself out of the process. It isn't the last, so nothing else ends. The first one goes on, and as the last one out it ends the process.
 
@@ -548,11 +548,11 @@ impl<S: Sys> Member<S> {
 }
 ```
 
-- **The map of numbers gets a fourth kind of entry,** `Person::Thread { of: Pid, runs: Ref<Thread<S>> }`. So a process and a thread can't have one number, and whoever has a number finds the process and the thread (4.8).
+- **The map of numbers gets a fourth kind of entry,** `Person::Thread { of: Pid }`. So a process and a thread can't have one number, and whoever has a number finds the process. 4.8 needs the thread too, and brings `runs: Ref<Thread<S>>`.
 - **When the numbers are written.** The parent's place gets it *directly before* `commit`, after everything that can fail. On Linux the new thread may already run then, so a program can't count on an order, but it must find the number there. The child's own place is written by the child, before its first instruction. A bad place is no error for either *(asked)*.
 - **`exit` calls `Cx::end_thread`,** with its code as `own`. `exit_group` stays.
 - **The stack, the thread pointer:** `moves_to` as for a fork, and `thread_pointer`.
-- **EAGAIN** for no memory and for no number, as clone(2) says, and later for the container's limit (4.8).
+- **ENOMEM** for no memory, and EAGAIN for no number, as clone(2) says, and later for the container's limit (4.8).
 
 *Tests:* `first_thread`; `clonebasic`, `threadspawn`, `threadrecycle`, `manythreads`, `tlsswitch`, `clonefsumask`. On the fake CPU `a_clone_without_memory` at each place: no number, no piece and no stack is left. *Planted:* `EveryThreadHasTheProcessesNumber`, `ANumberIsWrittenTooLate`, `ASiblingHasItsMakersThreadPointer`, `ExitEndsAll`, `AThreadsNumberStaysTaken`.
 
