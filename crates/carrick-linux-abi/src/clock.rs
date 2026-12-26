@@ -53,8 +53,8 @@ fn names_one(clock: u32) -> bool {
     is_one || wrong!(AnyNegativeNumberIsAClock) && clock.cast_signed() < 0
 }
 
-/// What the time that clock_nanosleep(2) gets means. `TIMER_ABSTIME` says so, and Linux looks at no other flag: `clock_nanosleep` in
-/// `carrick-ladder` asks about each.
+/// What the time that clock_nanosleep(2) gets means. `TIMER_ABSTIME` says so. Linux looks at no other flag for clocks 0, 1, 7 and 11
+/// (`clock_nanosleep` in `carrick-ladder` asks about each), while the two alarm clocks (8 and 9) refuse other flags with EINVAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepTime {
     /// How long the program sleeps.
