@@ -1924,7 +1924,7 @@ fn a_program_sees_that_somebody_has_set_the_clock() {
                 Duration::ZERO
             };
             // Once the test has seen enough, it hears no more.
-            tell.send(()).ok();
+            let _ = tell.send(());
             SystemTime::now() + ahead
         });
         let look = || {

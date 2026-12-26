@@ -354,7 +354,7 @@ impl Builder {
             threads,
             clock: Mutex::default(),
         };
-        match Clock::start(up.link.clone(), self.wall, &up.board.alarm()) {
+        match Clock::start(up.link.clone(), self.wall, up.board.alarm()) {
             Ok(clock) => *lock(&up.clock) = Some(clock),
             // If there is no thread for a CPU either, the error says that.
             Err(why) => return Err(up.end_now(format!("its clock has no thread: {why}"))),

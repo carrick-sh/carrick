@@ -12,7 +12,7 @@ use core::{
 /// How the wall clock is set. It goes on with the counter, but for one second in which it may go a little faster or slower. So a clock that
 /// is a little ahead of the host's never goes back for that: it goes slower until the other one has come.
 ///
-/// Nobody else can make one, so `before` and `after` are never further apart than [`FAR`].
+/// Nobody else can make one, so `before` and `after` are never further apart than 100 ms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setting {
     /// Until then the clock goes as `before` says, and a second later as `after` does.
