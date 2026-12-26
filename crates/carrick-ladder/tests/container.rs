@@ -9,7 +9,7 @@ use carrick_ladder::{
     },
     toy::load_code,
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
@@ -123,7 +123,9 @@ impl<S: Sys> Crowded<S> {
         output: Option<Ref<Stream<S>>>,
     ) -> Result<(), NoMemory> {
         let child = self.roles(&mut cx.at, does, output)?;
-        let child = cx.fork(child, |_| true, |_| ()).expect("there is memory");
+        let child = cx
+            .fork(child, |_| Goes::Too, |_| ())
+            .expect("there is memory");
         let child = self.crowd.with(&mut cx.at, |_, at| {
             child.commit(at, |_| Ok::<_, Killed>(()))
         });

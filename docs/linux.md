@@ -153,11 +153,15 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`mprotect`:** All of it.
 
+- **`mremap`:** All of it.
+
+- **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
+
 - **`getrandom`:** All of it.
 
 - **`arch_prctl`, only on x86-64:** Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL.
 
-- **`prctl`:** Two pairs. `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. It belongs to the memory, so a parent and its child of `vfork` have it together, until the child has become another program. A process that has ended keeps what it was at its end, whatever others in the same memory set after that (Linux 6.12: `vforks` with `others`). Nobody writes a core file yet, whatever it says. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: once a process has said that no program gives it more rights, it can't take that back, and its children and all later programs have it too. It changes nothing yet, because no program gets rights from its file here. Every other operation is EINVAL and is counted, also those that Linux knows.
+- **`prctl`:** What a process says about itself, and what it asks: the operations in the table below. EINVAL for every other one. Those that Linux knows are counted, and so is every number below 1000, because a later Linux may know it.
 
 - **`rt_sigaction`:** It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
 
@@ -177,7 +181,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`get_robust_list`:** All of it, for every process in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
 
-- **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
+- **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
 
 - **`umask`:** It remembers the mask. Nobody can make a file yet that would need it.
 
@@ -244,6 +248,28 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`exit_group`:** All of it.
 
 **Every other call answers ENOSYS.**
+
+**What `prctl` can do.** A child has what its parent has said, and so has the next program after `execve`, unless it
+says otherwise here. That is as on Linux.
+
+Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and `PR_SET_MDWE`. So a parent and its child of
+`vfork` have them together, until the child has become another program (Linux 6.12: `vforks`, `new_code`).
+
+| Operation | What it does |
+|---|---|
+| `PR_SET_DUMPABLE` `PR_GET_DUMPABLE` | Whether the process may leave a core file. After `execve` it may. A process that has ended keeps what it was at its end, whatever others in the same memory say after that (Linux 6.12: `vforks` with `others`). Nobody writes one yet |
+| `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the process more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
+| `PR_SET_CHILD_SUBREAPER` `PR_GET_CHILD_SUBREAPER` | Orphans from below come to this process, and not to process 1. A child doesn't have it, and the next program does |
+| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when its parent ends. A child doesn't have it, and the next program does |
+| `PR_SET_KEEPCAPS` `PR_GET_KEEPCAPS` | Whether the process keeps its capabilities as another user. It's forgotten after `execve`. Nothing goes by it, because nobody can become another user yet |
+| `PR_GET_SECUREBITS` | The same as a bit. No other bit can be set |
+| `PR_CAPBSET_READ` | Which capabilities a program may ever have: the 14 that Docker gives a container. Every program is root, and has all of them |
+| `PR_CAP_AMBIENT` | The set is empty, and stays so. To raise one is EPERM, because no process can pass one on yet |
+| `PR_SET_TIMERSLACK` `PR_GET_TIMERSLACK` | It remembers how late timers may come. They are always as exact as they can be |
+| `PR_SET_TIMING` `PR_GET_TIMING` | Only 0, as on Linux |
+| `PR_SET_THP_DISABLE` `PR_GET_THP_DISABLE` | It remembers whether the process wants no huge pages, and nothing goes by it. EINVAL for the flag that Linux has since 6.18, and that is counted |
+| `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. With `PR_MDWE_NO_INHERIT` that is only for the memory that the process has: neither a child nor the next program has it. For `execve`, see "Different on purpose" |
+| `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any. A call that is refused changes nothing. On Linux 6.12 it does if the time isn't one of the three, such as 3 or 2^32: that is EINVAL, and a thread that has said neither "early" nor "late" hears "late" from then on |
 
 ## Container images
 
@@ -450,9 +476,13 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the process may not have so many addresses or so much data, `execve` answers ENOMEM and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process.
   *Why:* This is kinder than Linux on purpose. Whoever asked hears of it, and can do something else.
 
+- **`execve` in a process that gets no new code** (`PR_SET_MDWE` with 1).
+  If a part of the new program can be written and run, `execve` answers EACCES and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process.
+  *Why:* The same.
+
 - **The stack goes past the limit for addresses.**
-  `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV.
-  *Why:* The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has.
+  `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV. If a program moves pages out of the stack with `mremap`, to a place that it names right below the stack, all of the stack may count.
+  *Why:* The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has. And we tell such pages from the stack only by where they are.
 
 - **The heap and the data in the program's file.**
   `RLIMIT_DATA` also says how long the heap may be. Linux adds the data that the program's file has to that, so if the two together are over the limit, `brk` does nothing there, even if the heap would shrink or only grow within its last page. Here only the heap counts for this, and only as long as it will be, so it can still do both if it's within the limit then. It can't get a page past the limit on either: all data counts for that.
@@ -474,9 +504,17 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here.
   *Why:* A pipe that has nothing in it isn't readable.
 
+- **An answer whose end is in a bad address, on arm64.**
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl` and `FIONREAD` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
+
 - **A child gets both ends of a new pipe, or neither.**
   On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads.
   *Why:* Both files get their numbers in one step.
+
+- **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
+  16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
+  *Why:* With thousands of children nobody else could do anything meanwhile.
 
 - **A long `mmap` over old memory, or a long `mprotect`, that another thread sees.**
   It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks. No program can see it yet, because there are no threads.
@@ -493,6 +531,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **On x86-64 the clocks are as steady as the host's counter.**
   Carrick also runs on a host whose CPU doesn't promise that its counter is steady, and there a program may see time run at another speed, or go back when it comes to another CPU.
   *Why:* Many virtual machines don't show that promise, and work well. `CPUID` tells a program whether the host made it.
+
+- **On x86-64 the counter of one CPU may be a little ahead of another's.**
+  It is if the host's own are, and by as much: about 75 ticks, or 30 ns, on some virtual machines. A program that reads the counter itself (`rdtsc`) on two CPUs can then see it go back, as it can on that host without carrick. With `clock_gettime` nobody has seen that ([#5028](https://github.com/carrick-sh/carrick/issues/5028)).
+  *Why:* Each CPU gets the host's counter with the same number added to it. Going into the kernel and out again takes longer than they differ by.
 
 - **The wall clock is as right as it was at the start.**
   It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices.
@@ -555,20 +597,44 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each number is closed once, and a file closes with the last of them.
 
 - **Two alike mappings side by side.**
-  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM.
+  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
 
 - **`MAP_HUGETLB` with a second mistake.**
   Both sides refuse these three, each with another answer *(Linux 6.12)*. An offset whose end doesn't fit into 64 bits is EOVERFLOW on Linux, and nothing changes. carrick says ENOMEM, or EINVAL if the offset is inside a large page, and what was at a fixed place is gone. With `MAP_SHARED_VALIDATE` it's the other way round: Linux says ENOMEM or EINVAL by the same rule, and what was at a fixed place is gone, while carrick says EINVAL and leaves it. A hint below 2 MiB is EPERM on Linux, and carrick doesn't mind the hint.
-  *Why:* Each is a program's own mistake, and it hears of it either way. Linux's order comes from its pool of large pages, which carrick doesn't have.
+  *Why:* No program gets a large page either way. `mmap` makes the same checks in the same order for each kind of page, and a second order would only be there for calls that are wrong twice.
 
 - **A mapping that a program has only read, and may no longer write to.**
-  It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one.
-  *Why:* On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same.
+  It still counts as memory that the program may want to write to, as if it had written there. Linux does the same if the read used a large page. Otherwise it stops counting the mapping. A program can tell in two cases. *A part of a mapping that could only be read:* if a program makes it writable, only reads there and takes the right away again, it stays a mapping of its own here. So one `mremap` over all of it answers EFAULT, unless it stays in its place and gets no longer. On Linux the two are one again, and it works. *A mapping longer than all memory,* for example two neighbours that were made writable one by one and have become one: here `mprotect` can always make it writable again, but `fork` answers ENOMEM. On Linux `fork` works, and `mprotect` may answer ENOMEM. No memory is set aside for it: a later write can still find none.
+  *Why:* A page that a read has brought can be written to at once, so the kernel doesn't hear of the first write. And on Linux the answer depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same.
+
+- **Advice for a part of a mapping.**
+  `MADV_RANDOM`, `MADV_SEQUENTIAL`, `MADV_MERGEABLE`, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` and `MADV_DONTDUMP` answer 0 and do nothing. On Linux each of them cuts the mapping there, and one `mremap` over all of it answers EFAULT then. Here it works.
+  *Why:* There is nothing to remember of such advice.
+
+- **`MADV_FREE`.**
+  What was in the pages is gone at once. Linux may keep it until it needs the memory, and if the program writes to such a page before that, the rest of the page is still there.
+  *Why:* madvise(2) lets the kernel choose the moment, so no program can rely on it.
+
+- **An `mremap` to a new place that fails.**
+  Nothing has changed. Linux finds some mistakes late: when what should move isn't all in one mapping (EFAULT), when the new place is too low (EPERM), or when shared memory is to get a second place that begins where the first one does (EFAULT). By then it may have made room at the new place, and cut off the pages that are to go.
+  *Why:* Whoever hears of a mistake still has what it had.
+
+- **Two mistakes of `mremap`.**
+  As on Linux 7.0. With `MREMAP_DONTUNMAP`, two lengths are the same if they are as many whole pages, so 4,096 bytes can move to 4,095. Linux 6.12 answers EINVAL. And private memory with an old length of 0 is always EINVAL. Linux 6.12 answers EFAULT if `MREMAP_FIXED` names the place where it already is.
+  *Why:* We follow the newest Linux.
+
+- **A hint for `mremap` that is too low.**
+  With `MREMAP_DONTUNMAP` and no `MREMAP_FIXED`, a new place below the lowest that a program may have answers EPERM, as Linux does on x86-64. On arm64, Linux picks another place.
+  *Why:* Programs hear the same on both CPUs.
 
 - **The 1 MiB below the stack.**
-  For `mmap` it counts as mapped, so `MAP_FIXED_NOREPLACE` there answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. `mprotect` finds nothing there, as on Linux.
+  For `mmap` it counts as mapped, so `MAP_FIXED_NOREPLACE` there answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. `mprotect` and `mremap` find nothing there, as on Linux.
   *Why:* A stack that grows too long must find nothing.
+
+- **A hole in the stack.**
+  It stays a hole, and a touch there is SIGSEGV. A program can make one with `munmap`, or in a child with `MADV_DONTFORK`. On Linux the stack above it grows down over the hole at the touch, and the program finds zeros.
+  *Why:* The stack has all its addresses from the start, so it never grows into anything.
 
 - **The pipe of an output can be smaller than on Linux.**
   If the machine's free memory is in small pieces, a program waits for its reader sooner.
@@ -586,6 +652,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **No time slices.**
   A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits with it, and is the next one after that. Linux gives each of them a turn. This goes away with time slices, in slice 4.
+
+- **Code from a pipe.**
+  An `mmap` that wants to run what a pipe has says ENODEV, because a pipe has no pages. So does Linux 6.12. Linux 7.0 says EPERM. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
 - **A wrong path when no number is free.**
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
@@ -613,6 +682,15 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **How much a program may lock.**
   `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not.
+
+- **`MADV_DONTNEED` for the data in a program's file.**
+  The program finds zeros there. On Linux it finds what the file has. Here the kernel keeps no link from a program's data to its file yet.
+
+- **`mremap` over several mappings.**
+  With `MREMAP_FIXED` and the same length it answers EFAULT, as Linux 6.12 does. Linux 7.0 moves them all.
+
+- **What else `mremap` answers as Linux 6.12 does.**
+  Linux 7.0 has changed four answers. *Nothing is at the old place, and the new place or the new length is wrong too:* EFAULT here, EINVAL there. *A new length that is more than any program can have:* ENOMEM or EFAULT here, EINVAL there. *An old length like that:* it works here if the new one is the same, and is EINVAL there. *A limit on addresses or data:* what is at the new place makes room first here, and Linux 7.0 still counts it, so it answers ENOMEM sooner.
 
 - **How many mappings a program may have.**
   Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others.
@@ -661,9 +739,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **`poll` on an output that nobody reads.**
   If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits.
-
-- **An answer that is half in a bad address.**
-  `wait4` with its status, `time`, `gettimeofday` with its seconds, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)).
 
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.

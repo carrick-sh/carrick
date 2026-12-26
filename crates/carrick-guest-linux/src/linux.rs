@@ -331,7 +331,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             "no Linux process ends like that",
         );
         let member = &self.family.member;
-        let somebody_hears = member.parent(&mut last.at()).is_some();
+        let somebody_hears = member.has_a_parent(&mut last.at());
         // Before its files are closed, or somebody could hear of that and still find the list.
         member.about.has_ended(&mut last.at());
         // It may have had very many children, and they go a few at a time.

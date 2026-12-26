@@ -1,0 +1,38 @@
+{
+  "program": "heirs",
+  "arch": "aarch64",
+  "program_sha256": "346007609fbe3ae806f631dfcd6f489966d5b593c2dfb3c5df175e041e5d4c9b",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1089,
+  "stdout_sha256": "f8b2eda542e81f6a39b2e51f353df4d04443f062b319b09ab0421cae5c33b7ed",
+  "stdout": "handed on twice\n  first comes whoever had them 1\n    and then number 0\n    and then number 21\n    and then number 1\n    and then number 2\n    and then number 3\n    and then number 4\n    and then number 5\n    and then number 6\n    and then number 7\n    and then number 8\n    and then number 9\n    and then number 10\n    and then number 11\n    and then number 12\n    and then number 13\n    and then number 14\n    and then number 15\n    and then number 16\n    and then number 17\n    and then number 18\n    and then number 19\n    and then number 20\n    and then number 22\n  and nobody after that 1\nmany want a signal\n  have the first signal 7\n  have the second one 7\n  have none 6\nmany end because their parent has, and that one ignores SIGCHLD\n  each dies of it, ten times twenty 200\n  one of them kills all others 200\ntwo parents end, one after the other\n  its status 15\none that wants no orphans any more\n  is without children 1\n  they are the next one's 1\n    which can wait for them 1\none that wants orphans, and ignores SIGCHLD\n  a wait finds nobody 1\n  nor does the next one above it 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "198b6f35da738f10d5c70398d944b3fa5c9d32fa06e4a9f70be6f7846042dd62",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      95,
+      124,
+      129,
+      134,
+      135,
+      136,
+      167,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

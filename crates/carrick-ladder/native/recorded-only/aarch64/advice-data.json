@@ -1,0 +1,35 @@
+{
+  "program": "advice",
+  "arch": "aarch64",
+  "program_sha256": "82c259541ca66c745d499806f5ede2b9d63c54a4aca847e315e2175895385804",
+  "args": [
+    "data"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 255,
+  "stdout_sha256": "3bdd9c7604dacebf6dc8da22a128daf88c440cd3ff3895a6cbb8a9442ee3cc7f",
+  "stdout": "two pages of this program's own data\n  there is de\n  FREE -22\n  and once somebody has written there xy\n  FREE -22\n  DONTNEED for the first 0\n  there is dy\n  a child has dy\n  and once somebody has written there again zy\n  DONTNEED for both 0\n  there is de\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3f49814b84be77fdc68a76524c367fbff19a4b61e6db10d6bbf61549e1961e61",
+    "noticed": [
+      57,
+      59,
+      64,
+      220,
+      233,
+      260
+    ],
+    "unnoticed": []
+  }
+}

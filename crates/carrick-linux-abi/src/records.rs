@@ -165,6 +165,10 @@ impl FromArg for ArchPrctl {
 /// What prctl(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prctl {
+    /// `PR_SET_PDEATHSIG`
+    SetAtItsParentsEnd,
+    /// `PR_GET_PDEATHSIG`
+    AtItsParentsEnd,
     /// `PR_GET_DUMPABLE`
     Dumpable,
     /// `PR_SET_DUMPABLE`
@@ -173,18 +177,82 @@ pub enum Prctl {
     SetNoNewPrivs,
     /// `PR_GET_NO_NEW_PRIVS`
     NoNewPrivs,
-    /// Nobody has written it, or Linux doesn't know it either.
-    Another,
+    /// `PR_GET_KEEPCAPS`
+    KeepsRights,
+    /// `PR_SET_KEEPCAPS`
+    SetKeepsRights,
+    /// `PR_GET_TIMING`
+    Timing,
+    /// `PR_SET_TIMING`
+    SetTiming,
+    /// `PR_CAPBSET_READ`
+    MayEverHave,
+    /// `PR_GET_SECUREBITS`
+    SecureBits,
+    /// `PR_SET_TIMERSLACK`
+    SetTimerSlack,
+    /// `PR_GET_TIMERSLACK`
+    TimerSlack,
+    /// `PR_MCE_KILL`
+    SetBrokenMemory,
+    /// `PR_MCE_KILL_GET`
+    BrokenMemory,
+    /// `PR_SET_CHILD_SUBREAPER`
+    SetOrphans,
+    /// `PR_GET_CHILD_SUBREAPER`
+    Orphans,
+    /// `PR_SET_THP_DISABLE`
+    SetHugePages,
+    /// `PR_GET_THP_DISABLE`
+    HugePages,
+    /// `PR_CAP_AMBIENT`
+    Ambient,
+    /// `PR_SET_MDWE`
+    SetNewCode,
+    /// `PR_GET_MDWE`
+    NewCode,
+    /// Linux knows it, and nobody has written it. Or a later Linux will: its numbers go up one by one.
+    Unwritten,
+    /// Linux doesn't know it.
+    Unknown,
+}
+impl Prctl {
+    /// Behind all of Linux's numbers, for a long time. Two are far above it, and those spell names: `PR_SET_VMA` and `PR_SET_PTRACER`.
+    const NO_MORE: u32 = 1000;
+    const SET_VMA: u32 = 0x5356_4d41;
+    const SET_PTRACER: u32 = 0x5961_6d61;
 }
 impl OnlyHere for Prctl {}
 impl FromAnyArg for Prctl {
     fn from_any_arg(raw: u64) -> Prctl {
         match low_half(raw) {
+            1 => Prctl::SetAtItsParentsEnd,
+            2 => Prctl::AtItsParentsEnd,
             3 => Prctl::Dumpable,
             4 => Prctl::SetDumpable,
+            7 => Prctl::KeepsRights,
+            8 => Prctl::SetKeepsRights,
+            13 => Prctl::Timing,
+            14 => Prctl::SetTiming,
+            23 => Prctl::MayEverHave,
+            27 => Prctl::SecureBits,
+            29 => Prctl::SetTimerSlack,
+            30 => Prctl::TimerSlack,
+            33 => Prctl::SetBrokenMemory,
+            34 => Prctl::BrokenMemory,
+            36 => Prctl::SetOrphans,
+            37 => Prctl::Orphans,
             38 => Prctl::SetNoNewPrivs,
             39 => Prctl::NoNewPrivs,
-            _ => Prctl::Another,
+            41 => Prctl::SetHugePages,
+            42 => Prctl::HugePages,
+            47 => Prctl::Ambient,
+            65 => Prctl::SetNewCode,
+            66 => Prctl::NewCode,
+            0 => Prctl::Unknown,
+            Prctl::SET_VMA | Prctl::SET_PTRACER => Prctl::Unwritten,
+            Prctl::NO_MORE.. if !wrong!(EveryNumberIsLinuxs) => Prctl::Unknown,
+            _ => Prctl::Unwritten,
         }
     }
 }

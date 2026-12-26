@@ -1,0 +1,30 @@
+{
+  "program": "itself",
+  "arch": "x86_64",
+  "program_sha256": "66011936d409e12996a08cfe7476b1837c6f85f0093a4df9519bc5eb2e663ff4",
+  "brings": {
+    "itself": "66011936d409e12996a08cfe7476b1837c6f85f0093a4df9519bc5eb2e663ff4"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1644,
+  "stdout_sha256": "b4a7e08ca94b0ecc20edc04813ec33f3b2241066bce0dbc92435a8c68439fe9a",
+  "stdout": "at the start\n  the signal at its parent's end 0\n  whether orphans come to it 0\n  whether it keeps its rights 0\n    its securebits 0\n  how late its timers may be 50000\n  when it hears of broken memory 2\n  whether it wants no huge pages 0\n  how late, after a 0 50000\ncapabilities, a bit for each\n  that it may ever have 2818844155\n  the ambient ones 0\n  one becomes ambient -1\n    and one that it may never have -1\n    none has come 0\nit has said something else about each\n  the signal at its parent's end 15\n  whether orphans come to it 1\n  whether it keeps its rights 1\n    its securebits 16\n  how late its timers may be 12345\n  when it hears of broken memory 1\n  whether it wants no huge pages 1\nits child\n  the signal at its parent's end 0\n  whether orphans come to it 0\n  whether it keeps its rights 1\n    its securebits 16\n  how late its timers may be 12345\n  when it hears of broken memory 1\n  whether it wants no huge pages 1\nthe next program\n  the signal at its parent's end 1\n  whether orphans come to it 1\n  whether it keeps its rights 0\n    its securebits 0\n  how late its timers may be 678\n  when it hears of broken memory 1\n  whether it wants no huge pages 1\n  how late, after a 0 12345\ncapabilities, a bit for each\n  that it may ever have 2818844155\n  the ambient ones 0\n  one becomes ambient -1\n    and one that it may never have -1\n    none has come 0\nitself, after all that\n  the signal at its parent's end 15\n  whether orphans come to it 1\n  whether it keeps its rights 1\n    its securebits 16\n  how late its timers may be 12345\n  when it hears of broken memory 1\n  whether it wants no huge pages 1\n  how late, after a 0 50000\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "062a41a377f4569baf88411444d7f5aac0f7ae8e6a25eaede0253056dbb51627",
+    "noticed": [
+      1,
+      56,
+      59,
+      61,
+      157
+    ],
+    "unnoticed": []
+  }
+}
