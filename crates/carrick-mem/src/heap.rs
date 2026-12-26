@@ -2,7 +2,7 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Sys,
-    frames::{Got, Known, NotAtOnce, Run, may_run_out, on_its_way},
+    frames::{Got, NotAtOnce, Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
@@ -247,10 +247,7 @@ impl<S: Sys> Heap<S> {
             unsafe { spare.pieces.push(piece) }
             let out = spare.out.checked_sub(1);
             spare.out = must(out, "PAGE: a piece came back that wasn't out");
-            check(
-                !frames.let_go(page, Known::Nothing),
-                "PAGE: a piece without a page",
-            );
+            check(!frames.let_go(page), "PAGE: a piece without a page");
             if frames.is_shared(page) {
                 return false;
             }

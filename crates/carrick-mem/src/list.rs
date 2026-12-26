@@ -1,11 +1,7 @@
 //! The pages of 2 MiB, which a parent and its children may have together.
-use crate::{
-    Counted, PageRef, Sys,
-    frames::{Known, bury_list, one_less},
-    space::AT_ONCE,
-};
+use crate::{Counted, PageRef, Sys, frames::bury_list, space::Settled};
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
-use carrick_wire::{check, laid_out, low_byte, must, wrong};
+use carrick_wire::{check, laid_out, must, wrong};
 use core::{hint, marker::PhantomData, mem::ManuallyDrop, ops::Range};
 
 /// How many places a list has.
@@ -21,64 +17,20 @@ pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
 /// The pages of shared memory are in there like all others, and are counted like them. An object has lists of the same kind for
 /// its own, and never shares them.
 pub(crate) struct List<S: Sys> {
-    /// The number of its frame, and in the lowest byte what this space knows of it: a bit for each turn in which a page may be
-    /// [unused](PageSlot::unused). Others that have the list may know of more, or of fewer. In one word, because a program has many.
-    ///
-    /// 0 is a list that hasn't come yet: [`promised`](List::promised).
-    word: u64,
+    frame: Frame,
     from: PhantomData<fn() -> S>,
 }
-/// The byte has a bit for each turn of a list.
-const NOTES: u32 = 8;
 impl<S: Sys> List<S> {
     /// Without pages. The frame is new, so it's all zeros, and those are empty places.
     pub(crate) fn new(frame: Counted<S>) -> List<S> {
-        const { laid_out(SLOTS / AT_ONCE == NOTES as usize) };
         List {
-            word: frame.into_frame().0 << NOTES,
+            frame: frame.into_frame(),
             from: PhantomData,
-        }
-    }
-    /// For a child whose fork takes all its memory first. It gets the list in this place before anybody can use it.
-    pub(crate) fn promised() -> List<S> {
-        List {
-            word: 0,
-            from: PhantomData,
-        }
-    }
-    pub(crate) fn is_promised(&self) -> bool {
-        self.word == 0
-    }
-    fn frame(&self) -> Frame {
-        check(!self.is_promised(), "PAGE: this list hasn't come yet");
-        Frame(self.word >> NOTES)
-    }
-    /// Bare: one bit for each turn.
-    pub(crate) fn unused(&self) -> u8 {
-        low_byte(self.word)
-    }
-    /// Bare: which of the turns of a list.
-    pub(crate) fn has_unused(&mut self, turn: usize) {
-        self.word |= 1 << turn & Self::ALL_NOTES
-    }
-    /// Nobody has to look at this turn again.
-    ///
-    /// Bare: which of the turns of a list.
-    pub(crate) fn settled(&mut self, turn: usize) {
-        self.word &= !(1 << turn & Self::ALL_NOTES)
-    }
-    const ALL_NOTES: u64 = (1 << NOTES) - 1;
-    /// What whoever lets go of it says about it.
-    fn known(&self) -> Known {
-        if self.unused() == 0 {
-            Known::Nothing
-        } else {
-            Known::MayBeUnused
         }
     }
     /// Does another space have it, too? If not, whatever the others did with it is over, and this sees it.
     pub(crate) fn is_shared(&self) -> bool {
-        S::memory().frames.is_shared(self.frame()) && !wrong!(NobodyCounts)
+        S::memory().frames.is_shared(self.frame) && !wrong!(NobodyCounts)
     }
     pub(crate) fn others(&self) -> Others<'_, S> {
         Others {
@@ -88,7 +40,7 @@ impl<S: Sys> List<S> {
     }
     pub(crate) fn slots(&self) -> &[PageSlot<S>; SLOTS] {
         // SAFETY: the frame has been a list since `new`. Whoever writes there has it alone, and holds it by `&mut`.
-        unsafe { S::A::window(self.frame()).cast().as_ref() }
+        unsafe { S::A::window(self.frame).cast().as_ref() }
     }
     /// Is no page in it?
     pub(crate) fn is_empty(&self) -> bool {
@@ -100,21 +52,15 @@ impl<S: Sys> List<S> {
             return None;
         }
         // SAFETY: as above, and nobody else has a count on it. So nobody gets one either, but from this one.
-        Some(unsafe { S::A::window(self.frame()).cast().as_mut() })
+        Some(unsafe { S::A::window(self.frame).cast().as_mut() })
     }
-    /// The same list for one more space. From now on nobody may write to any of its pages but those that are everybody's, so
+    /// The same list for one more space, which is why nobody may still have to look at any of its pages. From now on nobody may write to any of its pages but those that are everybody's, so
     /// every CPU has to forget that it could before the other space is used (PAGE).
-    ///
-    /// Whichever of the two is left in the end can give back what nobody has used.
-    pub(crate) fn share(&self) -> List<S> {
-        S::memory().frames.share(self.frame());
-        let forgets = if wrong!(AChildForgetsWhatCameAlong) {
-            Self::ALL_NOTES
-        } else {
-            0
-        };
+    pub(crate) fn share(list: &Settled<'_, S>) -> List<S> {
+        let frame = list.list().frame;
+        S::memory().frames.share(frame);
         List {
-            word: self.word & !forgets,
+            frame,
             from: PhantomData,
         }
     }
@@ -122,7 +68,7 @@ impl<S: Sys> List<S> {
     #[cfg(carrick_planted)]
     pub(crate) fn goes_too_early(&self) {
         drop(List::<S> {
-            word: self.word,
+            frame: self.frame,
             from: PhantomData,
         });
         dawdle(self)
@@ -131,14 +77,13 @@ impl<S: Sys> List<S> {
     /// space has it.
     ///
     /// Bare: places in a list, as a range for a slice.
-    pub(crate) fn names(&mut self, old: &List<S>, places: Range<usize>) {
-        let theirs = old.slots().get(places.clone());
+    pub(crate) fn names(&mut self, old: &Settled<'_, S>, places: Range<usize>) {
+        let theirs = old.list().slots().get(places.clone());
         let ours = self.slots_mut().and_then(|ours| ours.get_mut(places));
         let both = must(ours.zip(theirs), "PAGE: a new list is its space's own");
         for (ours, theirs) in both.0.iter_mut().zip(both.1) {
             *ours = theirs.share()
         }
-        self.word |= u64::from(old.unused())
     }
 }
 impl<S: Sys> Drop for List<S> {
@@ -147,15 +92,12 @@ impl<S: Sys> Drop for List<S> {
     /// The count itself says who that is. Whoever looked first and let go after that could meet another one who does the same, and
     /// each would leave the pages to the other.
     fn drop(&mut self) {
-        if self.is_promised() {
-            return;
-        }
         #[cfg(carrick_planted)]
         self.goes_wrong();
-        if !S::memory().frames.let_go(self.frame(), self.known()) {
+        if !S::memory().frames.let_go(self.frame) {
             return;
         }
-        let slots = S::A::window(self.frame()).cast::<PageSlot<S>>();
+        let slots = S::A::window(self.frame).cast::<PageSlot<S>>();
         let pages = (0..SLOTS).filter_map(|place| {
             #[expect(
                 clippy::disallowed_methods,
@@ -164,11 +106,10 @@ impl<S: Sys> Drop for List<S> {
             // SAFETY: that was the last count, so nobody else has the list, and nobody will. What was counted for the slot goes
             // with what comes out here, and not with the slot.
             let page = unsafe { ManuallyDrop::new(slots.add(place).read()) };
-            let frame = page.counted().filter(|_| !wrong!(LooksIfItsTheLast));
-            frame.map(|frame| (frame, page.known()))
+            page.counted().filter(|_| !wrong!(LooksIfItsTheLast))
         });
         // SAFETY: as above, and each place is read just before its page comes out.
-        unsafe { bury_list::<S>(self.frame(), pages) }
+        unsafe { bury_list::<S>(self.frame, pages) }
     }
 }
 #[cfg(carrick_planted)]
@@ -179,7 +120,7 @@ impl<S: Sys> List<S> {
         if wrong!(TheFirstEmptiesTheList) || is_last {
             // SAFETY: none. That's the mistake.
             let slots: &mut [PageSlot<S>; SLOTS] =
-                unsafe { S::A::window(self.frame()).cast().as_mut() };
+                unsafe { S::A::window(self.frame).cast().as_mut() };
             slots.fill_with(PageSlot::empty)
         }
         if wrong!(LooksIfItsTheLast) {
@@ -270,14 +211,6 @@ impl<S: Sys> PageSlot<S> {
     pub(crate) fn may_be_unused(&self) -> bool {
         self.word & 3 == UNUSED
     }
-    /// What whoever lets go of it says about it.
-    fn known(&self) -> Known {
-        if self.may_be_unused() {
-            Known::MayBeUnused
-        } else {
-            Known::Nothing
-        }
-    }
     /// It is used, and nobody has to look again.
     pub(crate) fn is_used(&mut self) {
         check(self.may_be_unused(), "nobody knows it yet");
@@ -324,7 +257,7 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more list. If it isn't everybody's, nobody may write there from now on. So every CPU has already
     /// forgotten that it could (PAGE): it did when this list was shared.
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    fn share(&self) -> PageSlot<S> {
         if let Some(frame) = self.counted()
             && !wrong!(ACopiedListCountsNothing)
         {
@@ -340,7 +273,7 @@ impl<S: Sys> Drop for PageSlot<S> {
     fn drop(&mut self) {
         if let Some(frame) = self.counted() {
             // SAFETY: `new` got it from `into_frame`, and the slot goes with it.
-            unsafe { one_less::<S>(frame, self.known()) }
+            drop(unsafe { Counted::<S>::from_frame(frame) })
         }
     }
 }

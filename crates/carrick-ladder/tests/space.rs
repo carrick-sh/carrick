@@ -174,6 +174,10 @@ fn somebody_writes_as_a_page_goes() {
     passes("somebody_writes_as_a_page_goes", 20);
 }
 #[test]
+fn somebody_writes_as_a_fork_settles() {
+    passes("somebody_writes_as_a_fork_settles", 200);
+}
+#[test]
 fn somebody_is_there_before_new_pages() {
     passes("somebody_is_there_before_new_pages", 2000);
 }
