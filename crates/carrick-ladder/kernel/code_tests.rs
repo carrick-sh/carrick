@@ -145,7 +145,7 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
                             panic!("the page isn't there, so {SHOWS_NOTHING}")
                         }
                         // What a CPU makes of zeros.
-                        _ => {}
+                        Trap::PageFault { .. } | Trap::Fault(_) | Trap::Pending => {}
                     }
                 })
             }
