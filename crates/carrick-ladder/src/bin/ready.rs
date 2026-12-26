@@ -122,6 +122,8 @@ fn is_ready() -> Result<bool, String> {
     report.asks("the head has its base in it, and all is committed", || {
         or_why(tree(&root, &base))
     });
+    // From here on by its hash. The name can move on while this runs, and then the steps would ask about different changes.
+    let base = is.to_string();
     report.asks("each case has its record for both CPUs", records);
 
     let all = every_mistake();

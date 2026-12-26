@@ -501,8 +501,12 @@ pub enum Why {
     Entry,
     /// It's planted in this file.
     Place(File),
-    /// A test that has to notice it is in this file, or in one that has it as a part, or reads it.
+    /// A test that has to notice it is in this file.
     Test(File),
+    /// A test that has to notice it is in a program that has this file as a part, or reads it.
+    Part(File),
+    /// It's planted in this file, or a test that has to notice it is there. The file is as it was, and names a program that isn't.
+    Names(File),
     /// A test that has to notice it runs programs, and this is one, or says something of one.
     Program(File),
     /// Nobody finds where it's planted.
@@ -519,16 +523,18 @@ impl Why {
     pub fn nobody_knows(&self) -> Option<&str> {
         match self {
             Why::Package(file, _) | Why::Everything(file) => Some(file),
-            Why::Entry | Why::Place(_) | Why::Test(_) | Why::Program(_) => None,
+            Why::Entry | Why::Place(_) | Why::Test(_) => None,
+            Why::Part(_) | Why::Names(_) | Why::Program(_) => None,
             Why::NoPlace | Why::NoTest(_) => None,
         }
     }
-    /// The change is about the mistake itself, where it's planted, or a test that has to notice it. All others can be reached through
-    /// something else.
+    /// The change is about the mistake itself, or the file where it's planted, or the one that has its test. All others can be
+    /// reached through something else. One file that every test has as a part would otherwise bring all of them.
     pub fn is_near(&self) -> bool {
         match self {
             Why::Entry | Why::Place(_) | Why::Test(_) => true,
-            Why::Program(_) | Why::Package(..) | Why::Everything(_) => wrong!(EverythingIsNear),
+            Why::Part(_) | Why::Names(_) | Why::Program(_) => wrong!(EverythingIsNear),
+            Why::Package(..) | Why::Everything(_) => wrong!(EverythingIsNear),
             Why::NoPlace | Why::NoTest(_) => wrong!(EverythingIsNear),
         }
     }
@@ -538,7 +544,9 @@ impl fmt::Display for Why {
         match self {
             Why::Entry => write!(f, "its entry has changed"),
             Why::Place(file) => write!(f, "it's planted in {file}"),
-            Why::Test(file) => write!(f, "its test has {file} in it, or reads it"),
+            Why::Test(file) => write!(f, "its test is in {file}"),
+            Why::Part(file) => write!(f, "its test has {file} as a part, or reads it"),
+            Why::Names(file) => write!(f, "{file} has it or its test, and names what has changed"),
             Why::Program(file) => write!(f, "its test runs programs, and {file} is about one"),
             Why::NoPlace => write!(f, "nobody finds where it's planted"),
             Why::NoTest(test) => write!(f, "nobody finds the source of `{test}`"),
@@ -667,7 +675,7 @@ impl<'a> Rule<'a> {
             What::ForPrograms { .. } => Why::Program(file),
             What::In { package, .. } => Why::Package(file, package.clone()),
             What::Anything => Why::Everything(file),
-            What::List | What::Named(_) | What::Tests(_) | What::Ships { .. } => Why::Test(file),
+            What::List | What::Named(_) | What::Tests(_) | What::Ships { .. } => Why::Part(file),
         })
     }
     /// What this file is.
@@ -753,14 +761,23 @@ impl<'a> Rule<'a> {
             let Some(places) = self.tree.places.get(name) else {
                 return Some(why.pop().unwrap_or(Why::NoPlace));
             };
-            let place = places.iter().find(|place| known.contains_key(*place));
-            why.extend(place.map(|place| Why::Place(place.clone())));
+            let itself = |file: &File| change.files.contains(file);
+            let places = places.iter().filter(|place| known.contains_key(*place));
+            why.extend(places.map(|place| match itself(place) {
+                true => Why::Place(place.clone()),
+                false => Why::Names(place.clone()),
+            }));
             for test in mistake.tests.iter().map(|it| it.test) {
                 let test_is = witnesses.entry(test).or_insert_with(|| self.notices(test));
                 if test_is.files.is_empty() {
                     why.push(Why::NoTest(test.to_owned()))
                 }
-                let of_file = |(file, what): (&File, &What)| self.reaches(file, what, test_is);
+                let of_file = |(file, what): (&File, &What)| {
+                    self.reaches(file, what, test_is).map(|why| match why {
+                        Why::Test(file) if !itself(&file) => Why::Names(file),
+                        why => why,
+                    })
+                };
                 why.extend(known.iter().filter_map(of_file).min())
             }
             why.into_iter().min()
@@ -1192,6 +1209,10 @@ mod tests {
         assert_eq!(near(&one), ["carrick_mem::Near"], "it is about these");
         let test = ["crates/carrick-ladder/tests/uses.rs"];
         assert_eq!(near(&test), ["carrick_mem::Far"]);
+        for used in ["tests/some.txt", "tests/machine/mod.rs", "src/bin/sorts.rs"] {
+            let used = format!("crates/carrick-ladder/{used}");
+            assert_eq!(near(&[&used]), [""; 0], "a test only uses {used}");
+        }
         assert_eq!(near(&["scripts/mistakes.sh"]), [""; 0]);
     }
 
