@@ -159,6 +159,30 @@ carrick_wire::mistakes! {
     /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
     ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
         says "renamed"];
+    /// A pull request changes a test, and the mistakes that this test has to notice are left out.
+    ATestsFileDoesntCount => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of crates/carrick-ladder/tests/uses.rs"];
+    /// A helper that nobody knows changes, and with it what many tests notice. All their mistakes are left out.
+    WhatNobodyKnowsIsNothing => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A helper of tests has a mistake planted in it, and only a `mod` line in another file says that it's for tests. So it counts as
+    /// a part of the product, and what those tests notice is left out.
+    AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
+    /// mistake out.
+    ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "nobody hears that a pull request left it out"];
+    /// A crate borrows the tests of another one, and we have their file as `a/../b`. Git says `b`, and a change of it reaches nobody.
+    ABorrowedFileHasAnotherName => ["carrick-ladder reach::tests::every_file_is_known_or_reaches_whoever_could_use_it"
+        says "git has no such files"];
+    /// A crate that only tests use changes, and only its own tests count.
+    OnlyItsOwnTestsCount => ["carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
+    NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
+    NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
+        says "left: []"];
     /// Somebody mistypes the name of a program that they want a record of. Nobody is asked, and the answer is that all is well.
     AnUnknownNameIsFine => ["carrick-ladder ask::tests::a_name_that_nobody_has_is_an_error"
         says "assertion `left == right` failed"];
