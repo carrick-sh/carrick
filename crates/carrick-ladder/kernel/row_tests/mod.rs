@@ -186,12 +186,13 @@ fn quiet(_: &mut AllIdle<'_, Machine>) {
     }
     let (taken, nobodys) = (TAKEN_BACK.load(Relaxed), NOBODYS_TIME.load(Relaxed));
     if nobodys != 0 {
-        let now = Cpu::now().0;
+        // Not `nobodys` itself: on some hosts an alarm rings a moment too early, and the machine would have waited all the same.
+        let (stayed, whole) = (Cpu::now().0 - taken, nobodys - taken);
         assert!(
-            now < nobodys,
+            stayed < whole / 2,
             "the machine was over, and stayed until a time that nobody waits for"
         );
-        shared().out[1].store((now - taken) * 1_000_000 / record().counter_hz, Relaxed);
+        shared().out[1].store(stayed * 1_000_000 / record().counter_hz, Relaxed);
     }
     shared().out[2].store(total(Count::Switch), Relaxed);
     shared().out[3].store(total(Count::Wake), Relaxed);

@@ -32,7 +32,9 @@ fn root() -> PathBuf {
 fn limits(args: &[&Path]) -> Command {
     let mut sh = Command::new("sh");
     sh.arg(root().join("scripts/limits.sh")).args(args);
-    sh.env_remove("GITHUB_JOB").env_remove("GITHUB_RUN_ID");
+    sh.env_remove("GITHUB_JOB")
+        .env_remove("GITHUB_RUN_ID")
+        .env_remove("RESULTS");
     sh.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -148,6 +150,67 @@ fn our_own_workflow_lacks_nothing() {
     let (said, good) = says(&ours, "60 checks\n");
     assert!(good, "{said}");
     assert!(said.contains(": checks\n"), "{said}");
+    let text = fs::read_to_string(ours).expect("our workflow");
+    let line = "RESULTS: ${{ toJSON(needs) }}";
+    assert!(text.contains(line), "`limits` in checks.yml lacks `{line}`")
+}
+
+/// What GitHub tells the job `limits` of the others, as `toJSON(needs)` writes it.
+fn results(of: [(&str, &str); 3]) -> String {
+    let each = of.map(|(job, result)| {
+        format!(
+            "  \"{job}\": {{\n    \"result\": \"{result}\",\n    \"outputs\": {{\n      \"code\": \"true\"\n    }}\n  }}"
+        )
+    });
+    format!("{{\n{}\n}}", each.join(",\n"))
+}
+/// A workflow that starts the job `documents` only if there is no code.
+fn with_results(results: &str) -> (String, bool) {
+    let documents = "  documents:\n    if: needs.what.outputs.code == 'false'\n    timeout-minutes: 5\n  limits:";
+    let workflow = WORKFLOW.replacen("  limits:", documents, 1);
+    let workflow = workflow.replacen("[miri,", "[documents, miri,", 1);
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("limits-results.yml");
+    fs::write(&file, workflow).expect("our own directory");
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
+    let path = format!("{}:{}", stand_in.display(), env::var("PATH").expect("PATH"));
+    // GitHub has a bad day, and that hides nothing.
+    let mut sh = limits(&[Path::new("17"), &file]);
+    let sh = sh.env("PATH", path).env("GITHUB_JOB", "limits");
+    let out = sh.env("RESULTS", results).output().expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    (said, out.status.success())
+}
+
+/// A part that somebody stopped, or that never began, says nothing about the code. Without this, only whoever looks at each line of a
+/// run would notice.
+#[test]
+fn a_job_that_didnt_end_well_is_an_error() {
+    let well = [
+        ("documents", "skipped"),
+        ("miri", "success"),
+        ("miri-jobs", "success"),
+    ];
+    let (said, good) = with_results(&results(well));
+    assert!(good && !said.contains("::error::"), "all is well: {said}");
+    for result in ["failure", "cancelled", "skipped", "whatever comes next"] {
+        let [documents, _, jobs] = well;
+        let (said, good) = with_results(&results([documents, ("miri", result), jobs]));
+        let error = format!("::error::miri did not pass: {result}\n");
+        assert!(!good && said.contains(&error), "{result} passes: {said}");
+        assert_eq!(said.matches("::error::").count(), 1, "{said}")
+    }
+    let [_, miri, jobs] = well;
+    let (said, good) = with_results(&results([("documents", "failure"), miri, jobs]));
+    assert!(
+        !good && said.contains("::error::documents did not pass: failure\n"),
+        "{said}"
+    );
+    // Nobody says it, or in another way than we know.
+    let (said, good) = with_results("");
+    let unknown = "::error::nobody says how miri ended\n";
+    assert!(!good && said.contains(unknown), "{said}");
+    let (said, good) = with_results(&results(well).replace('\n', " "));
+    assert!(!good && said.contains(unknown), "{said}")
 }
 
 /// Here it has no machine, and says what it asks cargo for, one word on each line.
