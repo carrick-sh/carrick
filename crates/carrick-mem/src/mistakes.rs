@@ -61,8 +61,11 @@ carrick_wire::mistakes! {
         says "no memory, and some was on its way back"];
     /// The first touch of a new page puts the empty place there on the list of what goes back. So its CPU says that memory is on its way,
     /// and takes a spinlock once more to say that all of it is back.
-    AnEmptyPlaceIsOnItsWay => ["carrick-ladder rows::a_new_page_takes_few_holds"
-        says "holds of a spinlock for the new page"];
+    AnEmptyPlaceIsOnItsWay => [
+        "carrick-ladder rows::a_new_page_takes_few_holds"
+            says "holds of a spinlock for the new page",
+        "carrick-ladder a_new_page_takes_few_holds"
+            says "holds of a spinlock for the new page"];
     /// A list goes, and says so only once all its pages have been counted down.
     AListTellsNobody => ["carrick-ladder a_touch_waits_for_a_list_that_goes_at_a_copy"
         says "no memory, and a list was on its way back"];
