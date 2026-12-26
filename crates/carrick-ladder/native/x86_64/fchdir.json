@@ -1,0 +1,35 @@
+{
+  "program": "fchdir",
+  "arch": "x86_64",
+  "program_sha256": "5ba614538d9d8a86ef1db57453c0e5097172aaa62ff0a141bdde6191a8a870cc",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 473,
+  "stdout_sha256": "f4dbd34f5826567b4bfa1206ebe8fdf1284dfde984f1b29dcac8fe50ec9a6db8",
+  "stdout": "no folder\n  not open -9\n  the largest number -9\n  where the process is -9\n  a pipe -20\n  a device -20\n  its place -20\n  a program -20\n  its place -20\n  still at the root 1\na folder\n  open 0\n  there 1\n  a file inside 0\n  a mistake -9\n  still there 1\n  back by its place 0\n  at the root 1\n  no such file -2\n  with an upper half 0\n  there 1\n  up from there 1\nits place, and closed after that\n  go 0\n  there 1\n  a file inside 0\na child goes its own way\n  its parent is there 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "eedc7101d86fab0e7f45f0e7e3c4c4c75918120586104ed12d440a909f461b90",
+    "noticed": [
+      1,
+      3,
+      56,
+      61,
+      79,
+      80,
+      81,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

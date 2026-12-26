@@ -234,3 +234,44 @@ fn a_careless_change_is_noticed() {
         assert_eq!(wrong_with(&bad), [CACHE], "nobody looks at it: {to}")
     }
 }
+
+/// They are ignored everywhere else, so a new one that isn't there would never run.
+#[test]
+fn one_script_runs_whatever_needs_an_official_image() {
+    let ladder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = fs::read_to_string(ladder.join("../../scripts/official-images.sh"));
+    let script = script.expect("the script");
+    let calls = script.lines().map(str::trim_start);
+    let calls = calls.filter(|line| line.starts_with("its "));
+    // A test's modules stand before its name there.
+    let named: Vec<_> = calls
+        .flat_map(str::split_whitespace)
+        .filter_map(|word| word.rsplit("::").next())
+        .collect();
+    // In two pieces, or this file would have one too.
+    let ignored = ["#[ignore = \"it may ask a ", "registry on the internet\"]"].concat();
+    let mut there = Vec::new();
+    let mut folders = vec![ladder.join("tests")];
+    while let Some(folder) = folders.pop() {
+        for file in fs::read_dir(folder).expect("a folder of ours") {
+            let path = file.expect("a file").path();
+            if path.is_dir() {
+                folders.push(path)
+            } else if path.extension().is_some_and(|its| its == "rs") {
+                let text = fs::read_to_string(path).expect("text");
+                for behind in text.split(&ignored).skip(1) {
+                    let name = behind
+                        .split_once("fn ")
+                        .and_then(|(_, its)| its.split_once('('));
+                    there.push(name.expect("a test").0.to_owned())
+                }
+            }
+        }
+    }
+    assert!(!there.is_empty(), "the tests give another reason now");
+    there.retain(|name| !named.contains(&name.as_str()));
+    assert_eq!(
+        there, [""; 0],
+        "scripts/official-images.sh doesn't run these"
+    );
+}

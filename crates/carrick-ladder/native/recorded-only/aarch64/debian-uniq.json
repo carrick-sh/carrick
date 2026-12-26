@@ -1,0 +1,54 @@
+{
+  "program": "usr/bin/uniq",
+  "arch": "aarch64",
+  "args": [
+    "-c",
+    "/etc/shells"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 182,
+  "stdout_sha256": "7a1fa1cd576a9a79d6e7dc3a61ff68c7f54f1cb57e75a7df5cd0775de5e5a973",
+  "stdout": "      1 # /etc/shells: valid login shells\n      1 /bin/sh\n      1 /usr/bin/sh\n      1 /bin/bash\n      1 /usr/bin/bash\n      1 /bin/rbash\n      1 /usr/bin/rbash\n      1 /usr/bin/dash\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "12b0c9a227bdb5db71d2d4eb098a0617e4f0fcfc40ec2908c4268d7fa1ff1abd",
+    "noticed": [
+      24,
+      56,
+      57,
+      63,
+      64,
+      80,
+      222,
+      226
+    ],
+    "unnoticed": [
+      48,
+      62,
+      96,
+      99,
+      160,
+      214,
+      215,
+      223,
+      261,
+      278,
+      293
+    ]
+  }
+}
