@@ -125,13 +125,7 @@ fn sleeps<S: Sys>(
         loop {
             let until = match target {
                 Target::Moment(until) => until,
-                Target::Wall(wall) => {
-                    // A look at the wall clock comes first, so a time that has come wins over a signal that came with it.
-                    if cx.kernel().now().wall >= wall {
-                        return Ok(());
-                    }
-                    cx.kernel().moment_on_the_wall(wall)
-                }
+                Target::Wall(wall) => cx.kernel().moment_on_the_wall(wall),
             };
             // A look at the clock comes first, so a time that has come wins over a signal that came with it.
             if cx.kernel().left_until(until).is_none() {
