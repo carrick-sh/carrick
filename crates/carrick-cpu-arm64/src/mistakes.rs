@@ -55,5 +55,7 @@ carrick_wire::mistakes! {
     AReadComesAgain => ["carrick-cpu-arm64 regs::tests::a_read_changes_one_register_and_goes_on" says "into 0"];
     /// A program's pages are marked as if every program had them. The CPU keeps them when another program runs, and that one
     /// runs the first one's code.
-    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "the first one's code"] only_on "aarch64";
+    ///
+    /// The CPU may forget such a page at any time. So now and then it's the first one that runs the second one's code.
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "one's code"] only_on "aarch64";
 }

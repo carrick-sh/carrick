@@ -61,5 +61,7 @@ carrick_wire::mistakes! {
     LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "x86_64";
     /// A program's pages are marked as if every program had them. The CPU keeps them when another program runs, and that one
     /// runs the first one's code.
-    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "the first one's code"] only_on "x86_64";
+    ///
+    /// The CPU may forget such a page at any time. So now and then it's the first one that runs the second one's code.
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "one's code"] only_on "x86_64";
 }
