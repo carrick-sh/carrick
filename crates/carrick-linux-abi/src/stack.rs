@@ -46,7 +46,7 @@ impl AuxKey {
     pub const PHENT: AuxKey = AuxKey(4);
     pub const PHNUM: AuxKey = AuxKey(5);
     pub const PAGESZ: AuxKey = AuxKey(6);
-    /// Where the interpreter is.
+    /// How far the interpreter has been moved. So this is where it is, if its file begins with address 0.
     pub const BASE: AuxKey = AuxKey(7);
     pub const FLAGS: AuxKey = AuxKey(8);
     pub const ENTRY: AuxKey = AuxKey(9);
@@ -199,11 +199,12 @@ impl<'a> FirstStack<'a> {
             .into_iter()
             .fold(BEHIND, usize::saturating_add)
     }
-    /// Writes all of the [`len`](Self::len) bytes from `sp` on, which are in the user half.
+    /// Writes all of the [`len`](Self::len) bytes from `sp` on, which are in the user half. `base` is how far the program's
+    /// interpreter has been moved, and 0 without one.
     ///
     /// The strings may come from a program that changes them meanwhile. Whatever comes, this writes nowhere else, and
     /// each pointer leads to a string that ends. If fewer bytes come than were [told](Told), the rest is zeros.
-    pub fn write<E: Ends>(&self, sp: UserVa, ends: &mut E) -> Result<(), E::Error> {
+    pub fn write<E: Ends>(&self, sp: UserVa, base: Word, ends: &mut E) -> Result<(), E::Error> {
         // From the end down. What doesn't depend on the strings' lengths comes first.
         let mut place = End(sp.get().saturating_add(self.len as u64));
         let path = self.path.to_bytes_with_nul();
@@ -219,10 +220,8 @@ impl<'a> FirstStack<'a> {
         put_record(ends, sp, self.told.args as u64)?;
         let lists_at = after(sp, size_of::<u64>());
         self.write_strings(ends, lists_at, strings_at)?;
-        for entry in self.can.entries() {
-            put_record(ends, place.down(size_of::<Aux>()), entry)?;
-        }
-        put_record(ends, about_at, self.about(random_at, platform_at, path_at))?;
+        self.can_do(ends, place)?;
+        self.about(ends, about_at, base, [random_at, platform_at, path_at])?;
         // Whoever made the space may have left nothing there, but nobody promises that.
         put_bytes(
             ends,
@@ -273,19 +272,32 @@ impl<'a> FirstStack<'a> {
         // `at` is in the last piece, and there are zeros behind it at the latest.
         lists.finish(ends, at)
     }
-    /// The auxiliary vector, but for what the CPU can do.
-    fn about(&self, random_at: UserVa, platform_at: UserVa, path_at: UserVa) -> [Aux; ENTRIES] {
+    /// What the CPU can do: the beginning of the auxiliary vector, below `place`.
+    fn can_do<E: Ends>(&self, ends: &mut E, mut place: End) -> Result<(), E::Error> {
+        for entry in self.can.entries() {
+            put_record(ends, place.down(size_of::<Aux>()), entry)?;
+        }
+        Ok(())
+    }
+    /// The rest of it. It names the places of the random bytes, of the platform's name and of the path.
+    fn about<E: Ends>(
+        &self,
+        ends: &mut E,
+        to: UserVa,
+        base: Word,
+        [random_at, platform_at, path_at]: [UserVa; 3],
+    ) -> Result<(), E::Error> {
         let (mut headers, count) = self.program.headers();
         if wrong!(NoProgramHeaders) {
             headers = None;
         }
-        [
+        let entries: [_; ENTRIES] = [
             // A program whose headers aren't in memory is told 0.
             (AuxKey::PHDR, headers.map_or(Word::ZERO, Word::from)),
             (AuxKey::PHENT, Word(size_of::<Segment>() as u64)),
             (AuxKey::PHNUM, Word(count.into())),
             (AuxKey::PAGESZ, Word(PAGE as u64)),
-            (AuxKey::BASE, Word::ZERO),
+            (AuxKey::BASE, base),
             (AuxKey::FLAGS, Word::ZERO),
             (AuxKey::ENTRY, self.program.entry.into()),
             (AuxKey::UID, ROOT),
@@ -298,8 +310,8 @@ impl<'a> FirstStack<'a> {
             (AuxKey::EXECFN, path_at.into()),
             (AuxKey::PLATFORM, platform_at.into()),
             (AuxKey::NULL, Word::ZERO),
-        ]
-        .map(|(key, value)| Aux { key, value })
+        ];
+        put_record(ends, to, entries.map(|(key, value)| Aux { key, value }))
     }
 }
 const ENTRIES: usize = 17;

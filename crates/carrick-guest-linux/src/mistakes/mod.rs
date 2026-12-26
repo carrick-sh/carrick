@@ -2,6 +2,7 @@
 mod about;
 mod args;
 mod attributes;
+mod chain;
 mod clock;
 mod descriptors;
 mod door;
@@ -9,6 +10,8 @@ mod exec;
 mod family;
 mod files;
 mod folders;
+mod futex;
+mod launch;
 mod linux;
 mod load;
 mod machine;
@@ -16,6 +19,7 @@ mod memory;
 mod open;
 mod paths;
 mod pipe;
+mod prctl;
 mod process;
 mod read;
 mod regs;
@@ -27,6 +31,7 @@ carrick_wire::mistakes_of!(
     about,
     args,
     attributes,
+    chain,
     clock,
     descriptors,
     door,
@@ -34,6 +39,8 @@ carrick_wire::mistakes_of!(
     family,
     files,
     folders,
+    futex,
+    launch,
     linux,
     load,
     machine,
@@ -41,6 +48,7 @@ carrick_wire::mistakes_of!(
     open,
     paths,
     pipe,
+    prctl,
     process,
     read,
     regs,

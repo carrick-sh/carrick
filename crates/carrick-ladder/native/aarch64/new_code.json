@@ -1,0 +1,36 @@
+{
+  "program": "new_code",
+  "arch": "aarch64",
+  "program_sha256": "6341f0de920f23725bc6d44b46eab017c275c8a19ece1b97e493426e55192712",
+  "brings": {
+    "new_code": "6341f0de920f23725bc6d44b46eab017c275c8a19ece1b97e493426e55192712"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2638,
+  "stdout_sha256": "d62b7f10461dc44fb5db8269b9ea2c7d4bb843fdd5d4135ab11365fa706a4e75",
+  "stdout": "what is behind the operation has to be 0\n  to say it, with a number in place \n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n  to ask, with a number in place \n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n    -22\n  1, and more above the low half -22\n  now 0\na child that gets no new code in its own memory\n  says so 0\n  new memory for all three -13\n  the next program\n  gets new code 0\n    new memory for all three 0\n    says 0 0\n    says 1 0\n    says 3 -1\n    now 1\ntwo who have one memory\n  a child has said both, and its parent has\n    no new code 3\n    no huge pages 1\n    new memory for all three -13\n  another child has\n    no new code 3\n    no huge pages 1\n    new memory for all three -13\n  the next program of that child\n  gets new code 0\n    new memory for all three 0\n    says 0 0\n    says 1 0\n    says 3 -1\n    now 1\n  after that the parent has\n    no new code 3\n    no huge pages 1\n    new memory for all three -13\nno new code from now on 0\nnew memory\n  to read 0\n  to write 0\n  to run 0\n  to read and write 0\n  to read and run 0\n  to write and run -13\n  for all three -13\n  for all three, and a right that nobody knows -13\n  for all three, and\n    no length -22\n    too long -12\n    more than there is -13\n    neither private nor shared -22\n    no such descriptor -9\n    an offset inside a page -22\n    a place inside a page -22\n    a large page -13\n    shared -13\n    more locked than it may have -11\n    more than it may have -13\n  where something is already\n    only if nothing is there -17\n    in its place -13\n    it is still there: x\nother rights for code that was there before\n  to read and run 0\n  to run 0\n  for all three -13\n  to read 0\n  to read and run again -13\nfor a page that could be written and run\n  the same again -13\n  to run 0\n  to read and write 0\n  to run again -13\nfor data\n  to run -13\n  for all three -13\n  to run, and a right that nobody knows -22\n  to run, from the bottom of the stack -22\n  to run, up to the top -22\n  nothing 0\n  and then to run -13\n  to run, for no page 0\n  to run, from inside a page -22\na part of the stack for all three, and all below it -13\nbeside a hole\n  code \n    before the hole, to run -12\n    before the hole, for all three -13\n    behind the hole, to run -12\n    behind the hole, for all three -12\n  data \n    before the hole, to run -13\n    before the hole, for all three -13\n    behind the hole, to run -12\n    behind the hole, for all three -12\nwithout any data\n  new memory for all three -13\n  other rights, for all three -13\n  to read and write -12\nthe next program\n  gets no new code either 1\n  new memory for all three -13\n  data becomes code -13\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a213165a1246bd985fcc315cd022ca5fa23b90627313c4cfee534558aa4f9737",
+    "noticed": [
+      57,
+      59,
+      64,
+      167,
+      215,
+      220,
+      221,
+      222,
+      226,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}
