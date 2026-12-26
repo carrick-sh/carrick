@@ -51,9 +51,10 @@ fn asks() {
     say(b"    now it's ", folder());
     say(b"    null is there ", finds(c"null"));
     say(b"    ../dev/./null too ", finds(c"../dev/./null"));
+    say(b"    dev/null isn't ", finds(c"dev/null"));
     say(b"  chdir .. ", goes_to(c".."));
     say(b"    now it's ", folder());
-    say(b"    null is there ", finds(c"null"));
+    say(b"    dev/null is there ", finds(c"dev/null"));
     say(b"  chdir .. once more ", goes_to(c".."));
     say(b"    now it's ", folder());
     say(b"  chdir proc ", goes_to(c"proc"));
@@ -170,7 +171,8 @@ fn execve(path: &CStr) -> i64 {
 }
 fn after() {
     say(b"  the new program is in ", folder());
-    say(b"    null is there ", finds(c"null"));
+    // Only `/` has it. `null` alone wouldn't tell: one of our own programs has that name, and all of them are in `/`.
+    say(b"    dev/null is there ", finds(c"dev/null"));
 }
 
 fn main(start: Start) {
