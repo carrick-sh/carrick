@@ -171,6 +171,16 @@ mod study {
                 Row { together: 512, ..row(32, 64, Nothing) },
                 Row { cpus: 4, ..row(32, 64, Nothing) },
             ],
+            "stock" => {
+                let mut rows = Vec::new();
+                for stock in [32, 64, 128, 192, 256] {
+                    let of = |before| Row { ceiling: 256, ..row(stock, 512, before) };
+                    rows.extend([of(Spin), of(Sleep), Row { together: 512, ..of(Spin) }])
+                }
+                rows.push(Row { cpus: 4, ..row(32, 512, Spin) });
+                rows.push(Row { cpus: 4, ..row(128, 512, Spin) });
+                rows
+            }
             _ => vec![
                 row(0, 512, Nothing), row(0, 512, Sleep), row(0, 512, Spin),
                 row(32, 512, Nothing), row(32, 512, Sleep), row(32, 512, Spin),
