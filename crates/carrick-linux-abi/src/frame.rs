@@ -320,12 +320,14 @@ pub mod x86_64 {
     /// `AT_MINSIGSTKSZ` (`1488` bytes, derived from the same [`frame_len_for_xsave`]).
     pub const LONGEST_FRAME: usize = min_sigstack_for_xsave(XSaveSize::AVX);
 
-    /// 64-bit user code segment selector written to `ucontext` and required by `rt_sigreturn`.
+    /// 64-bit user code segment selector written to `ucontext`.
     pub const USER_CS: u16 = 0x33;
-    /// 64-bit user data/stack segment selector written to `ucontext` and required by `rt_sigreturn`.
+    /// 64-bit user data/stack segment selector written to `ucontext`.
     pub const USER_SS: u16 = 0x2b;
-    /// `UC_FP_XSTATE (1) | UC_SIGCONTEXT_SS (2) | UC_STRICT_RESTORE_SS (4)`.
-    pub const UC_FLAGS: u64 = 7;
+    /// In `uc_flags`: `rt_sigreturn` refuses a wrong `ss`. Without it nobody looks at that one.
+    pub const UC_STRICT_RESTORE_SS: u64 = 4;
+    /// `UC_FP_XSTATE (1) | UC_SIGCONTEXT_SS (2)`, and the one above.
+    pub const UC_FLAGS: u64 = 3 | UC_STRICT_RESTORE_SS;
     /// `_fpx_sw_bytes.magic1` (`FP_XSTATE_MAGIC1`).
     pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
     /// Trailing 4-byte marker behind `XSave` (`FP_XSTATE_MAGIC2`).
@@ -444,6 +446,22 @@ pub mod x86_64 {
         laid_out(size_of::<XSaveTailHead>() == 64);
         laid_out(size_of::<Vec128>() == 16);
     };
+
+    impl Segments {
+        /// Whether `rt_sigreturn` takes them from a frame with these flags. The program gets its own ones all the same, whatever stands
+        /// there. Nobody looks at the last two bits, which are the privilege level, nor at `fs` and `gs`: real Linux has said so in
+        /// `loose_frames`.
+        fn are_right(&self, flags: Word) -> bool {
+            let level = if wrong!(ASegmentsLevelCounts) { 0 } else { 3 };
+            let ss_counts = flags.0 & UC_STRICT_RESTORE_SS != 0;
+            let ss_counts = (ss_counts || wrong!(EverySsCounts)) && !wrong!(NoSsCounts);
+            self.cs | level == USER_CS && (!ss_counts || self.ss | level == USER_SS)
+        }
+    }
+    /// The address of the 512 bytes of `fxsave` is a multiple of this, or the CPU doesn't take them.
+    const FXSAVE_LIES_ON: u64 = 16;
+    /// The same for whole registers, as `xsave` writes them.
+    const WHOLE_LIES_ON: u64 = 64;
 
     /// Computes all x86-64 frame addresses below `chosen.top`.
     /// Returns `None` on arithmetic underflow, non-user address, or alternate-stack underflow.
@@ -657,7 +675,11 @@ pub mod x86_64 {
             .ok_or(BadFrame::Unreadable)?
             .take()
             .ok_or(BadFrame::Unreadable)?;
-        if segments.cs != USER_CS || segments.ss != USER_SS {
+        let flags: Word = Cursor::starting(view.0, offset_of!(UContext, flags))
+            .ok_or(BadFrame::Unreadable)?
+            .take()
+            .ok_or(BadFrame::Unreadable)?;
+        if !segments.are_right(flags) {
             return Err(BadFrame::BadSegment);
         }
         let rip: RegVal = Cursor::starting(view.0, RIP_OFF)
@@ -672,7 +694,12 @@ pub mod x86_64 {
         if fpstate == Word::ZERO {
             Ok(FpstatePlan::Reset)
         } else {
-            if !fpstate.0.is_multiple_of(64) {
+            let round = if wrong!(ShortRegistersLieAsWholeOnes) {
+                WHOLE_LIES_ON
+            } else {
+                FXSAVE_LIES_ON
+            };
+            if !fpstate.0.is_multiple_of(round) {
                 return Err(BadFrame::BadFpstate);
             }
             let va = user_span(fpstate.0, FXSAVE_LEN).ok_or(BadFrame::BadFpstate)?;
@@ -724,15 +751,22 @@ pub mod x86_64 {
         Extended,
     }
 
-    /// Validates the single-copied 324-byte extended tail (`+512..+836`) of `fpstate`.
-    pub fn validate_fpstate_tail(tail: FrameView<'_>) -> Result<FpstateMode, BadFrame> {
+    /// Validates the single-copied 324-byte extended tail (`+512..+836`) of the `fpstate` that begins at `at`.
+    pub fn validate_fpstate_tail(tail: FrameView<'_>, at: UserVa) -> Result<FpstateMode, BadFrame> {
         let mut cursor = Cursor::new(tail.0);
         let head: XSaveTailHead = cursor.take().ok_or(BadFrame::Unreadable)?;
         // Skip 256 bytes of `ymm_hi` to check trailing `magic2`.
         let mut magic_cursor = Cursor::starting(tail.0, 64 + 256).ok_or(BadFrame::Unreadable)?;
         let magic2: u32 = magic_cursor.take().ok_or(BadFrame::Unreadable)?;
+        let is_round = at.get().is_multiple_of(WHOLE_LIES_ON);
+        if !is_round && wrong!(RegistersWithoutAnEndAreWhole) {
+            return Err(BadFrame::BadFpstate);
+        }
         if magic2 != FP_XSTATE_MAGIC2 {
             return Ok(FpstateMode::LegacyOnly);
+        }
+        if !is_round && !wrong!(WholeRegistersLieAnywhere) {
+            return Err(BadFrame::BadFpstate);
         }
         if head.xstate_bv & !XFEATURES != 0 || head.xcomp_bv != 0 || head.reserved_first != 0 {
             return Err(BadFrame::BadFpstate);
