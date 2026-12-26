@@ -771,3 +771,47 @@ fn a_look_ends_long_after_another() {
         })
     })
 }
+/// A look beside a change of rights flushes for itself.
+#[test]
+fn a_look_beside_a_change_of_rights_flushes() {
+    static BOTH: Meeting = Meeting::new("a look comes in the middle of a change of rights");
+    alone("unused::a_look_beside_a_change_of_rights_flushes", || {
+        on(2, 16 << 20, 0, |cx| {
+            let made = (cx.cpu.0 == 0).then(|| {
+                let space = Active::own(cx);
+                map(cx, &space, Some(pages(0, 1).start), 1024, WRITE).expect("room");
+                for page in BRING_ALL.into_iter().chain([512]) {
+                    write(cx, &space, pages(page, 1).start, 3).expect("it may be written");
+                }
+                space.leave()
+            });
+            let space = Active::new(space_tests::from_the_first(cx, made));
+            assert!(has(0..512).eq(0..512), "they came along");
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                let changes = || protect(cx, &space, pages(0, 1024), None);
+                at_first_pause(&BOTH, changes).expect("it needs no memory");
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet()
+            } else {
+                let mut both = BOTH.comes(1);
+                both.wait();
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert_eq!(came.len(), 512 - BRING_ALL.len(), "pages that came back");
+                let is_its_own = |page| BRING_ALL.contains(&page);
+                assert!(has(0..512).all(is_its_own), "a page is still there");
+                both.come();
+                cx.meet();
+                drop((space, others, came));
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a look beside a change of rights")
+            }
+            cx.meet()
+        })
+    })
+}

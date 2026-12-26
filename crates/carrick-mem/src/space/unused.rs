@@ -189,8 +189,9 @@ impl<S: Sys> Space<S> {
             }
         }
     }
-    /// The entries of those pages go, and every CPU flushes. It
-    /// has a frame of its own, because what is on its way out is long.
+    /// The entries of those pages go, and every CPU flushes. A look beside a change of rights flushes for itself.
+    ///
+    /// It has a frame of its own, because what is on its way out is long.
     #[inline(never)]
     fn nobody_reaches(
         &self,
@@ -208,6 +209,9 @@ impl<S: Sys> Space<S> {
                     pages: Pages(run.len()),
                 };
                 self.change_turn(at, &mut layout.front, run, To::Gone, &mut old);
+                if layout.is_ahead && !wrong!(ALookBesideAChangeDoesntFlush) {
+                    old.flushes(run)
+                }
             }
             first += run.len()
         }

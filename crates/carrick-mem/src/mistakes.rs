@@ -391,6 +391,8 @@ carrick_wire::mistakes! {
     ASharedListCountsAsOwn => ["carrick-ladder unused::nobody_looks_again_for_pages_of_two" says "it looks again, for pages that can't go back"];
     /// After a look that found nothing the count is 0 again. A longer look sees the same number as at its beginning, and new pages came.
     TheCountBeginsAnew => ["carrick-ladder unused::a_look_ends_long_after_another" says "it was refused, and there are"];
+    /// A look beside a change of rights doesn't flush for itself.
+    ALookBesideAChangeDoesntFlush => ["carrick-ladder unused::a_look_beside_a_change_of_rights_flushes" says "a page is still there"];
     /// A fork finds no memory in the middle of its work, where it can't look for such pages. So it fails.
     AForkIsRefusedAtOnce => ["carrick-ladder unused::a_fork_gets_what_came_along" says "a fork was refused, with"];
     /// Several pages come to a touch that has waited for them, and count as one run. When the first goes back, all do.
