@@ -271,7 +271,8 @@ pub struct Frames<S: Sys> {
     /// under the lock of `free`.
     gives: S::U64,
     /// A bit for each CPU on which a shared list just became its sole owner's alone (count 2 -> 1), with no frame freed.
-    /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused.own` so waiters look again.
+    /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused.own` when held pages may exist
+    /// (`free.unused.held != free.all_used.held`) so waiters look again.
     alone: S::U64,
     is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
@@ -1258,7 +1259,9 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     }
     if frames.alone.load(Relaxed) & cpu != 0 {
         frames.alone.clear_bits(cpu, Relaxed);
-        free.unused.own += 1;
+        if free.unused.held != free.all_used.held {
+            free.unused.own += 1;
+        }
     }
     for whose in [Whose::AThreads, Whose::ASpaces] {
         let is_gone = frames.is_gone.of(whose);
