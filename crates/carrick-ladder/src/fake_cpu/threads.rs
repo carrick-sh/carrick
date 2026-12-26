@@ -232,7 +232,6 @@ pub(super) fn start(
     let machine = Machine::new(&setup);
     let facts = HostFacts {
         counter_hz: const { NonZeroU64::new(FakeCpu::HZ).unwrap() },
-        wall: FakeCpu::WALL,
         max_ram: setup.ram,
         images_base: machine.images.base(),
         images_len: machine.images.room(),
@@ -242,6 +241,7 @@ pub(super) fn start(
         cpus: CpuCount::new(setup.cpus).expect("a machine that can be"),
         facts: &facts,
         seed: [7; 32],
+        wall: FakeCpu::WALL,
         own: 0,
     };
     let loaded = KernelFile::none().load(&machine.ram, &start);

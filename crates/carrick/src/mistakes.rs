@@ -265,6 +265,13 @@ carrick_wire::mistakes! {
     StuckInSilence => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "nobody hears that a thread hangs"];
     /// One of our threads takes a signal that was sent to this process.
     OurThreadsTakeSignals => ["carrick process::no_signal_comes_to_our_threads" says "a thread of ours took it"];
+    /// The machine has ended, and a thread of ours still asks the embedder what time it is.
+    TheClocksThreadStays => ["carrick nobody_asks_for_the_time_after_the_end" says "a thread still has the embedder's clock"];
+    /// The clock's thread can't start, and the machine starts without it anyway.
+    NoClockThreadIsFine => ["carrick api::tests::a_machine_without_a_clock_thread_stops"
+        says "a machine started without its clock thread"];
+    /// Somebody sets the host's clock, or a laptop sleeps, and the machine never hears of it.
+    NobodySetsTheClock => ["carrick-ladder a_program_sees_that_somebody_has_set_the_clock" says "the clock was set an hour ahead"];
     /// The embedder gives up on a kernel that says nothing, and then waits for it.
     GivingUpWaitsForTheKernel => ["carrick giving_up_ends_every_wait" says "it is still waiting for the kernel"] only_waits 0;
     /// Two give up at once, and the second goes on while threads of the machine are still there.

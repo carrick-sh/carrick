@@ -897,7 +897,7 @@ The Linux image crate doesn't depend on the NT crate, so its code isn't there. A
 | **Signalling** | Three things cross: *kill* (`end`), *interrupt* and *finish* (`ask`). Any other Linux signal to an NT process is refused with EPERM. |
 | **Process numbers** | Each kind has its own. The core has none. A process gets a number in the other kind's table only if that side created it. |
 | **Permission to touch a process** | Holding its `Ref`. You get one by creating the process, never by looking up a number across kinds. So no mapping between uids and security ids is needed. |
-| **Time** | One clock and one wall offset. Each kind formats it. Neither can set it. |
+| **Time** | One counter, and one setting that makes it the wall clock. The host sets that. Each kind formats both, and neither can set one. |
 | **Debugger** | `ptrace` and NT debugging stay within a kind. The monitor's debugger sees both. |
 | **CPU time** | One scheduler. Ordinary threads of both kinds share one band, so neither can starve the other (10.5). |
 | **Out of memory** | The core chooses, as memory is shared: the container furthest over its limit, then its biggest process by private pages, scaled by `oom_weight`. The result is `End { how: OutOfMemory }`, which Linux reports as SIGKILL. |

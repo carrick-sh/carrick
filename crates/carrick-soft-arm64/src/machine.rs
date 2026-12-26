@@ -16,7 +16,7 @@ use crate::{Hint, Immediate16, Instruction, OperandRegister, SystemDirection, Sy
 use carrick_machine::{
     Backend, BackendFault, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam,
     HaltCode, HostFacts, HostTicks, ImageFile, Images, Kick, Machine, MapError, RAM_BASE,
-    RegisterFile, Sealed, Seat, Seated, Stop, Ticks, VmConfig, WallTime, most_ram,
+    RegisterFile, Sealed, Seat, Seated, Stop, Ticks, VmConfig, most_ram,
 };
 use carrick_soft::{LeafAccess, budget::TranslationBudget};
 use carrick_wire::{REACH, arm64, wrong};
@@ -65,11 +65,6 @@ impl Backend for Soft {
         let counter = Counter::begin(host_ticks);
         let facts = HostFacts {
             counter_hz: clock,
-            wall: if wrong!(TheWallClockIsLeftOut) {
-                WallTime(0)
-            } else {
-                counter.wall_at_zero(clock)
-            },
             max_ram: most_ram(PHYSICAL_REACH),
             images_base: images.base(),
             images_len: images.room(),
@@ -96,6 +91,12 @@ impl Backend for Soft {
     }
     fn ram(&self) -> &Arc<GuestRam> {
         self.shared.ram()
+    }
+    fn now(&self) -> Ticks {
+        if wrong!(ItsCounterIsTheHosts) {
+            return Ticks(host_ticks().0);
+        }
+        self.counter.now()
     }
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
         self.shared.images().add(image, |_, _, _| Ok(()))

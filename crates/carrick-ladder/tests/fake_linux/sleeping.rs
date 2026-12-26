@@ -369,3 +369,52 @@ fn a_sleep_by_work_is_unwritten() {
         assert_eq!(gaps_then(&all, begins), Gaps::unwritten(2))
     })
 }
+/// If the wall clock is set back while a program sleeps until a wall-clock time, it looks at the clock again when its timer ends and
+/// sleeps on until the new time.
+#[test]
+fn a_wall_sleep_looks_at_the_clock_again() {
+    alone("sleeping::a_wall_sleep_looks_at_the_clock_again", || {
+        let mut machine = InTime::new(1);
+        let second = machine.next_second();
+        let mut all = Family::new();
+        let begins = all.here();
+        all.puts(&[SECONDS_AT_ZERO + second + 1, NANOS_AT_ZERO]);
+        all.does(clock_nanosleep(REAL, UNTIL, TAKES, NOBODY_ASKS));
+        all.ends();
+        machine.one.ran += 1;
+        let job = machine.one.ran;
+        launch_linux(
+            &mut machine.one.host,
+            job,
+            [0; 3],
+            &program(&all.0, begins.0),
+        );
+        machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+        assert!(!machine.has_ended_well(job), "woke before any time passed");
+        // Set the wall clock back by 2 seconds while the program is asleep.
+        let back = carrick_wire::Setting::always(WallTime(FakeCpu::WALL.0 - 2_000_000_000));
+        machine.one.host.set_wall(back);
+        // The original deadline (HZ - 1 ticks from second * HZ + 1) passes: it must look at the wall clock again and keep sleeping.
+        machine.passes(HZ - 1);
+        somebody_comes(&mut machine.one);
+        assert!(
+            !machine.has_ended_well(job),
+            "woke before the wall clock reached it"
+        );
+        // One tick before the new deadline (2 more seconds): still asleep.
+        machine.passes(2 * HZ - 1);
+        somebody_comes(&mut machine.one);
+        assert!(
+            !machine.has_ended_well(job),
+            "woke a tick before the new wall-clock time"
+        );
+        // On the exact tick of the new deadline: now it wakes and exits.
+        machine.passes(1);
+        somebody_comes(&mut machine.one);
+        assert!(
+            machine.has_ended_well(job),
+            "did not wake when the wall clock reached it"
+        );
+        stop(machine.one.host)
+    })
+}
