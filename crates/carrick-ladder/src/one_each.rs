@@ -51,6 +51,9 @@ pub enum Place {
     Refused,
     /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
     Copies,
+    /// This CPU begins to publish a page as code. Until that is over, another CPU may still run what was there before. Only a fake one
+    /// says so.
+    Publishes,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);

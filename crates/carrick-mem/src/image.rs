@@ -109,6 +109,9 @@ impl ImagePage {
     pub(crate) fn publish<S: Sys>(self) {
         let is_done = self.published.load(Acquire) & self.own != 0;
         if !is_done || wrong!(EachProgramPublishesAgain) {
+            if wrong!(ItCountsAsPublishedTooEarly) {
+                self.published.fetch_or(self.own, Release);
+            }
             S::A::publish_code(self.frame);
             self.published.fetch_or(self.own, Release);
         }
