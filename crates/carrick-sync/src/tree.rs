@@ -4,7 +4,7 @@
 //!
 //! Only the clocks' queues have one. In all others it's empty.
 use crate::{Platform, Spin, State, list::Place, must, wrong};
-use core::{cmp::Ordering, mem, ptr};
+use core::{mem, ptr};
 
 type Link<T, L, P> = *const Place<T, L, P>;
 
@@ -210,10 +210,12 @@ impl<T: State, L: Spin, P: Platform> Tree<T, L, P> {
         let (before, after) = branch(place, |b| (b.before, b.after));
         let (before, after) = (height(before), height(after));
         branch(place, |b| b.height = before.over(after));
-        match before.cmp(&after) {
-            Ordering::Greater if before > after.over(Height::NONE) => Some(Side::Before),
-            Ordering::Less if after > before.over(Height::NONE) => Some(Side::After),
-            _ => None,
+        if before > after.over(Height::NONE) {
+            Some(Side::Before)
+        } else if after > before.over(Height::NONE) {
+            Some(Side::After)
+        } else {
+            None
         }
     }
     /// That side of `place` is too high. Says who is in its spot afterwards.

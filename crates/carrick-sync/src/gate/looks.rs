@@ -77,13 +77,15 @@ fn top() -> At<'static, Top> {
 
 const TOLD: Alert = Alert::new(1);
 
+/// It stays where it is, because the queue leads to it.
+type Sleeps<T, L> = Pin<Box<Sleeper<T, L>>>;
 /// A thread that waits at a gate, and hasn't left its CPU.
 struct Sleeper<T: State, L: Spin> {
     word: Word<Alone>,
     place: Place<T, L, Alone>,
 }
 impl<T: State, L: Spin> Sleeper<T, L> {
-    fn new() -> Pin<Box<Self>> {
+    fn new() -> Sleeps<T, L> {
         Box::pin(Sleeper {
             word: Word::new(()),
             place: Place::new(),
@@ -201,7 +203,9 @@ fn a_time_finds_its_place() {
     // A balanced tree of a thousand is at most 14 high.
     const MOST: u32 = 2 * 14;
     let n = MANY as u64;
-    let orders: [(&str, fn(u64) -> u64); 5] = [
+    /// The time of each, by when it comes.
+    type Order = fn(u64) -> u64;
+    let orders: [(&str, Order); 5] = [
         ("one after the other", |i| i + 1),
         ("each before the last one", |i| MANY as u64 - i),
         (
@@ -273,7 +277,7 @@ struct One<W> {
 /// Two gates and those who wait there, and the same once more as simple lists.
 struct Both<T: State, L: Spin> {
     gates: Kept<[Gate<T, L, Alone>; 2]>,
-    all: Kept<Vec<Pin<Box<Sleeper<T, L>>>>>,
+    all: Kept<Vec<Sleeps<T, L>>>,
     lists: [Vec<One<T::Want>>; 2],
     /// Whoever is in no queue any more and hasn't gone on yet, and whether it has what it wanted.
     out: Vec<(usize, bool)>,
