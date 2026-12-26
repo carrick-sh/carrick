@@ -303,11 +303,14 @@ lacks*) echo \"test $test ... error: unsupported operation: no such call here\";
 *breaks) exit 1 ;;
 esac
 ";
+        /// A Mac has none of its own. No test here runs into its time.
+        const TIMEOUT: &str = "#!/bin/sh\nshift\nexec \"$@\"\n";
         let root = Folder::new("miri-sh").expect("a folder");
         for (name, text) in [
             ("scripts/miri.sh", SCRIPT),
             ("scripts/miri.list", list),
             ("bin/cargo", CARGO),
+            ("bin/timeout", TIMEOUT),
         ] {
             let path = root.join(name);
             fs::create_dir_all(path.parent().expect("a folder")).expect("a folder in it");
@@ -322,7 +325,7 @@ esac
             sh.output().expect("sh")
         };
         assert!(
-            run(&["-c", "chmod +x bin/cargo && mkdir tmp"])
+            run(&["-c", "chmod +x bin/cargo bin/timeout && mkdir tmp"])
                 .status
                 .success()
         );
