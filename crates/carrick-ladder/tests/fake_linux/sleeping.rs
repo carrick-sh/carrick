@@ -281,6 +281,7 @@ fn a_handler_ends_a_sleep_and_says_what_is_left() {
     })
 }
 /// Whoever sleeps can be killed, from another CPU too, and then nothing of it is left: [`stop`] looks.
+/// No mistake: sleeping uses `Cx::wait_any`, whose kill handling has its own planted mistakes in `carrick-kernel`.
 #[test]
 fn a_sleeper_is_killed() {
     let mut all = Family::new();
@@ -352,6 +353,7 @@ fn a_bad_sleep_is_refused_in_linuxs_order() {
     })
 }
 /// Nobody counts yet how long a process has worked. So nobody can sleep by that, and the program and we both hear of it.
+/// No mistake: sleeping by CPU time delegates to `unwritten`, which has its own planted mistakes; this test holds the unwritten count until slice 5.
 #[test]
 fn a_sleep_by_work_is_unwritten() {
     const OF_PROCESS_1: u32 = (-6i32 - 8).cast_unsigned();
