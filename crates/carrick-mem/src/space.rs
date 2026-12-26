@@ -926,6 +926,27 @@ struct Block<S: Sys> {
     ///
     /// Bare: one bit for each turn.
     unused: u8,
+    /// A bit for each turn that *may* hold pages left behind in `list` with no mapping reaching them (#5045).
+    ///
+    /// Because a bit says "maybe", it may be stale (for example, if something was mapped at that place again
+    /// before the reclaim search came).
+    ///
+    /// **Who sets bits:**
+    /// - [`Front::take_out`] (via [`Space::pages_go`]) when unmapping under `NoMemory` leaves pages in a shared
+    ///   `list` (also calling [`Frames::more_unused`] with [`Unused::Held`]).
+    /// - [`Block::share`] during a fork, copying `left_behind` to the child's block.
+    /// (A whole-block move in [`Front::moves`] carries `left_behind` along inside its [`Block`].)
+    ///
+    /// **Who clears bits:**
+    /// - [`Block::new`] initializes it to `0`.
+    /// - [`Front::gets`] (called by [`Layout::own`]) clears it to `0` when copying only currently mapped ranges
+    ///   into a fresh private `list`.
+    /// - [`Front::settled_left_behind`] (called by [`Space::reclaim_left_behind`]) clears bit `turn` after
+    ///   checking `layout.mappings` and dropping every unmapped slot in that turn.
+    /// - [`Front::remove`] drops the whole block.
+    ///
+    /// Bare: one bit for each turn.
+    left_behind: u8,
 }
 /// Which block, counted from address 0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -985,6 +1006,12 @@ fn copy_page<S: Sys>(old: Copied, new: &Counted<S>) {
         S::A::window(old.from).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
     };
     S::count(Count::PageCopied)
+}
+/// What [`Front::take_out`] did for one turn.
+enum Taken {
+    Nothing,
+    Took,
+    LeftBehind,
 }
 /// What a space has of its own for one page.
 enum Found {
@@ -1149,9 +1176,12 @@ impl<S: Sys> Front<S> {
             is_open,
         }
     }
-    /// The block has another list from now on. Returns the old one.
+    /// The block has another list from now on (copying only mapped ranges), so no left-behind pages remain.
+    /// Returns the old list.
     fn gets(&mut self, nr: BlockNr, list: List<S>) -> List<S> {
-        mem::replace(&mut must(self.blocks.get_mut(&nr), NO_SLOT).list, list)
+        let block = must(self.blocks.get_mut(&nr), NO_SLOT);
+        block.left_behind = 0;
+        mem::replace(&mut block.list, list)
     }
     /// Another page is there from now on. No entry has the old one any more, but a CPU may still use it, so
     /// `out` keeps it until every CPU has flushed. This is the only way to a page's end while its space lives (PAGE).
@@ -1162,12 +1192,29 @@ impl<S: Sys> Front<S> {
         }
         check(out.add(old).is_ok(), "there is room for this part")
     }
-    /// Nobody has touched the pages of this turn from now on. If another space has their list too, they stay in it, and no
-    /// mapping may reach them ([`Rooms::lists`]). Returns whether a page was there and went.
-    fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) -> bool {
+    /// Nobody has touched the pages of this turn from now on. If another space has their list too, they stay in it,
+    /// marked in `block.left_behind` so they can be reclaimed once the list is unshared ([`Rooms::lists`]).
+    fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) -> Taken {
         let block = must(self.blocks.get_mut(&BlockNr::of(turn.start)), NO_SLOT);
-        let slots = block.list.slots_mut();
-        let slots = slots.and_then(|slots| slots.get_mut(place(turn.start)..));
+        let first = place(turn.start);
+        let Some(slots) = block.list.slots_mut() else {
+            let mut bits = 0u8;
+            for (i, slot) in slots_of(&block.list, turn).iter().enumerate() {
+                S::step();
+                if slot.frame().is_some() {
+                    bits |= 1 << ((first + i) / AT_ONCE);
+                }
+            }
+            if bits != 0 && !wrong!(LeftBehindPagesStay) {
+                block.note_left_behind(bits);
+            }
+            return if bits != 0 {
+                Taken::LeftBehind
+            } else {
+                Taken::Nothing
+            };
+        };
+        let slots = slots.get_mut(first..);
         let mut took = false;
         for slot in slots.into_iter().flatten().take(turn.pages.0) {
             S::step();
@@ -1176,7 +1223,7 @@ impl<S: Sys> Front<S> {
                 took = true
             }
         }
-        took
+        if took { Taken::Took } else { Taken::Nothing }
     }
     /// Only if no other space has its list.
     fn slot_mut(&mut self, va: UserVa) -> &mut PageSlot<S> {
@@ -1595,13 +1642,21 @@ impl<S: Sys> Space<S> {
     ) {
         let Piece { range, is_whole } = piece;
         let mut turns = Turns(Some(range), AT_ONCE);
+        let mut left_behind = false;
         while let Some(turn) = turns.next(&layout.front) {
             self.tables.with(at, |tables, _| {
                 tables.change(layout.front.turn(turn), To::Gone, old);
                 if !is_whole && !wrong!(HeapKeepsOldBytes) {
-                    rooms.has_taken |= layout.front.take_out(turn, old)
+                    match layout.front.take_out(turn, old) {
+                        Taken::Nothing => {}
+                        Taken::Took => rooms.has_taken = true,
+                        Taken::LeftBehind => left_behind = true,
+                    }
                 }
             })
+        }
+        if left_behind && !wrong!(LeftBehindPagesStay) {
+            S::memory().frames.more_unused(at, Unused::Held)
         }
     }
     /// The blocks of `range` go if no mapping reaches into them any more, and with them the page tables that nobody needs

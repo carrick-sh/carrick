@@ -88,6 +88,8 @@ loom::thread_local! {
     static ME: Cell<*const ()> = Cell::new(null());
     /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
     static NOTE: Cell<*const ()> = Cell::new(null());
+    static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
+    static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
 }
 
 /// All that one order's machine has.
@@ -205,6 +207,14 @@ pub fn runs<const ONE: bool>(me: Current<'static, Loom<ONE>>) {
 /// It sees to a page fault from now on, and this is its note.
 pub fn faults<const ONE: bool>(note: &'static Note<Loom<ONE>>) {
     NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
+}
+/// Called on this CPU whenever `Sys::count` runs.
+pub fn on_count(f: Option<fn(Count)>) {
+    ON_COUNT.with(|slot| slot.set(f))
+}
+/// Called on this CPU right after `Sys::pauses` drains.
+pub fn on_pause(f: Option<fn()>) {
+    ON_PAUSE.with(|slot| slot.set(f))
 }
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
@@ -329,10 +339,18 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         &home().memory
     }
     fn count(what: Count) {
-        count::<Self>(what)
+        count::<Self>(what);
+        if let Some(f) = ON_COUNT.with(Cell::get) {
+            f(what);
+        }
     }
-    /// Whoever is ready runs whenever Loom wants that, so nobody has to give it a turn.
-    fn pauses(_: &mut At<'_, ChangeL>) {}
+    /// Drains this CPU's list, as `Real::pauses` does. Whoever is ready runs whenever Loom wants that.
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        drain_here::<Self>(&mut at.lend());
+        if let Some(f) = ON_PAUSE.with(Cell::get) {
+            f();
+        }
+    }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
@@ -359,12 +377,27 @@ impl UserRegs for Regs {
 pub struct Pte;
 impl PteFormat for Pte {
     fn encode(entry: Entry) -> u64 {
-        assert_eq!(entry, Entry::Absent, "no program here has a page");
-        0
+        match entry {
+            Entry::Absent => 0,
+            Entry::Table(Frame(frame)) => (frame << 4) | 1,
+            Entry::Page(Frame(frame), rights) => {
+                (frame << 4) | 2 | (u64::from(rights.write) << 2) | (u64::from(rights.execute) << 3)
+            }
+        }
     }
     fn decode(raw: u64) -> Entry {
-        assert_eq!(raw, 0, "no program here has a page");
-        Entry::Absent
+        match raw & 3 {
+            0 => Entry::Absent,
+            1 => Entry::Table(Frame(raw >> 4)),
+            2 => Entry::Page(
+                Frame(raw >> 4),
+                Rights {
+                    write: raw & 4 != 0,
+                    execute: raw & 8 != 0,
+                },
+            ),
+            _ => unreachable!("malformed model PTE {raw:#x}"),
+        }
     }
 }
 pub struct Nobody;

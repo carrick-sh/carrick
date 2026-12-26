@@ -362,6 +362,25 @@ carrick_wire::mistakes! {
     AHeldPageIsForgotten => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// The same goes for one that a child has got with its list.
     AChildForgetsWhatCameAlong => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
+    /// Pages unmapped from a shared list while memory is short are never marked to be reclaimed once alone (#5045).
+    LeftBehindPagesStay => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back"];
+    /// A fork forgets the left-behind bits of a shared block, so the child never reclaims them when the parent ends.
+    AChildForgetsLeftBehind => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back: via_child=true"];
+    /// A left-behind scan does not skip while an `mremap` move is halfway, and drops pages already at their new place.
+    ALeftBehindScanIgnoresMoves => ["carrick-ladder unused::a_left_behind_search_beside_a_move" says "left-behind scan skips while a move is halfway"];
+    /// A left-behind scan ignores current mappings and drops pages at a place that was mapped again or is still mapped.
+    ALeftBehindScanIgnoresMappings => [
+        "carrick-ladder unused::a_stale_left_behind_bit_keeps_new_pages" says "only still-unmapped pages go back",
+        "carrick-ladder unused::a_left_behind_search_beside_a_map" says "only the unmapped tail goes back",
+        "carrick-ladder unused::a_left_behind_search_beside_a_fork" says "reclaimed while fork is halfway"];
+    /// A shared list drops from two owners to one without setting its CPU's alone bit, so an already-asleep waiter never hears of it.
+    AListAloneDoesntCount => [
+        "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+    /// A shared list drops from two owners to one and sets its alone bit, but omits the wake (`gives_soon`), so an already-asleep waiter never hears of it.
+    AListAloneDoesntWake => [
+        "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first"];
     /// A page goes that a child has too. That brings no memory.

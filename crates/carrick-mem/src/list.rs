@@ -93,7 +93,7 @@ impl<S: Sys> Drop for List<S> {
     fn drop(&mut self) {
         #[cfg(carrick_planted)]
         self.goes_wrong();
-        if !S::memory().frames.let_go(self.frame) {
+        if !S::memory().frames.let_go_list(self.frame) {
             return;
         }
         let slots = S::A::window(self.frame).cast::<PageSlot<S>>();

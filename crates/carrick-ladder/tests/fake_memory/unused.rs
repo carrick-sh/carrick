@@ -815,3 +815,485 @@ fn a_look_beside_a_change_of_rights_flushes() {
         })
     })
 }
+
+/// 65 pages written, fork, 64 unmapped while memory is short, and then the other process ends (#5045).
+/// Without a further unmap, the 64 left-behind pages come back when memory is needed, whether the parent
+/// keeps the list or a second fork hands the left-behind note to a child and the parent ends.
+#[test]
+fn pages_unmapped_without_memory_come_back() {
+    alone("unused::pages_unmapped_without_memory_come_back", || {
+        once(SMALL, |cx| {
+            for via_child in [false, true] {
+                let name = format!("via_child={via_child}");
+                let parent = Active::own(cx);
+                map(cx, &parent, Some(pages(0, 1).start), 65, WRITE).expect("room");
+                for page in 0..65u64 {
+                    write(cx, &parent, pages(page, 1).start, (page % 250 + 1) as u8)
+                        .expect("it may be written");
+                }
+                let child = shared_tests::fork(cx, &parent);
+                let parent = parent.leave();
+                // Give `child` its page tables for block 0 before memory runs out.
+                Active::with(cx, &child, |cx, child| {
+                    assert_eq!(
+                        shared_tests::read(cx, child, pages(0, 1).start)
+                            .expect("child reads page 0")
+                            .0,
+                        1
+                    );
+                });
+                let parent = Active::new(parent);
+                let others = all_frames(cx);
+                unmap(cx, &parent, pages(1, 64)).expect("unmap needs no memory");
+                cx.drain();
+                // While the child still lives, none of the 64 pages may go.
+                assert_eq!(
+                    memory().frames.take(&mut cx.at).map(drop),
+                    Err(NoMemory),
+                    "child still has the list: {name}"
+                );
+                let parent = parent.leave();
+                Active::with(cx, &child, |cx, child| {
+                    for page in [0u64, 1, 63, 64] {
+                        let got = shared_tests::read(cx, child, pages(page, 1).start)
+                            .expect("child still has every page");
+                        assert_eq!(got.0, (page % 250 + 1) as u8, "child page {page}: {name}");
+                    }
+                });
+                let survivor = if via_child {
+                    // Drop `others` briefly so a second fork gets room, then drop the original parent and child.
+                    drop(others);
+                    let second = shared_tests::fork(cx, &parent);
+                    let others2 = all_frames(cx);
+                    drop((parent, child));
+                    cx.drain();
+                    let its_own = all_frames(cx);
+                    let came = as_many_as_there_are(cx);
+                    assert_eq!(came.len(), 64, "left-behind pages that came back: {name}");
+                    drop((others2, its_own, came));
+                    second
+                } else {
+                    drop(child);
+                    cx.drain();
+                    let its_own = all_frames(cx);
+                    let came = as_many_as_there_are(cx);
+                    assert_eq!(came.len(), 64, "left-behind pages that came back: {name}");
+                    drop((others, its_own, came));
+                    parent
+                };
+                // Page 0 is still mapped and kept its byte.
+                Active::with(cx, &survivor, |cx, survivor| {
+                    let got = shared_tests::read(cx, survivor, pages(0, 1).start)
+                        .expect("page 0 still mapped");
+                    assert_eq!(got.0, 1, "page 0 byte kept: {name}");
+                });
+                drop(survivor);
+                cx.drain();
+                nothing_is_out(cx, &name)
+            }
+        })
+    })
+}
+
+/// A `left_behind` bit says "maybe", so it may be stale if the program maps that place again before the reclaim
+/// search comes (#5045). Re-mapped pages keep their bytes; only still-unmapped pages in that turn go back.
+#[test]
+fn a_stale_left_behind_bit_keeps_new_pages() {
+    alone("unused::a_stale_left_behind_bit_keeps_new_pages", || {
+        once(SMALL, |cx| {
+            for full_remap in [false, true] {
+                let name = format!("full_remap={full_remap}");
+                let parent = Active::own(cx);
+                map(cx, &parent, Some(pages(0, 1).start), 65, WRITE).expect("room");
+                for page in 0..65u64 {
+                    write(cx, &parent, pages(page, 1).start, (page % 250 + 1) as u8)
+                        .expect("it may be written");
+                }
+                let child = shared_tests::fork(cx, &parent);
+                let others = all_frames(cx);
+                unmap(cx, &parent, pages(1, 64)).expect("unmap needs no memory");
+                cx.drain();
+                // Child exits, leaving `parent` alone with stale-candidate `left_behind` bits, BEFORE any search runs.
+                drop(child);
+                cx.drain();
+                drop(others);
+                cx.drain();
+
+                let remapped: usize = if full_remap { 64 } else { 32 };
+                let fill: u8 = if full_remap { 0xBB } else { 0xAA };
+                map(cx, &parent, Some(pages(1, 1).start), remapped, WRITE).expect("remap fits");
+                for page in 1..=remapped as u64 {
+                    write(cx, &parent, pages(page, 1).start, fill).expect("new page written");
+                }
+
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                let want_reclaimed = 64 - remapped;
+                assert_eq!(
+                    came.len(),
+                    want_reclaimed,
+                    "only still-unmapped pages go back: {name}"
+                );
+                // Re-mapped pages and page 0 must still be present with their exact bytes.
+                assert_eq!(glances(0), Some(1), "page 0 kept its byte: {name}");
+                for page in 1..=remapped as u64 {
+                    assert_eq!(
+                        glances(page),
+                        Some(fill),
+                        "re-mapped page {page} kept its byte: {name}"
+                    );
+                }
+                drop((parent, others, came));
+                cx.drain();
+                nothing_is_out(cx, &name)
+            }
+        })
+    })
+}
+
+/// Forces the reclaim search to meet a multi-piece `map` at the same place as `left_behind` pages (#5045).
+/// Pages already covered by the new mapping keep their bytes; only still-unmapped turns are reclaimed.
+#[test]
+fn a_left_behind_search_beside_a_map() {
+    static BOTH: Meeting = Meeting::new("a left-behind search meets a map at the same place");
+    alone("unused::a_left_behind_search_beside_a_map", || {
+        on(2, 8 << 20, 0, |cx| {
+            let made = (cx.cpu.0 == 0).then(|| {
+                let parent = Active::own(cx);
+                // 600 pages span block 0 (0..512) and block 1 (512..600). Keep page 0 and page 599 mapped so
+                // mapping 1..599 does 511 + 64 = 575 >= 512 pages with 23 pages still left, pausing halfway.
+                map(cx, &parent, Some(pages(0, 1).start), 600, WRITE).expect("room");
+                for page in 0..600u64 {
+                    write(cx, &parent, pages(page, 1).start, (page % 200 + 1) as u8)
+                        .expect("written");
+                }
+                let child = shared_tests::fork(cx, &parent);
+                let others = all_frames(cx);
+                unmap(cx, &parent, pages(1, 598)).expect("unmap needs no memory");
+                cx.drain();
+                drop(child);
+                cx.drain();
+                drop(others);
+                cx.drain();
+                parent.leave()
+            });
+            let space = Active::new(space_tests::from_the_first(cx, made));
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                let maps = || map(cx, &space, Some(pages(1, 1).start), 598, WRITE);
+                at_first_pause(&BOTH, maps).expect("map succeeds");
+                cx.meet();
+                assert_eq!(glances(0), Some(1), "page 0 mapped page kept");
+                assert_eq!(glances(599), Some((599 % 200 + 1) as u8), "page 599 kept");
+                for page in 1..10u64 {
+                    assert_eq!(
+                        glances(page),
+                        Some(0x77),
+                        "mapped page {page} kept after map finished"
+                    );
+                }
+                drop(space);
+                cx.drain();
+                cx.meet()
+            } else {
+                let mut both = BOTH.comes(1);
+                both.wait();
+                // Pages 1..513 (8 * 64 = 512 pages) are already mapped; touch 1..10 in reverse so no `#4821`
+                // unused pages come along, right before the reclaim search runs.
+                for page in (1..10u64).rev() {
+                    write(cx, &space, pages(page, 1).start, 0x77).expect("new piece writable");
+                }
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                // Pages 513..599 (86 pages in block 1) are not yet mapped when `map` pauses after 512 pages.
+                assert_eq!(came.len(), 86, "only the unmapped tail goes back");
+                assert_eq!(glances(0), Some(1), "page 0 mapped page intact");
+                for page in 1..10u64 {
+                    assert_eq!(
+                        glances(page),
+                        Some(0x77),
+                        "mapped page {page} intact beside search"
+                    );
+                }
+                drop((others, came));
+                cx.drain();
+                both.come();
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a left-behind search beside a map")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// Forces the reclaim search to meet an `mremap` halfway while moved pages already sit in a target block whose
+/// `left_behind` bit is set, before `arrive` adds the new mapping (#5045). No moved page may go, and the real
+/// left-behind page is reclaimed once the move ends.
+#[test]
+fn a_left_behind_search_beside_a_move() {
+    static BOTH: Meeting = Meeting::new("a left-behind search meets an mremap halfway");
+    alone("unused::a_left_behind_search_beside_a_move", || {
+        on(2, 8 << 20, 0, |cx| {
+            let made = (cx.cpu.0 == 0).then(|| {
+                let parent = Active::own(cx);
+                // Block 0 + block 1: 514 pages to move. Also touch page 511 so block 0 stays non-empty after
+                // step 1 (0..510 -> 1026..1536) and step 2 (510..512 -> 1536..1538) hits 512 pages and pauses.
+                map(cx, &parent, Some(pages(0, 1).start), 514, WRITE).expect("room");
+                // Touch in reverse order so `#4821` brings no extra `unused` pages.
+                for page in (0..10u64).rev() {
+                    write(cx, &parent, pages(page, 1).start, (page + 1) as u8).expect("written");
+                }
+                write(cx, &parent, pages(511, 1).start, 11).expect("written");
+                for page in (512..514u64).rev() {
+                    write(cx, &parent, pages(page, 1).start, (page - 500) as u8).expect("written");
+                }
+                // Block 2 (pages 1024..1026): create a `left_behind` bit on turn 0 at page 1025.
+                map(cx, &parent, Some(pages(1024, 1).start), 2, WRITE).expect("room");
+                write(cx, &parent, pages(1024, 1).start, 21).expect("written");
+                write(cx, &parent, pages(1025, 1).start, 22).expect("written");
+                let child = shared_tests::fork(cx, &parent);
+                let others = all_frames(cx);
+                unmap(cx, &parent, pages(1025, 1)).expect("unmap needs no memory");
+                cx.drain();
+                drop(child);
+                cx.drain();
+                drop(others);
+                cx.drain();
+                parent.leave()
+            });
+            let space = Active::new(space_tests::from_the_first(cx, made));
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                // Moving 0..514 to 1026..1540 pauses once in `make_ready` (pause 1) and once in `move_pages`
+                // (pause 2), right after pages 0..10 have moved into block 2 (1026..1036) where `left_behind` bit 0 is set.
+                let mut pauses = 0u32;
+                let mut both = Some(BOTH.stays(1));
+                let on_pause = || {
+                    pauses += 1;
+                    if pauses == 2
+                        && let Some(mut stay) = both.take()
+                    {
+                        stay.stay()
+                    }
+                };
+                at_each_pause(on_pause, || {
+                    relocate(cx, &space, pages(0, 514), pages(1026, 514), Leaves::Nothing)
+                })
+                .expect("move succeeds");
+                assert!(both.is_none(), "move paused in move_pages as expected");
+                cx.meet();
+                assert_eq!(glances(1024), Some(21), "existing page 1024 kept");
+                for page in 0..10u64 {
+                    assert_eq!(
+                        glances(1026 + page),
+                        Some((page + 1) as u8),
+                        "moved page {} kept its byte",
+                        1026 + page
+                    );
+                }
+                assert_eq!(glances(1537), Some(11), "moved page 1537 kept its byte");
+                for page in 0..2u64 {
+                    assert_eq!(
+                        glances(1538 + page),
+                        Some((12 + page) as u8),
+                        "moved page {} kept its byte",
+                        1538 + page
+                    );
+                }
+                // Now that `layout.moves` is `None`, the genuine left-behind page 1025 must come back.
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert_eq!(
+                    came.len(),
+                    1,
+                    "left-behind page 1025 comes back after move finishes"
+                );
+                assert_eq!(glances(1026), Some(1), "moved page 1026 still intact");
+                drop((others, came, space));
+                cx.drain();
+                cx.meet()
+            } else {
+                let mut both = BOTH.comes(1);
+                both.wait();
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert_eq!(
+                    came.len(),
+                    0,
+                    "left-behind scan skips while a move is halfway"
+                );
+                drop((others, came));
+                cx.drain();
+                both.come();
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a left-behind search beside a move")
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// Forces the reclaim search to meet a `fork` halfway (both during `Next::Mapping` before blocks are shared and
+/// during `Next::List`/`Next::Rights` after block 0 is already shared with the half-built child), and verifies a
+/// fork that runs out of memory reclaims left-behind pages itself (#5045).
+#[test]
+fn a_left_behind_search_beside_a_fork() {
+    static BOTH: Meeting = Meeting::new("a left-behind search meets a fork halfway");
+    alone("unused::a_left_behind_search_beside_a_fork", || {
+        on(2, 8 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(2));
+            let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(2));
+            // Part 1: search meets `fork` during `Next::Mapping` (before block 0 is shared).
+            // Part 2: search meets `fork` after block 0 is already shared in `half.theirs`.
+            for after_list_shared in [false, true] {
+                let name = format!("after_list_shared={after_list_shared}");
+                let made = (cx.cpu.0 == 0).then(|| {
+                    let parent = Active::own(cx);
+                    map(cx, &parent, Some(pages(0, 1).start), 65, WRITE).expect("room");
+                    for page in 0..65u64 {
+                        write(cx, &parent, pages(page, 1).start, (page % 250 + 1) as u8)
+                            .expect("written");
+                    }
+                    if after_list_shared {
+                        // Touch 65 more blocks so `Next::List` shares block 0 on hold 1 and pauses before finishing.
+                        for b in 1..66u64 {
+                            let at = pages(b * 512, 1).start;
+                            map(cx, &parent, Some(at), 1, WRITE).expect("room");
+                            write(cx, &parent, at, 9).expect("written");
+                        }
+                    } else {
+                        // 140 alternating mappings so `Next::Mapping` pauses before `Next::List` begins.
+                        for i in 0..140u64 {
+                            let rights = [READ, WRITE][i as usize % 2];
+                            let at = pages(1000 + i, 1).start;
+                            map(cx, &parent, Some(at), 1, rights).expect("room");
+                        }
+                    }
+                    let old_child = shared_tests::fork(cx, &parent);
+                    let others = all_frames(cx);
+                    unmap(cx, &parent, pages(1, 64)).expect("unmap needs no memory");
+                    cx.drain();
+                    drop(old_child);
+                    cx.drain();
+                    drop(others);
+                    cx.drain();
+                    parent.leave()
+                });
+                let space = Active::new(space_tests::from_the_first(cx, made));
+                cx.meet();
+                if let Some(stay) = &mut stays {
+                    // For `after_list_shared`: 66 mappings finish on hold 1 (`IN_ONE_PIECE = 64` -> pause 1 in Mapping,
+                    // pause 2 in List after block 0 is shared). Wait at pause 2 for `after_list_shared`, pause 1 otherwise.
+                    let target_pause = if after_list_shared { 2 } else { 1 };
+                    let mut pauses = 0u32;
+                    let mut met = false;
+                    let on_pause = || {
+                        pauses += 1;
+                        if pauses == target_pause {
+                            met = true;
+                            stay.stay()
+                        }
+                    };
+                    let child = at_each_pause(on_pause, || {
+                        space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too)
+                    })
+                    .expect("fork succeeds");
+                    assert!(met, "fork paused as expected: {name}");
+                    assert_eq!(glances(0), Some(1), "parent page 0 intact: {name}");
+                    let parent = space.leave();
+                    Active::with(cx, &child, |cx, child| {
+                        let got = shared_tests::read(cx, child, pages(0, 1).start)
+                            .expect("child page 0 readable");
+                        assert_eq!(got.0, 1, "child page 0 intact: {name}");
+                    });
+                    if after_list_shared {
+                        // Once the new child ends, all 64 left-behind pages in parent must come back.
+                        drop(child);
+                        cx.drain();
+                        let others = all_frames(cx);
+                        let came = as_many_as_there_are(cx);
+                        assert_eq!(
+                            came.len(),
+                            64,
+                            "left-behind pages reclaimed after child ends: {name}"
+                        );
+                        drop((others, came));
+                    } else {
+                        drop(child);
+                    }
+                    drop(parent);
+                    cx.drain();
+                    cx.meet();
+                    cx.meet()
+                } else if let Some(both) = &mut comes {
+                    both.wait();
+                    let others = all_frames(cx);
+                    let came = as_many_as_there_are(cx);
+                    let want = if after_list_shared { 0 } else { 64 };
+                    assert_eq!(came.len(), want, "reclaimed while fork is halfway: {name}");
+                    drop((others, came));
+                    cx.drain();
+                    both.come();
+                    cx.meet();
+                    drop(space);
+                    cx.drain();
+                    cx.meet();
+                    nothing_is_out(cx, &name)
+                }
+                cx.meet();
+            }
+
+            // Part 3: a fork that runs out of memory in `share_all` (`half.lacks_place`) reclaims left-behind pages.
+            if cx.cpu.0 == 0 {
+                for frames in 0..4 {
+                    let mut hoard = Hoard(Default::default());
+                    let parent = Active::own(cx);
+                    map(cx, &parent, Some(pages(0, 1).start), 65, WRITE).expect("room");
+                    for page in 0..65u64 {
+                        write(cx, &parent, pages(page, 1).start, (page % 250 + 1) as u8)
+                            .expect("written");
+                    }
+                    for i in 0..120u64 {
+                        let rights = [READ, WRITE][i as usize % 2];
+                        let at = pages(1000 + i, 1).start;
+                        map(cx, &parent, Some(at), 1, rights).expect("room");
+                    }
+                    let old_child = shared_tests::fork(cx, &parent);
+                    let others = all_frames(cx);
+                    unmap(cx, &parent, pages(1, 64)).expect("unmap needs no memory");
+                    cx.drain();
+                    drop(old_child);
+                    cx.drain();
+                    drop(others);
+                    cx.drain();
+                    hoard.leave(&mut cx.at, None);
+                    let mut others = all_frames(cx);
+                    drop(others.split_off(others.len() - frames));
+                    cx.drain();
+                    let child = parent
+                        .duplicate(&mut cx.at, &cx.me, |_| Goes::Too)
+                        .expect("fork reclaims left-behind pages");
+                    assert_eq!(glances(0), Some(1), "parent page 0 intact after OOM fork");
+                    let parent = parent.leave();
+                    drop(others);
+                    cx.drain();
+                    Active::with(cx, &child, |cx, child| {
+                        let got = shared_tests::read(cx, child, pages(0, 1).start)
+                            .expect("child page 0 readable");
+                        assert_eq!(got.0, 1, "child page 0 intact after OOM fork");
+                    });
+                    drop((child, parent, hoard));
+                    cx.drain();
+                    nothing_is_out(cx, "OOM fork reclaims left-behind pages")
+                }
+            }
+            cx.meet()
+        })
+    })
+}

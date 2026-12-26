@@ -270,6 +270,9 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU that has memory on its way back: [`Line`]. A CPU sets its own under whatever lock it has, and takes it back
     /// under the lock of `free`.
     gives: S::U64,
+    /// A bit for each CPU on which a shared list just became its sole owner's alone (count 2 -> 1), with no frame freed.
+    /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused.own` so waiters look again.
+    alone: S::U64,
     is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
@@ -440,6 +443,12 @@ pub(crate) enum Unused {
     /// Another space has it too.
     Held,
 }
+/// How many owners remain on a frame after one drops its count.
+enum CountAfter {
+    Last,
+    NowAlone,
+    Shared,
+}
 impl<S: Sys> State for FreeFrames<S> {
     type Want = Wish;
     type Got = Answer<S>;
@@ -452,11 +461,15 @@ impl<S: Sys> State for FreeFrames<S> {
         let Lengths([least, _]) = wish.lengths;
         let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
+        let looks_again = wish
+            .has_looked
+            .is_some_and(|seen| seen.own != self.unused.own)
+            && !wrong!(OneLookIsEnough);
         let mut waits_for = self.line.waits_for;
         if wrong!(WaitsUntilNobodyGives) {
             waits_for = S::memory().frames.gives.load(Relaxed)
         }
-        is_there || waits_for == 0 && self.line.ends == 0
+        is_there || looks_again || waits_for == 0 && self.line.ends == 0
     }
     fn take(&mut self, wish: &Wish) -> Answer<S> {
         let found = self.longest(wish.lengths, wish.owners);
@@ -570,6 +583,7 @@ impl<S: Sys> Frames<S> {
                 from: PhantomData,
             }),
             gives: S::U64::new(0),
+            alone: S::U64::new(0),
             is_gone: Gone {
                 thread: S::U64::new(0),
                 space: S::U64::new(0),
@@ -971,8 +985,8 @@ impl<S: Sys> Frames<S> {
     fn count_of(&self, frame: Frame) -> &'static AtomicU32 {
         must(self.word(frame), "this frame isn't ours to count")
     }
-    /// One less has it. True if that was the last one.
-    pub(crate) fn let_go(&self, frame: Frame) -> bool {
+    /// One less has it. Says whether that was the last owner, or left one owner alone.
+    fn dec_count(&self, frame: Frame) -> CountAfter {
         // As for a `Ref`: the next owner's writes come after all of ours.
         let order = order!(Release, AFrameGoesInSilence);
         let old = self.count_of(frame).fetch_sub(1, order);
@@ -983,7 +997,33 @@ impl<S: Sys> Frames<S> {
         if old == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
             fence(Acquire);
         }
-        old == 1
+        match old {
+            1 => CountAfter::Last,
+            2 => CountAfter::NowAlone,
+            _ => CountAfter::Shared,
+        }
+    }
+    /// One less has it. True if that was the last one.
+    pub(crate) fn let_go(&self, frame: Frame) -> bool {
+        matches!(self.dec_count(frame), CountAfter::Last)
+    }
+    /// One less has a shared list. True if that was the last one; if the count dropped from 2 to 1, notes that this CPU
+    /// made a list unshared so waiters in line look again at drain time even when no frame comes free.
+    pub(crate) fn let_go_list(&self, frame: Frame) -> bool {
+        match self.dec_count(frame) {
+            CountAfter::Last => true,
+            CountAfter::NowAlone => {
+                let cpu = 1 << S::A::cpu().id.0;
+                if !wrong!(AListAloneDoesntCount) {
+                    self.alone.set_bits(cpu, Relaxed);
+                }
+                if !wrong!(AListAloneDoesntWake) {
+                    gives_soon::<S>();
+                }
+                false
+            }
+            CountAfter::Shared => false,
+        }
     }
     /// One more has it.
     pub(crate) fn share(&self, frame: Frame) {
@@ -1215,6 +1255,10 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     let cpu = 1 << id;
     if !wrong!(ACpuGivesForEver) {
         frames.gives.clear_bits(cpu, Relaxed);
+    }
+    if frames.alone.load(Relaxed) & cpu != 0 {
+        frames.alone.clear_bits(cpu, Relaxed);
+        free.unused.own += 1;
     }
     for whose in [Whose::AThreads, Whose::ASpaces] {
         let is_gone = frames.is_gone.of(whose);
