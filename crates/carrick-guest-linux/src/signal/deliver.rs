@@ -20,7 +20,7 @@ use carrick_linux_abi::{
     SigActionFlag, SigCode, Signal, StackChoice, Status, Word, choose_stack,
 };
 use carrick_mem::{AccessError, Array, NoMemory, Sys, Transfer, UserRange};
-use carrick_wire::{Racy, check, must, wrong};
+use carrick_wire::{Noted, Racy, check, must, wrong};
 
 /// Per-thread heap buffer holding one serialized signal frame.
 pub(super) struct FrameRoom<S: Sys>(Array<u8, S>);
@@ -63,6 +63,10 @@ impl<S: Sys> FrameRoom<S> {
 
 /// Ends the process immediately with `SIGSEGV` (used on frame-buffer OOM or stack page OOM).
 fn end_with_sigsegv<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
+    if wrong!(NobodyHearsOfALostFrame) {
+        return;
+    }
+    S::notes(Noted::NoFrame);
     leaves_no_core(cx, me, Signal::SIGSEGV);
     cx.end_process(Status::Signalled(Signal::SIGSEGV).into());
 }

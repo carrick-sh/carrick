@@ -151,6 +151,8 @@ carrick_wire::mistakes! {
         "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux",
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
+    /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
+    NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
     /// `rt_sigreturn` reads the frame from user memory a second time after validating it.
     TheFrameIsReadTwice => [
         "carrick-ladder handlers::a_shared_frame_changes_while_it_is_read" says "second read"];

@@ -263,6 +263,9 @@ pub enum Came {
     Ended,
     /// A program needed the page, and somebody else had just ended it. So that's an end which it has on Linux too.
     EndedBefore,
+    /// There was no memory for a handler's frame, so SIGSEGV has ended the program. A frame that doesn't fit onto the stack ends one so on
+    /// Linux.
+    NoFrame,
     /// A call has said ENOMEM.
     Refused,
     /// The call answers what it always does. It had asked for memory in case it needs some.

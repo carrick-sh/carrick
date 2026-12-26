@@ -886,6 +886,7 @@ pub enum Spots { Nowhere { .. }, At(Place), Late(Place), From(Place), Often { ..
 |---|---|
 | a launch | `StartError::NoMemory` |
 | a fault, or a call that needs a page of its program | that process ends as `OutOfMemory`, and no other. If a signal has ended it just before, the kernel notes that, and the run is as on Linux |
+| a handler, for its frame, or `rt_sigreturn` to read one back | SIGSEGV ends that process, and no other (#4825) |
 | `clone`, `poll` | ENOMEM |
 | `pipe`, `dup`, `fcntl` | ENOMEM. A call that fails anyway, or that copies a number over itself, says what it always says |
 | a write into a pipe | ENOMEM, or the count of what has gone in already |
