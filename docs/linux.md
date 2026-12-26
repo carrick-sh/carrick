@@ -328,8 +328,8 @@ Real Linux has answered all of that: `cuts`, `cut_short` and `first_wait` in `cr
 can map. It also takes along what the image says about how to start its program, and that is
 ["How an image's program is started"](#how-an-images-program-is-started). The shells of
 Debian and Alpine and their small programs were tried so far, and many others still ask for something
-that is missing: ["Which programs start"](#which-programs-start) says more. On arm64
-nobody has run a program of Debian's or Alpine's image on carrick yet.
+that is missing: ["Which programs start"](#which-programs-start) says more. That was on x86-64.
+On arm64 a Mac with an M4 has run both shells with `seq`, `sort` and `head`, and Debian's `true` and perl.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
