@@ -1,0 +1,34 @@
+{
+  "program": "fork_beside",
+  "arch": "aarch64",
+  "program_sha256": "711d1ac81d7e9d5f9d91e56b51b78fadcf5820d69be3d69ced46d6fc5726f2ec",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 223,
+  "stdout_sha256": "7b6f451aba34d04fa2cfdaea91f82d5582088eaf0d1faf23f9f32008434e84a8",
+  "stdout": "three threads add to numbers in 48 pages, and the first one forks again and again\n  so many children saw a number change 0\n  so many had lost one of before the fork 0\n  so many of the parent's numbers have lost something 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "597d1a053c3b9d78d5cded77dc6f0b06c68f79aa4d40a68a3df2bf6207b554ec",
+    "noticed": [
+      64,
+      98,
+      113,
+      123,
+      124,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
