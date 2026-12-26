@@ -9,7 +9,9 @@ use super::{
     signal::{Next, TakenInfo, Then, WaitSignal, until_a_signal},
 };
 use crate::Cx;
-use carrick_linux_abi::{ChildNews, Pid, SigAction, Signal, SignalSet, Tid, Uid, WaitOptions, Whom};
+use carrick_linux_abi::{
+    ChildNews, Pid, SigAction, Signal, SignalSet, Tid, Uid, WaitOptions, Whom,
+};
 use carrick_sync::{Ended, wait_any};
 
 scenarios! {

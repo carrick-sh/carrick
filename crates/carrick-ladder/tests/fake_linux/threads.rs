@@ -736,9 +736,11 @@ fn a_signal_beside_a_new_thread() {
     let mut all = Family::new();
     let handler = all.handler_marks(HANDLED, 1);
 
-    // New thread: inherits SIGUSR1 blocked, unblocks it, and runs the pending handler.
+    // New thread: inherits SIGUSR1 blocked, waits at FIRST until its maker is in `joins`, then unblocks it and runs the handler.
     let second_takes = TAKES + 16;
     let second = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(HANDLED, 0);
     all.0.push(Step::Store(second_takes.into(), bit(usr1)));
     all.does(let_through(second_takes));
     all.leaves();
@@ -757,7 +759,7 @@ fn a_signal_beside_a_new_thread() {
 
     alone("threads::a_signal_beside_a_new_thread", || {
         let mut one = OneByOne::on(linux_with(2));
-        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
         assert_eq!(end, EXITED, "new thread inherited mask and took the signal");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         stop(one.host)

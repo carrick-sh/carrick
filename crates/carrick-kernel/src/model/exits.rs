@@ -211,7 +211,10 @@ fn a_fork_beside_orphans<const ONE: bool>() {
         let still_there = !its
             .member()
             .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(its.member().pid()))
+            .waiting(
+                &mut cx.at,
+                carrick_linux_abi::Tid::first_of(its.member().pid()),
+            )
             .has(Signal::SIGCHLD);
         join_all::<ONE>();
         drop(rest);
@@ -410,7 +413,10 @@ fn a_signal_beside_its_parent<K: Knows, const ONE: bool>() {
         let rest = leaves_beside::<ONE>(parent);
         let has_it = child_3(its)
             .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(child_3(its).pid()))
+            .waiting(
+                &mut cx.at,
+                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
+            )
             .has(IT);
         if has_it {
             K::asks(cx, its)
@@ -418,7 +424,10 @@ fn a_signal_beside_its_parent<K: Knows, const ONE: bool>() {
         join_all::<ONE>();
         let has_it_then = child_3(its)
             .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(child_3(its).pid()))
+            .waiting(
+                &mut cx.at,
+                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
+            )
             .has(IT);
         assert!(has_it_then, "its parent has ended, and it has no signal");
         drop(rest);
@@ -484,7 +493,10 @@ fn a_child_that_asks<const ONE: bool>() {
         join_all::<ONE>();
         let has_it = child_3(its)
             .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(child_3(its).pid()))
+            .waiting(
+                &mut cx.at,
+                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
+            )
             .has(IT);
         assert!(
             has_it || !is_there,
@@ -502,7 +514,10 @@ fn a_child_that_wants_none<const ONE: bool>() {
         child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(None));
         let had_it = child_3(its)
             .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(child_3(its).pid()))
+            .waiting(
+                &mut cx.at,
+                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
+            )
             .has(IT);
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         assert!(
@@ -512,7 +527,10 @@ fn a_child_that_wants_none<const ONE: bool>() {
         join_all::<ONE>();
         let has_it = child_3(its)
             .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(child_3(its).pid()))
+            .waiting(
+                &mut cx.at,
+                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
+            )
             .has(IT);
         assert_eq!(has_it, had_it, "a signal comes that nobody wants");
         drop(rest);
