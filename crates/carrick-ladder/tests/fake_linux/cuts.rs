@@ -644,8 +644,8 @@ fn a_handler_hears_which_child_has_ended() {
     })
 }
 /// A child has ended, and its signal waits. Then a program sends SIGCHLD by hand, and that one tells of no child, in two cases: if the program has
-/// ignored SIGCHLD in between, because then nothing waits any more, and if it sends it to the thread, because those come first. *(Asked by hand,
-/// Linux 6.12 on x86-64.)*
+/// ignored SIGCHLD in between, because then nothing waits any more, and if it sends it to the thread, because those come first.
+/// `whose_child` asks real Linux.
 #[test]
 fn a_signal_by_hand_tells_of_no_child() {
     const TKILL: u64 = 200;

@@ -10,6 +10,8 @@
 
 mod image;
 #[cfg(carrick_planted)]
+pub mod later;
+#[cfg(carrick_planted)]
 pub mod mistakes;
 mod node;
 

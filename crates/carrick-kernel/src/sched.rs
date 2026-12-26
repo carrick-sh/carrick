@@ -222,6 +222,57 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    #[cfg(carrick_planted)]
+    fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
+        at: &mut At<'_, H>,
+        me: &Current<'_, Self>,
+        mut once: impl FnMut(
+            &mut At<'_, H>,
+            &Current<'_, Self>,
+            carrick_sync::Until,
+        ) -> Result<(), carrick_sync::Ended>,
+    ) -> Result<(), carrick_sync::Killed> {
+        let running = Desk::<A>::here().seat.get().and_then(|seat| {
+            // SAFETY: the thread runs here and asks for itself, so its record stays live across waits.
+            let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+            thread.program.as_ref().map(|program| (thread, program))
+        });
+        let Some((thread, program)) = running else {
+            return match once(at, me, carrick_sync::Until::default()) {
+                Ok(()) => Ok(()),
+                Err(carrick_sync::Ended::Killed(why)) => Err(why),
+                Err(carrick_sync::Ended::Attention(_) | carrick_sync::Ended::TimedOut) => {
+                    stop("only a kill ends a wait for a page")
+                }
+            };
+        };
+        let until = program.role.page_wait_until();
+        let mut saw_attention = false;
+        let done = loop {
+            match once(at, me, until) {
+                Ok(()) => break Ok(()),
+                Err(carrick_sync::Ended::Killed(why)) => break Err(why),
+                Err(carrick_sync::Ended::TimedOut) => stop("a wait for a page has no time limit"),
+                Err(carrick_sync::Ended::Attention(_)) => {
+                    me.word().take_attention();
+                    if program
+                        .role
+                        .take_fatal_signal(&mut at.lend(), &program.process)
+                    {
+                        break Err(must(
+                            me.word().alive().err(),
+                            "a fatal signal ended this thread",
+                        ));
+                    }
+                    saw_attention = true;
+                }
+            }
+        };
+        if saw_attention && done.is_ok() {
+            program.role.repost_signals(&mut at.lend(), thread);
+        }
+        done
+    }
 }
 /// The running thread's. `None` if this CPU is on its own stack.
 fn errand<'a, A: Arch>() -> Option<&'a Errand> {

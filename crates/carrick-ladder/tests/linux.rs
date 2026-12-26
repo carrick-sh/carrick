@@ -287,6 +287,16 @@ mod carrick {
             assert!(has(&BOTH, name), "{name:?} has another name now");
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");
         }
+        #[cfg(not(carrick_planted))]
+        assert!(
+            !has(&SHIPS, "a host wait") && !has(&BOTH, "a host wait"),
+            "the planted wait gate is in a build without planted mistakes"
+        );
+        #[cfg(carrick_planted)]
+        assert!(
+            has(&BOTH, "a host wait"),
+            "the planted wait gate has another name now"
+        );
     }
     pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
         let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));

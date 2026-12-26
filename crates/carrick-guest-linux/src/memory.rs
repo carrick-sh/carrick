@@ -1157,8 +1157,9 @@ where
     }
     let start = from.start().ok_or(Errno::EFAULT)?;
     let most = Most::for_the_caller(cx, me);
+    let about = me.about();
     let me = &cx.me;
-    cx.space.change(&mut cx.at, me, |all, at| {
+    let (goes, moved) = cx.space.change(&mut cx.at, me, |all, at| {
         let page = VaRange {
             start,
             pages: Pages(1),
@@ -1175,10 +1176,11 @@ where
             }
         };
         if old.is_none() {
-            return again(all, at, me, most, first, (place, new), flags);
+            let second = again(all, at, me, most, first, (place, new), flags)?;
+            return Ok((second, None));
         }
         if new == old && place.is_none() {
-            return Ok(start);
+            return Ok((start, None));
         }
         let Stretch::Whole(range) = stretch else {
             let why = if new < old {
@@ -1204,8 +1206,12 @@ where
         if let Some(cut_off) = cut_off.filter(|_| !wrong!(WhatIsCutOffStays)) {
             all.unmap(at, me, cut_off).map_err(refused)?
         }
-        Ok(goes)
-    })
+        Ok::<_, Early>((goes, Some(its)))
+    })?;
+    if let Some(pages) = moved {
+        about.its_way_back_moves(&mut cx.at, pages, goes)
+    }
+    Ok(goes)
 }
 /// An old length of 0: shared memory gets a second place, and stays at the first one. mremap(2) has that under its bugs, and says
 /// that programs use it. `first` is the first page. All pages of the new place count for the limits *(record: `remaps shared`)*.

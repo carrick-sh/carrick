@@ -6,15 +6,14 @@ use crate::{
     Place, Text, arguments,
     attributes::device_of,
     linux::{Early, LinuxThread},
-    paths::{Last, early, find, path_of},
+    node::Node,
+    paths::{Last, find, path_of},
 };
-use carrick_files::Node;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Device, Errno, Fd, FileKind, FileSystem, FileSystemKind, RelativeTo, Statfs,
 };
 use carrick_mem::Sys;
-use carrick_sync::Until;
 use carrick_wire::wrong;
 
 arguments! {
@@ -64,8 +63,8 @@ fn of_a_tree<S: Sys>(
     me: &LinuxThread<S>,
     node: &Node<S>,
 ) -> Result<FileSystem, Early> {
-    let tree = node.whole_tree(&mut cx.at, &cx.me, Until::default());
-    let tree = tree.map_err(|why| early(cx, me, why, Errno::EIO))?;
+    let tree = node.whole_tree(cx, me);
+    let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
     Ok(FileSystem {
         kind: FileSystemKind::Image,
         device: if wrong!(AnImageIsOnAnotherDevice) {

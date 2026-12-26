@@ -852,3 +852,88 @@ fn linux_said_it_of_each_mistake() {
         stop(host)
     })
 }
+
+/// A child holds a folder's position while waiting inside `carrick-files::Node::list`, and another
+/// child waits for that position. Sending SIGKILL or SIGQUIT to the holder ends the wait under the
+/// position immediately, releases the lock, and lets the waiter finish cleanly.
+#[cfg(carrick_planted)]
+#[test]
+fn a_kill_ends_a_wait_under_the_position() {
+    use carrick_files::later::{Op, hold_next};
+    const LISTS: u32 = 2;
+    const WAITS: u32 = 3;
+    const SIGQUIT: u32 = 3;
+    const SIGKILL: u32 = 9;
+    const LEN: u32 = 1000;
+    alone(
+        "folders::tests::a_kill_ends_a_wait_under_the_position",
+        || {
+            let mut host = boot_on(3);
+            let to = DATA + PAGE as u32;
+            let other = to + 2048;
+            let (waits, kills, gone, status) = (DATA + 1024, DATA + 1032, DATA + 1040, DATA + 1048);
+            let list = |to| call(SYS_GETDENTS64, [FOLDER, to, LEN]);
+            let rows = [
+                ("a list", list(other), SIGKILL),
+                ("a seek", call(SYS_LSEEK, [FOLDER, 0, SET]), SIGKILL),
+                ("a list", list(other), SIGQUIT),
+                ("a seek", call(SYS_LSEEK, [FOLDER, 0, SET]), SIGQUIT),
+            ];
+            for (job, (what, step, signal)) in (1..).zip(rows) {
+                let mut texts = Texts::default();
+                let path = texts.at("/all");
+                let parent = [
+                    Step::Load(kills.into()),
+                    call(SYS_KILL, [LISTS, signal]),
+                    call(SYS_WAIT4, [LISTS, status, 0, 0]),
+                    call(SYS_WRITE, [1, status, 4]),
+                    call(SYS_WAIT4, [WAITS, status, 0, 0]),
+                    call(SYS_WRITE, [1, status, 4]),
+                    Step::Load(gone.into()),
+                ];
+                let both = forks(&[Step::Load(waits.into()), step], &parent);
+                let steps = [&[call(SYS_OPEN, [path, 0])], &forks(&[list(to)], &both)[..]].concat();
+                let program = file_with(&steps, &texts.0, 2 * PAGE);
+                let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+                for place in [waits, kills, gone] {
+                    host.hold(place.into())
+                }
+                let hold = hold_next(Op::List);
+                let mut slow = Slow::new(ROOM);
+                let image = tree((0..10).map(|n| format!("{n}")));
+                launch_linux_in(&mut host, image, job, [0, 1, 0], &program);
+                slow.serve(&mut host, |_, _| ());
+                let at = |host: &Host| {
+                    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                    held.sort();
+                    held
+                };
+                assert!(hold.arrived(), "{what} ({signal}): holder parked in list");
+                assert_eq!(at(&host), [waits, kills].map(u64::from));
+                host.let_go(waits.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(
+                    at(&host),
+                    [u64::from(kills)],
+                    "{what} ({signal}): waiter blocked on position"
+                );
+                host.let_go(kills.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(
+                    at(&host),
+                    [u64::from(gone)],
+                    "{what} ({signal}): a kill did not end the wait under the position"
+                );
+                host.let_go(gone.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job, ENDED)));
+                assert_eq!(
+                    slow.closed[0],
+                    bytes_of(&[signal, 0]),
+                    "{what} ({signal}): holder died and waiter finished"
+                );
+            }
+            stop(host)
+        },
+    )
+}

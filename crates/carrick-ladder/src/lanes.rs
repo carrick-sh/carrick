@@ -67,6 +67,7 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::file_systems",
             "carrick_guest_linux::files",
             "carrick_guest_linux::folders",
+            "carrick_guest_linux::node",
             "carrick_guest_linux::open",
             "carrick_guest_linux::paths",
             "carrick_guest_linux::pipe",

@@ -6,7 +6,7 @@
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
-use carrick_arch::UserVa;
+use carrick_arch::{UserVa, VaRange};
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit,
     ThreadName, Uid, Word,
@@ -245,6 +245,26 @@ impl<S: Sys> About<S> {
             memory.said.with(at, |said, _| said.way_back = way_back)
         })
     }
+    /// These pages are in another place now, from there on. If its handlers go back to one of them, they find it there. So does arm64's Linux
+    /// *(record: `moved_way_back`)*.
+    pub(crate) fn its_way_back_moves(&self, at: &mut At<'_, Top>, pages: VaRange, to: UserVa) {
+        let moves = |old: UserVa| {
+            let behind = old.get().checked_sub(pages.start.get());
+            let behind = behind.filter(|behind| *behind < pages.pages.bytes());
+            match behind {
+                Some(behind) if !wrong!(AMovedWayBackIsForgotten) => {
+                    to.get().checked_add(behind).and_then(UserVa::new)
+                }
+                Some(_) | None => Some(old),
+            }
+        };
+        self.all.with(at, |all, at| {
+            let memory = all.memory.memory();
+            memory
+                .said
+                .with(at, |said, _| said.way_back = said.way_back.and_then(moves))
+        })
+    }
     /// Whether another program may give the process more rights than it has.
     pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
         self.all.with(at, |all, _| all.more_rights)
@@ -261,7 +281,7 @@ impl<S: Sys> About<S> {
         self.all.with(at, |all, _| says(&mut all.itself))
     }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
-    pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
+    pub(crate) fn may_leave_a_core<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.all.with(at, |all, at| {
             let wants =
                 all.memory.now(at).dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
