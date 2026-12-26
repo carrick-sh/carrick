@@ -345,6 +345,8 @@ impl Busy {
             let mut command = Command::new("sh");
             command.args(["-c", "while :; do :; done"]);
             command.stdin(Stdio::null());
+            // With our output in its hands, one that is left behind would keep whoever reads that waiting.
+            command.stdout(Stdio::null()).stderr(Stdio::null());
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::process::CommandExt;
@@ -619,7 +621,13 @@ mod tests {
         let all: Vec<_> = busy.0.iter().map(|one| one.id().to_string()).collect();
         assert!(all.iter().all(|one| is_there(one)));
         drop(busy);
-        assert!(!all.iter().any(|one| is_there(one)), "they stay busy");
+        let left: Vec<_> = all.iter().filter(|one| is_there(one)).collect();
+        // Only a mistake leaves any, and nobody else would end them on a Mac.
+        for one in &left {
+            let ended = Command::new("kill").args(["-9", one]).status();
+            assert!(ended.expect("kill").success(), "{one} doesn't end")
+        }
+        assert!(left.is_empty(), "they stay busy");
     }
     #[test]
     #[ignore = "a stand-in, for the test below"]
