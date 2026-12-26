@@ -81,6 +81,13 @@ pub enum ProgramKind {
 /// The first part of its file's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Archive(pub &'static str);
+impl Archive {
+    /// Does this machine build them with the same bytes as the x86-64 machine that built the archive? Cargo's hashes depend on the kind
+    /// of machine. On arm64 only slice 2's all come out alike: `programs/std/README.md`. An x86-64 machine compares every one, for both CPUs.
+    pub fn comes_out_alike_here(self) -> bool {
+        cfg!(target_arch = "x86_64") || self.0 == "std"
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {

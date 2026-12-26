@@ -1,0 +1,52 @@
+{
+  "program": "thread_own",
+  "arch": "aarch64",
+  "program_sha256": "62466deee09367f4c0791da2db3a0098dd270705a2507d710340b8ddc28907b0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2435,
+  "stdout_sha256": "cefade3b4202ea24a0776c6a9723fc5ddeedb75010804b8e3f83f33b1fe801fb",
+  "stdout": "signals that it blocks\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 2\n  the first one has 1\nits stack for handlers, so many pages\n  the first thread has 4\n  a new thread has 0\n    it sets another one, and has 5\n  the first one has 4\nPR_SET_NAME\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 2\n  the first one has 1\nPR_SET_PDEATHSIG\n  the first thread has 1\n  a new thread has 0\n    it sets another one, and has 2\n  the first one has 1\nPR_SET_TIMERSLACK\n  the first thread has 60001\n  a new thread has 60001\n    it sets another one, and has 60002\n  the first one has 60001\nPR_SET_KEEPCAPS, 1 and then 0\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 0\n  the first one has 1\nits list of locks\n  the first thread has 1\n  a new thread has 0\n    it sets another one, and has 2\n  the first one has 1\nsignals that wait\n  one for the first thread 0\n  one for the process 0\n  the first thread has 2\n      10\n      12\n  a new thread has 1\n      12\n    one for this thread 0\n    now it has 2\n      12\n      23\n  the first thread has 2\n      10\n      12\n  the other one has gone. It has 2\n      10\n      12\nPR_SET_NO_NEW_PRIVS\n  a thread says so 0\n    it has it 1\n    a thread that it makes has it 1\n  the first one is as before 1\nthe working folder, by the length of its path\n  the first thread has 2\n  a new thread has 2\n    it sets another one, and has 5\n  the first one has 5\nthe umask\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 2\n  the first one has 2\nwhat becomes of SIGUSR1: ignored, and then as at the start\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 0\n  the first one has 0\nRLIMIT_NOFILE\n  the first thread has 101\n  a new thread has 101\n    it sets another one, and has 102\n  the first one has 102\nPR_SET_DUMPABLE, 1 and then 0\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 0\n  the first one has 0\nPR_SET_CHILD_SUBREAPER, 1 and then 0\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has 0\n  the first one has 0\na descriptor: 1 while it is open\n  the first thread has 1\n  a new thread has 1\n    it sets another one, and has -9\n  the first one has -9\nthe group and the session: 1 and 2 when it leads them\n  the first thread has 0\n  a new thread has 0\n    it sets another one, and has 2\n  the first one has 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ec51e9203b46398c86d44eca1d6aea5399e18de8e87294489ec5042d78289a17",
+    "noticed": [
+      17,
+      23,
+      49,
+      57,
+      64,
+      98,
+      99,
+      100,
+      124,
+      129,
+      131,
+      132,
+      134,
+      135,
+      136,
+      155,
+      156,
+      157,
+      166,
+      167,
+      172,
+      178,
+      220,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}
