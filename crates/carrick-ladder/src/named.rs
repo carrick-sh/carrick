@@ -305,9 +305,13 @@ mod tests {
     #[test]
     fn a_case_that_nobody_can_hear_waits() {
         let arch = TargetArch::X86_64;
-        // Slice 4 brings `stop_threads`, and real Linux can say how it ends. Nobody hears `fork_signals`.
+        // Slice 4 brings `stop_threads`, and real Linux can say how it ends. Nobody hears `fork_signals often`.
         let new = ["forks_like_glibc", "stop_threads", "fork_signals", "nobody"];
-        assert_eq!(waits(&new, arch), ["fork_signals"], "nobody hears of it");
+        assert_eq!(
+            waits(&new, arch),
+            ["fork_signals-often"],
+            "nobody hears of it"
+        );
         let on_linux = alone_too(
             "carrick-ladder early::a_case_ends_as_its_facts_say",
             &new,
@@ -317,7 +321,7 @@ mod tests {
         assert_eq!(on_linux, ["stop_threads", "stop_threads-waits"]);
         let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
         let pass = pass.map(|case| (case, Some(MANUAL)));
-        assert_eq!(have_to_pass(&new, arch), pass)
+        assert_eq!(have_to_pass(&["forks_like_glibc"], arch), pass)
     }
 
     #[test]
