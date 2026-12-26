@@ -1,0 +1,46 @@
+{
+  "program": "several_signals",
+  "arch": "x86_64",
+  "program_sha256": "780bf18a9ac64792bd0b55756e25cd4652969dd6827ec264d8a40589da7527c7",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 437,
+  "stdout_sha256": "df555000c3d308a71e82f29aa9a3daeed8a67af838126c74b9f692a5d343a7ca",
+  "stdout": "a signal for the process\n  the handler runs in thread 1\n  the first one's call says -4\n  the second one's 33\nthe same, and the first thread blocks it\n  the handler runs in thread 2\n  the first one's call says 33\n  the second one's -4\na signal for the second thread\n  the handler runs in thread 2\n  the first one's call says 33\n  the second one's -4\nthe process is stopped and goes on\n  the first one's call says 33\n  the second one's 33\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d270f9ce9d8ad7c4fe5003fd43360f09bd4d090257e901ad13be1b286a211e9d",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      24,
+      56,
+      61,
+      62,
+      186,
+      202,
+      234,
+      247,
+      257,
+      293
+    ],
+    "unnoticed": [
+      3
+    ]
+  }
+}

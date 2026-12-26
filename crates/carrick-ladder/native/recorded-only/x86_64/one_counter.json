@@ -1,0 +1,41 @@
+{
+  "program": "one_counter",
+  "arch": "x86_64",
+  "program_sha256": "c79f4f164f3e92f377d679a21336fbd3961615f578a0af07f7e6753f265b2ce4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1218,
+  "stdout_sha256": "1d307625e5985f63037e69bc5c366f898317831d32fdb5950dec22f33d09d08f",
+  "stdout": "two threads read an eventfd\n  somebody writes 5. One of them has 5\n    so many wait still 1\n  somebody writes 3. The other one has 3\nEFD_SEMAPHORE\n  somebody writes 1. One of them has 1\n    so many wait still 1\n  somebody writes 1. The other one has 1\n  two threads again, and somebody writes 3. One has 1\n    the other one 1\n    something is left 1\ntwo threads write 1 to an eventfd that has the greatest number\n  somebody reads, and has that 1\n  both have written. It has 2\nan eventfd has 10, and two threads write the greatest number less 9, and less 8\n    so many wait still 2\n  somebody writes 1 meanwhile, and reads 11\n    so many wait still 1\n  one of them has written, and somebody reads that 1\n  the other one too 1\ntwo threads read a timer\n  its time comes. One of them has 1\n    so many wait still 1\n  it's set again, and its time comes. The other one has 1\nit's set while they wait\n    so many wait still 2\n  it's set to nothing\n    so many wait still 2\n  its time comes. One of them has 1\n    so many wait still 1\nits time comes each millisecond, and two threads read it, 20 times each\n  so often a thread has nothing 0\n  together they have 40 ticks or more 1\n  and no more than there were milliseconds 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c80f3357f37aafb82155e452e6f13b87d0065497a8867693a6d16549b73d13a4",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      39,
+      56,
+      202,
+      228,
+      257,
+      271,
+      283,
+      286,
+      290
+    ],
+    "unnoticed": [
+      3
+    ]
+  }
+}
