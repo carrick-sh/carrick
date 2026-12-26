@@ -844,6 +844,8 @@ pub(crate) struct Next(pub Position);
 | `PageCopied` | only pages that it writes |
 | `Fault` | the number for each of the programs above, after section 4, item 1 |
 
+**Where the budget is held.** `a_start_costs_exactly_this` has all five for a start of our own `costs`, on one CPU and on two, and every pull request runs it. `what_a_start_costs` has them for programs of Debian, and runs at night, because those come from a registry.
+
 **What has to be cached to stay under Docker's time? Nothing new.** The image's pages are already in the machine's memory, and each start maps the same ones. *What I'd not build without a measurement:* a parsed form of the program's head (reading it is one look at a page that is there), and page tables that several programs share.
 
 **How a program is loaded.** `Program::parse` wants the whole file in one slice (`crates/carrick-linux-abi/src/program.rs`). Now it gets the head, and says what it wants mapped:
@@ -1449,7 +1451,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 | Two containers on one image | `a_neighbour_is_killed` |
 | Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` |
 | 2,000 starts | `nothing_is_left_of_two_thousand_starts` |
-| The counts | `what_a_start_costs`. How many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
+| The counts | `a_start_costs_exactly_this`, for a program of ours, in every run. `what_a_start_costs`, for Debian's: how many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
 | The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
 
 **The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured yet:
@@ -1463,7 +1465,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 *For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*.
 
-*Tests:* all of this is tests. *Planted:* `ChildrenEndUnheard`, which `lines_that_need_a_handler` notices; and the runner gets a record with a wrong line, and must say so. Slice 2's `AHandlerIsForgotten` was meant here too. But it's only about handlers for faults, and none of these lines has one.
+*Tests:* all of this is tests. *Planted:* `ChildrenEndUnheard`, which `lines_that_need_a_handler` notices; `AnExecTakesASpare`, which `a_start_costs_exactly_this` notices; and the runner gets a record with a wrong line, and must say so. Slice 2's `AHandlerIsForgotten` was meant here too. But it's only about handlers for faults, and none of these lines has one.
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 

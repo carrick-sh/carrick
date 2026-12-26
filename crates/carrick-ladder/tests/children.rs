@@ -1258,6 +1258,59 @@ fn a_fork_costs_exactly_this() {
         }
     })
 }
+/// What a shell pays for `$(program)`: a pipe, a fork, an `execve`, a byte through the pipe, and the end of both. As above, no number comes
+/// from a run. `tests/images/closing.rs` has the same for programs of Debian, and those need an image from a registry.
+///
+/// The program is `costs` itself. Its code is one page, its words are another one, and both are pages of the image. So are the 2 MiB in which
+/// they are, and its stack is elsewhere.
+#[test]
+fn a_start_costs_exactly_this() {
+    // The child reads one page before its `execve` that its parent never does: the word that the new program gets. So it needs a list of
+    // its own for the pages near the code, and another one for its stack, as after any fork.
+    let copies = 1;
+    let lists = 2;
+    let tables = 2 * TABLES;
+    let byte = 1;
+    let a_fork = 1 + lists + tables + byte + copies;
+    // The new program's space, its lists and its tables. The one page that it writes to is its stack, and its strings are in there too.
+    let a_program = 1 + lists + tables + 1;
+    let frames = a_fork + a_program;
+    let cost = [
+        // The parent's `pipe2`, `clone`, two of `close`, two of `read`, and `wait4`. The child's `dup3`, `execve`, `write` and `exit_group`.
+        (Count::Call, 7 + 4),
+        // The parent's stack. The child's code and its stack, and then the new program's code. Its stack is there: the kernel has written
+        // the strings to it. And whatever only the kernel reads for a program is no fault of the CPU's.
+        (Count::Fault, 1 + 2 + 1),
+        // As after any fork: all the parent's entries at once, and then the one for its stack. The new program is in a space that no CPU
+        // has ever run in. So an `execve` has nothing to flush, however large the program is.
+        (Count::Flush, 1 + 1),
+        (Count::PageCopied, copies),
+        (Count::ListCopied, lists),
+        (Count::FrameOut, frames),
+        (Count::FrameBack, frames),
+        // An `execve` goes on with the stack that the kernel has for this thread.
+        (Count::StackOut, 1),
+        (Count::StackBack, 1),
+    ];
+    // On one CPU the parent sleeps for the byte, and by the time it goes on the child has ended.
+    const TURNS: Turns = Turns {
+        alone: 2,
+        // As for a fork, and the parent also waits once for the end of the pipe. The child doesn't: whoever closes a pipe only says so,
+        // and never waits until somebody has looked.
+        most: 2 + SLEEPS_FOR_A_BYTE + 1,
+        once: 0,
+    };
+    alone(move || {
+        for cpus in [1, 2] {
+            let rounds = Rounds::of(cpus, "exec", &[], |rounds| {
+                ([rounds * copies as u64, rounds * lists as u64], rounds)
+            });
+            let name = format!("exec on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.on(cpus, &name, TURNS)
+        }
+    })
+}
 /// What it costs to send a byte to another process and get it back. As above, no number comes from a run.
 #[test]
 fn a_pipe_costs_exactly_this() {
