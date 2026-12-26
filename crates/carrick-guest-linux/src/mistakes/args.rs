@@ -32,4 +32,7 @@ carrick_wire::mistakes! {
         says "together"];
     /// `writev`'s list runs into a hole, and a wrong length before that goes unnoticed.
     AHoleHidesALength => ["carrick-guest-linux calls::a_list_that_runs_into_a_hole" says "of a list with a hole"];
+    /// Even a short `writev` or `readv` list asks the heap for memory instead of staying on the stack.
+    SmallPiecesNeedMemory => ["carrick-guest-linux calls::small_writev_and_readv_need_no_memory"
+        says "small writev and readv must take no heap pieces"];
 }

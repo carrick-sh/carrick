@@ -10,12 +10,13 @@ use crate::{
     exec::Room,
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
+    node::Node,
     paths::{self, Last, Path, Place, There, WalkEnd, walk},
     signal,
 };
 use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
-use carrick_files::{Kind, Node};
+use carrick_files::Kind;
 use carrick_linux_abi::{
     Errno, FirstStack, Program, Script, ThreadName, Told, Wanted, path_of_interpreter,
 };
@@ -125,7 +126,7 @@ where
             if scripts > most {
                 return Err(Errno::ELOOP.into());
             }
-            let opened = Opened::read(by, &file)?;
+            let opened = Opened::read_node(by, &file)?;
             let Some(script) = Script::read(opened.head())? else {
                 return Ok((file, opened));
             };
@@ -301,7 +302,7 @@ where
     let mut path = Array::new();
     piece(by, node, there, &mut path)?;
     let node = interpreter_at(by, from, path_of_interpreter(&path)?)?;
-    let other = Opened::read(by, &node)?;
+    let other = Opened::read_node(by, &node)?;
     if other.head().len() < size_of::<FileHeader>() {
         return Err(Errno::EIO.into());
     }

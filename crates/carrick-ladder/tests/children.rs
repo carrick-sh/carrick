@@ -933,6 +933,10 @@ const WAYS: [[[&str; 2]; 3]; 4] = [
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.
 ///
+/// `ends` opens and closes a pipe once before it counts, because `kill` opens a pipe for every second child and closed low
+/// descriptor places stay in the table until `execve` or exit. Doing it once up front puts every way to end — with 0, 1,000, or
+/// 2,000 children — in the same starting state so the counts stay exact.
+///
 /// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
 /// and nobody would see it.
 #[test]

@@ -1,12 +1,12 @@
 {
   "program": "ends",
   "arch": "x86_64",
-  "program_sha256": "543a00439885fba36fe9a20ecec86f590708ecaec0e1e586e944123f26c06f5e",
+  "program_sha256": "79563baac5ea667982cb759a9c946200010e0df6a51e2602375ad115a572d5b6",
   "args": [
     "orphan",
     "2000"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 1

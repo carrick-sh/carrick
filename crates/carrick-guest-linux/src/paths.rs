@@ -11,14 +11,15 @@ use crate::{
     exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
+    node::{Called, Node},
     signal,
 };
-use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
+use carrick_files::{Attr, BadName, FileEnd, Kind, Name};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
-use carrick_sync::{At, Current, Killed, Law, Level, Locked, ObjectL, Top, Until};
+use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{must, stop, wrong};
 use core::ffi::CStr;
 
@@ -167,7 +168,7 @@ pub(crate) fn find<S: Sys>(
     last: Last,
 ) -> Result<Found<S>, Early> {
     let place = begin(cx, me, to, path)?;
-    let found = walk(&mut Steps::new(cx), place, path, last);
+    let found = walk(&mut Steps::new(cx, me), place, path, last);
     found.map_err(|why| walk_end(cx, me, why))
 }
 pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: WalkEnd) -> Early {
@@ -243,7 +244,7 @@ pub(crate) fn walk<S: Sys>(
     } else {
         folder
     };
-    let attr = by.with(|at, me| node.attr(at, me, Until::default()))?;
+    let attr = node.attr_by(by)?;
     let mut walk = Walk {
         root,
         here: There { node, attr },
@@ -345,7 +346,7 @@ impl<'p, S: Sys> Walk<'p, S> {
     /// Until no name is left, or a last one that isn't there.
     fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End, WalkEnd> {
         loop {
-            let cost = match by.with(|at, me| self.one_name(at, me))? {
+            let cost = match self.one_name(by)? {
                 One::End(end) => return Ok(end),
                 One::Name => 1,
                 One::Link => A_LINK_COSTS,
@@ -366,7 +367,7 @@ impl<'p, S: Sys> Walk<'p, S> {
         Ok(())
     }
     /// One name, or the end if none is left.
-    fn one_name(&mut self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<One, WalkEnd> {
+    fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One, WalkEnd> {
         let Some(text) = self.texts.last() else {
             return Ok(One::End(End::Here));
         };
@@ -379,7 +380,7 @@ impl<'p, S: Sys> Walk<'p, S> {
         let node = match name {
             b"." => None,
             b".." if self.here.node.id() == self.root.id() && !wrong!(DotsLeaveTheRoot) => None,
-            b".." => Some(self.here.node.parent(at, me, Until::default())?),
+            b".." => Some(self.here.node.parent_by(by)?),
             name => {
                 let wants_a_folder = is_last && self.wants.or(text.wants()) == Wants::AFolder;
                 let makes = matches!(self.last, Last::Make { .. });
@@ -387,7 +388,7 @@ impl<'p, S: Sys> Walk<'p, S> {
                     return Err(Errno::EISDIR.into());
                 }
                 let name = Name::new(name).map_err(no_name)?;
-                let node = self.here.node.lookup(at, me, name, Until::default())?;
+                let node = self.here.node.lookup_by(by, name)?;
                 if node.is_none() {
                     if !is_last {
                         return Err(Errno::ENOENT.into());
@@ -400,21 +401,16 @@ impl<'p, S: Sys> Walk<'p, S> {
         };
         self.passes(behind);
         match node {
-            Some(node) => self.comes_to(at, me, node),
+            Some(node) => self.comes_to(by, node),
             None => Ok(One::Name),
         }
     }
     /// The name before led there.
-    fn comes_to(
-        &mut self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        node: Node<S>,
-    ) -> Result<One, WalkEnd> {
-        let attr = node.attr(at, me, Until::default())?;
+    fn comes_to(&mut self, by: &mut impl Loader<S>, node: Node<S>) -> Result<One, WalkEnd> {
+        let attr = node.attr_by(by)?;
         let goes_on = !self.texts.is_empty() || self.wants == Wants::AFolder;
         if attr.kind == Kind::Link && (goes_on || self.last.follows()) {
-            return self.follows(at, me, &node);
+            return self.follows(by, &node);
         }
         self.here = There { node, attr };
         Ok(One::Name)
@@ -436,12 +432,7 @@ impl<'p, S: Sys> Walk<'p, S> {
         }
     }
     /// A link's own folder is where its way begins, unless that begins with a slash.
-    fn follows(
-        &mut self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        link: &Node<S>,
-    ) -> Result<One, WalkEnd> {
+    fn follows(&mut self, by: &mut impl Loader<S>, link: &Node<S>) -> Result<One, WalkEnd> {
         self.links = self.links.saturating_add(1);
         let one_more = u32::from(wrong!(FortyOneLinks));
         if self.links > MOST_LINKS.saturating_add(one_more) {
@@ -456,18 +447,18 @@ impl<'p, S: Sys> Walk<'p, S> {
         if wrong!(ALinksSlashIsForgotten) {
             self.wants = Wants::Anything
         }
-        let way = link.target(at, me, Until::default())?;
+        let way = link.target_by(by)?;
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
-                while let Some(its) = root.called(at, me, Until::default())? {
+                while let Some(its) = root.called_by(by)? {
                     root = its.above
                 }
             }
-            self.here.attr = root.attr(at, me, Until::default())?;
+            self.here.attr = root.attr_by(by)?;
             self.here.node = root
         }
-        self.goes_by(at, Words::Link(way))?;
+        by.with(|at, _| self.goes_by(at, Words::Link(way)))?;
         Ok(One::Link)
     }
 }
@@ -560,7 +551,7 @@ pub(crate) fn way_to<S: Sys>(
     let (mut here, mut way) = (folder, Array::new());
     puts(by, &mut way, b"\0")?;
     while here.id() != root.id() {
-        let above = by.with(|at, me| here.called(at, me, Until::default()))?;
+        let above = here.called_by(by)?;
         let Some(Called { above, name }) = above else {
             break;
         };

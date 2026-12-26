@@ -942,3 +942,194 @@ fn without_memory_nothing_is_damaged() {
         assert_eq!(asked, 0, "all the others take none");
     })
 }
+
+/// Every operation of `carrick-files` reaches its always-open wait gate in a planted build,
+/// parks when held, resumes cleanly when let go, and ends with `Ended::Killed` if killed there.
+#[cfg(carrick_planted)]
+#[test]
+fn every_file_op_waits_and_hears_a_kill() {
+    use carrick_bare::Meeting;
+    use carrick_files::later::{self, Op};
+    use carrick_ladder::one_each::{OneEach, OwnSeat, Place};
+    use carrick_sync::{Ended, Word};
+    use std::sync::atomic::{AtomicPtr, Ordering::*};
+
+    static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
+    static KILLED: Meeting = Meeting::new("file op parks to be killed");
+    static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
+    const OPS: [Op; 8] = [
+        Op::Attr,
+        Op::Lookup,
+        Op::Called,
+        Op::Parent,
+        Op::List,
+        Op::Read,
+        Op::LookAt,
+        Op::Target,
+    ];
+    alone("every_file_op_waits_and_hears_a_kill", || {
+        let image = packed(|packer| {
+            packer.folder(&at("/dir"), ABOUT).expect("new");
+            packer
+                .file(&at("/dir/file"), ABOUT, here(b"hello world"))
+                .expect("new");
+            packer.link(&at("/dir/link"), ABOUT, b"file").expect("new");
+        });
+        let barrier = std::sync::Barrier::new(2);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |cpu, at, me| {
+            let root = root_of(&image);
+            let run_op = |at: &mut At<'_, Top>,
+                          me: &Current<'_, Fake>,
+                          space: &Space<Fake>,
+                          dir: &Node,
+                          file: &Node,
+                          link: &Node,
+                          op: Op|
+             -> Result<(), FileEnd> {
+                match op {
+                    Op::Attr => file.attr(at, me, Until::default()).map(drop),
+                    Op::Lookup => {
+                        let name = Name::new(b"file").expect("name");
+                        let got = dir.lookup(at, me, name, Until::default())?;
+                        assert!(got.is_some(), "lookup found file");
+                        Ok(())
+                    }
+                    Op::Called => {
+                        let got = dir.called(at, me, Until::default())?;
+                        assert!(got.is_some(), "dir has a name");
+                        Ok(())
+                    }
+                    Op::Parent => {
+                        let got = dir.parent(at, me, Until::default())?;
+                        assert_eq!(got.id(), root.id(), "parent is root");
+                        Ok(())
+                    }
+                    Op::List => dir
+                        .list(at, me, Mark::default(), Until::default(), |_, _| {
+                            ControlFlow::<()>::Continue(())
+                        })
+                        .map(drop),
+                    Op::Read => {
+                        let mut to = Transfer::new(space, range(0x10_0000, 11));
+                        match file.read(at, me, 0, &mut to, Until::default()) {
+                            Ok(n) => {
+                                assert_eq!(n, 11, "read whole file");
+                                Ok(())
+                            }
+                            Err(ReadEnd::File(why)) => Err(why),
+                            Err(ReadEnd::Memory(why)) => panic!("unexpected memory error: {why:?}"),
+                        }
+                    }
+                    Op::LookAt => {
+                        let mut buf = [0u8; 11];
+                        let n = file.look_at(at, me, 0, &mut buf, Until::default())?;
+                        assert_eq!(&buf[..n], b"hello world");
+                        Ok(())
+                    }
+                    Op::Target => {
+                        let way = link.target(at, me, Until::default())?;
+                        assert_eq!(&*way, b"file");
+                        Ok(())
+                    }
+                }
+            };
+
+            let space = Space::new(at).expect("space");
+            let range = VaRange {
+                start: UserVa::new(0x10_0000).expect("va"),
+                pages: Pages(1),
+            };
+            map_pages(
+                &space,
+                at,
+                me,
+                range,
+                Rights {
+                    write: true,
+                    execute: false,
+                },
+            )
+            .expect("mapped");
+            let mut cx = Cx { at, me };
+            let dir = cx.go(&root, "dir");
+            let file = cx.go(&root, "dir/file");
+            let link = cx.go(&root, "dir/link");
+            barrier.wait();
+
+            // Phase 1: open gate counts every operation.
+            if cpu.0 == 0 {
+                for op in OPS {
+                    let before = later::seen::<Fake, _>(cx.at, op);
+                    run_op(cx.at, cx.me, &space, &dir, &file, &link, op)
+                        .unwrap_or_else(|why| panic!("{op:?} failed when open: {why:?}"));
+                    let after = later::seen::<Fake, _>(cx.at, op);
+                    assert_eq!(after, before + 1, "{op:?} waits at the gate");
+                }
+            }
+            barrier.wait();
+
+            // Phase 2: hold each op, verify it parks, let go, verify it completes cleanly.
+            if cpu.0 == 0 {
+                let mut stays = SLEEPS.stays(OPS.len() as u32);
+                for op in OPS {
+                    later::hold::<Fake, _>(cx.at, op);
+                    let done = OneEach::during(
+                        Place::Sleeps,
+                        || stays.stay(),
+                        || run_op(cx.at, cx.me, &space, &dir, &file, &link, op),
+                    );
+                    assert!(
+                        done.is_ok(),
+                        "{op:?} resumed cleanly after let_go: {done:?}"
+                    );
+                }
+            } else {
+                let mut comes = SLEEPS.comes(OPS.len() as u32);
+                for _ in OPS {
+                    comes.wait();
+                    later::let_go::<Fake, _>(cx.at);
+                    comes.come();
+                }
+            }
+            barrier.wait();
+
+            // Phase 3: hold each op, kill the parked waiter, verify Ended::Killed.
+            if cpu.0 == 0 {
+                let mut stays = KILLED.stays(OPS.len() as u32);
+                for op in OPS {
+                    let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+                    VICTIM.store(word, Release);
+                    // SAFETY: leaked word owned solely by this CPU for this op.
+                    let victim = unsafe { Current::new(word) };
+                    OneEach::runs(&victim);
+                    later::hold::<Fake, _>(cx.at, op);
+                    let done = OneEach::during(
+                        Place::Sleeps,
+                        || stays.stay(),
+                        || run_op(cx.at, &victim, &space, &dir, &file, &link, op),
+                    );
+                    later::let_go::<Fake, _>(cx.at);
+                    assert!(
+                        matches!(done, Err(FileEnd::Ended(Ended::Killed(_)))),
+                        "{op:?} ended by kill while held: {done:?}"
+                    );
+                }
+            } else {
+                let mut comes = KILLED.comes(OPS.len() as u32);
+                for _ in OPS {
+                    comes.wait();
+                    // SAFETY: leaked word stored with Release before CPU 0 parked.
+                    let word = unsafe { &*VICTIM.load(Acquire) };
+                    word.kill(cx.at);
+                    comes.come();
+                }
+            }
+            barrier.wait();
+        });
+    })
+}

@@ -33,5 +33,5 @@ case "$(uname -m)" in
 arm64 | aarch64) planted="$planted -C target-feature=+lse" ;;
 esac
 export RUSTFLAGS="$planted" CARGO_TARGET_DIR="$PWD/target/planted"
-its stumble a_program_of_an_official_image_stumbles
+its stumble a_program_of_an_official_image_stumbles a_kill_ends_official_image_waits
 [ -z "$red" ] || { echo "red:$red" >&2; exit 1; }

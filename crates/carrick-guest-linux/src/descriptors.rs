@@ -3,10 +3,10 @@
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
 use crate::{
+    node::Node,
     pipe::{PipeId, Reading, Writing},
     signal,
 };
-use carrick_files::Node;
 use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
@@ -26,6 +26,9 @@ pub(crate) struct OpenFile<S: Sys> {
     flags: Locked<FileFlags, ObjectL, S>,
     /// What else it was opened with. That never changes either.
     kept: Kept,
+    /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
+    #[cfg(carrick_planted)]
+    kept_attr: Option<carrick_files::Attr>,
 }
 pub(crate) enum What<S: Sys> {
     /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
@@ -105,7 +108,18 @@ impl<S: Sys> OpenFile<S> {
             access,
             flags,
             kept,
+            #[cfg(carrick_planted)]
+            kept_attr: None,
         }
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn with_kept_attr(mut self, attr: carrick_files::Attr) -> Self {
+        self.kept_attr = Some(attr);
+        self
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn kept_attr(&self) -> Option<carrick_files::Attr> {
+        self.kept_attr
     }
     pub(crate) fn what(&self) -> &What<S> {
         &self.what
@@ -248,19 +262,81 @@ impl<S: Sys> Clone for Descriptor<S> {
         Descriptor { file, closes }
     }
 }
-/// What a number that isn't free stands for.
+/// What a number in the table stands for.
 enum Entry<S: Sys> {
     Open(Descriptor<S>),
     /// A call has it, and hasn't got its file yet. A program can't use the number, close it or cover it. But
     /// close_range(2) can mark it for `execve` already, and its file is marked then.
     Reserved(CloseOnExec),
+    /// A low number that was closed keeps its place in the map until the table goes, so `dup`, `dup2`, `open`,
+    /// and `fcntl(F_DUPFD*)` back into it need no memory.
+    Closed,
 }
 impl<S: Sys> Clone for Entry<S> {
     fn clone(&self) -> Self {
         match self {
             Entry::Open(descriptor) => Entry::Open(descriptor.clone()),
             Entry::Reserved(closes) => Entry::Reserved(*closes),
+            Entry::Closed => Entry::Closed,
         }
+    }
+}
+/// Numbers below this keep their place in the table once closed: 64 places are enough for the
+/// redirects and pipes of a shell, and fit in one [`LowSet`].
+const KEPT_BELOW: u32 = 64;
+fn is_low(fd: Fd) -> bool {
+    fd.get() < KEPT_BELOW
+}
+/// Which of the descriptors below [`KEPT_BELOW`] belong to a set.
+#[derive(Clone, Copy)]
+struct LowSet(u64);
+impl LowSet {
+    const EMPTY: Self = Self(0);
+    const ALL: Self = Self(u64::MAX);
+    fn bit(fd: Fd) -> Option<Self> {
+        is_low(fd).then(|| Self(1u64.wrapping_shl(fd.get())))
+    }
+    fn insert(&mut self, fd: Fd) {
+        if let Some(bit) = Self::bit(fd) {
+            self.0 |= bit.0;
+        }
+    }
+    fn remove(&mut self, fd: Fd) {
+        if let Some(bit) = Self::bit(fd) {
+            self.0 &= !bit.0;
+        }
+    }
+    fn complement(self) -> Self {
+        Self(!self.0)
+    }
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    #[cfg(test)]
+    fn has(self, fd: Fd) -> bool {
+        Self::bit(fd).is_some_and(|bit| self.0 & bit.0 != 0)
+    }
+    /// The lowest descriptor in this set that is at least `from` (which must be below [`KEPT_BELOW`]).
+    fn lowest_from(self, from: Fd) -> Option<Fd> {
+        let above = self.0 & (!0u64).wrapping_shl(from.get());
+        (above != 0).then(|| {
+            must(
+                Fd::new(u64::from(above.trailing_zeros())),
+                "below KEPT_BELOW is a descriptor",
+            )
+        })
+    }
+    /// Removes and returns the lowest descriptor in this set.
+    fn pop_lowest(&mut self) -> Option<Fd> {
+        if self.0 == 0 {
+            return None;
+        }
+        let n = self.0.trailing_zeros();
+        self.0 &= self.0.wrapping_sub(1);
+        Some(must(
+            Fd::new(u64::from(n)),
+            "below KEPT_BELOW is a descriptor",
+        ))
     }
 }
 type Room<S> = Vacant<Fd, Entry<S>, S, Row<Fd>>;
@@ -269,6 +345,10 @@ type Taken<S> = Map<Fd, Entry<S>, S, Row<Fd>>;
 /// [`marks`](Table::marks). They change the copies too.
 struct Table<S: Sys> {
     all: Taken<S>,
+    /// Descriptors below [`KEPT_BELOW`] that are free (absent from `all` or `Entry::Closed`).
+    free_low: LowSet,
+    /// Descriptors below [`KEPT_BELOW`] currently kept as `Entry::Closed` in `all`.
+    kept_closed: LowSet,
     /// How many of them are only reserved.
     ///
     /// Bare: a count of numbers.
@@ -465,7 +545,7 @@ impl<S: Sys> Files<S> {
         } else {
             None
         };
-        self.change(at, |table, rooms| {
+        self.change_from(at, 0, |table, rooms| {
             let entry = entry(table)?;
             let free = early.or_else(|| table.lowest_free(numbers));
             let fd = free.ok_or(Errno::EMFILE)?;
@@ -473,22 +553,17 @@ impl<S: Sys> Files<S> {
                 return Ok(fd);
             }
             let before = table.insert(rooms, fd, entry)?;
-            check(before.is_none(), "a free number has no file");
+            check(
+                matches!(before, None | Some(Entry::Closed)),
+                "a free number has no file",
+            );
             Ok(fd)
         })
     }
-    /// A change that needs memory, in one hold of the lock. The program's own mistakes come before a lack of memory.
+    /// A change that may need memory, in one hold of the lock. The program's own mistakes come before a lack of memory.
     ///
     /// A new number may have to go into the copies of forks as well. Then nothing has changed yet, and `change` is asked
-    /// again with memory for these too.
-    fn change<R>(
-        &self,
-        at: &mut At<'_, Top>,
-        change: impl Fn(&mut Table<S>, &mut Rooms<S>) -> Result<R, Refused>,
-    ) -> Result<R, Errno> {
-        self.change_from(at, 1, change)
-    }
-    /// Like [`Files::change`], starting with `initial` rooms before the first hold of the lock.
+    /// again with memory for these too. Starts with `initial` rooms before the first hold of the lock.
     ///
     /// Bare: a count of rooms.
     fn change_from<R>(
@@ -526,6 +601,7 @@ impl<S: Sys> Files<S> {
         };
         if wrong!(NoRoomClosesTheOld) && old != new && Room::<S>::new(at).is_err() {
             let _closed = self.close(at, new);
+            return Err(Errno::ENOMEM);
         }
         let before = self.change_from(at, 0, |table, rooms| {
             let file = early.clone().map_or_else(|| table.file(old), Ok)?;
@@ -616,7 +692,14 @@ impl<S: Sys> Files<S> {
         let mut done = 0;
         while done < Self::IN_ONE_STRETCH || wrong!(ClosingIsOneStretch) {
             from = self.table.with(at, |table, _| {
-                let (&fd, _) = table.all.starting_at(&from)?;
+                let (fd, _) = if wrong!(AClosedLowNumberCostsAnExec) {
+                    table
+                        .all
+                        .starting_at(&from)
+                        .map(|(&fd, entry)| (fd, entry))?
+                } else {
+                    table.next_taken(from)?
+                };
                 each(table, fd).is_continue().then(|| fd.after())?
             })?;
             done = done.saturating_add(1)
@@ -627,25 +710,31 @@ impl<S: Sys> Files<S> {
         Some(from)
     }
 
-    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up. It needs
-    /// no memory. The process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
-    /// Says where the next stretch begins.
+    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up,
+    /// and gives back every closed low descriptor place kept since the last exec. It needs no memory. The process
+    /// has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own. Says where
+    /// the next stretch begins.
     ///
     /// So no fork is half way through the table either. If one ever is, it hears of these as of any other close.
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>, first: Fd) -> Option<Fd> {
-        self.walk(at, first, |table, fd| {
+        let next = self.walk(at, first, |table, fd| {
             let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
             if closes && !wrong!(ExecClosesNothing)
                 || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
             {
                 drop(if wrong!(NoCopyHearsOfAnExec) {
+                    table.mark_free(fd);
                     table.all.remove(&fd)
                 } else {
-                    table.remove(fd)
+                    table.remove_for_exec(fd)
                 })
             }
             ControlFlow::Continue(())
-        })
+        });
+        if next.is_none() && !wrong!(AClosedLowNumberSurvivesAnExec) {
+            self.table.with(at, |table, _| table.drop_closed_low());
+        }
+        next
     }
     /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
     /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
@@ -763,6 +852,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         match table.with(at, |table, _| table.copies_on(self.nth, &mut self.rooms)) {
             Ok(mut copy) => {
                 // It's nobody else's now, so this holds up nobody.
+                copy.sync_free_low();
                 copy.forget_reserved();
                 Ok(Some(Files::of(copy)))
             }
@@ -789,9 +879,23 @@ impl<S: Sys> Table<S> {
     const fn new() -> Table<S> {
         Table {
             all: Map::new(),
+            free_low: LowSet::ALL,
+            kept_closed: LowSet::EMPTY,
             reserved: 0,
             copies: Map::new(),
         }
+    }
+    fn mark_taken(&mut self, fd: Fd) {
+        self.free_low.remove(fd);
+        self.kept_closed.remove(fd);
+    }
+    fn mark_free(&mut self, fd: Fd) {
+        self.free_low.insert(fd);
+        self.kept_closed.remove(fd);
+    }
+    fn mark_kept_closed(&mut self, fd: Fd) {
+        self.free_low.insert(fd);
+        self.kept_closed.insert(fd);
     }
     /// Each copy that has this number if this table has it.
     ///
@@ -839,6 +943,7 @@ impl<S: Sys> Table<S> {
         if let Entry::Reserved(_) = entry {
             self.reserved = self.reserved.saturating_add(1)
         }
+        self.mark_taken(fd);
         if in_place && let Some(slot) = self.all.get_mut(&fd) {
             Ok(Some(mem::replace(slot, entry)))
         } else {
@@ -849,7 +954,7 @@ impl<S: Sys> Table<S> {
     fn marks(&mut self, fd: Fd, to: CloseOnExec) {
         let mark = |all: &mut Taken<S>| match all.get_mut(&fd) {
             Some(Entry::Open(Descriptor { closes, .. }) | Entry::Reserved(closes)) => *closes = to,
-            None => {}
+            Some(Entry::Closed) | None => {}
         };
         mark(&mut self.all);
         if !wrong!(ACopyMissesTheMark) {
@@ -862,6 +967,36 @@ impl<S: Sys> Table<S> {
             return None;
         }
         self.take_out(fd)
+    }
+    /// Removes an open descriptor at `execve` without keeping a closed low slot behind.
+    fn remove_for_exec(&mut self, fd: Fd) -> Option<Entry<S>> {
+        if wrong!(AClosedLowNumberSurvivesAnExec) {
+            return self.remove(fd);
+        }
+        if self.descriptor(fd).is_err() {
+            return None;
+        }
+        let gone = self.all.remove(&fd)?;
+        if !wrong!(ACopyKeepsWhatWasClosed) {
+            self.each_copy(fd, |copy| drop(copy.remove(&fd)))
+        }
+        self.mark_free(fd);
+        Some(gone)
+    }
+    /// Gives back every closed low descriptor slot kept in `all` (at most `KEPT_BELOW` = 64).
+    fn drop_closed_low(&mut self) {
+        let mut kept = self.kept_closed;
+        if kept.is_empty() {
+            return;
+        }
+        self.kept_closed = LowSet::EMPTY;
+        while let Some(fd) = kept.pop_lowest() {
+            let gone = self.all.remove(&fd);
+            check(
+                matches!(gone, Some(Entry::Closed)),
+                "kept_closed marks only Entry::Closed",
+            );
+        }
     }
     fn fill(&mut self, (fd, descriptor): (Fd, Descriptor<S>)) {
         const STAYS: &str = "a reserved number stays";
@@ -876,9 +1011,27 @@ impl<S: Sys> Table<S> {
         self.reserved = self.reserved.saturating_sub(1)
     }
     fn take_out(&mut self, fd: Fd) -> Option<Entry<S>> {
-        let gone = self.all.remove(&fd)?;
+        let (gone, kept) = if is_low(fd) && !wrong!(AClosedLowNumberLosesItsPlace) {
+            let slot = self.all.get_mut(&fd)?;
+            if matches!(slot, Entry::Closed) {
+                return None;
+            }
+            (mem::replace(slot, Entry::Closed), true)
+        } else {
+            let gone = self.all.remove(&fd)?;
+            if matches!(gone, Entry::Closed) {
+                return None;
+            }
+            (gone, false)
+        };
         if !wrong!(ACopyKeepsWhatWasClosed) {
+            // In-flight fork copies keep only open or reserved entries so closed low slots cost nothing at fork.
             self.each_copy(fd, |copy| drop(copy.remove(&fd)))
+        }
+        if kept {
+            self.mark_kept_closed(fd);
+        } else {
+            self.mark_free(fd);
         }
         if let Entry::Reserved(_) = gone {
             self.reserved = self.reserved.saturating_sub(1)
@@ -891,21 +1044,36 @@ impl<S: Sys> Table<S> {
     fn descriptor(&self, fd: Fd) -> Result<&Descriptor<S>, Errno> {
         match self.all.get(&fd) {
             Some(Entry::Open(descriptor)) => Ok(descriptor),
-            Some(Entry::Reserved(_)) | None => Err(Errno::EBADF),
+            Some(Entry::Reserved(_) | Entry::Closed) | None => Err(Errno::EBADF),
         }
+    }
+    /// The lowest open or reserved descriptor from `from` up, skipping closed low slots in O(1).
+    fn next_taken(&self, from: Fd) -> Option<(Fd, &Entry<S>)> {
+        Self::next_taken_in(&self.all, self.free_low, from)
+    }
+    fn next_taken_in(all: &Taken<S>, free_low: LowSet, from: Fd) -> Option<(Fd, &Entry<S>)> {
+        if is_low(from) {
+            if let Some(fd) = free_low.complement().lowest_from(from) {
+                let entry = must(all.get(&fd), "a taken low descriptor is in the map");
+                return Some((fd, entry));
+            }
+            let first = must(Fd::new(u64::from(KEPT_BELOW)), "KEPT_BELOW is a descriptor");
+            return all.starting_at(&first).map(|(&fd, entry)| (fd, entry));
+        }
+        all.starting_at(&from).map(|(&fd, entry)| (fd, entry))
     }
     /// Those that are open.
     fn each(&self) -> impl Iterator<Item = (Fd, &Descriptor<S>)> {
         self.entries_from(Fd::STDIN)
             .filter_map(|(fd, entry)| match entry {
                 Entry::Open(descriptor) => Some((fd, descriptor)),
-                Entry::Reserved(_) => None,
+                Entry::Reserved(_) | Entry::Closed => None,
             })
     }
     fn entries_from(&self, from: Fd) -> impl Iterator<Item = (Fd, &Entry<S>)> {
         let mut from = Some(from);
         iter::from_fn(move || {
-            let (&fd, entry) = self.all.starting_at(&from?)?;
+            let (fd, entry) = self.next_taken(from?)?;
             from = fd.after();
             Some((fd, entry))
         })
@@ -918,6 +1086,16 @@ impl<S: Sys> Table<S> {
         } else {
             from
         };
+        if is_low(from) {
+            if let Some(fd) = self.free_low.lowest_from(from) {
+                return is_below(fd, below).then_some(fd);
+            }
+            let first = must(Fd::new(u64::from(KEPT_BELOW)), "64 is a descriptor");
+            return self
+                .all
+                .lowest_free(first)
+                .filter(|fd| is_below(*fd, below));
+        }
         self.all.lowest_free(from).filter(|fd| is_below(*fd, below))
     }
     /// How many are copied in the next hold, if that begins here.
@@ -929,6 +1107,16 @@ impl<S: Sys> Table<S> {
         } else {
             AT_ONCE.saturating_mul(if wrong!(CopyInLongPieces) { 3 } else { 1 })
         };
+        if wrong!(AClosedLowNumberCostsAFork) {
+            let mut from = Some(from);
+            return iter::from_fn(move || {
+                let (&fd, _) = self.all.starting_at(&from?)?;
+                from = fd.after();
+                Some(fd)
+            })
+            .take(at_most)
+            .count();
+        }
         self.entries_from(from).take(at_most).count()
     }
     fn starts_a_copy(&mut self, room: Vacant<Nth, Half<S>, S>) -> Nth {
@@ -948,7 +1136,16 @@ impl<S: Sys> Table<S> {
     fn copies_on(&mut self, nth: Nth, rooms: &mut Rooms<S>) -> Result<Table<S>, TooFewRooms> {
         let half = must(self.copies.get_mut(&nth), "a fork has lost its copy");
         let mut from = Some(half.done_below);
-        while let Some((&fd, entry)) = from.and_then(|from| self.all.starting_at(&from)) {
+        let free_low = self.free_low;
+        let next_for_copy = |from: Option<Fd>| {
+            let from = from?;
+            if wrong!(AClosedLowNumberCostsAFork) {
+                self.all.starting_at(&from).map(|(&fd, entry)| (fd, entry))
+            } else {
+                Self::next_taken_in(&self.all, free_low, from)
+            }
+        };
+        while let Some((fd, entry)) = next_for_copy(from) {
             let Some(room) = rooms.take() else {
                 if wrong!(CopyForgetsTheNewest) && half.all.get(&Fd::STDIN).is_some() {
                     break;
@@ -967,6 +1164,8 @@ impl<S: Sys> Table<S> {
         let whole = must(self.copies.remove(&nth), "a fork has lost its copy");
         let mut copy = Table {
             all: whole.all,
+            free_low: self.free_low,
+            kept_closed: LowSet::EMPTY,
             reserved: self.reserved,
             copies: Map::new(),
         };
@@ -975,14 +1174,32 @@ impl<S: Sys> Table<S> {
         }
         Ok(copy)
     }
+    /// Builds `free_low` from the open and reserved low entries actually present in `all`.
+    fn sync_free_low(&mut self) {
+        let mut free_low = LowSet::ALL;
+        let mut from = Some(Fd::STDIN);
+        while let Some((&fd, entry)) = from.and_then(|from| self.all.starting_at(&from)) {
+            if !is_low(fd) {
+                break;
+            }
+            if !matches!(entry, Entry::Closed) {
+                free_low.remove(fd);
+            }
+            from = fd.after();
+        }
+        self.free_low = free_low;
+    }
     /// In a child nobody will ever give them a file.
     fn forget_reserved(&mut self) {
         let mut from = Some(Fd::STDIN);
         while self.reserved > 0 && !wrong!(ACopyHidesWhatWasReserved) {
-            let next = from.and_then(|from| self.all.starting_at(&from));
-            let (&fd, entry) = must(next, "there are more reserved numbers");
+            let next = from.and_then(|from| self.next_taken(from));
+            let (fd, entry) = must(next, "there are more reserved numbers");
             if let Entry::Reserved(_) = entry {
-                drop(self.take_out(fd))
+                // A freshly forked child keeps no closed slots from its parent.
+                drop(self.all.remove(&fd));
+                self.mark_free(fd);
+                self.reserved = self.reserved.saturating_sub(1);
             }
             from = fd.after()
         }
