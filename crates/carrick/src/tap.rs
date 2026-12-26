@@ -2269,4 +2269,228 @@ mod tests {
             }
         }
     }
+
+    /// Diagnostic probe for #5112: prints what `select`, `poll`, `read`, and `Tap` observe on a named pipe with
+    /// earlier readers (`r1_a` blocking, `r1_b` non-blocking) and a later `O_NONBLOCK` open (`r2`) after `w1` closes.
+    #[test]
+    #[ignore = "diagnostic probe for #5112, run by hand on macOS"]
+    fn probe_macos_fifo_after_later_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let poll0 = |fd: RawFd| -> (libc::c_int, libc::c_short) {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for an open descriptor.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+            (rc, pfd.revents)
+        };
+        let open_ro = |path: &std::path::Path| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        let read_bounded = |mut f: File, fifo_path: std::path::PathBuf| -> String {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t = thread::spawn(move || {
+                let mut buf = [0u8; 8];
+                let res = f.read(&mut buf);
+                let _ = tx.send(format!("{res:?}"));
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(s) => {
+                    t.join().unwrap();
+                    s
+                }
+                Err(_) => {
+                    // Unblock the reader by briefly opening and closing a writer.
+                    let _w = File::options()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo_path);
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    let _ = t.join();
+                    "BLOCKED(>1s)".to_owned()
+                }
+            }
+        };
+
+        // Setup A: exact setup from a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open.
+        {
+            let fifo = TempFifo::new("probe-a");
+            let r1_a = open_ro(&fifo.0);
+            let mut r1_b = open_ro(&fifo.0);
+            let w1 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            clear_nonblock(&r1_a);
+            drop(w1);
+            let mut r2 = open_ro(&fifo.0);
+
+            eprintln!(
+                "PROBE-A initial: r1_a(sel={} poll={:?}) r1_b(sel={} poll={:?}) r2(sel={} poll={:?})",
+                crate::reactor::is_readable_now(r1_a.as_raw_fd()),
+                poll0(r1_a.as_raw_fd()),
+                crate::reactor::is_readable_now(r1_b.as_raw_fd()),
+                poll0(r1_b.as_raw_fd()),
+                crate::reactor::is_readable_now(r2.as_raw_fd()),
+                poll0(r2.as_raw_fd()),
+            );
+            let (wake, woken) = Wake::new().unwrap();
+            wake.wake();
+            let ur = until_ready(
+                [],
+                [
+                    r2.as_raw_fd(),
+                    r1_a.as_raw_fd(),
+                    r1_b.as_raw_fd(),
+                    woken.as_raw_fd(),
+                ],
+            );
+            eprintln!("PROBE-A until_ready([r2,r1a,r1b,wake]) = {ur:?}");
+
+            let mut buf = [0u8; 8];
+            let res_r2 = r2.read(&mut buf);
+            eprintln!("PROBE-A read(r2) = {res_r2:?}");
+            eprintln!(
+                "PROBE-A after read(r2): r1_a(sel={}) r1_b(sel={}) r2(sel={})",
+                crate::reactor::is_readable_now(r1_a.as_raw_fd()),
+                crate::reactor::is_readable_now(r1_b.as_raw_fd()),
+                crate::reactor::is_readable_now(r2.as_raw_fd()),
+            );
+            let res_r1b = r1_b.read(&mut buf);
+            eprintln!("PROBE-A read(r1_b) = {res_r1b:?}");
+            let res_r1a = read_bounded(r1_a, fifo.0.clone());
+            eprintln!("PROBE-A read(r1_a blocking) = {res_r1a}");
+        }
+
+        // Setup B: trace Tap::run_with step by step.
+        {
+            let fifo = TempFifo::new("probe-b");
+            let r1_a = open_ro(&fifo.0);
+            let r1_b = open_ro(&fifo.0);
+            let w1 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            clear_nonblock(&r1_a);
+            drop(w1);
+            let r2 = open_ro(&fifo.0);
+            let r2_fd = r2.as_raw_fd();
+            let r1a_fd = r1_a.as_raw_fd();
+            let r1b_fd = r1_b.as_raw_fd();
+            let r2_ready = crate::reactor::is_readable_now(r2_fd);
+            eprintln!("PROBE-B fds: r2={r2_fd}(ready={r2_ready}) r1a={r1a_fd} r1b={r1b_fd}");
+
+            let (tap, mut woken) = Tap::new().unwrap();
+            let lending = Lending::without_a_thread(tap.clone());
+            let loan_r2 = tap.lend(r2).unwrap();
+            let loan_r1a = tap.lend(r1_a).unwrap();
+            let loan_r1b = tap.lend(r1_b).unwrap();
+            let (other, mut other_writer) = lending.lent();
+            eprintln!(
+                "PROBE-B ids: r2={:?} r1a={:?} r1b={:?} other={:?} other_fd={}",
+                loan_r2.id(),
+                loan_r1a.id(),
+                loan_r1b.id(),
+                other.id(),
+                other.file.as_raw_fd()
+            );
+
+            lending.recv(1, &loan_r2);
+            lending.recv(2, &loan_r1a);
+            lending.recv(3, &loan_r1b);
+            lending.recv(4, &other);
+            other_writer.write_all(b"x").unwrap();
+
+            let its = tap.clone();
+            let thread = thread::spawn(move || {
+                let mut round = 0usize;
+                its.run_with(&mut woken, move |fds| {
+                    round += 1;
+                    let ready = until_ready([], fds.iter().copied());
+                    if round <= 10 {
+                        eprintln!("PROBE-B tap round {round}: fds={fds:?} ready={ready:?}");
+                    }
+                    ready
+                })
+            });
+            let lending = Lending {
+                thread: Some(thread),
+                ..lending
+            };
+            for i in 1..=5 {
+                let got = lending.kernel.hears_within(Duration::from_secs(2));
+                eprintln!("PROBE-B hear #{i}: {got:?}");
+                if got.is_none() {
+                    break;
+                }
+            }
+            // If Tap is stuck inside a blocking read on r1a, unblock it before dropping `lending`.
+            let _w = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0);
+            lending.ends();
+        }
+
+        // Setup C: NO r2 opened at all.
+        {
+            let fifo = TempFifo::new("probe-c");
+            let r1_a = open_ro(&fifo.0);
+            let mut r1_b = open_ro(&fifo.0);
+            let w1 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            clear_nonblock(&r1_a);
+            drop(w1);
+            eprintln!(
+                "PROBE-C no r2: r1_a(sel={}) r1_b(sel={})",
+                crate::reactor::is_readable_now(r1_a.as_raw_fd()),
+                crate::reactor::is_readable_now(r1_b.as_raw_fd()),
+            );
+            let mut buf = [0u8; 8];
+            let r1_a_dup = r1_a.try_clone().unwrap();
+            eprintln!(
+                "PROBE-C read(r1_a #1) = {}",
+                read_bounded(r1_a, fifo.0.clone())
+            );
+            eprintln!(
+                "PROBE-C read(r1_a #2) = {}",
+                read_bounded(r1_a_dup, fifo.0.clone())
+            );
+            eprintln!("PROBE-C read(r1_b) = {:?}", r1_b.read(&mut buf));
+        }
+
+        // Setup D: r2 opened, read r1_a FIRST before r2.
+        {
+            let fifo = TempFifo::new("probe-d");
+            let r1_a = open_ro(&fifo.0);
+            let mut r1_b = open_ro(&fifo.0);
+            let w1 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            clear_nonblock(&r1_a);
+            drop(w1);
+            let mut r2 = open_ro(&fifo.0);
+            let mut buf = [0u8; 8];
+            eprintln!(
+                "PROBE-D read(r1_a first) = {}",
+                read_bounded(r1_a, fifo.0.clone())
+            );
+            eprintln!("PROBE-D read(r1_b) = {:?}", r1_b.read(&mut buf));
+            eprintln!("PROBE-D read(r2) = {:?}", r2.read(&mut buf));
+        }
+    }
 }
