@@ -1,13 +1,15 @@
 //! What has to hold before slice 3 closes: `docs/design/SLICE3.md`, 3.13. Ordinary programs of Debian's and Alpine's official images run
 //! on a real CPU, with the kernel that checks its own laws.
 //!
-//! What each line prints, and how it ends, is what Docker says of the same line in the same image, on Linux 6.12.
+//! What a line prints, and how it ends, is what its record says: `src/images/theirs.rs` has the cases, and Docker ran them in the same
+//! image. `tests/slice3.rs` runs each of them once, in a machine of its own, `debian-lines` and `alpine-lines` too.
 use carrick::{Counts, LaunchSpec, Machine, Output, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_ladder::{
+    early::{self, SLICES},
     gets_on::{GetsOn, Limits, Work},
     images::Official,
-    native::RecordStatus,
+    native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
     programs::{self, Case, HANDLERS_RUN, TargetArch},
     run::{last_words, launch, launch_case, status, watched},
     toy::InUse,
@@ -36,13 +38,6 @@ const STUCK: HangLimit = HangLimit::secs(30);
 const FOR_EVER: HangLimit = HangLimit::secs(120);
 /// More than any line here prints.
 const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
-
-const DEMONSTRATION: &str = "seq 1000 | sort -rn | head -3";
-const RIGHT: Said<'static> = Said {
-    end: RecordStatus::Exited(0),
-    out: "1000\n999\n998\n",
-    err: "",
-};
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
@@ -89,23 +84,54 @@ fn run(image: &Image, words: &[&str]) -> LaunchSpec {
 }
 /// How a program ended, and what it wrote.
 #[derive(Debug, PartialEq, Eq)]
-struct Said<'a> {
+struct Said {
     end: RecordStatus,
-    out: &'a str,
-    err: &'a str,
+    out: String,
+    err: String,
+}
+impl Said {
+    fn of(record: NativeRecord) -> Said {
+        Said {
+            end: record.status,
+            out: record.stdout.expect("a short one is in its record"),
+            err: record.stderr.expect("a short one is in its record"),
+        }
+    }
+}
+/// A case of an official image, and what real Linux says to it.
+fn on_linux(image: Official, name: &str) -> (&'static Case, Said) {
+    let image = early::Image::Official(image);
+    let its = SLICES.iter().filter(|early| early.image == image);
+    let mut its = its.flat_map(|early| early.cases(host()));
+    let case = its.find(|case| case.name == name).expect("it is a case");
+    let now = Linux::taken(host(), image).expect("the runner's files are committed");
+    let record = early_record_of(case, host(), &now).expect("its record");
+    (case, Said::of(record))
+}
+/// Each shell has its own case of a line.
+fn case_of(image: Official, line: &str) -> String {
+    let its = match image {
+        Official::Debian => "debian",
+        Official::Alpine => "alpine",
+    };
+    format!("{its}-{line}")
+}
+/// The goal of the slice in this image: the line, and what it says.
+fn demonstration(image: Official) -> (&'static str, Said) {
+    let (case, said) = on_linux(image, &case_of(image, "demonstration"));
+    let [_, line] = case.args else {
+        panic!("a shell has a line: {case:?}")
+    };
+    (line, said)
 }
 #[track_caller]
-fn says(output: &Output, want: &Said<'_>, what: &str) {
+fn says(output: &Output, want: &Said, what: &str) {
     let [out, err] = [&output.stdout, &output.stderr].map(|its| {
         assert!(!its.cut, "{what}: it wrote more than {ALL:?}");
-        String::from_utf8_lossy(&its.bytes)
+        String::from_utf8_lossy(&its.bytes).into_owned()
     });
-    let said = Said {
-        end: status(output.end),
-        out: &out,
-        err: &err,
-    };
-    assert_eq!(said, *want, "{what}")
+    let end = status(output.end);
+    assert_eq!(Said { end, out, err }, *want, "{what}")
 }
 /// Waits for its end, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program that
 /// asks for something that nobody has written may ask for it again and again, so that one is over at once.
@@ -176,103 +202,62 @@ impl Drop for Busy {
 /// The goal of the slice. Each time in a container of its own, and in one machine with two CPUs.
 fn a_thousand_times(image: Official, beside: fn() -> Option<Busy>) {
     alone(move || {
+        let (line, right) = demonstration(image);
         let image = packed(image);
         let machine = machine(2);
         let busy = beside();
         for n in 1..=1_000 {
-            let output = does(&machine, sh(&image, DEMONSTRATION));
-            says(&output, &RIGHT, &format!("number {n}"))
+            let output = does(&machine, sh(&image, line));
+            says(&output, &right, &format!("number {n}"))
         }
         drop(busy);
         stop(machine);
     })
 }
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn debians_line_a_thousand_times() {
     a_thousand_times(Official::Debian, || None)
 }
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn alpines_line_a_thousand_times() {
     a_thousand_times(Official::Alpine, || None)
 }
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn debians_line_on_a_busy_host() {
     a_thousand_times(Official::Debian, || Some(Busy::new()))
 }
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn alpines_line_on_a_busy_host() {
     a_thousand_times(Official::Alpine, || Some(Busy::new()))
 }
 
-/// What both shells do without any handler. Row 25 of the plan has these lines, but for those that need a file to write to.
-const LINES: [(&str, u8, &str); 11] = [
-    ("seq 3 | tail -1", 0, "3\n"),
-    ("echo $(seq 3)", 0, "1 2 3\n"),
-    ("for i in 1 2 3; do seq $i | tail -1; done", 0, "1\n2\n3\n"),
-    ("(exit 3); echo $?", 0, "3\n"),
-    ("(exit 3)", 3, ""),
-    ("false | true; echo $?", 0, "0\n"),
-    ("true | false; echo $?", 0, "1\n"),
-    (
-        "while read a; do echo \"<$a>\"; done <<E\n1\n2\nE\n",
-        0,
-        "<1>\n<2>\n",
-    ),
-    ("cd /etc && head -1 passwd", 0, ROOT),
-    ("head -1 < /etc/passwd", 0, ROOT),
-    ("trap 'echo bye' EXIT; (exit 3)", 3, "bye\n"),
-];
-/// The first line of Debian's `/etc/passwd`.
-const ROOT: &str = "root:x:0:0:root:/root:/bin/bash\n";
-/// And what both do with one. `wait` sleeps in `rt_sigsuspend` until SIGCHLD has a handler that ran, in dash and in Alpine's shell.
-const WITH_A_HANDLER: [(&str, u8, &str); 3] = [
-    ("true & wait $!; echo $?", 0, "0\n"),
-    ("seq 3 & wait", 0, "1\n2\n3\n"),
-    (
-        "trap 'echo hi' INT; kill -INT $$; echo after",
-        0,
-        "hi\nafter\n",
-    ),
-];
-
-/// Alpine's root has another shell in its `/etc/passwd`.
-fn in_this(image: Official, out: &str) -> String {
-    match image {
-        Official::Debian => out.to_owned(),
-        Official::Alpine => out.replace("/bin/bash", "/bin/sh"),
-    }
-}
-fn all_say(lines: &'static [(&str, u8, &str)]) {
-    alone(move || {
-        for official in Official::ALL {
-            let image = packed(official);
+/// Red until handlers run and `rt_sigsuspend` is written: pull request #5034, for #4825. Nothing else in this file needs them.
+///
+/// Whoever writes them turns `HANDLERS_RUN` over, and these cases have to pass as `debian-lines` does. Then this goes.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn lines_that_need_a_handler() {
+    alone(|| {
+        for image in Official::ALL {
+            let packed = packed(image);
             for cpus in [1, 2] {
                 let machine = machine(cpus);
-                for &(line, code, out) in lines {
-                    let what = format!("`{line}` in {official:?} on {cpus} CPUs");
+                for line in ["waits_behind", "waits_for_it", "traps"] {
+                    let (case, right) = on_linux(image, &case_of(image, line));
+                    let what = format!("{} on {cpus} CPUs", case.name);
                     // A test that fails shows how far it came.
                     eprintln!("{what}");
-                    let output = does(&machine, sh(&image, line));
-                    let want = Said {
-                        end: RecordStatus::Exited(code),
-                        out: &in_this(official, out),
-                        err: "",
-                    };
-                    says(&output, &want, &what)
+                    let words = [&["sh"], case.args].concat();
+                    says(&does(&machine, run(&packed, &words)), &right, &what)
                 }
                 stop(machine);
             }
         }
     })
-}
-#[test]
-fn a_shells_lines() {
-    all_say(&LINES)
-}
-/// Red until handlers run and `rt_sigsuspend` is written: pull request #5034, for #4825. Nothing else in this file needs them.
-#[test]
-fn lines_that_need_a_handler() {
-    all_say(&WITH_A_HANDLER)
 }
 
 /// A bit more than a megabyte: numbers in no order, a line each. The same ones every time.
@@ -310,6 +295,7 @@ fn writes(all: Arc<Vec<u8>>, mut into: PipeWriter) -> JoinHandle<io::Result<()>>
 }
 /// In each of the three ways that `Stdin` has.
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn a_megabyte_is_sorted() {
     alone(|| {
         let all = Arc::new(a_megabyte());
@@ -370,9 +356,12 @@ const KILLED: [&str; 3] = [
 /// Two containers have the same image. One is killed, wherever it is, and the other one says what it would have said anyway. So does
 /// one that comes later, and the image is still the same.
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn a_neighbour_is_killed() {
     alone(|| {
         for official in Official::ALL {
+            let (line, right) = demonstration(official);
+            let (_, fed) = line.split_once(" | ").expect("a pipeline");
             let image = packed(official);
             let bytes = || {
                 let mut all = Vec::new();
@@ -383,19 +372,19 @@ fn a_neighbour_is_killed() {
             };
             let before = bytes();
             let machine = machine(2);
-            for (n, line) in KILLED.into_iter().cycle().take(30).enumerate() {
-                let what = format!("number {n}, beside `{line}` in {official:?}");
+            for (n, killed) in KILLED.into_iter().cycle().take(30).enumerate() {
+                let what = format!("number {n}, beside `{killed}` in {official:?}");
                 let open = |line| LaunchSpec {
                     stdin: Stdin::Piped,
                     ..sh(&image, line)
                 };
-                let mut stays = machine.run(open("sort -rn | head -3")).expect("a launch");
+                let mut stays = machine.run(open(fed)).expect("a launch");
                 let mut into = stays.take_stdin().expect("nobody has it yet");
                 (1..=500).for_each(|n| writeln!(into, "{n}").expect("it reads"));
                 let mut goes = machine
                     .run(LaunchSpec {
                         stdout: Stdio::Piped,
-                        ..open(line)
+                        ..open(killed)
                     })
                     .expect("a launch");
                 let mut said = [0; 5];
@@ -406,9 +395,9 @@ fn a_neighbour_is_killed() {
                 assert_eq!(goes.wait().expect("it ran").how, How::Killed, "{what}");
                 (501..=1_000).for_each(|n| writeln!(into, "{n}").expect("it still reads"));
                 drop(into);
-                says(&ends(&machine, stays), &RIGHT, &what)
+                says(&ends(&machine, stays), &right, &what)
             }
-            says(&does(&machine, sh(&image, DEMONSTRATION)), &RIGHT, "later");
+            says(&does(&machine, sh(&image, line)), &right, "later");
             stop(machine);
             assert!(before == bytes(), "{official:?} is another image now")
         }
@@ -424,6 +413,7 @@ fn in_use(machine: &Machine) -> Out {
 }
 /// 2,000 containers have started a program of the image, and ended. The kernel has as much in use as before them, and as after 1,000.
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn nothing_is_left_of_two_thousand_starts() {
     alone(|| {
         for official in Official::ALL {
@@ -452,26 +442,30 @@ fn nothing_is_left_of_two_thousand_starts() {
 /// its own. On one CPU they follow each other there, and on two they change CPUs too.
 #[test]
 fn different_code_at_one_address() {
-    const TURNS: u32 = 100_000;
+    const TURNS: &str = "100000";
     alone(|| {
+        let mut listed = programs::slice_2(host());
+        let listed = listed.find(|case| case.name == "by_turns");
+        let listed = listed.expect("it is on the list");
+        // Real Linux was asked about fewer turns. Each of them has two right answers.
+        let [fewer] = listed.args else {
+            panic!("how many turns? {listed:?}")
+        };
+        let record = record_of(listed, host()).expect("its record");
+        let fewer_right = Said::of(record);
+        let right = Said {
+            out: fewer_right.out.replace(fewer, TURNS),
+            ..fewer_right
+        };
+        assert_eq!(right.out.matches(TURNS).count(), 2, "{right:?}");
         for cpus in [1, 2] {
             let machine = machine(cpus);
-            let mut listed = programs::slice_2(host());
-            let listed = listed.find(|case| case.name == "by_turns");
             let case = Case {
-                args: &["100000"],
-                ..*listed.expect("it is on the list")
+                args: &[TURNS],
+                ..*listed
             };
             let output = does(&machine, launch_case(&case));
-            let out = format!(
-                "right answers of this program: {TURNS}\nright answers of the other one: {TURNS}\n"
-            );
-            let want = Said {
-                end: RecordStatus::Exited(0),
-                out: &out,
-                err: "",
-            };
-            says(&output, &want, &format!("on {cpus} CPUs"));
+            says(&output, &right, &format!("on {cpus} CPUs"));
             stop(machine);
         }
     })
@@ -619,6 +613,7 @@ fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> u64 {
     }
 }
 #[test]
+#[ignore = "it may ask a registry on the internet"]
 fn what_a_start_costs() {
     alone(|| {
         let debian = packed(Official::Debian);
