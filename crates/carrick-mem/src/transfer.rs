@@ -164,6 +164,27 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
     ) -> Result<(), AccessError> {
         self.copy(at, me, Ours::Put(*from))
     }
+    /// All of `from`, or nothing: a number, which Linux writes in one go. It may begin in one page and end in the next. So that one is
+    /// made ready before the first byte goes there. If the first page is missing, the copy ends before it has begun.
+    ///
+    /// Another thread may take the second page away in between. Then the program has the first bytes, and that is its own doing.
+    pub fn put_whole<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        check(from.len() <= size_of::<u64>(), "it's one number");
+        check(from.len() <= self.piece.len, "it lies in one piece");
+        let page = |of: u64| of / PAGE as u64;
+        let last = self.piece.start + (from.len() as u64).saturating_sub(1);
+        if page(last) != page(self.piece.start) && !wrong!(HalfANumberIsThere) {
+            let last = must(UserVa::new(last), "all of the range is in the user half");
+            let ready = self.space.resolve(at, me, last, Access::Write);
+            ready.map_err(|why| not_copied(why, self.done))?
+        }
+        self.put(at, me, from)
+    }
     /// The same from bytes that nobody changes meanwhile. Nobody has to be allowed to write to them, so they may be an
     /// image's.
     ///
@@ -269,16 +290,19 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             self.left -= copied
         }
         self.done += copied;
-        end.map_err(|why| match why {
-            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault {
-                done: if wrong!(OnlyTheLastPieceCounts) {
-                    copied
-                } else {
-                    self.done
-                },
-            },
-            TouchError::Killed(why) => AccessError::Killed(why),
-            TouchError::NoMemory => AccessError::NoMemory,
-        })
+        let done = if wrong!(OnlyTheLastPieceCounts) {
+            copied
+        } else {
+            self.done
+        };
+        end.map_err(|why| not_copied(why, done))
+    }
+}
+/// Bare: a count of bytes, those that came before.
+fn not_copied(why: TouchError, done: usize) -> AccessError {
+    match why {
+        TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done },
+        TouchError::Killed(why) => AccessError::Killed(why),
+        TouchError::NoMemory => AccessError::NoMemory,
     }
 }

@@ -9,7 +9,8 @@ use core::{num::NonZeroU64, time::Duration};
 /// One moment, on both clocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
-    /// Since the counter was 0. That never goes back, and it's the same on every CPU.
+    /// Since the counter was 0. That never goes back on one CPU. Two may differ by as much as the host's do, a few dozen
+    /// nanoseconds (#5028). A system call takes longer than that.
     pub since_zero: Duration,
     /// As right as the host's wall clock was when the machine began. If somebody sets that later, or the host sleeps, nobody
     /// here notices.

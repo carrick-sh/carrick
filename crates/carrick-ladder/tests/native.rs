@@ -5,6 +5,7 @@ use carrick_ladder::native::{
     parse_and_verify_program, sha256_hex,
 };
 use carrick_ladder::programs::{Input, recorded};
+use carrick_linux_abi::Capabilities;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/c_library_clocks.rs"]
@@ -413,7 +414,6 @@ fn as_its_cpu_says(run: &carrick_ladder::native::RunDigest, kernel: &str) {
 
 /// What every program finds when real Linux runs it for a record, and so what carrick has to give it. Not from a
 /// record: this is what we mean to have, and it's the same on both CPUs.
-#[cfg(target_os = "linux")]
 const SURROUNDINGS: &str = "\
 arguments 1
 the first is its path 1
@@ -475,6 +475,19 @@ length of the folder's name 1
 a new folder -30
 ";
 
+/// carrick has the capabilities of a container in one place, and a program finds the same under real Linux.
+#[test]
+fn carrick_gives_a_program_dockers_capabilities() {
+    let found = |line: &str| {
+        let its = SURROUNDINGS.lines().find_map(|one| one.strip_prefix(line));
+        let its = its.expect("a line about capabilities");
+        its.parse::<u32>().expect("32 of them")
+    };
+    let (low, high) = (found("capabilities "), found("and above 31 "));
+    let ours = Capabilities::OF_A_CONTAINER.to_string();
+    let dockers = format!("{high:08x}{low:08x}");
+    assert_eq!(ours, dockers, "carrick's, and Docker's")
+}
 /// The runner is checked with a program whose answers we know, before any record rests on it.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]

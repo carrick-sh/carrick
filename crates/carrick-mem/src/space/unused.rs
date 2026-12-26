@@ -250,6 +250,19 @@ impl<S: Sys> Block<S> {
     pub(super) fn has_unused(&mut self, turn: usize) {
         self.unused |= 1 << turn
     }
+    /// Maybe: a look has gone by since, or they have moved away.
+    pub(super) fn has_any_unused(&self) -> bool {
+        self.unused != 0
+    }
+    /// Pages have moved here, and some of them may be such pages. The notes where they were go with the next look.
+    pub(super) fn notes_unused(&mut self, pages: VaRange) {
+        let first = place(pages.start);
+        for at in first..first + pages.pages.0 {
+            if must(self.list.slots().get(at), NO_SLOT).may_be_unused() {
+                self.has_unused(at / AT_ONCE)
+            }
+        }
+    }
     /// The first turn with such a page, from this one on.
     ///
     /// Bare: which of the turns of a block.

@@ -211,12 +211,12 @@ where
         child.begins_behind_its_parent(&mut cx.at)
     }
     let roles = me.copy(cx, child.member(), OfThread::new(to_itself));
-    let promises = memory::can_be_promised_twice::<S>;
+    let goes = memory::goes_to_a_child::<S>;
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {
         Ok(match memory {
             Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
-            Memory::Lent | Memory::Copied => cx.fork(roles, promises, change)?,
+            Memory::Lent | Memory::Copied => cx.fork(roles, goes, change)?,
         })
     });
     let ready = match ready {

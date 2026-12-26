@@ -1,0 +1,31 @@
+{
+  "program": "nested",
+  "arch": "aarch64",
+  "program_sha256": "2ea5849f775234830770d08e6352000322d9d2e0e746eff58333b65397d166e8",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 204,
+  "stdout_sha256": "fd63cbe61c461535493c2b7c860bc21954c0ac3f0543928e08bc928dffb83d37",
+  "stdout": "whose child an orphan is, 0 for the one above them all\n  nobody wants it 0\n  number 1 does 1\n  number 1 does, and one half the way up 20\n  number 1 says so once all are there 1\n  and takes it back then 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6bcf2e674ff98b6f85878d58d5bba03bced5ee2515b7a61aaa72dff4be36ba1a",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      167,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

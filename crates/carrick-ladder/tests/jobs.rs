@@ -20,7 +20,7 @@ use carrick_ladder::{
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
-use carrick_mem::{Bytes, Counted, Pool, Pooled, Ref, STOCK_FLOOR, Space, Sys, as_dyn};
+use carrick_mem::{Bytes, Counted, Goes, Pool, Pooled, Ref, STOCK_FLOOR, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
@@ -1540,7 +1540,7 @@ where
             return toy.load(cx, what);
         }
         toy.load(cx, what)?;
-        let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| true);
+        let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
         let shared = shared.or(Err(StartError::NoMemory))?;
         let old = self.2.with(&mut cx.at, |known, _| known.0.replace(shared));
         assert!(old.is_none(), "one program shares its pages at a time");

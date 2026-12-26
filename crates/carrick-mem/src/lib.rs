@@ -67,8 +67,9 @@ pub trait Sys: Platform {
     fn is_about(_: Doing) {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
-    /// Called for each entry of a [`Map`] that somebody looks at. A checked kernel counts them, and so does a test's
-    /// machine, to see how long a lock is held.
+    /// Called for each entry of a [`Map`] that somebody looks at, and for each page and each entry of a page table that a change
+    /// goes over while it holds the lock on the tables. A checked kernel counts them, and so does a test's machine, to see how long a
+    /// lock is held.
     fn step() {}
     /// Wakes sleeping idle CPUs so they can refill the stock of pre-touched frames (#4821).
     /// Called outside the frame allocator's lock only when the stock transitions from rest to filling.

@@ -1,6 +1,7 @@
 //! Files that are programs, made from their headers.
 use carrick_arch::PAGE;
 use carrick_elf::*;
+use carrick_linux_abi::{BadProgram, HEAD, Parsed, Program};
 use carrick_wire::Writer;
 #[cfg(target_os = "linux")]
 use std::{
@@ -12,6 +13,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::process::{CommandExt, ExitStatusExt},
     },
+    path::Path,
     process::{Command, ExitStatus},
     ptr,
 };
@@ -69,6 +71,36 @@ pub fn file(header: &FileHeader, segments: &[Segment], code: &[u8]) -> Vec<u8> {
     file
 }
 
+/// Reads a file as the kernel does: its beginning, and the segments' headers if they are elsewhere.
+pub fn parse(file: &[u8], ours: Machine) -> Result<Program<'_>, BadProgram> {
+    let head = &file[..file.len().min(HEAD)];
+    match Program::parse(head, file.len() as u64, ours)? {
+        Parsed::Program(program) => Ok(program),
+        Parsed::More(more) => {
+            let there = more.range();
+            let from = there.from().0 as usize;
+            more.parse(&file[from..][..there.len() as usize])
+        }
+    }
+}
+
+/// A file without a name, which anybody may run.
+#[cfg(target_os = "linux")]
+pub fn nameless(bytes: &[u8]) -> File {
+    // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
+    let mut file = unsafe {
+        let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        File::from_raw_fd(fd)
+    };
+    file.write_all(bytes).unwrap();
+    file
+}
+/// It has a path all the same, for as long as it's open. All of them are of one length.
+#[cfg(target_os = "linux")]
+pub fn path_of(file: &File) -> CString {
+    CString::new(format!("/proc/self/fd{:/>9}", file.as_raw_fd())).unwrap()
+}
 /// Runs a file with exactly these arguments, which may be none at all. Returns how it ended and what it wrote,
 /// or why Linux doesn't start it.
 ///
@@ -76,18 +108,18 @@ pub fn file(header: &FileHeader, segments: &[Segment], code: &[u8]) -> Vec<u8> {
 /// process that another test starts at that moment would be in the way.
 #[cfg(target_os = "linux")]
 pub fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(ExitStatus, Vec<u8>)> {
-    let nameless = |bytes: &[u8]| {
-        // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
-        let mut file = unsafe {
-            let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
-            assert!(fd >= 0, "{}", io::Error::last_os_error());
-            File::from_raw_fd(fd)
-        };
-        file.write_all(bytes).unwrap();
-        file
-    };
+    run_in(Path::new("."), file, args, env)
+}
+/// The same for a caller who is in this folder.
+#[cfg(target_os = "linux")]
+pub fn run_in(
+    folder: &Path,
+    file: &[u8],
+    args: &[&CStr],
+    env: &[&CStr],
+) -> io::Result<(ExitStatus, Vec<u8>)> {
     let (program, mut out) = (nameless(file), nameless(&[]));
-    let path = CString::new(format!("/proc/self/fd/{}", program.as_raw_fd())).unwrap();
+    let path = path_of(&program);
 
     /// Pointers to strings, and then a null.
     struct List(Vec<*const libc::c_char>);
@@ -101,6 +133,7 @@ pub fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(ExitStatus
     };
     let lists = [list(args), list(env)];
     let mut command = Command::new("the file");
+    command.current_dir(folder);
     command.stdout(out.try_clone().unwrap());
     // SAFETY: these only ask Linux for something, which is all that a new process may do before it runs another
     // file. The alarm goes on after the exec, so a program that never ends is noticed. And `Command` itself would

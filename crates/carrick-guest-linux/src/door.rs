@@ -5,9 +5,9 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, clock, exec, files, folders,
+    attributes, clock, exec, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, process, read, signal, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -115,7 +115,9 @@ where
         | Call::Ioctl
         | Call::Fadvise64 => about_a_file(cx, me, call, passed),
 
-        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect => to_memory(cx, me, call, passed),
+        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap | Call::Madvise => {
+            to_memory(cx, me, call, passed)
+        }
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
@@ -128,6 +130,7 @@ where
         Call::ArchPrctl
         | Call::Prctl
         | Call::SetTidAddress
+        | Call::Futex
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq
@@ -150,38 +153,7 @@ where
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: memory, and the
-        // small ones.
-        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
-    }
-}
-/// The calls of `start.rs`. They aren't in [`go`], because one more arm there was too much for its stack. If one is missing here,
-/// `a_call_that_works_is_no_gap` says so.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "`go` sends only these here, and has every call by name"
-)]
-fn before_main<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    call: Call,
-    passed: &Passed,
-) -> Result<Answer, Early>
-where
-    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
-{
-    match call {
-        Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
-        Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
-        Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
-        Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
-        Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
-        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
-        Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
-        Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
-        Call::Uname => passed.to(|args| start::uname(cx, me, args)),
-        _ => Err(Early::Unwritten),
     }
 }
 /// The calls of `open.rs` and `read.rs`. They aren't in [`go`] for the same reason as those of [`before_main`], and the same test
@@ -240,6 +212,35 @@ where
         _ => Err(Early::Unwritten),
     }
 }
+/// The calls of `start.rs`. They aren't in [`go`], because one more arm there was too much for its stack. If one is missing here,
+/// `a_call_that_works_is_no_gap` says so.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` sends only these here, and has every call by name"
+)]
+fn before_main<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
+        Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
+        Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
+        Call::Futex => passed.to(|args| futex::futex(cx, args)),
+        Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
+        Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
+        Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
+        Call::Prctl => passed.to(|args| prctl::prctl(cx, me, args)),
+        Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
+        Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
+        Call::Uname => passed.to(|args| start::uname(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
 /// The calls of `memory.rs`.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -259,6 +260,8 @@ where
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
+        Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

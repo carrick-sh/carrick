@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-//! It goes on when there is no memory, and asks again. If that was a `fork` or a `write`, it first looks whether the call has
-//! really done nothing. If a child is killed, another one does its work. So if memory is missing only once, all is as ever.
+//! It goes on when there is no memory, and asks again. If that was a `fork`, a `write` or an `mremap`, it first looks whether the
+//! call has really done nothing. If a child is killed, another one does its work. So if memory is missing only once, all is as ever.
 //!
 //! If a call still has none after a few tries, this ends with 2, so it always ends.
 //!
@@ -45,6 +45,9 @@ const fn number(x86: u64, arm: u64) -> u64 {
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
 const CLOSE: u64 = number(3, 57);
+const MMAP: u64 = number(9, 222);
+const MUNMAP: u64 = number(11, 215);
+const MREMAP: u64 = number(25, 216);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const FCNTL: u64 = number(72, 25);
@@ -113,6 +116,7 @@ const SIGCHLD: u64 = 17;
 const F_DUPFD: u64 = 0;
 const ANY: u64 = u64::MAX;
 const ENOMEM: i64 = -12;
+const EFAULT: i64 = -14;
 const ECHILD: i64 = -10;
 const KILLED: u32 = 9;
 
@@ -207,9 +211,61 @@ fn child(from: u64, to: u64) -> ! {
     give(1, pages.wrapping_add(LAST as usize), 1);
     exit(7)
 }
+/// Three pages with 1, 2 and 3 in them, and room behind them.
+struct Three(u64);
+impl Three {
+    const ROOM: u64 = 8 * PAGE;
+    fn new() -> Three {
+        const READ_WRITE: u64 = 3;
+        const PRIVATE_ANONYMOUS: u64 = 0x22;
+        let at = again(|| {
+            let args = [0, Three::ROOM, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX];
+            call(MMAP, args)
+        });
+        for page in 0..3 {
+            // SAFETY: they are its own, and nobody else knows of them.
+            unsafe { ((at + page * PAGE) as *mut u8).write_volatile(page as u8 + 1) }
+        }
+        Three(at)
+    }
+    /// So many of them are there, from the first one on.
+    fn has(at: u64, pages: u64) {
+        for page in 0..pages {
+            // SAFETY: as above. If a page has gone where it shouldn't, this program ends.
+            let holds = unsafe { ((at + page * PAGE) as *const u8).read_volatile() };
+            if holds != page as u8 + 1 {
+                say(b"another page has ", holds.into());
+                exit(8)
+            }
+        }
+    }
+    /// The first two go behind all three, and the last one goes away. A child has them too.
+    fn become_two(self) {
+        const TO: u64 = 1 | 2;
+        let Three(at) = self;
+        let to = at + 4 * PAGE;
+        let there = again(|| {
+            let answer = call(MREMAP, [at, 3 * PAGE, 2 * PAGE, TO, to]);
+            if answer == ENOMEM {
+                Three::has(at, 3)
+            }
+            answer
+        });
+        Three::has(there, 2);
+        for page in 0..3 {
+            let nothing = call(MREMAP, [at + page * PAGE, PAGE, PAGE]);
+            if nothing != EFAULT {
+                say(b"a page is still there: ", nothing);
+                exit(8)
+            }
+        }
+        again(|| call(MUNMAP, [at, Three::ROOM]));
+    }
+}
 /// Did all go as it should? If not, its child was killed.
 fn goes_well(round: u64) -> bool {
     let (there, back) = (pipe(), pipe());
+    let three = Three::new();
     let sent = round as u8 + 1;
     let mut bytes = [sent; BACK as usize + 1];
     give(there[1], bytes.as_ptr(), LEN);
@@ -220,6 +276,7 @@ fn goes_well(round: u64) -> bool {
         child(there[0], back[1])
     }
     close(back[1]);
+    three.become_two();
     bytes.fill(0);
     let came = take(back[0], bytes.as_mut_ptr(), BACK + 1);
     let end = end_of(child_is);
