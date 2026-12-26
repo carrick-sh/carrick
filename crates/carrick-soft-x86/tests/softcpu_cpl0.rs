@@ -1375,6 +1375,557 @@ fn issue1272_pushf_16_and_64_clear_rf_and_vm_in_image() {
     }
 }
 
+/// Intel SDM Vol. 2B PUSHF/PUSHFQ: 64-bit image clears only RF (bit 16) and VM (bit 17),
+/// preserving VIF (bit 19) and VIP (bit 20) alongside ID, AC, NT, IOPL, and status flags.
+#[test]
+fn pushfq_keeps_vif_and_vip_and_clears_rf_and_vm() {
+    const ALL_NON_TF: u64 = 0x003f_7ed7; // ID|VIP|VIF|AC|VM|RF|NT|IOPL=3|OF|DF|IF|SF|ZF|AF|PF|1|CF
+    const EXPECTED_64: u64 = 0x003c_7ed7; // same with RF and VM cleared
+    for cpl in [0u8, 3] {
+        for (bytes, width, expected) in [
+            (&[0x9cu8][..], 8u64, EXPECTED_64),
+            (&[0x66u8, 0x9c][..], 2u64, EXPECTED_64 & 0xffff),
+        ] {
+            let (mut cpu, mut mem, _) = setup_cpl0_cpu(&[], Box::new(GuestCpuidView::default()));
+            let (code_va, rsp) = if cpl == 3 {
+                let code = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+                mem.write_gpa(code.raw(), bytes);
+                let _stack = mem.map_page(0x0080_0000, Perms::USER_RW);
+                enter_cpl3(cpu.context_mut(), USER_CODE_VA);
+                (USER_CODE_VA, 0x0080_0800)
+            } else {
+                let code = mem.map_page(CODE_VA + 0x2000, Perms::KERNEL_RX);
+                mem.write_gpa(code.raw(), bytes);
+                (CODE_VA + 0x2000, STACK_VA + 0x800)
+            };
+            cpu.context_mut().rip = code_va;
+            cpu.context_mut().gpr[reg::RSP] = rsp;
+            cpu.context_mut().rflags = ALL_NON_TF;
+            step_ok(&mut cpu, &mut mem, code_va + bytes.len() as u64);
+            assert_eq!(cpu.context().gpr[reg::RSP], rsp - width);
+            let stack = translate_va(
+                cpu.context_mut(),
+                &mut mem,
+                rsp - width,
+                SoftAccessKind::Read,
+            )
+            .unwrap();
+            let image = mem.read_gpa(
+                (stack as usize - mem.with_placement(|p| p.base_host_addr())) as u64,
+                width as usize,
+            );
+            let mut value = [0u8; 8];
+            value[..width as usize].copy_from_slice(&image);
+            assert_eq!(
+                u64::from_le_bytes(value),
+                expected,
+                "pushed flags image at CPL {cpl} (width {width}) dropped VIF or VIP"
+            );
+        }
+    }
+}
+
+/// Intel SDM Vol. 2A IRET / Vol. 2B SYSRET: verify the remaining flag masks at CPL 3 beside POPF/PUSHF.
+#[test]
+fn iret_at_cpl3_and_sysret_preserve_flag_masks() {
+    let (mut cpu, mut mem, data_frame) =
+        setup_cpl0_cpu(&[0x48, 0x0f, 0x07], Box::new(GuestCpuidView::default()));
+    let gdt_bytes: Vec<u8> = GDT.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_gpa(data_frame.raw(), &gdt_bytes);
+    cpu.context_mut().gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA);
+    let user_code = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    // iretq (48 cf), iretd (cf), iret (66 cf), nop (90)
+    mem.write_gpa(user_code.raw(), &[0x48, 0xcf, 0xcf, 0x66, 0xcf, 0x90]);
+    let user_stack_va = 0x0080_0000u64;
+    let user_stack = mem.map_page(user_stack_va, Perms::USER_RW);
+    let caps = MsrCapabilities::default();
+    cpu.context_mut()
+        .write_msr(MSR_IA32_STAR, STAR, caps)
+        .unwrap();
+
+    // SYSRETQ from CPL 0 to CPL 3: keeps NT, VIF, VIP, ID, AC, IOPL, IF and clears RF/VM.
+    cpu.context_mut().rip = CODE_VA;
+    cpu.context_mut().gpr[reg::RCX] = USER_CODE_VA + 5;
+    cpu.context_mut().gpr[reg::R11] = 0x003f_7ed7; // all flags except TF
+    step_ok(&mut cpu, &mut mem, USER_CODE_VA + 5);
+    assert_eq!(cpu.context().cpl, 3);
+    assert_eq!(cpu.context().rflags, 0x003c_7ed7);
+
+    // CPL 3 -> CPL 3 IRETQ / IRETD / IRET: updates NT (and RF/AC/ID for 32/64-bit, IF iff IOPL==3),
+    // never changes IOPL, VIF, or VIP.
+    let target_va = USER_CODE_VA + 5;
+    let target_rsp = user_stack_va + 0x400;
+    for (offset, slot) in [(0u64, 8usize), (2, 4), (3, 2)] {
+        for iopl in [0u64, 3] {
+            let start_flags = 0x0018_0202 | (iopl << 12); // VIF|VIP|IF, NT=0, AC=0, ID=0
+            let frame_flags = 0x0025_7cd7u64; // ID|AC|RF|NT|IOPL=3|OF|DF|SF|ZF|AF|PF|1|CF (IF=0, VIF=0, VIP=0)
+            let frame = [target_va, 0x23, frame_flags, target_rsp, 0x1b];
+            let mut bytes = Vec::with_capacity(slot * 5);
+            for word in frame {
+                bytes.extend_from_slice(&word.to_le_bytes()[..slot]);
+            }
+            mem.write_gpa(user_stack.raw() + 0x100, &bytes);
+            enter_cpl3(cpu.context_mut(), USER_CODE_VA + offset);
+            cpu.context_mut().gpr[reg::RSP] = user_stack_va + 0x100;
+            cpu.context_mut().rflags = start_flags;
+            let expected_rip = match slot {
+                8 => target_va,
+                4 => target_va & 0xffff_ffff,
+                _ => target_va & 0xffff,
+            };
+            // For 16-bit IRET, target_va must fit in 16 bits; skip RIP check mismatch by using low target.
+            if slot == 2 {
+                let low_va = 0x4000u64;
+                let low_page = mem.map_page(low_va, Perms::USER_RX);
+                mem.write_gpa(low_page.raw(), &[0x90]);
+                let low_frame = [low_va, 0x23, frame_flags, 0x0800, 0x1b];
+                let mut low_bytes = Vec::with_capacity(10);
+                for word in low_frame {
+                    low_bytes.extend_from_slice(&word.to_le_bytes()[..2]);
+                }
+                mem.write_gpa(user_stack.raw() + 0x100, &low_bytes);
+                step_ok(&mut cpu, &mut mem, low_va);
+            } else {
+                step_ok(&mut cpu, &mut mem, expected_rip);
+            }
+            let mut expected = 0x0018_4cd7 | (iopl << 12); // VIF|VIP kept, IOPL kept, NT+status loaded
+            if slot >= 4 {
+                expected |= 0x0025_0000; // ID|AC|RF loaded
+            }
+            if iopl < 3 {
+                expected |= 1 << 9; // IF unchanged when CPL > old IOPL
+            }
+            assert_eq!(
+                cpu.context().rflags,
+                expected,
+                "CPL 3 IRET (slot {slot}, iopl {iopl}) RFLAGS mismatch"
+            );
+        }
+    }
+}
+
+/// Intel SDM Vol. 3A §13.1.4 / Table 13-1: legacy SSE instructions (reg-reg, loads, stores, FP
+/// arithmetic, MASKMOVDQU, LDMXCSR/STMXCSR) must raise #UD when CR4.OSFXSR == 0 (taking priority
+/// over CR0.TS #NM, memory faults, and TF #DB), while MOVNTI, PAUSE, fences, prefetches, CLFLUSH,
+/// FXSAVE/FXRSTOR, string MOVSD, x87, MMX, CRC32, and POPCNT keep working.
+#[test]
+fn old_sse_instructions_raise_ud_without_osfxsr() {
+    const CR4_OSFXSR: u64 = 1 << 9;
+    const CR0_TS: u64 = 1 << 3;
+    const UNMAPPED_VA: u64 = 0x0000_0000_0090_0000;
+
+    // Every legacy SSE/SSE2 instruction that touches XMM or MXCSR must raise #UD when OSFXSR == 0.
+    let sse_cases: &[(&str, &[u8], bool)] = &[
+        ("movaps reg", &[0x0f, 0x28, 0xc1], false),
+        ("pxor reg", &[0x66, 0x0f, 0xef, 0xc1], false),
+        ("movq xmm, rax", &[0x66, 0x48, 0x0f, 0x6e, 0xc0], false),
+        ("movups load", &[0x0f, 0x10, 0x03], false),
+        ("movups store", &[0x0f, 0x11, 0x03], false),
+        ("movaps unaligned store", &[0x0f, 0x29, 0x43, 0x01], false),
+        (
+            "movups unmapped load",
+            &[0x41, 0x0f, 0x10, 0x04, 0x24],
+            false,
+        ),
+        (
+            "movups unmapped store",
+            &[0x41, 0x0f, 0x11, 0x04, 0x24],
+            false,
+        ),
+        ("movsd xmm load", &[0xf2, 0x0f, 0x10, 0x03], false),
+        ("movsd xmm store", &[0xf2, 0x0f, 0x11, 0x03], false),
+        ("movss store", &[0xf3, 0x0f, 0x11, 0x03], false),
+        ("addss reg", &[0xf3, 0x0f, 0x58, 0xc1], false),
+        ("addps mem", &[0x0f, 0x58, 0x03], false),
+        ("maskmovdqu", &[0x66, 0x0f, 0xf7, 0xc1], false),
+        ("shufps", &[0x0f, 0xc6, 0xc1, 0x00], false),
+        ("movntdq store", &[0x66, 0x0f, 0xe7, 0x03], false),
+        ("ldmxcsr", &[0x0f, 0xae, 0x13], true),
+        ("stmxcsr", &[0x0f, 0xae, 0x1b], true),
+        ("ldmxcsr unmapped", &[0x41, 0x0f, 0xae, 0x14, 0x24], true),
+        ("stmxcsr unmapped", &[0x41, 0x0f, 0xae, 0x1c, 0x24], true),
+    ];
+
+    for &(name, bytes, is_mxcsr) in sse_cases {
+        for ts in [0u64, CR0_TS] {
+            for tf in [0u64, 1 << 8] {
+                let mut code = Vec::from(bytes);
+                code.push(0xf4); // hlt
+                let (mut cpu, mut mem, data) =
+                    setup_cpl0_cpu(&code, Box::new(GuestCpuidView::default()));
+                mem.write_gpa(data.raw(), &0x1f80u32.to_le_bytes());
+                let sentinel = [0xaau8; 16];
+                mem.write_gpa(data.raw() + 0x100, &sentinel);
+                {
+                    let ctx = cpu.context_mut();
+                    ctx.cr4 &= !CR4_OSFXSR;
+                    ctx.cr0 = (ctx.cr0 & !CR0_TS) | ts;
+                    ctx.rflags = 0x2 | tf;
+                    ctx.gpr[reg::RBX] = DATA_VA;
+                    ctx.gpr[reg::RDI] = DATA_VA + 0x100;
+                    ctx.gpr[reg::R12] = UNMAPPED_VA;
+                    ctx.write_xmm(0, 0x1111_2222_3333_4444_5555_6666_7777_8888);
+                    ctx.write_xmm(1, 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff);
+                }
+                let exit = cpu.step_block(&mut mem).unwrap();
+                let label = if is_mxcsr {
+                    "LDMXCSR/STMXCSR ran while CR4.OSFXSR was 0"
+                } else {
+                    "old SSE instruction ran while CR4.OSFXSR was 0"
+                };
+                assert_eq!(
+                    exit,
+                    SoftCpuExit::Exception(ud(CODE_VA)),
+                    "{label}: {name} (ts={ts:#x}, tf={tf:#x}) got {exit:?}"
+                );
+                assert_eq!(
+                    mem.read_gpa(data.raw() + 0x100, 16),
+                    sentinel,
+                    "{name} mutated memory before #UD"
+                );
+            }
+        }
+    }
+
+    // Single step (TF=1) across `nop; movaps xmm0, xmm1`: `nop` raises #DB at movaps, then
+    // `movaps` raises #UD (not #DB) at its own RIP.
+    {
+        let (mut cpu, mut mem, _) = setup_cpl0_cpu(
+            &[0x90, 0x0f, 0x28, 0xc1, 0xf4],
+            Box::new(GuestCpuidView::default()),
+        );
+        cpu.context_mut().cr4 &= !CR4_OSFXSR;
+        cpu.context_mut().rflags = 0x2 | (1 << 8);
+        cpu.context_mut().write_xmm(0, 0x1234);
+        cpu.context_mut().write_xmm(1, 0x5678);
+        step_exc(&mut cpu, &mut mem, X86Exception::debug(CODE_VA + 1));
+        let exit = cpu.step_block(&mut mem).unwrap();
+        assert_eq!(
+            exit,
+            SoftCpuExit::Exception(ud(CODE_VA + 1)),
+            "old SSE instruction ran while CR4.OSFXSR was 0 under TF=1: {exit:?}"
+        );
+        assert_eq!(cpu.context().read_xmm(0), 0x1234);
+    }
+
+    // Instructions that must keep working while CR4.OSFXSR == 0 (including VEX forms).
+    const CR0_EM: u64 = 1 << 2;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    let allowed: &[(&str, &[u8])] = &[
+        ("movnti", &[0x48, 0x0f, 0xc3, 0x03]),
+        ("pause", &[0xf3, 0x90]),
+        ("lfence", &[0x0f, 0xae, 0xe8]),
+        ("sfence", &[0x0f, 0xae, 0xf8]),
+        ("mfence", &[0x0f, 0xae, 0xf0]),
+        ("prefetcht0", &[0x0f, 0x18, 0x0b]),
+        ("prefetchnta", &[0x0f, 0x18, 0x03]),
+        ("clflush", &[0x0f, 0xae, 0x3b]),
+        ("fxsave", &[0x0f, 0xae, 0x83, 0x00, 0x02, 0x00, 0x00]),
+        ("fxrstor", &[0x0f, 0xae, 0x8b, 0x00, 0x02, 0x00, 0x00]),
+        ("string movsd", &[0xa5]),
+        ("x87 fnop", &[0xd9, 0xd0]),
+        ("mmx movq", &[0x0f, 0x6f, 0x03]),
+        ("mmx emms", &[0x0f, 0x77]),
+        ("crc32", &[0xf2, 0x0f, 0x38, 0xf1, 0xc2]),
+        ("popcnt", &[0xf3, 0x48, 0x0f, 0xb8, 0xc2]),
+        ("vmaskmovdqu", &[0xc5, 0xf9, 0xf7, 0xc1]),
+    ];
+
+    let mut code = Vec::new();
+    let mut offsets = Vec::new();
+    for &(name, bytes) in allowed {
+        offsets.push((name, code.len() as u64, bytes.len() as u64));
+        code.extend_from_slice(bytes);
+    }
+    code.push(0xf4); // hlt
+
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(&code, Box::new(GuestCpuidView::default()));
+    mem.write_gpa(data.raw() + 0x40, &0xdead_beefu32.to_le_bytes());
+    {
+        let ctx = cpu.context_mut();
+        ctx.cr4 = (ctx.cr4 | CR4_OSXSAVE) & !CR4_OSFXSR;
+        ctx.xcr0 = 7;
+        ctx.gpr[reg::RAX] = 0x1122_3344_5566_7788;
+        ctx.gpr[reg::RBX] = DATA_VA;
+        ctx.gpr[reg::RDX] = 0x00ff_00ff;
+        ctx.gpr[reg::RSI] = DATA_VA + 0x40;
+        ctx.gpr[reg::RDI] = DATA_VA + 0x80;
+        ctx.write_xmm(0, 0x42);
+        ctx.write_xmm(1, 0x80);
+    }
+    for (name, off, len) in offsets {
+        let expected_next = CODE_VA + off + len;
+        let exit = cpu.step_block(&mut mem).unwrap();
+        assert_eq!(
+            exit,
+            SoftCpuExit::Continue {
+                next_rip: expected_next
+            },
+            "{name} must keep working while CR4.OSFXSR == 0, got {exit:?}"
+        );
+    }
+    assert_eq!(mem.read_u64(data.raw()), 0x1122_3344_5566_7788, "MOVNTI");
+    assert_eq!(
+        mem.read_u64(data.raw() + 0x80) as u32,
+        0xdead_beef,
+        "string MOVSD"
+    );
+    assert_eq!(mem.read_gpa(data.raw() + 0x84, 1)[0], 0x42, "VMASKMOVDQU");
+
+    // VEX forms are gated by CR4.OSXSAVE/XCR0 (and CR0.TS), not by CR4.OSFXSR or CR0.EM.
+    let vex_cases: &[(&str, &[u8])] = &[
+        ("vmaskmovdqu", &[0xc5, 0xf9, 0xf7, 0xc1]),
+        ("vmovdqu store", &[0xc5, 0xfa, 0x7f, 0x03]),
+        ("vpxor", &[0xc5, 0xf1, 0xef, 0xc1]),
+        ("vldmxcsr", &[0xc5, 0xf8, 0xae, 0x13]),
+        ("vstmxcsr", &[0xc5, 0xf8, 0xae, 0x1b]),
+    ];
+    for &(name, bytes) in vex_cases {
+        for &(mode, osfxsr, em) in &[
+            ("usual controls", true, false),
+            ("OSFXSR=0", false, false),
+            ("EM=1", true, true),
+            ("OSFXSR=0 and EM=1", false, true),
+        ] {
+            let mut vex_code = Vec::from(bytes);
+            vex_code.push(0xf4);
+            let (mut cpu, mut mem, data) =
+                setup_cpl0_cpu(&vex_code, Box::new(GuestCpuidView::default()));
+            mem.write_gpa(data.raw(), &0x1f80u32.to_le_bytes());
+            {
+                let ctx = cpu.context_mut();
+                ctx.cr4 = (ctx.cr4 | CR4_OSXSAVE) & !CR4_OSFXSR;
+                if osfxsr {
+                    ctx.cr4 |= CR4_OSFXSR;
+                }
+                ctx.cr0 = (ctx.cr0 & !CR0_EM) | if em { CR0_EM } else { 0 };
+                ctx.xcr0 = 7;
+                ctx.gpr[reg::RBX] = DATA_VA;
+                ctx.gpr[reg::RDI] = DATA_VA + 0x100;
+                ctx.write_xmm(0, 0x55);
+                ctx.write_xmm(1, 0x80);
+            }
+            let hlt_rip = CODE_VA + bytes.len() as u64;
+            let mut exit = cpu.step_block(&mut mem).unwrap();
+            if exit == (SoftCpuExit::Continue { next_rip: hlt_rip }) {
+                exit = cpu.step_block(&mut mem).unwrap();
+            }
+            assert_eq!(
+                exit,
+                SoftCpuExit::Hlt {
+                    rip: hlt_rip,
+                    next_rip: hlt_rip + 1,
+                },
+                "{name} must run under {mode}, got {exit:?}"
+            );
+            if name == "vmaskmovdqu" {
+                assert_eq!(
+                    mem.read_gpa(data.raw() + 0x100, 1)[0],
+                    0x55,
+                    "vmaskmovdqu under {mode}"
+                );
+            }
+        }
+    }
+}
+
+/// Old SSE in the middle of a block (both cold and previously warmed/chained with OSFXSR=1 before
+/// MOV CR4 clears OSFXSR) must fault at the SSE instruction's RIP; ordinary blocks with OSFXSR=1
+/// stay multi-instruction and chained without stepping overhead.
+#[test]
+fn mid_block_sse_faults_without_osfxsr_and_chains_when_enabled() {
+    const CR4_OSFXSR: u64 = 1 << 9;
+
+    // 1. Cold mid-block old SSE (reg-reg, load, store, step_fp, MASKMOVDQU) with CR4.OSFXSR == 0.
+    let mid_cases: &[(&str, &[u8])] = &[
+        ("movaps", &[0x90, 0x0f, 0x28, 0xc1, 0xf4]),
+        ("movups store", &[0x90, 0x0f, 0x11, 0x03, 0xf4]),
+        ("movups load", &[0x90, 0x0f, 0x10, 0x03, 0xf4]),
+        ("addss", &[0x90, 0xf3, 0x0f, 0x58, 0xc1, 0xf4]),
+        ("maskmovdqu", &[0x90, 0x66, 0x0f, 0xf7, 0xc1, 0xf4]),
+    ];
+    for &(name, code) in mid_cases {
+        let (mut cpu, mut mem, data) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+        let sentinel = [0x5au8; 16];
+        mem.write_gpa(data.raw(), &sentinel);
+        {
+            let ctx = cpu.context_mut();
+            ctx.cr4 &= !CR4_OSFXSR;
+            ctx.gpr[reg::RBX] = DATA_VA;
+            ctx.gpr[reg::RDI] = DATA_VA;
+            ctx.write_xmm(0, 0x0102_0304);
+            ctx.write_xmm(1, 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff);
+        }
+        let first = cpu.step_block(&mut mem).unwrap();
+        assert_eq!(
+            first,
+            SoftCpuExit::Continue {
+                next_rip: CODE_VA + 1
+            },
+            "mid-block old SSE ran after CR4.OSFXSR was cleared ({name} first step): {first:?}"
+        );
+        let second = cpu.step_block(&mut mem).unwrap();
+        assert_eq!(
+            second,
+            SoftCpuExit::Exception(ud(CODE_VA + 1)),
+            "mid-block old SSE ran after CR4.OSFXSR was cleared ({name} second step): {second:?}"
+        );
+        assert_eq!(mem.read_gpa(data.raw(), 16), sentinel);
+        assert_eq!(cpu.context().read_xmm(0), 0x0102_0304);
+    }
+
+    // 2. Warmed multi-instruction loop + block C (`inc r11; movaps xmm0, xmm1; hlt`) on SoftMachine:
+    //    Pass 0 warms and chains with OSFXSR=1 (zero stepping launches, high chaining).
+    //    Pass 1 executes `mov cr4, rax` clearing OSFXSR right before entering already-cached C.
+    //    Pass 2 restores OSFXSR=1 and verifies chaining resumes with zero new stepping launches.
+    let mut code = vec![
+        // A (loop, 15 bytes): inc rcx; movaps xmm0, xmm1; movups [rbx], xmm0; cmp rcx, 20; jb A
+        0x48, 0xff, 0xc1, // inc rcx (3)
+        0x0f, 0x28, 0xc1, // movaps xmm0, xmm1 (3)
+        0x0f, 0x11, 0x03, // movups [rbx], xmm0 (3)
+        0x48, 0x83, 0xf9, 0x14, // cmp rcx, 20 (4)
+        0x72, 0xf1, // jb -15 (2)
+    ];
+    // B: mov cr4, rax (3 bytes)
+    code.extend_from_slice(&[0x0f, 0x22, 0xe0]);
+    let c_va = CODE_VA + code.len() as u64;
+    // C: inc r11 (3); movaps xmm0, xmm1 (3); hlt (1)
+    code.extend_from_slice(&[0x49, 0xff, 0xc3, 0x0f, 0x28, 0xc1, 0xf4]);
+    let hlt_va = c_va + 6;
+    let ud_handler_off = 0x100usize;
+    let ud_handler_va = CODE_VA + ud_handler_off as u64;
+    code.resize(ud_handler_off, 0x90);
+    // #UD ISR: mov r13, [rsp]; hlt
+    code.extend_from_slice(&[0x4c, 0x8b, 0x2c, 0x24, 0xf4]);
+    let ud_hlt_va = ud_handler_va + 4;
+
+    let (_, mut mem, data_frame) = setup_cpl0_cpu(&code, Box::new(GuestCpuidView::default()));
+    let gdt_bytes: Vec<u8> = GDT.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_gpa(data_frame.raw() + 0x200, &gdt_bytes);
+    mem.write_gpa(
+        data_frame.raw() + 0x400 + 6 * 16,
+        &idt_gate64(ud_handler_va, 0x08, 0, 0, true),
+    );
+    let mut machine = SoftMachine::new(mem, Box::new(GuestCpuidView::default())).unwrap();
+    {
+        let ctx = machine.context_mut();
+        enter_cpl0(ctx, CODE_VA);
+        ctx.gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA + 0x200);
+        ctx.idtr = DescriptorTablePtr::new(0x0fff, DATA_VA + 0x400);
+    }
+    let cr4_on = machine.context().cr4 | CR4_OSFXSR;
+    let cr4_off = cr4_on & !CR4_OSFXSR;
+
+    let run_chained = |machine: &mut SoftMachine<Cpl0TestMemory>| -> SoftMachineExit {
+        let mut session = machine.running();
+        for _ in 0..100 {
+            if let Some(exit) = session.run_chain(64, &|| false, |_, _| {}).unwrap().exit {
+                return exit;
+            }
+        }
+        panic!("chain budget exhausted");
+    };
+
+    // Pass 0: OSFXSR stays 1; warms A (chained) and C (multi-instruction with mid-block movaps).
+    {
+        let ctx = machine.context_mut();
+        ctx.cr4 = cr4_on;
+        ctx.rip = CODE_VA;
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R11] = 0;
+        ctx.gpr[reg::R13] = 0;
+        ctx.gpr[reg::RAX] = cr4_on;
+        ctx.gpr[reg::RBX] = DATA_VA;
+        ctx.write_xmm(1, 0x1234_5678);
+    }
+    let exit0 = run_chained(&mut machine);
+    assert_eq!(
+        exit0,
+        SoftMachineExit::Hlt {
+            rip: hlt_va,
+            next_rip: hlt_va + 1,
+        }
+    );
+    assert_eq!(machine.context().gpr[reg::R11], 1);
+    assert_eq!(
+        machine.cpu().stepping_launch_count(),
+        0,
+        "ordinary blocks with CR4.OSFXSR=1 must not enter stepping mode"
+    );
+    assert!(
+        machine.cpu().chained_block_count() >= 10,
+        "ordinary blocks with old SSE must keep chaining (chained={})",
+        machine.cpu().chained_block_count()
+    );
+
+    // Pass 1: A chains with OSFXSR=1, then B clears OSFXSR=0 right before already-cached C.
+    {
+        let ctx = machine.context_mut();
+        ctx.halted = false;
+        ctx.cr4 = cr4_on;
+        ctx.rip = CODE_VA;
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R11] = 0;
+        ctx.gpr[reg::R13] = 0;
+        ctx.gpr[reg::RAX] = cr4_off;
+        ctx.write_xmm(0, 0xaaaa);
+        ctx.write_xmm(1, 0xbbbb);
+    }
+    let exit1 = run_chained(&mut machine);
+    assert_eq!(
+        exit1,
+        SoftMachineExit::Hlt {
+            rip: ud_hlt_va,
+            next_rip: ud_hlt_va + 1,
+        },
+        "mid-block old SSE ran after CR4.OSFXSR was cleared: got {exit1:?}"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R13],
+        c_va + 3,
+        "mid-block old SSE ran after CR4.OSFXSR was cleared (wrong #UD RIP)"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R11],
+        1,
+        "inc r11 before movaps must run"
+    );
+
+    // Pass 2: restore OSFXSR=1; chaining resumes with zero new stepping launches.
+    let step_before = machine.cpu().stepping_launch_count();
+    let chained_before = machine.cpu().chained_block_count();
+    {
+        let ctx = machine.context_mut();
+        ctx.halted = false;
+        ctx.cr4 = cr4_on;
+        ctx.rip = CODE_VA;
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R11] = 0;
+        ctx.gpr[reg::R13] = 0;
+        ctx.gpr[reg::RAX] = cr4_on;
+    }
+    let exit2 = run_chained(&mut machine);
+    assert_eq!(
+        exit2,
+        SoftMachineExit::Hlt {
+            rip: hlt_va,
+            next_rip: hlt_va + 1,
+        }
+    );
+    assert_eq!(
+        machine.cpu().stepping_launch_count(),
+        step_before,
+        "restoring CR4.OSFXSR=1 must leave stepping mode"
+    );
+    assert!(
+        machine.cpu().chained_block_count() >= chained_before + 10,
+        "restoring CR4.OSFXSR=1 must resume chaining"
+    );
+}
+
 impl Cpl0TestMemory {
     fn extents(&self) -> &ExtentTable {
         &self.extents

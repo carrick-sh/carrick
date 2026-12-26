@@ -10,7 +10,8 @@
 //!
 //! Profile (admitted by [`Aarch64Regime::new`]; anything else is a typed
 //! [`UnsupportedRegime`], never a silent reinterpretation): 4 KiB granule
-//! on both ranges, T0SZ/T1SZ in 16..=39, IPS up to 48 bits, software
+//! on both ranges, T0SZ/T1SZ in 16..=39, IPS encodings up to `0b101`
+//! capped at the advertised 40-bit `ID_AA64MMFR0_EL1.PARange`, software
 //! access-flag management (HA=HD=0, so AF=0 faults), no hierarchical
 //! permission disables (HPD), no TBID/E0PD/NFD/TCMA/DS/HWU features.
 //! FEAT_PAN and FEAT_UAO are implemented; FEAT_PAN3 is not, so
@@ -21,6 +22,9 @@ use carrick_soft::{
     FrameGpa, GuestVa, LeafAccess, LeafSpan, LiveDescriptorWords, Stage1Leaf, Stage1Walker,
     WalkError,
 };
+use carrick_wire::wrong;
+
+use crate::cpu_profile::PA_BITS;
 
 // D5.3.1 and D5.3.3, the 4 KiB granule.
 const VALID: u64 = 1 << 0;
@@ -317,8 +321,8 @@ impl Aarch64Regime {
         }
     }
 
-    /// The physical output size in bits from TCR.IPS (D13.2.120).
-    pub const fn output_bits(&self) -> u32 {
+    /// Raw physical output size encoded by `TCR_EL1.IPS` before clamping to `PARange`.
+    const fn raw_ips_bits(&self) -> u32 {
         match field(self.tcr, tcr::IPS_SHIFT, 3) {
             0b000 => 32,
             0b001 => 36,
@@ -327,6 +331,13 @@ impl Aarch64Regime {
             0b100 => 44,
             _ => 48,
         }
+    }
+
+    /// The effective physical output size in bits from `TCR_EL1.IPS`, capped at
+    /// `ID_AA64MMFR0_EL1.PARange` (`PA_BITS`, D13.2.120).
+    pub const fn output_bits(&self) -> u32 {
+        let raw = self.raw_ips_bits();
+        if raw > PA_BITS { PA_BITS } else { raw }
     }
 
     /// TTBR, TnSZ and EPD of one range.
@@ -573,7 +584,12 @@ impl Stage1Walker for Aarch64Walker {
         let levels = (input_bits - 12).div_ceil(9);
         let start = Aarch64Level::ALL[(4 - levels) as usize];
         let start_bits = input_bits - start.shift();
-        let output_limit = 1u64 << context.regime.output_bits();
+        let output_bits = if wrong!(WalkAllowsIpsAbovePaRange) {
+            context.regime.raw_ips_bits()
+        } else {
+            context.regime.output_bits()
+        };
+        let output_limit = 1u64 << output_bits;
         // The start table is 2^(start_bits + 3) bytes and aligned to it.
         let mut table = ttbr & TTBR_BADDR & !((1u64 << (start_bits + 3)) - 1);
         if table >= output_limit {
