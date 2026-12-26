@@ -16,16 +16,46 @@ use crate::{
 use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
-use carrick_linux_abi::{Errno, FileKind, Mode, RelativeTo};
+use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
 use carrick_sync::{At, Current, Killed, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{must, stop, wrong};
+use core::ffi::CStr;
 
-/// The path that a program gave: 1 to 4095 bytes without a zero.
+/// The path that a program gave: 1 to 4095 bytes, and then its zero.
 pub(crate) struct Path<S: Sys>(Array<u8, S>);
 impl<S: Sys> Path<S> {
-    fn is_absolute(&self) -> bool {
+    /// One that no program gave: it came with a launch, or it is in a file. `None` if it's empty or too long.
+    ///
+    /// Bare: what it's put together from, one behind the other. None of them has a zero in it.
+    pub(crate) fn of(at: &mut At<'_, Top>, parts: &[&[u8]]) -> Result<Option<Path<S>>, NoMemory> {
+        let len = parts
+            .iter()
+            .fold(1usize, |all, part| all.saturating_add(part.len()));
+        if !(2..=LONGEST_PATH).contains(&len) {
+            return Ok(None);
+        }
+        let mut path = Array::new();
+        path.reserve(at, len)?;
+        for byte in parts.iter().copied().flatten().chain(&[0]) {
+            must(path.push(*byte).ok(), "there is room for all of it");
+        }
+        Ok(Some(Path(path)))
+    }
+    pub(crate) fn is_absolute(&self) -> bool {
         self.0.starts_with(b"/")
+    }
+    /// All but the zero.
+    ///
+    /// Bare: a path. [`Name`] makes the type of each part.
+    fn names(&self) -> &[u8] {
+        let zero = self.0.split_last();
+        zero.map_or(&[], |(_, names)| names)
+    }
+    /// As whoever gave it wrote it.
+    pub(crate) fn text(&self) -> &CStr {
+        let text = CStr::from_bytes_with_nul(&self.0);
+        must(text.ok(), "it ends with its first zero")
     }
 }
 /// What becomes of the last name.
@@ -124,23 +154,19 @@ impl From<Killed> for WalkEnd {
 
 /// The path that a program gave. `None` if it's empty. Most calls say ENOENT then, and some take it.
 pub(crate) fn path_of<S: Sys>(cx: &mut Cx<'_, S>, from: Text) -> Result<Option<Path<S>>, Early> {
-    let mut text = exec::path(cx, from)?;
-    must(
-        text.pop().filter(|zero| *zero == 0),
-        "it ends with its zero",
-    );
-    let is_there = !text.is_empty() || wrong!(AnEmptyPathIsTheFolder);
-    Ok(is_there.then_some(Path(text)))
+    let path = Path(exec::path(cx, from)?);
+    let is_there = !path.names().is_empty() || wrong!(AnEmptyPathIsTheFolder);
+    Ok(is_there.then_some(path))
 }
 /// The whole way, for a call that got a path. EBADF comes before all that the walk can find.
 pub(crate) fn find<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     to: RelativeTo,
-    path: Path<S>,
+    path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, Early> {
-    let place = begin(cx, me, to, &path)?;
+    let place = begin(cx, me, to, path)?;
     let found = walk(&mut Steps::new(cx), place, path, last);
     found.map_err(|why| walk_end(cx, me, why))
 }
@@ -158,13 +184,12 @@ fn begin<S: Sys>(
     to: RelativeTo,
     path: &Path<S>,
 ) -> Result<Place<S>, Errno> {
-    // Without an image nothing is there. But a descriptor that is none is heard of first.
-    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT);
+    let place = me.process.paths.now(&mut cx.at);
     if path.is_absolute() && !wrong!(TheDescriptorIsAlwaysAsked) {
-        return place;
+        return Ok(place);
     }
     let fd = match to {
-        RelativeTo::WorkingFolder => return place,
+        RelativeTo::WorkingFolder => return Ok(place),
         RelativeTo::Descriptor(fd) => fd,
         RelativeTo::Nothing => return Err(Errno::EBADF),
     };
@@ -177,7 +202,7 @@ fn begin<S: Sys>(
             return Err(Errno::ENOTDIR);
         }
     };
-    Ok(Place { folder, ..place? })
+    Ok(Place { folder, ..place })
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
 pub(crate) fn early<S: Sys>(
@@ -200,7 +225,7 @@ pub(crate) fn early<S: Sys>(
 pub(crate) fn walk<S: Sys>(
     by: &mut impl Loader<S>,
     from: Place<S>,
-    path: Path<S>,
+    path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, WalkEnd> {
     let Place { root, folder } = from;
@@ -231,12 +256,12 @@ const A_LINK_COSTS: usize = 8;
 /// path_resolution(7): 40, in one path.
 const MOST_LINKS: u32 = 40;
 
-struct Walk<S: Sys> {
+struct Walk<'p, S: Sys> {
     root: Node<S>,
     /// Where the last name led to. If that is no folder, the next name finds it out.
     here: There<S>,
     /// What is left to go: the path, and on top of it a text for each link that isn't done yet. Each has a name left.
-    texts: Array<Left<S>, S>,
+    texts: Array<Left<'p, S>, S>,
     last: Last,
     /// How many have been followed.
     ///
@@ -246,8 +271,8 @@ struct Walk<S: Sys> {
     wants: Wants,
 }
 /// What is left of a text.
-struct Left<S: Sys> {
-    text: Words<S>,
+struct Left<'p, S: Sys> {
+    text: Words<'p, S>,
     /// Bare: a count of bytes.
     done: usize,
     /// Its last name ends here. Behind it are only slashes.
@@ -255,22 +280,22 @@ struct Left<S: Sys> {
     /// Bare: a count of bytes.
     end: usize,
 }
-enum Words<S: Sys> {
-    Path(Path<S>),
+enum Words<'p, S: Sys> {
+    Path(&'p Path<S>),
     Link(Bytes<S>),
 }
-impl<S: Sys> Words<S> {
+impl<S: Sys> Words<'_, S> {
     /// Bare: a path. [`Name`] makes the type of each part.
     fn all(&self) -> &[u8] {
         match self {
-            Words::Path(path) => &path.0,
+            Words::Path(path) => path.names(),
             Words::Link(way) => way,
         }
     }
 }
-impl<S: Sys> Left<S> {
+impl<'p, S: Sys> Left<'p, S> {
     /// `None` if there are only slashes.
-    fn of(text: Words<S>) -> Option<Left<S>> {
+    fn of(text: Words<'p, S>) -> Option<Left<'p, S>> {
         let last = text.all().iter().rposition(|byte| *byte != b'/')?;
         let (done, end) = (0, last.saturating_add(1));
         Some(Left { text, done, end })
@@ -307,7 +332,7 @@ enum End {
     /// Its last name isn't in the folder here.
     Nothing,
 }
-impl<S: Sys> Walk<S> {
+impl<'p, S: Sys> Walk<'p, S> {
     /// Until no name is left, or a last one that isn't there.
     fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End, WalkEnd> {
         loop {
@@ -324,7 +349,7 @@ impl<S: Sys> Walk<S> {
             }
         }
     }
-    fn goes_by(&mut self, at: &mut At<'_, Top>, text: Words<S>) -> Result<(), WalkEnd> {
+    fn goes_by(&mut self, at: &mut At<'_, Top>, text: Words<'p, S>) -> Result<(), WalkEnd> {
         if let Some(left) = Left::of(text) {
             self.texts.reserve(at, 1)?;
             must(self.texts.push(left).ok(), "there is room for it")
@@ -493,30 +518,24 @@ impl<S: Sys> Law for Place<S> {
     /// The folder is in the root. Whoever sets one has just come from there.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// Where a process is: chdir(2). `None` if its container has no image, and then no path leads anywhere.
-pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
+/// Where a process is: chdir(2).
+pub(crate) struct OfProcess<S: Sys>(Locked<Place<S>, ObjectL, S>);
 impl<S: Sys> OfProcess<S> {
     /// In the root of the image.
-    pub(crate) fn new(root: Option<Node<S>>) -> OfProcess<S> {
+    pub(crate) fn new(root: Node<S>) -> OfProcess<S> {
         let folder = root.clone();
-        let place = root
-            .zip(folder)
-            .map(|(root, folder)| Place { root, folder });
-        OfProcess(place.map(Locked::new))
+        OfProcess(Locked::new(Place { root, folder }))
     }
     /// For a child: fork(2). It goes its own ways from then on.
     pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> OfProcess<S> {
-        OfProcess(self.now(at).map(Locked::new))
+        OfProcess(Locked::new(self.now(at)))
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
-    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Option<Place<S>> {
-        let place = self.0.as_ref()?;
-        Some(place.with(at, |now, _| now.clone()))
+    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Place<S> {
+        self.0.with(at, |now, _| now.clone())
     }
     pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Node<S>) {
-        if let Some(place) = &self.0 {
-            place.with(at, |now, _| now.folder = folder)
-        }
+        self.0.with(at, |now, _| now.folder = folder)
     }
 }
 
@@ -554,7 +573,7 @@ fn puts<S: Sys>(
     part: &[u8],
 ) -> Result<(), WalkEnd> {
     let len = way.len().saturating_add(part.len());
-    if len > exec::LONGEST_PATH && !wrong!(GetcwdLooksAtTheEnd) {
+    if len > LONGEST_PATH && !wrong!(GetcwdLooksAtTheEnd) {
         return Err(Errno::ENAMETOOLONG.into());
     }
     by.with(|at, _| way.reserve(at, part.len()))?;

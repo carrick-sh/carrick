@@ -1,13 +1,14 @@
 //! What a program can ask about any process in its container: its limits, and where its robust list is. It can change the limits too.
-//! Beside them is what a process says about itself: that no program gives it new rights, and all that [`Itself`] has. And what it says
-//! about its memory: [`ItsMemory`].
+//! Beside them is what a process says about itself: what it's called, that no program gives it new rights, and all that [`Itself`] has. And
+//! what it says about its memory: [`ItsMemory`].
 //!
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
 use carrick_linux_abi::{
-    Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit, Uid, Word,
+    Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit,
+    ThreadName, Uid, Word,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
@@ -23,6 +24,8 @@ struct All<S: Sys> {
     /// Where the list of the locks begins that its thread still has when it ends, as that says itself. Nobody looks there yet: that
     /// comes with the futexes in slice 4. Until then a process has one thread, so what is a thread's is in here once.
     robust_list: Word,
+    /// What its thread is called. So far only that itself can ask: `/proc` comes later.
+    name: ThreadName,
     /// Its thread's too. Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
     more_rights: MoreRights,
     itself: Itself,
@@ -92,8 +95,8 @@ impl<S: Sys> Whose<S> {
     }
 }
 impl<S: Sys> Law for All<S> {
-    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, and what is in [`Itself`]
-    /// never depends on each other.
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, [`ThreadName`] is always a
+    /// good name, and what is in [`Itself`] never depends on each other.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for About<S> {
@@ -109,6 +112,7 @@ impl<S: Sys> About<S> {
     fn new(
         limits: Limits,
         memory: Ref<OfTheMemory<S>>,
+        name: ThreadName,
         more_rights: MoreRights,
         itself: Itself,
     ) -> Self {
@@ -116,6 +120,7 @@ impl<S: Sys> About<S> {
             limits,
             memory: Whose::ItsMemorys(memory),
             robust_list: Word::ZERO,
+            name,
             more_rights,
             itself,
         };
@@ -123,7 +128,7 @@ impl<S: Sys> About<S> {
             all: Locked::new(all),
         }
     }
-    /// For the first process of a container.
+    /// For the first process of a container. It gets its name with its program.
     pub(crate) fn first(memory: Ref<OfTheMemory<S>>) -> Self {
         let limits = Limits::new(first_limit);
         let more_rights = if wrong!(NobodyEverGetsNewRights) {
@@ -131,10 +136,17 @@ impl<S: Sys> About<S> {
         } else {
             MoreRights::Allowed
         };
-        About::new(limits, memory, more_rights, Itself::FIRST)
+        About::new(
+            limits,
+            memory,
+            ThreadName::new(&[]),
+            more_rights,
+            Itself::FIRST,
+        )
     }
     /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
-    /// real Linux that has its parent's too. But it has no robust list, whatever its parent has. No man page says so either.
+    /// real Linux that has its parent's too. So it has the name of whoever has forked. But it has no robust list, whatever its parent has.
+    /// No man page says so either.
     pub(crate) fn for_a_child(
         &self,
         at: &mut At<'_, Top>,
@@ -146,7 +158,10 @@ impl<S: Sys> About<S> {
             (all.limits, its, all.memory.now(at), all.robust_list)
         });
         let mut copy = said.copied();
-        let mut more_rights = self.more_rights(at);
+        let (mut name, mut more_rights) = (self.name(at), self.more_rights(at));
+        if wrong!(AChildHasNoName) {
+            name = ThreadName::new(&[])
+        }
         if wrong!(AChildMayGetNewRights) {
             more_rights = MoreRights::Allowed
         }
@@ -166,7 +181,7 @@ impl<S: Sys> About<S> {
             OfTheMemory::that_says(at, all, copy)?
         };
         let itself = self.itself(at, |itself| *itself).for_a_child();
-        let child = About::new(limits, its, more_rights, itself);
+        let child = About::new(limits, its, name, more_rights, itself);
         if wrong!(AChildHasItsParentsRobustList) {
             child.sets_robust_list(at, list)
         }
@@ -256,11 +271,22 @@ impl<S: Sys> About<S> {
     pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
-    /// For the next program, with a new `memory`. The limits stay, getrlimit(2), and so does what the process says about new rights. What else
-    /// stays is up to [`Itself`] and [`ItsMemory`].
+    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
+        self.all.with(at, |all, _| all.name = name)
+    }
+    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
+        self.all.with(at, |all, _| all.name)
+    }
+    /// For the next program, which has this name and a new `memory`. The limits stay, getrlimit(2), and so does what the process says about
+    /// new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
     ///
     /// Whoever else is in the old memory keeps what that says.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, memory: Ref<OfTheMemory<S>>) {
+    pub(crate) fn begin_again(
+        &self,
+        at: &mut At<'_, Top>,
+        memory: Ref<OfTheMemory<S>>,
+        name: ThreadName,
+    ) {
         // Both at once: nobody else may see the old list because the new program lets everybody look.
         let old = self.all.with(at, |all, at| {
             let old = all.memory.now(at);
@@ -272,6 +298,9 @@ impl<S: Sys> About<S> {
             all.itself = all.itself.for_another_program();
             if !wrong!(ARobustListStays) {
                 all.robust_list = Word::ZERO
+            }
+            if !wrong!(ANewProgramKeepsTheOldName) {
+                all.name = name
             }
             if wrong!(ANewProgramMayGetNewRights) {
                 all.more_rights = MoreRights::Allowed

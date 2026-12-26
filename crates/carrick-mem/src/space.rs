@@ -2440,7 +2440,9 @@ impl<S: Sys> Space<S> {
             if wrong!(StaleRefusalIsAFault) {
                 return Err(NO);
             }
-            if layout.is_ahead && !wrong!(NobodyWaitsForANewRight) {
+            let waits =
+                matches!(mapping.what, Mapped::Private(_)) || !wrong!(OnlyPrivateMemoryWaits);
+            if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
                 return Err(NotYet::AChangeIsOver);
             }
             return Ok(layout.front.frame(page));

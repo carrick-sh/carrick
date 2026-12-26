@@ -267,6 +267,8 @@ carrick_wire::mistakes! {
     /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
     NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
         says "refusals of a write that is allowed"];
+    /// Whoever writes to shared memory in the middle of such a change doesn't wait either.
+    OnlyPrivateMemoryWaits => ["carrick-ladder rows::a_write_comes_before_the_flush" says "shared: true"];
     /// Whoever has to wait for a change or a fork waits until it's over, lets go, and gets in line once more to look at the page.
     AWaitForAChangeIsTwo => [
         "carrick-ladder whoever_waits_for_a_right_is_next" says "a second change came before the write",

@@ -102,7 +102,7 @@ fn at<S: Sys>(
     };
     match path {
         Some(path) => {
-            let there = find(cx, me, to, path, last)?.there()?;
+            let there = find(cx, me, to, &path, last)?.there()?;
             info_of(&there.attr).map_err(Early::from)
         }
         None if flags.may_be_empty => itself(cx, me, to),
@@ -119,7 +119,7 @@ fn itself<S: Sys>(
         RelativeTo::Descriptor(fd) => open(cx, me, fd),
         RelativeTo::Nothing => Err(Errno::EBADF.into()),
         RelativeTo::WorkingFolder => {
-            let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+            let place = me.process.paths.now(&mut cx.at);
             now(cx, me, &place.folder)
         }
     }

@@ -14,7 +14,8 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, Permissions},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
@@ -22,19 +23,16 @@ use std::{
 
 const THEIRS: &str = r#"
 use carrick::{LaunchSpec, Machine, Stdio};
-use carrick_linux::{Program, linux};
-use std::{env, error::Error, fs, io::Write, time::Duration};
+use carrick_linux::{Container, Image, linux};
+use std::{env, error::Error, io::Write, time::Duration};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let machine = Machine::new(linux(), Duration::from_secs(30))?;
-    let hello = Program {
-        file: fs::read(env::args().nth(1).ok_or("which program?")?)?,
-        args: vec![c"hello".into()],
-        ..Program::default()
-    };
+    let image = Image::pack(env::args().nth(1).ok_or("which folder?")?)?;
+    let hello = Container::new(image).command(["/hello"]);
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Captured { most: 1 << 20 },
-        ..hello.into()
+        ..hello.launch()?
     })?;
     std::io::stdout().write_all(&running.wait_with_output()?.stdout.bytes)?;
     Ok(())
@@ -254,8 +252,18 @@ fn somebody_elses_crate() {
     );
 
     let arch = TargetArch::host().expect("a CPU that we know");
-    let hello = committed_path(named("hello"), arch);
-    let done = theirs.cargo("run").arg("--").arg(hello).output();
+    // Their image is a folder with one program in it.
+    let image = theirs.dir.join("image");
+    fs::create_dir_all(&image).expect("a folder");
+    let hello = image.join("hello");
+    fs::copy(committed_path(named("hello"), arch), &hello).expect("a program");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "nobody runs this file here: it goes into an image"
+    )]
+    let anybody_runs_it = Permissions::from_mode(0o755);
+    fs::set_permissions(&hello, anybody_runs_it).expect("a program that runs");
+    let done = theirs.cargo("run").arg("--").arg(image).output();
     assert_eq!(good(done.expect("run cargo")), "hello from carrick\n");
 }
 

@@ -2,6 +2,7 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
+    object_tests::share,
     space_tests::{
         Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, touch, unmap, va,
     },
@@ -1600,7 +1601,7 @@ enum Held {
 }
 /// One thread gives pages their right to write back. The first page's entry says so already, and no CPU has flushed. At that
 /// moment another thread writes there, on a CPU that may remember the old entry. It's refused once at most. It isn't refused again and
-/// again until the first thread goes on.
+/// again until the first thread goes on. So it is with private memory, and with memory that programs share.
 fn a_write_comes_before_the_flush(cx: &mut Cx) {
     static HELD: Meeting = Meeting::new("a thread writes before the flush that its right needs");
     use Held::{AtAHole, BeforeTheFlush, InBothPieces};
@@ -1610,12 +1611,13 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
         AtAHole,
         InBothPieces,
     ];
-    const TIMES: u32 = 5;
+    const TIMES: u32 = 2 * 5;
     let mut changes = (cx.cpu.0 == 0).then(|| HELD.stays(TIMES * cx.rounds()));
     let mut writes = (cx.cpu.0 == 1).then(|| HELD.comes(TIMES * cx.rounds()));
     let space = Active::shared(cx);
     for _ in 0..cx.rounds() {
-        for held in ALL {
+        let with_each = |is_shared| ALL.map(|held| (is_shared, held));
+        for (is_shared, held) in [false, true].into_iter().flat_map(with_each) {
             let (pages, times) = match held {
                 BeforeTheFlush(pages) => (pages, 1),
                 AtAHole => (1, 1),
@@ -1623,7 +1625,11 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
             };
             let all = range(place(0), pages);
             if cx.cpu.0 == 0 {
-                map(cx, &space, Some(all.start), pages, WRITE).expect("room");
+                if is_shared {
+                    share(cx, &space, all, WRITE)
+                } else {
+                    map(cx, &space, Some(all.start), pages, WRITE).expect("room");
+                }
                 touch(cx, &space, all);
                 // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
                 let first = range(place(0), pages.min(512));
@@ -1673,7 +1679,7 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
                 let fewest = if cfg!(target_os = "none") { 0 } else { 1 };
                 assert!(
                     (fewest..=1).contains(&faults),
-                    "{faults} refusals of a write that is allowed: {held:?}"
+                    "{faults} refusals of a write that is allowed: {held:?}, shared: {is_shared}"
                 )
             }
             cx.meet();

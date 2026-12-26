@@ -716,6 +716,8 @@ fn a_process_may_leave_a_core_or_not() {
         (3, Prctl::Dumpable),
         (1 << 32 | 3, Prctl::Dumpable),
         (4, Prctl::SetDumpable),
+        (15, Prctl::SetName),
+        (1 << 32 | 16, Prctl::Name),
         (38, Prctl::SetNoNewPrivs),
         (1 << 32 | 38, Prctl::SetNoNewPrivs),
         (39, Prctl::NoNewPrivs),
@@ -723,6 +725,32 @@ fn a_process_may_leave_a_core_or_not() {
         (u64::MAX, Prctl::Unknown),
     ] {
         assert_eq!(Prctl::from_any_arg(raw), what, "{raw:#x}");
+    }
+}
+/// How much of a string is a thread's name. In `carrick-ladder`, `prctl` asks what happens at a hole.
+#[test]
+fn a_name_is_cut_as_on_linux() {
+    let texts = [
+        &b"\0................"[..],
+        b"x\0...............",
+        b"fifteen letters\0.",
+        b"sixteen letters!\0",
+        b"more than sixteen letters, by far\0",
+        b" \n\x01\xff/\0...........",
+    ];
+    for text in texts {
+        // It's the name of a thread, and this one has ended when the test goes on.
+        let linux = std::thread::spawn(|| {
+            let mut name = [0xaa_u8; 24];
+            ask(host::SYS_PRCTL, [15, at(&text[0])]).expect("it's a name");
+            ask(host::SYS_PRCTL, [16, place(&mut name)]).expect("there is room");
+            name
+        });
+        let linux = linux.join().expect("it has said it");
+        let (name, behind) = linux.split_at(16);
+        assert_eq!(behind, [0xaa; 8], "Linux writes 16 bytes");
+        let shown = text.escape_ascii();
+        assert_eq!(bytes_of(&ThreadName::new(text)), name, "{shown}");
     }
 }
 /// PR_SET_NO_NEW_PRIVS(2const): only 1, and only with zeros behind it. Of all of them every bit counts. Each child asks for itself,
