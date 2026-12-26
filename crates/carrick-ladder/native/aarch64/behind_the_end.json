@@ -1,0 +1,34 @@
+{
+  "program": "behind_the_end",
+  "arch": "aarch64",
+  "program_sha256": "249e856b3e4a62d6bf84e4544c0de1baf5aa0d236331598f11e8e923323fbb19",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 800,
+  "stdout_sha256": "62a006a23717997f6d8453b3d27bc1dc07c194184b65b2f4f5bbfab1a5b68499",
+  "stdout": "a file's last page and two more, MAP_PRIVATE\n  behind the file's end its last page is 0 1\n  write, from there -14\n  write, from 8 bytes before that page's end -14\n    so many bytes are in the pipe 0\n  read, to there -14\n  somebody reads the first byte behind that page\n    its end 7\n  the last one of all\n    its end 7\n  somebody writes there\n    its end 7\n  nobody may use these pages now, and somebody reads\n    its end 11\nMAP_SHARED, and only for reading\n  behind the file's end its last page is 0 1\n  write, from there -14\n  write, from 8 bytes before that page's end -14\n    so many bytes are in the pipe 0\n  read, to there -14\n  somebody reads the first byte behind that page\n    its end 7\n  the last one of all\n    its end 7\n  nobody may use these pages now, and somebody reads\n    its end 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "59bf872c715a3b88318724ff10151d7a40b1f7a92ee45f80bf800ae66ce9bdee",
+    "noticed": [
+      29,
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      167,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

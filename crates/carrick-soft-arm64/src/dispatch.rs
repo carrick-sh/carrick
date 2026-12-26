@@ -492,7 +492,14 @@ fn fetch_address_with_leaf(
     pc: ProgramCounter,
 ) -> Result<(Gpa, u8, bool), Stage1Error> {
     if !mmu::enabled(cpu) {
-        return Ok((Gpa(pc.0), 12, true));
+        return mmu::translate(
+            cpu,
+            memory,
+            pc.0,
+            LeafAccess::Execute,
+            AccessClass::Ordinary,
+        )
+        .map(|pa| (Gpa(pa), 12, true));
     }
     memory.translate_stage1_with_leaf(
         cpu,

@@ -41,7 +41,7 @@ pub struct Soft {
 }
 
 /// 40 bits, as `ID_AA64MMFR0_EL1` tells the guest.
-const PHYSICAL_REACH: u64 = 1 << 40;
+const PHYSICAL_REACH: u64 = 1 << crate::cpu_profile::PA_BITS;
 const _: () = assert!(PHYSICAL_REACH >= REACH);
 
 impl Backend for Soft {
