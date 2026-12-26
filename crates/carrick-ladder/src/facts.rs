@@ -13,6 +13,8 @@
 //! 4. The test `native_linux_agrees_with_the_record` prints a missing record. On x86-64 it runs here, and for arm64 CI's log has
 //!    it. For a later slice that is `early::the_records_are_what_linux_says`.
 //! 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
+//! 6. For a later slice, `CARRICK_CASE=CASE cargo test -p carrick-ladder --test native a_case_ends_as_its_facts_say` takes its memory and
+//!    its children away on real Linux. It says which ends its [`Facts::after`] and [`Facts::may_never_end`] don't have: `src/loses.rs`.
 //!
 //! **To make a call work,** write `calls/NAME.rs`. Until then `tests/linux.rs` and `tests/features.rs` want ENOSYS from it.
 //!
