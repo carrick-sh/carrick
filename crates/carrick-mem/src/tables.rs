@@ -465,6 +465,13 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             }
         })
     }
+    /// The next flush does for these pages too.
+    pub(crate) fn flushes(&mut self, pages: VaRange) {
+        let last = pages.pages.0.saturating_sub(1);
+        for page in [pages.start, page_of(pages, last)] {
+            self.note(page)
+        }
+    }
     /// Whether an entry has changed since the last flush.
     pub(crate) fn has_changes(&self) -> bool {
         self.range.is_some()
