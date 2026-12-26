@@ -10,7 +10,7 @@ use carrick_ladder::{
     programs::WRITTEN,
 };
 use carrick_linux_abi::{Answer, Call, Errno, Feature, Features, x86_64};
-use carrick_wire::{Count, News, StartError, Writer};
+use carrick_wire::{Count, End, How, News, StartError, Writer};
 
 /// All that `fork` asks of `clone`: a signal when the child ends.
 const SIGCHLD: u64 = 17;
@@ -38,12 +38,16 @@ fn without(off: &[Feature]) -> Features {
 }
 /// How many of a program's calls were counted as missing in carrick.
 fn missing(host: &mut Host, job: u32, features: Features, steps: &[Step]) -> u64 {
+    missing_ending(host, job, features, steps, EXITED)
+}
+/// Same as [`missing`], when the call itself ends the program otherwise (such as `rt_sigreturn` without a frame).
+fn missing_ending(host: &mut Host, job: u32, features: Features, steps: &[Step], end: News) -> u64 {
     let missing = |host: &Host| host.counts()[Count::UnknownCall as usize];
     let before = missing(host);
     let mut slow = Slow::new(PAGE);
     launch_linux(host, job, [0; 3], &payload(features, steps));
     slow.serve(host, |_, _| ());
-    assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
+    assert_eq!(slow.news, [(job, News::Loaded), (job, end)]);
     missing(host) - before
 }
 /// Nobody has written any of them. While its feature is on, such a call is a gap in carrick. If it's off, that is how the
@@ -119,7 +123,15 @@ fn a_call_that_works_is_no_gap() {
                 0
             };
             let steps = [Step::Call([(*n).into(), first, second]), end];
-            let gaps = missing(&mut host, job, Features::default(), &steps);
+            let wants = if *call == Call::RtSigreturn {
+                News::Ended(End {
+                    how: How::Faulted,
+                    code: 11,
+                })
+            } else {
+                EXITED
+            };
+            let gaps = missing_ending(&mut host, job, Features::default(), &steps, wants);
             assert_eq!(gaps, 0, "nobody has written {call:?}");
         }
         stop(host)

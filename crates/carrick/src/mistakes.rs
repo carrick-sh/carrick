@@ -205,8 +205,14 @@ carrick_wire::mistakes! {
     SharedInodesAreOne => [
         "carrick stdio::tests::files_that_share_an_inode_are_not_one" says "different files with the same inode look like one",
         "carrick tap::tests::leftover_bytes_dont_cross_shared_inodes" says "another input with the same inode got its leftover bytes"];
-    /// `Tap::read` takes an earlier waiter's descriptor without asking `poll` with timeout 0 whether it is ready too.
-    TakesAnUnreadyFirst => ["carrick tap::tests::an_unready_first_waiter_is_skipped" says "took an unready first waiter"];
+    /// Leftover bytes from a second lent input overwrite those kept for the first.
+    OneRestForAllInputs => ["carrick tap::tests::two_inputs_each_keep_their_own_rest" says "each input keeps its own leftover bytes"];
+    /// Choosing which waiting program gets bytes next asks the host about waiting descriptors.
+    AsksHostForEachWaiter => ["carrick tap::tests::choosing_who_is_next_makes_no_host_call" says "choosing who is next asked the host for waiting descriptors"];
+    /// Outputs follow the strict input rule, splitting `> log 2>&1` on a Mac or `>> log 2>> log` into two streams.
+    OutputsUseStrictRule => ["carrick stdio::tests::outputs_to_one_file_are_one_stream" says "outputs to the same file became two streams"];
+    /// Every round starts from the smallest `InputId`, so an earlier ready input starves later ones.
+    FirstInputAlwaysWins => ["carrick tap::tests::inputs_take_fair_turns" says "the first input took every turn before the second"];
     /// A second `Recv` of an input comes beside the first, and the host takes it.
     TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
         "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];

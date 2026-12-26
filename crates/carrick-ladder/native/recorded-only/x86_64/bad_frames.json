@@ -1,0 +1,39 @@
+{
+  "program": "bad_frames",
+  "arch": "x86_64",
+  "program_sha256": "967978fb8c295a6e06004366fef45c87a324233cd919d02b9003a9b69b008b05",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2819,
+  "stdout_sha256": "ce6262b7693d716c46f32b553813c3438dc47c126244a96d4a49f239f3adcf4d",
+  "stdout": "frame setup fails with SIGUSR2 blocked and SIGUSR1 wanting SIGCONT\n  read-only altstack, SIGSEGV on main stack\n      signal 11\n      code 128\n      address 0\n      context mask 1\n      12\n      blocked in SIGSEGV 2\n      11\n      12\n    it ends with 1280\n  stack pointer near zero, SIGSEGV on good altstack\n      signal 11\n      code 128\n      address 0\n      context mask 1\n      12\n      blocked in SIGSEGV 2\n      11\n      12\n    it ends with 1280\n  second signal on altstack overflows into writable memory below\n    it ends with 11\n  second signal on altstack overflows into unmapped page below\n    it ends with 11\nframe setup fails with SIGSEGV blocked, ignored, on same bad stack, or recursive\n  SIGSEGV blocked\n    it ends with 11\n  SIGSEGV ignored\n    it ends with 11\n  SIGSEGV on same bad altstack\n    it ends with 11\n  SIGSEGV itself on bad altstack\n    it ends with 11\nrt_sigreturn with unmapped stack\n  default SIGSEGV\n    it ends with 11\n  SIGSEGV handler on good altstack\n      signal 11\n      code 128\n      address 0\n      context mask 0\n      blocked in SIGSEGV 1\n      11\n    it ends with 1280\nforbidden RFLAGS bits are silently ignored\n  forbidden bits set 0\n  IF and bit 1 kept 1\nforged selectors, rip, and fpstate\n  cs = 0\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  cs = 0x10\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  cs = 0x2b\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  ss = 0\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  ss = 0x18\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  ss = 0x33\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  non-canonical rip\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  kernel rip (default SIGSEGV)\n    it ends with 11\n  fpstate nowhere\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  fpstate in kernel\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  fpstate unaligned +1\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  fpstate unaligned +8\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  mxcsr reserved bits\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  xstate_bv unknown bits\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  xcomp_bv compact format\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\n  xsave header_reserved[0] nonzero\n      signal 11\n      code 128\n      address 0\n    it ends with 1280\nbroken magic1 falls back to legacy fxsave\n    xmm0 restored 1\n    ymm0 upper zeroed 1\nbroken magic2 falls back to legacy fxsave\n    xmm0 restored 1\n    ymm0 upper zeroed 1\nhandler without SA_RESTORER\n    it ends with 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8ff8fec0d2211c7e58b0dceac08bbf86f674cfff2092f190ca18252dc6e0994c",
+    "noticed": [
+      1,
+      9,
+      11,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      131,
+      157,
+      186,
+      234
+    ],
+    "unnoticed": []
+  }
+}
