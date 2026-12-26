@@ -2107,6 +2107,15 @@ impl<S: Sys> Space<S> {
         let Some(step) = moves.step(left, &layout.front) else {
             return Ok(None);
         };
+        if !wrong!(AMoveTablesAnEmptySlice)
+            && layout
+                .front
+                .slots(step.from)
+                .iter()
+                .all(|page| page.frame().is_none())
+        {
+            return Ok(step.left);
+        }
         let part = layout.goes_on_from(step.from.start, step.to.pages);
         let places = [step.from, step.to].map(|part| part.start);
         let [old_table, new_table] =
@@ -2165,12 +2174,15 @@ impl<S: Sys> Space<S> {
             }
             layout.put(&mut rooms, to.start, new);
             layout.join(to.end(), &mut rooms);
-            // A step gives back each block that it empties. What is left are those with a page that [no mapping had
-            // reached](Rooms::lists) before. Not before that: the new place may be in the same block as the old one.
-            if !wrong!(AMoveLeavesItsBlocks) {
-                self.give_back(at, layout, from, &mut old)
-            }
             layout.moves = None;
+            // A step gives back each block that it empties. What is left are those with a page that [no mapping had
+            // reached](Rooms::lists) before, or destination blocks prepared for unused pages reclaimed during
+            // `make_ready`. Not before that: the new place may be in the same block as the old one.
+            if !wrong!(AMoveLeavesItsBlocks) {
+                self.give_back(at, layout, from, &mut old);
+                self.give_back_empty(at, layout, from, None, &mut old);
+            }
+            self.give_back_empty(at, layout, to, None, &mut old);
             old.release(at)
         })
     }
@@ -2861,6 +2873,7 @@ impl<S: Sys> Space<S> {
             Does::Keep => false,
             Does::Show(_) => wrong!(ImageCodeNotPublished),
             Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) if wrong!(ANewPageRunsOldCode) => true,
             Does::Fill(None) => wrong!(ZerosNotPublished),
         };
         if matches!(does, Does::Fill(Some(_)))

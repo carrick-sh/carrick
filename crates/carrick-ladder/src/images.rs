@@ -6,19 +6,10 @@
 
 pub mod theirs;
 
-use crate::{
-    native::{Linux, sha256_hex},
-    programs::TargetArch,
-};
+use crate::programs::TargetArch;
 use carrick_oci::{Image, Limits, Platform, Reference, Step, Store, TreeLimits};
 use serde::Deserialize;
-use std::{
-    env, fs, io,
-    ops::ControlFlow,
-    path::PathBuf,
-    process,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
-};
+use std::{env, fs, io, ops::ControlFlow, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Official {
@@ -65,23 +56,6 @@ impl Official {
         };
         let name = format!("{}@{digest}", one.name);
         name.parse().map_err(io::Error::other)
-    }
-    /// The whole image as one archive, beside the store. Docker makes it, if nobody has done so yet. **It goes when carrick can put layers
-    /// together by itself.** Until then a program of this image can already run.
-    pub fn archive(self, arch: TargetArch) -> io::Result<PathBuf> {
-        let folder = folder().join("archives");
-        let name = sha256_hex(self.name(arch)?.to_string().as_bytes());
-        let archive = folder.join(format!("{name}.tar"));
-        if !archive.exists() {
-            fs::create_dir_all(&folder)?;
-            // Somebody else may be making it too. Each writes one of its own, and it only gets its name when it's whole.
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let number = NEXT.fetch_add(1, Relaxed);
-            let ours = folder.join(format!("{name}.{}-{number}", process::id()));
-            Linux::of_official(arch, self)?.export(&ours)?;
-            fs::rename(ours, &archive)?
-        }
-        Ok(archive)
     }
     /// The image for this CPU. The registry is asked only if the store doesn't have it yet. An error says that nobody has asked anything, so
     /// it says nothing about carrick.

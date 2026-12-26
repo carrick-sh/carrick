@@ -1,7 +1,7 @@
 {
   "program": "packs",
   "arch": "aarch64",
-  "program_sha256": "ce48d3c77e2718181fedb6daa10061587d70c0bbd1708f331cda533412cbdd5b",
+  "program_sha256": "ee21afac7cbcad0af0d4eb1b215256f74c76d7f423e4620f5246b3f485757392",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,8 +14,9 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "45f90d1a529e4d55f0f4baeec64720d9578eb24039c58d576c79427d82c744e5",
+    "by_sha256": "11e1dffab54084b35fe38d16bc7da6d41aa201ff7d4edda38cb720d92bbdb61a",
     "noticed": [
+      57,
       59,
       63,
       64,

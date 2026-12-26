@@ -23,5 +23,10 @@ pub const PROGRAM: Program = Program::ours(
             args: &["yield", "100"],
             ..Case::plain("costs")
         }),
+        Facts::of(Case {
+            name: "costs-exec",
+            args: &["exec", "100"],
+            ..Case::plain("costs")
+        }),
     ],
 );
