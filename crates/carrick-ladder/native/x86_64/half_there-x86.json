@@ -1,11 +1,11 @@
 {
   "program": "half_there",
   "arch": "x86_64",
-  "program_sha256": "dfac970e83bd5cee3ede1ae77ddf7d25e07d41aecae4a6709d190cc2f47cb17b",
+  "program_sha256": "6fbd27438acd8c785545f45638e651ea0832030a4b3d08cced681694ae50651b",
   "args": [
     "x86"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 0
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "5836785bdaebce46c9d727445813b27b1f375c2de05a7195be259c5ecabcbe09",
+    "by_sha256": "27d356d208e430c45eb7ab0504c76f975c1724257e071125f3a3750cae38c486",
     "noticed": [
       1,
       5,

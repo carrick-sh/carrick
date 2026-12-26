@@ -1,5 +1,7 @@
 //! What can go wrong in `args.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A futex can be at any address, also at one that no CPU changes in one step.
+    AFutexIsAnywhere => ["carrick-ladder programs_from_the_manuals" says "futex_wake: not as on Linux"];
     /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
     ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
     /// A page of a record has no memory, and the program goes on without it.
