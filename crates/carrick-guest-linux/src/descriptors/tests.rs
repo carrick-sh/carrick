@@ -53,6 +53,27 @@ fn with_files(at: &mut At<'_, Top>, n: u32) -> (Files<Fake>, Vec<File>) {
     }
     (files, all)
 }
+/// Verifies that `free_low` and `kept_closed` match the low entries in `all`.
+fn check_low_books(at: &mut At<'_, Top>, files: &Files<Fake>) {
+    files.table.with(at, |table, _| {
+        for n in 0..KEPT_BELOW {
+            let f = fd(n);
+            let entry = table.all.get(&f);
+            let is_free = matches!(entry, None | Some(Entry::Closed));
+            let is_kept = matches!(entry, Some(Entry::Closed));
+            assert_eq!(
+                table.free_low.has(f),
+                is_free,
+                "free_low disagrees at fd {n}"
+            );
+            assert_eq!(
+                table.kept_closed.has(f),
+                is_kept,
+                "kept_closed disagrees at fd {n}"
+            );
+        }
+    });
+}
 /// Which of `all` each number means.
 fn names(at: &mut At<'_, Top>, files: &Files<Fake>, all: &[File]) -> Vec<(u32, usize)> {
     let name = |file: &File| {
@@ -285,71 +306,86 @@ fn the_lowest_free_number() {
         })
     })
 }
-/// Whatever has been opened and closed before, and in a child too.
+/// Whatever has been opened and closed before, and in a child too — both below [`KEPT_BELOW`]
+/// (through [`LowSet`]) and across the border at [`KEPT_BELOW`] (through `Map::lowest_free` and `Row<Fd>`).
 #[test]
 fn each_number_is_the_lowest() {
-    const STEPS: u32 = if cfg!(miri) { 200 } else { 20_000 };
+    const STEPS: u32 = if cfg!(miri) { 100 } else { 10_000 };
     alone("descriptors::tests::each_number_is_the_lowest", || {
         on(1, |_, at| {
-            let (mut files, _all) = with_files(at, 1);
-            // The first number stays open, for `dup`.
-            let mut open = BTreeSet::from([0]);
-            // Taken as well, and no program can use them.
-            let mut reserved: Vec<Fd> = vec![];
-            let mut seed = 1u32;
-            let mut any = |below: u32| {
-                // From Knuth: a full period, and its high bits are good enough.
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed >> 16) % below
-            };
-            for step in 0..STEPS {
-                let n = any(16);
-                let is_reserved = reserved.contains(&fd(n));
-                match any(15) {
-                    0..5 => {
-                        let start = if any(2) == 0 { 0 } else { n };
-                        let taken = |n: &u32| open.contains(n) || reserved.contains(&fd(*n));
-                        let want = (start..16).find(|n| !taken(n));
-                        let got = files.dup(at, fd(0), from(start), CloseOnExec(any(8) == 0));
-                        let got = got.ok().map(Fd::get);
-                        assert_eq!(got, want, "the lowest from {start}, step {step}");
-                        open.extend(want);
-                    }
-                    5..9 if n > 0 => {
-                        assert_eq!(files.close(at, fd(n)).is_ok(), open.remove(&n));
-                    }
-                    9 => {
-                        let got = files.dup_over(at, fd(0), fd(n), LIMIT, KEEPS);
-                        if is_reserved {
-                            assert_eq!(got, Err(Errno::EBUSY), "over {n}, step {step}")
-                        } else {
-                            assert_eq!(got, Ok(fd(n)));
-                            open.insert(n);
+            for (base, span) in [(0, 16), (56, 24)] {
+                let below = Limit(u64::from(base + span));
+                let range = |start| Numbers {
+                    from: fd(start),
+                    below,
+                };
+                let (mut files, _all) = with_files(at, 1);
+                // The first number stays open, for `dup`.
+                let mut open = if base == 0 {
+                    BTreeSet::from([0])
+                } else {
+                    BTreeSet::new()
+                };
+                // Taken as well, and no program can use them.
+                let mut reserved: Vec<Fd> = vec![];
+                let mut seed = 1u32;
+                let mut any = |below: u32| {
+                    // From Knuth: a full period, and its high bits are good enough.
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 16) % below
+                };
+                for step in 0..STEPS {
+                    let n = base + any(span);
+                    let is_reserved = reserved.contains(&fd(n));
+                    match any(15) {
+                        0..5 => {
+                            let start = if any(2) == 0 { base } else { n };
+                            let taken = |n: &u32| open.contains(n) || reserved.contains(&fd(*n));
+                            let want = (start..base + span).find(|n| !taken(n));
+                            let got = files.dup(at, fd(0), range(start), CloseOnExec(any(8) == 0));
+                            let got = got.ok().map(Fd::get);
+                            assert_eq!(got, want, "the lowest from {start}, step {step}");
+                            open.extend(want);
                         }
-                    }
-                    10 => {
-                        files = copied(at, &files).expect("memory");
-                        reserved.clear()
-                    }
-                    11 => {
-                        open.retain(|n| files.closes_on_exec(at, fd(*n)) == Ok(KEEPS));
-                        close_for_exec(at, &files);
-                    }
-                    12 => reserved.extend(files.reserve(at, from(n))),
-                    13 => {
-                        if let Some(one) = reserved.pop() {
-                            let file = files.get(at, fd(0)).expect("it stays open");
-                            fill(at, &files, one, file, KEEPS);
-                            open.insert(one.get());
+                        5..9 if n > 0 => {
+                            assert_eq!(files.close(at, fd(n)).is_ok(), open.remove(&n));
                         }
-                    }
-                    14 => {
-                        if let Some(one) = reserved.pop() {
-                            files.give_back(at, [one].into_iter())
+                        9 => {
+                            let got = files.dup_over(at, fd(0), fd(n), below, KEEPS);
+                            if is_reserved {
+                                assert_eq!(got, Err(Errno::EBUSY), "over {n}, step {step}")
+                            } else {
+                                assert_eq!(got, Ok(fd(n)));
+                                open.insert(n);
+                            }
                         }
+                        10 => {
+                            files = copied(at, &files).expect("memory");
+                            reserved.clear()
+                        }
+                        11 => {
+                            open.retain(|n| files.closes_on_exec(at, fd(*n)) == Ok(KEEPS));
+                            close_for_exec(at, &files);
+                        }
+                        12 => reserved.extend(files.reserve(at, range(n))),
+                        13 => {
+                            if let Some(one) = reserved.pop() {
+                                let file = files.get(at, fd(0)).expect("it stays open");
+                                fill(at, &files, one, file, KEEPS);
+                                open.insert(one.get());
+                            }
+                        }
+                        14 => {
+                            if let Some(one) = reserved.pop() {
+                                files.give_back(at, [one].into_iter())
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    drain(at);
                 }
+                check_low_books(at, &files);
+                drop(files.close_all(at));
                 drain(at);
             }
         })
@@ -598,6 +634,15 @@ fn a_copy_is_of_one_moment() {
             let want = [(0, 0), (1, 10), (2, 9), (4, 8), (5, 0), (9, 9), (11, 3)];
             assert_eq!(names(at, &files, &all), want);
             assert_eq!(names(at, &child, &all), want, "the child's");
+            for closed in [3, 6, 7, 8] {
+                assert_eq!(
+                    child.get(at, fd(closed)).err(),
+                    Some(Errno::EBADF),
+                    "the child's"
+                );
+            }
+            check_low_books(at, &files);
+            check_low_books(at, &child);
             let (ours, childs) = (rows(at, &files), rows(at, &child));
             assert_eq!(childs, ours, "close on exec, in the child");
             // From now on each has its own.
@@ -1118,8 +1163,10 @@ fn a_reserved_number_needs_no_more_memory() {
         "descriptors::tests::a_reserved_number_needs_no_more_memory",
         || {
             on(1, |_, at| {
-                let (files, all) = with_files(at, 2);
-                let mut two = |rooms| {
+                // Each room count starts from a fresh table so a closed low slot kept from an earlier
+                // failed reservation does not leave a spare room behind for `fill`.
+                for rooms in [0, 1, 2] {
+                    let (files, all) = with_files(at, 2);
                     let new = [0, 1].map(|n| Descriptor {
                         file: all[n].clone(),
                         closes: KEEPS,
@@ -1127,17 +1174,21 @@ fn a_reserved_number_needs_no_more_memory() {
                     let done = with_rooms(at, rooms, |at| {
                         files.open_new(at, |at| at, from(0), |_, _| Ok(new))
                     });
-                    (done, names(at, &files, &all))
-                };
-                for rooms in [0, 1, 2] {
                     let mut want = vec![(0, 0), (1, 1)];
-                    let done = if rooms == 2 {
+                    let expected = if rooms == 2 {
                         want.extend([(2, 0), (3, 1)]);
                         Ok(())
                     } else {
                         Err(Errno::ENOMEM)
                     };
-                    assert_eq!(two(rooms), (done, want), "with {rooms} rooms");
+                    assert_eq!(
+                        (done, names(at, &files, &all)),
+                        (expected, want),
+                        "with {rooms} rooms"
+                    );
+                    drop(files.close_all(at));
+                    drop(all);
+                    drain(at);
                 }
             })
         },

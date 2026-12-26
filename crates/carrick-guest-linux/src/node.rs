@@ -128,6 +128,8 @@ impl<S: Sys> Node<S> {
             self.0.target(tok, current, until)
         })
     }
+    /// `Ended` only comes before anything has been handed out, so retrying from `after` after a
+    /// caught signal never yields a name twice.
     pub(crate) fn list<W: AtWait<S>, B>(
         &self,
         at: &mut W,
@@ -141,6 +143,9 @@ impl<S: Sys> Node<S> {
             })
         })
     }
+    /// `Ended` only comes before anything has been handed out, so retrying from `from` after a
+    /// caught signal never copies bytes into the wrong place.
+    ///
     /// Bare: byte offset into the file, and count of bytes read.
     pub(crate) fn read<W: AtWait<S>>(
         &self,

@@ -647,8 +647,8 @@ fn as_far_as_it_goes<S: Sys, T: Record>(
     let done = done.map_err(|why| not_copied(cx, why));
     Ok(Copied { all, done })
 }
-/// How many [`Iovec`]s of `readv(2)` or `writev(2)` stay on the kernel stack without asking the heap
-/// (like Linux's `UIO_FASTIOV = 8`; 8 * 16 = 128 bytes).
+/// How many [`Iovec`]s of `readv(2)` or `writev(2)` stay on the kernel stack without asking the heap:
+/// 8 pieces (128 bytes) cover a shell's small vector reads and writes within the stack frame limit.
 const FAST_PIECES: usize = 8;
 
 /// The copied [`Iovec`] list of `readv(2)` or `writev(2)`. Up to [`FAST_PIECES`] stay on the stack

@@ -281,14 +281,63 @@ impl<S: Sys> Clone for Entry<S> {
         }
     }
 }
-/// Numbers below this keep their place in the table once closed, matching Linux's initial inline
-/// table (`NR_OPEN_DEFAULT = 64`), and fitting one `u64` bitmap.
+/// Numbers below this keep their place in the table once closed: 64 places are enough for the
+/// redirects and pipes of a shell, and fit in one [`LowSet`].
 const KEPT_BELOW: u32 = 64;
 fn is_low(fd: Fd) -> bool {
     fd.get() < KEPT_BELOW
 }
-fn low_bit(fd: Fd) -> Option<u64> {
-    is_low(fd).then(|| 1u64.wrapping_shl(fd.get()))
+/// Which of the descriptors below [`KEPT_BELOW`] belong to a set.
+#[derive(Clone, Copy)]
+struct LowSet(u64);
+impl LowSet {
+    const EMPTY: Self = Self(0);
+    const ALL: Self = Self(u64::MAX);
+    fn bit(fd: Fd) -> Option<Self> {
+        is_low(fd).then(|| Self(1u64.wrapping_shl(fd.get())))
+    }
+    fn insert(&mut self, fd: Fd) {
+        if let Some(bit) = Self::bit(fd) {
+            self.0 |= bit.0;
+        }
+    }
+    fn remove(&mut self, fd: Fd) {
+        if let Some(bit) = Self::bit(fd) {
+            self.0 &= !bit.0;
+        }
+    }
+    fn complement(self) -> Self {
+        Self(!self.0)
+    }
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    #[cfg(test)]
+    fn has(self, fd: Fd) -> bool {
+        Self::bit(fd).is_some_and(|bit| self.0 & bit.0 != 0)
+    }
+    /// The lowest descriptor in this set that is at least `from` (which must be below [`KEPT_BELOW`]).
+    fn lowest_from(self, from: Fd) -> Option<Fd> {
+        let above = self.0 & (!0u64).wrapping_shl(from.get());
+        (above != 0).then(|| {
+            must(
+                Fd::new(u64::from(above.trailing_zeros())),
+                "below KEPT_BELOW is a descriptor",
+            )
+        })
+    }
+    /// Removes and returns the lowest descriptor in this set.
+    fn pop_lowest(&mut self) -> Option<Fd> {
+        if self.0 == 0 {
+            return None;
+        }
+        let n = self.0.trailing_zeros();
+        self.0 &= self.0.wrapping_sub(1);
+        Some(must(
+            Fd::new(u64::from(n)),
+            "below KEPT_BELOW is a descriptor",
+        ))
+    }
 }
 type Room<S> = Vacant<Fd, Entry<S>, S, Row<Fd>>;
 type Taken<S> = Map<Fd, Entry<S>, S, Row<Fd>>;
@@ -296,10 +345,10 @@ type Taken<S> = Map<Fd, Entry<S>, S, Row<Fd>>;
 /// [`marks`](Table::marks). They change the copies too.
 struct Table<S: Sys> {
     all: Taken<S>,
-    /// Bit `n` is set iff descriptor `n < KEPT_BELOW` is free (absent from `all` or `Entry::Closed`).
-    free_low: u64,
-    /// Bit `n` is set iff descriptor `n < KEPT_BELOW` is currently kept as `Entry::Closed` in `all`.
-    kept_closed: u64,
+    /// Descriptors below [`KEPT_BELOW`] that are free (absent from `all` or `Entry::Closed`).
+    free_low: LowSet,
+    /// Descriptors below [`KEPT_BELOW`] currently kept as `Entry::Closed` in `all`.
+    kept_closed: LowSet,
     /// How many of them are only reserved.
     ///
     /// Bare: a count of numbers.
@@ -803,6 +852,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         match table.with(at, |table, _| table.copies_on(self.nth, &mut self.rooms)) {
             Ok(mut copy) => {
                 // It's nobody else's now, so this holds up nobody.
+                copy.sync_free_low();
                 copy.forget_reserved();
                 Ok(Some(Files::of(copy)))
             }
@@ -829,29 +879,23 @@ impl<S: Sys> Table<S> {
     const fn new() -> Table<S> {
         Table {
             all: Map::new(),
-            free_low: u64::MAX,
-            kept_closed: 0,
+            free_low: LowSet::ALL,
+            kept_closed: LowSet::EMPTY,
             reserved: 0,
             copies: Map::new(),
         }
     }
     fn mark_taken(&mut self, fd: Fd) {
-        if let Some(bit) = low_bit(fd) {
-            self.free_low &= !bit;
-            self.kept_closed &= !bit;
-        }
+        self.free_low.remove(fd);
+        self.kept_closed.remove(fd);
     }
     fn mark_free(&mut self, fd: Fd) {
-        if let Some(bit) = low_bit(fd) {
-            self.free_low |= bit;
-            self.kept_closed &= !bit;
-        }
+        self.free_low.insert(fd);
+        self.kept_closed.remove(fd);
     }
     fn mark_kept_closed(&mut self, fd: Fd) {
-        if let Some(bit) = low_bit(fd) {
-            self.free_low |= bit;
-            self.kept_closed |= bit;
-        }
+        self.free_low.insert(fd);
+        self.kept_closed.insert(fd);
     }
     /// Each copy that has this number if this table has it.
     ///
@@ -942,14 +986,11 @@ impl<S: Sys> Table<S> {
     /// Gives back every closed low descriptor slot kept in `all` (at most `KEPT_BELOW` = 64).
     fn drop_closed_low(&mut self) {
         let mut kept = self.kept_closed;
-        if kept == 0 {
+        if kept.is_empty() {
             return;
         }
-        self.kept_closed = 0;
-        while kept != 0 {
-            let n = kept.trailing_zeros();
-            kept &= kept.wrapping_sub(1);
-            let fd = must(Fd::new(u64::from(n)), "below KEPT_BELOW is a descriptor");
+        self.kept_closed = LowSet::EMPTY;
+        while let Some(fd) = kept.pop_lowest() {
             let gone = self.all.remove(&fd);
             check(
                 matches!(gone, Some(Entry::Closed)),
@@ -1010,14 +1051,9 @@ impl<S: Sys> Table<S> {
     fn next_taken(&self, from: Fd) -> Option<(Fd, &Entry<S>)> {
         Self::next_taken_in(&self.all, self.free_low, from)
     }
-    fn next_taken_in(all: &Taken<S>, free_low: u64, from: Fd) -> Option<(Fd, &Entry<S>)> {
+    fn next_taken_in(all: &Taken<S>, free_low: LowSet, from: Fd) -> Option<(Fd, &Entry<S>)> {
         if is_low(from) {
-            let taken_above = (!free_low) & (!0u64).wrapping_shl(from.get());
-            if taken_above != 0 {
-                let fd = must(
-                    Fd::new(u64::from(taken_above.trailing_zeros())),
-                    "below KEPT_BELOW is a descriptor",
-                );
+            if let Some(fd) = free_low.complement().lowest_from(from) {
                 let entry = must(all.get(&fd), "a taken low descriptor is in the map");
                 return Some((fd, entry));
             }
@@ -1051,10 +1087,8 @@ impl<S: Sys> Table<S> {
             from
         };
         if is_low(from) {
-            let above = self.free_low & (!0u64).wrapping_shl(from.get());
-            if above != 0 {
-                let fd = Fd::new(u64::from(above.trailing_zeros()));
-                return fd.filter(|fd| is_below(*fd, below));
+            if let Some(fd) = self.free_low.lowest_from(from) {
+                return is_below(fd, below).then_some(fd);
             }
             let first = must(Fd::new(u64::from(KEPT_BELOW)), "64 is a descriptor");
             return self
@@ -1131,7 +1165,7 @@ impl<S: Sys> Table<S> {
         let mut copy = Table {
             all: whole.all,
             free_low: self.free_low,
-            kept_closed: 0,
+            kept_closed: LowSet::EMPTY,
             reserved: self.reserved,
             copies: Map::new(),
         };
@@ -1139,6 +1173,21 @@ impl<S: Sys> Table<S> {
             copy.forget_reserved()
         }
         Ok(copy)
+    }
+    /// Builds `free_low` from the open and reserved low entries actually present in `all`.
+    fn sync_free_low(&mut self) {
+        let mut free_low = LowSet::ALL;
+        let mut from = Some(Fd::STDIN);
+        while let Some((&fd, entry)) = from.and_then(|from| self.all.starting_at(&from)) {
+            if !is_low(fd) {
+                break;
+            }
+            if !matches!(entry, Entry::Closed) {
+                free_low.remove(fd);
+            }
+            from = fd.after();
+        }
+        self.free_low = free_low;
     }
     /// In a child nobody will ever give them a file.
     fn forget_reserved(&mut self) {
