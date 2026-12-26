@@ -1,15 +1,11 @@
 {
   "program": "remaps",
   "arch": "aarch64",
-  "program_sha256": "c2714e29b7b7532e008d0ef6a628dcf86967dc72eeaadecaba06e94a3d66cd12",
+  "program_sha256": "6a496d93e7c61815cf226783612de54b1432da3f934f5181f60f1a08f60f9402",
   "args": [
     "shared"
   ],
   "kernel": "7.0.0-1020-azure",
-  "taken": {
-    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
-    "runs": 20
-  },
   "status": {
     "kind": "exited",
     "code": 0
@@ -21,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "388c7a838d27267019f8a0e546f175122be34b9a5eda3393cc279fad1c3db49b",
+    "by_sha256": "2065678293fe39ac8d539112476690cdaa745b2488552c6a86fb7be81b456efe",
     "noticed": [
       57,
       59,
