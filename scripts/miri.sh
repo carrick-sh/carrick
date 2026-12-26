@@ -12,7 +12,7 @@ set -eu
 cd "$(dirname "$0")/.."
 nightly=nightly-2026-12-22
 list=scripts/miri.list
-[ $# -eq 1 ] || [ "$#$1" = 2times ] || { echo "miri.sh PART, TEST, parts, times N/M or install" >&2; exit 1; }
+[ $# -eq 1 ] || [ "$#${1-}" = 2times ] || { echo "miri.sh PART, TEST, parts, times N/M or install" >&2; exit 1; }
 asked=$1
 
 case $asked in
@@ -57,21 +57,30 @@ run() {
 
 # Prints a line for each test that nobody has put into a part: `time SECONDS RESULT PACKAGE PROGRAM TEST`.
 measure() {
-    share=${1%/*} of=${1#*/} number=0 red=0
-    all=$(mktemp)
-    # Each program whose tests have a name in the list, with the flags of its last part. The compiler says which tests it has.
+    share=${1%/*} of=${1#*/} red=0
+    case $1 in
+    */*) ;;
+    *) of=0 ;;
+    esac
+    [ "$share" -ge 1 ] 2>/dev/null && [ "$share" -le "$of" ] 2>/dev/null ||
+        { echo "miri.sh times: which share is \"$1\"? 1/20 is the first of 20" >&2; exit 1; }
+    all=$(mktemp) its=$(mktemp)
+    # Each program whose tests have a name in the list, with the flags of its last part. The compiler says which tests it has. It's
+    # asked without those flags: with several orders it would say each name once for each of them, and in another order each time.
     awk '/^\[/ { flags = $0; sub(/^[^]]*\]/, "", flags) }
         /^[^#[]/ && NF == 3 && $3 != "*" { its[$1 " " $2] = flags }
         END { for (program in its) print program, its[program] }' $list | sort |
         while read -r package program flags; do
-            tests=$(MIRIFLAGS=$flags cargo +$nightly miri test --locked -p "$package" "$(option "$program")" -- --list </dev/null)
+            tests=$(MIRIFLAGS='' cargo +$nightly miri test --locked -p "$package" "$(option "$program")" -- --list </dev/null)
             echo "$tests" | sed -n 's/: test$//p' | while read -r test; do
                 grep -qxF "$package $program $test" $list || echo "$package $program $test $flags"
             done
         done >"$all"
+    awk -v share="$share" -v of="$of" 'NR % of == share % of' "$all" >"$its"
+    # If the time is up before the last one, somebody can see that some are missing.
+    echo "$(wc -l <"$its") tests in share $1, of $(wc -l <"$all") in no part"
+    [ -s "$its" ] || { echo "so there's nothing to measure" >&2; exit 1; }
     while read -r package program test flags; do
-        number=$((number + 1))
-        [ $((number % of)) -eq $((share % of)) ] || continue
         begin=$(date +%s)
         end=0
         out=$(MIRIFLAGS=$flags timeout 600 cargo +$nightly miri test --locked -p "$package" "$(option "$program")" -- \
@@ -92,9 +101,8 @@ measure() {
         unsupported) echo "$out" | sed -n 's/.*error: unsupported operation: /Miri lacks: /p' | sort -u ;;
         esac
         echo "time $(($(date +%s) - begin)) $result $package $program $test"
-    done <"$all"
-    rm "$all"
-    [ $number -gt 0 ] || { echo "each test is in a part" >&2; exit 1; }
+    done <"$its"
+    rm "$all" "$its"
     exit $red
 }
 if [ "$asked" = times ]; then measure "$2"; fi

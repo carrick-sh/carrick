@@ -282,7 +282,13 @@ p t only_miri_runs_it
 #!/bin/sh
 for test; do :; done
 case $test in
---list) printf '%s: test\\n' first last passes breaks stops ignored lacks lacks-and-breaks lacks-and-fails; exit ;;
+--list)
+    all='first last passes breaks stops ignored lacks lacks-and-breaks lacks-and-fails'
+    printf '%s: test\\n' $all
+    # Each order says them all, and none waits for another.
+    case $MIRIFLAGS in *many-seeds*) printf '%s: test\\n' last $all ;; esac
+    exit
+    ;;
 esac
 echo \"$test\" >>ran
 echo running 1 test
@@ -333,7 +339,7 @@ esac
     #[test]
     #[cfg(unix)]
     fn a_test_in_no_part_has_a_time() {
-        let list = "[one] -Zflag\np t first\np t last\nq whole *\n[mistakes]\n";
+        let list = "[one] -Zmiri-many-seeds=0..4\np t first\np t last\nq whole *\n[mistakes]\n";
         let (said, good, ran) = script(list, &["times", "1/1"]);
         let results = |said: &str| -> Vec<String> {
             let lines = said.lines().filter_map(|line| line.strip_prefix("time "));
@@ -351,7 +357,7 @@ esac
             "red p t lacks-and-breaks",
             "red p t lacks-and-fails",
         ];
-        assert_eq!(results(&said), all, "{said}");
+        assert_eq!(results(&said), all, "each of them once: {said}");
         assert_eq!(ran.lines().count(), all.len());
         assert!(
             !good && said.contains("a read of what has gone"),
@@ -364,7 +370,18 @@ esac
             let its: Vec<_> = (all.iter().skip(share - 1).step_by(4).copied()).collect();
             assert_eq!(results(&said), its, "{said}");
             let is_red = its.iter().any(|result| result.starts_with("red"));
-            assert_eq!(good, !is_red, "{said}")
+            assert_eq!(good, !is_red, "{said}");
+            // Whoever's time is up before the last one can see that some are missing.
+            let count = format!("{} tests in share {share}/4", its.len());
+            assert!(said.contains(&count), "{said}")
+        }
+        // Nobody has these. A machine that is asked for one would be green and have done nothing.
+        for share in ["8/12", "12/12", "0/4", "5/4", "4", "one/4", ""] {
+            let (said, good, ran) = script(list, &["times", share]);
+            assert!(
+                !good && ran.is_empty(),
+                "nobody has share {share:?}: {said}"
+            )
         }
     }
 
