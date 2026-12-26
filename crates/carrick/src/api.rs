@@ -651,7 +651,7 @@ pub enum Error {
     BadKernel(BadKernel),
     /// The kernel takes no payload that is longer than this.
     TooBig {
-        /// In bytes. For a Linux program, that is its file, its arguments and its environment together.
+        /// In bytes. For a Linux program, that is its arguments, its environment and the folder that it begins in, together.
         most: usize,
     },
     /// The file isn't a packed image: those are whole blocks of 2 MiB. Or it has another length than when this machine mapped
