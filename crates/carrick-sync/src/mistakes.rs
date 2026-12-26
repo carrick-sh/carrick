@@ -105,7 +105,9 @@ carrick_wire::mistakes! {
     LifoQueue => [
         "carrick-sync model::threads::many::served_in_order" says "a thread sleeps for ever",
         "carrick-ladder a_second_change_waits_for_one_that_gives_way"
-            says "the third one comes last"];
+            says "the third one comes last",
+        "carrick-sync gate::looks::futexes_do_as_a_list_does"
+            says "and should be"];
     /// A FIFO gate skips a first waiter that isn't ready yet.
     FifoSkipsFirst => ["carrick-sync model::threads::many::first_in_line_is_served_first"
         says "I10: the second in line overtook the first"];
@@ -150,7 +152,9 @@ carrick_wire::mistakes! {
         says "a thread sleeps for ever"];
     /// A requeue comes to the waiters that it has just put at the end of the same queue.
     RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
-        says "I9: a waiter was moved more than once"];
+        says "I9: a waiter was moved more than once",
+        "carrick-sync gate::looks::futexes_do_as_a_list_does"
+            says "how many have moved"];
     /// A requeue ends at the waiter that was the last one, but only if that one moves too.
     TheLastWaiterMustMove => ["carrick-sync model::threads::many::requeue_to_the_same_word"
         says "I9: a waiter was moved more than once"];
