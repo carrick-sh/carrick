@@ -285,9 +285,10 @@ impl Sequence {
     }
 }
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
-/// Goes round until the kernel ends this, and says whether it has. If it never does, that is after far more rounds than anybody needs.
+/// Some seconds of adding. If the kernel hasn't done anything by then, it never does.
+const MOST: u64 = 2_000_000_000;
+/// Goes round until the kernel ends this, and says whether it has.
 fn is_ended(area: &Area, which: u64) -> bool {
-    const MOST: u64 = 10_000_000_000;
     ROUNDS.store(0, Ordering::SeqCst);
     // SAFETY: both places are there, and the sequence uses only registers that a call may use.
     unsafe { goes_round(&raw const ROUNDS, &raw const area.sequence, which, MOST) == 1 }
@@ -353,9 +354,13 @@ fn sequences() {
     // It never ends, and is on the CPU where this thread is now.
     Thread::new(computes, 0);
     say_ended(is_ended(&AREA, at(&sequence)), &AREA);
+    // It makes no call meanwhile: only whoever loses the CPU in the middle of its own code has to be in no sequence.
     AREA.sequence.store(at(&sequence), Ordering::SeqCst);
-    until(|| AREA.sequence.load(Ordering::SeqCst) == 0);
-    title(b"  it says that it's in a sequence, and isn't. Then rseq_cs is 0 later");
+    let is_so = (0..MOST).any(|_| AREA.sequence.load(Ordering::Relaxed) == 0);
+    say(
+        b"  it says that it's in a sequence, and isn't. Then rseq_cs is 0 later ",
+        is_so.into(),
+    );
     must(AREA.unregisters());
 
     title(b"a sequence that is none. The end of a child that");
