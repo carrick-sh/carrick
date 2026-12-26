@@ -208,13 +208,13 @@ pub(crate) fn check_controls(
         if ctx.legacy_features & (1 << 28) == 0 || ctx.cr4 & (1 << 18) == 0 || ctx.xcr0 & 6 != 6 {
             return Err(X86Exception::invalid_opcode(ip));
         }
-    } else if ctx.cr0 & 4 != 0 || ctx.cr4 & (1 << 9) == 0 {
-        return Err(X86Exception::invalid_opcode(ip));
+        if ctx.cr0 & 8 != 0 {
+            return Err(X86Exception::device_not_available(ip));
+        }
+        Ok(())
+    } else {
+        crate::context::check_legacy_sse_controls(ctx, ip, true)
     }
-    if ctx.cr0 & 8 != 0 {
-        return Err(X86Exception::device_not_available(ip));
-    }
-    Ok(())
 }
 
 fn native_gpr(insn: &Instruction, operand: u32) -> Register {
@@ -1141,7 +1141,7 @@ mod tests {
             let mut ctx = SoftCpuContext::new(&carrick_soft::ExtentTable::new()).unwrap();
             ctx.legacy_features = (1 << 28) | (1 << 9) | (1 << 20);
             ctx.extended_features = 1 << 5;
-            ctx.cr4 = (1 << 18) | (1 << 9);
+            ctx.cr4 = (1 << 18) | crate::privileged::CR4_OSFXSR;
             ctx.xcr0 = 7;
             ctx.cr0 = 0;
             ctx.fxsave.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());

@@ -1337,7 +1337,8 @@ impl SoftCpuContext {
             || self.interrupt_shadow
             || (self.dr[7] & 0xff) != 0
             || (self.cr0 & 0xc) != 0
-            || (!wrong!(MidBlockSseRunsWithoutOsfxsr) && (self.cr4 & (1 << 9)) == 0)
+            || (!wrong!(MidBlockSseRunsWithoutOsfxsr)
+                && (self.cr4 & crate::privileged::CR4_OSFXSR) == 0)
     }
 
     #[inline]
@@ -2183,9 +2184,14 @@ pub(crate) fn after_exceptions(mxcsr: u32, status: u32) -> (u32, bool) {
 /// Intel SDM Vol. 3A §13.1.4 / Table 13-1: legacy SSE instructions accessing XMM/MXCSR raise
 /// `#UD` when `CR0.EM == 1` or `CR4.OSFXSR == 0`, taking priority over `CR0.TS == 1` (`#NM`).
 #[inline]
-pub(crate) fn check_legacy_sse_controls(ctx: &SoftCpuContext, ip: u64) -> Result<(), X86Exception> {
-    let osfxsr_clear = (ctx.cr4 & (1 << 9)) == 0 && !wrong!(OldSseRunsWithoutOsfxsr);
-    if (ctx.cr0 & (1 << 2)) != 0 || osfxsr_clear {
+pub(crate) fn check_legacy_sse_controls(
+    ctx: &SoftCpuContext,
+    ip: u64,
+    enforce_osfxsr: bool,
+) -> Result<(), X86Exception> {
+    if (ctx.cr0 & (1 << 2)) != 0
+        || (enforce_osfxsr && (ctx.cr4 & crate::privileged::CR4_OSFXSR) == 0)
+    {
         return Err(X86Exception::invalid_opcode(ip));
     }
     if (ctx.cr0 & (1 << 3)) != 0 {
@@ -2200,7 +2206,6 @@ fn step_fp(
     ip: u64,
     execute: FpLeafFn,
 ) -> Result<(), X86Exception> {
-    check_legacy_sse_controls(ctx, ip)?;
     let mut run = FpRun {
         working: ctx.fxsave.clone(),
         host: FxsaveArea::default(),
@@ -2289,7 +2294,6 @@ pub(crate) fn step_maskmov(
     insn: &Instruction,
     ip: u64,
 ) -> Result<(), X86Exception> {
-    check_legacy_sse_controls(ctx, ip)?;
     let regs: Vec<_> = (0..insn.op_count())
         .filter(|&i| insn.op_kind(i) == OpKind::Register)
         .map(|i| insn.op_register(i))

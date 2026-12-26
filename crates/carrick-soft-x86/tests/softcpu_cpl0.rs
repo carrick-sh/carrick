@@ -1608,7 +1608,9 @@ fn old_sse_instructions_raise_ud_without_osfxsr() {
         assert_eq!(cpu.context().read_xmm(0), 0x1234);
     }
 
-    // Instructions that must keep working while CR4.OSFXSR == 0.
+    // Instructions that must keep working while CR4.OSFXSR == 0 (including VEX forms).
+    const CR0_EM: u64 = 1 << 2;
+    const CR4_OSXSAVE: u64 = 1 << 18;
     let allowed: &[(&str, &[u8])] = &[
         ("movnti", &[0x48, 0x0f, 0xc3, 0x03]),
         ("pause", &[0xf3, 0x90]),
@@ -1626,6 +1628,7 @@ fn old_sse_instructions_raise_ud_without_osfxsr() {
         ("mmx emms", &[0x0f, 0x77]),
         ("crc32", &[0xf2, 0x0f, 0x38, 0xf1, 0xc2]),
         ("popcnt", &[0xf3, 0x48, 0x0f, 0xb8, 0xc2]),
+        ("vmaskmovdqu", &[0xc5, 0xf9, 0xf7, 0xc1]),
     ];
 
     let mut code = Vec::new();
@@ -1640,12 +1643,15 @@ fn old_sse_instructions_raise_ud_without_osfxsr() {
     mem.write_gpa(data.raw() + 0x40, &0xdead_beefu32.to_le_bytes());
     {
         let ctx = cpu.context_mut();
-        ctx.cr4 &= !CR4_OSFXSR;
+        ctx.cr4 = (ctx.cr4 | CR4_OSXSAVE) & !CR4_OSFXSR;
+        ctx.xcr0 = 7;
         ctx.gpr[reg::RAX] = 0x1122_3344_5566_7788;
         ctx.gpr[reg::RBX] = DATA_VA;
         ctx.gpr[reg::RDX] = 0x00ff_00ff;
         ctx.gpr[reg::RSI] = DATA_VA + 0x40;
         ctx.gpr[reg::RDI] = DATA_VA + 0x80;
+        ctx.write_xmm(0, 0x42);
+        ctx.write_xmm(1, 0x80);
     }
     for (name, off, len) in offsets {
         let expected_next = CODE_VA + off + len;
@@ -1664,6 +1670,63 @@ fn old_sse_instructions_raise_ud_without_osfxsr() {
         0xdead_beef,
         "string MOVSD"
     );
+    assert_eq!(mem.read_gpa(data.raw() + 0x84, 1)[0], 0x42, "VMASKMOVDQU");
+
+    // VEX forms are gated by CR4.OSXSAVE/XCR0 (and CR0.TS), not by CR4.OSFXSR or CR0.EM.
+    let vex_cases: &[(&str, &[u8])] = &[
+        ("vmaskmovdqu", &[0xc5, 0xf9, 0xf7, 0xc1]),
+        ("vmovdqu store", &[0xc5, 0xfa, 0x7f, 0x03]),
+        ("vpxor", &[0xc5, 0xf1, 0xef, 0xc1]),
+        ("vldmxcsr", &[0xc5, 0xf8, 0xae, 0x13]),
+        ("vstmxcsr", &[0xc5, 0xf8, 0xae, 0x1b]),
+    ];
+    for &(name, bytes) in vex_cases {
+        for &(mode, osfxsr, em) in &[
+            ("usual controls", true, false),
+            ("OSFXSR=0", false, false),
+            ("EM=1", true, true),
+            ("OSFXSR=0 and EM=1", false, true),
+        ] {
+            let mut vex_code = Vec::from(bytes);
+            vex_code.push(0xf4);
+            let (mut cpu, mut mem, data) =
+                setup_cpl0_cpu(&vex_code, Box::new(GuestCpuidView::default()));
+            mem.write_gpa(data.raw(), &0x1f80u32.to_le_bytes());
+            {
+                let ctx = cpu.context_mut();
+                ctx.cr4 = (ctx.cr4 | CR4_OSXSAVE) & !CR4_OSFXSR;
+                if osfxsr {
+                    ctx.cr4 |= CR4_OSFXSR;
+                }
+                ctx.cr0 = (ctx.cr0 & !CR0_EM) | if em { CR0_EM } else { 0 };
+                ctx.xcr0 = 7;
+                ctx.gpr[reg::RBX] = DATA_VA;
+                ctx.gpr[reg::RDI] = DATA_VA + 0x100;
+                ctx.write_xmm(0, 0x55);
+                ctx.write_xmm(1, 0x80);
+            }
+            let hlt_rip = CODE_VA + bytes.len() as u64;
+            let mut exit = cpu.step_block(&mut mem).unwrap();
+            if exit == (SoftCpuExit::Continue { next_rip: hlt_rip }) {
+                exit = cpu.step_block(&mut mem).unwrap();
+            }
+            assert_eq!(
+                exit,
+                SoftCpuExit::Hlt {
+                    rip: hlt_rip,
+                    next_rip: hlt_rip + 1,
+                },
+                "{name} must run under {mode}, got {exit:?}"
+            );
+            if name == "vmaskmovdqu" {
+                assert_eq!(
+                    mem.read_gpa(data.raw() + 0x100, 1)[0],
+                    0x55,
+                    "vmaskmovdqu under {mode}"
+                );
+            }
+        }
+    }
 }
 
 /// Old SSE in the middle of a block (both cold and previously warmed/chained with OSFXSR=1 before

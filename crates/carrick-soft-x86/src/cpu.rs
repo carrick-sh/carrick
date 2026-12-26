@@ -1448,7 +1448,11 @@ impl Engine<'_> {
         gateway: GatewayTrampolines,
     ) -> Result<Launched, EmitError> {
         if prepared.first_is_legacy_xmm
-            && let Err(exc) = crate::context::check_legacy_sse_controls(self.ctx, planned.start)
+            && let Err(exc) = crate::context::check_legacy_sse_controls(
+                self.ctx,
+                planned.start,
+                !wrong!(OldSseRunsWithoutOsfxsr),
+            )
         {
             return self.raise(exc).map(Launched::Refused);
         }
@@ -1599,21 +1603,22 @@ impl Engine<'_> {
                         })
                     }
                     SensitiveOp::Ldmxcsr | SensitiveOp::Stmxcsr => {
-                        if raw.encoding() == iced_x86::EncodingKind::VEX
-                            && (self.ctx.legacy_features & (1 << 28) == 0
+                        if raw.encoding() == iced_x86::EncodingKind::VEX {
+                            if self.ctx.legacy_features & (1 << 28) == 0
                                 || self.ctx.cr4 & (1 << 18) == 0
-                                || self.ctx.xcr0 & 6 != 6)
-                        {
-                            return self.raise(X86Exception::invalid_opcode(va));
-                        }
-                        if raw.encoding() != iced_x86::EncodingKind::VEX
-                            && ((self.ctx.cr0 & (1 << 2)) != 0
-                                || (!wrong!(MxcsrIgnoresOsfxsr) && (self.ctx.cr4 & (1 << 9)) == 0))
-                        {
-                            return self.raise(X86Exception::invalid_opcode(va));
-                        }
-                        if (self.ctx.cr0 & (1 << 3)) != 0 {
-                            return self.raise(X86Exception::device_not_available(va));
+                                || self.ctx.xcr0 & 6 != 6
+                            {
+                                return self.raise(X86Exception::invalid_opcode(va));
+                            }
+                            if (self.ctx.cr0 & (1 << 3)) != 0 {
+                                return self.raise(X86Exception::device_not_available(va));
+                            }
+                        } else if let Err(exc) = crate::context::check_legacy_sse_controls(
+                            self.ctx,
+                            va,
+                            !wrong!(MxcsrIgnoresOsfxsr),
+                        ) {
+                            return self.raise(exc);
                         }
                         let ea = match Linear::of(raw, self.ctx).checked(4, va) {
                             Ok(ea) => ea,
