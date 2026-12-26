@@ -44,6 +44,8 @@ const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const FD_CLOEXEC: u64 = 1;
 /// Options of `wait4`: only a child that sends no SIGCHLD, and any child.
+const GETPGID: u64 = number(121, 155);
+const GETSID: u64 = number(124, 156);
 const WCLONE: u64 = 0x8000_0000;
 const WALL: u64 = 0x4000_0000;
 
@@ -615,6 +617,102 @@ fn vfork(path: &CStr) {
     must(child);
     ended(child as u64, 0);
     thread.join();
+    vfork_and_threads()
+}
+/// The page says that the parent goes on when the child has ended or has another program. It doesn't say what that means if the child has a
+/// thread of its own, or if somebody else ends the process that waits.
+fn vfork_and_threads() {
+    /// The child's thread, or its first one, has something to wait for. If nobody ever comes, it goes on after so many seconds, and the
+    /// answers differ.
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    static AFTER: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn waits_for_the_word(_: u64) {
+        let a_long_time = [10u64, 0];
+        let args = [&raw const WORD as u64, 0, 0, a_long_time.as_ptr() as u64];
+        if WORD.load(Ordering::SeqCst) == 0 {
+            call(FUTEX, args);
+        }
+        AFTER.store(1, Ordering::SeqCst)
+    }
+    let after = || AFTER.load(Ordering::SeqCst).into();
+    title(b"  its child has a thread, and leaves alone");
+    extern "C" fn leaves_its_thread(_: u64) {
+        Thread::new(waits_for_the_word, 0);
+    }
+    let kind = CLONE_VFORK | CLONE_VM | SIGCHLD;
+    let child = must(clone_does(kind, [0; 3], leaves_its_thread, 0));
+    say(
+        b"    its thread is through before this one goes on ",
+        after(),
+    );
+    say(
+        b"    the child has ended ",
+        call(WAIT4, [child, 0, WNOHANG]),
+    );
+    WORD.store(1, Ordering::SeqCst);
+    must(call(FUTEX, [&raw const WORD as u64, 1, 1]));
+    ended(child, 0);
+
+    title(b"  its child has a thread, and that leaves alone");
+    DONE.store(0, Ordering::SeqCst);
+    extern "C" fn nothing_at_all(_: u64) {}
+    extern "C" fn outlives_its_thread(_: u64) {
+        Thread::new(nothing_at_all, 0).join();
+        a_while();
+        DONE.store(1, Ordering::SeqCst)
+    }
+    let child = must(clone_does(kind, [0; 3], outlives_its_thread, 0));
+    say(
+        b"    the child is through before this one goes on ",
+        DONE.load(Ordering::SeqCst).into(),
+    );
+    ended(child, 0);
+
+    title(b"  a process waits for its child, and another thread of it says 7 with `exit_group`");
+    struct Ends {
+        /// The child is there.
+        begun: (Reader, Writer),
+        /// Its parent has ended.
+        over: (Reader, Writer),
+        /// What the child says then.
+        seen: (Reader, Writer),
+    }
+    let ends = Ends {
+        begun: Pipe::ends(),
+        over: Pipe::ends(),
+        seen: Pipe::ends(),
+    };
+    extern "C" fn ends_them(ends: u64) {
+        // SAFETY: the first thread has it on its stack, and stays in its call.
+        let ends = unsafe { &*(ends as *const Ends) };
+        ends.begun.0.take();
+        exit(7)
+    }
+    extern "C" fn goes_on(ends: u64) {
+        // SAFETY: as above, and the memory stays as long as this one has it.
+        let ends = unsafe { &*(ends as *const Ends) };
+        let parent = must(call(GETPPID, []));
+        ends.begun.1.give(1);
+        ends.over.0.take();
+        let has_another = is(call(GETPPID, []), parent) == 0;
+        ends.seen.1.give(has_another.into())
+    }
+    let process = fork();
+    if process == 0 {
+        let ends = &raw const ends as u64;
+        Thread::new(ends_them, ends);
+        clone_does(kind, [0; 3], goes_on, ends);
+        exit(1)
+    }
+    // Or this one would wait for a child that is gone.
+    let Ends { over, seen, .. } = ends;
+    seen.1.close();
+    say(b"    its end ", end_of(process).into());
+    over.1.give(1);
+    say(
+        b"    its child goes on, and has another parent ",
+        seen.0.take(),
+    )
 }
 /// The end of a pipe, for the program that runs after an `execve`.
 const FOR_LATER: u64 = 100;
@@ -830,12 +928,46 @@ fn threads(path: &CStr) {
         b"    and this one's is still the old one ",
         (tls() != own).into(),
     );
+    let id = begin(CLONE_SETTLS, KERNELS);
+    say(b"  an address that no program can have ", id.min(1));
     let thread = begin(SIGCHLD, 0);
     say(
         b"  one that says SIGCHLD has another process ",
         (get(&PROCESS) != me).into(),
     );
     say(b"    a wait for it ", wait(thread, WALL));
+
+    title(b"calls that want a process, or a thread, and get the number of one that isn't its process's first");
+    static ENOUGH: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn waits(_: u64) {
+        while ENOUGH.load(Ordering::SeqCst) == 0 {
+            call(FUTEX, [&raw const ENOUGH as u64]);
+        }
+    }
+    let thread = Thread::new(waits, 0);
+    let id = thread.id;
+    let own = |which| must(call(which, [0]));
+    say(b"  getpgid ", is(call(GETPGID, [id]), own(GETPGID)));
+    say(b"  getsid ", is(call(GETSID, [id]), own(GETSID)));
+    say(b"  setpgid ", call(SETPGID, [id, 0]));
+    say(
+        b"    into the group with this number ",
+        call(SETPGID, [0, id]),
+    );
+    const RLIMIT_NOFILE: u64 = 7;
+    let mut limits = [0u64; 2];
+    let args = [id, RLIMIT_NOFILE, 0, limits.as_mut_ptr() as u64];
+    say(b"  prlimit64 ", call(PRLIMIT64, args));
+    let mut list = [0u64; 2];
+    let [head, len] = [0, 1].map(|which| &raw mut list[which] as u64);
+    say(
+        b"  get_robust_list ",
+        call(GET_ROBUST_LIST, [id, head, len]),
+    );
+    say(b"  a wait for it ", wait(id as i64, WALL));
+    ENOUGH.store(1, Ordering::SeqCst);
+    must(call(FUTEX, [&raw const ENOUGH as u64, 1, 1]));
+    thread.join();
 
     title(b"a thread asks for a child");
     static CHILD: AtomicU64 = AtomicU64::new(0);

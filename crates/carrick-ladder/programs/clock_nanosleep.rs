@@ -110,6 +110,9 @@ fn clocks() {
         (b"  CLOCK_MONOTONIC_RAW ", 4),
         (b"  CLOCK_REALTIME_COARSE ", 5),
         (b"  CLOCK_MONOTONIC_COARSE ", 6),
+        // They wake a machine that sleeps, so whoever asks needs CAP_WAKE_ALARM.
+        (b"  CLOCK_REALTIME_ALARM ", 8),
+        (b"  CLOCK_BOOTTIME_ALARM ", 9),
         (b"  10 ", 10),
         (b"  1000 ", 1000),
         (b"  2^31 - 1 ", i32::MAX as u64),
