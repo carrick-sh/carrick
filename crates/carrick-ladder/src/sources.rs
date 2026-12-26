@@ -327,7 +327,11 @@ fn read(
 ) -> io::Result<()> {
     let text = fs::read_to_string(file)
         .map_err(|why| io::Error::new(why.kind(), format!("{}: {why}", file.display())))?;
-    let mut lines = text.lines().zip(1..);
+    let within = begin_within_words(&text);
+    let mut lines = (text.lines().zip(1..))
+        .zip(&within)
+        .filter(|(_, within)| !**within || wrong!(WordsAreCode))
+        .map(|(line, _)| line);
     let (mut now, mut around) = (whole, Vec::new());
     let mut attributes = Attributes::default();
     while let Some((line, number)) = lines.next() {
@@ -430,7 +434,7 @@ fn read(
                 of: now.of.clone(),
                 there,
                 ignored,
-                code: function(&text, number),
+                code: function(&text, &within, number),
                 no_mistake,
             })
         }
@@ -438,10 +442,15 @@ fn read(
     Ok(())
 }
 /// The function that begins in this line, the first one being 1, without its comments. rustfmt has put its last brace below its first word.
-fn function(text: &str, number: usize) -> String {
+fn function(text: &str, within: &[bool], number: usize) -> String {
     let mut code = String::new();
     let mut end = None;
-    for line in text.lines().skip(number - 1) {
+    for (line, within) in text.lines().zip(within).skip(number - 1) {
+        if *within {
+            code += line;
+            code.push('\n');
+            continue;
+        }
         let its = line.trim();
         let left = line.len() - line.trim_start().len();
         let end = *end.get_or_insert(left);
@@ -454,6 +463,69 @@ fn function(text: &str, number: usize) -> String {
         }
     }
     code
+}
+/// Which lines begin within a string that began further up. Such a string can hold a whole source file, and that isn't ours.
+fn begin_within_words(text: &str) -> Vec<bool> {
+    /// What ends the string that we are in: a quote and so many `#`. A plain one has none, and a backslash hides its next character.
+    enum Now {
+        Code,
+        Plain,
+        Raw(String),
+    }
+    let mut now = Now::Code;
+    let mut all = Vec::new();
+    for line in text.lines() {
+        all.push(!matches!(now, Now::Code));
+        let mut rest = line;
+        loop {
+            let after = |at: usize| rest.get(at..).unwrap_or("");
+            (now, rest) = match now {
+                Now::Code => {
+                    let Some(at) = rest.find(['"', '\'', '/']) else {
+                        now = Now::Code;
+                        break;
+                    };
+                    let (before, its) = rest.split_at(at);
+                    if its.starts_with("//") {
+                        now = Now::Code;
+                        break;
+                    }
+                    let letter = before.trim_end_matches('#');
+                    if its.starts_with('"') && letter.ends_with('r') {
+                        let marks = before.len() - letter.len();
+                        (Now::Raw(format!("\"{}", "#".repeat(marks))), after(at + 1))
+                    } else if its.starts_with('"') {
+                        (Now::Plain, after(at + 1))
+                    } else if its.starts_with("'\\") || its.starts_with("'\"'") {
+                        (Now::Code, after(at + 3))
+                    } else {
+                        // The quote of a lifetime, or of a letter that is no quote itself.
+                        (Now::Code, after(at + 1))
+                    }
+                }
+                Now::Plain => match rest.find(['"', '\\']) {
+                    None => {
+                        now = Now::Plain;
+                        break;
+                    }
+                    Some(at) if after(at).starts_with('"') => (Now::Code, after(at + 1)),
+                    // It hides one character, and at the end of a line that is the end.
+                    Some(at) => {
+                        let hidden = after(at + 1).chars().next().map_or(0, char::len_utf8);
+                        (Now::Plain, after(at + 1 + hidden))
+                    }
+                },
+                Now::Raw(end) => match rest.find(&end) {
+                    None => {
+                        now = Now::Raw(end);
+                        break;
+                    }
+                    Some(at) => (Now::Code, after(at + end.len())),
+                },
+            }
+        }
+    }
+    all
 }
 /// `a/../b` is `b`, as git writes it.
 fn without_dots(path: &Path) -> PathBuf {

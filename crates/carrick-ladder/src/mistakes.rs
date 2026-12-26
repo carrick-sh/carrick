@@ -291,6 +291,8 @@ carrick_wire::mistakes! {
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.
     AnyStepWillDo => ["carrick-ladder a_test_that_nobody_runs_is_named" says "that step doesn't run it"];
+    /// A brace in a string of several lines ends the module around it, so all tests behind that have wrong names.
+    WordsAreCode => ["carrick-ladder what_a_string_says_is_no_test" says "a string is code"];
     /// A file of tests says at its top that it's only for Linux, and nobody reads that. So a mistake may need one of them on a Mac.
     AWholeFileIsEverywhere => ["carrick-ladder a_test_that_a_mac_lacks_is_named" says "nobody misses it"];
     /// A test in a module is read as one beside it. So no list names it as we do, and whatever is wrong with it stays unseen.
