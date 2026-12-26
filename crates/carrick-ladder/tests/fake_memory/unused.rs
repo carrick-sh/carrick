@@ -1901,3 +1901,53 @@ fn a_left_behind_search_beside_a_fork() {
         })
     })
 }
+
+/// A fork settles unshared `left_behind` turns before sharing the block with its child (#5045).
+#[test]
+fn a_fork_settles_unshared_left_behind() {
+    alone("unused::a_fork_settles_unshared_left_behind", || {
+        once(SMALL, |cx| {
+            let parent = Active::own(cx);
+            map(cx, &parent, Some(pages(0, 1).start), 65, WRITE).expect("room");
+            // Touch in reverse order so `#4821` brings no extra `unused` pages.
+            for page in (0..65u64).rev() {
+                write(cx, &parent, pages(page, 1).start, (page % 250 + 1) as u8).expect("written");
+            }
+            let first_child = shared_tests::fork(cx, &parent);
+            let others = all_frames(cx);
+            unmap(cx, &parent, pages(1, 64)).expect("unmap needs no memory");
+            cx.drain();
+            // First child exits: block 0 is now unshared with 64 `left_behind` pages, and no search has run yet.
+            drop(first_child);
+            cx.drain();
+            drop(others);
+            cx.drain();
+
+            // Keep 16 frames free so the fork succeeds without hitting OOM; the fork itself must settle the
+            // 64 unshared `left_behind` pages before sharing block 0 with `second_child`.
+            let mut others = all_frames(cx);
+            drop(others.split_off(others.len() - 16));
+            cx.drain();
+            let spare_before = memory().frames.free(&mut cx.at.lend()).0;
+            let second_child = shared_tests::fork(cx, &parent);
+            cx.drain();
+            let spare_after = memory().frames.free(&mut cx.at.lend()).0;
+            assert!(
+                spare_after > spare_before + 48,
+                "fork settles unshared left-behind pages before sharing (before={spare_before}, after={spare_after})"
+            );
+            assert_eq!(glances(0), Some(1), "parent kept page 0");
+            let parent = parent.leave();
+            drop(others);
+            cx.drain();
+            Active::with(cx, &second_child, |cx, child| {
+                let got =
+                    shared_tests::read(cx, child, pages(0, 1).start).expect("child reads page 0");
+                assert_eq!(got.0, 1, "child kept page 0");
+            });
+            drop((second_child, parent));
+            cx.drain();
+            nothing_is_out(cx, "a fork settles unshared left-behind")
+        })
+    })
+}

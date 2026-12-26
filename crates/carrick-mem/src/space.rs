@@ -2363,6 +2363,12 @@ impl<S: Sys> Space<S> {
                                             steps += self.settles_one(at, ours, nr);
                                             next = nr
                                         }
+                                    } else if wrong!(AForkSharesUnsharedLeftBehind) {
+                                        let place = match half.block_room.take() {
+                                            Some(place) => place,
+                                            None => Vacant::at_once(at).map_err(Lacks::List)?,
+                                        };
+                                        theirs.front.add(nr, place, Block::new(List::share(&list)))
                                     } else {
                                         steps += self.settles_one(at, ours, nr);
                                         next = nr

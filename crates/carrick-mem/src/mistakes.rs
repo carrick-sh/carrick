@@ -389,6 +389,27 @@ carrick_wire::mistakes! {
     AListAloneDoesntWake => [
         "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
         "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+    /// Marking a list ignores that the other owner already dropped to one, leaving a stale mark and sending no wake (#5045).
+    AMarkIgnoresAlone => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "either mark or drop-to-one notifies, exactly once"];
+    /// Dropping a marked list from two owners to one forgets to report `MarkedAlone`, so nobody hears of it (#5045).
+    ADropToOneIgnoresMark => [
+        "carrick-mem frames::model::holds::mark_beside_drop_to_one"
+            says "either mark or drop-to-one notifies, exactly once",
+        "carrick-ladder unused::pages_unmapped_without_memory_come_back"
+            says "left-behind pages that came back"];
+    /// Dropping a marked list from two owners to one leaves `MARKED` set on count 1 (#5045).
+    ADropToOneLeavesMark => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "an alone list carries no stale mark"];
+    /// Marking a list uses relaxed atomic ordering instead of `AcqRel`/`Acquire` (#5045).
+    AMarkIsRelaxed => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
+        says "Causality violation"];
+    /// Forking a shared marked block shares blindly without checking whether the other owner just dropped to one (#5045).
+    AShareDoesntCheckIfStillShared => ["carrick-mem frames::model::holds::fork_beside_drop_to_one"
+        says "a shared left-behind block lost its mark"];
+    /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
+    AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
+        says "fork settles unshared left-behind pages before sharing"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
         "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
