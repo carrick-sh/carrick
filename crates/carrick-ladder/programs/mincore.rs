@@ -19,6 +19,19 @@ const PRIVATE: u64 = 2;
 const PRIVATE_ANONYMOUS: u64 = 0x22;
 const SHARED_ANONYMOUS: u64 = 0x21;
 const ONE: u64 = PAGE as u64;
+/// Where the user half may end, the highest first. That is up to the CPU and to how Linux was built. On x86-64 it has 56 bits or 47, less a
+/// page. On arm64 it has 52 or 48. On carrick it has 47 on both, less a page.
+const ENDS: [u64; 7] = [
+    (1 << 56) - ONE,
+    1 << 52,
+    (1 << 52) - ONE,
+    1 << 48,
+    (1 << 48) - ONE,
+    1 << 47,
+    (1 << 47) - ONE,
+];
+/// A byte that is in the user half on both. Nothing is there.
+const FAR_UP: u64 = (1 << 47) - ONE - 1;
 /// In the top byte, where arm64 lets a program keep a mark of its own. Not every call then looks away.
 const MARK: u64 = 1 << 62;
 
@@ -68,12 +81,14 @@ fn mistakes() {
         (b"  no page ", at, 0, to),
         (b"  no page in a hole ", hole, 0, to),
         (b"  no page, and no place ", at, 0, NOWHERE),
+        (b"  no page, and a place of the kernel ", at, 0, KERNELS),
         (b"  no page of the kernel ", KERNELS, 0, to),
         (b"  an address with a mark ", at | MARK, ONE, to),
         (b"  a place with a mark ", at, ONE, to | MARK),
         (b"  a hole ", hole, ONE, to),
         (b"  a hole, and no place ", hole, ONE, NOWHERE),
         (b"  a hole, and a place of the kernel ", hole, ONE, KERNELS),
+        (b"  a hole, and a place far up ", hole, ONE, FAR_UP),
         (b"  no place ", at, ONE, NOWHERE),
         (b"  a place of the kernel ", at, ONE, KERNELS),
         (b"  a place that one may only read ", at, ONE, read_only),
@@ -86,12 +101,8 @@ fn mistakes() {
         ),
         (b"  the whole of what can be asked ", 0, u64::MAX, to),
         (b"  from here to the end ", at, u64::MAX, to),
-        (
-            b"  up to the end of its half ",
-            at,
-            (1 << 47) - ONE - at,
-            to,
-        ),
+        // A byte for each of these has room behind `at`, wherever that is. It wouldn't behind `to`, because the stack may be at the end.
+        (b"  up to the end of its half ", at, FAR_UP + 1 - at, at),
     ] {
         say(words, call(MINCORE, [from, len, to]));
     }
@@ -99,6 +110,27 @@ fn mistakes() {
         b"  has anybody written where one may only read ",
         changed_where_one_may_only_read(),
     );
+}
+/// For no page, a place may be anywhere up to the end of the user half. That is how this finds the end.
+fn at_the_end() {
+    title(b"at the end of the user half");
+    let hole = map(1, PRIVATE_ANONYMOUS);
+    must(call(MUNMAP, [hole, ONE]));
+    let asks = |pages: u64, to: u64| call(MINCORE, [hole, pages * ONE, to]);
+    let is_it = |end: &u64| asks(0, *end) == 0 && asks(0, end + 1) != 0;
+    let Some(end) = ENDS.into_iter().find(is_it) else {
+        return title(b"  nobody knows where that is");
+    };
+    say(
+        b"  no page, and a place one byte further ",
+        asks(0, end + 1),
+    );
+    say(b"  a hole, and a place for it ", asks(1, end - 1));
+    say(
+        b"  a hole of two pages, and a place for one ",
+        asks(2, end - 1),
+    );
+    say(b"  the same, and a place for two ", asks(2, end - 2));
 }
 fn its_own() {
     title(b"new memory");
@@ -129,6 +161,37 @@ fn its_own() {
     see_which(b"  behind it ", at + 4 * ONE, 4 * ONE);
     must(call(MPROTECT, [at + 5 * ONE, ONE, 1]));
     see_which(b"  over two borders ", at + 4 * ONE, 4 * ONE);
+}
+/// Whoever answers this may do so in several steps. So what is far behind the first page has to be right too, and at its own place. Of the
+/// pages it touches the last one first, and none beside another. Then nobody has a reason to bring more than these.
+fn a_long_one() {
+    const PAGES: usize = 200;
+    const TOUCHED: [usize; 9] = [0, 2, 63, 65, 127, 130, 150, 191, 199];
+    /// All that is said of this many pages, and one more place that nobody may write to.
+    fn says(words: &[u8], at: u64, pages: usize) {
+        let mut said = [OLD; PAGES + 1];
+        let answer = call(MINCORE, [at, pages as u64 * ONE, said.as_mut_ptr() as u64]);
+        say(words, answer);
+        let first = |sign: u8, from: usize| (from..=PAGES).find(|&n| said[n] == sign);
+        let mut next = first(1, 0);
+        while let Some(page) = next {
+            say(b"    it has page ", page as i64);
+            next = first(1, page + 1)
+        }
+        let has = |sign: u8| said.iter().filter(|one| **one == sign).count() as i64;
+        say(b"    so many not ", has(0));
+        say(b"    nothing is said of the last ", has(OLD));
+        say(b"    from ", first(OLD, 0).map_or(-1, |n| n as i64));
+    }
+    title(b"many pages");
+    let at = map(PAGES as u64, PRIVATE_ANONYMOUS);
+    for page in TOUCHED.into_iter().rev() {
+        touch(at + page as u64 * ONE)
+    }
+    says(b"  200 ", at, PAGES);
+    says(b"  129 ", at, 129);
+    must(call(MUNMAP, [at + 140 * ONE, ONE]));
+    says(b"  a hole at 140 ", at, PAGES);
 }
 /// The pages of a program are its child's too, from the first moment on.
 fn a_child() {
@@ -168,7 +231,9 @@ fn a_file(own: *const u8) {
 
 fn main(start: Start) {
     mistakes();
+    at_the_end();
     its_own();
+    a_long_one();
     a_child();
     a_file(start.path.as_ptr().cast());
 }

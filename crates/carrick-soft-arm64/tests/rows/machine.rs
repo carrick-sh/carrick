@@ -193,8 +193,9 @@ impl Machine {
             machine.put(entry_of(page), if page == WINDOW { 0 } else { leaf(page) });
         }
 
-        let mut words = vec![0xc8df_fc09_u32, 0xd503_3fdf, 0x1400_0010]; // ldar x9, [x0]; isb; b .+64
-        words.resize(2 + 16, 0);
+        // ldar x9, [x0]; dsb ishld; isb; b .+64
+        let mut words = vec![0xc8df_fc09_u32, 0xd503_399f, 0xd503_3fdf, 0x1400_0010];
+        words.resize(3 + 16, 0);
         for number in 0..64 {
             words.extend([0x5280_000f | number << 5, 0xd65f_03c0]); // movz w15, #number; ret
         }
@@ -222,19 +223,46 @@ impl Machine {
         at - BASE + self.base
     }
 
+    /// Per-CPU 64-byte slot inside [`SH`]: flags for `await`, or up to 16 packed wrong answers (`diff | (bound << 8)`)
+    /// recorded by `call`.
+    fn slot(id: usize) -> u64 {
+        SH + 256 + 64 * id as u64
+    }
+
+    /// Reads the wrong answers (`diff | (bound << 8)`) recorded by `call` in each CPU's slot.
+    pub fn wrong_code_samples(&self, said: &[Said]) -> Vec<u32> {
+        const MAX_SAMPLES: usize = 16;
+        let mut samples = Vec::new();
+        for (id, cpu) in said.iter().enumerate() {
+            let count = usize::try_from(cpu.wrong)
+                .unwrap_or(MAX_SAMPLES)
+                .min(MAX_SAMPLES);
+            if count == 0 {
+                continue;
+            }
+            let bytes = self
+                .ram
+                .bytes(Gpa(Self::slot(id)), (4 * count) as u64)
+                .unwrap();
+            for i in 0..count {
+                samples.push(bytes.read::<u32>(4 * i).unwrap());
+            }
+        }
+        samples
+    }
+
     /// What each guest finds in its registers. `guest.s` says what they are.
     pub fn registers(&self, id: usize, rounds: u64) -> [(u8, u64); 10] {
-        let flag = |id: usize| SH + 256 + 64 * id as u64;
         [
             (0, self.seen(SH)),
-            (1, self.seen(flag(id))),
-            (2, self.seen(flag(usize::from(id == 0)))),
+            (1, self.seen(Self::slot(id))),
+            (2, self.seen(Self::slot(usize::from(id == 0)))),
             (3, self.seen(WINDOW)),
             (4, self.seen(entry_of(WINDOW))),
             (5, leaf(FRAMES[0])),
             (6, leaf(FRAMES[1])),
             (7, self.seen(FRAMES[0])),
-            (8, self.seen(CODE + 8)),
+            (8, self.seen(CODE + 12)),
             (28, rounds),
         ]
     }
