@@ -270,12 +270,43 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo run --locked -p carrick-ladder --bin soft-arm64 -- ${{ matrix.part }}
 
+  # All other tests boot a kernel that checks itself, and stops where the one that ships goes on. This runs them with the
+  # kernel that ships (#5110).
+  ships:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # If KVM ever refuses to enter a guest, the kernel's log says which field was wrong (#4436).
+          for dump in /sys/module/kvm_intel/parameters/dump_invalid_vmcs /sys/module/kvm_amd/parameters/dump_invalid_vmcb; do
+            if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
+          done
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: cargo run --locked -p carrick-ladder --bin ships
+      # What machine this was, and what its KVM had to say.
+      - if: failure()
+        run: |
+          uname -a
+          lscpu
+          sudo dmesg | tail -300
+
   # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
   # than 70% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, mistakes, miri, native-arm64, records, soft-arm64]
+    needs: [what, documents, lint, checks, sync, ships, mistakes, miri, native-arm64, records, soft-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
