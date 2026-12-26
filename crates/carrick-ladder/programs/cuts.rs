@@ -10,6 +10,7 @@
 //! - `cuts masks` asks what is held back before a sleep, in its handlers and behind it.
 //! - `cuts news` asks what a handler for SIGCHLD hears about the child, and which one if there are two.
 //! - `cuts orphans` asks that about a child that leaves another one behind. It has to be process 1.
+//! - `cuts last-signal` asks both again about a child whose last signal is another one than SIGCHLD. It has to be process 1 too.
 //!
 //! `cut_short` asks more calls, and looks into `/proc` for whether one sleeps. This one goes without, so it runs without `/proc` and without
 //! a clock: whoever sends signals does so until one has found the program in the very instruction that makes the call.
@@ -461,6 +462,8 @@ fn never() {
         while rounds < ROUNDS || seen.begun.load(SeqCst) - first < ROUNDS {
             rounds += 1;
             wrong += i64::from(!does());
+            // With one CPU, whoever sends them needs a turn.
+            must(call(SCHED_YIELD, []));
         }
         say(words, wrong);
     };
@@ -599,26 +602,23 @@ fn goes(child: u64) {
     const WALL: u64 = 1 << 30;
     must(call(WAIT4, [child, 0, WALL]));
 }
+fn hears_of(words: &[u8], signal: u64, does: impl FnOnce()) {
+    title(words);
+    block_only(only(signal));
+    let one = child(signal, does);
+    has_ended(one);
+    block_only(NONE_AT_ALL);
+    say_news(&[one]);
+    goes(one);
+}
 fn news() {
-    let clean = only(SIGCHLD) | only(SIGUSR1);
-    for signal in [SIGCHLD, SIGUSR1] {
-        Action::heard(0).set(signal)
-    }
-    let ends = |words: &[u8], signal: u64, does: &dyn Fn()| {
-        title(words);
-        block_only(clean);
-        let one = child(signal, does);
-        has_ended(one);
-        block_only(NONE_AT_ALL);
-        say_news(&[one]);
-        goes(one);
-    };
-    ends(b"a child ends with 7", SIGCHLD, &|| ());
-    ends(b"SIGTERM ends it", SIGCHLD, &|| {
+    let clean = only(SIGCHLD);
+    Action::heard(0).set(SIGCHLD);
+    hears_of(b"a child ends with 7", SIGCHLD, || ());
+    hears_of(b"SIGTERM ends it", SIGCHLD, || {
         Action::plain(DEFAULT).set(SIGTERM);
         send(SIGTERM)
     });
-    ends(b"its last signal is SIGUSR1", SIGUSR1, &|| ());
     title(b"two children have ended, first the one and then the other");
     block_only(clean);
     let two = [0, 1].map(|_| {
@@ -647,35 +647,30 @@ fn news() {
     say_news(&[]);
 }
 /// A child ends that has a child of its own, and that one has ended before. Process 1 gets it, and one SIGCHLD.
-fn orphans() {
+fn orphans(words: &[u8], signal: u64) {
+    title(words);
+    block_only(only(SIGCHLD) | only(signal));
+    let tells = Pipe::new();
+    let parent = child(signal, || {
+        Action::plain(DEFAULT).set(SIGCHLD);
+        let its = child(SIGCHLD, || exit(9));
+        has_ended(its);
+        tells.writer().give(its as i64);
+    });
+    let its = tells.reader().take() as u64;
+    // Both are there once the parent has ended.
+    has_ended(parent);
+    has_ended(its);
+    say_set(b"  these wait ", waiting());
+    block_only(NONE_AT_ALL);
+    say_news(&[parent, its]);
+    goes(parent);
+    goes(its);
+}
+fn has_to_be_the_first() {
     if must(call(GETPID, [])) != 1 {
         title(b"this has to be process 1");
         exit(2)
-    }
-    Action::heard(0).set(SIGCHLD);
-    for (words, signal) in [
-        (&b"a child leaves one that has ended"[..], SIGCHLD),
-        (b"the same, and its own last signal is SIGUSR1", SIGUSR1),
-    ] {
-        title(words);
-        block_only(only(SIGCHLD) | only(SIGUSR1));
-        let tells = Pipe::new();
-        let parent = child(signal, || {
-            Action::plain(DEFAULT).set(SIGCHLD);
-            let its = child(SIGCHLD, || exit(9));
-            has_ended(its);
-            tells.writer().give(its as i64);
-        });
-        let its = tells.reader().take() as u64;
-        // Both are there once the parent has ended.
-        has_ended(parent);
-        has_ended(its);
-        say_set(b"  these wait ", waiting());
-        Action::heard(0).set(SIGUSR1);
-        block_only(NONE_AT_ALL);
-        say_news(&[parent, its]);
-        goes(parent);
-        goes(its);
     }
 }
 
@@ -693,7 +688,19 @@ fn main(start: Start) {
         b"never" => never(),
         b"masks" => masks(),
         b"news" => news(),
-        b"orphans" => orphans(),
+        b"orphans" => {
+            has_to_be_the_first();
+            Action::heard(0).set(SIGCHLD);
+            orphans(b"a child leaves one that has ended", SIGCHLD)
+        }
+        b"last-signal" => {
+            has_to_be_the_first();
+            for signal in [SIGCHLD, SIGUSR1] {
+                Action::heard(0).set(signal)
+            }
+            hears_of(b"a child's last signal is SIGUSR1", SIGUSR1, || ());
+            orphans(b"it leaves one that has ended", SIGUSR1)
+        }
         _ => no_such_part(),
     }
 }
