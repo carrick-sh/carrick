@@ -540,6 +540,8 @@ pub(crate) fn until_ready(
 }
 /// Whether `fd` has something to read right now, or its other end has gone, without waiting.
 pub(crate) fn is_ready(fd: RawFd) -> bool {
+    #[cfg(test)]
+    crate::stdio::note_host_call();
     let mut one = libc::pollfd {
         fd,
         events: libc::POLLIN,

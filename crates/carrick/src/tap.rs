@@ -716,6 +716,98 @@ mod tests {
         }
         lending.ends()
     }
+    /// Two different inputs each have a hanging read cut, leaving leftover bytes behind. Each next program gets its own
+    /// input's leftover bytes once and in order, before any new bytes from that input.
+    #[test]
+    fn two_inputs_each_keep_their_own_rest() {
+        let (tap, mut woken) = Tap::new().unwrap();
+        let (first, mut first_writer) = lent();
+        let (second, mut second_writer) = lent();
+        {
+            let cut = Lending::without_a_thread(tap.clone());
+            cut.recv_most(1, &first, 32);
+            let hangs_first = hangs(&tap, &first);
+            cut.hang_up(2, &first);
+            assert_eq!(cut.kernel.hears(), (1, 0, CLOSED));
+            assert_eq!(cut.kernel.hears(), (2, 0, None));
+            first_writer
+                .write_all(b"first-part-1|first-part-2")
+                .unwrap();
+            hangs_first.join().unwrap();
+
+            cut.recv_most(3, &second, 32);
+            let hangs_second = hangs(&tap, &second);
+            cut.hang_up(4, &second);
+            assert_eq!(cut.kernel.hears(), (3, 0, CLOSED));
+            assert_eq!(cut.kernel.hears(), (4, 0, None));
+            second_writer
+                .write_all(b"second-part-1|second-part-2")
+                .unwrap();
+            hangs_second.join().unwrap();
+        }
+
+        let its = tap.clone();
+        let thread = thread::spawn(move || its.run(&mut woken));
+        let lending = Lending {
+            thread: Some(thread),
+            ..Lending::without_a_thread(tap)
+        };
+        first_writer.write_all(b"first-fresh").unwrap();
+        second_writer.write_all(b"second-fresh").unwrap();
+
+        let (first_next, second_next) = (again(&first), again(&second));
+        let expect = |slot: u32, of: &Arc<Loan>, bytes: &[u8]| {
+            lending.recv(slot, of);
+            let heard = lending.kernel.hears();
+            assert_eq!(
+                heard,
+                (slot, bytes.len() as u64, None),
+                "each input keeps its own leftover bytes"
+            );
+            let there = lending.kernel.stream(slot, 16).holds(0, bytes.len());
+            assert_eq!(there, bytes, "each input keeps its own leftover bytes");
+        };
+        expect(1, &first_next, b"first-part-1|fir");
+        expect(2, &second_next, b"second-part-1|se");
+        expect(1, &first_next, b"st-part-2");
+        expect(2, &second_next, b"cond-part-2");
+        let (first_third, second_third) = (again(&first), again(&second));
+        expect(3, &first_third, b"first-fresh");
+        expect(4, &second_third, b"second-fresh");
+        lending.ends()
+    }
+    /// Choosing which waiting program gets bytes next makes no host call that depends on how many wait.
+    #[test]
+    fn choosing_who_is_next_makes_no_host_call() {
+        let (tap, _) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let mut _kernels = Vec::new();
+        let mut _others = Vec::new();
+        for _ in 0..16 {
+            let extra = Kernel::new();
+            let (other, writer) = lent();
+            tap.recv(other.clone(), extra.stream(1, 16).room(0, 16));
+            _kernels.push(extra);
+            _others.push((other, writer));
+        }
+        let (one, mut writer) = lent();
+        lending.recv(1, &one);
+        let mut last = one.clone();
+        for _ in 0..8 {
+            let extra = Kernel::new();
+            let clone = again(&one);
+            tap.recv(clone.clone(), extra.stream(1, 16).room(0, 16));
+            last = clone;
+            _kernels.push(extra);
+        }
+        writer.write_all(b"first").unwrap();
+        let ((), calls) = crate::stdio::count_host_calls(|| tap.read(&last, &mut Vec::new()));
+        lending.has(1, b"first");
+        assert_eq!(
+            calls, 0,
+            "choosing who is next asked the host for waiting descriptors"
+        );
+    }
     /// The kernel closes an input while its last bytes are being copied. It hears of the bytes first.
     #[test]
     fn a_close_comes_after_the_bytes() {

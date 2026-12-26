@@ -59,9 +59,27 @@ impl OwnOutput {
 pub(crate) fn own_input() -> io::Result<File> {
     stdin().as_fd().try_clone_to_owned().map(File::from)
 }
+#[cfg(test)]
+thread_local! {
+    static HOST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn note_host_call() {
+    HOST_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+}
+#[cfg(test)]
+pub(crate) fn count_host_calls<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    HOST_CALLS.with(|calls| {
+        let before = calls.get();
+        let out = f();
+        (out, calls.get().saturating_sub(before))
+    })
+}
 /// Both lead to the same terminal, pipe or file. Says `false` for cloning devices such as `/dev/ptmx`, anonymous
 /// descriptors such as `eventfd`, and anything else whose identity can't be told apart safely.
 pub(crate) fn are_one(one: &File, other: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    note_host_call();
     let (a, b) = (one.metadata()?, other.metadata()?);
     if wrong!(SharedInodesAreOne) {
         return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()) && a.ino() != 0);
