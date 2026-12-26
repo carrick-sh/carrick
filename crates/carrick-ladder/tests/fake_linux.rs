@@ -3444,46 +3444,60 @@ fn a_handler_cuts_a_read_of_the_input_short() {
         stop(host)
     })
 }
-/// The same in a long write to the host, which takes nothing. As much as there is room for is on its way, and that is the answer. The
-/// handler runs on the way out, the program writes the rest itself, and the host gets each byte once.
+/// The same in a long write to the host, which takes nothing. As much as there is room for is on its way, and that is the answer, with
+/// `SA_RESTART` too. The handler runs on the way out, the program writes the rest itself, and the host gets each byte once.
 #[test]
 fn a_handler_cuts_a_write_short() {
     const ROOM: usize = 16 * PAGE;
     let number = u64::from(Signal::SIGWINCH.get());
-    let mut all = Family::new();
-    let handler = all.handler_marks(HANDLED, 1);
-    let child = all.here();
-    all.moves(WRITE, [1, (ROOM + PAGE) as u32], FAR, bytes(ROOM));
-    all.finds_at(HANDLED, 1);
-    all.moves(WRITE, [1, PAGE as u32], FAR + ROOM as u64, bytes(PAGE));
-    all.ends();
-    let begins = all.here();
-    all.0.push(Step::Store(HANDLED, 0));
-    all.catches(Signal::SIGWINCH, handler, 0, 0);
-    all.forks(child, 2);
-    all.comes_to(FIRST);
-    all.does([KILL, 2, number]);
-    all.waits_for_a_good_one(2);
-    all.ends();
-    alone("a_handler_cuts_a_write_short", || {
+    let cut_by = |flags| {
+        let mut all = Family::new();
+        let handler = all.handler_marks(HANDLED, 1);
+        let child = all.here();
+        all.moves(WRITE, [1, (ROOM + PAGE) as u32], FAR, bytes(ROOM));
+        all.finds_at(HANDLED, 1);
+        all.moves(WRITE, [1, PAGE as u32], FAR + ROOM as u64, bytes(PAGE));
+        all.ends();
+        let begins = all.here();
+        all.0.push(Step::Store(HANDLED, 0));
+        all.catches(Signal::SIGWINCH, handler, flags, 0);
+        all.forks(child, 2);
+        all.comes_to(FIRST);
+        all.does([KILL, 2, number]);
+        all.waits_for_a_good_one(2);
+        all.ends();
+        program(&all.0, begins.0)
+    };
+    alone("a_handler_cuts_a_write_short", move || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        host.hold(FIRST);
-        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
-        let sends = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
-        let mut sent = slow.keep(&mut host, sends);
-        only_one_is_at(&host, FIRST);
-        host.let_go(FIRST);
-        sent.extend(slow.keep(&mut host, sends));
-        for asked in sent {
-            slow.take(&mut host, asked)
-        }
-        slow.serve(&mut host, |_, _| ());
-        let got: Vec<_> = slow.closed.iter().chain(slow.open.values()).collect();
         let whole = [vec![7; PAGE], vec![0; ROOM]].concat();
-        let lens: Vec<_> = got.iter().map(|got| got.len()).collect();
-        assert_eq!(lens, [whole.len()], "what the host got");
-        assert!(*got[0] == whole, "what the host got is in another order");
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        for (job, flags) in [(1, 0), (2, SA_RESTART)] {
+            host.hold(FIRST);
+            launch_linux(&mut host, job, [0, 1, 0], &cut_by(flags));
+            let sends = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
+            let mut sent = slow.keep(&mut host, sends);
+            only_one_is_at(&host, FIRST);
+            host.let_go(FIRST);
+            sent.extend(slow.keep(&mut host, sends));
+            for asked in sent {
+                slow.take(&mut host, asked)
+            }
+            slow.serve(&mut host, |_, _| ());
+            let got: Vec<_> = slow.closed.iter().chain(slow.open.values()).collect();
+            let lens: Vec<_> = got.iter().map(|got| got.len()).collect();
+            assert_eq!(
+                lens,
+                vec![whole.len(); job as usize],
+                "what the host got with flags {flags:#x}"
+            );
+            let all_are_right = got.iter().all(|got| **got == whole);
+            assert!(all_are_right, "what the host got is in another order");
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, EXITED)),
+                "how the parent ended"
+            );
+        }
         let handlers = host.counts()[Count::HandlerMissed as usize];
         assert_eq!(handlers, 0, "no missed handlers");
         stop(host)
