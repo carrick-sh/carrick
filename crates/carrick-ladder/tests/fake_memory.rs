@@ -5812,6 +5812,57 @@ fn stock_target_scales_with_memory_in_use() {
     })
 }
 
+/// With `StockLimit::Default`, the stock target starts at `STOCK_FLOOR`, scales up with `out / 2`,
+/// and clamps at `STOCK_CEILING` when RAM is large enough that `all / 4 > STOCK_CEILING`.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_default_scales_between_floor_and_ceiling() {
+    use carrick_mem::{STOCK_CEILING, STOCK_FLOOR};
+
+    alone("stock_default_scales_between_floor_and_ceiling", || {
+        assert!(
+            STOCK_CEILING > STOCK_FLOOR,
+            "default STOCK_CEILING must exceed STOCK_FLOOR"
+        );
+        let ram = ((STOCK_CEILING.0 as u64 * PAGE as u64) * 4 + (64 << 20)).max(256 << 20);
+        once(ram, |cx| {
+            let frames = &memory().frames;
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).target,
+                STOCK_FLOOR,
+                "idle machine with StockLimit::Default must target STOCK_FLOOR"
+            );
+            let step = (STOCK_CEILING.0 - STOCK_FLOOR.0).min((16 << 20) / PAGE);
+            let want_mid = Pages(STOCK_FLOOR.0 + step);
+            let mut held = Vec::new();
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < want_mid.0 * 2 {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB");
+                held.push(run);
+            }
+            let mid = frames.stock_stats(&mut cx.at.lend()).target;
+            assert!(
+                mid >= want_mid,
+                "default stock target did not scale above STOCK_FLOOR: got {mid:?}, want >= {want_mid:?}"
+            );
+            let past_ceiling = STOCK_CEILING.0 * 2 + (16 << 20) / PAGE;
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < past_ceiling {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB");
+                held.push(run);
+            }
+            let high = frames.stock_stats(&mut cx.at.lend()).target;
+            assert_eq!(
+                high, STOCK_CEILING,
+                "default stock target did not clamp at STOCK_CEILING: got {high:?}, want {STOCK_CEILING:?}"
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "default floor-to-ceiling scaling")
+        })
+    })
+}
+
 /// Stocking never touches the last 1/16 free-memory reserve.
 #[test]
 fn stock_keeps_free_reserve() {

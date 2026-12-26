@@ -866,7 +866,12 @@ impl<S: Sys> FreeFrames<S> {
                 (STOCK_FLOOR.0.min(most) as u64, most as u64)
             }
             StockLimit::Default | StockLimit::Most(_) => {
-                (STOCK_FLOOR.0 as u64, STOCK_CEILING.0 as u64)
+                let ceiling = if wrong!(DefaultStockStaysAtFloor) {
+                    STOCK_FLOOR.0 as u64
+                } else {
+                    STOCK_CEILING.0 as u64
+                };
+                (STOCK_FLOOR.0 as u64, ceiling)
             }
         };
         let want = (self.out / 2).clamp(floor, ceiling);

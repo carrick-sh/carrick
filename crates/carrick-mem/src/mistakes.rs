@@ -898,6 +898,10 @@ carrick_wire::mistakes! {
             says "ready_memory(0) kept stock pages",
         "carrick-ladder ready_memory_zero_does_no_stock_work"
             says "ready_memory(0) did stock work"];
+    /// Default stock ceiling is clamped down to `STOCK_FLOOR`, so default stock never scales with memory in use.
+    DefaultStockStaysAtFloor => [
+        "carrick-ladder stock_default_scales_between_floor_and_ceiling"
+            says "default stock target did not scale above STOCK_FLOOR"];
     /// `Frames::take_or` reclaims unused pages before waiting in `Line` for an in-flight stock batch.
     UnusedLookBeforeStockWait => [
         "carrick-ladder unused::waits_for_in_flight_stock_before_taking_unused_pages"
