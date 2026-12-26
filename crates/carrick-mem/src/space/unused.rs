@@ -12,6 +12,10 @@
 //! A CPU may write to the page at any time until its entry is out and every CPU has flushed. So only a look after that says that it's
 //! still zeros. The space's list is held alone from the first look to the last, and whoever touches the page meanwhile waits for it.
 //!
+//! **Whoever is refused has seen them all.** A look lets go of the list between two turns, and meanwhile pages may come to where it has
+//! been: with a touch, or with a move. Each time that they do, a count goes up in the same hold ([`CameAlong`]). So the look hears of it
+//! in the end, and nobody is refused before another one.
+//!
 //! Several CPUs may look at the same time. Whoever comes to a space second finds no note where the first one was. But the first one's CPU
 //! has said by then that it gives memory, so the second one waits for that in line.
 #![expect(
@@ -71,8 +75,8 @@ impl<S: Sys> Memory<S> {
     /// It isn't a part of its caller's frame, because hardly anybody comes here.
     #[inline(never)]
     pub(crate) fn gives_back_unused(&self, at: &mut At<'_, ChangeL>) -> Looked {
-        let seen = self.frames.may_have_unused(at);
-        if seen == CameAlong::NONE || wrong!(NobodyLooksForUnusedPages) {
+        let (seen, some_are_left) = self.frames.may_have_unused(at);
+        if !some_are_left || wrong!(NobodyLooksForUnusedPages) {
             return Looked::AllAreUsed(seen);
         }
         S::with_me(|me, _| self.goes_over_all(at, me, seen)).unwrap_or(Looked::IsKilled)
@@ -106,19 +110,17 @@ impl<S: Sys> Memory<S> {
                 break Looked::AllAreUsed(seen);
             }
         };
-        let mut looked = ended;
-        if let Looked::AllAreUsed(seen) = &mut looked
+        if let Looked::AllAreUsed(seen) = ended
             && (!finds.is_held || wrong!(AHeldPageIsForgotten))
         {
-            self.frames.has_no_unused(at, *seen);
-            *seen = CameAlong::NONE
+            self.frames.has_no_unused(at, seen)
         }
         if finds.gone > Pages(0) {
             // They're on their way back on this CPU, and somebody waits for them.
             S::pauses(at);
-            looked = Looked::GaveBack
+            return Looked::GaveBack;
         }
-        looked
+        ended
     }
 }
 impl<S: Sys> Space<S> {
@@ -139,7 +141,7 @@ impl<S: Sys> Space<S> {
             next = self.layout.write(at, me, |layout, at| {
                 Some(match layout.front.next_unused(from, finds)? {
                     Next::HasSome(found) => {
-                        self.settles(at, &mut layout.front, found, finds);
+                        self.settles(at, layout, found, finds);
                         let Turn(nr, turn) = found;
                         Turn(nr, turn + 1)
                     }
@@ -160,7 +162,7 @@ impl<S: Sys> Space<S> {
     fn settles(
         &self,
         at: &mut At<'_, LayoutL>,
-        front: &mut Front<S>,
+        layout: &mut Layout<S>,
         Turn(nr, turn): Turn,
         finds: &mut Finds,
     ) {
@@ -169,14 +171,14 @@ impl<S: Sys> Space<S> {
             pages: Pages(AT_ONCE),
         };
         // While the program goes on. What has been used stays where it is, and nobody has to flush for it.
-        let (zeros, is_held) = front.first_look(pages);
+        let (zeros, is_held) = layout.front.first_look(pages);
         finds.is_held |= is_held;
         if !is_held {
-            front.settled(nr, turn)
+            layout.front.settled(nr, turn)
         }
-        self.nobody_reaches(at, front, pages, &zeros);
+        self.nobody_reaches(at, layout, pages, &zeros);
         // From here on only we can reach them.
-        let places = front.slots_mut(pages).iter_mut().zip(&zeros);
+        let places = layout.front.slots_mut(pages).iter_mut().zip(&zeros);
         for (slot, _) in places.filter(|(_, zeros)| **zeros) {
             let is_still = slot.frame().is_some_and(is_zeros::<S>);
             if is_still || wrong!(OnlyTheFirstLookCounts) {
@@ -187,12 +189,13 @@ impl<S: Sys> Space<S> {
             }
         }
     }
-    /// The entries of those pages go, and every CPU flushes. It has a frame of its own, because what is on its way out is long.
+    /// The entries of those pages go, and every CPU flushes. It
+    /// has a frame of its own, because what is on its way out is long.
     #[inline(never)]
     fn nobody_reaches(
         &self,
         at: &mut At<'_, LayoutL>,
-        front: &mut Front<S>,
+        layout: &mut Layout<S>,
         pages: VaRange,
         which: &[bool; AT_ONCE],
     ) {
@@ -204,7 +207,7 @@ impl<S: Sys> Space<S> {
                     start: page_of(pages, first),
                     pages: Pages(run.len()),
                 };
-                self.change_turn(at, front, run, To::Gone, &mut old)
+                self.change_turn(at, &mut layout.front, run, To::Gone, &mut old);
             }
             first += run.len()
         }
@@ -271,6 +274,25 @@ impl<S: Sys> Block<S> {
     }
 }
 impl<S: Sys> Front<S> {
+    /// Whether some of these pages have a note, and whether one of those could go back. They are in one block.
+    ///
+    /// A block that moves as a whole takes its list along, also if another space has that too.
+    pub(super) fn which_unused(&self, pages: VaRange) -> Option<Unused> {
+        let block = must(self.blocks.get(&BlockNr::of(pages.start)), NO_SLOT);
+        if !block.has_any_unused() {
+            return None;
+        }
+        let noted = slots_of(&block.list, pages).iter();
+        let mut noted = noted
+            .filter(|slot| slot.may_be_unused())
+            .filter_map(PageSlot::frame)
+            .peekable();
+        noted.peek()?;
+        let frames = &S::memory().frames;
+        let can_go = !block.list.is_shared() || wrong!(ASharedListCountsAsOwn);
+        let is_own = can_go && noted.any(|frame| !frames.is_shared(frame));
+        Some(if is_own { Unused::Own } else { Unused::Held })
+    }
     /// Which of these pages are zeros so far, and whether somebody else has one that nobody may have used. All others lose their note.
     fn first_look(&mut self, pages: VaRange) -> ([bool; AT_ONCE], bool) {
         let (mut zeros, mut is_held) = ([false; AT_ONCE], false);

@@ -378,6 +378,19 @@ carrick_wire::mistakes! {
     OnlyTheFirstLookCounts => ["carrick-ladder unused::somebody_writes_as_a_page_goes" says "a write got lost"];
     /// Somebody has looked for such pages and found none. By the time that he is in line, others have got some, and he is refused.
     OneLookIsEnough => ["carrick-ladder unused::whoever_has_looked_looks_again" says "it was refused, and there are"];
+    /// The count of such pages goes up as somebody takes their frames, and not as they get their place. A look in between has seen the count,
+    /// and not the pages.
+    PagesCountBeforeTheyAreThere => ["carrick-ladder unused::pages_come_along_after_a_look" says "pages that came after a look"];
+    /// Such pages move to where somebody has just looked, and he ends as if he had seen them all.
+    NobodyHearsOfAMove => ["carrick-ladder unused::pages_move_past_a_look" says "pages that moved past a look"];
+    /// The same for pages that a child has too, and then the child ends.
+    NobodyHearsOfAHeldPage => ["carrick-ladder unused::pages_of_two_move_past_a_look" says "pages that moved past a look, and had two owners"];
+    /// Whoever needs memory looks again after each move of pages that can't go back. A program that goes on moving them is never done.
+    HeldPagesCountAsOwn => ["carrick-ladder unused::nobody_looks_again_for_pages_of_two" says "it looks again, for pages that can't go back"];
+    /// The same if they move with the list that the child has too. Each of them has only one list that names it.
+    ASharedListCountsAsOwn => ["carrick-ladder unused::nobody_looks_again_for_pages_of_two" says "it looks again, for pages that can't go back"];
+    /// After a look that found nothing the count is 0 again. A longer look sees the same number as at its beginning, and new pages came.
+    TheCountBeginsAnew => ["carrick-ladder unused::a_look_ends_long_after_another" says "it was refused, and there are"];
     /// A fork finds no memory in the middle of its work, where it can't look for such pages. So it fails.
     AForkIsRefusedAtOnce => ["carrick-ladder unused::a_fork_gets_what_came_along" says "a fork was refused, with"];
     /// Several pages come to a touch that has waited for them, and count as one run. When the first goes back, all do.
