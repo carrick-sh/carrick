@@ -430,6 +430,10 @@ pub struct Seat {
     before: Cell<Option<NonNull<Seat>>>,
     next: Cell<Option<NonNull<Seat>>>,
     cpu: OnCpu<AtomicU32>,
+    /// Where it may run. It only changes under the run queue's lock.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
+    allowed: Cell<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeatState {
@@ -456,7 +460,21 @@ impl Seat {
             before: Cell::new(None),
             next: Cell::new(None),
             cpu: OnCpu::new(AtomicU32::new(0)),
+            allowed: Cell::new(u64::MAX),
         }
+    }
+    /// For the model: of a thread that sleeps.
+    #[cfg(test)]
+    pub(crate) fn saved(allowed: u64) -> Seat {
+        let seat = Seat::new();
+        seat.state.set(SeatState::Saved);
+        seat.allowed.set(allowed);
+        seat
+    }
+    /// For the model: what `Desk::run` does.
+    #[cfg(test)]
+    pub(crate) fn is_on(&self, cpu: CpuId) {
+        self.cpu.moved_to(cpu)
     }
     /// The thread goes, and nobody ever started it. Whoever has run has left it to its last CPU.
     pub(crate) fn unused_stack(&self) -> Option<KernelStack> {
@@ -518,7 +536,7 @@ impl Law for RunQueue {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Wakes {
+pub(crate) enum Wakes {
     /// The host owes it a reply.
     ByItself,
     IfAnotherWants,
@@ -529,7 +547,7 @@ fn bit(cpu: CpuId) -> u64 {
 }
 /// Where a thread joins the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Joins {
+pub(crate) enum Joins {
     AtTheEnd,
     /// It is [prompt](Thread::is_prompt).
     AtTheFront,
@@ -558,7 +576,7 @@ enum Life {
 }
 /// What a CPU does that has found nothing to run.
 #[derive(Debug, PartialEq, Eq)]
-enum Rest {
+pub(crate) enum Rest {
     /// Not at all: a thread has come meanwhile.
     No,
     Sleep,
@@ -594,7 +612,7 @@ impl RunQueue {
     ///
     /// # Safety
     /// `seat` is that of a thread that no CPU is on, and nobody else is about to run it.
-    unsafe fn put(&mut self, seat: NonNull<Seat>, joins: Joins) -> Option<CpuId> {
+    pub(crate) unsafe fn put(&mut self, seat: NonNull<Seat>, joins: Joins) -> Option<CpuId> {
         // SAFETY: the caller's. It stays until somebody takes it, which needs this lock.
         let this = unsafe { seat.as_ref() };
         let was = this.state.replace(SeatState::Queued);
@@ -621,7 +639,38 @@ impl RunQueue {
         self.awake(cpu);
         Some(cpu)
     }
-    fn take(&mut self, cpu: CpuId) -> Option<NonNull<Seat>> {
+    /// It may run only there from now on. Says which CPU to interrupt.
+    ///
+    /// NOT WRITTEN YET: it only says so.
+    ///
+    /// # Safety
+    /// `seat` is that of a thread, which stays until this returns.
+    #[cfg(test)]
+    pub(crate) unsafe fn restrict(&mut self, seat: NonNull<Seat>, to: u64) -> Option<CpuId> {
+        // SAFETY: the caller's.
+        unsafe { seat.as_ref() }.allowed.set(to);
+        None
+    }
+    /// This CPU has just taken a thread. Does it need an alarm for the end of a slice, because somebody waits who may run here?
+    ///
+    /// NOT WRITTEN YET: it asks for any CPU.
+    #[cfg(test)]
+    pub(crate) fn needs_alarm(&self, _: CpuId) -> bool {
+        self.first.is_some()
+    }
+    /// The thread of this CPU has been interrupted. Does it leave, because another one waits for this CPU or because it may no
+    /// longer be here?
+    ///
+    /// NOT WRITTEN YET: it asks for any CPU.
+    #[cfg(test)]
+    pub(crate) fn goes(&mut self, cpu: CpuId, seat: &Seat) -> bool {
+        self.first.is_some() || !self.may_run_on(seat, cpu)
+    }
+    #[cfg(test)]
+    pub(crate) fn may_run_on(&self, seat: &Seat, cpu: CpuId) -> bool {
+        seat.allowed.get() & bit(cpu) != 0
+    }
+    pub(crate) fn take(&mut self, cpu: CpuId) -> Option<NonNull<Seat>> {
         let seat = self.first?;
         if wrong!(OneArrivalIsAll) {
             self.coming = 0
@@ -689,7 +738,7 @@ impl RunQueue {
     /// clock. Once all sleep, none of them changes any more: each CPU needs this lock before it goes on.
     ///
     /// Bare: a count of objects that wait. One CPU alone may be below 0.
-    fn sleep(
+    pub(crate) fn sleep(
         &mut self,
         cpu: CpuId,
         wakes: Wakes,
@@ -727,7 +776,7 @@ impl RunQueue {
         let one_waits = self.first.is_some() && !wrong!(CountsBeforeAnother);
         !another_runs && !one_waits
     }
-    fn awake(&mut self, cpu: CpuId) {
+    pub(crate) fn awake(&mut self, cpu: CpuId) {
         self.asleep &= !bit(cpu);
         self.expecting &= !bit(cpu);
         self.coming |= bit(cpu);
