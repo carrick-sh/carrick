@@ -369,4 +369,17 @@ carrick_wire::mistakes! {
     /// A thread has gone, and its number still stands for its process.
     AThreadsNumberStaysTaken => ["carrick-ladder threads::a_threads_number_goes_last"
         says "a number is still taken, and the whole family has gone"];
+    /// `setpgid` accepts a second thread's number as if it named its process, instead of saying EINVAL.
+    AThreadsNumberIsAProcess => [
+        "carrick-guest-linux family::tests::known_find_and_setpgid_for_a_thread"
+            says "setpgid on a second thread",
+        "carrick-ladder threads::a_threads_number_goes_last" says "who has the thread's number"];
+    /// `get_robust_list` looks up a thread's `About` in one hold of the family's lock and checks whether it is this process in a second
+    /// hold. A thread that leaves or whose number is reused in between changes the answer.
+    AboutIsCheckedTwice => ["carrick-guest-linux family::tests::a_threads_about_is_found_in_one_hold"
+        says "own thread became another process after it left"];
+    /// `tkill` and `tgkill` resolve a thread's number in one hold of the family's lock and send the signal in a second hold. If the
+    /// thread leaves in between, the signal still reaches its process.
+    TkillLooksTwice => ["carrick-guest-linux family::tests::a_signal_to_a_thread_finds_it_in_one_hold"
+        says "a signal reached a thread after it had left"];
 }
