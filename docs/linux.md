@@ -601,6 +601,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting.
   *Why:* Each number is closed once, and a file closes with the last of them.
 
+- **New memory comes in groups.**
+  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched. Before anybody is refused memory, all of them that nobody has used go back. Only those that a child has too stay, until one of the two has ended or has written there. Linux may bring 2 MiB at once, and splits them if memory gets short.
+  *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
+
 - **Two alike mappings side by side.**
   They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.

@@ -11,7 +11,7 @@ use crate::{
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, MaySleep};
+use carrick_sync::{At, Drain, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -653,7 +653,7 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// For more than one owner. They never change, so nobody needs a copy.
-    pub fn share<H: MaySleep>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
+    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
         Ref::new(at, &S::memory().bytes, self)
     }
 }

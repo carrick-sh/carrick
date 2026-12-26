@@ -500,7 +500,18 @@ impl<S: Sys> Files<S> {
         at: &mut At<'_, Top>,
         change: impl Fn(&mut Table<S>, &mut Rooms<S>) -> Result<R, Refused>,
     ) -> Result<R, Errno> {
-        let (mut rooms, mut missing) = (Rooms::new(), 1);
+        self.change_from(at, 1, change)
+    }
+    /// Like [`Files::change`], starting with `initial` rooms before the first hold of the lock.
+    ///
+    /// Bare: a count of rooms.
+    fn change_from<R>(
+        &self,
+        at: &mut At<'_, Top>,
+        initial: usize,
+        change: impl Fn(&mut Table<S>, &mut Rooms<S>) -> Result<R, Refused>,
+    ) -> Result<R, Errno> {
+        let (mut rooms, mut missing) = (Rooms::new(), initial);
         loop {
             let memory = rooms.add(at, missing);
             missing = match self.table.with(at, |table, _| change(table, &mut rooms)) {
@@ -512,7 +523,8 @@ impl<S: Sys> Files<S> {
         }
     }
     /// Gives a file this very number too, and closes what had it: dup2(2) and dup3(2). The same number twice changes
-    /// nothing, wherever the limit is. EBUSY if a call has reserved the number and has no file for it yet.
+    /// nothing, wherever the limit is. Overwriting an open number reuses its place and needs no memory. EBUSY if a call has
+    /// reserved the number and has no file for it yet.
     pub(crate) fn dup_over(
         &self,
         at: &mut At<'_, Top>,
@@ -526,10 +538,10 @@ impl<S: Sys> Files<S> {
         } else {
             None
         };
-        if wrong!(NoRoomClosesTheOld) && Room::<S>::new(at).is_err() {
-            self.close(at, new)?
+        if wrong!(NoRoomClosesTheOld) && old != new && Room::<S>::new(at).is_err() {
+            let _closed = self.close(at, new);
         }
-        let before = self.change(at, |table, rooms| {
+        let before = self.change_from(at, 0, |table, rooms| {
             let file = early.clone().map_or_else(|| table.file(old), Ok)?;
             if old == new {
                 return Ok(None);
@@ -813,7 +825,8 @@ impl<S: Sys> Table<S> {
             from = nth.next()
         }
     }
-    /// Gives back what had the number. Without enough memory for the copies too, nothing changes.
+    /// Gives back what had the number. Without enough memory for the copies too, nothing changes. Overwriting a number that is
+    /// already there reuses its place in the map and needs no room.
     fn insert(
         &mut self,
         rooms: &mut Rooms<S>,
@@ -821,16 +834,30 @@ impl<S: Sys> Table<S> {
         entry: Entry<S>,
     ) -> Result<Option<Entry<S>>, TooFewRooms> {
         const ENOUGH: &str = "there is room for each of them";
-        let mut all = 1_usize;
-        self.each_copy(fd, |_| all = all.saturating_add(1));
+        let in_place = !wrong!(DupOverNeedsMemory);
+        let mut all = usize::from(!(in_place && self.all.get(&fd).is_some()));
+        self.each_copy(fd, |copy| {
+            if !(in_place && copy.get(&fd).is_some()) {
+                all = all.saturating_add(1)
+            }
+        });
         rooms.has(all)?;
         self.each_copy(fd, |copy| {
-            drop(copy.insert(must(rooms.take(), ENOUGH), fd, entry.clone()))
+            let next = entry.clone();
+            if in_place && let Some(slot) = copy.get_mut(&fd) {
+                *slot = next;
+            } else {
+                drop(copy.insert(must(rooms.take(), ENOUGH), fd, next))
+            }
         });
         if let Entry::Reserved(_) = entry {
             self.reserved = self.reserved.saturating_add(1)
         }
-        Ok(self.all.insert(must(rooms.take(), ENOUGH), fd, entry))
+        if in_place && let Some(slot) = self.all.get_mut(&fd) {
+            Ok(Some(mem::replace(slot, entry)))
+        } else {
+            Ok(self.all.insert(must(rooms.take(), ENOUGH), fd, entry))
+        }
     }
     /// For `execve`: whether it closes this one, once there is a file.
     fn marks(&mut self, fd: Fd, to: CloseOnExec) {
