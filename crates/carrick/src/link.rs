@@ -159,6 +159,14 @@ impl Link {
             .map(|wire| wire.ram.resident_bytes())
             .transpose()
     }
+    /// How many bytes of `range` in guest RAM are currently resident in host RAM (#4821).
+    #[cfg(not(miri))]
+    pub fn resident_bytes_in(&self, range: Range<u64>) -> io::Result<Option<u64>> {
+        self.wire
+            .get()
+            .map(|wire| wire.ram.resident_bytes_in(range))
+            .transpose()
+    }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.
     pub fn stumbling(&self) -> Option<&Stumbling> {

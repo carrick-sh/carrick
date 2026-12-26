@@ -89,30 +89,54 @@ impl GuestRam {
     /// How many bytes of this mapping are currently resident in host RAM, counted by host pages.
     #[cfg(not(miri))]
     pub fn resident_bytes(&self) -> io::Result<u64> {
-        if self.len == 0 {
-            return Ok(0);
-        }
+        self.resident_bytes_in(0..self.len as u64)
+    }
+    /// How many bytes of `range` (byte offsets from the start of this mapping, `range.start`
+    /// host-page-aligned) are currently resident in host RAM, counted by host pages.
+    #[cfg(not(miri))]
+    pub fn resident_bytes_in(&self, range: std::ops::Range<u64>) -> io::Result<u64> {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page = usize::try_from(page)
             .ok()
             .filter(|&n| n > 0)
             .ok_or_else(|| io::Error::other("host page size is not positive"))?;
-        let whole = self
-            .len
+        let start = usize::try_from(range.start)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range start overflow"))?;
+        let end = usize::try_from(range.end)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range end overflow"))?;
+        if start > end || end > self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resident range outside guest RAM",
+            ));
+        }
+        if start.checked_rem(page) != Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resident range start is not host-page aligned",
+            ));
+        }
+        let len = end
+            .checked_sub(start)
+            .ok_or_else(|| io::Error::other("range length underflow"))?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let whole = len
             .checked_div(page)
             .ok_or_else(|| io::Error::other("host page size is zero"))?;
-        let extra = usize::from(self.len.checked_rem(page).unwrap_or(0) != 0);
+        let extra = usize::from(len.checked_rem(page).unwrap_or(0) != 0);
         let pages = whole
             .checked_add(extra)
             .ok_or_else(|| io::Error::other("page count overflow"))?;
         let mut flags = vec![0u8; pages];
-        // SAFETY: `self.host` is 2 MiB-aligned and mapped for `self.len` bytes; `flags` has one
-        // byte per host page covering `self.len`.
+        // SAFETY: `self.host` is 2 MiB-aligned and mapped for `self.len` bytes, `start` is
+        // host-page aligned, `start + len <= self.len`, and `flags` has one byte per host page.
         let rc = unsafe {
             libc::mincore(
-                self.host.as_ptr().cast(),
-                self.len,
+                self.host.as_ptr().add(start).cast(),
+                len,
                 flags.as_mut_ptr().cast(),
             )
         };

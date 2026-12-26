@@ -601,4 +601,10 @@ fn guest_ram_resident_bytes_counts_touched_pages() {
         after <= 2 << 20,
         "one write touches at most one 2 MiB host block, got {after}"
     );
+    assert_eq!(
+        ram.resident_bytes_in((2 << 20)..(4 << 20)).unwrap(),
+        0,
+        "untouched upper 2 MiB block must remain non-resident"
+    );
+    assert_eq!(ram.resident_bytes_in(0..(2 << 20)).unwrap(), after);
 }

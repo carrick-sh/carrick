@@ -131,6 +131,13 @@ impl Machine {
     pub fn resident_bytes(&self) -> io::Result<Option<u64>> {
         self.0.link.resident_bytes()
     }
+    /// How many bytes of `range` (byte offsets from the start of guest RAM) are currently resident
+    /// in host RAM, counted by host pages (#4821).
+    #[doc(hidden)]
+    #[cfg(not(miri))]
+    pub fn resident_bytes_in(&self, range: std::ops::Range<u64>) -> io::Result<Option<u64>> {
+        self.0.link.resident_bytes_in(range)
+    }
     /// Why this machine is no more, and `None` as long as it runs. For a test that looks into its memory for something that the
     /// kernel tells nobody: that would never come, and nobody would wake the test.
     #[doc(hidden)]
@@ -275,7 +282,7 @@ impl Builder {
     /// The most memory, in bytes, that idle CPUs may keep ready ahead of time so a program's first
     /// touch finds host-backed zero pages. This is an upper bound and no promise: the kernel never
     /// keeps more than a quarter of [`Builder::memory`], and may keep less when memory is short or
-    /// when rounding down to host-backed batches.
+    /// when rounding down to host-backed batches (2 MiB on x86-64, 16 KiB on arm64).
     ///
     /// Zero turns it off: idle CPUs do no background work, nothing is woken to refill it, and no
     /// memory is brought in ahead of time. On x86-64 with 1 GiB of RAM, an idle machine holds
