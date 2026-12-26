@@ -13,7 +13,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "rt_sigaction-exec",
                 args: &["exec"],
@@ -29,7 +29,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             unheard: Some(NotYetHeard {
                 until: Slice(5),
                 why: SIGNALS,

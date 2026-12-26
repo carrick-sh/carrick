@@ -4,11 +4,11 @@ pub const PROGRAM: Program = Program::manual(
     "kill_everyone",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case::plain("kill_everyone"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "kill_everyone-init",
                 args: &["init"],

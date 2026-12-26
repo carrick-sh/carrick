@@ -11,7 +11,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("context"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "context-calls",
                 args: &["calls"],

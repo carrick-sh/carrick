@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("clone"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             otherwise_on_arm64: Some("the CPUs differ"),
             ..Facts::of(Case {
                 name: "clone-old",
@@ -17,7 +17,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("the CPUs differ"),
             ..Facts::of(Case {
                 name: "clone-old-signals",

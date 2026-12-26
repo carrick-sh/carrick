@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("rt_sigsuspend"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("it asks for calls that only x86-64 has"),
             ..Facts::of(Case {
                 name: "rt_sigsuspend-pause",
@@ -17,7 +17,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "rt_sigsuspend-sleeps",
                 args: &["sleeps"],
