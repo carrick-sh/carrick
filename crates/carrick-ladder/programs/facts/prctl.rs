@@ -3,13 +3,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "prctl",
     &[
-        Facts {
-            lacks: Some(Missing {
-                place: Lacks::Everywhere,
-                why: "it gives its thread a name, and that comes with piece 3.6",
-            }),
-            ..Facts::of(Case::plain("prctl"))
-        },
+        Facts::of(Case::plain("prctl")),
         Facts::of(Case {
             name: "prctl-capabilities",
             args: &["capabilities"],

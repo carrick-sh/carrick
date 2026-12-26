@@ -234,27 +234,34 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: [u64; 2], both_writ
 /// A parent and its child both write to their stack at the same time, and nothing else: the parent touches `PAGE` again only
 /// after its wait. That is one page for each fork.
 ///
-/// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
-/// more, its `.got`, and that is one page. The one for arm64 has a second page of code, and is longer than two pages, so its
-/// launch is copied into four frames and not into two. That makes three.
+/// The program's code and its words are the image's own pages. So they cost no frame and no copy, only a fault, in each process
+/// that touches one: a new child has none of them in its map yet.
+///
+/// Both CPUs do the same work, but each has a file of its own. The one for x86-64 has a part that can be written to, its `.got`,
+/// and it ends in the middle of a page. That page is copied at the launch, and the rest of it cleared: a copy and a frame more
+/// than on arm64. In the second case process 1 compares its argument with a word. On x86-64 that word is in the code. On arm64
+/// it's among the other words, and what compares it is on a second page of code: two faults more.
 ///
 /// All parts of the program are in one list, and the stack is in another. Both processes change a page in each, so whoever comes
 /// first needs a list of its own. In `first_child-child` that goes for both forks.
 #[test]
 fn the_first_child() {
+    const X86: bool = cfg!(target_arch = "x86_64");
+    /// The page of the `.got`.
+    const GOT: u64 = X86 as u64;
     let first = |alone| Work {
         calls: 7,
-        pages_copied: 2,
+        pages_copied: 2 + GOT,
         lists_copied: 2,
-        frames: if cfg!(target_arch = "x86_64") { 59 } else { 61 },
+        frames: 54 + GOT,
         both_write: 1,
         alone,
     };
     let second = |alone| Work {
         calls: 10,
-        pages_copied: 3,
+        pages_copied: 3 + GOT,
         lists_copied: 4,
-        frames: if cfg!(target_arch = "x86_64") { 69 } else { 71 },
+        frames: 64 + GOT,
         both_write: 2,
         alone,
     };
@@ -269,8 +276,11 @@ fn the_first_child() {
             let cpus = 1 + round % 2;
             let alone = |faults, flushes| (cpus == 1).then(|| hosts(faults, flushes));
             for (name, work) in [
-                ("first_child", first(alone(6, 4))),
-                ("first_child-child", second(alone(10, 6))),
+                ("first_child", first(alone(8, 2))),
+                (
+                    "first_child-child",
+                    second(alone(if X86 { 11 } else { 13 }, 4)),
+                ),
             ] {
                 let counts = as_on_linux(cpus, case(name));
                 let did = Work::of(&counts, cpus, &work);
@@ -1039,7 +1049,11 @@ fn kernel_memory_comes_back() {
                 let mut running = machine.run(launch).expect("a launch");
                 let mut said = [0; 6];
                 let mut out = running.take_stdout().expect("a pipe");
-                out.read_exact(&mut said).expect("it says so");
+                if let Err(why) = out.read_exact(&mut said) {
+                    let end = running.wait().expect("it ends");
+                    let count = count(&machine);
+                    panic!("{why:?}: {pipes} pipes on {cpus} CPUs: {end:?} {count:?}")
+                }
                 assert_eq!(&said, b"taken\n");
                 running.kill().expect("it is still there");
                 assert_eq!(running.wait().expect("it ends").how, How::Killed);
@@ -1081,6 +1095,10 @@ struct Rounds {
 const TURNS_OF_A_LAUNCH: i64 = 4;
 impl Rounds {
     /// `copied` says how many pages and lists so many rounds have to copy, and at how many pages two writers may meet: see [`Work`].
+    ///
+    /// The program first looks at the byte that it sends after its first fork, and that byte is in a page of the image, near its
+    /// code. So the list with the code gets one page more while both processes have it, and whoever sends that byte needs a list of
+    /// its own. That happens once, however many rounds there are.
     fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> ([u64; 2], u64)) -> Rounds {
         let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
             let machine = machine(cpus, 64 << 20);
@@ -1259,8 +1277,12 @@ fn a_fork_costs_exactly_this() {
                 let name = format!("fork {pages:?} on {cpus} CPUs");
                 let [parent, child, ..] = pages;
                 let rounds = Rounds::of(cpus, "fork", &pages, |rounds| {
-                    let lists = 1 + u64::from(parent + child > 0);
-                    ([rounds * (1 + parent + child), rounds * lists], rounds)
+                    // If nobody writes near the code, only the page with the byte needs that list: see [`Rounds::of`].
+                    let lists = match parent + child {
+                        0 => rounds + 1,
+                        _ => 2 * rounds,
+                    };
+                    ([rounds * (1 + parent + child), lists], rounds)
                 });
                 rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
                 rounds.on(cpus, &name, TURNS)
@@ -1295,8 +1317,8 @@ fn a_pipe_costs_exactly_this() {
     };
     alone(move || {
         for cpus in [1, 2] {
-            // The one fork: both write to their stack after it.
-            let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 1], 1));
+            // The one fork: both write to their stack after it, and one sends the first byte.
+            let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 2], 1));
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
             rounds.on(cpus, &name, TURNS)
@@ -1321,8 +1343,8 @@ fn a_yield_costs_exactly_this() {
     ];
     alone(move || {
         for cpus in [1, 2] {
-            // The one fork: both write to their stack after it.
-            let rounds = Rounds::of(cpus, "yield", &[], |_| ([1, 1], 1));
+            // The one fork: both write to their stack after it, and one sends the first byte.
+            let rounds = Rounds::of(cpus, "yield", &[], |_| ([1, 2], 1));
             let name = format!("yield on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
             rounds.each_cost(&name, &NEVER[..4]);

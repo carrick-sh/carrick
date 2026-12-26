@@ -3,20 +3,21 @@
 extern crate std;
 
 use crate::{Arg, Base, Linux, LinuxRegs};
-use carrick_arch::{Arch, Gpa, UserVa};
+use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeExtra, FakeRegs, Host, Step},
     hosted::{
-        ROOM, Slow, boot_with, code, launch_as, launch_in, linux_files, only_one_is_at, refused,
-        stop,
+        File, LinuxLaunch, ROOM, Slow, boot_with, code, launch_linux, launch_linux_in, linux_files,
+        only_one_is_at, refused, stop,
     },
 };
+use carrick_linux::Packer;
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase,
-    Word, X86_64, x86_64::*,
+    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, Iovec, LINUX, SegmentBase,
+    ThreadName, Word, X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -26,10 +27,9 @@ use carrick_wire::{
 };
 use core::{
     ffi::CStr,
-    ops::Range,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
-use std::{sync::Mutex, vec, vec::Vec};
+use std::{string::String, sync::Mutex, vec, vec::Vec};
 
 /// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -149,15 +149,15 @@ impl Texts {
     }
 }
 
-const CODE: u32 = 0x40_0000;
+pub(crate) const CODE: u32 = 0x40_0000;
 /// The program can write here.
 pub(crate) const DATA: u32 = 0x50_0000;
 pub(crate) const PAGE: usize = 4096;
 /// A launch of one program: these steps, with a page of data.
-pub(crate) fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
+pub(crate) fn program(steps: &[Step], data: &[u8]) -> LinuxLaunch {
     program_with(Features::default(), steps, data)
 }
-fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
+fn program_with(features: Features, steps: &[Step], data: &[u8]) -> LinuxLaunch {
     linux_files(features, &[File::unnamed(&file(steps, data))])
 }
 /// A file with these steps, and with this data and zeros up to a page's end, or with one page of them. Then it ends with 0.
@@ -168,49 +168,65 @@ pub(crate) fn file(steps: &[Step], data: &[u8]) -> Vec<u8> {
 pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8> {
     let code = code(&[steps, &[call(SYS_EXIT_GROUP, [0])]].concat());
     assert!(code.len() <= PAGE && data.len() <= in_memory);
-    let segment = |at: u32, flags, offset, len: usize, in_memory: usize| Segment {
+    let segments = [
+        segment(CODE, 5, PAGE, code.len(), PAGE),
+        segment(DATA, 6, 2 * PAGE, data.len(), in_memory),
+    ];
+    let mut pages = code;
+    pages.resize(PAGE, 0);
+    pages.extend(data);
+    pages.resize(pages.len().next_multiple_of(PAGE), 0);
+    file_of(&segments, &pages)
+}
+/// A part of a program: where it goes, what may be done there, where in the file it is, and how long it is there and in memory.
+pub(crate) fn segment(at: u32, flags: u32, offset: usize, len: usize, in_memory: usize) -> Segment {
+    Segment {
         kind: SegmentKind::LOAD,
         flags: SegmentFlags(flags),
-        offset: FileOffset(offset),
+        offset: FileOffset(offset as u64),
         address: Address(at.into()),
         physical: Address(at.into()),
         file_len: len as u64,
         memory_len: in_memory as u64,
         align: PAGE as u64,
-    };
+    }
+}
+/// A file with these parts, which begins at [`CODE`]. Its head is a page, and then come these.
+pub(crate) fn file_of(segments: &[Segment], pages: &[u8]) -> Vec<u8> {
+    file_as(FileKind::FIXED, CODE, segments, pages)
+}
+/// The same for one that begins somewhere else, or that can go anywhere.
+pub(crate) fn file_as(kind: FileKind, entry: u32, segments: &[Segment], pages: &[u8]) -> Vec<u8> {
     let header = FileHeader {
         ident: Ident::ELF64,
-        kind: FileKind::FIXED,
+        kind,
         machine: Machine::X86_64,
         version: 1,
-        entry: Address(CODE.into()),
+        entry: Address(entry.into()),
         segments: FileOffset(size_of::<FileHeader>() as u64),
         sections: FileOffset(0),
         flags: 0,
         own_len: size_of::<FileHeader>() as u16,
         segment_len: size_of::<Segment>() as u16,
-        segment_count: 2,
+        segment_count: segments.len() as u16,
         section_len: 0,
         section_count: 0,
         section_names: 0,
     };
-    let mut file = vec![0; 2 * PAGE + data.len().next_multiple_of(PAGE)];
+    let mut file = vec![0; PAGE];
     let mut to = Writer::new(&mut file);
     to.put(&header).unwrap();
-    let segments = [
-        segment(CODE, 5, PAGE as u64, code.len(), PAGE),
-        segment(DATA, 6, 2 * PAGE as u64, data.len(), in_memory),
-    ];
-    to.put(&segments).unwrap();
-    file[PAGE..][..code.len()].copy_from_slice(&code);
-    file[2 * PAGE..][..data.len()].copy_from_slice(data);
+    segments.iter().for_each(|one| to.put(one).unwrap());
+    file.extend(pages);
     file
 }
 fn boot() -> Host {
     boot_on(2)
 }
 pub(crate) fn boot_on(cpus: u32) -> Host {
-    boot_with(cpus, 64 << 20, |record, cpu| {
+    // Miri takes long to go through it all.
+    const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
+    boot_with(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             let (linux, last) = (Linux::default(), Mutex::new(None));
             kinds.add(at, Watched { linux, last })
@@ -255,26 +271,60 @@ pub(crate) fn no(why: Errno) -> i64 {
 }
 /// Its standard output is a stream. The host takes nothing before the kernel sleeps, and then as much as there is.
 /// Returns what came out, and all answers.
-fn runs(host: &mut Host, job: u32, payload: &[u8]) -> (Vec<u8>, Vec<i64>) {
-    runs_in(host, None, job, payload)
+pub(crate) fn runs(host: &mut Host, job: u32, what: &LinuxLaunch) -> (Vec<u8>, Vec<i64>) {
+    runs_in(host, Packer::new(), job, what)
 }
-/// The same with an image that is mapped.
+/// The same with an image that has this too.
 pub(crate) fn runs_in(
     host: &mut Host,
-    image: Option<&Range<Gpa>>,
+    image: Packer<'_>,
     job: u32,
-    payload: &[u8],
+    what: &LinuxLaunch,
 ) -> (Vec<u8>, Vec<i64>) {
+    answers_of(host, job, |host| {
+        launch_linux_in(host, image, job, [0, 1, 0], what)
+    })
+}
+/// The same for whatever starts this job, with its output as the first offer.
+pub(crate) fn answers_of(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
+) -> (Vec<u8>, Vec<i64>) {
+    let (said, answers, end) = ends_with(host, job, starts);
+    assert_eq!(end, ENDED);
+    (said, answers)
+}
+/// The same for one that may end in any way. The last is how.
+pub(crate) fn ends_with(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
+) -> (Vec<u8>, Vec<i64>, News) {
+    ends(host, job, starts).unwrap_or_else(|answers| panic!("it waits, after {answers:?}"))
+}
+/// The same for one that may wait for ever. The error is what it has been told until then.
+pub(crate) fn ends(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
+) -> Result<(Vec<u8>, Vec<i64>, News), Vec<i64>> {
     let mut slow = Slow::new(ROOM);
-    launch_in(host, LINUX, image, job, [0, 1, 0], payload);
+    starts(host);
     // The host hasn't opened it yet, so it gets no bytes.
     let open = slow.keep_the_open(host);
     slow.serve(host, |_, _| ());
     slow.take(host, open);
     slow.serve(host, |_, _| ());
-    assert_eq!(slow.news.last(), Some(&(job, ENDED)));
     let answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
-    (slow.closed.remove(0), answers)
+    if slow.closed.is_empty() {
+        return Err(answers);
+    }
+    let Some((its, end)) = slow.news.pop() else {
+        panic!("nobody has said how it ended")
+    };
+    assert_eq!(its, job, "who has ended");
+    Ok((slow.closed.remove(0), answers, end))
 }
 
 pub(crate) const F_SETFL: u32 = 4;
@@ -425,7 +475,7 @@ fn a_full_output_that_nobody_reads() {
         let steps = [&full[..], &broken].concat();
         let mut slow = Slow::new(ROOM);
         let payload = program(&steps, bytes_of(&data));
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        launch_linux(&mut host, 1, [0, 1, 0], &payload);
         let open = slow.keep_the_open(&mut host);
         let again = no(Errno::EAGAIN);
         while !ANSWERS.lock().unwrap().contains(&again) {
@@ -457,7 +507,7 @@ fn an_output_closes_with_its_last_descriptor() {
             (3, vec![dup, closes(1), write(3)], vec![3, 0, 1]),
         ] {
             let mut slow = Slow::new(ROOM);
-            launch_as(&mut host, LINUX, job, [0, 1, 0], &program(&steps, b"x"));
+            launch_linux(&mut host, job, [0, 1, 0], &program(&steps, b"x"));
             let mut heard = Vec::new();
             slow.serve(&mut host, |_, request| {
                 if let Request::Close { .. } = request {
@@ -504,7 +554,7 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
     let close_none = call(SYS_CLOSE, [9]);
     host.hold(here);
     let first = program(&[Step::Load(here), close_none], &[]);
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], &first);
+    launch_linux(&mut host, 1, [0, 1, 0], &first);
     let mut slow = Slow::new(ROOM);
     let open = slow.keep_the_open(&mut host);
     let loaded = slow.keep(&mut host, |_, asked| {
@@ -518,7 +568,7 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
         // It waits behind the first one, and then has the CPU for as long as the test wants.
         host.hold(there);
         let busy = program(&[Step::Load(there)], &[]);
-        launch_as(&mut host, LINUX, 2, [0; 3], &busy);
+        launch_linux(&mut host, 2, [0; 3], &busy);
     }
     host.let_go(here);
     let next = host.next_request().map(|asked| {
@@ -586,17 +636,49 @@ fn an_unwritten_case_is_counted() {
     })
 }
 
+/// The names that a program has written, one behind the other. Whatever is behind a zero shows.
+pub(crate) fn names(said: &[u8]) -> Vec<String> {
+    let name = |one| String::from_utf8_lossy(one).trim_end_matches('\0').into();
+    said.chunks(size_of::<ThreadName>()).map(name).collect()
+}
+/// Its zero may be the last byte before a hole, and nobody looks behind that. A name without a zero ends after 15 bytes. In
+/// `carrick-ladder`, `programs_from_the_manuals` compares the rest with real Linux.
+#[test]
+fn a_name_ends_at_its_zero() {
+    alone("calls::a_name_ends_at_its_zero", || {
+        let mut host = boot();
+        let set = |at: u32| call(SYS_PRCTL, [15, at]);
+        // Each time, it writes what it is called now.
+        let now = [
+            call(SYS_PRCTL, [16, DATA]),
+            call(SYS_WRITE, [1, DATA, ThreadName::LONGEST as u32 + 1]),
+        ];
+        let end = DATA + PAGE as u32;
+        let mut data = vec![b'.'; PAGE];
+        data[PAGE - 20..].copy_from_slice(b"from here to a hole\0");
+        let steps: Vec<_> = [end - 5, end - 1, end - 20, end]
+            .into_iter()
+            .flat_map(|at| [&[set(at)][..], &now].concat())
+            .collect();
+        let (said, answers) = runs(&mut host, 1, &program(&steps, &data));
+        let long = "from here to a ";
+        assert_eq!(names(&said), ["hole", "", long, long]);
+        let bad = no(Errno::EFAULT);
+        assert_eq!(answers, [0, 0, 16, 0, 0, 16, 0, 0, 16, bad, 0, 16]);
+        stop(host)
+    })
+}
+
 /// They answer what Linux says of an operation that it doesn't know. But Linux knows some of them, or will some day, and those the
 /// kernel counts.
 #[test]
 fn another_operation_of_prctl_is_counted() {
     alone("calls::another_operation_of_prctl_is_counted", || {
         let mut host = boot();
-        const NAME: u32 = 15;
         const SECCOMP: u32 = 21;
         const DROP: u32 = 24;
         const SET_VMA: u32 = 0x5356_4d41;
-        let linux_knows = [NAME, SECCOMP, DROP, SET_VMA, 999];
+        let linux_knows = [SECCOMP, DROP, SET_VMA, 999];
         // It gives out its numbers one by one, so it won't come to these for a long time.
         let nobody_does = [0, 1000, u32::MAX];
         let gaps = linux_knows.len();

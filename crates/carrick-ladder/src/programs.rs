@@ -233,7 +233,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
 }
 
 /// Who runs a program. What it does is the same, but for a few that ask who they are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Form {
     /// Its container starts with it, so it is process 1.
     First,

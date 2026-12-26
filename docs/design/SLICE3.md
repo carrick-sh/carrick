@@ -819,23 +819,25 @@ pub const HEAD: usize = 4096;
 | a long argument | cut |
 | the interpreter isn't there, also because the line ends with `\r` | ENOENT |
 | it's a folder, or nobody may run it | EACCES |
-| a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP. execve(2) says four, so 6.12 has to be asked *(record)* |
+| a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP, once its interpreter has been found. execve(2) says four *(asked)* |
 | text without `#!`, or an empty file | ENOEXEC. The shell then runs it by itself |
 
-- **`AT_EXECFN` stays the script's path,** and so does the name that `prctl` tells *(asked)*.
+- **`AT_EXECFN` stays the script's path.** The thread's name is the script's too, and a link's or a program's in the same way: the last part of the path that somebody has run, up to 15 bytes of it *(asked)*. `execve` and a launch both take it from `Chain`, and `PR_SET_NAME` and `PR_GET_NAME` come with it. *Tests:* `a_program_is_called_by_its_path` and `a_name_is_cut_as_on_linux` ask Linux; `a_new_program_has_a_name_of_its_own` and `a_name_ends_at_its_zero` on the fake CPU; and `prctl` in the ladder, against its record. *Planted:* `AScriptIsCalledAsWhoRunsIt`, `TheFirstProgramHasNoName`, `ANewProgramKeepsTheOldName`, `AChildHasNoName`, `ANameWithoutItsZero`, `ANameGoesOnBehindItsZero`.
 - **What happens to the old program doesn't change.** `begin_again` closes descriptors, resets handlers (an ignored signal stays ignored), and tells the family. The working folder and the root stay.
 - **The first program of a container** goes the same way, in `load`: the walk, then `place`. If its path has no slash, `load` tries each folder of `PATH` in its environment, in their order, and takes the first where the file is there and may be run. That is what Docker does *(record: with which `PATH` if there is none, and which mistakes)*. No such program, or no such working folder, is `StartError::NotFound`. Anything that `execve` would call ENOEXEC, EACCES, EIO or ELIBBAD is `BadProgram`.
 - **The first stack.** Its 8 MiB come with #4710. #4520 has the entries that are missing. For glibc and musl on x86-64, I saw none that they can't do without *(inferred: `rseq` and the vDSO are optional, and the loader finds its own place)*. On arm64 they need #4711, which gets its builder before 3.1.
 - **`execve` from a path** uses 3.5's walk. The error of the walk comes before those of the strings, as in F5. `execfatalstatus` and `execvenonutf8` are its yardstick, and `forkserial` with 2.4.
-- **STACK.** F5's deepest path takes about 9,430 bytes on x86-64 and 8,610 on arm64, of the 12 KiB that are allowed (#4743). The walk ends before the loading begins, so the two don't add up. The head and the interpreter's path go into the heap, not on the stack.
+- **STACK.** F5's deepest path takes about 9,430 bytes on x86-64 and 8,610 on arm64, of the 12 KiB that are allowed (#4743). The walk ends before the loading begins, so the two don't add up. The head and the interpreter's path go into the heap, not on the stack. An `execve` with an interpreter, and a launch with a script, take between 7 and 8 KiB on x86-64 *(measured on KVM, with `MOST` in `stacks.rs` at 7,168 and at 8,192)*. On arm64 nobody has measured it yet.
 
-*Tests:* on the fake CPU `a_part_shares_the_image`, `the_rest_of_a_part_is_zero`, `an_interpreter_gets_its_base`, `every_mistake_leaves_the_old_program`, `an_exec_is_killed_in_the_middle`, `a_script_of_scripts`. A `parse` of each head with each byte changed ends with an answer. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `BaseIsForgotten`, `EntryIsTheInterpreters`, `AScriptKeepsItsFirstArgument`, `ALineIsReadToItsEnd`, `SixScripts`, `TheOldProgramIsGoneTooSoon`, `TheHeapIsBehindTheInterpreter`, `PathIsSearchedBackwards`.
+**The first cut** has a static program, from the image, for a launch and for `execve`. Its tests, in `carrick-guest-linux/src/load/tests.rs`, are `a_part_shows_its_file` (the same rows as `what_is_around_a_parts_bytes`, which asks Linux), `a_long_program_costs_what_a_short_one_does` and `whoever_asks_for_no_program_goes_on`; and `the_first_child` in the ladder has a whole start in numbers. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `AFolderIsRun`.
+
+**The second cut** has the interpreter, `#!`, `PATH`, a folder to begin in and `StartError::NotFound`. `chain.rs` goes from the file that somebody names to the one that runs, for a launch and for `execve`, and `launch.rs` has what only a launch does. Its rules were asked of Linux 6.12 on x86-64, and `carrick-linux-abi/tests/stack.rs` asks again in each run: `an_interpreter_is_named_as_on_linux`, `what_an_interpreter_may_be`, `an_interpreter_hears_of_the_program`, `scripts_can_run_each_other`, `a_relative_interpreter_is_where_the_caller_is`, `a_scripts_strings_count_too`, and `a_first_line_is_read_as_on_linux` with some thousands of random lines. On the fake CPU, in `carrick-guest-linux/src/chain/tests.rs`: `a_script_is_run_by_another_file`, `a_mistake_on_the_way_leaves_the_old_program`, `a_relative_interpreter_is_where_the_caller_is`, `an_interpreter_gets_its_base`, `a_scripts_strings_count_too`, `a_container_begins_where_it_says`, `a_damaged_file_leaves_the_old_program`. `an_exec_that_fails_changes_nothing` and `a_kill_ends_a_long_exec` go through a script and its interpreter too, and `a_kill_ends_a_program_of_many_parts` kills a load between two parts. A program may start where it has no code, because its interpreter starts in its place: `a_program_runs_here_if_it_runs_on_linux` asks Linux, and `nothing_is_left_of_two_thousand_old_programs` in the ladder has such a one. *Planted:* `ItStartsInItsCode`, `AnyInterpreterWillDo`, `AScriptsStringsAreFree`, `SixScripts`, `NobodyLooksBehindTheSixth`, `AnInterpreterIsFromTheRoot`, `AProgramIsOneStretch`, `AScriptKeepsItsFirstArgument`, `ALineIsReadToItsEnd`, `TheLastInterpreterCounts`, `BaseIsForgotten`, `TheHeapIsBehindTheInterpreter`, `ItBeginsInTheRoot`, `PathIsSearchedBackwards`.
 
 *Files that go* with the first cut: `exec::OfProcess`, `look_up`, and `Payload`'s files (3.1).
 
 *Leaves out:* a vDSO (D7: until slice 4 has measured clocks); `execveat`; exec beside other threads (slice 4); programs of other users (slice 7).
 
-*Done when* Debian's `true` and Alpine's run on both CPUs, `scripts` passes, and the budget's counts are exact.
+*Done when* Debian's `true` and Alpine's run on both CPUs, 3.0's program `scripts` passes, and the budget's counts are exact. That program and its records come to `main` with #4833. Until then the tests in `chain/tests.rs` and in `tests/stack.rs` ask the same.
 
 ---
 
@@ -1062,7 +1064,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 #### Tests
 
-*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too. `advice data` comes with 3.5.
+*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too, and with 3.6 `advice data`.
 
 | What must hold | Test | Planted |
 |---|---|---|
@@ -1100,7 +1102,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages.
 
-*Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and `advice data` with 3.5.
+*Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and `advice data` with 3.6.
 
 ---
 
@@ -1298,7 +1300,8 @@ impl Room {
 | `setuid` `setgid` | To 0: works, because it changes nothing. -1 is nobody, and EINVAL *(asked)*. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
 | `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length that isn't a multiple of 8 is EINVAL, and so is one with fewer bits than CPUs. Linux counts these bits in 32 bits, so 2^29 bytes are none. Then nobody by that number is ESRCH, and last comes the place *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte, and how many processes there are, whichever container asks. How long it's up is `CLOCK_BOOTTIME`, and the second that has begun counts *(asked)*. Linux counts each thread, and also what has ended until its parent has waited for it *(asked)*. We count what runs: what is left of an ended process is one line in its container's list, and nobody counts those. The load, the shared memory, the buffers and the swap are 0 |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME` come with 3.6. `PR_SET_DUMPABLE`: 0 and 1, and 2 is EINVAL. `PR_SET_NO_NEW_PRIVS`: only 1, only with zeros in the arguments behind it, and there is no way back. The capabilities: Docker's 14, none ambient. What a process may say about itself, and which of it a child and the next program have: `docs/linux.md` has the list, and `itself` asks real Linux. Orphans come to the nearest process above that wants them, in the order in which they stood, and whoever wants a signal at its parent's end has it before anybody can wait for that one: `heirs` *(asked)*. An unknown one is EINVAL. The rest that Linux knows is unwritten, and counted |
+| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`: what the thread is called, at most 15 bytes. `PR_SET_DUMPABLE`: 0 and 1, and 2 is EINVAL. `PR_SET_NO_NEW_PRIVS`: only 1, only with zeros in the arguments behind it, and there is no way back. The capabilities: Docker's 14, none ambient. What a process may say about itself, and which of it a child and the next program have: `docs/linux.md` has the list, and `itself` asks real Linux. Orphans come to the nearest process above that wants them, in the order in which they stood, and whoever wants a signal at its parent's end has it before anybody can wait for that one: `heirs` *(asked)*. An unknown one is EINVAL. The rest that Linux knows is unwritten, and counted |
+| `futex` | `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without, since 3.6. It answers 0, because nobody can wait yet. The rest is slice 4's, and unwritten. glibc ends a program that hears ENOSYS there: `apt --version` didn't print a line *(tried)* |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.

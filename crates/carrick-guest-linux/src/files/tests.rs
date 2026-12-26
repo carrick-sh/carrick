@@ -54,8 +54,7 @@ fn asks(rows: &[Row]) -> Vec<u8> {
     let steps: Vec<_> = all.iter().map(|(_, step, _)| *step).collect();
     let mut host = boot_on(1);
     let image = numbers(SIZE as usize / 8);
-    let there = host.map_image(image.file());
-    let (out, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+    let (out, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
     for ((what, _, want), said) in all.iter().zip(&answers) {
         assert_eq!(said, want, "{what}")
     }
