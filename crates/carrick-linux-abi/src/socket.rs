@@ -16,7 +16,7 @@ impl FromArg for SocketFamily {
 /// The type of a socket, and beside it `SOCK_CLOEXEC` and `SOCK_NONBLOCK`. Any other bit is EINVAL, before anybody asks for the family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketKind {
-    /// Bare: one of the page's types, or a number that is none.
+    /// One of the page's types, or a number that is none.
     kind: u32,
 }
 impl SocketKind {
