@@ -167,6 +167,16 @@ impl Link {
             .map(|wire| wire.ram.resident_bytes_in(range))
             .transpose()
     }
+    /// How many 2 MiB transparent huge pages currently back guest RAM on Linux, or `None` (#4821).
+    #[cfg(not(miri))]
+    pub fn huge_pages(&self) -> io::Result<Option<u64>> {
+        Ok(self
+            .wire
+            .get()
+            .map(|wire| wire.ram.huge_pages())
+            .transpose()?
+            .flatten())
+    }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.
     pub fn stumbling(&self) -> Option<&Stumbling> {

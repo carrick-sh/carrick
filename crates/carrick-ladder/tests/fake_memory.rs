@@ -5973,18 +5973,21 @@ fn check_small_machine_stock_cap(name: &str, mib: u64) {
     })
 }
 
+/// No mistake: checks that the 192 MiB default stock floor still caps at a quarter of RAM on a 16 MiB machine.
 #[test]
 #[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
 fn stock_default_16_mib_caps_at_quarter_ram() {
     check_small_machine_stock_cap("stock_default_16_mib_caps_at_quarter_ram", 16);
 }
 
+/// No mistake: checks that the 192 MiB default stock floor still caps at a quarter of RAM on a 32 MiB machine.
 #[test]
 #[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
 fn stock_default_32_mib_caps_at_quarter_ram() {
     check_small_machine_stock_cap("stock_default_32_mib_caps_at_quarter_ram", 32);
 }
 
+/// No mistake: checks that the 192 MiB default stock floor still caps at a quarter of RAM on a 64 MiB machine.
 #[test]
 #[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
 fn stock_default_64_mib_caps_at_quarter_ram() {

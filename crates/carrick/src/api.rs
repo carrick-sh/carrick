@@ -138,6 +138,13 @@ impl Machine {
     pub fn resident_bytes_in(&self, range: std::ops::Range<u64>) -> io::Result<Option<u64>> {
         self.0.link.resident_bytes_in(range)
     }
+    /// How many 2 MiB transparent huge pages currently stand behind guest RAM on Linux, or `None`
+    /// on hosts without `/proc/self/smaps` (#4821).
+    #[doc(hidden)]
+    #[cfg(not(miri))]
+    pub fn huge_pages(&self) -> io::Result<Option<u64>> {
+        self.0.link.huge_pages()
+    }
     /// Why this machine is no more, and `None` as long as it runs. For a test that looks into its memory for something that the
     /// kernel tells nobody: that would never come, and nobody would wake the test.
     #[doc(hidden)]

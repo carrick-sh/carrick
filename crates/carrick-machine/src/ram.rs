@@ -148,6 +148,26 @@ impl GuestRam {
             .checked_mul(page as u64)
             .ok_or_else(|| io::Error::other("resident byte count overflow"))
     }
+    /// How many 2 MiB transparent huge pages currently stand behind this guest RAM mapping on
+    /// Linux (from `/proc/self/smaps` `AnonHugePages`), or `None` on hosts without `smaps` (#4821).
+    #[cfg(not(miri))]
+    pub fn huge_pages(&self) -> io::Result<Option<u64>> {
+        #[cfg(target_os = "linux")]
+        {
+            let smaps = match std::fs::read_to_string("/proc/self/smaps") {
+                Ok(text) => text,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let start = self.host.addr().get();
+            let end = start.saturating_add(self.len);
+            Ok(Some(anon_huge_pages_in(&smaps, start, end)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+    }
     /// One check, and the answer can't go stale.
     pub fn bytes(&self, at: Gpa, len: u64) -> Result<Racy<'_>, OutsideRam> {
         let size = |n: u64| usize::try_from(n).map_err(|_| OutsideRam);
@@ -482,5 +502,56 @@ impl Images {
             skip = skip.checked_sub(size)?;
         }
         None
+    }
+}
+
+/// Counts 2 MiB transparent huge pages (`AnonHugePages`) across all VMAs in `/proc/self/smaps`
+/// overlapping `[start, end)`.
+#[cfg(any(all(target_os = "linux", not(miri)), test))]
+fn anon_huge_pages_in(smaps: &str, start: usize, end: usize) -> u64 {
+    let mut in_range = false;
+    let mut kib = 0u64;
+    for line in smaps.lines() {
+        if let Some((addrs, _)) = line.split_once(' ')
+            && let Some((lo, hi)) = addrs.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        {
+            in_range = lo < end && hi > start;
+        } else if in_range
+            && let Some(rest) = line.strip_prefix("AnonHugePages:")
+            && let Some(n) = rest
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|word| word.parse::<u64>().ok())
+        {
+            kib = kib.saturating_add(n);
+        }
+    }
+    const { check(BLOCK == 2048 * 1024, "a block is 2048 KiB") };
+    kib >> 11
+}
+
+#[cfg(test)]
+mod tests {
+    use super::anon_huge_pages_in;
+
+    /// No mistake: pure parser for Linux `/proc/self/smaps` `AnonHugePages` counts.
+    #[test]
+    fn smaps_counts_only_guest_ram_vmas() {
+        let smaps = "\
+10000000-10400000 rw-p 00000000 00:00 0
+Size:               4096 kB
+AnonHugePages:      4096 kB
+20000000-30000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+AnonHugePages:     65536 kB
+30000000-40000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+AnonHugePages:     16384 kB
+50000000-60000000 rw-p 00000000 00:00 0
+AnonHugePages:     32768 kB
+";
+        assert_eq!(anon_huge_pages_in(smaps, 0x2000_0000, 0x4000_0000), 40);
+        assert_eq!(anon_huge_pages_in(smaps, 0x7000_0000, 0x8000_0000), 0);
     }
 }

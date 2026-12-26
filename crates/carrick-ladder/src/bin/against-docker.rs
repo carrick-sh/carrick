@@ -11,9 +11,11 @@
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
 //! each start has a machine of its own. The 2x Docker limit counts for a machine that is already running (`first-touch-later-each`,
 //! where both sides rest 50 ms before each start, backed by up to 192 MiB kept ready; see #5138). A brand-new machine (`first-touch`)
-//! loses the 2x limit and keeps a watch against getting worse than now (2.8x for 64 MiB from 2.4x, 3.8x for 512 MiB from 3.3x on an M4,
-//! 26 December 2026). Once for each large memory size (64 and 512 MiB), `first-touch-later` is also printed for reference without a say
-//! in the verdict (Docker rests once per container while carrick rests before each start, moving carrick onto slow cores on macOS); both
+//! loses the 2x limit: on arm64 it keeps a watch against getting worse than now (2.8x for 64 MiB from 2.4x, 3.8x for 512 MiB from
+//! 3.3x on an M4, 26 December 2026), while on x86-64 it prints without a verdict until a steady baseline exists (#5138). On Linux each
+//! turn also prints how many 2 MiB transparent huge pages stood behind carrick's guest RAM (read from `/proc/self/smaps` outside the
+//! timer). Once for each large memory size (64 and 512 MiB), `first-touch-later` is also printed for reference without a say in the
+//! verdict (Docker rests once per container while carrick rests before each start, moving carrick onto slow cores on macOS); both
 //! rested rows print the pre-touched stock beside the time.
 //! Each start runs on its own rested machine; a second program right after the first on the same machine may find less stock.
 //!
@@ -164,6 +166,7 @@ got some of them, the timed one had fewer, and nobody can tell."
             |turn| println!("  {turn}"),
         )
     };
+    let arch = TargetArch::host().expect("one of our two CPUs");
     let mut answers = Vec::new();
     for timed in asked.programs() {
         if let Some(why) = has_small_pages(&timed, setting)
@@ -179,9 +182,11 @@ got some of them, the timed one had fewer, and nobody can tell."
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
-            let touch = judged.first_touch(&touch, &time(&touch, When::AtOnce));
+            let touch = judged.first_touch(&touch, &time(&touch, When::AtOnce), arch);
             println!("{touch}");
-            answers.push(touch.answer())
+            if let Some(answer) = touch.verdict() {
+                answers.push(answer);
+            }
         }
         if let Some(later) = timed.first_touch_later() {
             let turns = time(&later, When::AfterRest(LATER_REST));
@@ -359,6 +364,10 @@ fn on_carrick(
             bytes: runs.iter().map(|once| once.output.len() as u64).sum(),
             taken,
         };
+        let huge_pages = runs
+            .iter()
+            .all(|once| once.huge_pages.is_some())
+            .then(|| runs.iter().filter_map(|once| once.huge_pages).sum());
         let stock = match when {
             When::AtOnce => None,
             When::AfterRest(_) | When::RestEach(_) => {
@@ -369,6 +378,7 @@ fn on_carrick(
         OnCarrick {
             run,
             refused: runs.iter().map(|once| once.refused).sum(),
+            huge_pages,
             stock,
         }
     })
@@ -380,6 +390,7 @@ struct Once {
     status: RecordStatus,
     output: Vec<u8>,
     refused: u64,
+    huge_pages: Option<u64>,
     stock_pages: Option<u64>,
 }
 fn once_on_carrick(
@@ -424,6 +435,9 @@ fn once_on_carrick(
     let (took, cpu) = (start.elapsed(), cpu_time() - busy);
     let output = output.expect("it runs");
     let refused = machine.entry_refusals();
+    let huge_pages = machine
+        .huge_pages()
+        .expect("Linux says how many huge pages back guest RAM");
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Once {
         took,
@@ -431,6 +445,7 @@ fn once_on_carrick(
         status: status(output.end),
         output: output.stdout.bytes,
         refused,
+        huge_pages,
         stock_pages,
     }
 }
