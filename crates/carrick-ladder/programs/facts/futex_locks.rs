@@ -9,7 +9,9 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
-            may_never_end: Some("20 seconds pass before anybody says that a lost child still has the lock"),
+            may_never_end: Some(
+                "20 seconds pass before anybody says that a lost child still has the lock",
+            ),
             ..Facts::of(Case {
                 name: "futex_locks-processes",
                 args: &["processes"],
