@@ -378,6 +378,8 @@ carrick_wire::mistakes! {
     LeftBehindPagesStay => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back"];
     /// A fork forgets the left-behind bits of a shared block, so the child never reclaims them when the parent ends.
     AChildForgetsLeftBehind => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back: via_child=true"];
+    /// A fork with `Goes::StaysHere` mappings forgets to mark shared child blocks as potentially holding left-behind pages (#5045).
+    AChildForgetsStayedHere => ["carrick-ladder unused::pages_that_stayed_in_the_parent_come_back" says "pages that stayed in the parent come back"];
     /// A left-behind scan does not skip while an `mremap` move is halfway, and drops pages already at their new place.
     ALeftBehindScanIgnoresMoves => ["carrick-ladder unused::a_left_behind_search_beside_a_move" says "left-behind scan skips while a move is halfway"];
     /// A left-behind scan ignores current mappings and drops pages at a place that was mapped again or is still mapped.

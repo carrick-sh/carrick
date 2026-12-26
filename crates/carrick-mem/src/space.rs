@@ -426,6 +426,8 @@ struct Half<S: Sys, F> {
     goes: F,
     /// There was no memory for a place in a list.
     lacks_place: bool,
+    /// At least one mapping stayed in the parent (`Goes::StaysHere`), so shared child blocks may hold unmapped pages.
+    stayed_here: bool,
 }
 /// What a fork does next. It goes over all of the space once in each stage, and each is there for the first of its kind that is
 /// not below this place.
@@ -929,6 +931,8 @@ struct Block<S: Sys> {
     /// - [`Front::take_out`] (via [`Space::pages_go`]) when unmapping under `NoMemory` leaves pages in a shared
     ///   `list` (also calling [`Frames::more_unused`] with [`Unused::Held`]).
     /// - [`Block::share`] during a fork, copying `left_behind` to the child's block.
+    /// - [`Space::copies_on`] (`Next::List`) when a fork kept at least one `Goes::StaysHere` mapping in the parent,
+    ///   marking the child's shared blocks (`u8::MAX`, with [`Frames::more_unused`] `Unused::Held` in [`Space::copy`]).
     /// (A whole-block move in [`Front::moves`] carries `left_behind` along inside its [`Block`].)
     ///
     /// **Who clears bits:**
@@ -2086,24 +2090,30 @@ impl<S: Sys> Space<S> {
     ) -> Result<Ref<Space<S>>, NoFork> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes)?;
-        let theirs = self.share_all(at, me, goes)?;
+        let (theirs, stayed_here) = self.share_all(at, me, goes)?;
         // Nobody else has it yet.
-        new.layout.write(at, me, |layout, _| *layout = theirs);
+        new.layout.write(at, me, |layout, at| {
+            *layout = theirs;
+            if stayed_here && !wrong!(AChildForgetsStayedHere) {
+                S::memory().frames.more_unused(at, Unused::Held)
+            }
+        });
         Ok(new)
     }
-    /// The mappings for a new space, which has all our pages too.
+    /// The mappings for a new space, which has all our pages too, and whether any mapping stayed in this space.
     fn share_all(
         &self,
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         goes: impl FnMut(&Part) -> Goes,
-    ) -> Result<Layout<S>, NoFork> {
+    ) -> Result<(Layout<S>, bool), NoFork> {
         let mut old = Shootdown::new(self);
         let mut half = Half {
             theirs: Layout::new(),
             next: Some(Next::FIRST),
             goes,
             lacks_place: false,
+            stayed_here: false,
         };
         // The list is let go while the CPUs still flush.
         let flushes_alone = [wrong!(AForkFlushesAlone), wrong!(ForksGoTogether)].contains(&true);
@@ -2167,7 +2177,7 @@ impl<S: Sys> Space<S> {
             old.release(at)
         }
         // What is left of a child that doesn't come is its mappings, and nobody waits for the list any more while those go.
-        failed.map_or(Ok(half.theirs), Err)
+        failed.map_or(Ok((half.theirs, half.stayed_here)), Err)
     }
     /// No entry allows a write any more, and nobody has any memory for a child yet.
     #[cfg(carrick_planted)]
@@ -2218,7 +2228,10 @@ impl<S: Sys> Space<S> {
                             let goes = match (half.goes)(&mapping.part(start)) {
                                 Goes::NoMemory => return Err(NoFork::NoMemory),
                                 Goes::Too => true,
-                                Goes::StaysHere => wrong!(ACopyHasEveryMapping),
+                                Goes::StaysHere => {
+                                    half.stayed_here = true;
+                                    wrong!(ACopyHasEveryMapping)
+                                }
                             };
                             if goes {
                                 theirs.mappings.insert(place, start, mapping.clone());
@@ -2235,7 +2248,12 @@ impl<S: Sys> Space<S> {
                         if goes || wrong!(ACopyHasEveryBlock) {
                             let place = Vacant::new(at);
                             half.lacks_place = place.is_err();
-                            theirs.front.add(*nr, place?, block.share())
+                            let place = place?;
+                            let mut shared = block.share();
+                            if half.stayed_here && !wrong!(AChildForgetsStayedHere) {
+                                shared.note_left_behind(u8::MAX);
+                            }
+                            theirs.front.add(*nr, place, shared)
                         }
                         let mut next = nr.next();
                         if wrong!(AChildMissesABlock) {
