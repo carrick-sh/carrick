@@ -1,7 +1,7 @@
 //! How `kernel/memory.rs` starts and ends.
 use crate::{
-    code_tests, cx::Cx, load_tests, memory_tests, new_pages_tests, object_tests, shared_tests,
-    space_tests,
+    code_tests, cx::Cx, load_tests, memory_tests, move_tests, new_pages_tests, object_tests,
+    shared_tests, space_tests,
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, HaltCode, PAGE};
 use carrick_bare::Shared;
@@ -54,6 +54,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
         memory_tests::row,
         space_tests::row,
         shared_tests::row,
+        move_tests::row,
         object_tests::row,
         new_pages_tests::row,
         code_tests::row,

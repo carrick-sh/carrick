@@ -1,6 +1,8 @@
 //! Pages that came along with another one and that nobody has used: `space/unused.rs` of `carrick-mem`. They go back before anybody
 //! hears that there is no memory.
 use super::*;
+use crate::space_tests::relocate;
+use carrick_mem::Leaves;
 
 /// In little memory, because the fake CPU looks at every page after each fault.
 #[test]
@@ -225,7 +227,7 @@ fn a_fork_gets_what_came_along() {
                 let mut others = all_frames(cx);
                 drop(others.split_off(others.len() - frames));
                 cx.drain();
-                let child = space.duplicate(&mut cx.at, &cx.me, |_| true);
+                let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
                 let Ok(child) = child else {
                     panic!("a fork was refused, with {frames} frames and {CAME_ALONG} unused pages")
                 };
@@ -477,6 +479,28 @@ fn a_look_has_one_space_at_a_time() {
                 }
             }
             cx.meet()
+        })
+    })
+}
+/// Pages that came along move away with their mapping, and whoever finds no memory gets them all the same: from another place in the
+/// same turn, from another turn, and from another block.
+#[test]
+fn what_came_along_may_have_moved() {
+    alone("unused::what_came_along_may_have_moved", || {
+        once(SMALL, |cx| {
+            for to in [32, 100, 512 + 70] {
+                let space = begun(cx, BEGUN);
+                relocate(cx, &space, pages(0, 16), pages(to, 16), Leaves::Nothing)
+                    .expect("there is memory");
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert_eq!(came.len(), CAME_ALONG, "pages that moved to {to} first");
+                let there: Vec<_> = has(to..to + 16).collect();
+                let wants: Vec<_> = (to..to + BEGUN).collect();
+                assert_eq!(there, wants, "what the program has now");
+                drop((space.leave(), others, came));
+                nothing_is_out(cx, "all that")
+            }
         })
     })
 }

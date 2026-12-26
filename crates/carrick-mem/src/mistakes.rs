@@ -227,6 +227,12 @@ carrick_wire::mistakes! {
         says "a block's pages, before anybody else has a turn"];
     /// Somebody looks for a mapping, is killed, and goes on to the last one.
     ASearchIsDeaf => ["carrick-ladder a_kill_in_a_pause_ends_a_long_change" says "it was killed: Searched"];
+    /// Somebody goes from mapping to mapping, is killed, and goes on to the last one.
+    AWalkIsDeaf => ["carrick-ladder a_kill_in_a_pause_ends_a_long_change" says "it was killed: Walked"];
+    /// It goes to very many, and never gives its CPU away.
+    AWalkKeepsItsCpu => [
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Walked",
+        "carrick-ladder a_long_change_gives_way" says "a long change gives way: Advises"];
     /// Whoever looks for a mapping goes over all of them in one hold of the list.
     ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
         says "how often it gives way: Searched"];
@@ -345,6 +351,8 @@ carrick_wire::mistakes! {
     AHeldPageIsForgotten => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// The same goes for one that a child has got with its list.
     AChildForgetsWhatCameAlong => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
+    /// They move away with their mapping, and nobody knows that they are at the new place.
+    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first"];
     /// A page goes that a child has too. That brings no memory.
     AHeldPageGoesBack => ["carrick-ladder unused::what_a_child_has_too_stays" says "there was memory, of pages that two have"];
     /// Somebody looks for such pages, is killed, and looks at all the others first.
@@ -509,6 +517,18 @@ carrick_wire::mistakes! {
     AShrinkNeedsMemory => [
         "carrick-ladder a_shared_heap_shrinks_without_memory" says "a smaller heap without memory",
         "carrick-ladder giving_back_shared_pages_needs_no_memory" says "pages from"];
+    /// The same for pages that a program only throws away. Its mapping still reaches them, so it goes on seeing them.
+    WhatIsForgottenMayStay => ["carrick-ladder forgets::a_relative_keeps_what_another_forgets"
+        says "without memory for a list of its own"];
+    /// A program throws a page away, and goes on seeing it, because its CPU remembers where it was.
+    AForgetDoesntFlush => ["carrick-ladder rows::a_forgotten_page_is_gone_everywhere" says "a CPU still has page"];
+    /// A program throws away all pages of a block, and the block stays with its list and its page table.
+    ForgottenBlocksStay => ["carrick-ladder forgets::what_is_forgotten_goes_back" says "frames are still out"];
+    /// A mapping isn't for the copy of a space, and is there all the same.
+    ACopyHasEveryMapping => ["carrick-ladder forgets::a_copy_has_what_goes_along"
+        says "what a copy has of a mapping that stays"];
+    /// It isn't there, but the copy has a hand on its pages. So they stay in use after its owner has let go of them.
+    ACopyHasEveryBlock => ["carrick-ladder forgets::a_copy_has_what_goes_along" says "frames that a copy holds on to"];
     /// There was no memory for that, so its pages stayed in the list. Whoever maps something there doesn't look for them.
     WhatStayedIsSeenAgain => ["carrick-ladder a_shared_heap_shrinks_without_memory"
         says "PAGE: a new mapping has old pages"];
@@ -657,6 +677,8 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// A number that begins in front of a hole goes there as far as it can.
+    HalfANumberIsThere => ["carrick-ladder programs_from_the_manuals" says "half_there: not as on Linux"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.
@@ -690,6 +712,8 @@ carrick_wire::mistakes! {
     ARestIsntLookedAt => ["carrick-ladder objects::the_rest_of_the_last_page_is_zero" says "a copy, and nobody has to hear of it"];
     /// What is left of a mapping shows its file from the beginning.
     ACutBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
+    /// A part of a mapping moves, and shows the first pages of what the whole mapping showed.
+    AMovedPartBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
     /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.
     StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
     /// Files that lie at the same place in two images become one mapping.
@@ -763,4 +787,61 @@ carrick_wire::mistakes! {
         "carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code",
         "carrick-ladder a_cut_mappings_code_is_published" says "a CPU doesn't run what is in page 1"]
         only_on "aarch64";
+    /// A mapping goes to another place, a block at a time, and a thread that touches a page meanwhile doesn't wait for it.
+    ATouchMeetsAMove => [
+        "carrick-ladder rows::a_touch_beside_a_move" says "it met a move",
+        "carrick-ladder moves::a_touch_at_any_look_of_a_move" says "it met a move"];
+    /// It keeps the list from its first page to its last, so a touch of any other page waits for all of that.
+    AMoveKeepsTheList => ["carrick-ladder rows::a_touch_beside_a_move"
+        says "steps that a touch has to wait for"];
+    /// A mapping has moved, and a CPU still writes at the old place.
+    AMoveForgetsTheFlush => ["carrick-ladder rows::a_moved_page_is_gone_everywhere"
+        says "a right was still there"];
+    /// The last page of a step stays where it was.
+    AMoveLosesTheLastPage => [
+        "carrick-ladder rows::a_child_keeps_what_its_parent_moves" says "what a move has left",
+        "carrick-ladder moves::random_moves_keep_every_byte" says "after step"];
+    /// No page has an entry at its new place, so the program takes a fault for each.
+    AMoveDropsTheEntries => ["carrick-ladder rows::a_move_costs_exactly_this"
+        says "what move 0 costs"];
+    /// Whole blocks could go as they are, and each of their pages goes by itself.
+    AnEvenMoveGoesPageByPage => ["carrick-ladder rows::a_move_costs_exactly_this"
+        says "what move 0 costs"];
+    /// The first pages go to their new place, and then there is no memory for the rest.
+    AMoveBeginsTooEarly => ["carrick-ladder moves::a_move_without_memory" says "of a move is another one"];
+    /// Whoever moves a mapping is killed in the middle of it, and stops there. Its parent may have the same memory.
+    AKillHalvesAMove => ["carrick-ladder moves::a_kill_leaves_no_half_moved_mapping"
+        says "PAGE: a page table goes, and something is in it"];
+    /// A long move lets go of the list in between, and never gives its CPU away while pages go.
+    AMoveKeepsItsCpu => [
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Moved"];
+    /// The same while it makes everything ready.
+    AMoveGetsReadyInOneGo => [
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Moved"];
+    /// All entries of a move go in one hold of the lock on the page tables, however long it is. So every other CPU may wait for that.
+    AMoveKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a move"];
+    /// The same for pages that are forgotten.
+    AForgetKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a forget"];
+    /// The last mapping leaves a block with a page that no mapping reached any more. The block stays, and nobody ever needs it.
+    AMoveLeavesItsBlocks => ["carrick-ladder moves::a_block_that_nobody_reaches_goes"
+        says "in use after the last mapping has gone"];
+    /// The same when it has found no memory, and takes back what it has brought.
+    GivingUpKeepsItsCpu => ["carrick-ladder moves::a_long_move_that_gives_up_gives_way"
+        says "how often a move gives way while it gives up"];
+    /// It's killed before the first page has moved, and moves them all the same.
+    AMoveIsDeaf => ["carrick-ladder moves::a_kill_leaves_no_half_moved_mapping"
+        says "no kill came in time"];
+    /// It finds no memory, and what it has brought to the new place stays there, though nothing is in it.
+    GivingUpLeavesItsBlocks => ["carrick-ladder moves::a_move_that_gives_up_leaves_no_block"
+        says "in use after a move without memory"];
+    /// The first block that a mapping leaves is the last that it comes to, and goes when it's empty in between.
+    ABlockGoesBeforeItsPagesCome => ["carrick-ladder rows::a_move_to_the_next_pages"
+        says "PAGE: nobody has touched this block"];
+    /// The old mapping has gone, and nobody knows yet that the new one is in the same block.
+    ABlockGoesWithTheOldMapping => ["carrick-ladder rows::a_move_to_the_next_pages"
+        says "PAGE: a page table goes, and something is in it"];
+    /// There was no memory to take an old page out of a list that a child has too. A mapping that comes there, or gets longer up
+    /// to there, shows it again.
+    AMoveMeetsWhatWasThere => ["carrick-ladder moves::nothing_old_is_seen_again" says "after a move"];
+    AGrownPartIsOld => ["carrick-ladder moves::nothing_old_is_seen_again" says "in a mapping that got longer"];
 }

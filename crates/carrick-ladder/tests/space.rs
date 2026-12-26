@@ -78,6 +78,14 @@ fn an_unmapped_page_is_gone_everywhere() {
     passes("an_unmapped_page_is_gone_everywhere", 20_000);
 }
 #[test]
+fn a_moved_page_is_gone_everywhere() {
+    passes("a_moved_page_is_gone_everywhere", 20_000);
+}
+#[test]
+fn a_forgotten_page_is_gone_everywhere() {
+    passes("a_forgotten_page_is_gone_everywhere", 20_000);
+}
+#[test]
 fn the_heap_grows_and_shrinks() {
     passes("the_heap_grows_and_shrinks", 300);
 }

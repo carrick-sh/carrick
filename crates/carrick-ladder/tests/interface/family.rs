@@ -196,7 +196,7 @@ where
         process: as_dyn!(role.clone(), dyn ProcessRole<S>),
         thread: as_dyn!(thread, dyn ThreadRole<S>),
     };
-    let ready = cx.fork(roles, |_| true, |regs| regs.answer(0))?;
+    let ready = cx.fork(roles, |_| Goes::Too, |regs| regs.answer(0))?;
     // One hold, and nothing in it can fail but the commit's two looks. Whoever returns early drops the rest.
     family.known.with(&mut cx.at, |known, at| {
         let Forked { process, thread } = ready.commit(at, |at| {

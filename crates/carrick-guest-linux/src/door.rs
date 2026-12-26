@@ -7,7 +7,7 @@ use crate::{
     args::Passed,
     attributes, clock, exec, files, folders,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, process, read, signal, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -115,7 +115,9 @@ where
         | Call::Ioctl
         | Call::Fadvise64 => about_a_file(cx, me, call, passed),
 
-        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect => to_memory(cx, me, call, passed),
+        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap | Call::Madvise => {
+            to_memory(cx, me, call, passed)
+        }
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
@@ -150,9 +152,6 @@ where
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: memory, and the
-        // small ones.
-        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
@@ -177,7 +176,7 @@ where
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
         Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
-        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
+        Call::Prctl => passed.to(|args| prctl::prctl(cx, me, args)),
         Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
         Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
         Call::Uname => passed.to(|args| start::uname(cx, me, args)),
@@ -259,6 +258,8 @@ where
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
+        Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

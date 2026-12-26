@@ -592,7 +592,7 @@ impl<S: Sys> ToyThread<S> {
     {
         let stdio = self.process.streams(&mut cx.at);
         let roles = self.toy.roles(&mut cx.at, stdio, self.process.image)?;
-        let ready = cx.fork(roles, |_| true, |regs| regs.answer(0))?;
+        let ready = cx.fork(roles, |_| Goes::Too, |regs| regs.answer(0))?;
         let family = &self.toy.family;
         let child = family.with(&mut cx.at, |_, at| {
             ready.commit(at, |_| Ok::<_, Killed>(()))
