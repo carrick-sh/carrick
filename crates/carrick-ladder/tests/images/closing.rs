@@ -561,7 +561,13 @@ const COSTS: [Line; 8] = [
             copied: 0,
             frames: 0,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 40,
+            faults: 0,
+            flushes: 0,
+            copied: 0,
+            frames: 0,
+        }),
     },
     Line {
         does: "(:)",
@@ -572,7 +578,13 @@ const COSTS: [Line; 8] = [
             copied: 10,
             frames: 23,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 9,
+            faults: 29,
+            flushes: 14,
+            copied: 11,
+            frames: 24,
+        }),
     },
     Line {
         does: "/bin/true",
@@ -583,7 +595,13 @@ const COSTS: [Line; 8] = [
             copied: 11,
             frames: 35,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 35,
+            faults: 117,
+            flushes: 11,
+            copied: 10,
+            frames: 32,
+        }),
     },
     Line {
         does: "/bin/true 1 2 3",
@@ -594,7 +612,13 @@ const COSTS: [Line; 8] = [
             copied: 11,
             frames: 35,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 35,
+            faults: 117,
+            flushes: 11,
+            copied: 10,
+            frames: 32,
+        }),
     },
     Line {
         does: "seq 1000 > /dev/null",
@@ -605,7 +629,13 @@ const COSTS: [Line; 8] = [
             copied: 11,
             frames: 37,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 49,
+            faults: 155,
+            flushes: 11,
+            copied: 10,
+            frames: 34,
+        }),
     },
     Line {
         does: "head -c 10 /usr/bin/perl > /dev/null",
@@ -616,7 +646,13 @@ const COSTS: [Line; 8] = [
             copied: 11,
             frames: 38,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 54,
+            faults: 165,
+            flushes: 11,
+            copied: 10,
+            frames: 35,
+        }),
     },
     Line {
         does: "head -c 1000000 /usr/bin/perl > /dev/null",
@@ -627,7 +663,13 @@ const COSTS: [Line; 8] = [
             copied: 11,
             frames: 38,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 419,
+            faults: 165,
+            flushes: 11,
+            copied: 10,
+            frames: 35,
+        }),
     },
     Line {
         does: "PERL_HASH_SEED=0 perl -e 1",
@@ -638,7 +680,13 @@ const COSTS: [Line; 8] = [
             copied: 32,
             frames: 124,
         }),
-        aarch64: None,
+        aarch64: Some(Cost {
+            calls: 176,
+            faults: 463,
+            flushes: 15,
+            copied: 31,
+            frames: 130,
+        }),
     },
 ];
 /// So many rounds, in the shell, on one CPU, where nothing depends on who is faster. What twice as many cost more is what so many
