@@ -79,7 +79,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
         let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
-        let r = shut::<H, P, R>(raw, || {
+        let r = shut::<H, P, R>(crate::trace::name_of(&f), raw, || {
             // SAFETY: we hold `raw`.
             value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -113,8 +113,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, P, R>(&first.raw, || {
-            shut::<L, P, R>(&second.raw, || {
+        let r = shut::<H, P, R>(crate::trace::name_of(&f), &first.raw, || {
+            shut::<L, P, R>("second of a pair", &second.raw, || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -165,13 +165,26 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
-fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+fn shut<H: Level, P: Platform, R>(name: &'static str, raw: &P::Lock, f: impl FnOnce() -> R) -> R {
     if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
         f()
     } else {
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't
         // sleep, or take an earlier lock.
-        unsafe { raw.hold(f) }
+        let asked = crate::trace::now();
+        let mut had = asked;
+        let mut done = asked;
+        // SAFETY: as above.
+        let r = unsafe {
+            raw.hold(|| {
+                had = crate::trace::now();
+                let r = f();
+                done = crate::trace::now();
+                r
+            })
+        };
+        crate::trace::notes(name, had - asked, done - had);
+        r
     }
 }
 

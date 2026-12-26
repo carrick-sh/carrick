@@ -227,6 +227,8 @@ fn reserve(len: usize) -> io::Result<NonNull<u8>> {
         let host = start.add(before);
         unmap(start.as_ptr(), before);
         unmap(host.add(len).as_ptr(), after);
+        LAST_RAM.0.store(host.as_ptr() as usize, std::sync::atomic::Ordering::Relaxed);
+        LAST_RAM.1.store(len, std::sync::atomic::Ordering::Relaxed);
         Ok(host)
     }
 }
@@ -422,3 +424,7 @@ impl Images {
         None
     }
 }
+
+/// Only for tracing: where the last machine's memory is.
+pub static LAST_RAM: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize) =
+    (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
