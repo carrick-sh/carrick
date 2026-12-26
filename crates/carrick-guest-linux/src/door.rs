@@ -290,6 +290,7 @@ where
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
         Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
         Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
+        Call::Mincore => passed.to(|args| memory::mincore::mincore(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

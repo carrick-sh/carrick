@@ -18,7 +18,8 @@ const SIGCHLD: u64 = 17;
 fn payload(features: Features, steps: &[Step]) -> LinuxLaunch {
     linux_payload(features, steps, 0)
 }
-/// Makes each of these calls, and goes on once it has heard ENOSYS. Then it ends well.
+/// Makes each of these calls, and goes on once it has heard ENOSYS. Then it ends well. So whoever has written one of them may only ask for
+/// it while its feature is off.
 fn asks_for(calls: impl IntoIterator<Item = u32>) -> Vec<Step> {
     let n = Answer::from(Errno::ENOSYS).register();
     let calls = calls
@@ -32,6 +33,14 @@ fn calls_of(feature: Feature) -> impl Iterator<Item = u32> {
 }
 fn all_calls() -> impl Iterator<Item = u32> {
     Feature::ALL.iter().flat_map(|one| calls_of(*one))
+}
+/// Those that nobody has written.
+fn gaps() -> impl Iterator<Item = u32> {
+    all_calls().filter(|number| !is_written(*number))
+}
+fn is_written(number: u32) -> bool {
+    let its = |(one, call): &(u32, Call)| *one == number && WRITTEN.contains(call);
+    x86_64::CALLS.iter().any(its)
 }
 fn without(off: &[Feature]) -> Features {
     Features::without(off.iter().copied()).expect("nothing that is on needs one of them")
@@ -50,23 +59,23 @@ fn missing_ending(host: &mut Host, job: u32, features: Features, steps: &[Step],
     assert_eq!(slow.news, [(job, News::Loaded), (job, end)]);
     missing(host) - before
 }
-/// Nobody has written any of them. While its feature is on, such a call is a gap in carrick. If it's off, that is how the
-/// program was meant to find it. The program hears the same.
+/// While its feature is on, a call that nobody has written is a gap in carrick. If it's off, that is how the program was meant to find it. The
+/// program hears the same. And one that somebody has written is gone with its feature too.
 #[test]
 fn a_call_that_is_off_is_no_gap() {
     alone("a_call_that_is_off_is_no_gap", || {
         let mut host = boot_linux(2);
-        let all = asks_for(all_calls());
-        let every = all_calls().count() as u64;
+        let (all, open) = (asks_for(all_calls()), asks_for(gaps()));
+        let every = gaps().count() as u64;
         let mut jobs = 1..;
         let mut count = |features, steps: &[Step]| {
             let job = jobs.next().expect("there are many");
             missing(&mut host, job, features, steps)
         };
-        assert_eq!(count(Features::EVERYTHING, &all), every, "all of them on");
+        assert_eq!(count(Features::EVERYTHING, &open), every, "all of them on");
         assert_eq!(count(without(Feature::ALL), &all), 0, "all of them off");
         let rseq = calls_of(Feature::Rseq).count() as u64;
-        let at_first = count(Features::default(), &all);
+        let at_first = count(Features::default(), &open);
         assert_eq!(at_first, every - rseq, "`rseq` is off at first");
         for &feature in Feature::ALL {
             // The internet needs sockets, so it goes with them.
@@ -77,9 +86,12 @@ fn a_call_that_is_off_is_no_gap() {
             off.push(Feature::Rseq);
             let gone = |feature: &Feature| off.contains(feature);
             let own = Feature::ALL.iter().filter(|one| gone(one));
-            let own = own.flat_map(|one| calls_of(*one)).count() as u64;
-            let left = count(without(&off), &all);
-            assert_eq!(left, every - own, "gaps without {feature:?}");
+            let own: Vec<_> = own.flat_map(|one| calls_of(*one)).collect();
+            let written = own.iter().copied().filter(|number| is_written(*number));
+            let asks = asks_for(gaps().chain(written.clone()));
+            let gone = (own.len() - written.count()) as u64;
+            let left = count(without(&off), &asks);
+            assert_eq!(left, every - gone, "gaps without {feature:?}");
         }
         // What nobody knows is still a gap.
         let nobodys = asks_for([0x7fff]);
@@ -162,19 +174,22 @@ fn a_call_that_isnt_on_the_list_is_a_gap() {
 fn a_child_has_its_parents_features() {
     alone("a_child_has_its_parents_features", || {
         let mut host = boot_linux(2);
-        let mut steps = asks_for(all_calls());
-        let end = steps.pop().expect("the last one");
-        let wait = Step::Call([x86_64::SYS_WAIT4.into(), u32::MAX.into(), 0]);
-        let all = [
-            &[Step::Call([x86_64::SYS_CLONE.into(), SIGCHLD, 0])],
-            &steps[..],
-            &[wait, end],
-        ]
-        .concat();
+        let both_ask = |mut steps: Vec<Step>| {
+            let end = steps.pop().expect("the last one");
+            let wait = Step::Call([x86_64::SYS_WAIT4.into(), u32::MAX.into(), 0]);
+            [
+                &[Step::Call([x86_64::SYS_CLONE.into(), SIGCHLD, 0])],
+                &steps[..],
+                &[wait, end],
+            ]
+            .concat()
+        };
+        let all = both_ask(asks_for(all_calls()));
         let none = missing(&mut host, 1, without(Feature::ALL), &all);
         assert_eq!(none, 0, "a child's gaps, with all of them off");
-        let every = 2 * all_calls().count() as u64;
-        let both = missing(&mut host, 2, Features::EVERYTHING, &all);
+        let every = 2 * gaps().count() as u64;
+        let open = both_ask(asks_for(gaps()));
+        let both = missing(&mut host, 2, Features::EVERYTHING, &open);
         assert_eq!(both, every, "two processes' gaps, with all of them on");
         stop(host)
     })

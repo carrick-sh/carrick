@@ -74,8 +74,8 @@ pub use frame::{
 pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
-    Advice, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, MoveFlags,
-    NewRights, PageSize, Stretch,
+    Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
+    MoveFlags, NewRights, PageSize, Stretch,
 };
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};

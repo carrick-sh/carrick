@@ -29,6 +29,8 @@ impl FileSystemKind {
     /// nobody's. Programs that go by the kind take one that they don't know for one of which they know nothing. `tail -f` of Debian looks again
     /// and again whether such a file has grown, as it does on Docker's overlayfs. With the number of another file system it could rely on
     /// something that isn't there (tried with `strace` on Linux 6.12).
+    ///
+    /// Bare: only a program reads it.
     const fn number(self) -> u64 {
         match self {
             FileSystemKind::Image => 0x6361_7272,
@@ -42,7 +44,8 @@ record! {
     ///
     /// Bare: only a program reads these. `kind` is one of the page's numbers. `block` and `fragment` are how many bytes a block has, and
     /// `blocks`, `free` and `for_others` count those. `files` and `free_files` are counts too. `id` is any number that no other file system
-    /// has, `longest_name` is how many bytes a name can have, and `flags` are the page's `ST_` ones.
+    /// has, `longest_name` is how many bytes a name can have, and `flags` are those
+    /// whose names begin with ST in the page.
     pub struct Statfs {
         kind: u64,
         block: u64,
