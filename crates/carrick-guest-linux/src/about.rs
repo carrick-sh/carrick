@@ -206,8 +206,17 @@ impl<S: Sys> About<S> {
         }
         Ok(child)
     }
-    pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
+    pub(crate) fn limit<H: Level>(&self, at: &mut At<'_, H>, of: Resource) -> Rlimit {
         self.all.with(at, |all, _| all.limits.of(of))
+    }
+    /// `RLIMIT_AS` and `RLIMIT_DATA` together, from one lock hold.
+    pub(crate) fn memory_limits<H: Level>(&self, at: &mut At<'_, H>) -> (Rlimit, Rlimit) {
+        self.all.with(at, |all, _| {
+            (
+                all.limits.of(Resource::AddressSpace),
+                all.limits.of(Resource::Data),
+            )
+        })
     }
     /// How many descriptors the process may have. One that it has already stays, whatever its number is.
     pub(crate) fn open_files(&self, at: &mut At<'_, Top>) -> Rlimit {
@@ -221,13 +230,13 @@ impl<S: Sys> About<S> {
         limit
     }
     /// How much of its memory the program may lock.
-    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+    pub(crate) fn locked_memory<H: Level>(&self, at: &mut At<'_, H>) -> Limit {
         self.limit(at, Resource::LockedMemory).soft
     }
     /// What the process says about its memory, or somebody else who has that too.
-    pub(crate) fn its_memory<R>(
+    pub(crate) fn its_memory<H: Level, R>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         says: impl FnOnce(&mut ItsMemory) -> R,
     ) -> R {
         self.all
