@@ -453,6 +453,12 @@ carrick_wire::mistakes! {
     /// The setting is right, and too few huge pages were left. Nobody notices.
     NobodyCountsTheHugePages => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
         says "30 of 32"];
+    /// `touches` takes new memory in every round, and enough huge pages for one round only looks fine.
+    OneRoundOfHugePagesIsEnough => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
+        says "127 for 300 rounds"];
+    /// A `touches` row took less than a second in Docker or others had the CPUs, and nobody says so.
+    AShortMeasureSaysNothing => ["carrick-ladder times::tests::a_short_or_disturbed_measure_says_so"
+        says "short run"];
     /// Nobody tells `rewrite` how much memory to take, so it counts as a small one, and runs without huge pages.
     NobodyKnowsWhatItTakes => ["carrick-ladder times::tests::whoever_has_much_in_use_needs_huge_pages"
         says "who needs huge pages"];

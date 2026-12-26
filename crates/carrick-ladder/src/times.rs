@@ -140,13 +140,21 @@ fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
     {
         return Some(why);
     }
-    // Each has 2 MiB. If the memory doesn't begin where one does, both ends of it have small pages, and one huge page fewer fits. More
-    // may not be missing: with half of them, a fork with 64 MiB took ten times as long as with all.
-    let all = Some(timed.in_use()).filter(|&mib| mib >= HUGE_FROM)? / 2;
+    // Each has 2 MiB. If the memory doesn't begin where one does, both ends of it have small pages, and one huge page fewer fits.
+    // More may not be missing: with half of them, a fork with 64 MiB took ten times as long as with all. A program that takes new
+    // memory in each round needs them in every round, and each side's mapping may miss at most one per round.
+    let all = u64::from(Some(timed.in_use()).filter(|&mib| mib >= HUGE_FROM)? / 2);
+    let (all, allowed) = match (timed.touches, timed.rounds) {
+        (Some(touches), Some(Rounds(rounds))) if !wrong!(OneRoundOfHugePagesIsEnough) => (
+            all * u64::from(rounds),
+            u64::from(touches.count) * u64::from(rounds),
+        ),
+        _ => (all, 1),
+    };
     let most = runs.iter().map(|run| run.given).max()? / u64::from(timed.starts.0);
-    (most + 1 < u64::from(all) && !wrong!(NobodyCountsTheHugePages)).then(|| {
+    (most + allowed < all && !wrong!(NobodyCountsTheHugePages)).then(|| {
         format!(
-            "Docker's Linux handed out {most} huge pages at most for a start, and this memory fills {all}. No more than one may be missing"
+            "Docker's Linux handed out {most} huge pages at most for a start, and this memory fills {all}. No more than {allowed} may be missing"
         )
     })
 }
@@ -493,19 +501,15 @@ pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
         why,
     }
 }
-fn compare(
+fn short_or_disturbed(
     Side {
         took: docker,
         least: docker_alone,
         ..
     }: &Side,
-    Side {
-        took: carrick,
-        least: carrick_alone,
-        ..
-    }: &Side,
+    Side { took: carrick, .. }: &Side,
     rounds: Option<Rounds>,
-) -> (Answer, String) {
+) -> Option<String> {
     if docker.median() < LEAST {
         let short = format!("it takes less than {LEAST:?} in Docker");
         let why = match rounds {
@@ -515,15 +519,30 @@ fn compare(
                 format!("{short} with {} rounds. {enough} would do", asked.0)
             }
         };
-        return (Answer::NoMeasure, why);
+        return Some(why);
     }
     if carrick.fastest().is_zero() {
-        return (Answer::NoMeasure, "no time went by on carrick".into());
+        return Some("no time went by on carrick".into());
     }
     if docker_alone.is_zero() {
-        let why = "others had the CPUs for as long as a whole turn in Docker";
-        return (Answer::NoMeasure, why.into());
+        return Some("others had the CPUs for as long as a whole turn in Docker".into());
     }
+    None
+}
+fn compare(docker_side: &Side, carrick_side: &Side, rounds: Option<Rounds>) -> (Answer, String) {
+    if let Some(why) = short_or_disturbed(docker_side, carrick_side, rounds) {
+        return (Answer::NoMeasure, why);
+    }
+    let Side {
+        took: docker,
+        least: docker_alone,
+        ..
+    } = docker_side;
+    let Side {
+        took: carrick,
+        least: carrick_alone,
+        ..
+    } = carrick_side;
     let times = |carrick: Duration, docker: Duration| carrick.as_secs_f64() / docker.as_secs_f64();
     let least = times(*carrick_alone, docker.slowest());
     let most = times(carrick.slowest(), *docker_alone);
@@ -550,15 +569,22 @@ fn compare(
 pub struct Measured {
     judged: Judged,
     pages: u64,
+    /// Why the run may not be worth going by: too short in Docker, or others had the CPUs.
+    caution: Option<String>,
     /// Why Docker's side was slower than it could be, if so.
     small: Option<String>,
 }
 impl Measured {
     /// `None` if it isn't one of those.
     pub fn new(timed: &Timed, turns: &[Turn; TURNS]) -> Option<Measured> {
+        let judged = judge(turns, timed.rounds);
+        let caution = (!wrong!(AShortMeasureSaysNothing))
+            .then(|| short_or_disturbed(&judged.docker, &judged.carrick, timed.rounds))
+            .flatten();
         Some(Measured {
-            judged: judge(turns, timed.rounds),
+            judged,
             pages: timed.touches?.pages(timed.rounds?),
+            caution,
             small: had_small_pages(timed, &turns.map(|turn| turn.docker.huge)),
         })
     }
@@ -579,8 +605,11 @@ impl fmt::Display for Measured {
         let more = carrick - docker;
         write!(
             f,
-            "  A new page took {docker:.3} µs in Docker and {carrick:.3} µs on carrick, by the medians. That is {more:+.3} µs"
+            "  To take, touch and give back a new page took {docker:.3} µs in Docker and {carrick:.3} µs on carrick, by the medians. That is {more:+.3} µs"
         )?;
+        if let Some(why) = &self.caution {
+            write!(f, "\n  Not enough to go by: {why}")?
+        }
         if let Some(why) = &self.small {
             write!(f, "\n  Docker could be faster: {why}")?
         }
@@ -1164,23 +1193,87 @@ mod tests {
         assert_eq!(measured, None, "it would close a slice, or keep it open");
         assert!(MEASURED.iter().all(|timed| timed.touches.is_some()));
     }
-    /// 100 rounds of 256 MiB are 6,553,600 pages.
+    /// 300 rounds of 256 MiB are 19,660,800 pages.
     #[test]
     fn a_new_page_has_a_time_of_its_own() {
         let turns = [Turn {
-            docker: in_docker(run(6_553)),
-            carrick: on_carrick(run(13_107)),
+            docker: in_docker(run(19_661)),
+            carrick: on_carrick(run(39_322)),
         }; TURNS];
         let timed = MEASURED.iter().find(|timed| timed.name == "touches-4");
         let timed = timed.expect("four threads");
         let measured = Measured::new(timed, &turns).expect("it is one of those");
         let said = measured.to_string();
-        let page = "A new page took 1.000 µs in Docker and 2.000 µs on carrick, by the medians. That is +1.000 µs";
+        let page = "To take, touch and give back a new page took 1.000 µs in Docker and 2.000 µs on carrick, by the medians. That is +1.000 µs";
         assert!(said.contains(page), "what a page took: {said}");
         assert!(!said.contains("GOOD"), "nobody judges it: {said}");
+        assert!(!said.contains("Not enough to go by"), "{said}");
         // `in_docker` handed out no huge pages.
         assert!(said.contains("Docker could be faster"), "{said}");
         assert!(Measured::new(&TIMED[0], &turns).is_none());
+    }
+    /// Each round of `touches` takes new memory, so one round's huge pages aren't enough (#5178).
+    #[test]
+    fn every_round_needs_its_huge_pages() {
+        let with = |name: &str, given: u64| {
+            let timed = MEASURED
+                .iter()
+                .find(|timed| timed.name == name)
+                .expect(name);
+            let mut docker = in_docker(run(2_000));
+            docker.huge.given = given;
+            let turns = [Turn {
+                docker,
+                carrick: on_carrick(run(2_000)),
+            }; TURNS];
+            Measured::new(timed, &turns).expect(name).to_string()
+        };
+        // 300 rounds of 256 MiB = 38,400 huge pages. Enough for one round (127) is far too few.
+        let one_round = with("touches-1", 127);
+        assert!(
+            one_round.contains("Docker could be faster"),
+            "127 for 300 rounds: {one_round}"
+        );
+        // 1 side: at most 300 missing (38,100 ok, 38,099 warns).
+        assert!(!with("touches-1", 38_100).contains("Docker could be faster"));
+        assert!(with("touches-1", 38_099).contains("Docker could be faster"));
+        // 4 sides: at most 1,200 missing (37,200 ok, 37,199 warns).
+        assert!(!with("touches-4", 37_200).contains("Docker could be faster"));
+        assert!(with("touches-4", 37_199).contains("Docker could be faster"));
+    }
+    /// A `touches` row isn't judged GOOD or TOO SLOW, but still says when Docker took less than 1s or others had the CPUs.
+    #[test]
+    fn a_short_or_disturbed_measure_says_so() {
+        let timed = MEASURED
+            .iter()
+            .find(|timed| timed.name == "touches-1")
+            .expect("touches-1");
+        let short = [Turn {
+            docker: in_docker(run(480)),
+            carrick: on_carrick(run(480)),
+        }; TURNS];
+        let said = Measured::new(timed, &short).expect("measured").to_string();
+        assert!(
+            said.contains("it takes less than 1s in Docker"),
+            "short run: {said}"
+        );
+        assert!(
+            !said.contains("GOOD") && !said.contains("TOO SLOW"),
+            "{said}"
+        );
+        let busy = [Turn {
+            docker: in_docker(disturbed(2_000, 2_000)),
+            carrick: on_carrick(run(2_000)),
+        }; TURNS];
+        let said = Measured::new(timed, &busy).expect("measured").to_string();
+        assert!(
+            said.contains("others had the CPUs for as long as a whole turn in Docker"),
+            "busy run: {said}"
+        );
+        assert!(
+            !said.contains("GOOD") && !said.contains("TOO SLOW"),
+            "{said}"
+        );
     }
     #[test]
     fn a_run_says_seven_things() {
