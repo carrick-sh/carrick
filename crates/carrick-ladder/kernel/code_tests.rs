@@ -9,14 +9,16 @@ use crate::{
     },
     start,
 };
-use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Ticks, Trap, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, Ticks, Trap, UserRegs, UserVa};
 use carrick_bare::Meeting;
 use carrick_files::Node;
 use carrick_ladder::{
     kernels::code::{IMAGE, LONG, PAGES_OF_TEXT, TEXT, begins, says},
     one_each::{Cpu, OneEach},
 };
-use carrick_mem::{ImageBytes, Leaves, Mapped, Mark, NewMapping, PageNr, Ref, Source};
+use carrick_mem::{
+    Array, Counted, ImageBytes, Leaves, Mapped, Mark, NewMapping, PageNr, Ref, Source, Sys,
+};
 use carrick_sync::Until;
 use carrick_wire::{Count, bytes_of, image::Name};
 use core::sync::atomic::{
@@ -94,40 +96,122 @@ pub fn code_runs_once_it_may(cx: &mut Cx) {
     }
 }
 
-/// Two other ways to a page that may run: its rights had all gone, or it could run from the start. Then it
-/// holds zeros, and not what another program ran there. The last of several pages, not the first.
+/// Two other ways to a page that may run: its rights had all gone, or it could run from the start. Then it holds zeros, and not what
+/// another program ran there. The last of several pages, not the first.
+///
+/// A CPU knows old code by the frame that it was in. So this shows something only if the page has a frame whose old code this very CPU
+/// has just run. Which one a page gets is up to the kernel, and may change with it. So only one is free here: [`TheOnlyFrame`].
 pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
-    const PAGES: usize = 3;
-    let page = |at: UserVa, n: usize| va(at.get() + (n * PAGE) as u64);
+    let last = LAST_OF_THREE;
+    // The tables stay because of a page beside them. So whoever touches one of the three needs a single frame.
+    let programs = [(); 2].map(|()| {
+        let space = Active::own(cx);
+        let beside = map(cx, &space, Some(va(last.get() + 2 * PAGE as u64)), 1, WRITE);
+        touch(cx, &space, range(beside.expect("room"), 1));
+        space.leave()
+    });
+    cx.drain();
+    cx.meet();
+    let hoard = (cx.cpu.0 == 0).then(|| all_but_one(cx));
+    cx.meet();
     for round in 0..cx.rounds() {
-        let n = round as u16;
-        let space = Active::own(cx);
-        let at = map(cx, &space, None, PAGES, WRITE).expect("room");
-        let last = page(at, PAGES - 1);
-        let mut code = [0; 8];
-        code.copy_from_slice(bytes_of(&says(n)));
-        put(cx, &space, last.get(), &mut code).expect("it may be written");
-        for rights in [None, Some(RUN)] {
-            protect(cx, &space, range(at, PAGES), rights).expect("it's mapped");
+        for turn in 0..cx.cpus {
+            if cx.cpu.0 == turn {
+                let free = TheOnlyFrame::now(cx);
+                for (program, n) in programs.iter().zip(2 * round as u16..) {
+                    free.goes_to_the_last(cx, program, WRITE, |cx, space| {
+                        let mut code = [0; 8];
+                        code.copy_from_slice(bytes_of(&says(n)));
+                        put(cx, space, last.get(), &mut code).expect("it may be written");
+                        let all = range(THREE, 3);
+                        for rights in [None, Some(RUN)] {
+                            protect(cx, space, all, rights).expect("it's mapped");
+                        }
+                        let says = (Trap::Syscall { imm: 0 }, u64::from(n));
+                        assert_eq!(run(last), says, "a CPU ran old code");
+                    })
+                }
+                free.goes_to_the_last(cx, &programs[0], RUN, |cx, space| {
+                    let brought = space.resolve(&mut cx.at, &cx.me, last, Access::Execute);
+                    brought.expect("it may run");
+                    match run(last).0 {
+                        Trap::Syscall { .. } => {
+                            panic!("a CPU ran old code, and it was another program's")
+                        }
+                        Trap::PageFault {
+                            access: Access::Execute,
+                            ..
+                        } => {
+                            panic!("the page isn't there, so {SHOWS_NOTHING}")
+                        }
+                        // What a CPU makes of zeros.
+                        _ => {}
+                    }
+                })
+            }
+            cx.meet()
         }
-        let says = (Trap::Syscall { imm: 0 }, u64::from(n));
-        assert_eq!(run(last), says, "a CPU ran old code");
-        drop(space);
-        cx.drain();
-
-        // Enough of them, so that the frame with the old code is among them.
-        const MORE: usize = 16;
-        let space = Active::own(cx);
-        let at = map(cx, &space, None, MORE, RUN).expect("room");
-        for n in 0..MORE {
-            let (trap, _) = run(page(at, n));
-            let old = matches!(trap, Trap::Syscall { .. });
-            assert!(!old, "a CPU ran old code, and it was another program's");
-        }
-        drop(space);
-        cx.drain();
         cx.round_done();
     }
+    drop((hoard, programs));
+    cx.drain()
+}
+/// Three pages that nothing else is beside, and the last one of them.
+const THREE: UserVa = UserVa::new(1 << 21).expect("a user address");
+const LAST_OF_THREE: UserVa = UserVa::new((1 << 21) + 2 * PAGE as u64).expect("a user address");
+/// The frame that the next page gets, whatever the kernel's order is, because no other one is free. For one CPU at a time.
+#[derive(Clone, Copy)]
+struct TheOnlyFrame(Frame);
+impl TheOnlyFrame {
+    fn now(cx: &mut Cx) -> TheOnlyFrame {
+        cx.drain();
+        let frames = &OneEach::memory().frames;
+        let one = frames.take(&mut cx.at).expect("somebody has kept it");
+        let other = frames.take(&mut cx.at);
+        assert!(
+            other.is_err(),
+            "another one is free too, so {SHOWS_NOTHING}"
+        );
+        let frame = one.frame();
+        drop(one);
+        // The next CPU waits for it, and this one may wait for that CPU's turn.
+        cx.drain();
+        TheOnlyFrame(frame)
+    }
+    /// This program has three pages while `f` runs, and `f` touches the last one of them.
+    fn goes_to_the_last(
+        self,
+        cx: &mut Cx,
+        program: &Ref<Space>,
+        rights: Rights,
+        f: impl FnOnce(&mut Cx, &Space),
+    ) {
+        Active::with(cx, program, |cx, space| {
+            map(cx, space, Some(THREE), 3, rights).expect("room");
+            f(cx, space);
+            let free = OneEach::memory().frames.take(&mut cx.at);
+            assert!(
+                free.is_err(),
+                "the page hasn't taken it, so {SHOWS_NOTHING}"
+            );
+            unmap(cx, space, range(THREE, 3)).expect("it's mapped")
+        });
+        let TheOnlyFrame(now) = TheOnlyFrame::now(cx);
+        assert_eq!(now, self.0, "the page had another one, so {SHOWS_NOTHING}")
+    }
+}
+const SHOWS_NOTHING: &str =
+    "this CPU may never have run old code in the page's frame, and this test shows nothing";
+/// All free frames but one.
+fn all_but_one(cx: &mut Cx) -> Array<Counted<OneEach>, OneEach> {
+    let mut all = Array::new();
+    all.reserve(&mut cx.at, 1 << 15).expect("room for all");
+    while let Ok(frame) = OneEach::memory().frames.take(&mut cx.at) {
+        all.push(frame).ok().expect("there aren't that many")
+    }
+    drop(all.pop().expect("there were some"));
+    cx.drain();
+    all
 }
 
 /// Three pages of code move, and run at their new place. Then other code is where they were, and that runs there. A CPU may still
