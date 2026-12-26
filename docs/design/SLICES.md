@@ -430,7 +430,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 - **Each CPU has a stack of its own, with one loop on it.** A thread that leaves switches to that stack, whether it goes to sleep or ends. The loop parks it or gives back its stack, drains, looks at the clock, and takes the next thread. So nobody runs on the stack of a thread that has gone, and a new thread owes nobody anything.
 - **The scheduler's seat owns the thread's stack,** from the moment the thread is started until it has left it. So a launch that fails can't lose one.
-- **`run_with` takes a second function, `Quiet`.** It is called once, when every CPU sleeps, no thread is queued and no alarm is set. Nothing is half done then, so every count is exact, and a thread that nobody woke shows at once. When it returns, every CPU halts with `DONE`. T6 adds what else may still wake somebody: a reply from the host.
+- **`run_with` takes a second function, `Quiet`.** It is called once, when every CPU sleeps, no thread is queued and nobody waits for a time. Nothing is half done then, so every count is exact, and a thread that nobody woke shows at once. When it returns, every CPU halts with `DONE`. T6 adds what else may still wake somebody: a reply from the host.
+- **An alarm counts only while somebody waits for it.** Another CPU may take back what waited, and doesn't wake the sleeper for that: it would cost an interrupt for each wait that ends early. So the last CPU that goes to sleep looks at every clock. It holds the one lock under all spinlocks, and every CPU needs that before it goes on. So what it sees stays true.
 - **x86-64's `wake` needs #4455 first.** Every wake of an idle CPU rests on it.
 
 *Tests, on both real machines, with two CPUs, through `run_with`:*
@@ -446,6 +447,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `nothing_is_left_after_a_program`: frames, pieces of the heap and stacks, by their counts. Every row ends with that | `StackNotGivenBack`, `APieceIsForgotten` |
 | `an_idle_cpu_keeps_no_space`, on the fake CPU, because there it can be placed. A program sleeps on a CPU, and goes on elsewhere, while the first CPU sleeps on. On a real CPU that was luck, and a thread of the kernel's own on that CPU now lets go of the space too (#4964) | `IdleKeepsItsSpace` |
 | `a_wait_ends_in_time_on_an_idle_cpu`, a thread's and an object's | `IdleForgetsTheAlarm`, `IdleSleepsOnErrands` |
+| `a_time_that_is_taken_back_keeps_nobody`. The other CPU sleeps, and its alarm is set for 30 s later. This one takes back what waited for that, and the machine is over long before. `a_machine_stops_before_an_old_alarm`, in `jobs.rs`, is the same with a host that stops the machine: four CPUs, and a clock that stands still | `AnOldAlarmCounts` |
+| `an_alarm_counts_while_somebody_waits_for_it`, a unit test of the queue | `OnlyItsOwnClockCounts` |
 | `an_earlier_time_moves_the_alarm`. The CPU has slept with its alarm set for later. After a round that came too late the next one has more time, because the host may hold a CPU up. But the quickest of all the short waits must come in time, or an alarm that is always late would pass | `KeepsTheLaterAlarm` |
 | `a_busy_lock_is_left_to_whoever_waits`, on real CPUs, and the same with three others who want it. Each has two halves: the lock is held for a moment, and for 5 µs, because a CPU may be shut out in only one of them. Every CPU counts how often others have the lock again while it waits, and begins again when the host has stopped it, because no rule helps against that (#4521) | `carrick-sync`'s own `NobodyHoldsBack`, `NobodySaysANumber`, `AnybodyInLineGoesFirst`, `InLineOnlyIfItIsHeld`, `SaysItOnlyOnce`, `TakesBackAnothersNumber`, `NobodyTakesANumberBack`, `AHigherNumberStays`, `WhoeverIsNextHoldsBack`, `ANewNumberAtEachLook`, `LooksFromBeforeCount` and `TouchesAnOpenLock` are noticed in `tests/spin.rs`, where nothing is left to chance |
 
@@ -528,7 +531,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | In the host library's `link.rs`: `each_answer_comes_once_and_whole`. Eight threads answer every slot of one CPU | `AnswerAfterPush`, `TwoSendersNoLock` |
 | In the kernel's own `host.rs`, without a machine: `every_stream_has_slots_of_its_own` | `StreamsShareASlot` |
 
-- **A CPU that is owed a reply doesn't count as asleep for ever.** A reply comes to the CPU that asked. So each CPU knows how many are still to come, and says so when it goes to sleep, as it does with its alarm.
+- **A CPU that is owed a reply doesn't count as asleep for ever.** A reply comes to the CPU that asked. So each CPU knows how many are still to come, and says so when it goes to sleep.
 - **The control thread always has a request out, until it is told to stop.** So `run`'s `Quiet` is only reached after that. It looks whether every slot is back, and returns. Then each CPU halts for itself, because the host library wants to hear it from every one.
 - **The queue and the control slot belong to one gate.** A stream sends when its slot is here and its `Open` has been answered. It closes when no program has it any more and nothing is queued. An `Open` that the host refused gets no `Close`: the host never knew that stream.
 - **`ReportBeforeTheBytes` also holds the bytes back,** and gives the embedder time to look. Today's host takes bytes before the program runs on, so it can't show that mistake by itself. The plain mistake is 1.3b's, `TakenDoesntCount`.

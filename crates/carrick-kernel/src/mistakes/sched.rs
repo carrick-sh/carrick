@@ -32,6 +32,16 @@ carrick_wire::mistakes! {
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "every thread sleeps, and the row isn't over"];
+    /// All CPUs sleep, and one of them has set its alarm. Another one has taken back since then what waited for that. The machine is
+    /// over only when that alarm rings.
+    AnOldAlarmCounts => [
+        "carrick-ladder a_time_that_is_taken_back_keeps_nobody"
+            says "the machine was over, and stayed until a time that nobody waits for",
+        "carrick-ladder a_machine_stops_before_an_old_alarm" says "how the CPUs halted"];
+    /// The last CPU goes to sleep, and looks only at its own clock. Somebody still waits for a time on another one, and the
+    /// machine seems over.
+    OnlyItsOwnClockCounts => ["carrick-kernel sched::tests::an_alarm_counts_while_somebody_waits_for_it"
+        says "CPU 0 has set its alarm, and Some(CpuId(0)) has a waiter"];
     /// An idle CPU's alarm is set, and somebody there waits for an earlier time.
     KeepsTheLaterAlarm => ["carrick-ladder an_earlier_time_moves_the_alarm"
         says "TIME: a CPU goes to sleep, and its alarm comes too late"];

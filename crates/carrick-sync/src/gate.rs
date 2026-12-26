@@ -841,6 +841,15 @@ impl<P: Platform> Waiting<Clock, TimerL, P> {
     }
 }
 impl<P: Platform> Timers<P> {
+    /// Does anybody wait for a time here? For whoever holds the one lock under every spinlock, and has to know that of another CPU's
+    /// clock. It's true until that lock opens.
+    ///
+    /// # Safety
+    /// The caller isn't in a hold of this clock.
+    pub unsafe fn has_a_waiter<H: Spin>(&self, at: &At<'_, H>) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.0.look_beside(at, |w| !w.queue.is_empty()) }
+    }
     /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
     /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
     /// one has.
