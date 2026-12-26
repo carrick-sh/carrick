@@ -213,8 +213,7 @@ fn a_new_program(start: &Start) -> ! {
     again(start.path, c"after")
 }
 
-// The sequence: it adds one to a number, for ever, or as good as. x86-64 has the arguments in rdi and rsi, arm64 in x0 and x1. In it
-// is a place behind a signature too, for whoever goes on there.
+// The sequence: it adds one to a number, for ever, or as good as. x86-64 has the arguments in rdi and rsi, arm64 in x0 and x1.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl goes_round",
@@ -222,10 +221,6 @@ core::arch::global_asm!(
     "mov [rsi], rdx",
     ".globl goes_round_from",
     "goes_round_from:",
-    "jmp goes_on_within",
-    ".long 0x5ca1ab1e",
-    ".globl goes_on_within",
-    "goes_on_within:",
     "inc qword ptr [rdi]",
     "cmp [rdi], rcx",
     "jb goes_round_from",
@@ -246,10 +241,6 @@ core::arch::global_asm!(
     "str x2, [x1]",
     ".globl goes_round_from",
     "goes_round_from:",
-    "b goes_on_within",
-    ".long 0x5ca1ab1e",
-    ".globl goes_on_within",
-    "goes_on_within:",
     "ldr x4, [x0]",
     "add x4, x4, #1",
     "str x4, [x0]",
@@ -270,7 +261,6 @@ unsafe extern "C" {
     /// If the kernel ends the sequence, this comes back with 1.
     fn goes_round(number: *const AtomicU64, place: *const AtomicU64, which: u64, most: u64) -> u64;
     fn goes_round_from();
-    fn goes_on_within();
     fn goes_round_to();
     fn goes_on_here();
 }
@@ -388,15 +378,12 @@ fn sequences() {
 
     title(b"a sequence that is none. The end of a child that");
     a_child(b"  has a right one ", at(&sequence));
-    // Another version, a flag that nobody has or a length that goes round the end isn't asked: Linux 6.12 ends such a program, and
-    // Linux 7.0 takes the sequence like any other.
-    let wrong: [(&[u8], fn(&mut Sequence)); 3] = [
+    // Another version, a flag that nobody has or a length that goes round the end isn't asked, and neither is one that goes on in the
+    // sequence itself, behind a signature: Linux 6.12 ends such a program, and Linux 7.0 takes the sequence like any other.
+    let wrong: [(&[u8], fn(&mut Sequence)); 2] = [
         // Whoever goes on there all the same ends with 1.
         (b"  goes on where no signature is ", |one| {
             one.goes_on = goes_round_to as *const () as u64
-        }),
-        (b"  goes on in the sequence ", |one| {
-            one.goes_on = goes_on_within as *const () as u64
         }),
         (b"  goes on nowhere ", |one| one.goes_on = NOWHERE),
     ];
