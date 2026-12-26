@@ -27,7 +27,6 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     pub(crate) pipes: Pipes<S>,
-    pub(crate) way_back: signal::OnePage<S>,
 }
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
@@ -37,7 +36,6 @@ impl<S: Sys> Default for Linux<S> {
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             pipes: Pipes::default(),
-            way_back: signal::OnePage::default(),
         }
     }
 }

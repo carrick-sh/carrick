@@ -110,8 +110,7 @@ fn new_memory<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let page = &me.process.linux.way_back;
-    let way_back = signal::maps(space, &mut Steps::new(cx), page).map_err(not_started)?;
+    let way_back = signal::maps(space, &mut Steps::new(cx)).map_err(not_started)?;
     let way_back = way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
     let member = &me.process.family.member;
     let memory = member.new_memory(&mut cx.at, way_back);

@@ -40,15 +40,15 @@ pub enum HandlerEntry {
 pub enum RestorerPolicy {
     /// Delivery fails with SIGSEGV (`SI_KERNEL`, address 0), matching x86-64 Linux.
     FaultWithout,
-    /// The handler goes back to a page of the kernel's, which begins with this: arm64.
-    WayBack(WayBack),
+    /// The handler goes back to a page of the kernel's, which begins with [`WayBack::ARM64`].
+    WayBack,
 }
 record! {
-    /// How a handler ends on arm64 if its program brings no way back of its own: `mov x8, #139` and `svc #0`. Exactly these two:
-    /// whoever walks up a stack, such as a debugger, knows a signal's frame by them.
+    /// How a handler ends on arm64 if its program brings no way back of its own.
     pub struct WayBack([u32; 2]);
 }
 impl WayBack {
+    /// `mov x8, #139` and `svc #0`. Exactly these two: whoever walks up a stack, such as a debugger, knows a signal's frame by them.
     pub const ARM64: WayBack = WayBack([0xd280_1168, 0xd400_0001]);
 }
 

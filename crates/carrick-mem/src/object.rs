@@ -6,8 +6,8 @@ use crate::{
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
 use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
-use carrick_wire::{Record, check, image::FileBytes, must, stop, wrong};
-use core::ptr;
+use carrick_wire::{Record, check, image::FileBytes, must, wrong};
+use core::ptr::{self, NonNull};
 
 /// Pages that spaces can map: a file's, or shared memory.
 ///
@@ -17,6 +17,8 @@ use core::ptr;
 ///
 /// **Shared memory has pages of its own.** Each comes with the first touch, whoever does that, and all who map the object find
 /// that one. It stays for as long as the object, and that's until the last mapping of it has gone.
+///
+/// **A page of the kernel's own file** is as one of an image: see [`KernelPage`].
 pub struct MemObject<S: Sys> {
     back: Back<S>,
 }
@@ -30,6 +32,31 @@ enum Back<S: Sys> {
         len: Pages,
         touched: Locked<Touched<S>, PagesL, S>,
     },
+    /// One page, and nothing behind it: there is more of the kernel.
+    Kernels(Frame),
+}
+/// A page of the kernel's own file that programs may read and run. It's there for as long as the machine, nobody in the machine can write to
+/// it, and nobody counts it.
+///
+/// `REST` is what `T` leaves of the page, and that is zeros. So a program finds nothing there that nobody has meant for it.
+#[repr(C, align(4096))]
+pub struct KernelPage<T: Record, const REST: usize> {
+    begins_with: T,
+    zeros: [u8; REST],
+}
+impl<T: Record, const REST: usize> KernelPage<T, REST> {
+    pub const fn new(begins_with: T) -> KernelPage<T, REST> {
+        const {
+            check(
+                size_of::<T>() + REST == PAGE,
+                "the zeros go to the end of the page",
+            )
+        }
+        KernelPage {
+            begins_with,
+            zeros: [0; REST],
+        }
+    }
 }
 /// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
 struct Touched<S: Sys>(Map<BlockNr, List<S>, S>);
@@ -59,27 +86,14 @@ impl<S: Sys> MemObject<S> {
         let touched = Locked::new(Touched(Map::new()));
         MemObject::new(at, Back::Zeros { len, touched })
     }
-    /// A page of such memory that has this at its beginning.
-    pub fn begins_with<H: MaySleep>(
+    /// A page of the kernel's own file.
+    pub fn of_the_kernel<H: MaySleep, T: Record, const REST: usize>(
         at: &mut At<'_, H>,
-        what: &impl Record,
+        page: &'static KernelPage<T, REST>,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
-        let first = PageNr(0);
-        let object = MemObject::zeros(at, Pages(1))?;
-        let page = S::memory().frames.take(at)?;
-        if !wrong!(ItBeginsEmpty) {
-            must(page.bytes().write(0, what), "a page has room for it")
-        }
-        let brings = Brings {
-            page: &mut Some(page),
-            block: &mut Some(NewBlock::take(at)?),
-        };
-        let Below::Everybodys(its) = object.page(first) else {
-            stop("shared memory has every page of its own")
-        };
-        // One more has it only for this moment.
-        drop(its.get(at, brings).map_err(|_| ()));
-        Ok(object)
+        let page = NonNull::from(page).cast();
+        let frame = S::memory().frames.frame_of_the_kernel(page);
+        MemObject::new(at, Back::Kernels(frame))
     }
     fn new<H: MaySleep>(at: &mut At<'_, H>, back: Back<S>) -> Result<Ref<MemObject<S>>, NoMemory> {
         Ref::new(at, &S::memory().objects, MemObject { back })
@@ -96,14 +110,15 @@ impl<S: Sys> MemObject<S> {
             (Back::Zeros { .. }, Back::Zeros { .. }) => {
                 ptr::eq(self, other) || wrong!(AllNewMemoryIsOne)
             }
-            (Back::Image { .. } | Back::Zeros { .. }, _) => false,
+            (Back::Kernels(one), Back::Kernels(other)) => one == other,
+            (Back::Image { .. } | Back::Zeros { .. } | Back::Kernels(_), _) => false,
         }
     }
     /// Of these rights, those that all who share it may have. Nobody writes to an image, and a copy of its page wouldn't be
     /// shared.
     fn for_all(&self, most: Rights) -> Rights {
         let writes = match &self.back {
-            Back::Image { .. } => wrong!(AnImageIsSharedToWrite),
+            Back::Image { .. } | Back::Kernels(_) => wrong!(AnImageIsSharedToWrite),
             Back::Zeros { .. } => true,
         };
         Rights {
@@ -116,6 +131,11 @@ impl<S: Sys> MemObject<S> {
             Back::Image { image, file } => (image, file),
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
             Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
+            Back::Kernels(its) if nr == PageNr(0) => return Below::Image(*its),
+            Back::Kernels(its) if wrong!(MoreOfTheKernelIsBehind) => {
+                return Below::Image(Frame(its.0.saturating_add(nr.0)));
+            }
+            Back::Kernels(_) => return Below::Nothing,
         };
         let Some(from) = image.frame(*file, nr) else {
             return Below::Nothing;

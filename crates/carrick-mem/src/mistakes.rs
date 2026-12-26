@@ -693,8 +693,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "a frame came back that wasn't out"];
     /// The last mapping of shared memory goes, and its pages stay behind.
     AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
-    /// A page that should have a program's way back in it from a handler is empty.
-    ItBeginsEmpty => ["carrick-ladder rows::a_page_begins_as_somebody_said" says "what the first program finds"];
+    /// A program may read one page of the kernel's file. It asks for two, and finds what is behind it there.
+    MoreOfTheKernelIsBehind => ["carrick-ladder a_program_reads_a_page_of_the_kernel" says "the page behind it"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
     /// Behind a mapping there are more pages of its file, because a page near its end was read.

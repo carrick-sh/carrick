@@ -32,7 +32,7 @@ where
     let found = find(&mut by, &from, payload)?;
     let start = enter(&mut by, me, &from, found, payload)?;
     let space = by.cx.space.share();
-    let way_back = signal::maps(&space, &mut by, &me.process.linux.way_back)?;
+    let way_back = signal::maps(&space, &mut by)?;
     me.about().comes_back_to(&mut by.cx.at, way_back);
     Ok(start)
 }
