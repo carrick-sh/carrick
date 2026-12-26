@@ -1,0 +1,47 @@
+//! The lint for large frames finds one. The toy has a function that takes more than a whole stack, for `stacks.rs`, and the kernel with the
+//! toy in it goes through the lint as the one that ships does in `scripts/lint.sh`.
+use carrick_bare::build_kernel;
+use carrick_ladder::{
+    frames::{CPUS, frames},
+    toy::TOO_LARGE,
+};
+use std::process::Command;
+
+#[test]
+fn a_large_frame_is_named() {
+    let lint = Command::new(env!("CARGO_BIN_EXE_large-frames"))
+        .args(["carrick-ladder", "kernel-test"])
+        .output()
+        .expect("it runs");
+    let says = String::from_utf8_lossy(&lint.stderr);
+    for cpu in CPUS {
+        let begins = format!(
+            "kernel-test, {}: carrick_ladder::toy::go_down_at_once takes ",
+            cpu.name
+        );
+        let bytes = says.lines().find_map(|line| {
+            let bytes = line.strip_prefix(&begins)?.split(' ').next()?;
+            bytes.parse::<usize>().ok()
+        });
+        let bytes = bytes.unwrap_or_else(|| panic!("a large frame passes on {}: {says}", cpu.name));
+        // It has little beside that.
+        assert!(
+            (TOO_LARGE..TOO_LARGE + 1024).contains(&bytes),
+            "it has {bytes}"
+        );
+    }
+    assert_eq!(lint.status.code(), Some(1), "{says}");
+}
+/// An ordinary kernel says nothing about its frames. That isn't the same as one without large ones.
+#[test]
+fn a_kernel_without_sizes_isnt_clean() {
+    let file = build_kernel("carrick-ladder", "kernel-test");
+    let [x86, arm] = CPUS;
+    let ours = if cfg!(target_arch = "x86_64") {
+        x86
+    } else {
+        arm
+    };
+    let why = frames(&file, ours).expect_err("a kernel without sizes passes");
+    assert!(why.starts_with("nobody knows how large "), "{why}");
+}

@@ -84,9 +84,12 @@ pub(crate) fn getdents64<S: Sys>(
         };
         return match why {
             Early::Refused(_) if done > 0 => Ok(ByteCount::capped(done)),
-            Early::Refused(_) | Early::Unwritten | Early::Dying | Early::Again | Early::Moved => {
-                Err(why)
-            }
+            Early::Refused(_)
+            | Early::NoMemory(_)
+            | Early::Unwritten
+            | Early::Dying
+            | Early::Again
+            | Early::Moved => Err(why),
         };
     }
 }

@@ -102,17 +102,17 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
     (done, lines.lines().map(str::to_owned).collect())
 }
 
-/// What the script asks for beside `clippy`: all documentation, and no warning in it.
-const DOCS: &str = " docs -D warnings doc --locked --workspace --no-deps";
+/// What the script asks for beside `clippy`: how large the kernel's frames are, and all documentation, with no warning in it.
+const BESIDE: [&str; 2] = [
+    " run --locked -p carrick-ladder --bin large-frames",
+    " docs -D warnings doc --locked --workspace --no-deps",
+];
 /// Everything that the script asks `clippy` for: as the tree is, and with the planted mistakes.
 static CALLS: LazyLock<[Vec<String>; 2]> = LazyLock::new(|| {
     let (done, mut lines) = script(0);
     assert!(done.success(), "{done}");
-    assert_eq!(
-        lines.pop().as_deref(),
-        Some(DOCS),
-        "the last line is for the documentation"
-    );
+    let beside = lines.split_off(lines.len() - BESIDE.len());
+    assert_eq!(beside, BESIDE, "the last lines aren't for clippy");
     let (planted, ordinary): (Vec<_>, Vec<_>) = lines
         .into_iter()
         .partition(|line| line.starts_with("--cfg carrick_planted "));
@@ -303,8 +303,7 @@ fn every_crate_is_linted_as_it_says() {
 /// A finding that doesn't stop the script is one that nobody sees.
 #[test]
 fn every_line_can_fail() {
-    // And the one for the documentation.
-    for n in 1..=CALLS.iter().map(Vec::len).sum::<usize>() + 1 {
+    for n in 1..=CALLS.iter().map(Vec::len).sum::<usize>() + BESIDE.len() {
         let (done, lines) = script(n);
         let what = &lines[n - 1];
         assert!(!done.success(), "the script passes when this fails: {what}");

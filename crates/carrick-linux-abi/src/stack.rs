@@ -239,6 +239,9 @@ impl<'a> FirstStack<'a> {
         put_bytes(ends, behind, &[0; BEHIND])
     }
     /// The strings themselves, and the two lists of where each is.
+    ///
+    /// Never a part of its caller, which has a piece of its own for the short ones, and the two would be on the kernel's stack at once.
+    #[inline(never)]
     fn write_strings<E: Ends>(
         &self,
         ends: &mut E,
@@ -427,7 +430,7 @@ impl Lists {
         Ok(())
     }
     /// If a program has made fewer of them meanwhile, the missing ones are all where the last piece was.
-    fn finish<E: Ends>(mut self, ends: &mut E, last: UserVa) -> Result<(), E::Error> {
+    fn finish<E: Ends>(&mut self, ends: &mut E, last: UserVa) -> Result<(), E::Error> {
         while self.args > 0 || self.env > 0 {
             self.string(ends, last.into())?
         }

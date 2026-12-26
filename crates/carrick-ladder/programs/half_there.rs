@@ -277,6 +277,10 @@ fn bytes_of_a_record() {
     ask(b"  sched_getaffinity ", 8, |at| {
         no_error(call(SCHED_GETAFFINITY, [0, EIGHT, at]))
     });
+    ask(b"  prctl, its name ", 16, |at| {
+        const GET_NAME: u64 = 16;
+        call(PRCTL, [GET_NAME, at])
+    });
     // It has 16 bytes more than on arm64, and they are the last ones.
     let pipe = a_pipe();
     ask(b"  fstat ", 144, |at| call(FSTAT, [pipe, at]));

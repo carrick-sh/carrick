@@ -77,6 +77,13 @@ pub enum ProgramKind {
 /// The first part of its file's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Archive(pub &'static str);
+impl Archive {
+    /// Does this machine build them with the same bytes as the x86-64 machine that built the archive? Cargo's hashes depend on the kind
+    /// of machine. On arm64 only slice 2's all come out alike: `programs/std/README.md`. An x86-64 machine compares every one, for both CPUs.
+    pub fn comes_out_alike_here(self) -> bool {
+        cfg!(target_arch = "x86_64") || self.0 == "std"
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -148,6 +155,10 @@ pub const TOY: &[Spec] = &[
     },
     Spec {
         name: "toy_image",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "toy_deep",
         kind: ProgramKind::Toy,
     },
 ];
@@ -261,8 +272,18 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    pub files: Files,
     pub input: Input,
     pub form: Form,
+}
+/// What a program finds in its file system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Files {
+    /// It doesn't ask. On carrick it has no image, so it can't open anything. On Linux all our programs are there, and what Docker adds.
+    #[default]
+    NotAsked,
+    /// Those of [`early`]: itself, a few folders and files, a shell, and what Docker adds. The machine has a name too.
+    Image,
 }
 /// What a program finds on its descriptor 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +315,7 @@ impl Case {
             args: &[],
             env: &[],
             brings: &[],
+            files: Files::NotAsked,
             input: Input::Nothing,
             form: Form::First,
         }
@@ -521,7 +543,7 @@ pub const TIMED: &[Timed] = &[
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
 pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
-/// What carrick has to do on this CPU as real Linux does it, to close slice 2.
+/// What carrick has to do on this CPU as real Linux does it: the cases of slice 2, and since all of its calls are there, of slice 3.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let forgotten = |case: &Case| match case.program {
         "pidnsroot" => wrong!(ListForgetsOne),
@@ -578,9 +600,9 @@ impl Lacks {
         }
     }
 }
-/// Cases of slice 2 that ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
+/// Cases that must pass, and ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
 /// whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed. If it lacks
-/// something in one form or on one CPU only, it says so here. Slice 2 closes when nothing is left.
+/// something in one form or on one CPU only, it says so here. A slice closes when none of its own is left.
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
     let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
     let names = slice_2(arch).map(|case| case.name);
@@ -692,10 +714,21 @@ pub fn programs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("programs")
 }
 
-/// What the programs from the manual pages have in common.
-const SHARED: &str = "shared.rs";
-/// What those about signals, threads and limits have in common beside it.
-const SHARED_SIGNALS: &str = "shared_signals.rs";
+/// The files that programs from the manual pages have in common: `shared.rs` for all of them, and one more for each group that needs it,
+/// such as `shared_signals.rs`. A program's bytes say in which line something stands. So a line that comes in above it changes them, and
+/// then their records count no longer. Two branches that both add to the end of a file do that to each other. So a new group begins a file
+/// of its own.
+fn shared_files() -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(programs_dir())? {
+        let name = PathBuf::from(entry?.file_name());
+        let is_shared = name.to_str().is_some_and(|name| name.starts_with("shared"));
+        if is_shared && name.extension().is_some_and(|kind| kind == "rs") {
+            files.push(name)
+        }
+    }
+    Ok(files)
+}
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => {
@@ -739,7 +772,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` and `SHARED_SIGNALS` beside it. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with every `shared*.rs` beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
@@ -749,8 +782,8 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
             fs::create_dir_all(&folder)?;
             let source = format!("{}.rs", spec.name);
-            for file in [SHARED, SHARED_SIGNALS, &source] {
-                fs::copy(programs_dir().join(file), folder.join(file))?;
+            for file in shared_files()?.into_iter().chain([PathBuf::from(&source)]) {
+                fs::copy(programs_dir().join(&file), folder.join(&file))?;
             }
             compile(spec, arch, &folder, &source, "0x400000", false)
         }

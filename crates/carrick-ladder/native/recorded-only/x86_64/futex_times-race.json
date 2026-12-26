@@ -1,0 +1,35 @@
+{
+  "program": "futex_times",
+  "arch": "x86_64",
+  "program_sha256": "263c21b6eb8fadb4cc35ab7a7c9c0cbf67a2c57c8c9e5dfe95713ee1869ad433",
+  "args": [
+    "race"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 291,
+  "stdout_sha256": "a673ff44e1bf48c20f055b188e2e5750f7114cbb54ac0a1acf58925732d2ea76",
+  "stdout": "woken when its time is over\n  each came first, at least so many times 20\n  the two don't say the same, so many times 0\n  other answers 0\nmoved, and woken there when its time is over\n  each came first, at least so many times 20\n  the two don't say the same, so many times 0\n  other answers 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a56ba4802a2ed23d0dd422fb941569b1ece256c6573849b3ebcf20efdc13c917",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      202,
+      228
+    ],
+    "unnoticed": []
+  }
+}

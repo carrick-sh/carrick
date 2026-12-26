@@ -167,7 +167,7 @@ fn send_all<S: Sys>(
         // Whoever asks for the rest hears of it. If a signal has cut the call short, what went in is its answer: write(2). Made
         // again, it would write that twice.
         let is_answered = match why {
-            Early::Refused(_) => !wrong!(WhatWentInIsForgotten),
+            Early::Refused(_) | Early::NoMemory(_) => !wrong!(WhatWentInIsForgotten),
             Early::Again => !wrong!(WhatWentInGoesInTwice),
             Early::Unwritten | Early::Dying | Early::Moved => false,
         };

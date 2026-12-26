@@ -62,7 +62,7 @@ Slice 4 has 29, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aarch64.tar.
 
 ## How they are built
 
-**Build these on x86-64, also those for arm64.** Cargo's hashes depend on the kind of machine that builds, and with other hashes some programs come out with other bytes: on arm64, two of slice 3's and nearly all that have threads. The test that compares them with their source runs only on x86-64.
+**Build these on x86-64, also those for arm64.** Cargo's hashes depend on the kind of machine that builds, and with other hashes some programs come out with other bytes: on arm64, two of slice 3's and nearly all that have threads. So the tests compare those with their source only on x86-64, for both CPUs. Slice 2's come out alike everywhere, and are compared on arm64 too.
 
 ## How the archives are made
 
