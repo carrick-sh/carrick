@@ -10,6 +10,8 @@ carrick_wire::mistakes! {
     /// One of the machines beside each other has found it, and doesn't tell the others.
     ItKeepsItToItself => ["carrick-ladder nobody_waits_beside_a_mistake"
         says "it still ran for 30s without a call or a fault"] only_waits 1;
+    /// A list says `only_waits` of a test without a machine, and nobody hears of it before a whole run ends red.
+    AnyoneMayOnlyWait => ["carrick-ladder whoever_only_waits_has_a_machine" says "nobody hears of it"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
