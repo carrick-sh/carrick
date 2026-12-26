@@ -13,6 +13,11 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it counts the children that have ended otherwise, and goes on",
+            ),
+            may_never_end: Some("it waits until a child has sent it a signal"),
             ..Facts::of(Case {
                 name: "fork_signals-often",
                 args: &["often"],

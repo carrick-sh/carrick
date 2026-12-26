@@ -9,6 +9,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "nobody waits for the grandchild, and whoever hasn't worked has less",
+            ),
             ..Facts::of(Case {
                 name: "getrusage-children",
                 args: &["children"],

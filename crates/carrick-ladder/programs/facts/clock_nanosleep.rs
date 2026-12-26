@@ -13,6 +13,7 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            may_never_end: Some("it sleeps 1,000 seconds, until a child has sent it a signal"),
             ..Facts::of(Case {
                 name: "clock_nanosleep-signals",
                 args: &["signals"],

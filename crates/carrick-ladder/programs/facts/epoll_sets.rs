@@ -9,6 +9,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            may_never_end: Some("it and its children wait for each other"),
             ..Facts::of(Case {
                 name: "epoll_sets-others",
                 args: &["others"],

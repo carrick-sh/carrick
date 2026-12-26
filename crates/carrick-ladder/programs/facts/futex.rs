@@ -53,6 +53,7 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            may_never_end: Some("it waits for 20 signals from a child"),
             ..Facts::of(Case {
                 name: "futex-pi-signals",
                 args: &["pi-signals"],
@@ -61,6 +62,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            may_never_end: Some("it waits until its child sleeps, or has got further"),
             ..Facts::of(Case {
                 name: "futex-processes",
                 args: &["processes"],
@@ -77,6 +79,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            may_never_end: Some("it sleeps until a child has sent it a signal"),
             ..Facts::of(Case {
                 name: "futex-signals",
                 args: &["signals"],
