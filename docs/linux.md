@@ -58,6 +58,11 @@ x86-64:
 - **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
   real Linux.
 
+- **Programs of Debian 13 and Alpine 3.25,** from their official images: `sh`, `bash`, perl, and
+  small ones such as `seq`, `sort`, `head` and `grep` say the same as under Docker. So does a
+  shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
+  most of those go on without it.
+
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
 the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
@@ -283,8 +288,9 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
 can map. It also takes along what the image says about how to start its program, and that is
-["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
-tried so far, and most others still ask for something that is missing.
+["How an image's program is started"](#how-an-images-program-is-started). The shells of
+Debian and Alpine and their small programs were tried so far, and many others still ask for something
+that is missing: ["Which programs start"](#which-programs-start) says more.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -672,7 +678,7 @@ Nobody has chosen these for good. Don't rely on them.
   The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
 
 - **A signal with a handler.**
-  The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it.
+  The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it. **So a shell that starts something in the background and waits for it, as `seq 3 & wait` does, may never go on.** In Debian's `sh` and in Alpine's, a handler has to tell them that a child has ended.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.

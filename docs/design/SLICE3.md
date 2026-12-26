@@ -1393,9 +1393,24 @@ pub const HANDLERS_RUN: bool = false;
 | `waits_behind`, `waits_for_it` and `traps` (3.0) | They have records and don't run. The list names the reason | They say what their records say |
 | `docs/linux.md`, what doesn't work | "A signal with a handler": in dash and busybox `command & wait` never ends (in bash it does), and `trap '…' INT` and `trap '…' TERM` do nothing | the row goes |
 
+- **`ppoll` that waits is called after all:** by `read` in Alpine's shell, if its input is open and says nothing yet. It gets ENOSYS until slice 5, and then that shell ends. *(traced)*
 - **Why it isn't wrong without them:** with `rt_sigaction` swallowed on real Linux, pipelines, `$(...)`, loops, `(exit 3)` and `trap … EXIT` came out right in dash and in bash, and pipelines and `$(...)` in Alpine's shell *(asked)*. SIGCHLD does nothing if nobody catches it.
 - **If the thin version lands before 3.1,** 3.1 leaves `HandlerMissed` out. "Files", at the beginning of section 3, says which files the two share.
 - **What the thin version needs for a shell** *(traced)*: a frame on the program's stack, `rt_sigreturn`, and for dash's `wait` also `rt_sigsuspend`, which section 7 of the design has in no row. This slice builds none of it.
+
+**Where each of these is tested.** The images come from a registry the first time, and no check may depend on somebody else's server. So whatever needs one is ignored in an ordinary run: `cargo test -p carrick-ladder --test images --test slice3 -- --include-ignored` runs it.
+
+| What | Test |
+|---|---|
+| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` |
+| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT` | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` |
+| What needs a handler | `lines_that_need_a_handler`, which is red until handlers run |
+| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` |
+| Two containers on one image | `a_neighbour_is_killed` |
+| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` |
+| 2,000 starts | `nothing_is_left_of_two_thousand_starts` |
+| The counts | `what_a_start_costs`. How many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
+| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
 
 *For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*. The real comparison is Docker's, when the slice closes.
 
@@ -1430,7 +1445,7 @@ pub const HANDLERS_RUN: bool = false;
 | A stream has one gate, and `Recv` and `Close` say more than now | 3.10. Slice 8 needs the same, and a change of the requests later would touch both sides again |
 | **Where Docker contradicts the OCI specification about layers, we follow the specification** | The director has decided it. Docker doesn't even agree with itself: its answers depend on the machine's kernel. Where the specification is silent about a parent that is a link in an older layer, a real folder takes its place, as where Docker unpacks each layer alone, and nobody follows it. So no name in a layer leads anywhere but where it says. That is to be decided once more, with facts, before the second half of 3.8 relies on it |
 | Nothing reads ahead on standard input | A program that doesn't read mustn't take what the embedder's terminal has for somebody else |
-| `poll` that waits stays in slice 5 | Nothing that I traced calls it |
+| `poll` that waits stays in slice 5 | Only one line that was traced needs it: `read` in Alpine's shell calls `ppoll` at a pipe that is still empty |
 | An image with another user isn't started | 3.8 |
 
 **What this changes in `DESIGN.md`** goes in there with a documentation pull request, once slice 2 has closed. Until then, where the two differ, this plan is the newer one. **There is no question for the owner.**
