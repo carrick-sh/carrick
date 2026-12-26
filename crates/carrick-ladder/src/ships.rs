@@ -200,6 +200,25 @@ mod tests {
         assert!(!has("carrick-ladder", Program::Library), "it only looks");
     }
 
+    /// Or it runs only when somebody thinks of it, and that is how #5110 began.
+    #[test]
+    fn each_change_and_each_night_run_it() {
+        let workflows = [
+            include_str!("../../../.github/workflows/checks.yml"),
+            include_str!("../../../.github/workflows/night.yml"),
+        ];
+        for (workflow, name) in workflows.into_iter().zip(["checks", "night"]) {
+            let Some((_, job)) = workflow.split_once("\n  ships:\n") else {
+                panic!("{name}.yml has no job `ships`")
+            };
+            let job = job.split("\n\n").next().expect("its lines");
+            assert!(
+                job.contains("\n      - run: cargo run --locked -p carrick-ladder --bin ships\n"),
+                "the job `ships` in {name}.yml doesn't run it"
+            )
+        }
+    }
+
     #[test]
     fn an_old_reason_is_an_error() {
         let needs = NeedsChecks {
