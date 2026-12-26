@@ -15,6 +15,38 @@ pub struct Now {
     /// What the host's wall clock says, within what a [`Setting`] calls right enough. It goes back only if somebody has set the host's.
     pub wall: WallTime,
 }
+impl Now {
+    /// What both clocks showed at their last step, for one that goes on only every `step`. Both do so at the same moment. So such a clock
+    /// is never ahead of a fine one, and the steps of the wall clock begin anywhere in a second.
+    #[must_use]
+    pub fn at_the_last_step(self, step: Duration) -> Now {
+        let Now { since_zero, wall } = self;
+        let behind = since_zero.as_nanos().checked_rem(step.as_nanos());
+        let behind = Duration::from_nanos_u128(behind.unwrap_or(0));
+        if wrong!(ACoarseClockIsAhead) {
+            let ahead = step.saturating_sub(behind);
+            return Now {
+                since_zero: since_zero.saturating_add(ahead),
+                wall: wall.saturating_add(ahead),
+            };
+        }
+        Now {
+            since_zero: since_zero.saturating_sub(behind),
+            wall: wall.saturating_sub(behind),
+        }
+    }
+}
+/// A moment that somebody waits for, by how long the counter has run then. No clock here shows a later one than 292 years after zero,
+/// as far as a [`WallTime`] reaches. Whoever waits for longer waits until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Moment(Duration);
+impl Moment {
+    const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
+    /// When the counter has run for so long.
+    pub fn since_zero(time: Duration) -> Moment {
+        Moment(time.min(Moment::LAST))
+    }
+}
 /// How the counter becomes a time, as the host has said it.
 #[derive(Clone, Copy)]
 pub(crate) struct Times {
@@ -58,5 +90,23 @@ impl<S: Sys> Kernel<S> {
             now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
         }
         self.times.at(now)
+    }
+    /// So much later than now.
+    pub fn moment_after(&self, time: Duration) -> Moment {
+        Moment::since_zero(self.now().since_zero.saturating_add(time))
+    }
+    /// When the wall clock shows this, by how it is set now. Whatever it shows already has passed.
+    pub fn moment_on_the_wall(&self, wall: WallTime) -> Moment {
+        let now = self.now();
+        Moment::since_zero(now.since_zero.saturating_add(wall.since(now.wall)))
+    }
+    /// How long it is until then. `None` if it has come.
+    pub fn left_until(&self, then: Moment) -> Option<Duration> {
+        let left = then.0.checked_sub(self.now().since_zero)?;
+        (!left.is_zero()).then_some(left)
+    }
+    /// The tick at which it comes, for [`Until`](carrick_sync::Until). `None` if the counter never gets there.
+    pub fn deadline(&self, then: Moment) -> Option<Ticks> {
+        Ticks::after(then.0, self.times.hz)
     }
 }

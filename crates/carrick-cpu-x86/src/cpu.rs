@@ -441,6 +441,11 @@ unsafe impl Arch for X86 {
             // SAFETY: it only reads it.
             unsafe { asm!("mov {:x}, ds", out(reg) ds) }
         }
+        let gs_base = if wrong!(GsBaseIsForgotten) {
+            0
+        } else {
+            canonical(from.gs_base)
+        };
         // Loading FS or GS resets the segment base (Intel SDM Vol. 2 `MOV`), so write the selector
         // before `wrfsbase`/`wrgsbase`.
         // SAFETY: `Extra` holds only what the CPU can load, and is aligned. No kernel code uses
@@ -465,7 +470,7 @@ unsafe impl Arch for X86 {
                 "swapgs",
                 "sti",
                 gs = in(reg) u32::from(safe_sel(from.gs)),
-                gs_base = in(reg) canonical(from.gs_base),
+                gs_base = in(reg) gs_base,
             );
         }
     }

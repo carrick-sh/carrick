@@ -198,6 +198,9 @@ impl State for Bucket {
         self.budget -= 1;
         self.woken += 1
     }
+    fn is_over(&self) -> bool {
+        self.budget == 0
+    }
 }
 struct Event(bool);
 impl State for Event {

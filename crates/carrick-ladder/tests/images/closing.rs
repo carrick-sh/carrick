@@ -867,3 +867,71 @@ fn what_a_start_costs() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"))
     })
 }
+/// Debian's `sort` spawns threads once its file inputs exceed 131,072 lines on 2+ CPUs, and glibc's `pthread_join` and condition
+/// variables then ask for `FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME`. Compare the threaded sort against `--parallel=1` on the same files,
+/// and check that at least one extra thread was actually created.
+/// No mistake: exercises Debian's threaded `sort` on 2 and 4 CPUs from the official image; `FUTEX_WAIT_BITSET` and thread creation are covered by `WaitBitsetIsUnwritten`, `RealtimeBitsetIsUnwritten`, and `AThreadCloneSaysAgain`.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn debians_sort_with_threads() {
+    alone(|| {
+        let debian = packed(Official::Debian);
+        // `/usr/share/common-licenses/GPL-3` is 674 lines in Debian, so 250 copies is ~168,500 lines (>131,072).
+        let single =
+            "sort --parallel=1 $(yes /usr/share/common-licenses/GPL-3 | head -n 250) | cksum";
+        let parallel = "sort $(yes /usr/share/common-licenses/GPL-3 | head -n 250) | cksum";
+        for cpus in [2, 4] {
+            let m1 = machine(cpus);
+            let one = does(&m1, sh(&debian, single));
+            assert_eq!(
+                status(one.end),
+                RecordStatus::Exited(0),
+                "{cpus} CPUs single: {one:?}"
+            );
+            let counts1 = stop(m1);
+
+            let m2 = machine(cpus);
+            let two = does(&m2, sh(&debian, parallel));
+            assert_eq!(
+                status(two.end),
+                RecordStatus::Exited(0),
+                "{cpus} CPUs parallel: {two:?}"
+            );
+            assert_eq!(
+                two.stdout.bytes, one.stdout.bytes,
+                "{cpus} CPUs: threaded sort output matches --parallel=1"
+            );
+            assert!(
+                two.stderr.bytes.is_empty(),
+                "{cpus} CPUs parallel stderr: {:?}",
+                two.stderr.bytes
+            );
+            let counts2 = m2
+                .shutdown_counted(Duration::ZERO)
+                .expect("every CPU halts");
+            let count = |counts: &Counts, what: Count| counts.kernel[what as usize];
+            // glibc 2.41 tries `clone3` (not written yet) before falling back to `clone`.
+            assert_eq!(
+                count(&counts2, Count::UnknownCall),
+                1,
+                "{cpus} CPUs: only glibc's clone3 probe is unwritten"
+            );
+            assert_eq!(
+                count(&counts2, Count::HandlerMissed),
+                0,
+                "{cpus} CPUs: handlers that never ran"
+            );
+            assert_eq!(
+                Out::of(|what| count(&counts2, what)),
+                Some(Out::NOTHING),
+                "{cpus} CPUs: what is left"
+            );
+            let single_stacks = count(&counts1, Count::StackOut);
+            let parallel_stacks = count(&counts2, Count::StackOut);
+            assert!(
+                parallel_stacks > single_stacks,
+                "{cpus} CPUs: threaded sort made no extra thread (stacks: parallel {parallel_stacks}, single {single_stacks})"
+            );
+        }
+    })
+}

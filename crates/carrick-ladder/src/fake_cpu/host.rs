@@ -248,6 +248,13 @@ impl Host {
         let before = self.machine.stands.fetch_add(by.0, Relaxed);
         assert!(before != 0, "nobody has stopped the clock")
     }
+    /// Sets the wall clock, as the host's clock thread does.
+    pub fn set_wall(&mut self, to: carrick_wire::Setting) {
+        let wall = place(Frame(self.machine.record().wall / PAGE as u64));
+        // SAFETY: the loader put it at the start of a page, for ever, and all its uses are atomic.
+        let clock: &carrick_wire::WallClock = unsafe { wall.cast().as_ref() };
+        clock.set(to);
+    }
     /// Waits until the kernel wants a command, which it doesn't get yet. False as for [`command`](Host::command).
     #[must_use]
     pub fn wants_command(&self) -> bool {

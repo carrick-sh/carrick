@@ -59,7 +59,7 @@ pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, WaitidBounds, X86_64, aarch64,
     x86_64,
 };
-pub use clock::{ClockId, Seconds, TimeVal, TimeZone};
+pub use clock::{ClockId, Seconds, SleepTime, TimeVal, TimeZone};
 pub use errno::{Errno, Refusal, or};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
@@ -82,8 +82,8 @@ pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{First, Payload, Told};
 pub use pid::{
-    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
-    WaitOptions, WaitidOptions, WaitsFor, Whom,
+    Asked, ChildStack, ChildTid, CloneFlags, Group, Makes, NotAsked, ParentTid, Pid, Sees, Session,
+    Tid, ToGroup, WaitKind, WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,

@@ -2,7 +2,6 @@
 //!
 //! It serves every personality through the traits in `role`, and never asks which one it has.
 #![cfg_attr(not(test), no_std)]
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
 mod audit;
 mod boot;
@@ -44,4 +43,4 @@ pub use role::*;
 pub use sched::*;
 pub use stream::*;
 pub use thread::*;
-pub use time::Now;
+pub use time::{Moment, Now};

@@ -28,9 +28,13 @@ arguments! {
         to: PlaceOrNull<Seconds>,
     }
 }
+/// How often a coarse clock goes on, as on Debian. It depends on how a Linux is built, and another one had 1 ms.
+const COARSE: Duration = Duration::from_millis(4);
+
 /// clock_gettime(2). The clock (EINVAL) comes before the place (EFAULT).
 ///
-/// There are two clocks, and every other one is one of them: `docs/linux.md`, "Different on purpose".
+/// There are two clocks. A coarse one shows what one of them showed at its last step, and every other one is one of them:
+/// `docs/linux.md`, "Different on purpose".
 pub(crate) fn clock_gettime<S: Sys>(
     cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -44,14 +48,12 @@ pub(crate) fn clock_gettime<S: Sys>(
     }
     let now = cx.kernel().now();
     let time = match clock? {
-        ClockId::Realtime | ClockId::RealtimeCoarse | ClockId::RealtimeAlarm | ClockId::Tai => {
-            now.wall.into()
+        ClockId::Realtime | ClockId::RealtimeAlarm | ClockId::Tai => now.wall.into(),
+        ClockId::RealtimeCoarse => now.at_the_last_step(COARSE).wall.into(),
+        ClockId::MonotonicCoarse => now.at_the_last_step(COARSE).since_zero.into(),
+        ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::Boottime | ClockId::BoottimeAlarm => {
+            now.since_zero.into()
         }
-        ClockId::Monotonic
-        | ClockId::MonotonicRaw
-        | ClockId::MonotonicCoarse
-        | ClockId::Boottime
-        | ClockId::BoottimeAlarm => now.since_zero.into(),
         // Nobody counts how long a thread has worked. That comes with `getrusage` in slice 4.
         ClockId::ProcessCpuTime | ClockId::ThreadCpuTime | ClockId::CpuTimeOfOne => {
             if wrong!(AnyTimeIsCpuTime) {
@@ -69,8 +71,6 @@ pub(crate) fn clock_getres<S: Sys>(
     _: &LinuxThread<S>,
     args: ClockGetresArgs,
 ) -> Result<(), Early> {
-    /// As on Debian. It depends on how a Linux is built, and another one had 1 ms.
-    const COARSE: Duration = Duration::from_millis(4);
     const FINE: Duration = Duration::from_nanos(1);
     let step = match args.clock.read()? {
         ClockId::RealtimeCoarse | ClockId::MonotonicCoarse if !wrong!(EveryClockIsFine) => COARSE,

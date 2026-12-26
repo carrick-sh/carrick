@@ -99,37 +99,68 @@ impl Noted {
         }
     }
 }
+/// Whose thread that is. If its process ends, then a launch ends with the program, and goes on without a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// The program's that was launched. Its first thread is 1, and another one of it can have any number.
+    TheProgram,
+    /// Another process's.
+    AChild,
+}
 /// Something that the kernel has noted, and about whom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Note {
     pub what: Noted,
     /// Bare: a count of threads, as in a [`Place`].
     pub who: u32,
+    pub whose: Whose,
     /// What that thread was about. It needn't be what it was ended for.
     pub doing: Doing,
 }
 impl Note {
+    /// Above the 20 bits of `who`.
+    ///
+    /// Bare: a bit in a word of [`Stumbling`].
+    const A_CHILDS: u64 = 1 << 52;
     /// Never 0.
     ///
     /// Bare: a word of [`Stumbling`], and this makes it.
     #[cfg(carrick_planted)]
     fn word(self) -> u64 {
         let who = u64::from(self.who.min(Place::MOST));
-        (u64::from(self.what.word()) << 56) | (who << 32) | u64::from(self.doing.word())
+        let whose = match self.whose {
+            Whose::TheProgram => 0,
+            Whose::AChild => Note::A_CHILDS,
+        };
+        (u64::from(self.what.word()) << 56) | whose | (who << 32) | u64::from(self.doing.word())
     }
     /// Bare: a word of [`Stumbling`].
     fn of(word: u64) -> Option<Note> {
         Some(Note {
             what: Noted::of(low_half(word >> 56))?,
             who: low_half(word >> 32) & Place::MOST,
+            whose: if word & Note::A_CHILDS == 0 {
+                Whose::TheProgram
+            } else {
+                Whose::AChild
+            },
             doing: Doing::of(low_half(word)),
         })
     }
 }
 impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Note { what, who, doing } = self;
-        write!(f, "{what:?} (thread {who}, {doing:?})")
+        let Note {
+            what,
+            who,
+            whose,
+            doing,
+        } = self;
+        let whose = match whose {
+            Whose::TheProgram => "",
+            Whose::AChild => " of a child",
+        };
+        write!(f, "{what:?} (thread {who}{whose}, {doing:?})")
     }
 }
 
@@ -584,6 +615,7 @@ mod build {
             Errand
         }
         pub const fn is(&self, _: Doing) {}
+        pub const fn is_beside(&self, _: &Errand) {}
         /// Nothing ever happens in this build.
         pub const fn stumbles(&self, _: Stumble) -> bool {
             false
@@ -601,7 +633,7 @@ mod build {
 }
 #[cfg(carrick_planted)]
 mod build {
-    use super::{Doing, Kind, Note, Noted, Place, Spots, Stumble, Stumbling};
+    use super::{Doing, Kind, Note, Noted, Place, Spots, Stumble, Stumbling, Whose};
     use crate::wrong;
     use core::{
         ptr,
@@ -617,6 +649,8 @@ mod build {
     /// What a thread is about, and how far that has come. Only the thread itself uses it.
     pub struct Errand {
         who: u32,
+        /// Its process is not the program that was launched.
+        is_a_childs: AtomicBool,
         /// The [word](Doing::word).
         doing: AtomicU32,
         /// So many it had before this one.
@@ -627,17 +661,24 @@ mod build {
         lacked: AtomicBool,
     }
     impl Errand {
-        /// For a new thread, which begins.
+        /// For a new thread, which begins. The launch makes the first one, and each other one is a child's, unless somebody says that it
+        /// [is beside](Errand::is_beside) another one.
         #[expect(clippy::new_without_default, reason = "each is of one thread")]
         pub fn new() -> Errand {
             let before = stumbling().map_or(0, |here| here.threads.fetch_add(1, Relaxed));
             Errand {
                 who: before.saturating_add(1),
+                is_a_childs: AtomicBool::new(before != 0),
                 doing: AtomicU32::new(Doing::Begins.word()),
                 before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
                 lacked: AtomicBool::new(false),
             }
+        }
+        /// Before it runs: it's in the same process as this one.
+        pub fn is_beside(&self, other: &Errand) {
+            let is_a_childs = other.is_a_childs.load(Relaxed);
+            self.is_a_childs.store(is_a_childs, Relaxed)
         }
         /// It's about something new.
         pub fn is(&self, doing: Doing) {
@@ -693,8 +734,17 @@ mod build {
             }
             if let Some(here) = stumbling() {
                 let doing = Doing::of(self.doing.load(Relaxed));
-                let who = self.who(doing);
-                here.note(Note { what, who, doing })
+                let whose = if self.is_a_childs.load(Relaxed) {
+                    Whose::AChild
+                } else {
+                    Whose::TheProgram
+                };
+                here.note(Note {
+                    what,
+                    who: self.who(doing),
+                    whose,
+                    doing,
+                })
             }
         }
     }

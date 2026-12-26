@@ -1,5 +1,5 @@
 //! What a program calls a clock, and how the two older calls write what the wall clock shows: gettimeofday(2) and time(2).
-use crate::{FromArg, Pid, TimeSpec, call::only_here::OnlyHere};
+use crate::{FromAnyArg, FromArg, Pid, TimeSpec, call::only_here::OnlyHere};
 use carrick_wire::{WallTime, low_half, record, wrong};
 
 /// Which clock a program means: clock_gettime(2) has the names. Linux looks only at the low half.
@@ -51,6 +51,27 @@ fn names_one(clock: u32) -> bool {
     let may_be = u32::try_from(number).is_ok_and(|number| number <= Pid::HIGHEST.get());
     let is_one = may_be && !matches!(kind, 3 | 7);
     is_one || wrong!(AnyNegativeNumberIsAClock) && clock.cast_signed() < 0
+}
+
+/// What the time that clock_nanosleep(2) gets means. `TIMER_ABSTIME` says so. Linux looks at no other flag for clocks 0, 1, 7 and 11
+/// (`clock_nanosleep` in `carrick-ladder` asks about each), while the two alarm clocks (8 and 9) refuse other flags with EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepTime {
+    /// How long the program sleeps.
+    HowLong,
+    /// What its clock shows when it wakes up.
+    UntilWhen,
+}
+impl OnlyHere for SleepTime {}
+impl FromAnyArg for SleepTime {
+    fn from_any_arg(raw: u64) -> SleepTime {
+        const TIMER_ABSTIME: u64 = 1;
+        if raw & TIMER_ABSTIME != 0 && !wrong!(AnAbsoluteTimeCountsFromNow) {
+            SleepTime::UntilWhen
+        } else {
+            SleepTime::HowLong
+        }
+    }
 }
 
 record! {

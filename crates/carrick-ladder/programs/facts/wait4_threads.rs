@@ -10,7 +10,11 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("wait4_threads"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how many children its threads have heard of, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "wait4_threads-crowd",
                 args: &["crowd"],

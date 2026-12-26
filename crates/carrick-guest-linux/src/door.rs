@@ -7,7 +7,7 @@ use crate::{
     args::Passed,
     attributes, clock, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, prctl, process, read, signal, sockets, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, sleep, sockets, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -175,6 +175,9 @@ where
         Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
         Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
         Call::Time => passed.to(|args| clock::time(cx, me, args)),
+        Call::Nanosleep => passed.to(|args| sleep::nanosleep(cx, me, args)),
+        Call::ClockNanosleep => passed.to(|args| sleep::clock_nanosleep(cx, me, args)),
+        Call::RestartSyscall => answer(sleep::restart_syscall()),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
@@ -258,7 +261,7 @@ where
     match call {
         Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
         Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
-        Call::Futex => passed.to(|args| futex::futex(cx, args)),
+        Call::Futex => passed.to(|args| futex::futex(cx, me, args)),
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
         Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),

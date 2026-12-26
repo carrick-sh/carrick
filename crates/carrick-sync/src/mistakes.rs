@@ -9,7 +9,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::kill"
             says "I4: a token was lost or made up",
         "carrick-sync model::threads::many::futex_deadline"
-            says "I9: the wake count is wrong"];
+            says "I9: the wake count is wrong",
+        "carrick-sync model::threads::many::a_wake_that_is_over"
+            says "I9: the wake counts don't add up"];
     /// Claimed under the lock, and handed its result after it.
     GrantOutsideLock => [
         "carrick-sync model::threads::many::wake_one"
@@ -103,7 +105,9 @@ carrick_wire::mistakes! {
     LifoQueue => [
         "carrick-sync model::threads::many::served_in_order" says "a thread sleeps for ever",
         "carrick-ladder a_second_change_waits_for_one_that_gives_way"
-            says "the third one comes last"];
+            says "the third one comes last",
+        "carrick-sync gate::looks::futexes_do_as_a_list_does"
+            says "and should be"];
     /// A FIFO gate skips a first waiter that isn't ready yet.
     FifoSkipsFirst => ["carrick-sync model::threads::many::first_in_line_is_served_first"
         says "I10: the second in line overtook the first"];
@@ -148,7 +152,9 @@ carrick_wire::mistakes! {
         says "a thread sleeps for ever"];
     /// A requeue comes to the waiters that it has just put at the end of the same queue.
     RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
-        says "I9: a waiter was moved more than once"];
+        says "I9: a waiter was moved more than once",
+        "carrick-sync gate::looks::futexes_do_as_a_list_does"
+            says "how many have moved"];
     /// A requeue ends at the waiter that was the last one, but only if that one moves too.
     TheLastWaiterMustMove => ["carrick-sync model::threads::many::requeue_to_the_same_word"
         says "I9: a waiter was moved more than once"];
@@ -170,6 +176,14 @@ carrick_wire::mistakes! {
             says "I2: somebody waits for what is there",
         "carrick-sync model::objects::many::object_lets_an_earlier_waiter_go"
             says "I2: somebody waits for what is there"];
+    /// A state says that nobody else can go, while somebody still can.
+    OverTooSoon => [
+        "carrick-sync model::threads::many::futex"
+            says "I2: somebody waits for what is there",
+        "carrick-sync model::threads::many::a_wake_that_is_over"
+            says "I2: somebody waits for what is there"];
+    /// A wake has found all that it wanted, and still looks at everybody else.
+    OverIsNeverAsked => ["carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
@@ -212,8 +226,11 @@ carrick_wire::mistakes! {
     TimerMiddleToBack => ["carrick-sync model::objects::many::timers_in_any_order"
         says "I2: a clock's queue is out of order"];
     /// A timer goes ahead of those that were set earlier for the same moment.
-    EqualTimerGoesFirst => ["carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
-        says "[5, 5, 5, 5]"];
+    EqualTimerGoesFirst => [
+        "carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
+            says "[5, 5, 5, 5]",
+        "carrick-sync gate::looks::clocks_do_as_a_list_does"
+            says "and should be"];
     /// Not in this crate: a personality that looks at its signals, and then clears the alert.
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];

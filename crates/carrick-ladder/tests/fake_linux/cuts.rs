@@ -6,7 +6,7 @@
 use super::*;
 
 const PAUSE: u64 = 34;
-const RT_SIGSUSPEND: u64 = 130;
+pub(super) const RT_SIGSUSPEND: u64 = 130;
 const SA_SIGINFO: u64 = 4;
 /// The two sorts of handlers, for the messages.
 pub(super) const SORTS: [(&str, u64); 2] =
