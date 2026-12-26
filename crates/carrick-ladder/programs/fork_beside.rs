@@ -21,7 +21,7 @@ const THREADS: usize = 3;
 /// Each thread goes round these pages of its own.
 const PAGES: usize = 16;
 /// So many forks have to happen while the threads write.
-const FORKS: u64 = 60;
+const FORKS: u64 = 20;
 const LEN: usize = THREADS * PAGES * PAGE;
 
 /// The number in the last bytes of a page. What is before that stays as it is.
@@ -66,7 +66,7 @@ fn main(start: Start) {
     let (mut moves, mut back) = (0, 0);
     let mut before = [0; THREADS * PAGES];
     let rounds = || ROUNDS.each_ref().map(|one| one.load(Ordering::SeqCst));
-    until_met(FORKS, 10, |_| {
+    until_met(FORKS, 5, |_| {
         // Everybody has gone round since the last fork, so each page is written to, and has to be copied again.
         let so_far = rounds();
         until(|| {

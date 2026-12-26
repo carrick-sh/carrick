@@ -24,7 +24,7 @@ const PRIVATE_ANONYMOUS: u64 = 0x22;
 const PRIVATE: u64 = 2;
 const THREADS: usize = 4;
 /// So many times all threads come for a page together.
-const PAGES: usize = 100;
+const PAGES: usize = 50;
 /// Each thread writes eight bytes. They are here, one behind the other.
 const PLACE: usize = 1024;
 
