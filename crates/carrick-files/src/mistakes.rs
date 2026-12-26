@@ -30,6 +30,8 @@ carrick_wire::mistakes! {
     ALinkHasNoSize => ["carrick-ladder attr_says_what_was_packed" says "what link is"];
     /// A program that copies a tree doesn't see that two names are one file, and copies it twice.
     EachFileHasOneName => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
+    /// A tree has one file less than there are, because its root has no name.
+    NobodyCountsTheRoot => ["carrick-ladder whatever_is_in_a_tree_knows_how_much_there_is" says "how much there is around /"];
     /// A text or a folder can be started as a program.
     AnythingRuns => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
     /// When memory runs out, a program hears that its image is broken.

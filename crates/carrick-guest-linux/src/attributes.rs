@@ -28,20 +28,14 @@ const PAGE: u32 = 4096;
 /// There is only one time, and all three are that one. The host's packer keeps no other, because an image has no other.
 pub(crate) fn info_of(file: &Attr) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
-    let FileId { tree, nr } = file.id;
-    let tree = if wrong!(AllImagesAreOneDevice) {
-        1
-    } else {
-        tree.get()
-    };
     let size = match file.kind {
         Kind::Folder => PAGE.into(),
         Kind::File | Kind::Link | Kind::Special => file.size,
     };
     let time = TimeSpec::from(file.modified);
     Ok(FileInfo {
-        device: Device::unnamed(tree.saturating_add(BEFORE_THE_TREES)),
-        inode: Inode(nr),
+        device: device_of(file.id),
+        inode: Inode(file.id.nr),
         mode: mode_of(file)?,
         links: Links(file.links),
         user: owner.user,
@@ -54,6 +48,15 @@ pub(crate) fn info_of(file: &Attr) -> Result<FileInfo, Errno> {
         modified: time,
         changed: time,
     })
+}
+/// Each tree is a device of its own, and all that is in it is on that one.
+pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
+    let tree = if wrong!(AllImagesAreOneDevice) {
+        1
+    } else {
+        tree.get()
+    };
+    Device::unnamed(tree.saturating_add(BEFORE_THE_TREES))
 }
 /// Whole pages, in units of 512 bytes.
 ///

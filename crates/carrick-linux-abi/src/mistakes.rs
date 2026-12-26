@@ -302,4 +302,16 @@ carrick_wire::mistakes! {
     RegistersWithoutAnEndAreWhole => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "some without an end, 16 bytes behind",
         "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// A program may ask for groups with a negative room.
+    LessThanNoRoomIsRoom => [
+        "carrick-linux-abi how_much_room_there_is_for_groups" says "room for -1 groups",
+        "carrick-ladder programs_from_the_manuals" says "getgroups: not as on Linux"];
+    /// socket(2) takes flags that Linux doesn't know, and only then looks for the family.
+    ASocketTakesAnyFlag => [
+        "carrick-linux-abi only_two_flags_stand_beside_a_type" says "a type of 0x10",
+        "carrick-ladder programs_from_the_manuals" says "no_sockets: not as on Linux"];
+    /// A program hears that it could write to an image, and finds out otherwise.
+    AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
+    /// The size of a file system is in bytes, and Linux counts blocks.
+    BlocksAreBytes => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 4096 bytes"];
 }

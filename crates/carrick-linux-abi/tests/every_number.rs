@@ -107,6 +107,8 @@ mod libcs {
             SYS_NEWFSTATAT SYS_newfstatat,
             SYS_SCHED_GETAFFINITY SYS_sched_getaffinity, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo,
+            SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_GETGROUPS SYS_getgroups,
+            SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
         };
         // On arm64 the crate hasn't got these either.
         #[cfg(target_arch = "aarch64")]

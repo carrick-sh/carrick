@@ -1,0 +1,28 @@
+{
+  "program": "no_sockets",
+  "arch": "aarch64",
+  "program_sha256": "bb2f63fd9799ed8c070f8007bf793d0ce6dad8669a08a32ef00dece629734b92",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2968,
+  "stdout_sha256": "738544a7d59fee5de68865e1bb2532289c38b1a565898adfb201dc63ce93e55e",
+  "stdout": "socket\n  a family that nobody has -97\n  the largest number -97\n  the same with an upper half -97\n  both of its flags -97\n  another flag too -22\n  no such type -97\n  no such type, and a flag -97\n  every bit -22\n  no such protocol -97\ngetpeername: a pipe\n  its name -88\n  no place -88\n  an upper half -88\n  less than no room -88\n  has anybody written 0\nits other end\n  its name -88\n  no place -88\n  an upper half -88\n  less than no room -88\n  has anybody written 0\na device\n  its name -88\n  no place -88\n  an upper half -88\n  less than no room -88\n  has anybody written 0\na file\n  its name -88\n  no place -88\n  an upper half -88\n  less than no room -88\n  has anybody written 0\na folder\n  its name -88\n  no place -88\n  an upper half -88\n  less than no room -88\n  has anybody written 0\nonly a place\n  its name -9\n  no place -9\n  an upper half -9\n  less than no room -9\n  has anybody written 0\nnot open\n  its name -9\n  no place -9\n  an upper half -9\n  less than no room -9\n  has anybody written 0\nthe largest number\n  its name -9\n  no place -9\n  an upper half -9\n  less than no room -9\n  has anybody written 0\nno terminal: two ends of a pipe, a device, a file, a folder, a place, and nothing\n  TCGETS -25\n    no place -25\n  TCGETS -25\n    no place -25\n  TCGETS -25\n    no place -25\n  TCGETS -25\n    no place -25\n  TCGETS -25\n    no place -25\n  TCGETS -9\n    no place -9\n  TCGETS -9\n    no place -9\n  TCSETSW -25\n    no place -25\n  TCSETSW -25\n    no place -25\n  TCSETSW -25\n    no place -25\n  TCSETSW -25\n    no place -25\n  TCSETSW -25\n    no place -25\n  TCSETSW -9\n    no place -9\n  TCSETSW -9\n    no place -9\n  TIOCSCTTY -25\n    no place -25\n  TIOCSCTTY -25\n    no place -25\n  TIOCSCTTY -25\n    no place -25\n  TIOCSCTTY -25\n    no place -25\n  TIOCSCTTY -25\n    no place -25\n  TIOCSCTTY -9\n    no place -9\n  TIOCSCTTY -9\n    no place -9\n  TIOCGPGRP -25\n    no place -25\n  TIOCGPGRP -25\n    no place -25\n  TIOCGPGRP -25\n    no place -25\n  TIOCGPGRP -25\n    no place -25\n  TIOCGPGRP -25\n    no place -25\n  TIOCGPGRP -9\n    no place -9\n  TIOCGPGRP -9\n    no place -9\n  TIOCSPGRP -25\n    no place -25\n  TIOCSPGRP -25\n    no place -25\n  TIOCSPGRP -25\n    no place -25\n  TIOCSPGRP -25\n    no place -25\n  TIOCSPGRP -25\n    no place -25\n  TIOCSPGRP -9\n    no place -9\n  TIOCSPGRP -9\n    no place -9\n  TIOCGWINSZ -25\n    no place -25\n  TIOCGWINSZ -25\n    no place -25\n  TIOCGWINSZ -25\n    no place -25\n  TIOCGWINSZ -25\n    no place -25\n  TIOCGWINSZ -25\n    no place -25\n  TIOCGWINSZ -9\n    no place -9\n  TIOCGWINSZ -9\n    no place -9\n  TIOCNOTTY -25\n    no place -25\n  TIOCNOTTY -25\n    no place -25\n  TIOCNOTTY -25\n    no place -25\n  TIOCNOTTY -25\n    no place -25\n  TIOCNOTTY -25\n    no place -25\n  TIOCNOTTY -9\n    no place -9\n  TIOCNOTTY -9\n    no place -9\n  TIOCGSID -25\n    no place -25\n  TIOCGSID -25\n    no place -25\n  TIOCGSID -25\n    no place -25\n  TIOCGSID -25\n    no place -25\n  TIOCGSID -25\n    no place -25\n  TIOCGSID -9\n    no place -9\n  TIOCGSID -9\n    no place -9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cf412e33edf9cd4e414bd96bb1277f74c08ff43c4faf14fce10303cc4b0e72e3",
+    "noticed": [
+      29,
+      56,
+      59,
+      64,
+      198,
+      205
+    ],
+    "unnoticed": []
+  }
+}

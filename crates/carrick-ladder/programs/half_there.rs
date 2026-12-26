@@ -200,6 +200,10 @@ fn numbers() {
         const GET_CHILD_SUBREAPER: u64 = 37;
         call(PRCTL, [GET_CHILD_SUBREAPER, at])
     });
+    ask(b"  getgroups, the only one ", 4, |at| {
+        const GETGROUPS: u64 = number(115, 158);
+        call(GETGROUPS, [1, at])
+    });
     // It's the last of the three numbers for a descriptor, and the kernel has to read the others.
     ask(b"  ppoll, what has happened ", 2, |at| {
         const PPOLL: u64 = number(271, 73);
@@ -249,9 +253,11 @@ fn only_x86() {
 #[cfg(target_arch = "x86_64")]
 fn bytes_of_a_record() {
     const RT_SIGPROCMASK: u64 = 14;
+    const MINCORE: u64 = 27;
     const UNAME: u64 = 63;
     const RT_SIGPENDING: u64 = 127;
     const SIGALTSTACK: u64 = 131;
+    const FSTATFS: u64 = 138;
     const SCHED_GETAFFINITY: u64 = 204;
     const CLOCK_GETRES: u64 = 229;
     const STATX: u64 = 332;
@@ -290,6 +296,12 @@ fn bytes_of_a_record() {
         let path = c"".as_ptr() as u64;
         call(STATX, [pipe, path, EMPTY_PATH, ALL_THAT_STAT_HAS, at])
     });
+    ask(b"  fstatfs ", 120, |at| call(FSTATFS, [pipe, at]));
+    // A byte for each page of its own memory. Nobody has touched any of these.
+    const PAGES: usize = 8;
+    let len = (PAGES * PAGE) as u64;
+    let new = must(call(MMAP, [0, len, 1, PRIVATE_ANONYMOUS, u64::MAX]));
+    ask(b"  mincore ", PAGES, |at| call(MINCORE, [new, len, at]));
     // The load, the memory and the swap that are free, and how many processes there are.
     let moves = [8..32, 40..64, 72..82];
     ask_but_for(&moves, b"  sysinfo ", 112, |at| call(SYSINFO, [at]));

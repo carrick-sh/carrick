@@ -8,6 +8,7 @@ mod descriptors;
 mod door;
 mod exec;
 mod family;
+mod file_systems;
 mod files;
 mod folders;
 mod futex;
@@ -25,6 +26,7 @@ mod process;
 mod read;
 mod regs;
 mod signal;
+mod sockets;
 mod start;
 mod users;
 mod write;
@@ -38,6 +40,7 @@ carrick_wire::mistakes_of!(
     door,
     exec,
     family,
+    file_systems,
     files,
     folders,
     futex,
@@ -55,6 +58,7 @@ carrick_wire::mistakes_of!(
     read,
     regs,
     signal,
+    sockets,
     start,
     users,
     write

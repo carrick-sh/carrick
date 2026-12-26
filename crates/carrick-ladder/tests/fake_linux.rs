@@ -199,6 +199,7 @@ const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const MPROTECT: u64 = 10;
 const MADVISE: u64 = 28;
+const MINCORE: u64 = 27;
 const MUNMAP: u64 = 11;
 const MREMAP: u64 = 25;
 const BRK: u64 = 12;
@@ -3876,6 +3877,8 @@ enum Changes {
     Empties,
     /// `MADV_DONTFORK`, for mappings with holes in between.
     Advises,
+    /// `mincore`: it only looks at each page.
+    Looks,
     /// The kernel goes over all mappings, to count what the program has: `RLIMIT_AS`.
     CountsAll,
 }
@@ -3888,6 +3891,7 @@ impl Changes {
             | Changes::MapsOver
             | Changes::Closes
             | Changes::Moves
+            | Changes::Looks
             | Changes::Empties => return Much::Pages.comes(all),
         }
         const LIMIT: u32 = OWN as u32 + 16;
@@ -3909,6 +3913,11 @@ impl Changes {
                 all.moves_it([place, [to, place[1]]], MAY_MOVE | TO, Ok(to))
             }
             Changes::Empties => all.advises(place, DONT_NEED),
+            // What it hears goes into the first of these pages.
+            Changes::Looks => {
+                let at = with_a_third(place[0], place[0]);
+                all.asks([MINCORE, at, place[1].into()], ().into())
+            }
             Changes::Advises => {
                 let at = with_a_third(place[0], DONT_FORK);
                 all.asks([MADVISE, at, place[1].into()], Errno::ENOMEM.into())
@@ -3971,7 +3980,9 @@ fn a_long_fork_gives_way() {
 #[test]
 fn a_long_change_gives_way() {
     use Changes::*;
-    let each = long_changes(&[Unmaps, MapsOver, Closes, Moves, Empties, Advises, CountsAll]);
+    let each = long_changes(&[
+        Unmaps, MapsOver, Closes, Moves, Empties, Advises, Looks, CountsAll,
+    ]);
     alone("a_long_change_gives_way", || {
         let mut host = linux_with(1);
         long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());

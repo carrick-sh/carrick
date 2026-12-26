@@ -106,7 +106,7 @@ fn each_call_is_its_features() {
             placed.push(call);
         }
     }
-    assert_eq!(placed, [Call::Rseq]);
+    assert_eq!(placed, [Call::Socket, Call::Getpeername, Call::Rseq]);
 }
 
 /// Each number beside the `libc` crate's, for the CPU that this runs on.

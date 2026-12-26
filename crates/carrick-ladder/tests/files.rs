@@ -1,6 +1,8 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_files::{Attr, Called, FileEnd, Kind, Listed, Mark, Name, OwnerBytes, ReadEnd};
+use carrick_files::{
+    Attr, Called, FileEnd, Kind, Listed, Mark, Name, OwnerBytes, ReadEnd, TreeSize,
+};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
@@ -897,6 +899,55 @@ fn attr_says_what_was_packed() {
         }
     })
 }
+/// `statfs` goes by this. A file with two names counts once, and the root counts too. Whatever is in the tree says the same. The packer adds a
+/// few files to each image, so whoever goes through all of it says how many there are.
+#[test]
+fn whatever_is_in_a_tree_knows_how_much_there_is() {
+    in_the_kernel("whatever_is_in_a_tree_knows_how_much_there_is", |cx| {
+        let image = packed(|packer| {
+            let null = Special::Characters(Device::NULL);
+            let program = at("/folder/program");
+            let all = [
+                packer.folder(&at("/folder"), ABOUT),
+                packer.file(&program, ABOUT, here(b"twelve bytes")),
+                packer.same_file(&at("/again"), &program),
+                packer.link(&at("/link"), ABOUT, b"folder/program"),
+                packer.device(&at("/null"), ABOUT, null),
+            ];
+            for one in all {
+                one.expect("a new name")
+            }
+        });
+        let root = root_of(&image);
+        let mut all = BTreeSet::from([root.id().nr]);
+        let mut folders = vec![root.clone()];
+        while let Some(folder) = folders.pop() {
+            let (names, _) = cx.list(&folder, Mark::default(), 1000).expect("it's whole");
+            for (name, nr, kind) in names {
+                all.insert(nr);
+                if kind == Kind::Folder {
+                    let below = cx.lookup(&folder, &name).expect("it's whole");
+                    folders.push(below.expect("it was listed"))
+                }
+            }
+        }
+        let bytes = image.file().metadata().expect("its length").len();
+        let files = all.len() as u64;
+        let want = TreeSize { bytes, files };
+        for path in ["", "folder", "folder/program", "link", "null"] {
+            let there = match path {
+                "" => root.clone(),
+                _ => cx.go(&root, path),
+            };
+            let size = there.whole_tree(cx.at, cx.me, Until::default());
+            assert_eq!(
+                size.expect("it's whole"),
+                want,
+                "how much there is around /{path}"
+            );
+        }
+    })
+}
 /// Takes one after the other, until there is no memory for the next. Then all of them go back.
 fn takes_all<T>(what: &str, mut one: impl FnMut() -> Result<T, FileEnd>) {
     let mut all = Vec::new();
@@ -957,7 +1008,7 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 8] = [
+    const OPS: [Op; 9] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
@@ -966,6 +1017,7 @@ fn every_file_op_waits_and_hears_a_kill() {
         Op::Read,
         Op::LookAt,
         Op::Target,
+        Op::WholeTree,
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
@@ -1034,6 +1086,12 @@ fn every_file_op_waits_and_hears_a_kill() {
                     Op::Target => {
                         let way = link.target(at, me, Until::default())?;
                         assert_eq!(&*way, b"file");
+                        Ok(())
+                    }
+                    Op::WholeTree => {
+                        let size = link.whole_tree(at, me, Until::default())?;
+                        let bytes = image.file().metadata().expect("its length").len();
+                        assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }
                 }

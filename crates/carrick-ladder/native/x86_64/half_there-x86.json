@@ -1,7 +1,7 @@
 {
   "program": "half_there",
   "arch": "x86_64",
-  "program_sha256": "e26250807f281c8eb4f92213be15afcf40d7ee4e40b7224323f5fc4d8ba9c293",
+  "program_sha256": "03a7ec3c28270d6f7108032c7608f094afef0a37625f6ba57de7f951cb1f6a6a",
   "args": [
     "x86"
   ],
@@ -10,14 +10,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 653,
-  "stdout_sha256": "2db109015e0d631f9c6cc2d19ab1af721d4a63c7edb6c5ade198acf02f62df5e",
-  "stdout": "arm64 doesn't have these\n  time ....... -14\n  arch_prctl, where a segment begins ....... -14\nbyte by byte\n  gettimeofday, its zone ******* -14\n  clock_getres *************** -14\n  pipe2 ******* -14\n  rt_sigpending ******* -14\n  rt_sigprocmask ******* -14\n  rt_sigaction ******************************* -14\n  sigaltstack *********************** -14\n  prlimit64 *************** -14\n  sched_getaffinity ******* -14\n  prctl, its name *************** -14\n  fstat ************************************ -14\n  statx ************************************* -14\n  sysinfo ************************************* -14\n  uname *************************************** -14\n",
+  "stdout_bytes": 730,
+  "stdout_sha256": "6ca80b90fc215ee131d43c34a7c03480d212d7f783165daf42d75646dd95e7dd",
+  "stdout": "arm64 doesn't have these\n  time ....... -14\n  arch_prctl, where a segment begins ....... -14\nbyte by byte\n  gettimeofday, its zone ******* -14\n  clock_getres *************** -14\n  pipe2 ******* -14\n  rt_sigpending ******* -14\n  rt_sigprocmask ******* -14\n  rt_sigaction ******************************* -14\n  sigaltstack *********************** -14\n  prlimit64 *************** -14\n  sched_getaffinity ******* -14\n  prctl, its name *************** -14\n  fstat ************************************ -14\n  statx ************************************* -14\n  fstatfs **************************************** -14\n  mincore ******* -14\n  sysinfo ************************************* -14\n  uname *************************************** -14\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "84dd52315f1bcb1136232d189692fef216f9076e395d966c41658186fd60a5c3",
+    "by_sha256": "118967b035ee4d1283cad347e3f0b51cf35ac711cc35063ea29572d1e417e0ff",
     "noticed": [
       1,
       5,
@@ -26,11 +26,13 @@
       11,
       13,
       14,
+      27,
       63,
       96,
       99,
       127,
       131,
+      138,
       157,
       158,
       201,

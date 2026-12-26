@@ -8,7 +8,7 @@ use crate::{
     load::Loader,
     signal::{self, AtWait},
 };
-use carrick_files::{Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, ReadEnd};
+use carrick_files::{Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, ReadEnd, TreeSize};
 use carrick_linux_abi::Errno;
 use carrick_mem::{AccessError, Bytes, ImageBytes, MemObject, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top, Until};
@@ -108,6 +108,15 @@ impl<S: Sys> Node<S> {
     ) -> Result<Attr, NodeEnd> {
         wait_file(at, me, |tok, current, until| {
             self.0.attr(tok, current, until)
+        })
+    }
+    pub(crate) fn whole_tree<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<TreeSize, NodeEnd> {
+        wait_file(at, me, |tok, current, until| {
+            self.0.whole_tree(tok, current, until)
         })
     }
     pub(crate) fn parent<W: AtWait<S>>(
