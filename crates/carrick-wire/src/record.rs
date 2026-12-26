@@ -87,7 +87,7 @@ pub enum Count {
     ListCopied,
 }
 impl Count {
-    pub const ALL: usize = Count::ListCopied as usize + 1;
+    pub const ALL: usize = 80;
 }
 
 crate::record! {
@@ -140,7 +140,7 @@ pub struct TraceRing {
     /// How often this CPU did each [`Count`].
     pub counts: [AtomicU64; Count::ALL],
     /// For more of them, so that the entries stay where they are.
-    _room: [AtomicU64; 31 - Count::ALL],
+    _room: [AtomicU64; 127 - Count::ALL],
     pub entries: [Entry; 2048],
 }
 
@@ -201,10 +201,10 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 20);
-    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
+    laid_out(Count::ALL == 80);
+    laid_out(size_of::<TraceRing>() == 1024 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
-    laid_out(offset_of!(TraceRing, entries) == 256);
+    laid_out(offset_of!(TraceRing, entries) == 1024);
     laid_out(size_of::<CrashRecord>() == 512);
     laid_out(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
     laid_out(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);

@@ -61,3 +61,10 @@ fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
     // SAFETY: the loader made one for each CPU, one after the other, and all their uses are atomic.
     unsafe { cpu.ground.rings.add(mine).as_ref() }
 }
+
+/// Scratch: so much more at this place. Only this CPU writes there.
+pub(crate) fn more<A: Arch>(cpu: &ThisCpu<crate::sched::Real<A>>, at: usize, by: u64) {
+    if let Some(count) = ring(cpu).counts.get(at) {
+        count.store(count.load(Relaxed).wrapping_add(by), Relaxed)
+    }
+}

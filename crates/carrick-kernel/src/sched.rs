@@ -172,6 +172,9 @@ impl<A: Arch> Sys for Real<A> {
     fn count(what: Count) {
         count::<Self>(what)
     }
+    fn more(at: usize, by: u64) {
+        crate::trace::more(ThisCpu::<Self>::mine(), at, by)
+    }
     /// A drain point, a look at the clock, and then others have a turn.
     ///
     /// A long change of a space may do that although it has its `change`, and a fork does too. Only somebody else in the same space
@@ -372,11 +375,11 @@ unsafe impl<A: Arch> Platform for Real<A> {
 }
 
 /// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
-pub struct KernelLock<A: Arch>(PhantomData<fn() -> A>);
+pub struct KernelLock<A: Arch>(SpinLock<Real<A>>);
 impl<A: Arch> RawLock for KernelLock<A> {
-    const ONE: bool = true;
+    const ONE: bool = carrick_sync::OWN_FROM == u8::MAX;
     fn new() -> Self {
-        KernelLock(PhantomData)
+        KernelLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let desk = Desk::<A>::here();
@@ -404,6 +407,49 @@ impl<A: Arch> RawLock for KernelLock<A> {
         };
         // SAFETY: the caller's.
         unsafe { lock.hold_with(relax, f) }
+    }
+    unsafe fn hold_for<R>(&self, rank: u8, f: impl FnOnce() -> R) -> R {
+        const HOLDS: bool = option_env!("ZZ_HOLDS").is_some();
+        let desk = Desk::<A>::here();
+        let lock: &SpinLock<Real<A>> = if carrick_sync::is_own(rank) {
+            &self.0
+        } else {
+            desk.cpu.ground.lock
+        };
+        if option_env!("ZZ_COUNTS").is_none() {
+            // SAFETY: the caller's.
+            return unsafe { lock.hold_with(|_| spin_loop(), f) };
+        }
+        let slot = 20
+            + 4 * match rank {
+                30 => 0,
+                40 => 1,
+                45 => 2,
+                50 => 3,
+                60 => 4,
+                75 => 5,
+                80 => 6,
+                85 => 7,
+                90 => 8,
+                95 => 9,
+                _ => 10,
+            };
+        let more = |at: usize, by: u64| crate::trace::more(&desk.cpu, at, by);
+        // SAFETY: the caller's.
+        unsafe {
+            lock.hold_counted::<HOLDS, R>(
+                || A::now().0,
+                |ticks| {
+                    more(slot, 1);
+                    more(slot + 1, ticks)
+                },
+                |ticks| {
+                    more(slot + 2, 1);
+                    more(slot + 3, ticks)
+                },
+                f,
+            )
+        }
     }
 }
 

@@ -79,7 +79,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
         let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
-        let r = shut::<H, P, R>(raw, || {
+        let r = shut::<H, L, P, R>(raw, || {
             // SAFETY: we hold `raw`.
             value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -113,8 +113,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, P, R>(&first.raw, || {
-            shut::<L, P, R>(&second.raw, || {
+        let r = shut::<H, L, P, R>(&first.raw, || {
+            shut::<L, L, P, R>(&second.raw, || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -150,7 +150,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     ) -> R {
         const {
             check(
-                P::Lock::ONE,
+                P::Lock::ONE || !is_own(L::RANK),
                 "whoever holds another lock doesn't hold this one",
             )
         };
@@ -165,13 +165,30 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
-fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
-    if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
+/// Scratch: the clock and the run queue stay under the one lock, because the idle check looks at both.
+pub const fn is_own(rank: u8) -> bool {
+    rank >= OWN_FROM && rank != 85 && rank != 90
+}
+/// Scratch: from this level on, each lock is one of its own. Those before share the kernel's.
+pub const OWN_FROM: u8 = match option_env!("ZZ_OWN_FROM") {
+    None => u8::MAX,
+    Some(word) => {
+        let (word, mut sum, mut at) = (word.as_bytes(), 0, 0);
+        while at < word.len() {
+            sum = sum * 10 + word[at] - b'0';
+            at += 1
+        }
+        sum
+    }
+};
+fn shut<H: Level, L: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+    let is_under_the_one = spins::<H>() && !is_own(H::RANK) && !is_own(L::RANK);
+    if is_under_the_one && !wrong!(LocksTheOneLockTwice) {
         f()
     } else {
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't
         // sleep, or take an earlier lock.
-        unsafe { raw.hold(f) }
+        unsafe { raw.hold_for(L::RANK, f) }
     }
 }
 
@@ -406,6 +423,37 @@ impl<P: Platform> SpinLock<P> {
         }
         if wrong!(TouchesAnOpenLock) {
             self.next.store(0, Relaxed)
+        }
+        r
+    }
+    /// Scratch: `hold_with`, and it tells how long it waited, and if `HOLDS`, how long it held the lock.
+    ///
+    /// # Safety
+    /// As for [`RawLock::hold`].
+    pub unsafe fn hold_counted<const HOLDS: bool, R>(
+        &self,
+        now: impl Fn() -> u64,
+        waited: impl Fn(u64),
+        held: impl Fn(u64),
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let mut since = 0;
+        if self.state.cas(OPEN, HELD, Acquire, Relaxed).is_err() {
+            let from = now();
+            self.wait(|_| core::hint::spin_loop());
+            since = now();
+            waited(since.wrapping_sub(from));
+        } else if HOLDS {
+            since = now()
+        }
+        let r = f();
+        if HOLDS {
+            held(now().wrapping_sub(since))
+        }
+        if self.next.load(Relaxed) == 0 {
+            self.state.store(OPEN, Release)
+        } else {
+            self.leave_it()
         }
         r
     }

@@ -443,13 +443,19 @@ impl<'a, S: Sys> Cx<'a, S> {
         match trap {
             Trap::Syscall { imm } => {
                 count::<S>(Count::Call);
-                role.syscall(self, imm)
+                let from = S::A::now().0;
+                role.syscall(self, imm);
+                S::more(68, S::A::now().0.wrapping_sub(from));
+                S::more(69, 1);
             }
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
                 self.thread.has_fault.store(1, Relaxed);
+                let from = S::A::now().0;
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
+                S::more(66, S::A::now().0.wrapping_sub(from));
+                S::more(67, 1);
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
                     Ok(()) => {}

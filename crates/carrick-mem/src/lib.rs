@@ -43,6 +43,8 @@ pub trait Sys: Platform {
     fn memory() -> &'static Memory<Self>;
     /// One more of these on this CPU. For tests that want exact numbers, so it's one addition.
     fn count(what: Count);
+    /// Scratch.
+    fn more(_at: usize, _by: u64) {}
     /// Asked whenever somebody wants frames. If not, it's as if none were free. Only a test without a machine ever says
     /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {

@@ -895,7 +895,10 @@ impl<S: Sys> Frames<S> {
             unsafe {
                 check_poison(S::A::window(run.first), run.bytes());
                 if !wrong!(FrameNotZeroed) {
-                    S::A::clear(run.first, Pages(run.frames()))
+                    let from = S::A::now().0;
+                    S::A::clear(run.first, Pages(run.frames()));
+                    S::more(64, S::A::now().0.wrapping_sub(from));
+                    S::more(65, 1);
                 }
             }
         }
