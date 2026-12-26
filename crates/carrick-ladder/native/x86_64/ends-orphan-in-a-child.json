@@ -1,0 +1,20 @@
+{
+  "program": "ends",
+  "arch": "x86_64",
+  "program_sha256": "79563baac5ea667982cb759a9c946200010e0df6a51e2602375ad115a572d5b6",
+  "args": [
+    "orphan",
+    "2000"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "status": {
+    "kind": "exited",
+    "code": 1
+  },
+  "stdout_bytes": 0,
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout": "",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

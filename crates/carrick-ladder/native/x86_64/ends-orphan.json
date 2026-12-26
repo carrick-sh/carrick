@@ -1,0 +1,32 @@
+{
+  "program": "ends",
+  "arch": "x86_64",
+  "program_sha256": "0908e182d09f43838a47883f9bda454b567af7f937f0973e694a3aa7e67a2d9d",
+  "args": [
+    "orphan",
+    "2000"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 42,
+  "stdout_sha256": "e0ec65b6dec7ad6d3dc97b06168b4928b50c03754a4d8cbb852077127e0b8abd",
+  "stdout": "processes that ended as they should: 4000\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
+  "refused": {
+    "by_sha256": "20074b588b3f7752db29bc91584ac2515c089c0e51de0b4f9d29f17b7c7ec3b1",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      112,
+      293
+    ],
+    "unnoticed": []
+  }
+}
