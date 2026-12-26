@@ -210,7 +210,7 @@ impl Linux {
     pub fn takes_from(&self, facts: &Facts, arch: TargetArch) -> io::Result<Losses> {
         let begins = Instant::now();
         let counts = Does::Kills { time: 0 };
-        let (_, heard) = self.run_but(&facts.case, counts, listen::TO_THE_END)?;
+        let (whole, heard) = self.run_but(&facts.case, counts, listen::TO_THE_END)?;
         if heard.late {
             return Err(io::Error::other("it makes too many calls to listen to"));
         }
@@ -247,7 +247,12 @@ impl Linux {
                         Does::NoMemory { time, .. } => format!("{at} had no memory, time {time}"),
                         Does::Nothing | Does::Without(_) => "nothing".to_owned(),
                     };
-                    losses.wrong.push(format!("{how}, after {lost}"));
+                    let says = if run == whole {
+                        ", and says what it always says"
+                    } else {
+                        ""
+                    };
+                    losses.wrong.push(format!("{how}{says}, after {lost}"));
                     if ended.is_none() {
                         // Whoever may never end, and doesn't say so, takes two minutes each time. One such run is enough.
                         next.store(all.len(), Relaxed)
