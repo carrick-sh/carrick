@@ -37,6 +37,22 @@ mod study {
         let of = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
         (of(used.ru_utime) + of(used.ru_stime), (used.ru_minflt + used.ru_majflt) as f64)
     }
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, to: *mut u64) -> i32;
+    }
+    /// `rusage_info_v6`: all CPU time, that on fast cores, all cycles, those on fast cores, and the time that a thread stood in line.
+    fn cores() -> [f64; 5] {
+        let mut all = [0u64; 128];
+        assert_eq!(unsafe { proc_pid_rusage(libc::getpid(), 6, all.as_mut_ptr()) }, 0);
+        let at = |n: usize| all[n + 2] as f64;
+        [at(0) + at(1), at(36) + at(37), at(30), at(39), at(34)]
+    }
+    /// The share of fast cores, their GHz, the GHz of the slow ones, and ms in line.
+    fn between(a: [f64; 5], b: [f64; 5]) -> [f64; 4] {
+        let [time, fast, cycles, fast_cycles, line] = std::array::from_fn(|n| b[n] - a[n]);
+        let ns = 1e9 / 24e6;
+        [fast / time, fast_cycles / (fast * ns), (cycles - fast_cycles) / ((time - fast) * ns), line * ns / 1e6]
+    }
     #[derive(Clone, Copy, Debug)]
     struct Row {
         floor: u64,
@@ -76,6 +92,7 @@ mod study {
         flushes: f64,
         wakes: f64,
         exits: f64,
+        cores: [f64; 4],
     }
     fn run(machine: &Machine, args: &[&str]) {
         let spec = LaunchSpec { stdout: Stdio::Piped, ..launch(programs::named("forks"), args) };
@@ -97,10 +114,12 @@ mod study {
         let spec = LaunchSpec { stdout: Stdio::Piped, ..spec };
         let was = machine.study();
         let (counts, (cpu, faults)) = (machine.counts(), usage());
+        let on = cores();
         let (t0, began) = (ticks(), Instant::now());
         let output = machine.run(spec).and_then(Running::wait_with_output).expect("it runs");
         let (all, t1) = (began.elapsed().as_secs_f64() * 1e3, ticks());
         let (cpu_after, faults_after) = usage();
+        let cores = between(on, cores());
         let counts_after = machine.counts();
         let is = machine.study();
         assert_eq!(output.end.code, 0, "{:?}", output.end);
@@ -127,6 +146,7 @@ mod study {
             flushes: more(Count::Flush),
             wakes: more(Count::Wake),
             exits: ended.exits as f64,
+            cores,
         }
     }
     fn split(turns: usize, which: &str) {
@@ -174,17 +194,18 @@ mod study {
                 }
             }
         }
-        println!("| stock | MiB | before | qos | CPUs | at a time | used | all ms (least, most) | launch | in program | in kernel | end | CPU ms | host faults | guest faults | stock at start | steps | ms in steps | flushes | wakes | exits |");
+        println!("| stock | MiB | before | qos | CPUs | at a time | used | all ms (least, most) | launch | in program | in kernel | end | CPU ms | host faults | guest faults | stock at start | steps | ms in steps | flushes | wakes | exits | on fast cores | their GHz | slow GHz | ms in line |");
         for (row, took) in rows.iter().zip(&took) {
             let m = |of: fn(&One) -> f64| median(took.iter().map(of));
             let least = took.iter().map(|one| one.all).fold(f64::MAX, f64::min);
             let most = took.iter().map(|one| one.all).fold(0.0, f64::max);
             println!(
-                "| {} | {} | {:?} | {:#x} | {} | {} | {} | {:.3} ({least:.2}, {most:.2}) | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | {} | {} | {:.1} | {:.0} | {:.3} | {} | {} | {} |",
+                "| {} | {} | {:?} | {:#x} | {} | {} | {} | {:.3} ({least:.2}, {most:.2}) | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | {} | {} | {:.1} | {:.0} | {:.3} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
                 row.floor, row.mib, row.before, row.quality, row.cpus, row.together, row.used,
                 m(|o| o.all), m(|o| o.launch), m(|o| o.user), m(|o| o.kernel), m(|o| o.end), m(|o| o.cpu),
                 m(|o| o.host_faults), m(|o| o.faults), m(|o| o.stock), m(|o| o.steps), m(|o| o.step),
                 m(|o| o.flushes), m(|o| o.wakes), m(|o| o.exits),
+                m(|o| o.cores[0]), m(|o| o.cores[1]), m(|o| o.cores[2]), m(|o| o.cores[3]),
             )
         }
     }
@@ -259,6 +280,7 @@ mod study {
                             let fresh = (kind.starts_with("first")).then(|| unsafe {
                                 libc::mmap(std::ptr::null_mut(), 64 << 20, 3, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0).cast::<u8>()
                             });
+                            let on = cores();
                             let mut at = Vec::with_capacity(PIECES + 1);
                             at.push(Instant::now());
                             for n in 0..PIECES {
@@ -271,14 +293,17 @@ mod study {
                                 }
                                 at.push(Instant::now())
                             }
+                            let on = between(on, cores());
                             if let Some(fresh) = fresh { unsafe { libc::munmap(fresh.cast(), 64 << 20); } }
-                            at.windows(2).map(|two| (two[1] - two[0]).as_secs_f64() * 1e6).collect::<Vec<f64>>()
+                            (at.windows(2).map(|two| (two[1] - two[0]).as_secs_f64() * 1e6).collect::<Vec<f64>>(), on)
                         }).join().unwrap()));
                     }
+                    let on: [f64; 4] = std::array::from_fn(|n| median(all.iter().map(|one: &(Vec<f64>, [f64; 4])| one.1[n])));
+                    let all: Vec<Vec<f64>> = all.into_iter().map(|one| one.0).collect();
                     let whole = median(all.iter().map(|one| one.iter().sum::<f64>() / 1e3));
                     let piece = |from: usize, to: usize| median(all.iter().map(|one| one[from..to].iter().sum::<f64>() / (to - from) as f64));
-                    println!("qos {class:#x}, before {before:?}, {kind}: all {whole:.3} ms; us a piece at 0-4: {:.1}, 5-19: {:.1}, 20-49: {:.1}, 50-99: {:.1}, 100-199: {:.1}",
-                        piece(0, 5), piece(5, 20), piece(20, 50), piece(50, 100), piece(100, 200));
+                    println!("qos {class:#x}, before {before:?}, {kind}: all {whole:.3} ms; us a piece at 0-4: {:.1}, 5-19: {:.1}, 20-49: {:.1}, 50-99: {:.1}, 100-199: {:.1}; on fast cores {:.2}, GHz {:.2}, slow GHz {:.2}",
+                        piece(0, 5), piece(5, 20), piece(20, 50), piece(50, 100), piece(100, 200), on[0], on[1], on[2]);
                 }
             }
         }
