@@ -93,6 +93,32 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     slice_2(arch).filter(its).collect()
 }
 
+/// The cases of these programs that stumble nowhere in a pull request. Most of them wait for a later slice.
+pub fn waits(programs: &[&str], arch: TargetArch) -> Vec<&'static str> {
+    let stumble: Vec<_> = stumble(arch).iter().map(|case| case.name).collect();
+    let its = facts::cases().filter(|its| programs.contains(&its.case.program));
+    let its = its.map(|its| its.case.name);
+    its.filter(|name| !stumble.contains(name) && !wrong!(NobodySaysWhoWaits))
+        .collect()
+}
+/// The cases of these programs that have to pass on carrick, each with the test that can run it alone, if one can.
+pub fn have_to_pass(
+    programs: &[&str],
+    arch: TargetArch,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    let not_yet: Vec<_> = unfinished(arch, Form::First).collect();
+    let cases = slice_2(arch).filter(|case| programs.contains(&case.program));
+    let cases = cases.filter(|case| !not_yet.contains(&case.name));
+    let runs_it = |by: &&ByCase, case: &Case| {
+        by.tries == Tries::All && (by.cases)(arch).iter().any(|its| its.name == case.name)
+    };
+    let all = cases.map(|case| {
+        let by = BY_CASE.iter().find(|by| runs_it(by, case));
+        (case.name, by.map(|by| by.test))
+    });
+    all.collect()
+}
+
 /// A change of so many cases is more than somebody's new programs, and their runs alone would take too long. Then chance decides, as it
 /// does for a batch. Each of these runs takes 5 to 30 seconds.
 ///
@@ -258,6 +284,17 @@ mod tests {
         assert_eq!(names("carrick-ladder thousand", &new), [""; 0]);
         let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
         assert_eq!(names(STUMBLES, &every), [""; 0], "that would take an hour");
+    }
+
+    #[test]
+    fn a_later_case_waits() {
+        let arch = TargetArch::X86_64;
+        let new = ["forks_like_glibc", "stop_threads", "nobody"];
+        let later = ["stop_threads", "stop_threads-waits"];
+        assert_eq!(waits(&new, arch), later, "nobody hears of the later ones");
+        let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
+        let pass = pass.map(|case| (case, Some(MANUAL)));
+        assert_eq!(have_to_pass(&new, arch), pass)
     }
 
     #[test]

@@ -24,6 +24,7 @@ The pieces of slice 2 are in `SLICE2.md`, and those of slice 3 in `SLICE3.md`. T
 - **There is no line count to hit or to stay under.** What counts is whether the piece keeps to the rules of D3.
 - **The interface has one keeper, builder C.** If a signature is wrong, open a pull request that changes both sides. Don't work round it.
 - **Run `scripts/lint.sh` before you push.** It's what CI runs. If a lint is wrong about a line, write `#[expect(.., reason = "..")]`. If it's often wrong, say so, and it goes.
+- **Run `scripts/ready.sh` before you ask for a review,** and put its text into the mail. It names what a review would find first: an old base, a missing record, a new test that no planted mistake can show to be useful, a red lint. It also says what nobody has checked, so the reviewer knows where to look. Its head stands in it with all its digits, so it says nothing about a later one (#4994).
 
 **What slice 0 taught us**
 

@@ -51,6 +51,8 @@ pub mod programs;
 #[cfg(not(target_os = "none"))]
 pub mod reach;
 #[cfg(not(target_os = "none"))]
+pub mod ready;
+#[cfg(not(target_os = "none"))]
 pub mod refused;
 #[cfg(not(target_os = "none"))]
 pub mod run;

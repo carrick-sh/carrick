@@ -195,6 +195,24 @@ carrick_wire::mistakes! {
     NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
     /// Its facts have changed, and the runner has heard of no new program.
     NobodyKnowsWhoIsNew => ["carrick-ladder reach::tests::a_change_of_facts_names_its_program" says "who has changed"];
+    /// `ready.sh` calls a head ready that hasn't its base in it, so somebody reviews what never lands like that.
+    AnOldBaseWillDo => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "an old base"];
+    /// It checks files that nobody has committed, and the pull request hasn't got them.
+    TheRestIsForgotten => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "what nobody has committed"];
+    /// A case without a record is ready for its review.
+    ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
+    /// The text says nothing of the cases that nobody can check yet.
+    NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
+    /// Nobody hears that a new test may notice nothing at all.
+    NobodyAsksForItsMistake => ["carrick-ladder ready::tests::a_new_test_needs_a_mistake_or_a_reason" says "whom no mistake names"];
+    /// Only new tests run beside busy processes, and not those with other lines.
+    AChangeIsntSeen => ["carrick-ladder ready::tests::a_new_test_needs_a_mistake_or_a_reason" says "a test that has changed"];
+    /// A test that fails now and then passes, because the first run was a good one.
+    OneGoodRunIsEnough => ["carrick-ladder ready::tests::one_bad_run_of_ten_is_enough" says "the last run"];
+    /// The busy processes go on after everything else has ended.
+    TheyStayBusy => ["carrick-ladder ready::tests::nobody_stays_busy" says "they stay busy"];
+    /// Half an hour goes by before somebody hears that the tree isn't clean.
+    ASlowPointIsTriedAnyway => ["carrick-ladder ready::tests::what_takes_minutes_waits_for_the_rest" says "nobody needs it"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];

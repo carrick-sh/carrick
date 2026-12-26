@@ -5,7 +5,7 @@
 use carrick_wire::{Planted, wrong};
 use std::{
     collections::BTreeSet,
-    fs, io, mem,
+    env, fs, io, mem,
     path::{Component, Path, PathBuf},
 };
 
@@ -118,6 +118,10 @@ pub struct Test {
     there: Vec<String>,
     /// It's ignored if one of these does.
     ignored: Vec<Ignore>,
+    /// Its function, without comments. So two of them can be compared.
+    pub code: String,
+    /// Why no planted mistake names it, if a line above it says so: `/// No mistake: ` and the reason.
+    pub no_mistake: Option<String>,
 }
 /// The program that cargo builds a test into, with those beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +198,16 @@ impl Test {
             .flat_map(|on| [on, on.released()])
             .any(|on| self.runs(on.with_mistakes()) && !self.runs(on))
     }
+    /// Does a build with planted mistakes run it on this machine?
+    pub fn runs_here(&self) -> bool {
+        self.runs(Build::ordinary(env::consts::OS, env::consts::ARCH).with_mistakes())
+    }
+    /// Has any build of ours it, and runs it?
+    pub fn runs_somewhere(&self) -> bool {
+        let builds = ALL.into_iter().flat_map(|on| [on, on.released()]);
+        let mut builds = builds.flat_map(|on| [on, on.with_mistakes()]);
+        builds.any(|on| self.runs(on))
+    }
     /// Without its package.
     pub fn path(&self) -> &str {
         self.name.split_once(' ').map_or("", |(_, path)| path)
@@ -207,8 +221,14 @@ struct Attributes {
     there: Vec<String>,
     ignored: Vec<Ignore>,
     path: Option<String>,
+    no_mistake: Option<String>,
 }
 impl Attributes {
+    fn take_comment(&mut self, comment: &str) {
+        if let Some(why) = comment.strip_prefix("/// No mistake: ") {
+            self.no_mistake = Some(why.trim().to_owned()).filter(|why| !why.is_empty())
+        }
+    }
     fn take(&mut self, attribute: &str) {
         let within = |name| Some(inside(attribute.strip_prefix(name)?));
         if attribute == "test" {
@@ -314,6 +334,7 @@ fn read(
         let mut code = line.trim().to_owned();
         let indent = line.len() - line.trim_start().len();
         if code.is_empty() || code.starts_with("//") {
+            attributes.take_comment(&code);
             continue;
         }
         if code == "}" && now.indent == Some(indent) {
@@ -351,6 +372,7 @@ fn read(
             there: mut its,
             ignored,
             path,
+            no_mistake,
         } = mem::take(&mut attributes);
         let item = match without_visibility(&code) {
             // It's in `carrick-guest-linux`, and leaves them out where `carrick-kernel` borrows the file.
@@ -408,10 +430,30 @@ fn read(
                 of: now.of.clone(),
                 there,
                 ignored,
+                code: function(&text, number),
+                no_mistake,
             })
         }
     }
     Ok(())
+}
+/// The function that begins in this line, the first one being 1, without its comments. rustfmt has put its last brace below its first word.
+fn function(text: &str, number: usize) -> String {
+    let mut code = String::new();
+    let mut end = None;
+    for line in text.lines().skip(number - 1) {
+        let its = line.trim();
+        let left = line.len() - line.trim_start().len();
+        let end = *end.get_or_insert(left);
+        if !its.starts_with("//") {
+            code += its;
+            code.push('\n')
+        }
+        if left == end && its.ends_with('}') {
+            break;
+        }
+    }
+    code
 }
 /// `a/../b` is `b`, as git writes it.
 fn without_dots(path: &Path) -> PathBuf {
