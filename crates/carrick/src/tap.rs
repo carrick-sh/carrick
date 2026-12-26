@@ -1808,10 +1808,6 @@ mod tests {
     /// When the last writer of a named pipe leaves and a later `O_NONBLOCK` open asks first,
     /// earlier readers still hear the end at once without waiting for the later open or a timer.
     #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "there, poll doesn't hear a named pipe's end: #5112"
-    )]
     fn a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open() {
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -2193,5 +2189,90 @@ mod tests {
         a_writer.write_all(b"first").unwrap();
         lending.has(1, b"first");
         lending.ends();
+    }
+    /// `Tap` hears the end of a named pipe both when the writer left before the read and when it leaves while waiting.
+    #[test]
+    fn a_named_pipes_end_is_heard_before_and_during_a_read() {
+        use std::os::unix::fs::OpenOptionsExt;
+        const WAIT: Duration = Duration::from_secs(3);
+
+        for nonblock in [false, true] {
+            // Writer wrote bytes and closed before Tap::recv.
+            {
+                let fifo = TempFifo::new(if nonblock {
+                    "eof-before-nb"
+                } else {
+                    "eof-before-blk"
+                });
+                let reader = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo.0)
+                    .unwrap();
+                let mut writer = File::options()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo.0)
+                    .unwrap();
+                writer.write_all(b"hi").unwrap();
+                drop(writer);
+                if !nonblock {
+                    clear_nonblock(&reader);
+                }
+
+                let lending = Lending::new();
+                let loan = lending.tap.lend(reader).unwrap();
+                lending.recv(1, &loan);
+                assert_eq!(lending.kernel.hears_within(WAIT), Some((1, 2, None)));
+                assert_eq!(lending.kernel.stream(1, 16).holds(0, 2), b"hi");
+                lending.recv(2, &loan);
+                let eof = lending.kernel.hears_within(WAIT);
+                lending.ends();
+                assert_eq!(
+                    eof,
+                    Some((2, 0, None)),
+                    "Tap didn't hear a named pipe's end that came before the read (nonblock={nonblock})"
+                );
+            }
+
+            // Writer closes while Tap::recv is waiting.
+            {
+                let fifo = TempFifo::new(if nonblock {
+                    "eof-during-nb"
+                } else {
+                    "eof-during-blk"
+                });
+                let reader = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo.0)
+                    .unwrap();
+                let writer = File::options()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo.0)
+                    .unwrap();
+                if !nonblock {
+                    clear_nonblock(&reader);
+                }
+
+                let lending = Lending::new();
+                let loan = lending.tap.lend(reader).unwrap();
+                lending.recv(1, &loan);
+                assert_eq!(
+                    lending.kernel.hears_within(Duration::from_millis(50)),
+                    None,
+                    "Tap answered before the named pipe's writer closed"
+                );
+                drop(writer);
+                let eof = lending.kernel.hears_within(WAIT);
+                lending.ends();
+                assert_eq!(
+                    eof,
+                    Some((1, 0, None)),
+                    "Tap didn't hear a named pipe's end that came while waiting (nonblock={nonblock})"
+                );
+            }
+        }
     }
 }
