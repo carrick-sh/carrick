@@ -5,6 +5,9 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// A test has found what is wrong, and goes on waiting for a program that never ends.
+    OneMistakeIsntEnough => ["carrick-ladder gets_on::tests::nobody_waits_in_vain" says "it is wrong anyway",
+        "carrick-ladder nobody_waits_beside_a_mistake" says "it still ran for 30s without a call or a fault"] only_waits 1;
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
