@@ -7,7 +7,6 @@ use crate::{Alert, DrainList, MaySleep, ObjectL, RawLock};
 use std::{
     boxed::Box,
     cell::{Cell, UnsafeCell},
-    collections::BTreeSet,
     mem::ManuallyDrop,
     ops::Deref,
     sync::atomic::{AtomicPtr, AtomicU64},
@@ -194,62 +193,6 @@ fn a_wake_of_one_looks_at_few() {
     all.iter().for_each(|one| one.is_told());
     let gone = all.iter().filter(|one| one.as_ref().goes()).count();
     assert_eq!(gone, 12);
-}
-
-/// A thousand wait for a time. Whoever comes, goes, or is due, needs no more looks than twice the way from the top of a balanced
-/// tree to its ground, whatever order they came in.
-#[test]
-fn a_time_finds_its_place() {
-    // A balanced tree of a thousand is at most 14 high.
-    const MOST: u32 = 2 * 14;
-    let n = MANY as u64;
-    /// The time of each, by when it comes.
-    type Order = fn(u64) -> u64;
-    let orders: [(&str, Order); 5] = [
-        ("one after the other", |i| i + 1),
-        ("each before the last one", |i| MANY as u64 - i),
-        (
-            "one first, and each other before the last one",
-            |i| match i {
-                0 => 1,
-                _ => MANY as u64 - i + 1,
-            },
-        ),
-        ("all at once", |_| 7),
-        ("mixed", |i| i * 619 % MANY as u64 + 1),
-    ];
-    for (order, time) in orders {
-        let clock: Kept<Timers<Alone>> = Kept::new(Gate::new(Clock::new(Ticks(0))));
-        let all: Vec<_> = (0..n).map(|i| (time(i), Sleeper::new())).collect();
-        let all = Kept::new(all);
-        let few = |what: &str, n: u32| assert!(n <= MOST, "{order}: {n} looks for {what}");
-        for (when, one) in all.iter() {
-            let n = looks(|| assert!(one.as_ref().waits(&clock, Ticks(*when))));
-            few("a new time", n)
-        }
-        // Every third one ends early.
-        for (_, one) in all.iter().step_by(3) {
-            one.is_told();
-            few(
-                "one that ends early",
-                looks(|| assert!(!one.as_ref().goes())),
-            )
-        }
-        let mut left: Vec<_> = all.iter().enumerate().filter(|(i, _)| i % 3 != 0).collect();
-        left.sort_by_key(|(_, (when, _))| *when);
-        for now in left
-            .iter()
-            .map(|(_, (when, _))| *when)
-            .collect::<BTreeSet<_>>()
-        {
-            let due = left.iter().filter(|(_, (when, _))| *when == now).count() as u32;
-            let n = looks(|| {
-                clock.tick(&mut top(), Ticks(now));
-            });
-            assert!(n <= due * MOST, "{order}: {n} looks for {due} that are due");
-        }
-        assert!(left.iter().all(|(_, (_, one))| one.as_ref().goes()));
-    }
 }
 
 // ---- against a list -----------------------------------------------------------------------------

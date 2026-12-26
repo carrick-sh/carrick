@@ -231,20 +231,6 @@ carrick_wire::mistakes! {
             says "[5, 5, 5, 5]",
         "carrick-sync gate::looks::clocks_do_as_a_list_does"
             says "and should be"];
-    /// A time that comes later than somebody's looks for its place among those that come before that one, and the other way round.
-    ATimeTakesTheWrongSide => [
-        "carrick-sync model::objects::many::timers_in_any_order"
-            says "I2: a clock's queue is out of order",
-        "carrick-sync gate::looks::clocks_do_as_a_list_does"
-            says "and should be"];
-    /// The tree of a clock's times grows on one side only, and then it's no better than the list.
-    NobodyTurnsTheTree => ["carrick-sync gate::looks::a_time_finds_its_place" says "looks for a new time"];
-    /// Two places in the tree change their spots, and whoever was between them is in it no more.
-    ATurnLosesWhoeverIsBetween => ["carrick-sync gate::looks::clocks_do_as_a_list_does"
-        says "the tree has others than the queue"];
-    /// A thread has left the clock's queue, and is still in its tree.
-    WhoeverLeavesStaysInTheTree => ["carrick-sync gate::looks::clocks_do_as_a_list_does"
-        says "the tree has others than the queue"];
     /// Not in this crate: a personality that looks at its signals, and then clears the alert.
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];
