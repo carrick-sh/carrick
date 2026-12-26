@@ -1,0 +1,37 @@
+{
+  "program": "first_wait",
+  "arch": "aarch64",
+  "program_sha256": "6a82844d8de168dc7a27dec996ba5416ed3dbec4a60cba7d187e9b6499d8c940",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 561,
+  "stdout_sha256": "fed4b43c57770daab909efe47867eefca0d986c4cd02408f20ba7b90dcef7d6b",
+  "stdout": "the child ends beside its parent's sleep\n  the parent asks, and hears 0\n  handlers that have run 0\n  rt_sigsuspend says -4\n  handlers that have run 1\n  held back are 62\n      without 9\n      without 19\n  these wait 0\n  the parent asks again, and it's the child 1\n    its status 1792\n  and once more -10\nthe child has ended before\n  handlers that have run 1\n  rt_sigsuspend says -4\n  handlers that have run 2\n  held back are 62\n      without 9\n      without 19\n  these wait 0\n  the parent asks again, and it's the child 1\n    its status 1792\n  and once more -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c6a683d2b60110e9bc9b266731c9aa5a2b9a9d17374a6d21d195d6a7586579c2",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      133,
+      134,
+      135,
+      136,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

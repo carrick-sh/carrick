@@ -1,0 +1,54 @@
+{
+  "program": "usr/bin/grep",
+  "arch": "aarch64",
+  "args": [
+    "root",
+    "/etc/passwd"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 32,
+  "stdout_sha256": "e787b373a74594b33b77892a903647d7a6cf519d427a0b0790e11be4482696e0",
+  "stdout": "root:x:0:0:root:/root:/bin/bash\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7bdb3d100846c3dbe197d09eb2396d8c2b992883cef3d1d889dbb7e279c72702",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      80,
+      222,
+      226
+    ],
+    "unnoticed": [
+      48,
+      62,
+      96,
+      99,
+      132,
+      134,
+      160,
+      214,
+      215,
+      261,
+      278,
+      293
+    ]
+  }
+}

@@ -4,15 +4,16 @@ use crate::{
     memory_tests::out,
     shared_tests::{Cost, ORDERS, alone, cost, dares, fork, read, write},
     space_tests::{
-        ALL, Active, READ, Space, WRITE, first_in, from_the_first, get, map, map_again, map_at,
-        protect, put, range, relocate, unmap, va,
+        ALL, Active, READ, RUN, Space, WRITE, first_in, from_the_first, get, map, map_again,
+        map_at, protect, put, range, relocate, unmap, va,
     },
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    Leaves, MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Ref, Source, TouchError,
+    KernelPage, Leaves, MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Ref, Source,
+    TouchError,
 };
 use carrick_wire::Count;
 use core::ops::Range;
@@ -26,6 +27,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
         "shared_memory_goes_elsewhere" => alone(cx, shared_memory_goes_elsewhere),
+        "a_program_reads_a_page_of_the_kernel" => alone(cx, a_program_reads_a_page_of_the_kernel),
         "two_bring_one_page_at_once" => two_bring_one_page_at_once(cx),
         "a_writer_of_shared_memory_goes_on" => a_writer_of_shared_memory_goes_on(cx),
         _ => return false,
@@ -334,6 +336,48 @@ fn the_last_one_frees_it(cx: &mut Cx) {
         let left = out(Count::FrameOut, Count::FrameBack) - before;
         assert_eq!(left, 0, "shared memory stayed behind")
     }
+}
+
+/// The kernel's file may have a page for all programs: `signal/way_back.rs` in `carrick-guest-linux`. They read it and run it, and that is all.
+/// It takes no memory, so a program that has it and ends gives back as much as it took.
+fn a_program_reads_a_page_of_the_kernel(cx: &mut Cx) {
+    static OURS: KernelPage<[u8; 2], { PAGE - 2 }> = KernelPage::new([0x68, 0x11]);
+    let place = place(0);
+    let last = va(place.get() + PAGE as u64 - 1);
+    cx.drain();
+    let before = out(Count::FrameOut, Count::FrameBack);
+    for turn in ["the first", "the second"] {
+        let space = Active::own(cx);
+        let object = MemObject::of_the_kernel(&mut cx.at, &OURS).expect("room for an object");
+        let source = Source {
+            object,
+            first: PageNr(0),
+            most: RUN,
+        };
+        let new = NewMapping {
+            rights: Some(RUN),
+            mark: Mark::default(),
+            what: Mapped::Shared(source),
+        };
+        map_at(cx, &space, Some(place), 2, new).expect("room for a mapping");
+        let finds = [place, next_to(place), last].map(|at| read(cx, &space, at).expect("mapped").0);
+        assert_eq!(finds, [0x68, 0x11, 0], "what {turn} program finds");
+        let behind = read(cx, &space, next_to(last));
+        let is_no_more = matches!(behind, Err(TouchError::PastTheEnd));
+        assert!(
+            is_no_more,
+            "it finds more of the kernel in the page behind it"
+        );
+        let opens = protect(cx, &space, range(place, 1), Some(ALL));
+        assert_eq!(
+            opens,
+            Err(MapError::Refused),
+            "{turn} program wants to write there"
+        );
+    }
+    cx.drain();
+    let left = out(Count::FrameOut, Count::FrameBack) - before;
+    assert_eq!(left, 0, "something of it stayed behind")
 }
 
 /// What is left of a cut mapping shows the pages that it had. Pieces of one object are one mapping again when they are alike,

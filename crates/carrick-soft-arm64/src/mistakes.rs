@@ -137,4 +137,12 @@ carrick_wire::mistakes! {
         says "stage-1 walk allowed an output address above the 40-bit PARange",
         "carrick-soft-arm64 stage1_walk::tests::address_size_faults_for_ttbr_table_and_output_above_ips"
         says "stage-1 walk allowed an output address above the 40-bit PARange"] only_on "x86_64";
+    /// A panic while running leaves the CPU whole, so it runs again when asked (#4902).
+    PanicLeavesCpuWhole => [
+        "carrick-soft-arm64 dispatch::tests::a_cpu_that_panicked_never_runs_again"
+        says "it ran again after a panic",
+        "carrick-soft-arm64 cpu::tests::a_cpu_that_panicked_never_runs_again"
+        says "it ran again after a panic",
+        "carrick-soft-arm64 a_soft_cpu_that_panicked_in_bell_never_runs_again"
+        says "it ran again after a panic"] only_on "aarch64-linux";
 }

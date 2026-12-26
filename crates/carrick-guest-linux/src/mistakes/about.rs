@@ -51,4 +51,7 @@ carrick_wire::mistakes! {
     ANewProgramMayGetNewRights => ["carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
     /// A program has said that it leaves no core file, and one is counted that nobody writes.
     ACoreThatNobodyWants => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
+    /// `execve` reads `OfTheMemory` once before checking MDWE and again when committing the new program's memory rules.
+    TheRuleIsReadTwice => ["carrick-ladder vfork::an_execve_reads_the_mdwe_rule_once"
+        says "the RWX program ran with PR_GET_MDWE set"];
 }

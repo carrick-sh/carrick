@@ -1,0 +1,55 @@
+{
+  "program": "usr/bin/uniq",
+  "arch": "x86_64",
+  "args": [
+    "-c",
+    "/etc/shells"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "4e07d61cafe5bb046eea6bf03448df446eeb679b7a8008002a9a327d71594e15",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 182,
+  "stdout_sha256": "7a1fa1cd576a9a79d6e7dc3a61ff68c7f54f1cb57e75a7df5cd0775de5e5a973",
+  "stdout": "      1 # /etc/shells: valid login shells\n      1 /bin/sh\n      1 /usr/bin/sh\n      1 /bin/bash\n      1 /usr/bin/bash\n      1 /bin/rbash\n      1 /usr/bin/rbash\n      1 /usr/bin/dash\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "efc0098b5fb39df77c2db6fffbd74b5e0028b582ca5bc2ecffa7364ea0420a7b",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      9,
+      10,
+      17,
+      158,
+      257,
+      292
+    ],
+    "unnoticed": [
+      8,
+      11,
+      12,
+      21,
+      218,
+      221,
+      273,
+      302,
+      318,
+      334
+    ]
+  }
+}
