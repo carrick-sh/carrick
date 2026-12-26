@@ -41,4 +41,10 @@ carrick_wire::mistakes! {
     NobodyHandsTheInputOver => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
     /// The host can't say what comes next in an input, and the program hears EPIPE, as if it had written.
     ABrokenInputIsAPipe => ["carrick-ladder an_input_that_the_host_refuses" says "how it ended"];
+    /// `ppoll` writes a time of `{0, 0}` back to the program, though Linux never does.
+    ALookWritesItsTime => ["carrick-ladder ppoll_with_zero_time_leaves_its_time_alone"
+        says "a child without memory is killed, and the first one hears so"];
+    /// `ppoll` with a non-zero time skips the write-back when looking at the list fails with EINVAL or EFAULT.
+    AnErrorKeepsTheTime => ["carrick-ladder ppoll_with_nonzero_time_writes_it_back"
+        says "ppoll with 5s (too many descriptors)"];
 }
