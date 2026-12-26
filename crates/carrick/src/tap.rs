@@ -1446,10 +1446,11 @@ mod tests {
         );
         lending.ends()
     }
-    /// Stopping 200 programs during hanging reads drops unmatchable descriptors immediately and bounds matchable ones.
+    /// Stopping many programs during hanging reads drops unmatchable descriptors immediately and bounds matchable ones.
     #[test]
     fn stopped_programs_bound_kept_descriptors() {
-        const STOPPED: usize = 200;
+        // More than are kept, and fewer than the 256 files that a program on a Mac may open.
+        const STOPPED: usize = 2 * MOST_KEPT_RESTS + 8;
 
         let count_open = |writers: &mut [PipeWriter]| -> usize {
             writers
@@ -1463,7 +1464,7 @@ mod tests {
                 .count()
         };
 
-        // 1. 200 unmatchable (`InputPlace::Unique`) inputs: none stays open once its read returns.
+        // 1. Unmatchable (`InputPlace::Unique`) inputs: none stays open once its read returns.
         let (tap, _) = Tap::new().unwrap();
         let mut unique_writers = Vec::with_capacity(STOPPED);
         for _ in 0..STOPPED {
@@ -1488,8 +1489,9 @@ mod tests {
             0,
             "unmatchable inputs kept descriptors open after their read returned"
         );
+        drop(unique_writers);
 
-        // 2. 200 matchable pipes: only the newest `MOST_KEPT_RESTS` stay open while the machine lives, and `end` drops them.
+        // 2. Matchable pipes: only the newest `MOST_KEPT_RESTS` stay open while the machine lives, and `end` drops them.
         let (tap, _) = Tap::new().unwrap();
         let mut matchable_writers = Vec::with_capacity(STOPPED);
         for _ in 0..STOPPED {
