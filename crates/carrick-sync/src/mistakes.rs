@@ -9,7 +9,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::kill"
             says "I4: a token was lost or made up",
         "carrick-sync model::threads::many::futex_deadline"
-            says "I9: the wake count is wrong"];
+            says "I9: the wake count is wrong",
+        "carrick-sync model::threads::many::a_wake_that_is_over"
+            says "I9: the wake counts don't add up"];
     /// Claimed under the lock, and handed its result after it.
     GrantOutsideLock => [
         "carrick-sync model::threads::many::wake_one"
@@ -170,6 +172,14 @@ carrick_wire::mistakes! {
             says "I2: somebody waits for what is there",
         "carrick-sync model::objects::many::object_lets_an_earlier_waiter_go"
             says "I2: somebody waits for what is there"];
+    /// A state says that nobody else can go, while somebody still can.
+    OverTooSoon => [
+        "carrick-sync model::threads::many::futex"
+            says "I2: somebody waits for what is there",
+        "carrick-sync model::threads::many::a_wake_that_is_over"
+            says "I2: somebody waits for what is there"];
+    /// A wake has found all that it wanted, and still looks at everybody else.
+    OverIsNeverAsked => ["carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
@@ -212,8 +222,25 @@ carrick_wire::mistakes! {
     TimerMiddleToBack => ["carrick-sync model::objects::many::timers_in_any_order"
         says "I2: a clock's queue is out of order"];
     /// A timer goes ahead of those that were set earlier for the same moment.
-    EqualTimerGoesFirst => ["carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
-        says "[5, 5, 5, 5]"];
+    EqualTimerGoesFirst => [
+        "carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
+            says "[5, 5, 5, 5]",
+        "carrick-sync gate::looks::clocks_do_as_a_list_does"
+            says "and should be"];
+    /// A time that comes later than somebody's looks for its place among those that come before that one, and the other way round.
+    ATimeTakesTheWrongSide => [
+        "carrick-sync model::objects::many::timers_in_any_order"
+            says "I2: a clock's queue is out of order",
+        "carrick-sync gate::looks::clocks_do_as_a_list_does"
+            says "and should be"];
+    /// The tree of a clock's times grows on one side only, and then it's no better than the list.
+    NobodyTurnsTheTree => ["carrick-sync gate::looks::a_time_finds_its_place" says "looks for a new time"];
+    /// Two places in the tree change their spots, and whoever was between them is in it no more.
+    ATurnLosesWhoeverIsBetween => ["carrick-sync gate::looks::clocks_do_as_a_list_does"
+        says "the tree has others than the queue"];
+    /// A thread has left the clock's queue, and is still in its tree.
+    WhoeverLeavesStaysInTheTree => ["carrick-sync gate::looks::clocks_do_as_a_list_does"
+        says "the tree has others than the queue"];
     /// Not in this crate: a personality that looks at its signals, and then clears the alert.
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];

@@ -4,6 +4,7 @@ use crate::*;
 use carrick_model::did;
 use loom::sync::atomic::AtomicU32;
 use std::{
+    convert::Infallible,
     pin::pin,
     sync::{
         Arc,
@@ -26,6 +27,7 @@ scenarios! {
     wake_all = wake_all(), Some(3);
     futex = futex(FOREVER), None;
     futex_deadline = futex(SOON), Some(5);
+    a_wake_that_is_over = a_wake_that_is_over(), Some(2);
     requeue_timed_out = requeue_timed_out(false), Some(4);
     requeue_timed_out_reversed = requeue_timed_out(true), Some(4);
     requeue_deadline = requeue_deadline(false), Some(4);
@@ -138,6 +140,9 @@ impl State for Bucket {
     fn take(&mut self, _: &u32) {
         self.budget -= !self.open as u32;
         self.woken += 1;
+    }
+    fn is_over(&self) -> bool {
+        !self.open && (self.budget == 0 || wrong!(OverTooSoon))
     }
 }
 impl Bucket {
@@ -480,6 +485,34 @@ fn futex<const ONE: bool>(until: Until) {
     let slept_ok = join(t);
     join(c);
     assert_eq!(woken, slept_ok as u32, "I9: the wake count is wrong");
+}
+/// One wake and two sleepers, and one of them is killed at that moment. Then the other one gets it, before it's over.
+fn a_wake_that_is_over<const ONE: bool>() {
+    let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
+    let sleeps = Arc::new(Plain::new(0));
+    let t = [0, 1].map(|i| {
+        go!([w, f, sleeps] {
+            // Under the gate's lock, so whoever wakes later finds it in the queue.
+            let queues = |_: &mut Bucket, _: &mut At<ObjectL>| {
+                sleeps.fetch_or(1 << i, Relaxed);
+                Ok::<_, Infallible>(())
+            };
+            let Ok(end) = f.wait_unless(&mut top(), &w.me(i), 9, FOREVER, queues);
+            end.is_ok() as u32
+        })
+    });
+    let k = go!([w] w.kill(0));
+    let sleeps = f.with(&mut top(), |_, _| sleeps.load(Relaxed) & 2 != 0);
+    let woken = wake(&f, 9, 1);
+    assert!(
+        woken == 1 || !sleeps,
+        "I9: somebody sleeps, and the wake found nobody"
+    );
+    f.with(&mut top(), |b, _| b.open = true);
+    let ok: u32 = t.map(join).iter().sum();
+    join(k);
+    let all = f.with(&mut top(), |b, _| b.woken);
+    assert_eq!(all, ok, "I9: the wake counts don't add up");
 }
 /// S5: move one of two waiters, one of whose deadlines may have fired, then wake one there.
 fn requeue_timed_out<const ONE: bool>(reversed: bool) {
