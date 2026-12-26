@@ -1047,9 +1047,11 @@ fn copy_killed_in_the_middle(name: &str, mode: u64) {
                 "dead reader's page came twice, or the rest was lost"
             );
         } else {
-            assert!(
-                slow.closed.concat().ends_with(b"after"),
-                "a later writer never got its turn"
+            let want = [&[b'z'; PAGE][..], b"after"].concat();
+            assert_eq!(
+                slow.closed.concat(),
+                want,
+                "first page did not go out before the kill, or a later writer never got its turn"
             );
         }
         stop(host)
@@ -1087,9 +1089,11 @@ fn a_write_with_memory_for_one_page() {
             "no memory during a write returned a partial count"
         );
         assert_eq!(slow.news, [LOADED, (1, EXITED)]);
-        assert!(
-            slow.closed.concat().ends_with(b"after"),
-            "the turn was not released after no memory"
+        let want = [&[b'z'; PAGE][..], b"after"].concat();
+        assert_eq!(
+            slow.closed.concat(),
+            want,
+            "first page did not go out before no memory, or the turn was not released"
         );
         stop(host)
     })

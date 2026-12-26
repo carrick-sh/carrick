@@ -3320,6 +3320,8 @@ fn a_sleeping_output_writer_hears_of_its_flag() {
             }
             all.ends();
             let begins = all.here();
+            // Read one byte of stdin before forking so `Open` of stdout is already answered before `FIRST` freezes a CPU.
+            all.moves(READ, [0, 1], FAR, bytes(1));
             all.forks(child, 2);
             all.comes_to(FIRST);
             never_waits(&mut all, 1);
@@ -3329,10 +3331,11 @@ fn a_sleeping_output_writer_hears_of_its_flag() {
             all.ends();
 
             let mut slow = Slow::new(take);
+            slow.input.push_back(vec![0]);
             for at in [FIRST, SECOND, THIRD] {
                 host.hold(at);
             }
-            launch_as(&mut host, LINUX, job, [0, 1, 0], &program(&all.0, begins.0));
+            launch_as(&mut host, LINUX, job, [1, 2, 0], &program(&all.0, begins.0));
             let is_send = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
             let sends = slow.keep(&mut host, is_send);
             let [send] = <[Asked; 1]>::try_from(sends).expect("one Send while the stream fills");
