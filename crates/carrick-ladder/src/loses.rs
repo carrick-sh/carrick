@@ -232,7 +232,11 @@ impl Linux {
                         Does::NoMemory { time, .. } => format!("{at} had no memory, time {time}"),
                         Does::Nothing | Does::Without(_) => "nothing".to_owned(),
                     };
-                    losses.wrong.push(format!("{how}, after {lost}"))
+                    losses.wrong.push(format!("{how}, after {lost}"));
+                    if ended.is_none() {
+                        // Whoever may never end, and doesn't say so, takes two minutes each time. One such run is enough.
+                        next.store(all.len(), Relaxed)
+                    }
                 }
                 *losses.ended.entry(how).or_insert(0) += 1
             }
