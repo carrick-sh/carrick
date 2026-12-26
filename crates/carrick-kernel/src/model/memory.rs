@@ -38,6 +38,7 @@ scenarios! {
     a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);
+    a_child_ends_beside_a_fork = child_ends_beside_fork::<ONE>, Some(2), Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -351,6 +352,67 @@ fn list_alone<const ONE: bool, const ORDERED: bool>() {
     reach::<ONE>(3);
     join_all::<ONE>();
     drop((child, parent, keep_heap));
+    nothing_is_left::<ONE>()
+}
+
+/// A parent and its first child share a list with a left-behind page. While the parent forks a second child
+/// (driving real [`Space::duplicate`], `copy_block`, and `List::share_if_shared`), the first child ends and drops
+/// its real `List` concurrently (#5045).
+fn child_ends_beside_fork<const ONE: bool>() {
+    start_with::<ONE>(64, |_, _| Ok(()));
+    have_pages();
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let me0 = world.me(0);
+    let rw = || NewMapping {
+        rights: Some(WRITE),
+        mark: Mark::default(),
+        what: Mapped::Private(None),
+    };
+    let parent = Space::<Loom<ONE>>::new(&mut top()).expect("parent");
+    parent
+        .change(&mut top(), &me0, |m, at| {
+            m.map(at, &me0, range(0, 2), rw())?;
+            Ok::<_, carrick_mem::MapError>(())
+        })
+        .expect("parent mapped");
+    // Reverse order so `#4821` brings zero `unused` pages.
+    parent
+        .resolve(&mut top(), &me0, va(1), Access::Write)
+        .expect("page 1");
+    parent
+        .resolve(&mut top(), &me0, va(0), Access::Write)
+        .expect("page 0");
+    let first = parent
+        .duplicate(&mut top(), &me0, |_| Goes::Too)
+        .expect("first child");
+    // Unmap page 1 under OOM so it stays left behind in the shared marked list.
+    let all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    parent
+        .change(&mut top(), &me0, |m, at| m.unmap(at, &me0, range(1, 1)))
+        .expect("unmap under OOM succeeds");
+    drop(all);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    let second = parent
+        .duplicate(&mut top(), &me0, |_| Goes::Too)
+        .expect("second child");
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    // Both spaces still hold page 0 intact after `first` dropped concurrently.
+    parent
+        .resolve(&mut top(), &me0, va(0), Access::Read)
+        .expect("parent page 0");
+    second
+        .resolve(&mut top(), &me0, va(0), Access::Read)
+        .expect("second child page 0");
+    join_all::<ONE>();
+    drop((second, parent));
     nothing_is_left::<ONE>()
 }
 

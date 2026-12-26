@@ -314,4 +314,4 @@ fn may_they<S: Sys>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

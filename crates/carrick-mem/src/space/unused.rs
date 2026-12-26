@@ -72,11 +72,19 @@ struct Settles {
     had: Pages,
     /// And so many frames (pages, plus any emptied list/page tables) go back.
     gone: Pages,
+    /// Mapping lookups plus slots cleared whose frame stays shared (each still drops a count).
+    ///
+    /// Bare: a count of steps.
+    work: usize,
 }
 /// What [`Space::reclaim_left_behind`] found in one turn.
 struct Reclaimed {
     had: Pages,
     gone: Pages,
+    /// Mapping lookups plus slots cleared whose frame stays shared (or is an image page).
+    ///
+    /// Bare: a count of steps.
+    work: usize,
     /// Whether any slot in the block was cleared (including shared or image slots), so the block may now be empty.
     dropped: bool,
 }
@@ -85,7 +93,7 @@ impl Settles {
     ///
     /// Bare: a count of steps.
     fn steps(&self) -> usize {
-        self.gone.0 + self.had.0.div_ceil(8)
+        self.gone.0 + self.work + self.had.0.div_ceil(8)
     }
 }
 /// What a hold of a space's list has found.
@@ -222,11 +230,13 @@ impl<S: Sys> Space<S> {
     ) -> Settles {
         let mut had = Pages(0);
         let mut gone = Pages(0);
+        let mut work = 0;
         let mut dropped = false;
         if layout.front.has_left_behind_at(nr, turn) {
             let reclaimed = Self::reclaim_left_behind(layout, Turn(nr, turn));
             had.0 += reclaimed.had.0;
             gone.0 += reclaimed.gone.0;
+            work += reclaimed.work;
             dropped |= reclaimed.dropped;
         }
         if layout.front.has_unused_at(nr, turn) {
@@ -257,7 +267,7 @@ impl<S: Sys> Space<S> {
         if dropped {
             gone.0 += self.empty_block_goes(at, layout, nr).0;
         }
-        Settles { had, gone }
+        Settles { had, gone, work }
     }
     /// If reclaiming pages emptied block `nr`, gives back its empty list frame and page tables and flushes CPUs.
     ///
@@ -282,9 +292,11 @@ impl<S: Sys> Space<S> {
             pages: Pages(AT_ONCE),
         };
         let mut mapped = [false; AT_ONCE];
+        let mut work = 0;
         let end = pages.end();
         let mut next = Some(pages.start);
         while let Some(part) = next.and_then(|at| layout.part_in(VaRange::up_to(at, end))) {
+            work += 1;
             let from = index((part.range.start.get() - pages.start.get()) / PAGE as u64);
             for slot in mapped.iter_mut().skip(from).take(part.range.pages.0) {
                 *slot = true;
@@ -316,20 +328,27 @@ impl<S: Sys> Space<S> {
             let Some(frame) = slot.counted() else {
                 if slot.frame().is_some() {
                     *slot = PageSlot::empty();
+                    work += 1;
                     dropped = true;
                 }
                 continue;
             };
             if !frames.is_shared(frame) {
                 gone.0 += 1;
+            } else {
+                work += 1;
             }
             *slot = PageSlot::empty();
             dropped = true;
         }
         layout.front.settled_left_behind(nr, turn);
+        if wrong!(ALeftBehindTurnCountsOnlyGone) {
+            work = 0;
+        }
         Reclaimed {
             had: Pages(AT_ONCE),
             gone,
+            work,
             dropped,
         }
     }

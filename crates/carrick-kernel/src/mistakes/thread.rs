@@ -21,6 +21,9 @@ carrick_wire::mistakes! {
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
         says "a program has another's registers: End { how: Exited, code: 3 }"];
+    /// A personality gives its program a thread pointer as it loads, and the CPU forgets it before the program begins.
+    TheResetComesAfterTheLoad => ["carrick-ladder a_load_sets_a_thread_pointer"
+        says "a program begins without what its load has set"];
     /// A program loads, which may take long, and only then its role hears that there is one.
     LoadsBeforeItBegins => ["carrick-ladder a_program_that_loads_can_be_found"
         says "nobody knows of a program that loads"];

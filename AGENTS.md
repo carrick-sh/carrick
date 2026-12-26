@@ -47,6 +47,19 @@ commit messages and the dated documents in `docs/design` still say it that way.
   before you commit them. If Linux says something else than a record that is
   here, find out why, and delete that record only if you mean the change.
 - **No speed-up without a measurement that asks for it.**
+- **Trace the running program to find where time goes** (owner, 2026-12-26), and
+  put the script and its output into the issue or pull request. A total time says
+  that something is slow, and never why.
+  - On Linux, `sudo bpftrace` and `sudo perf`: `profile:hz:99` for time on a CPU,
+    `tracepoint:sched:sched_switch` for time spent waiting, `tracepoint:kvm:*` for
+    trips out of the guest. On x86-64, `kvm_exit` has `guest_rip`, the place in our
+    kernel or in the program. A stack that the host shows ends at the guest's edge.
+  - On a Mac, `sudo dtrace`: `profile-97` with `ustack()`, and `syscall:::`. Without
+    a Mac of your own, give the director the script and the commit.
+  - Nobody on the host sees a wait inside the guest. Count that in the kernel.
+  - Every trace ends by itself: `interval:s:10 { exit(); }` in bpftrace, and
+    `tick-10s { exit(0); }` in dtrace. It costs time too, so a run that is compared
+    with Docker has none. Take local paths out of the output before you post it.
 - **Be honest about status.** This is an experiment. Never call it complete or
   production-ready.
 - **Never force-push `main`.** Land through reviewed PRs against it. An

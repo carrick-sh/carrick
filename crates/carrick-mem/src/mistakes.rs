@@ -420,15 +420,20 @@ carrick_wire::mistakes! {
     /// Forking a shared marked block shares blindly without checking whether the other owner just dropped to one (#5045).
     AShareDoesntCheckIfStillShared => ["carrick-mem frames::model::holds::fork_beside_drop_to_one"
         says "a shared left-behind block lost its mark"];
+    /// `List::share_if_shared` builds and drops a `List` even when `share_if_shared` saw one owner left, freeing a live list (#5045).
+    AShareDropsOnMiss => [
+        "carrick-ladder unused::a_child_ends_as_its_parent_shares_what_was_left_behind"
+            says "PAGE: a frame's count is wrong",
+        "carrick-kernel model::memory::many::a_child_ends_beside_a_fork"
+            says "PAGE: a frame's count is wrong",
+        "carrick-kernel model::memory::one::a_child_ends_beside_a_fork"
+            says "PAGE: a frame's count is wrong"];
     /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
     AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
         says "fork settles unshared left-behind pages before sharing"];
-    /// A block whose list has become empty keeps its empty list frame and page tables until the space ends (#5045).
-    EmptyBlocksStay => [
-        "carrick-ladder unused::empty_blocks_go_after_left_behind_reclaim"
-            says "reclaiming empty blocks gives back data, lists, and page tables",
-        "carrick-ladder unused::an_unmap_gives_back_an_empty_block"
-            says "ordinary unmap gives back empty blocks when an untouched mapping stays"];
+    /// A fork settling left-behind turns ignores mapping lookups and shared-frame slot drops in its hold budget, doing all 8 turns in one hold (#5045).
+    ALeftBehindTurnCountsOnlyGone => ["carrick-ladder unused::a_fork_settles_shared_left_behind_in_turns"
+        says "holds of a fork settling shared left-behind turns"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
         "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
@@ -488,6 +493,22 @@ carrick_wire::mistakes! {
     AWishInLineIsOneRun => ["carrick-ladder unused::a_touch_in_line_gets_pages_and_no_run" says "PAGE: "];
     /// A touch has pages that it would only like, needs a frame for something else, and is refused.
     ATouchKeepsWhatItMayNotNeed => ["carrick-ladder unused::a_touch_gives_back_what_it_may_not_need" says "it has the memory itself"];
+    /// A block whose list has become empty keeps its empty list frame and page tables until the space ends.
+    EmptyBlocksStay => [
+        "carrick-ladder unused::empty_blocks_go_after_left_behind_reclaim"
+            says "reclaiming empty blocks gives back data, lists, and page tables",
+        "carrick-ladder unused::empty_blocks_go_after_unused_reclaim"
+            says "reclaiming empty blocks gives back unused pages, lists, and page tables",
+        "carrick-ladder unused::an_unmap_gives_back_an_empty_block"
+            says "ordinary unmap gives back empty blocks when an untouched mapping stays",
+        "carrick-ladder unused::a_move_with_only_unused_pages_leaves_no_empty_block"
+            says "move whose unused pages were reclaimed leaves no empty destination block"];
+    /// `move_step` allocates spare page tables for a slice whose unused pages were reclaimed during `make_ready`.
+    AMoveTablesAnEmptySlice => ["carrick-ladder unused::a_move_with_only_unused_pages_leaves_no_empty_block"
+        says "move_step allocates no page table for an empty slice"];
+    /// A look during a move's pause removes a destination block whose unused pages it reclaimed, ignoring `Moves::keeps_empty`.
+    ALookDropsAMovesTargetBlock => ["carrick-ladder unused::a_look_beside_a_move_keeps_its_block"
+        says "PAGE: nobody has touched this block"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
     NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
     /// Pages that came for nothing are free only after the next drain point.
@@ -728,6 +749,10 @@ carrick_wire::mistakes! {
     /// The same for a page that nobody has touched. A program that runs its zeros runs what was in the frame before.
     ZerosNotPublished => ["carrick-ladder a_new_page_runs_no_old_code"
         says "it runs what was in the frame before"];
+    /// The same on real CPUs. Each remembers what it ran in that frame, though zeros are there now.
+    ANewPageRunsOldCode => ["carrick-ladder code_runs_whichever_way_it_comes"
+        says "a CPU ran old code, and it was another program's"]
+        only_on "aarch64";
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
         says "the child sees what came after the fork"];
@@ -814,18 +839,33 @@ carrick_wire::mistakes! {
     RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
         says "a new page is empty"];
     /// A program that only reads a file takes a page of memory for each page of it.
-    AReadTakesACopy => ["carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
-        says "a block and three tables"];
+    AReadTakesACopy => [
+        "carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
+            says "a block and three tables",
+        "carrick-ladder objects::two_spaces_touch_an_image_page_together"
+            says "CPU 1 first read takes zero copies",
+        "carrick-guest-linux read::tests::two_containers_touch_one_image_page_together"
+            says "two containers share the image page with zero copies on read"];
     /// The entry of an image's page says that the program may write there.
-    AnImagePageIsWritable => ["carrick-ladder objects::a_write_copies_and_the_image_stays"
-        says "a program may write to an image's page",
+    AnImagePageIsWritable => [
+        "carrick-ladder objects::a_write_copies_and_the_image_stays"
+            says "a program may write to an image's page",
         "carrick-ladder objects::a_right_that_comes_and_goes"
-        says "a program may write to an image's page"];
+            says "a program may write to an image's page",
+        "carrick-ladder objects::two_spaces_touch_an_image_page_together"
+            says "a program may write to an image's page",
+        "carrick-guest-linux read::tests::two_containers_touch_one_image_page_together"
+            says "a program may write to an image's page"];
     /// A fork takes an image's page for one of RAM, and counts it.
-    AnImagePageIsCounted => ["carrick-ladder objects::a_child_shares_what_it_should"
-        says "this frame isn't ours to count",
+    AnImagePageIsCounted => [
+        "carrick-ladder objects::a_child_shares_what_it_should"
+            says "this frame isn't ours to count",
         "carrick-ladder objects::a_right_that_comes_and_goes"
-        says "this frame isn't ours to count"];
+            says "this frame isn't ours to count",
+        "carrick-ladder objects::two_spaces_touch_an_image_page_together"
+            says "this frame isn't ours to count",
+        "carrick-guest-linux read::tests::two_containers_touch_one_image_page_together"
+            says "this frame isn't ours to count"];
     /// A program writes to an image's page that it has read, and gets another one. The CPUs aren't told.
     AnImagesPageIsRemembered => ["carrick-ladder objects::a_reader_never_sees_the_images_page"
         says "it reads the image's page"];

@@ -25,6 +25,9 @@ carrick_wire::mistakes! {
     ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// A program of a slice prints what it does on Linux, and makes a call that nobody has written. Nobody hears of that.
+    AnUnknownCallIsFine => ["carrick-ladder early::tests::whatever_runs_makes_no_unknown_call"
+        says "one that runs, with an unknown call"];
     /// The runner names a case that the test doesn't have, and the test runs nothing and passes.
     NobodyHasThisCase => ["carrick-ladder named::tests::a_case_that_nobody_has_is_no_pass" says "it would run nothing and pass"];
     /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
@@ -426,7 +429,8 @@ carrick_wire::mistakes! {
         says "it is on one of the two"];
     /// Docker gets two CPUs that are the two halves of one core, and is slower there.
     TwoOnOneCoreWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
-        says "assertion `left == right` failed"];
+        says "assertion `left == right` failed",
+        "carrick-ladder cpus::tests::as_many_cores_as_somebody_wants" says "assertion `left == right` failed"];
     /// Docker gets two CPUs without a common cache although there are others, and is slower there.
     AnyTwoCoresWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
         says "assertion `left == right` failed"];
@@ -452,6 +456,20 @@ carrick_wire::mistakes! {
     /// Nobody tells `rewrite` how much memory to take, so it counts as a small one, and runs without huge pages.
     NobodyKnowsWhatItTakes => ["carrick-ladder times::tests::whoever_has_much_in_use_needs_huge_pages"
         says "who needs huge pages"];
+    /// A new page seems to take a second or more, and nobody divides by how many there were.
+    OnePageTakesAsLongAsAll => ["carrick-ladder times::tests::a_new_page_has_a_time_of_its_own"
+        says "what a page took"];
+    /// Both sides are told of half as many pages, so a page seems to cost half of what it does. The first test asks real Linux, so a Mac
+    /// can't run it.
+    HalfOfThePagesWillDo => ["carrick-ladder each_measured_program_does_its_share" says "not what touches-1 asks for",
+        "carrick-ladder each_measured_program_runs" says "touches-1"] only_on "x86_64";
+    /// Nobody names a program, and what a new page costs decides whether the slice closes. No program only touches pages.
+    ThePagesDecideToo => ["carrick-ladder times::tests::what_is_only_measured_closes_no_slice"
+        says "it would close a slice, or keep it open"];
+    /// Processes have no list of mappings in common. So four threads seem to be as fast as four processes, and nobody hears that they
+    /// stand in line.
+    ThreadsAreTimedAsProcesses => ["carrick-ladder programs::tests::whoever_touches_is_told_all"
+        says "what they are told"];
     /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
     TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];
@@ -480,6 +498,13 @@ carrick_wire::mistakes! {
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
+    /// The linker's script is looked for beside the package that asks. Only our own `crates` have it there. `build/kernel-file.rs` has
+    /// this mistake and the next one.
+    AKernelFileLiesBesideItsLeaf => ["carrick-ladder a_kernel_file_from_elsewhere"
+        says "no kernel file from elsewhere"];
+    /// Somebody's kernel file lacks its CPU's crate, and all they get is what the compiler or the linker says about that.
+    NobodySaysThatACpuIsMissing => ["carrick-ladder a_kernel_file_without_its_cpu"
+        says "nobody says what is missing"];
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];

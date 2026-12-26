@@ -177,7 +177,11 @@ const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
 /// pipeline.
 const ONE_BY_ONE: &[&str; 2] = &["-c", "expr 6 \\* 7; expr 1 - 1 > /dev/null; echo $?"];
 /// What a script does all the time, and no line of it needs a handler: what a program prints becomes words, a loop with a pipeline in
-/// it, how a pipeline and a shell in a shell end, `read`, another folder, a file as input, and something to do at the end.
+/// it, how a pipeline and a shell in a shell end, `read`, another folder, a file as input, a sum of all that went through two pipes, a
+/// mistake that a program reports, and something to do at the end.
+///
+/// The sum is there because the demonstration prints three lines of a thousand, so it can't notice a wrong digit in the others. The
+/// mistake is there because nothing else in these images writes to standard error.
 const LINES: &[&str; 2] = &[
     "-c",
     "echo $(seq 3)
@@ -191,6 +195,8 @@ two
 END
 cd /etc && head -1 passwd
 head -1 < /etc/passwd
+seq 1000 | sort -n | cksum
+ls /none; echo $?
 trap 'echo the end' EXIT
 (exit 3)",
 ];
