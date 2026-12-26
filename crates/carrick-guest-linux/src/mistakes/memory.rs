@@ -55,8 +55,9 @@ carrick_wire::mistakes! {
     AHoleTakesAdvice => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// `madvise` stops at a hole, and nothing behind it hears the advice.
     AHoleStopsTheAdvice => ["carrick-ladder programs_from_the_manuals" says "advice-stays: not as on Linux"];
-    /// `madvise` goes past the end of a program's addresses, and says nothing.
-    NobodyHearsOfTheEnd => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
+    /// `madvise` goes past the end of a program's addresses, and says nothing. On arm64 the program `advice` asks at Linux's end, which
+    /// is beyond ours.
+    NobodyHearsOfTheEnd => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"] only_on "x86_64";
     /// A mapping refuses the advice, and a hole before that is what the program hears of.
     ARefusalIsAHole => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// `MADV_FREE` takes shared memory too. On Linux only private pages without a file may go.
