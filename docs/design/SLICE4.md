@@ -301,17 +301,33 @@ Everything missing from the original table — mostly added by step 3 — ordere
 4. **A futex's bucket.** glibc's and musl's locks touch the kernel only if two threads want one at the same moment.
 5. **`HeapL`:** all CPUs take frames from one place.
 
-**What has to be split now: nothing.** The design's rule stands (`DESIGN.md:712`): split when, on 8 CPUs, a stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. What this slice does is make that measurable, with counts by level (4.14).
+**What has to be split now: nothing. But the one lock won't live long** (owner and director, 26 Dec). Two rules follow.
 
-**What would break if it were split,** so that nobody finds out later:
+**1. Nothing new may rest on "there is only one lock".** Three places do today. A piece that needs a fourth asks first.
 
-- `out_if_alone` (`sched.rs:636–647`) says that what other CPUs have counted stands still, because each needs this lock before it does anything again. With two locks that isn't so.
-- The idle check begins in the hold in which the last CPU goes to sleep, and others wait at the lock (`sched.rs:918–933`). It would need the run queues' locks, all of them.
-- `others_want_the_lock` (`sched.rs:83–87`) lets tests bring two CPUs together. It needs a lock's name.
+| Place | What it takes for granted | What it needs with several locks |
+|---|---|---|
+| Counting what is out while nobody else works: `out_if_alone` (`sched.rs`), which the ladder's toy programs ask | It holds the run queue's lock. No other CPU does anything without that same lock, so what they have counted stands still | A CPU that has woken goes on only after it has asked the run queue. It does ask today (`wake_up`), so this needs a proof, and maybe no change |
+| The idle check: `sleep`, `Checker` (`sched.rs`), and `Timers::has_a_waiter` with `look_beside` (`carrick-sync`) | The last CPU that goes to sleep looks at every other CPU's clock, and begins its check, in one hold. Nobody can change any of it meanwhile | The locks of all run queues, in order. And each clock says for itself whether anybody waits there. The compiler refuses `look_beside` as soon as that lock is another one |
+| How tests bring two CPUs together: `others_want_the_lock` (`sched.rs`) | Whoever stands in line stands at this lock | The name of a lock |
+
+A comment, a count or a test that says "the kernel's one lock" doesn't rest on it, as long as it stays true with several. "How many spinlocks does this take" does. "How often does it take *the* lock" doesn't.
 
 What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with one lock and with one for each gate *(code)*.
 
-**The order of splitting, if it comes to that:** first the run queue, then the frames, then the gates, then the page tables. The design has the gates second. I'd put the frames before them, because each touched page takes one, and a small store for each CPU does it without a new order of locks. **The counts by level decide, not this list.**
+**2. When it is split, and what goes first.** The design's rule stands (`DESIGN.md`, 6.2): split when, on 8 CPUs, a stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. So this is the order of steps:
+
+1. A new page takes fewer holds: 4.11's first two steps, without a new lock.
+2. The same rows are measured again with 4 and with 8 CPUs: `touches`, apart and together, with threads and with processes. One more row counts wakes between threads.
+3. If more than 10% of the time on 8 CPUs is still waiting, **the free frames get a lock of their own first** (`HeapL`). Then it's measured again. The run queue, the gates and an object's pages come after that, and the counts by level say which.
+
+*Why the free frames first:* they give the most for the least. Four processes touched new memory on 4 CPUs, before step 1. It took this long for a page *(KVM in a virtual machine, x86-64, the median of 6 runs, #5146)*:
+
+| All spinlocks are one | The free frames have their own | Every object has its own | The same machine's Linux |
+|---|---|---|---|
+| 2.87 µs | 1.54 µs | 1.23 µs | 0.66 µs |
+
+One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And none of the three places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this is measured.
 
 ---
 
@@ -999,15 +1015,16 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 | Run | What it shows |
 |---|---|
-| `touches` with 1, 2, 4, 8 threads | rate of new pages, and the share of time at each level |
+| `touches` with 1, 2, 4, 8 threads, on 4 and on 8 CPUs | rate of new pages, and the share of time at each level |
 | `contended`: a mutex that four threads want, with short and long work inside | futex and run queue |
+| pairs of threads that wake each other in turn, one pair and four | what a wake costs, and whether pairs that have nothing to do with each other wait for each other |
 | eight processes that pass a byte through pipes, and one | the design's own second rule |
 | `storm` with threads in each process | everything at once |
 | `sort` with 1, 2, 4 and 8 | whether it matters to a program |
 
 **What is decided:** the design's two rules (3.5), and one that I add: *if `sort` with four threads takes more than half as long as with one, and the lock is the reason, that's a reason too.* On real Linux, on a busy machine, it took 1.10 to 1.65 s against 1.66 to 2.70 s *(asked)*.
 
-**If a rule says "split",** it's one pull request for each level, and the first is whichever the counts name. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md:885`). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
+**If a rule says "split",** it's one pull request for each level, the free frames first, and then whichever the counts name (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md:885`). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
 
 *Tests:* a lock that is held on purpose is counted with its level and time. *Planted:* `NobodyCountsAWait`, `AFreeLockIsCounted`.
 
