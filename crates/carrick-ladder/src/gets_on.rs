@@ -1,6 +1,7 @@
 //! Is a machine stuck, or only slow? The time alone doesn't say that. A busy host may take a machine's CPUs away for long, and there are
 //! programs that do the more, the longer that lasts (#5013). So a test looks at what the machine does.
-use carrick_wire::wrong;
+use carrick::Machine;
+use carrick_wire::{Count, wrong};
 use std::{
     fmt::{self, Display, Formatter},
     time::{Duration, Instant},
@@ -20,6 +21,13 @@ pub struct Work(
     /// Bare: a count of both together.
     pub u64,
 );
+impl Work {
+    /// Of this one, also while a program of it still runs.
+    pub fn of(machine: &Machine) -> Work {
+        let count = |what| machine.count_so_far(what);
+        Work(count(Count::Call) + count(Count::Fault))
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stuck {
     Silent(Duration),
