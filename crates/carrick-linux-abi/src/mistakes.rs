@@ -3,14 +3,16 @@ carrick_wire::mistakes! {
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
-    LeftOverPasses => ["carrick-linux-abi a_file_with_something_left_over_is_refused"
-        says "`read` has looked at each"];
+    LeftOverPasses => ["carrick-linux-abi a_payload_with_something_left_over_is_refused"
+        says "read takes what write never makes"];
     /// A part of a program is compared only with the one before it. That will do as long as the file has
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
     /// A program that can go anywhere is put where its file says, and that is where null pointers point.
     NobodyMovesIt => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
+    /// A program that starts where there is no code is refused. But its interpreter starts in its place.
+    ItStartsInItsCode => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
     /// A program that can go anywhere runs without the alignment that it asked for.
     NobodyAsksForTheAlignment => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(OutOfReach"];
@@ -59,6 +61,8 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// A long name has 16 letters, and no zero behind them.
+    ANameWithoutItsZero => ["carrick-linux-abi a_name_has_15_letters_at_most" says "sixteen letters!"];
     /// `arch_prctl` takes the thread pointer for the other one.
     FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
     /// A process has said that no program gives it new rights, and takes that back.
@@ -172,13 +176,23 @@ carrick_wire::mistakes! {
     /// A mapping of a file may begin so far behind its start that no file reaches there.
     AFileHasRoomForAnything => ["carrick-linux-abi a_file_ends_before_its_last_place" says "Pages(2) from MapOffset(Pages(2251799813685246))"];
     /// A program asks for flags to be looked at with `MAP_SHARED_VALIDATE`, and nobody does.
-    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9"];
+    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9",
+        "carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(95)",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+    /// `MAP_SHARED_VALIDATE` lets pass on arm64 what is a flag on x86-64 alone.
+    Arm64HasX86sMapFlags => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 6 and 0x0 on arm64"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
     NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
     /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
     ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
+    /// Large pages without a file have the kinds that small ones have.
+    LargePagesAreNoFile => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of large pages",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+    /// A file can be mapped as `MAP_DROPPABLE`, and so can large pages.
+    AFileCanBeDropped => ["carrick-linux-abi what_the_flags_of_mmap_say" says "what 0x8 is",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
@@ -237,6 +251,10 @@ carrick_wire::mistakes! {
     EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
     /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
     TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
+    /// A script's first line is cut off after 255 bytes, and what is left of a name runs, if there is such a file.
+    ALineIsReadToItsEnd => ["carrick-linux-abi a_name_that_was_cut_off_runs_nothing" says "254 letters"];
+    /// A file names two interpreters, and the second one runs it.
+    TheLastInterpreterCounts => ["carrick-linux-abi the_first_interpreter_counts" says "where the name is"];
     /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
     /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
     TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];

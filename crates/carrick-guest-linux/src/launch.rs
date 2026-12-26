@@ -1,0 +1,158 @@
+//! The first program of a container: which file that is, and where it begins.
+//!
+//! From there on it goes the way of an `execve`. Only two things are different. Nobody counts its strings, and a name without a
+//! slash is looked for in the environment's `PATH`, as Docker does it.
+use crate::{
+    Brought, LinuxRegs, Start,
+    chain::{self, Chain, Given, NotRun, look_up},
+    linux::LinuxThread,
+    load::{Loader, Steps},
+    paths::{Last, Path, Place, WalkEnd, walk},
+};
+use carrick_arch::Arch;
+use carrick_files::{FileEnd, Kind, Node};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{Errno, Payload};
+use carrick_mem::Sys;
+use carrick_wire::{StartError, wrong};
+use core::ffi::CStr;
+
+/// Loads it into the space that the thread already has.
+pub(crate) fn begin<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    payload: &Payload<'_>,
+) -> Result<Start, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let mut by = Steps::new(cx);
+    let from = goes_to(&mut by, me, payload.first().folder)?;
+    let found = find(&mut by, &from, payload)?;
+    enter(&mut by, me, &from, found, payload)
+}
+fn enter<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    from: &Place<S>,
+    Found { path, file }: Found<S>,
+    payload: &Payload<'_>,
+) -> Result<Start, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let first = payload.args().next();
+    let mut given = Given {
+        told: payload.told(),
+        first: first.map_or(0, |text| text.to_bytes_with_nul().len()),
+        room: None,
+    };
+    let chain = Chain::of(by, from, file, path.text(), &mut given).map_err(not_run)?;
+    if !wrong!(TheFirstProgramHasNoName) {
+        me.about().is_called(&mut by.cx.at, chain.name)
+    }
+    let taken = given.first.saturating_mul(chain.takes_away());
+    let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
+    let space = by.cx.space.share();
+    chain::begin(&chain, &space, by, given.told, path.text(), &mut rest)
+}
+/// Where a path in a launch leads, and the path. It may be in parts.
+///
+/// Bare: a path without a zero.
+fn path_of<S: Sys>(by: &mut Steps<'_, '_, S>, parts: &[&[u8]]) -> Result<Path<S>, StartError> {
+    let path = by.with(|at, _| Path::of(at, parts));
+    let path = path.or(Err(StartError::NoMemory))?;
+    path.ok_or(StartError::BadProgram)
+}
+/// The folder that the launch names is the process's own from now on.
+fn goes_to<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    folder: &CStr,
+) -> Result<Place<S>, StartError> {
+    let path = path_of(by, &[folder.to_bytes()])?;
+    if !path.is_absolute() {
+        return Err(StartError::BadProgram);
+    }
+    let root = me.process.paths.now(&mut by.cx.at);
+    let found = walk(by, root, &path, Last::Follow).map_err(no_file)?;
+    let there = found.there().map_err(|why| no_file(why.into()))?;
+    if there.attr.kind != Kind::Folder {
+        return Err(StartError::NotFound);
+    }
+    if !wrong!(ItBeginsInTheRoot) {
+        me.process.paths.goes_to(&mut by.cx.at, there.node)
+    }
+    Ok(me.process.paths.now(&mut by.cx.at))
+}
+/// The program's file, and the path that led there.
+struct Found<S: Sys> {
+    path: Path<S>,
+    file: Node<S>,
+}
+fn find<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    from: &Place<S>,
+    payload: &Payload<'_>,
+) -> Result<Found<S>, StartError> {
+    let name = payload.first().path.to_bytes();
+    if name.contains(&b'/') || name.is_empty() {
+        let path = path_of(by, &[name])?;
+        let file = look_up(by, from.clone(), &path).map_err(no_file)?;
+        return Ok(Found { path, file });
+    }
+    let mut list = payload.env().map(CStr::to_bytes);
+    let list = list.find_map(|one| one.strip_prefix(b"PATH="));
+    let mut folders = list
+        .ok_or(StartError::NotFound)?
+        .split(|byte| *byte == b':');
+    loop {
+        let folder = if wrong!(PathIsSearchedBackwards) {
+            folders.next_back()
+        } else {
+            folders.next()
+        };
+        let folder = folder.ok_or(StartError::NotFound)?;
+        if let Some(found) = find_in(by, from, folder, name)? {
+            return Ok(found);
+        }
+    }
+}
+/// `None` if it isn't there, or if nobody may run it. A later folder may have a better one.
+///
+/// Bare: a path and a name in it, both without a zero.
+fn find_in<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    from: &Place<S>,
+    folder: &[u8],
+    name: &[u8],
+) -> Result<Option<Found<S>>, StartError> {
+    // As in every shell, an empty one is where the program begins.
+    let is_whole = folder.is_empty() || folder.ends_with(b"/");
+    let slash: &[u8] = if is_whole { b"" } else { b"/" };
+    let path = by.with(|at, _| Path::of(at, &[folder, slash, name]));
+    let Some(path) = path.or(Err(StartError::NoMemory))? else {
+        return Ok(None);
+    };
+    match look_up(by, from.clone(), &path) {
+        Ok(file) => Ok(Some(Found { path, file })),
+        Err(WalkEnd::Refused(why)) if why != Errno::ENOMEM => Ok(None),
+        Err(why) => Err(no_file(why)),
+    }
+}
+fn not_run(why: NotRun) -> StartError {
+    match why {
+        NotRun::Way(why) => no_file(why),
+        NotRun::Program(why) => why,
+    }
+}
+fn no_file(why: WalkEnd) -> StartError {
+    match why {
+        WalkEnd::Refused(Errno::ENOENT | Errno::ENOTDIR) => StartError::NotFound,
+        WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
+        WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
+        WalkEnd::Refused(_) | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind) => {
+            StartError::BadProgram
+        }
+    }
+}

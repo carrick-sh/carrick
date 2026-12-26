@@ -192,6 +192,14 @@ fn numbers() {
         const FIONREAD: u64 = 0x541b;
         call(IOCTL, [pipe, FIONREAD, at])
     });
+    ask(b"  prctl, the signal at the parent's end ", 4, |at| {
+        const GET_PDEATHSIG: u64 = 2;
+        call(PRCTL, [GET_PDEATHSIG, at])
+    });
+    ask(b"  prctl, whether orphans come here ", 4, |at| {
+        const GET_CHILD_SUBREAPER: u64 = 37;
+        call(PRCTL, [GET_CHILD_SUBREAPER, at])
+    });
     // It's the last of the three numbers for a descriptor, and the kernel has to read the others.
     ask(b"  ppoll, what has happened ", 2, |at| {
         const PPOLL: u64 = number(271, 73);

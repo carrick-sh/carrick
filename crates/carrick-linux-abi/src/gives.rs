@@ -3,8 +3,8 @@
 //! too.
 use crate::{
     ChildTid, ControlNumber, CpuMask, FdWord, InAnInt, ParentTid, PollEvents, Rlimit, Seconds,
-    SigAction, SigChild, SigStack, SigWhat, SignalSet, StatArm, StatX86, Statx, Sysinfo, TimeSpec,
-    TimeVal, TimeZone, Utsname, WaitStatus, Word,
+    SigAction, SigChild, SigStack, SigWhat, SignalSet, StatArm, StatX86, Statx, Sysinfo,
+    ThreadName, TimeSpec, TimeVal, TimeZone, Utsname, WaitStatus, Word,
 };
 use carrick_wire::{Record, check};
 
@@ -27,7 +27,8 @@ macro_rules! gives {
     )*)*};
 }
 gives! {
-    u8: [FdWord; 2] CpuMask Rlimit SigAction SigStack SignalSet StatArm StatX86 Statx Sysinfo TimeSpec TimeZone Utsname;
+    u8: [FdWord; 2] CpuMask Rlimit SigAction SigStack SignalSet StatArm StatX86 Statx Sysinfo ThreadName TimeSpec TimeZone
+        Utsname;
     u16: PollEvents;
     u32: ChildTid ControlNumber InAnInt ParentTid SigChild SigWhat WaitStatus;
     u64: Seconds TimeVal Word;
