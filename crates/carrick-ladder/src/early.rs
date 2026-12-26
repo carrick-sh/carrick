@@ -59,13 +59,13 @@ pub enum Until {
     AProgramNeedsIt,
 }
 
-/// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
+/// Each slice that has records and isn't done, once for each image. Of slice 3, whatever runs in [`Image::Small`] has to pass by now, and
+/// is no longer here. Once nothing is left, this file and its tests go too.
 ///
 /// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
 /// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
-pub static SLICES: LazyLock<[Early; 6]> = LazyLock::new(|| {
+pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
     let all = [
-        (3, Image::Small),
         (3, Image::Yardstick),
         (3, Image::Official(Official::Debian)),
         (3, Image::Official(Official::Alpine)),
@@ -101,7 +101,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
 impl Early {
     /// Is this case one of its own?
     fn has(&self, facts: &Facts) -> bool {
-        facts.due.slice() == Some(facts::Slice(self.slice)) && facts.image == self.image
+        facts.due.slice() == Some(facts::Slice(self.slice))
+            && facts.case.files.image() == self.image
     }
     fn differ(&self) -> impl Iterator<Item = &'static str> {
         let its = facts::cases().filter(|its| self.has(its));
@@ -112,7 +113,9 @@ impl Early {
     pub fn from_the_facts(slice: u8, image: Image) -> Early {
         let forgotten = slice == 5 && wrong!(ASliceHasNoList);
         let is_its = |facts: &&Facts| {
-            facts.due.slice() == Some(facts::Slice(slice)) && facts.image == image && !forgotten
+            facts.due.slice() == Some(facts::Slice(slice))
+                && facts.case.files.image() == image
+                && !forgotten
         };
         let has_one = |program: &&Program| program.cases.iter().any(|facts| is_its(&facts));
         let programs = facts::programs().filter(has_one);
@@ -176,8 +179,9 @@ impl Early {
 pub const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
 
-/// The files of [`Image::Small`], beside the programs themselves. Docker also mounts `/dev`, `/proc` and `/sys`, in both images. Nobody
-/// can change any of it.
+/// The files of [`Image::Small`], beside the programs themselves. A case that must pass gets them if it says so:
+/// [`Files`](crate::programs::Files). Docker adds `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and
+/// `/sys`, in every image. Nobody can change any of it.
 pub const FOLDERS: &[&str] = &[
     "bin",
     "etc",

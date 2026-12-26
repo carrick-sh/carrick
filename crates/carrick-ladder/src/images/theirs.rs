@@ -202,9 +202,11 @@ const fn shell(name: &'static str, line: &'static [&'static str; 2]) -> Case {
 /// Carrick runs it as Linux does.
 const fn as_on_linux(image: Official, case: Case) -> Facts {
     Facts {
-        image: Image::Official(image),
         due: Due::AlreadyIn(Slice(3)),
-        ..Facts::of(case)
+        ..Facts::of(Case {
+            files: Files::Of(Image::Official(image)),
+            ..case
+        })
     }
 }
 /// Slice 5 brings handlers. Their thin version may land before it: then these have to pass with it, and whoever builds it moves them.

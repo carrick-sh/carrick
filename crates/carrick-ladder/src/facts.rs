@@ -14,7 +14,7 @@
 //!    it. For a later slice that is `early::the_records_are_what_linux_says`.
 //! 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 //!
-//! **A program that finds files** says in [`Facts::image`] which ones. Those of Debian and Alpine themselves have no source here, so
+//! **A program that finds files** says in [`Case::files`] which ones. Those of Debian and Alpine themselves have no source here, so
 //! they have no file either. They are in [`images::theirs`].
 //!
 //! **To make a call work,** write `calls/NAME.rs`. Until then `tests/linux.rs` and `tests/features.rs` want ENOSYS from it.
@@ -98,8 +98,6 @@ pub struct Slice(pub u8);
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub case: Case,
-    /// What it finds beside itself.
-    pub image: Image,
     pub due: Due,
     /// It asks for something that nobody has written yet.
     pub lacks: Option<Missing>,
@@ -133,7 +131,6 @@ impl Facts {
     pub const fn of(case: Case) -> Facts {
         Facts {
             case,
-            image: Image::Small,
             due: Due::Now,
             lacks: None,
             does_without: None,

@@ -510,7 +510,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A pipe that has nothing in it isn't readable.
 
 - **An answer whose end is in a bad address, on arm64.**
-  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl` and `FIONREAD` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl`, `FIONREAD`, `PR_GET_PDEATHSIG` and `PR_GET_CHILD_SUBREAPER` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
   *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
 
 - **A child gets both ends of a new pipe, or neither.**
@@ -691,9 +691,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **How much a program may lock.**
   `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not.
-
-- **`MADV_DONTNEED` for the data in a program's file.**
-  The program finds zeros there. On Linux it finds what the file has. Here the kernel keeps no link from a program's data to its file yet.
 
 - **`mremap` over several mappings.**
   With `MREMAP_FIXED` and the same length it answers EFAULT, as Linux 6.12 does. Linux 7.0 moves them all.

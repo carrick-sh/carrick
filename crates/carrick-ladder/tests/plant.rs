@@ -1722,8 +1722,11 @@ fn the_slowest_tests_are_named() {
 /// GitHub starts what the workflow lists. A part that isn't there is tried by nobody, and all the others are green.
 #[test]
 fn every_part_is_started() {
-    let ours = include_str!("../../../.github/workflows/checks.yml");
-    assert_eq!(parts_missing(ours), [""; 0]);
+    let ours = [
+        include_str!("../../../.github/workflows/checks.yml"),
+        include_str!("../../../.github/workflows/night.yml"),
+    ];
+    assert_eq!(parts_missing(ours[0], ours[1]), [""; 0]);
     let good = "\
 jobs:
   sync:
@@ -1744,9 +1747,9 @@ jobs:
       matrix:
         part: [1/2, 2/2]
 ";
-    assert_eq!(parts_missing(good), [""; 0]);
+    assert_eq!(parts_missing(good, ""), [""; 0]);
     let without = good.replace("      - if: matrix.part == '3/3'\n        run: true\n", "");
-    assert_eq!(parts_missing(&without), [""; 0]);
+    assert_eq!(parts_missing(&without, ""), [""; 0]);
     for (part, instead) in [
         ("part: [1/3, 2/3, 3/3]", "part: [1/3, 3/3]"),
         ("part: [1/3, 2/3, 3/3]", "part: [1/2, 2/2]"),
@@ -1761,9 +1764,44 @@ jobs:
         let bad = good.replace(part, instead);
         assert_ne!(bad, good, "{part:?} isn't there");
         assert_ne!(
-            parts_missing(&bad),
+            parts_missing(&bad, ""),
             [""; 0],
             "{instead:?} instead of {part:?}"
         );
     }
+
+    // A pull request leaves some out. So a batch tries them all, and the night does.
+    let runs = "scripts/mistakes.sh ${{ matrix.part }}";
+    let since = " --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}";
+    let some = good.replace(runs, &format!("{runs}{since}"));
+    let some = some.replace(
+        "    steps:\n      - run: scripts",
+        "    steps:\n          fetch-depth: 2\n      - run: scripts",
+    );
+    assert_eq!(parts_missing(&some, good), [""; 0]);
+    assert!(
+        !parts_missing(&some, "").is_empty(),
+        "nobody tries what they leave out"
+    );
+    for (part, instead) in [
+        ("fetch-depth: 2", "fetch-depth: 1"),
+        ("&& '--all' ", "&& '' "),
+        ("'batch/'", "'main'"),
+        ("HEAD^1", "HEAD"),
+        ("part: [1/3, 2/3, 3/3]", "part: [1/3, 3/3]"),
+    ] {
+        let bad = some.replace(part, instead);
+        assert_ne!(bad, some, "{part:?} isn't there");
+        assert_ne!(
+            parts_missing(&bad, good),
+            [""; 0],
+            "{instead:?} instead of {part:?}"
+        );
+    }
+    let bad = good.replace("part: [1/3, 2/3, 3/3]", "part: [1/3, 3/3]");
+    assert_ne!(
+        parts_missing(&some, &bad),
+        [""; 0],
+        "the night lacks a part"
+    )
 }

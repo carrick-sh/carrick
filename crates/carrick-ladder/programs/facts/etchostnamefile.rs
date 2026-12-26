@@ -4,8 +4,10 @@ pub const PROGRAM: Program = Program::old(
     "std-slice3",
     "etchostnamefile",
     &[Facts {
-        due: Due::AlreadyIn(Slice(3)),
         may_miss: &[FSTAT],
-        ..Facts::of(Case::plain("etchostnamefile"))
+        ..Facts::of(Case {
+            files: Files::Of(Image::Small),
+            ..Case::plain("etchostnamefile")
+        })
     }],
 );

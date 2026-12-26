@@ -192,6 +192,14 @@ fn numbers() {
         const FIONREAD: u64 = 0x541b;
         call(IOCTL, [pipe, FIONREAD, at])
     });
+    ask(b"  prctl, the signal at the parent's end ", 4, |at| {
+        const GET_PDEATHSIG: u64 = 2;
+        call(PRCTL, [GET_PDEATHSIG, at])
+    });
+    ask(b"  prctl, whether orphans come here ", 4, |at| {
+        const GET_CHILD_SUBREAPER: u64 = 37;
+        call(PRCTL, [GET_CHILD_SUBREAPER, at])
+    });
     // It's the last of the three numbers for a descriptor, and the kernel has to read the others.
     ask(b"  ppoll, what has happened ", 2, |at| {
         const PPOLL: u64 = number(271, 73);
@@ -268,6 +276,10 @@ fn bytes_of_a_record() {
     ask(b"  prlimit64 ", 16, |at| call(PRLIMIT64, [0, 7, 0, at]));
     ask(b"  sched_getaffinity ", 8, |at| {
         no_error(call(SCHED_GETAFFINITY, [0, EIGHT, at]))
+    });
+    ask(b"  prctl, its name ", 16, |at| {
+        const GET_NAME: u64 = 16;
+        call(PRCTL, [GET_NAME, at])
     });
     // It has 16 bytes more than on arm64, and they are the last ones.
     let pipe = a_pipe();

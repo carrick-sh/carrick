@@ -5,13 +5,15 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(3)),
-            image: Image::Yardstick,
-            ..Facts::of(Case::plain("whatfiles"))
+            ..Facts::of(Case {
+                files: Files::Of(Image::Yardstick),
+                ..Case::plain("whatfiles")
+            })
         },
         Facts {
             due: Due::AlreadyIn(Slice(3)),
-            image: Image::Yardstick,
             ..Facts::of(Case {
+                files: Files::Of(Image::Yardstick),
                 name: "whatfiles-lists",
                 args: &["lists"],
                 ..Case::plain("whatfiles")
@@ -19,8 +21,8 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(3)),
-            image: Image::Yardstick,
             ..Facts::of(Case {
+                files: Files::Of(Image::Yardstick),
                 name: "whatfiles-others",
                 args: &["others"],
                 ..Case::plain("whatfiles")

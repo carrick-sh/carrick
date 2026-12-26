@@ -116,7 +116,7 @@ fn every_case_is_on_a_list() {
 fn a_case_of_an_official_image_is_named_after_it() {
     let mut names = BTreeSet::new();
     for facts in theirs::ALL {
-        let Image::Official(image) = facts.image else {
+        let Image::Official(image) = facts.case.files.image() else {
             panic!("{} is in no official image", facts.case.name)
         };
         let its = format!("{image:?}-").to_lowercase();

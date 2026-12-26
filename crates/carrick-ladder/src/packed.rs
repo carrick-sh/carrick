@@ -25,30 +25,8 @@ pub struct ForCarrick {
 }
 impl ForCarrick {
     pub fn new(early: &Early, arch: TargetArch) -> io::Result<ForCarrick> {
+        let (mut packer, ours) = tree(early.image, arch)?;
         let mut entries = Vec::new();
-        let (mut packer, ours) = match early.image {
-            early::Image::Small => {
-                entries.extend(early::FOLDERS.iter().map(|path| yardstick::folder(*path)));
-                let texts = early::TEXTS.iter();
-                entries.extend(texts.map(|(path, text)| yardstick::runs(*path, *text)));
-                for (path, program) in early::PROGRAMS {
-                    let path = path.as_bytes().to_vec();
-                    let program = yardstick::program(named(program), arch)?;
-                    entries.push(Entry { path, ..program })
-                }
-                (Packer::new(), "/")
-            }
-            early::Image::Yardstick => {
-                entries.extend(yardstick::entries(arch)?);
-                (Packer::new(), "/")
-            }
-            early::Image::Official(which) => {
-                let mut packer = Packer::new();
-                unpacked(&mut packer, fs::File::open(which.archive(arch)?)?)?;
-                entries.push(yardstick::folder("carrick"));
-                (packer, "/carrick/")
-            }
-        };
         let mut programs: Vec<_> = early.programs.iter().collect();
         programs.extend(early.cases(arch).filter_map(Case::ours));
         programs.sort_unstable_by_key(|spec| spec.name);
@@ -80,6 +58,34 @@ impl ForCarrick {
             ..crate::run::by_its_name(Features::default(), self.image.clone(), &args, &env)
         })
     }
+}
+
+/// All of this image, so that programs can go in too, and the folder for ours, with a slash at its end.
+pub fn tree(image: early::Image, arch: TargetArch) -> io::Result<(Packer<'static>, &'static str)> {
+    let mut packer = Packer::new();
+    let (entries, ours) = match image {
+        early::Image::Small => (small(arch)?, "/"),
+        early::Image::Yardstick => (yardstick::entries(arch)?, "/"),
+        early::Image::Official(which) => {
+            unpacked(&mut packer, fs::File::open(which.archive(arch)?)?)?;
+            (vec![yardstick::folder("carrick")], "/carrick/")
+        }
+    };
+    unpacked(&mut packer, &yardstick::archive(&entries)?[..])?;
+    Ok((packer, ours))
+}
+/// [`early::Image::Small`], as `Linux::small` has it for Docker.
+fn small(arch: TargetArch) -> io::Result<Vec<Entry>> {
+    let mut all = Vec::new();
+    all.extend(early::FOLDERS.iter().map(|path| yardstick::folder(*path)));
+    let texts = early::TEXTS.iter();
+    all.extend(texts.map(|(path, text)| yardstick::runs(*path, *text)));
+    for (path, program) in early::PROGRAMS {
+        let path = path.as_bytes().to_vec();
+        let program = yardstick::program(named(program), arch)?;
+        all.push(Entry { path, ..program })
+    }
+    Ok(all)
 }
 
 /// All of this archive goes into the tree.

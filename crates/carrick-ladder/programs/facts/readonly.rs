@@ -5,13 +5,15 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(3)),
-            image: Image::Yardstick,
-            ..Facts::of(Case::plain("readonly"))
+            ..Facts::of(Case {
+                files: Files::Of(Image::Yardstick),
+                ..Case::plain("readonly")
+            })
         },
         Facts {
             due: Due::AlreadyIn(Slice(3)),
-            image: Image::Yardstick,
             ..Facts::of(Case {
+                files: Files::Of(Image::Yardstick),
                 name: "readonly-access",
                 args: &["access"],
                 ..Case::plain("readonly")
@@ -23,8 +25,8 @@ pub const PROGRAM: Program = Program::manual(
                 until: Until::Slice(6),
                 why: "somebody runs that program, and Linux says ETXTBSY. Carrick says EROFS on purpose, until files can be written",
             },
-            image: Image::Yardstick,
             ..Facts::of(Case {
+                files: Files::Of(Image::Yardstick),
                 name: "readonly-running",
                 args: &["running"],
                 ..Case::plain("readonly")

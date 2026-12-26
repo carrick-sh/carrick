@@ -655,7 +655,7 @@ The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmap`, `mmap limits` and `mmap descriptors` pass. `cases_that_run_already` in `tests/slice3.rs` holds them to it, each in the image that its record comes from. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmap`, `mmap limits` and `mmap descriptors` pass. `mapfile` opens a file of our own image, and `cases_that_run_already` in `tests/slice3.rs` holds it to that. `rosharedbus` and `mmap descriptors` open one too, and the ladder gives them an image with the files that any Linux has. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 
@@ -839,7 +839,7 @@ pub const HEAD: usize = 4096;
 | a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP, once its interpreter has been found *(asked, and record: `scripts`)*. execve(2) says four |
 | text without `#!`, or an empty file | ENOEXEC. The shell then runs it by itself |
 
-- **`AT_EXECFN` stays the script's path.** The thread's name is the script's too, and a link's or a program's in the same way: the last part of the path that somebody has run, up to 15 bytes of it *(asked)*. `execve` and a launch both take it from `Chain`, and `PR_SET_NAME` and `PR_GET_NAME` come with it. *Tests:* `a_program_is_called_by_its_path` and `a_name_is_cut_as_on_linux` ask Linux; `a_new_program_has_a_name_of_its_own` and `a_name_ends_at_its_zero` on the fake CPU; and `a_thread_is_called_as_on_linux` in the ladder, against the record of `prctl`. *Planted:* `AScriptIsCalledAsWhoRunsIt`, `TheFirstProgramHasNoName`, `ANewProgramKeepsTheOldName`, `AChildHasNoName`, `ANameWithoutItsZero`, `ANameGoesOnBehindItsZero`.
+- **`AT_EXECFN` stays the script's path.** The thread's name is the script's too, and a link's or a program's in the same way: the last part of the path that somebody has run, up to 15 bytes of it *(asked)*. `execve` and a launch both take it from `Chain`, and `PR_SET_NAME` and `PR_GET_NAME` come with it. *Tests:* `a_program_is_called_by_its_path` and `a_name_is_cut_as_on_linux` ask Linux; `a_new_program_has_a_name_of_its_own` and `a_name_ends_at_its_zero` on the fake CPU; and `prctl` in the ladder, against its record. *Planted:* `AScriptIsCalledAsWhoRunsIt`, `TheFirstProgramHasNoName`, `ANewProgramKeepsTheOldName`, `AChildHasNoName`, `ANameWithoutItsZero`, `ANameGoesOnBehindItsZero`.
 - **What happens to the old program doesn't change.** `begin_again` closes descriptors, resets handlers (an ignored signal stays ignored), and tells the family. The working folder and the root stay.
 - **The first program of a container** goes the same way, in `load`: the walk, then `place`. If its path has no slash, `load` tries each folder of `PATH` in its environment, in their order, and takes the first where the file is there and may be run. That is what Docker does: `src/first.rs` has the list, and a test asks Docker. No such program is `StartError::NotFound`. Anything that `execve` would call ENOEXEC, EACCES, EIO or ELIBBAD is `BadProgram`.
   - **If there is no `PATH`,** Docker sets `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. An empty `PATH` finds nothing.
@@ -964,7 +964,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 **Who calls them** *(traced on Debian 13)*. `mremap` comes from glibc's `realloc`, always with `MREMAP_MAYMOVE` alone: 98 times in `bash -c 'x=$(seq 100000)'`, two or three times in dash, 57 times in a small Python program. Of all advice I saw only `MADV_DONTNEED` and `MADV_FREE`: in `sort` with a large file, `curl`, Python and `rustc`. `gcc`, `git`, `tar`, `xz` and `openssl` gave none.
 
-**So it comes in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing waits for the loader that maps a program from its image (3.5): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. Until then the kernel doesn't know that there is a file, because `load.rs` copies the parts into private memory. So the program finds zeros. docs/linux.md says so, and `advice data` stays on the list of unfinished cases.
+**So it comes in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing waited for the loader that maps a program from its image (3.6): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. `advice data` holds it to that.
 
 **We follow the newest stable Linux** (#4936). What may be different there is marked *(version)*. Real Linux 7.0 and 7.3 have been asked one of these questions, and 6.12 all of them.
 
@@ -1086,7 +1086,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 #### Tests
 
-*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. They are in `RUN_ALREADY`. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too. `advice data` comes with 3.5.
+*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too, and with 3.6 `advice data`.
 
 | What must hold | Test | Planted |
 |---|---|---|
@@ -1113,18 +1113,18 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 | It flushes as often as an `unmap`, and not at all if nobody has touched the pages | `a_forget_flushes_as_an_unmap_does` | none: the pieces are those of `unmap` |
 | A copy that doesn't get a mapping finds nothing old at its place, and holds on to no block that has nothing for it | `a_copy_has_what_goes_along` | `ACopyHasEveryMapping`, `ACopyHasEveryBlock` |
 | Which advice there is, and that only the low half of the number counts | `what_the_advice_of_madvise_says` | `AnyAdviceWillDo`, `AdviceHasTwoHalves` |
-| The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `cases_that_run_already` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
-| What is behind the last page of a program's addresses is a hole too | `cases_that_run_already` with `advice` | `NobodyHearsOfTheEnd` |
+| The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `programs_from_the_manuals` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
+| What is behind the last page of a program's addresses is a hole too | `programs_from_the_manuals` with `advice` | `NobodyHearsOfTheEnd` |
 | A kill between two mappings ends `madvise`, and those behind it stay as they were. It gives way after 64 of them. `Mappings::each_in` does both for whoever changes one mapping after another, and the test kills it in such a pause | `a_kill_in_a_pause_ends_a_long_change`, `a_long_change_gives_way_after_each_two_mib`, `a_kill_ends_a_long_change`, `a_long_change_gives_way` | `AWalkIsDeaf`, `AWalkKeepsItsCpu` |
 | A move gives way after 2 MiB, while it gets its lists, while the pages move, and while it gives up. A kill in the first of these leaves everything where it was, and in the second it goes on to its end | the same four, `a_kill_in_a_pause_doesnt_halve_a_move`, `a_long_move_that_gives_up_gives_way` | `AMoveGetsReadyInOneGo`, `AMoveKeepsItsCpu`, `GivingUpKeepsItsCpu` |
-| A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `cases_that_run_already` with `advice stays` | `AChildGetsWhatStays` |
+| A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `programs_from_the_manuals` with `advice stays` | `AChildGetsWhatStays` |
 | No memory is promised for it either. `DONTNEED` keeps a promise | `a_promise_is_for_one_mapping` | `WhatStaysIsPromisedToo` |
 
 *On KVM:* one row for a `realloc` that grows to 256 MiB, beside Docker, at the end of the slice.
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages.
 
-*Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and `advice data` with 3.5.
+*Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and `advice data` with 3.6.
 
 ---
 
@@ -1295,7 +1295,7 @@ impl Room {
 - **`CLONE_PARENT_SETTID`:** the same number in the parent's memory, once the child is known and before its first instruction. So a child in the same memory, as threads will be in slice 4, finds it at its first look. Real Linux had it there 5,000 times of 5,000, and clone(2) only promises it before the call is back. And whoever else has the parent's memory never finds a number of nobody, though the parent is killed on the way: real Linux left 1,455 numbers after 3,300 kills, each with a child. So the child waits at a gate of its own (`begins` in `family.rs`), with the same alert, and the parent opens it once the number is there, or can't be. glibc's `fork` doesn't ask for it, but its yardstick does. A bad place is no error here either.
 - Every other flag stays unwritten, but for `vfork`'s, which come next.
 
-*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; `a_child_is_killed_before_it_knows_its_number`; `a_child_without_memory_for_its_number_is_killed` and `a_parent_without_memory_for_the_number_is_killed`; `a_parent_has_the_number_before_its_child_runs`. What is left in memory that both have is a case of its own, `forks_like_glibc-shared`, which `cases_that_run_already` runs since 3.4 is there. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceEndsTheChild`, `ABadPlaceRefusesTheFork`, `TheParentHearsNoNumber`, `TheParentHearsTooLate`, `ABadPlaceKeepsTheChild`. The row of `clone` in `docs/linux.md` changes.
+*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; `a_child_is_killed_before_it_knows_its_number`; `a_child_without_memory_for_its_number_is_killed` and `a_parent_without_memory_for_the_number_is_killed`; `a_parent_has_the_number_before_its_child_runs`. What is left in memory that both have is a case of its own, `forks_like_glibc-shared`, which `programs_that_only_need_children` runs since 3.4 is there. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceEndsTheChild`, `ABadPlaceRefusesTheFork`, `TheParentHearsNoNumber`, `TheParentHearsTooLate`, `ABadPlaceKeepsTheChild`. The row of `clone` in `docs/linux.md` changes.
 
 **`vfork` comes second,** as a pull request of its own, on top of the first. Without it no shell of Debian's runs `cat file`: dash asks for `vfork` for each simple command in the foreground *(traced)*. It was slice 4's.
 

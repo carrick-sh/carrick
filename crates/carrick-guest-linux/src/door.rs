@@ -33,7 +33,10 @@ where
     let (call, all) = cx.regs().call();
     let answer = match go(cx, me, call, &Passed::new(all)) {
         Ok(answer) => answer,
-        Err(Early::Refused(why)) => return refused(cx, why),
+        Err(Early::NoMemory(why) | Early::Refused(why @ Errno::ENOMEM)) => {
+            return lacks_memory(cx, why);
+        }
+        Err(Early::Refused(why)) => why.into(),
         Err(Early::Unwritten) => {
             if !wrong!(UnknownCallNotCounted) {
                 S::count(Count::UnknownCall)
@@ -288,19 +291,15 @@ fn who_and_where<S: Sys>(
         _ => Err(Early::Unwritten),
     }
 }
-/// The program hears why. A test wants to know whether that was for want of memory.
-fn refused<S: Sys>(cx: &mut Cx<'_, S>, why: Errno)
+/// There was no memory for it. The program hears that by the word that this call has for it, and a test wants to know it too.
+fn lacks_memory<S: Sys>(cx: &mut Cx<'_, S>, why: Errno)
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    if why == Errno::ENOMEM {
-        if wrong!(NoMemoryEndsWhoeverAsks) {
-            return cx.process().end(&mut cx.at, Kill::OutOfMemory);
-        }
-        S::notes(Noted::Refused)
-    } else {
-        S::notes(Noted::Answered)
+    if wrong!(NoMemoryEndsWhoeverAsks) {
+        return cx.process().end(&mut cx.at, Kill::OutOfMemory);
     }
+    S::notes(Noted::Refused);
     cx.regs().answer(why.into())
 }
 #[inline]

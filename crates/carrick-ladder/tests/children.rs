@@ -7,11 +7,8 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{Image, SLICES},
     meetings::{Meetings, Met, Place},
-    native::{
-        Linux, NativeRecord, RecordStatus, RunDigest, compare_run, early_record_of, record_of,
-    },
+    native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, launch_case, status, watched},
     times::MEMORY,
@@ -301,6 +298,8 @@ fn programs_that_only_need_children() {
             "moves",
             "remaps",
             "remaps-limits",
+            "remaps-shared",
+            "forks_like_glibc-shared",
         ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
@@ -708,6 +707,43 @@ fn an_orphan_goes_a_long_way_up() {
         }
     })
 }
+
+/// The old carrick's programs about files, memory and limits. Most look for files that every image has.
+#[test]
+fn old_programs_find_what_they_look_for() {
+    /// `rlimitasdata` forks with 48 MiB that it may write to, and a fork wants that much memory to be there. Of 64 MiB a kernel with
+    /// all the planted mistakes in it leaves less.
+    const ENOUGH: u64 = 72 << 20;
+    alone(|| {
+        for name in [
+            "accessx",
+            "closedstdio",
+            "devnullseek",
+            "etchostnamefile",
+            "execfatalstatus",
+            "execvenonutf8",
+            "forkserial",
+            "forkserial-dirty",
+            "hugepage",
+            "mapfixed",
+            "mapfixedfork",
+            "mmaptrimprotect",
+            "mmapv8align",
+            "mremap",
+            "mremapgrow",
+            "openempty",
+            "recursionguard",
+            "rlimitasdata",
+            "rlimitnofile",
+            "rosharedbus",
+            "selfhostnameresolve",
+        ] {
+            for cpus in [1, 2, 4] {
+                as_on_linux_with(cpus, ENOUGH, case(name));
+            }
+        }
+    })
+}
 /// This case, with another input than its own.
 fn gets(case: &Case, stdin: Stdin) -> LaunchSpec {
     LaunchSpec {
@@ -850,30 +886,6 @@ fn an_input_that_never_comes() {
         stop(machine);
         nobody_reads(writes);
         drop(running);
-    })
-}
-
-/// Of all that `prctl` asks for, the names come first. Of the rest, nobody has written enough yet.
-#[test]
-fn a_thread_is_called_as_on_linux() {
-    alone(|| {
-        let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
-        let case = cases.find(|case| case.name == "prctl");
-        let case = case.expect("it's on an early list");
-        let names = |said: &str| {
-            let (names, _) = said.split_once("whether there may be a core dump\n")?;
-            Some(String::from(names))
-        };
-        let now = Linux::taken(host(), Image::Small).expect("the runner's files are committed");
-        let linux = early_record_of(case, host(), &now).expect("its record");
-        let linux = linux.stdout.as_deref().and_then(names);
-        assert!(linux.is_some(), "the names come first");
-        let machine = machine(1, 64 << 20);
-        let running = machine.run(launch_case(case)).expect("a launch");
-        let output = running.wait_with_output().expect("it runs");
-        let here = String::from_utf8_lossy(&output.stdout.bytes);
-        assert_eq!(names(&here), linux, "what `prctl` says of names");
-        stop(machine);
     })
 }
 

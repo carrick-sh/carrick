@@ -4,7 +4,11 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::{early, facts, forms, toy::MAX_CODE};
+use crate::{
+    early::{self, Image},
+    facts, forms,
+    toy::MAX_CODE,
+};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -150,6 +154,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_image",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_deep",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
@@ -269,8 +277,27 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    pub files: Files,
     pub input: Input,
     pub form: Form,
+}
+/// What a program finds in its file system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Files {
+    /// It doesn't ask. On carrick it has no image, so it can't open anything. On Linux all our programs are there, and what Docker adds.
+    #[default]
+    NotAsked,
+    /// Itself, all of this image, and what Docker adds. The machine has a name too.
+    Of(Image),
+}
+impl Files {
+    /// The image that a case runs in as long as its slice is early. On real Linux each of them has one.
+    pub fn image(self) -> Image {
+        match self {
+            Files::NotAsked => Image::Small,
+            Files::Of(image) => image,
+        }
+    }
 }
 /// What a program finds on its descriptor 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +332,7 @@ impl Case {
             args: &[],
             env: &[],
             brings: &[],
+            files: Files::NotAsked,
             input: Input::Nothing,
             form: Form::First,
         }
@@ -544,7 +572,7 @@ pub const TIMED: &[Timed] = &[
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
 pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
-/// What carrick has to do on this CPU as real Linux does it, to close slice 2.
+/// What carrick has to do on this CPU as real Linux does it: the cases of slice 2, and since all of its calls are there, of slice 3.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let forgotten = |case: &Case| match case.program {
         "pidnsroot" => wrong!(ListForgetsOne),
@@ -601,9 +629,9 @@ impl Lacks {
         }
     }
 }
-/// Cases of slice 2 that ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
+/// Cases that must pass, and ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
 /// whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed. If it lacks
-/// something in one form or on one CPU only, it says so here. Slice 2 closes when nothing is left.
+/// something in one form or on one CPU only, it says so here. A slice closes when none of its own is left.
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
     let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
     let names = slice_2(arch).map(|case| case.name);
