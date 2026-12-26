@@ -1,0 +1,38 @@
+{
+  "program": "futex_pages",
+  "arch": "x86_64",
+  "program_sha256": "38f902fa36b420e168384bd52e287ec2da5ce2dec0cc1cbe6f228bd84dac8a98",
+  "args": [
+    "shared"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1363,
+  "stdout_sha256": "9f5db5c1778096d0c34bec96c05d94a962e07374e69b721cf8d456c65d63ac8e",
+  "stdout": "a shared page is at a second address: mremap\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 1\n    somebody wakes it, and its call says 0\n  and the first one goes\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address -14\n    at the other one 1\n    somebody wakes it, and its call says 0\na shared page moves\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address -14\n    at the other one 1\n    somebody wakes it, and its call says 0\nnobody may use the first address\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address -14\n    at the other one 1\n    somebody wakes it, and its call says 0\na child sleeps on a shared page, which it has at another address\n  it gives the page back meanwhile\n    its parent finds so many 1\n    and wakes 1\n    the child's end 0\n  it has moved it before, and gives it back\n    its parent finds so many 1\n    and wakes 1\n    the child's end 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f3426537bc35a0ed796f8f65af1feef884dd99603a69326e54d928984116ed93",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      24,
+      25,
+      56,
+      61,
+      202
+    ],
+    "unnoticed": []
+  }
+}

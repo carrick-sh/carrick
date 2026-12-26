@@ -1,0 +1,37 @@
+{
+  "program": "futex_pages",
+  "arch": "aarch64",
+  "program_sha256": "b03b1a0f85450f61cc9c78527d4a624977ee2029a959726067029a882bd224a4",
+  "args": [
+    "files"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2119,
+  "stdout_sha256": "d586498ad5817cf8a50d0273019e09bc671122e46f8dece53cc90e8f4e36811f",
+  "stdout": "a file is mapped twice with MAP_SHARED\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 1\n    somebody wakes it, and its call says 0\n  the second time another page of it\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  the second time with MAP_PRIVATE\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  and that is written\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\nit is mapped twice with MAP_PRIVATE\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  and the sleeper's page is written then\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    at the other one 0\n    somebody wakes it, and its call says 0\nit gets shorter, and the page is behind its end\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address -14\n    nobody can wake it. Its call has come back 0\n  and as long as before, with a new page\n  with FUTEX_PRIVATE_FLAG\n    so many sleep at its address 1\n    somebody wakes it, and its call says 0\n  without\n    so many sleep at its address 1\n    somebody wakes it, and its call says 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "19fe2f788a79746de0ba6fec10450edff85849fa7824711b51ee6e40a62e8ff1",
+    "noticed": [
+      46,
+      56,
+      64,
+      98,
+      124,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
