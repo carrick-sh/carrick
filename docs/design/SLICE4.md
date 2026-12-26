@@ -820,24 +820,28 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 
 **Names.** `Known::find(number) -> Option<Who>` says which process and which thread a number means, under the family's lock. `process_of` goes. What each call makes of a second thread's number is in 4.0's list.
 
-**Signals.** 2.7's `Signals` keeps what belongs to a thread once. It becomes a map, under the same lock:
+**Signals.** `Signals` (`signal/state.rs`) keeps what belongs to a thread once. It becomes a map, under the same lock. *(Thought through on 26 December against the code of the first thread. Nobody has built or tried it.)*
 
 ```rust
 struct Signals<S: Sys> {
-    actions: Actions<S>,
-    whose: Whose,
-    for_process: SignalSet,
+    actions: Actions<S>, whose: Whose, for_process: SignalSet,
+    sent_to_many: SentToMany, child: Option<ChildNews>, is_over: bool,   // as today
     each: Map<Tid, OfOne<S>, S>,
 }
-/// What one thread holds back, and what waits for it and nobody else.
-struct OfOne<S: Sys> { held_back: SignalSet, waiting: SignalSet, runs: Ref<Thread<S>> }
+/// What one thread holds back, and what waits for it and nobody else. The last two are step 3's: `sigtimedwait` and `rt_sigsuspend`.
+struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Option<Taken>, before: Option<SignalSet>, runs: Ref<Thread<S>> }
 ```
 
-- **A new thread** has its maker's mask, nothing that waits, and no other stack (sigaltstack(2)). Its place in the map is taken before anything is committed, and it's filled in the same hold in which the thread becomes known.
-- **A signal to a process** (kill(2)): if it ends the process, it ends it, as today. If all it could do is wait, it waits for the process. *Which thread takes one that has work to do* matters only for handlers, so in slice 5. Here: does *any* thread not hold it back? Then it acts at once. The look stops at the first such thread. *What is wrong with it:* a process with 1,000 threads that all hold it back costs 1,000 looks. Slice 5 needs a better answer anyway, and it's bounded by the container's limit.
-- **A thread that changes its mask** looks again at what waits for the process: that may be what it now lets through (sigprocmask(2)).
-- **A signal to a thread** (`tkill`, `tgkill`, `pthread_kill`): it waits for that one only. If it's deadly, the whole process ends (signal(7)).
-- **A thread that goes** takes with it what waited for it alone. What waited for the process stays.
+- **A new thread** has its maker's mask, nothing that waits, and no other stack (sigaltstack(2)). Its place in the map comes with its number, in `Newcomer`. It's filled in the hold of the family's lock in which `SiblingReady::commit` lets it run. Whoever sends a signal has that lock too, so nobody finds a thread without its place. The new thread can be on another CPU before that hold ends, so its own first look at its signals has to wait for the family's lock as well. Today the one kernel lock would hide it if it didn't: try this on `OneEach`, where each lock is its own.
+- **Whoever takes, waits or changes a mask says which thread it is.** So each method of `OfProcess` that is about a caller gets its `Tid`.
+- **A signal to a process** (kill(2)) waits in `for_process`, and one thread is told that doesn't hold it back. If it ends the process and there is such a thread, it does so at once. If there is none, it waits.
+- **Whoever was told may no longer be the one.** This is where a signal can get lost. The thread that was told can hold the signal back before it takes it: by `rt_sigprocmask`, by the mask of another signal's handler, at the end of `rt_sigsuspend`. Or it can leave. Nobody else has been told then, and the signal waits although somebody lets it through. So there is one rule and one function for it, `passes_on`: *whenever a thread's mask grows, and when a thread leaves, the process's signals that it let through before and doesn't now are told to another thread that does.* Every change of `held_back` goes through one place, or somebody forgets it.
+- **A thread that lets more through** looks at `for_process` itself (sigprocmask(2)).
+- **The look for a thread goes on in portions,** because a container has no limit of threads (question 2). It looks at 64 in one hold, remembers the last `Tid`, lets go of `SignalsL`, and goes on behind that. That's right without a lock in between: whoever begins to let the signal through meanwhile looks for itself, and a new thread has its maker's mask and a higher number. *Not solved:* `kill` has the family's lock all the while (N7), and that is a spinlock too. So the portions have to let go of that one as well, and find the process again.
+- **A signal to a thread** (`tkill`, `tgkill`, `pthread_kill`): it waits for that one only. If it's deadly, the whole process ends (signal(7)). A fault's signal and `SIGPIPE` are of this kind (N8).
+- **A signal that nobody wants any more** (`SIG_IGN`, and SIGCONT against the stop signals) goes from each thread's own set as well (N9), in portions. The action is set first. So what comes meanwhile is thrown away as it comes.
+- **`fork` looks only at what its caller would take:** its own signals, and the process's that it lets through (N6). Otherwise a thread could never fork while a sibling has a signal to take.
+- **A thread that goes** takes with it what waited for it alone, and calls `passes_on` for the rest.
 
 **Limits.**
 
@@ -847,7 +851,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, waiting: SignalSet, runs: Ref<Threa
 
 **Other calls that name a thread:** `get_robust_list` and `prlimit64` for another process and for a thread, `getpgid` and `getsid`. Everybody is root, so nobody is refused before slice 7.
 
-*Tests:* `altstacktid`, and slice 2's `rlimitresource` and `robustlist` again; `exitgroupthreads` and `exitgroupmainthreads` (they sleep, so they need 4.12 too); `ends` with signals; two threads in `wait4` for one child, and one of them hears ECHILD. On the fake CPU: `a_signal_beside_a_new_thread`, `a_signal_beside_a_thread_that_goes`, `a_row_of_taken_numbers` counts holds, `a_full_container`. *Planted:* `OneMaskForAll`, `ANewThreadHasItsMakersStack`, `ASignalGoesWithTheWrongThread`, `AMaskForgetsWhatWaits`, `TheSearchIsOneHold`, `AFullContainerCountsProcesses`, `AThreadsNumberIsAProcess`.
+*Tests:* `altstacktid`, and slice 2's `rlimitresource` and `robustlist` again; `exitgroupthreads` and `exitgroupmainthreads` (they sleep, so they need 4.12 too); `ends` with signals; two threads in `wait4` for one child, and one of them hears ECHILD. On the fake CPU: `a_signal_beside_a_new_thread`, `a_signal_beside_a_thread_that_goes`, `whoever_was_told_holds_it_back` (one for each of the three ways), `a_row_of_taken_numbers` counts holds, `a_full_container`. *Planted:* `OneMaskForAll`, `NobodyPassesItOn`, `ANewThreadHasItsMakersStack`, `ASignalGoesWithTheWrongThread`, `AMaskForgetsWhatWaits`, `TheSearchIsOneHold`, `AFullContainerCountsProcesses`, `AThreadsNumberIsAProcess`.
 
 *Leaves out:* handlers, and everything that depends on which thread runs one (slice 5); `pidfd`.
 
