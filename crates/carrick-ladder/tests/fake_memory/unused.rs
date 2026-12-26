@@ -1667,3 +1667,249 @@ fn a_move_with_only_unused_pages_leaves_no_empty_block() {
         },
     )
 }
+
+/// The block that a move is about to come into has only `#4821` unused pages beside the new place. A look
+/// takes them while the move pauses; `Moves::keeps_empty` must keep the destination block alive until
+/// `move_pages` puts pages into it.
+#[test]
+fn a_look_beside_a_move_keeps_its_block() {
+    static BOTH: Meeting = Meeting::new("a look takes the unused pages beside the new place");
+    alone("unused::a_look_beside_a_move_keeps_its_block", || {
+        on(2, 8 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(1));
+            let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(1));
+            if let Some(both) = &mut stays {
+                let space = Active::own(cx);
+                map(cx, &space, Some(pages(0, 1).start), 1537, WRITE).expect("room");
+                for (page, value) in [(0, 1), (1024, 2), (1536, 3)] {
+                    write(cx, &space, pages(page, 1).start, value).expect("written");
+                }
+                map(cx, &space, Some(pages(2048, 1).start), 100, WRITE).expect("room");
+                for page in 0..BEGUN {
+                    write(cx, &space, pages(2048 + page, 1).start, 7).expect("written");
+                }
+                space_tests::forget(cx, &space, pages(2048, BEGUN as usize)).expect("forgotten");
+                cx.drain();
+                cx.meet();
+                let mut paused = false;
+                let on_pause = || {
+                    if !paused {
+                        paused = true;
+                        both.stay();
+                    }
+                };
+                at_each_pause(on_pause, || {
+                    relocate(
+                        cx,
+                        &space,
+                        pages(0, 1537),
+                        pages(2048 + 200, 1537),
+                        Leaves::Nothing,
+                    )
+                })
+                .expect("it moves");
+                assert!(paused, "it paused");
+                for (page, value) in [(0, 1), (1024, 2), (1536, 3), (1, 0)] {
+                    assert_eq!(
+                        byte(cx, &space, 2048 + 200 + page),
+                        Some(value),
+                        "page {page}"
+                    );
+                }
+                assert_eq!(byte(cx, &space, 2048), Some(0));
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a look beside a move")
+            } else if let Some(both) = &mut comes {
+                cx.meet();
+                both.wait();
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert!(came.len() >= CAME_ALONG, "only {} came back", came.len());
+                drop((others, came));
+                cx.drain();
+                both.come();
+                cx.meet();
+                cx.meet()
+            }
+            cx.meet()
+        })
+    })
+}
+
+/// A move of whole blocks never leaves an empty block in `to`, so `arrive` must not scan all blocks of `to`
+/// in its hold of the list. And when a non-whole move empties a boundary block shared between `from` and `to`,
+/// `arrive` still gives that empty block back.
+#[test]
+fn a_whole_move_arrive_scans_no_blocks() {
+    alone("unused::a_whole_move_arrive_scans_no_blocks", || {
+        once(16 << 20, |cx| {
+            let mut last_piece_looks = |blocks: u64| {
+                let space = Active::own(cx);
+                let len = blocks as usize * 512;
+                map(cx, &space, Some(pages(0, 1).start), len, WRITE).expect("room");
+                for block in 0..blocks {
+                    write(cx, &space, pages(block * 512 + 511, 1).start, 1).expect("written");
+                }
+                cx.drain();
+                let mut before = looks_so_far();
+                let mut pieces = Vec::new();
+                let mut record = || {
+                    let now = looks_so_far();
+                    pieces.push(now - before);
+                    before = now;
+                };
+                at_each_pause(
+                    || record(),
+                    || {
+                        relocate(
+                            cx,
+                            &space,
+                            pages(0, len),
+                            pages(100 * 512, len),
+                            Leaves::Nothing,
+                        )
+                    },
+                )
+                .expect("whole-block move succeeds");
+                record();
+                drop(space);
+                cx.drain();
+                *pieces.last().expect("at least one piece")
+            };
+            let small = last_piece_looks(4);
+            let large = last_piece_looks(64);
+            assert_eq!(
+                large, small,
+                "arrive does not scan blocks of a whole-block move (4 blocks: {small}, 64 blocks: {large})"
+            );
+
+            // Shared boundary block: `from = 0..1000` (blocks 0, 1), `to = 1000..2000` (blocks 1, 2, 3),
+            // only page 512 (block 1) touched. `Front::moves` moves page 512 to page 1512 (block 2) and keeps
+            // emptied block 1 because `comes_to(1)` is true; `arrive` must give block 1 back.
+            let space = Active::own(cx);
+            for b in 100..104u64 {
+                map(cx, &space, Some(pages(b * 512, 1).start), 1, WRITE).expect("room");
+                write(cx, &space, pages(b * 512, 1).start, 1).expect("written");
+            }
+            for b in 100..104u64 {
+                unmap(cx, &space, pages(b * 512, 1)).expect("unmap warmup");
+            }
+            map(cx, &space, Some(pages(0, 1).start), 1000, WRITE).expect("room");
+            write(cx, &space, pages(512, 1).start, 5).expect("written");
+            cx.drain();
+            let before = memory().frames.free(&mut cx.at.lend());
+            relocate(cx, &space, pages(0, 1000), pages(1000, 1000), Leaves::Nothing)
+                .expect("adjacent move succeeds");
+            cx.drain();
+            let after = memory().frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after, before,
+                "arrive gives back an emptied boundary block shared with to"
+            );
+            assert_eq!(glances(1512), Some(5), "moved page kept");
+            drop(space);
+            cx.drain();
+            nothing_is_out(cx, "whole-block and boundary moves")
+        })
+    })
+}
+
+/// When a look reclaims unused pages during a long move so `arrive` must check `to` for empty blocks, it
+/// cleans one block per hold of the list and gives way between blocks instead of scanning all of `to` at once.
+#[test]
+fn a_moves_arrive_cleans_one_block_at_a_time() {
+    static BOTH: Meeting = Meeting::new("a look reclaims unused pages during a long move");
+    const BLOCKS: u64 = 20;
+    alone("unused::a_moves_arrive_cleans_one_block_at_a_time", || {
+        on(2, 16 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(1));
+            let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(1));
+            if let Some(both) = &mut stays {
+                let space = Active::own(cx);
+                for b in 200..208u64 {
+                    map(cx, &space, Some(pages(b * 512, 1).start), 1, WRITE).expect("room");
+                    write(cx, &space, pages(b * 512, 1).start, 1).expect("written");
+                }
+                for b in 200..208u64 {
+                    unmap(cx, &space, pages(b * 512, 1)).expect("unmap warmup");
+                }
+                let total = BLOCKS as usize * 512;
+                map(cx, &space, Some(pages(0, 1).start), total, WRITE).expect("room");
+                for page in 0..BEGUN {
+                    write(cx, &space, pages(page, 1).start, 1).expect("written");
+                }
+                for block in 1..BLOCKS {
+                    write(cx, &space, pages(block * 512 + 510, 1).start, 2).expect("written");
+                }
+                cx.drain();
+                let free_before = memory().frames.free(&mut cx.at.lend());
+                cx.meet();
+
+                let len = total - BEGUN as usize - 1;
+                let from = pages(BEGUN, len);
+                let to = pages(100 * 512 + BEGUN + 1, len);
+                let mut paused = false;
+                let mut before_looks = looks_so_far();
+                let mut pieces = Vec::new();
+                let on_pause = || {
+                    let now = looks_so_far();
+                    pieces.push(now - before_looks);
+                    if !paused {
+                        paused = true;
+                        both.stay();
+                    }
+                    before_looks = looks_so_far();
+                };
+                at_each_pause(on_pause, || relocate(cx, &space, from, to, Leaves::Nothing))
+                    .expect("relocate succeeds");
+                let last_looks = looks_so_far() - before_looks;
+                pieces.push(last_looks);
+                assert!(paused, "make_ready paused");
+                cx.drain();
+                let free_after = memory().frames.free(&mut cx.at.lend());
+                assert_eq!(
+                    free_after.0,
+                    free_before.0 + CAME_ALONG,
+                    "arrive frees the empty destination block"
+                );
+                // `make_ready` (BLOCKS - 2) + `move_pages` (BLOCKS - 2) + `give_back_empty_in` (BLOCKS) pauses.
+                let min_pauses = 3 * BLOCKS as usize - 4;
+                let pauses = pieces.len() - 1;
+                assert!(
+                    pauses >= min_pauses,
+                    "arrive cleans empty blocks one per hold and gives way: {pauses} pauses (wanted >= {min_pauses}), last piece looks {last_looks}"
+                );
+                assert!(
+                    last_looks < BLOCKS as u32,
+                    "arrive does not scan all {BLOCKS} blocks in one hold: last piece had {last_looks} looks"
+                );
+                assert_eq!(glances(0), Some(1), "prefix kept");
+                assert_eq!(
+                    glances(100 * 512 + (BLOCKS - 1) * 512 + 511),
+                    Some(2),
+                    "last moved page kept"
+                );
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet()
+            } else if let Some(both) = &mut comes {
+                cx.meet();
+                both.wait();
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert_eq!(came.len(), CAME_ALONG, "unused pages reclaimed");
+                drop((others, came));
+                cx.drain();
+                both.come();
+                cx.meet();
+                cx.meet();
+                nothing_is_out(cx, "arrive cleans one block at a time")
+            }
+            cx.meet()
+        })
+    })
+}

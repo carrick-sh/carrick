@@ -231,6 +231,11 @@ impl<S: Sys> Space<S> {
             }
         }
         if gone > Pages(0) {
+            if let Some(now) = &mut layout.moves
+                && now.is_preparing
+            {
+                now.may_have_empty = true;
+            }
             gone.0 += self.empty_block_goes(at, layout, nr).0;
         }
         Settles { had, gone }

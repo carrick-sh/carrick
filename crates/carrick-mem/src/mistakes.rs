@@ -444,6 +444,18 @@ carrick_wire::mistakes! {
     /// `move_step` allocates spare page tables for a slice whose unused pages were reclaimed during `make_ready`.
     AMoveTablesAnEmptySlice => ["carrick-ladder unused::a_move_with_only_unused_pages_leaves_no_empty_block"
         says "move_step allocates no page table for an empty slice"];
+    /// A look removes an empty destination block while an active move still needs it.
+    ALookDropsAMovesTargetBlock => ["carrick-ladder unused::a_look_beside_a_move_keeps_its_block"
+        says "PAGE: nobody has touched this block"];
+    /// `arrive` scans all blocks of `to` in one hold of the list instead of skipping when none can be empty and cleaning one per hold.
+    AnArriveCleansInOneHold => [
+        "carrick-ladder unused::a_whole_move_arrive_scans_no_blocks"
+            says "arrive does not scan blocks of a whole-block move",
+        "carrick-ladder unused::a_moves_arrive_cleans_one_block_at_a_time"
+            says "arrive cleans empty blocks one per hold"];
+    /// `arrive` cleans empty destination blocks without giving way between blocks.
+    AnArriveKeepsItsCpu => ["carrick-ladder unused::a_moves_arrive_cleans_one_block_at_a_time"
+        says "arrive cleans empty blocks one per hold"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
     NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
     /// Pages that came for nothing are free only after the next drain point.

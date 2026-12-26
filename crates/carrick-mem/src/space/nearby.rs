@@ -23,7 +23,10 @@ impl<S: Sys> Layout<S> {
         if !wrong!(ATouchGoesPastItsMapping) {
             end = end.min(end_of(start, mapping.pages))
         }
-        if let Some(Moves { from, .. }) = self.moves
+        if let Some(ActiveMove {
+            moves: Moves { from, .. },
+            ..
+        }) = self.moves
             && !wrong!(ATouchBringsWhatMoves)
         {
             if from.start > page {
