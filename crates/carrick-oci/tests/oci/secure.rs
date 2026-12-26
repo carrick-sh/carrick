@@ -278,3 +278,120 @@ fn a_record_may_come_in_pieces() {
         "a handshake: {got}"
     );
 }
+
+/// The whole-pull time limit also bounds the TLS handshake when `pull` is shorter than `silence`.
+#[test]
+fn a_pull_limit_stops_a_slow_tls_pull() {
+    use std::time::Duration;
+
+    if let Some(folder) = that_folder() {
+        let store = Store::open(&folder).unwrap();
+        let short = Limits {
+            silence: Duration::from_secs(60),
+            pull: Duration::from_millis(250),
+            ..Limits::default()
+        };
+        return say(&in_words(store.pull(&that_name(), CPU, &short, &mut on)));
+    }
+    let ours = Issuer::new();
+    let (front, folder) = (Registry::new(), Folder::new());
+    front.add("a", "1", &image(CPU, &["one"]));
+    // The head of a 16 KiB handshake record, dripping for ~1.5s (well under `silence`, past `pull`).
+    let door = Door::new(|mut caller| {
+        let mut hello = Acceptor::default();
+        while matches!(hello.accept(), Ok(None)) {
+            if hello.read_tls(&mut caller)? == 0 {
+                return Ok(());
+            }
+        }
+        caller.write_all(&[0x16, 3, 3, 0x40, 0])?;
+        drips(&mut caller, [2; 60].chunks(1))
+    });
+    leads_to(&front, &door, b"one");
+    let test = "secure::a_pull_limit_stops_a_slow_tls_pull";
+    let mut other = Other::who_trusts(&ours.file(&folder), test, &folder, &front.name("a:1"));
+    let got = other.step();
+    other.kill();
+    assert!(
+        got.contains("the pull took longer than"),
+        "a slow TLS handshake went past `Limits::pull`: {got}"
+    );
+}
+
+/// Separate TLS connections within one pull resume the TLS session instead of doing a full handshake for every layer.
+#[test]
+fn tls_sessions_are_resumed() {
+    use rustls::HandshakeKind;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    if let Some(folder) = that_folder() {
+        let store = Store::open(&folder).unwrap();
+        return say(&in_words(store.pull(
+            &that_name(),
+            CPU,
+            &Limits::default(),
+            &mut on,
+        )));
+    }
+    let layers = ["l1", "l2", "l3", "l4", "l5"];
+    let ours = Issuer::new();
+    let (front, behind, folder) = (Registry::new(), Registry::new(), Folder::new());
+    front.add("a", "1", &image(CPU, &layers));
+    behind.add("a", "1", &image(CPU, &layers));
+
+    let full = Arc::new(AtomicUsize::new(0));
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let (count_full, count_resumed) = (full.clone(), resumed.clone());
+    let config = ours.server("localhost");
+    let registry_addr = behind.address;
+    let door = Door::new(move |caller| {
+        let mut out = caller.try_clone()?;
+        let server = ServerConnection::new(config.clone()).unwrap();
+        let mut lines = BufReader::new(StreamOwned::new(server, caller));
+        let mut question = String::new();
+        while !question.ends_with("\r\n\r\n") {
+            if lines.read_line(&mut question)? == 0 {
+                return Ok(());
+            }
+        }
+        let mut server = lines.into_inner().conn;
+        match server.handshake_kind() {
+            Some(HandshakeKind::Resumed) => {
+                count_resumed.fetch_add(1, SeqCst);
+            }
+            Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest) => {
+                count_full.fetch_add(1, SeqCst);
+            }
+            None => {}
+        }
+        let mut registry = TcpStream::connect(registry_addr)?;
+        registry.write_all(question.as_bytes())?;
+        let mut answer = Vec::new();
+        registry.read_to_end(&mut answer)?;
+
+        let head = answer.windows(4).position(|it| it == b"\r\n\r\n").unwrap() + 4;
+        for part in [&answer[..head], &answer[head..]] {
+            server.writer().write_all(part)?;
+        }
+        server.send_close_notify();
+        let mut secret = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut secret)?;
+        }
+        out.write_all(&secret)
+    });
+    for layer in layers {
+        leads_to(&front, &door, layer.as_bytes());
+    }
+    let test = "secure::tls_sessions_are_resumed";
+    let mut other = Other::who_trusts(&ours.file(&folder), test, &folder, &front.name("a:1"));
+    let got = other.step();
+    other.kill();
+    assert_eq!(got, "all of it is here");
+    let (full, resumed) = (full.load(SeqCst), resumed.load(SeqCst));
+    assert_eq!(
+        (full, resumed),
+        (1, layers.len() - 1),
+        "TLS sessions were not resumed across layers (full={full}, resumed={resumed})"
+    );
+}

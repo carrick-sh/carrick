@@ -129,6 +129,12 @@ impl Manifest {
                 most: Limits::DOCUMENT,
             });
         }
+        if layers.len() > limits.layers && !wrong!(AnyNumberOfLayers) {
+            return Err(Error::TooManyLayers {
+                got: layers.len(),
+                most: limits.layers,
+            });
+        }
         let layers = layers.into_iter().map(|layer| {
             let packed = packed(&layer.media_type)?;
             Ok((layer.blob(), packed))
