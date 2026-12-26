@@ -30,7 +30,7 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
         if (/^    needs: / && job == "limits") { needs = $0 " "; gsub(/[^a-z0-9-]+/, " ", needs) }
         next
     }
-    # Then the times. In a matrix the name goes on after the job, as in `miri-jobs (kills_at_any_time)`.
+    # Then the times. In a matrix the name goes on after the job, as in `miri (jobs-3)`.
     NF {
         seconds = $1; job = $2; sub(/^[^ ]+ /, "")
         if (job == ours) next

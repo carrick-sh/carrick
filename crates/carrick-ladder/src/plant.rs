@@ -3,7 +3,10 @@
 //! If a test doesn't, then it can't fail, or the hook has gone. Either way it's an error, and so is
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
-use crate::part::{Part, parts_of};
+use crate::{
+    part::{Part, parts_of},
+    under_miri,
+};
 use carrick_wire::{Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
@@ -1231,7 +1234,11 @@ pub fn left_to_nobody(all: &[Planted], steps: &str) -> Vec<String> {
     APART
         .into_iter()
         .filter(|only| all.iter().any(|mistake| mistake.only_on == Some(only)))
-        .map(|only| format!("run: scripts/mistakes.sh {only}"))
+        .map(|only| match only {
+            // `scripts/miri.list` has a part for them.
+            "miri" => under_miri::STEP.to_owned(),
+            _ => format!("run: scripts/mistakes.sh {only}"),
+        })
         .filter(|step| !steps.contains(step.as_str()))
         .map(|step| {
             format!("checks.yml has no step `{step}`, so nobody tries what shows only there")
