@@ -928,12 +928,13 @@ fn stock_coalesces_and_splits(cx: &mut Cx) {
 }
 
 /// Claims, touches and commits stock batches until a full `Cpu::STOCK_STEP`-sized aligned batch is
-/// touched (skipping any smaller unaligned tail at `end`), then leaves that batch's GPA and page
-/// count in `out[0..2]` without reading pages past page 0, so the host can inspect with `mincore`
-/// whether KVM mapped a 2 MiB huge page or only 4 KiB.
+/// touched (skipping any smaller unaligned tail at `end`). Rings the host doorbell RIGHT AFTER
+/// `batch.touch()` and BEFORE `commit_stock` writes the free-list link into page 0, so the host
+/// can inspect with `mincore` that `touch` itself mapped page 0 (and whether KVM supplied a 2 MiB
+/// huge page or smaller pages).
 fn stock_one_batch_for_host_check(cx: &mut Cx) {
     if cx.cpu.0 == 0 {
-        let (first, pages) = loop {
+        loop {
             let batch = memory()
                 .frames
                 .claim_stock(&mut cx.at.lend())
@@ -941,13 +942,15 @@ fn stock_one_batch_for_host_check(cx: &mut Cx) {
             let first = batch.first();
             let pages = batch.pages();
             let touched = batch.touch();
-            memory().frames.commit_stock(&mut cx.at.lend(), touched);
             if pages == Cpu::STOCK_STEP {
-                break (first, pages);
+                cx.shared.out[0].store(first.start().0, Relaxed);
+                cx.shared.out[1].store(pages.0 as u64, SeqCst);
+                Cpu::doorbell();
+                memory().frames.commit_stock(&mut cx.at.lend(), touched);
+                break;
             }
-        };
-        cx.shared.out[0].store(first.start().0, Relaxed);
-        cx.shared.out[1].store(pages.0 as u64, Relaxed);
+            memory().frames.commit_stock(&mut cx.at.lend(), touched);
+        }
     }
     cx.meet();
     for _ in 0..cx.rounds() {

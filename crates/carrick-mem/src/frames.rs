@@ -17,7 +17,7 @@ use carrick_sync::{
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
-    wrong,
+    stop, wrong,
 };
 use core::{
     alloc::Layout,
@@ -284,6 +284,43 @@ impl<S: Sys> Drop for TouchedBatch<S> {
     }
 }
 
+/// Underlying sub-block tag of the first frame of a [`Now::Mixed`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaf {
+    Free(Order),
+    Stock(Order),
+}
+impl Leaf {
+    const fn as_now(self) -> Now {
+        match self {
+            Leaf::Free(Order(n)) => Now::Free(n),
+            Leaf::Stock(order) => Now::Stock(order),
+        }
+    }
+    const fn order(self) -> Order {
+        match self {
+            Leaf::Free(order) | Leaf::Stock(order) => order,
+        }
+    }
+    /// Classifies a half of a `Mixed` run (of size `2^half`) from its first frame's leaf tag.
+    /// Pure `Free` or `Stock` sub-blocks always coalesce before entering `Mixed`, so a half is pure
+    /// iff its first leaf spans the entire half.
+    const fn kind_of_half(self, half: Order) -> Kind {
+        match self {
+            Leaf::Free(order) if order.0 == half.0 => Kind::Free,
+            Leaf::Stock(order) if order.0 == half.0 => Kind::Stock,
+            other @ (Leaf::Free(_) | Leaf::Stock(_)) => Kind::Mixed(other),
+        }
+    }
+}
+/// Whether a free buddy run is pure `Free`, pure `Stock`, or a `Mixed` combination of both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Free,
+    Stock,
+    Mixed(Leaf),
+}
+
 /// What the table says about a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Now {
@@ -296,6 +333,10 @@ enum Now {
     ),
     /// A stocked run of 2ⁿ pre-touched zero frames starts here.
     Stock(Order),
+    /// A completely free run of `2^order` frames mixing `Free` and `Stock` sub-blocks starts here.
+    /// `leaf` preserves the exact sub-block tag of this first frame (`leaf.order() < order`) so
+    /// splitting and claiming keep `Free` (poisoned) and `Stock` (zeroed) sub-blocks intact.
+    Mixed { order: Order, leaf: Leaf },
     /// A batch of 2ⁿ frames is currently being touched outside the lock by an idle CPU.
     Stocking(Order),
     /// Out. How many share it isn't said here, because this look sees nothing of what they have done.
@@ -306,10 +347,21 @@ impl Now {
     const FREE: u32 = 1 << 31;
     const STOCK: u32 = 1 << 30;
     const STOCKING: u32 = 1 << 29;
+    const MIXED: u32 = 1 << 28;
     /// Bare: a word of the table, and this makes the type of it.
     const fn read(word: u32) -> Now {
         match word {
             0 => Now::Nothing,
+            n if n & Now::MIXED != 0 => {
+                let order = Order(low_byte((n >> 8) as u64));
+                let sub = low_byte(n as u64);
+                let leaf = if n & Now::STOCK != 0 {
+                    Leaf::Stock(Order(sub))
+                } else {
+                    Leaf::Free(Order(sub))
+                };
+                Now::Mixed { order, leaf }
+            }
             n if n & Now::FREE != 0 => Now::Free(low_byte(n as u64)),
             n if n & Now::STOCK != 0 => Now::Stock(Order(low_byte(n as u64))),
             n if n & Now::STOCKING != 0 => Now::Stocking(Order(low_byte(n as u64))),
@@ -322,6 +374,14 @@ impl Now {
             Now::Nothing => 0,
             Now::Free(n) => Now::FREE | n as u32,
             Now::Stock(Order(n)) => Now::STOCK | n as u32,
+            Now::Mixed {
+                order: Order(m),
+                leaf: Leaf::Free(Order(l)),
+            } => Now::MIXED | Now::FREE | ((m as u32) << 8) | l as u32,
+            Now::Mixed {
+                order: Order(m),
+                leaf: Leaf::Stock(Order(l)),
+            } => Now::MIXED | Now::STOCK | ((m as u32) << 8) | l as u32,
             Now::Stocking(Order(n)) => Now::STOCKING | n as u32,
             Now::Out => 1,
         }
@@ -337,6 +397,7 @@ struct RunCounts([usize; LARGEST as usize + 1]);
 enum ListKind {
     Free,
     Stock,
+    Mixed,
 }
 /// All that the table says, added up.
 struct Table {
@@ -344,6 +405,8 @@ struct Table {
     runs: RunCounts,
     /// How many stocked runs there are of each length.
     stock_runs: RunCounts,
+    /// How many mixed (`Free` + `Stock`) runs there are of each length.
+    mixed_runs: RunCounts,
     /// So many frames are in free runs.
     ///
     /// Bare: a count of frames.
@@ -360,6 +423,7 @@ impl Table {
         Table {
             runs: RunCounts([0; LARGEST as usize + 1]),
             stock_runs: RunCounts([0; LARGEST as usize + 1]),
+            mixed_runs: RunCounts([0; LARGEST as usize + 1]),
             spare: 0,
             stock_spare: Pages(0),
             out: 0,
@@ -447,6 +511,9 @@ struct FreeFrames<S: Sys> {
     runs: [FreeList; LARGEST as usize + 1],
     /// Runs of 2ⁿ pre-touched zero neighbours filled by idle CPUs, each aligned to its own size.
     stock: [FreeList; LARGEST as usize + 1],
+    /// Runs of 2ⁿ free neighbours that combine `Free` and `Stock` sub-blocks, tracked directly in
+    /// the buddy hierarchy so finding a mixed run of any order is an O(1) list lookup.
+    mixed: [FreeList; LARGEST as usize + 1],
     /// Nobody has had this frame yet, nor any after it up to `top`. So they are still zero.
     ///
     /// Bare until #4616: a frame's number.
@@ -574,9 +641,15 @@ struct Wish {
 }
 /// It's out from now on, along with whether it was previously used, stocked, or virgin.
 type Found<S> = (Run<S>, StateOf);
+/// Whether taking a run crossed the low-water mark and should wake sleeping helpers outside the lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refill {
+    Quiet,
+    Wake,
+}
 /// What whoever stood in line hears.
 enum Answer<S: Sys> {
-    Has(Found<S>),
+    Has(Found<S>, Refill),
     /// There is nothing for it. But pages have come along with others since it looked for such.
     LooksAgain,
     Refused,
@@ -609,13 +682,23 @@ impl<S: Sys> State for FreeFrames<S> {
                 .iter()
                 .skip(usize::from(least))
                 .any(|runs| !runs.is_empty());
+        let mixed_disabled =
+            [wrong!(MixedRunNotFound), wrong!(MixedSearchUnbounded)].contains(&true);
+        let in_mixed = !mixed_disabled
+            && self
+                .mixed
+                .iter()
+                .skip(usize::from(least))
+                .any(|runs| !runs.is_empty());
         let frames = &S::memory().frames;
-        let mixed = least > 0
+        let scanned_mixed = wrong!(MixedSearchUnbounded)
+            && least > 0
             && !in_runs
             && !in_stock
-            && !wrong!(MixedRunNotFound)
-            && frames.find_mixed_base(self, Order(least)).is_some();
-        let is_there = in_runs || in_stock || mixed;
+            && frames
+                .find_mixed_base_unbounded(self, Order(least))
+                .is_some();
+        let is_there = in_runs || in_stock || in_mixed || scanned_mixed;
         let mut waits_for = self.line.waits_for;
         if wrong!(WaitsUntilNobodyGives) {
             waits_for = frames.gives.load(Relaxed)
@@ -628,11 +711,17 @@ impl<S: Sys> State for FreeFrames<S> {
         is_there || (waits_for == 0 && !self.line.ends && stocking == 0)
     }
     fn take(&mut self, wish: &Wish) -> Answer<S> {
+        let frames = &S::memory().frames;
         let found = self.longest(wish.lengths, wish.owners);
-        self.line.next(S::memory().frames.gives.load(Relaxed));
+        let refill = if found.is_some() && self.maybe_start_filling(frames.all()) {
+            Refill::Wake
+        } else {
+            Refill::Quiet
+        };
+        self.line.next(frames.gives.load(Relaxed));
         let has_seen_all = |seen| seen == self.unused || wrong!(OneLookIsEnough);
         match found {
-            Some(found) => Answer::Has(found),
+            Some(found) => Answer::Has(found, refill),
             None if wish.has_looked.is_none_or(has_seen_all) => {
                 self.line.ends |= wish.or_ends && !wrong!(NobodyWaitsForItsEnd);
                 Answer::Refused
@@ -679,6 +768,9 @@ impl<S: Sys> FreeFrames<S> {
     }
     fn stock(&mut self, Order(n): Order) -> &mut FreeList {
         must(self.stock.get_mut(usize::from(n)), "no run is that long")
+    }
+    fn mixed(&mut self, Order(n): Order) -> &mut FreeList {
+        must(self.mixed.get_mut(usize::from(n)), "no run is that long")
     }
     /// All touched frames that are not currently allocated (`free.runs + stock + stocking`).
     fn ready_frames(&self, Pages(all): Pages) -> Pages {
@@ -793,6 +885,7 @@ impl<S: Sys> Frames<S> {
             free: Gate::new(FreeFrames {
                 runs: array::from_fn(|_| FreeList::new()),
                 stock: array::from_fn(|_| FreeList::new()),
+                mixed: array::from_fn(|_| FreeList::new()),
                 untouched: first,
                 top: Frame(end),
                 end,
@@ -1032,8 +1125,8 @@ impl<S: Sys> Frames<S> {
         // Not in the hold: a test may keep this CPU there until another one has done something, and that may want frames.
         let may_allocate = S::may_allocate();
         may_wait &= may_allocate;
-        let mut wake = false;
-        let mut tries = |at: &mut At<'_, H>| {
+        let wake = Cell::new(false);
+        let tries = |at: &mut At<'_, H>| {
             self.free.with(at, |free, _| {
                 if !may_allocate {
                     return None;
@@ -1045,7 +1138,7 @@ impl<S: Sys> Frames<S> {
                     .then(|| free.longest(lengths, owners))
                     .flatten();
                 if found.is_some() && free.maybe_start_filling(self.all()) {
-                    wake = true;
+                    wake.set(true);
                 }
                 found
             })
@@ -1101,7 +1194,12 @@ impl<S: Sys> Frames<S> {
                 answer
             });
             match answer {
-                Some(Answer::Has(has)) => found = Some(has),
+                Some(Answer::Has(has, refill)) => {
+                    found = Some(has);
+                    if refill == Refill::Wake {
+                        wake.set(true);
+                    }
+                }
                 Some(Answer::LooksAgain) => (),
                 Some(Answer::Refused) | None => break,
             }
@@ -1110,7 +1208,7 @@ impl<S: Sys> Frames<S> {
             let other = other.or_else(|| looks(at));
             return other.map(Got::Instead).ok_or(NoMemory);
         };
-        if wake && !wrong!(StockWakesNobody) {
+        if wake.get() && !wrong!(StockWakesNobody) {
             S::wake_helpers(&mut at.lend());
         }
         let place = S::A::window(run.first);
@@ -1174,6 +1272,11 @@ impl<S: Sys> Frames<S> {
                 self.set(first, Now::Out);
                 return Some((first, StateOf::Stocked));
             }
+            let mixed_disabled =
+                [wrong!(MixedRunNotFound), wrong!(MixedSearchUnbounded)].contains(&true);
+            if !mixed_disabled && let Some(found) = self.take_mixed(free, Order(n)) {
+                return Some(found);
+            }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
             let first = free.untouched.next_multiple_of(aligned);
             let top = free.top.0;
@@ -1197,17 +1300,139 @@ impl<S: Sys> Frames<S> {
                 continue;
             }
             if n > 0
-                && !wrong!(MixedRunNotFound)
-                && let Some(base) = self.find_mixed_base(free, Order(n))
+                && wrong!(MixedSearchUnbounded)
+                && let Some(base) = self.find_mixed_base_unbounded(free, Order(n))
             {
-                return Some((self.claim_mixed(free, base, Order(n)), StateOf::Used));
+                return Some((
+                    self.claim_mixed_unbounded(free, base, Order(n)),
+                    StateOf::Used,
+                ));
             }
             return None;
         }
     }
-    /// Finds an aligned run of `2^order` frames (`order > 0`) that is completely free, split
-    /// between `free.runs` and `free.stock`, without touching any unrelated stock.
-    fn find_mixed_base(&self, free: &FreeFrames<S>, order: Order) -> Option<Frame> {
+    /// Pops a mixed (`Free + Stock`) run of order `>= want` in O(1), splits it down to `want`
+    /// preferring pure `Stock` halves (so pre-zeroed sub-blocks stay zeroed), and claims the run.
+    fn take_mixed(&self, free: &mut FreeFrames<S>, want: Order) -> Option<(Frame, StateOf)> {
+        let (mut first, leaf, mut m) = (want.0..=LARGEST)
+            .find_map(|m| self.pop_mixed(free, Order(m)).map(|(f, l)| (f, l, m)))?;
+        let mut kind = Kind::Mixed(leaf);
+        while m > want.0 {
+            m -= 1;
+            let half = Frame(first.0 + (1 << m));
+            let half_order = Order(m);
+            match kind {
+                Kind::Free => {
+                    if !wrong!(SplitLosesAHalf) {
+                        self.link(free, half, m);
+                    }
+                }
+                Kind::Stock => {
+                    if !wrong!(StockSplitLosesAHalf) {
+                        self.link_stock(free, half, half_order);
+                    }
+                }
+                Kind::Mixed(low_leaf) => {
+                    let low_kind = low_leaf.kind_of_half(half_order);
+                    let high_kind = self.leaf_at(half).kind_of_half(half_order);
+                    // Prefer keeping pure `Stock` (avoids clearing!), else pure `Free`, else `Mixed`.
+                    let take_high = matches!(high_kind, Kind::Stock)
+                        || (matches!(high_kind, Kind::Free) && matches!(low_kind, Kind::Mixed(_)));
+                    if take_high {
+                        self.link_kind(free, first, half_order, low_kind);
+                        first = half;
+                        kind = high_kind;
+                    } else {
+                        self.link_kind(free, half, half_order, high_kind);
+                        kind = low_kind;
+                    }
+                }
+            }
+        }
+        match kind {
+            Kind::Free => {
+                self.set(first, Now::Out);
+                Some((first, StateOf::Used))
+            }
+            Kind::Stock => {
+                let size = 1u64 << want.0;
+                free.stock_frames.0 = must(
+                    free.stock_frames.0.checked_sub(index(size)),
+                    "PAGE: more stock went out than was there",
+                );
+                self.set(first, Now::Out);
+                Some((first, StateOf::Stocked))
+            }
+            Kind::Mixed(_) => Some((self.claim_mixed(free, first, want), StateOf::Used)),
+        }
+    }
+    fn pop_mixed(&self, free: &mut FreeFrames<S>, order: Order) -> Option<(Frame, Leaf)> {
+        let piece = free.mixed(order).first()?;
+        let frame = self.frame_at(piece);
+        let Now::Mixed { order: got, leaf } = must(self.now(frame), "mixed frame in table") else {
+            stop("PAGE: mixed list entry is not marked mixed");
+        };
+        check(got == order, "PAGE: mixed list order disagrees with table");
+        self.unlink_mixed(free, frame, order, leaf);
+        Some((frame, leaf))
+    }
+    fn unlink_mixed(&self, free: &mut FreeFrames<S>, frame: Frame, order: Order, leaf: Leaf) {
+        let piece = S::A::window(frame);
+        match leaf {
+            // SAFETY: the table says `frame` is on `free.mixed(order)`.
+            Leaf::Free(_) => unsafe { free.mixed(order).unlink(piece) },
+            // SAFETY: as above; `unlink_clean` restores the 24-byte link to zeros.
+            Leaf::Stock(_) => unsafe { free.mixed(order).unlink_clean(piece) },
+        }
+        self.set(frame, leaf.as_now());
+    }
+    fn leaf_at(&self, frame: Frame) -> Leaf {
+        match must(self.now(frame), "mixed sub-block in table") {
+            Now::Free(k) => Leaf::Free(Order(k)),
+            Now::Stock(k) => Leaf::Stock(k),
+            Now::Nothing | Now::Mixed { .. } | Now::Stocking(_) | Now::Out => {
+                stop("PAGE: mixed sub-block is neither free nor stocked")
+            }
+        }
+    }
+    /// Claims an already-unlinked mixed run `[base .. base + 2^order)` (`<= 512` sub-blocks) and
+    /// marks `base` as `Now::Out`. Every sub-block turn calls [`Sys::step`].
+    fn claim_mixed(&self, free: &mut FreeFrames<S>, base: Frame, order: Order) -> Frame {
+        let mut at = base.0;
+        let end = base.0 + (1u64 << order.0);
+        while at < end {
+            S::step();
+            let frame = Frame(at);
+            let place = S::A::window(frame);
+            match self.now(frame) {
+                Some(Now::Free(k)) => {
+                    self.set(frame, Now::Nothing);
+                    at += 1 << k;
+                }
+                Some(Now::Stock(sub)) => {
+                    let len = 1u64 << sub.0;
+                    // SAFETY: this stocked sub-run is already unlinked; verify zeros and poison in
+                    // test builds so `take_or`'s `check_poison` + `clear` sees a uniform run.
+                    unsafe {
+                        check_zeros(place, PAGE << sub.0);
+                        poison(place, PAGE << sub.0);
+                    }
+                    free.stock_frames.0 = must(
+                        free.stock_frames.0.checked_sub(index(len)),
+                        "PAGE: more stock went out than was there",
+                    );
+                    self.set(frame, Now::Nothing);
+                    at += len;
+                }
+                _ => check(false, "PAGE: a mixed run wasn't all free"),
+            }
+        }
+        self.set(base, Now::Out);
+        base
+    }
+    /// Planted mistake (`MixedSearchUnbounded`): unbounded linear scan over `free.stock` instead
+    /// of tracking mixed runs in `free.mixed`. Every loop turn calls [`Sys::step`].
+    fn find_mixed_base_unbounded(&self, free: &FreeFrames<S>, order: Order) -> Option<Frame> {
         if order.0 == 0 || free.stock_frames == Pages(0) {
             return None;
         }
@@ -1215,8 +1440,9 @@ impl<S: Sys> Frames<S> {
         for list in free.stock.iter().take(usize::from(order.0)).rev() {
             let mut found = None;
             list.find(|piece| {
+                S::step();
                 let base = Frame(self.frame_at(piece).0 & mask);
-                if self.is_all_free_or_stock(free, base, order) {
+                if self.is_all_free_or_stock_unbounded(free, base, order) {
                     found = Some(base);
                     true
                 } else {
@@ -1229,7 +1455,12 @@ impl<S: Sys> Frames<S> {
         }
         None
     }
-    fn is_all_free_or_stock(&self, free: &FreeFrames<S>, base: Frame, order: Order) -> bool {
+    fn is_all_free_or_stock_unbounded(
+        &self,
+        free: &FreeFrames<S>,
+        base: Frame,
+        order: Order,
+    ) -> bool {
         let size = 1u64 << order.0;
         if base.0 < self.first.0 || base.0 + size > free.end {
             return false;
@@ -1237,6 +1468,7 @@ impl<S: Sys> Frames<S> {
         let mut at = base.0;
         let end = base.0 + size;
         while at < end {
+            S::step();
             match self.now(Frame(at)) {
                 Some(Now::Free(k)) if k < order.0 => at += 1 << k,
                 Some(Now::Stock(Order(k))) if k < order.0 => at += 1 << k,
@@ -1245,12 +1477,11 @@ impl<S: Sys> Frames<S> {
         }
         true
     }
-    /// Unlinks every `Free` and `Stock` piece inside `[base .. base + 2^order)` and marks `base`
-    /// as `Now::Out`. Call only for a `base` returned by [`find_mixed_base`](Self::find_mixed_base).
-    fn claim_mixed(&self, free: &mut FreeFrames<S>, base: Frame, order: Order) -> Frame {
+    fn claim_mixed_unbounded(&self, free: &mut FreeFrames<S>, base: Frame, order: Order) -> Frame {
         let mut at = base.0;
         let end = base.0 + (1u64 << order.0);
         while at < end {
+            S::step();
             let frame = Frame(at);
             let place = S::A::window(frame);
             match self.now(frame) {
@@ -1262,8 +1493,7 @@ impl<S: Sys> Frames<S> {
                 }
                 Some(Now::Stock(sub)) => {
                     let len = 1u64 << sub.0;
-                    // SAFETY: the table says it's on this stock list. In test builds check zeros
-                    // first and poison so `take_or`'s `check_poison` + `clear` sees a uniform run.
+                    // SAFETY: the table says it's on this stock list.
                     unsafe {
                         free.stock(sub).unlink_clean(place);
                         check_zeros(place, PAGE << sub.0);
@@ -1285,25 +1515,134 @@ impl<S: Sys> Frames<S> {
     /// Joins the run to its other half, as long as that is free too. Then it is free.
     ///
     /// Bare until #4616: how long a run is, as a power of two.
-    fn give(&self, free: &mut FreeFrames<S>, mut first: Frame, mut n: u8) {
-        while n < LARGEST {
-            let other = Frame(first.0 ^ 1 << n);
-            if self.now(other) != Some(Now::Free(n)) {
-                break;
+    fn give(&self, free: &mut FreeFrames<S>, first: Frame, n: u8) {
+        self.give_run(free, first, Order(n), Kind::Free);
+    }
+    /// Joins a clean stocked run with any neighbouring buddy up to `LARGEST`.
+    fn give_stock(&self, free: &mut FreeFrames<S>, first: Frame, order: Order) {
+        self.set(first, Now::Nothing);
+        self.give_run(free, first, order, Kind::Stock);
+    }
+    /// Coalesces a `Free` or `Stock` run up the buddy tree in at most `LARGEST` steps. Pure
+    /// `Free + Free` stays `Free`, pure `Stock + Stock` stays `Stock`, and any cross-kind merge
+    /// produces a `Mixed` run that keeps every sub-block's exact `Free`/`Stock` tag intact.
+    fn give_run(
+        &self,
+        free: &mut FreeFrames<S>,
+        mut first: Frame,
+        mut order: Order,
+        mut kind: Kind,
+    ) {
+        let allow_mixed = ![
+            wrong!(MixedRunNotFound),
+            wrong!(MixedSearchUnbounded),
+            wrong!(StockNeverCoalesces),
+        ]
+        .contains(&true);
+        while order.0 < LARGEST {
+            let other = Frame(first.0 ^ (1 << order.0));
+            match self.now(other) {
+                Some(Now::Free(k)) if k == order.0 => {
+                    if kind != Kind::Free && !allow_mixed {
+                        break;
+                    }
+                    // SAFETY: the table says `other` is on `free.runs(order.0)`.
+                    unsafe { free.runs(order.0).unlink(S::A::window(other)) };
+                    match kind {
+                        Kind::Free => {
+                            if !wrong!(AHalfStaysFree) {
+                                self.set(other, Now::Nothing);
+                            }
+                            first = if wrong!(AJoinedRunBeginsInTheMiddle) {
+                                first.max(other)
+                            } else {
+                                first.min(other)
+                            };
+                        }
+                        Kind::Stock | Kind::Mixed(_) => {
+                            let first_leaf = match kind {
+                                Kind::Stock => Leaf::Stock(order),
+                                Kind::Mixed(leaf) => leaf,
+                                Kind::Free => Leaf::Free(order),
+                            };
+                            self.set(first, first_leaf.as_now());
+                            let new_leaf = if first < other {
+                                first_leaf
+                            } else {
+                                Leaf::Free(order)
+                            };
+                            first = first.min(other);
+                            kind = Kind::Mixed(new_leaf);
+                        }
+                    }
+                    order = Order(order.0 + 1);
+                }
+                Some(Now::Stock(k)) if k == order => {
+                    if kind == Kind::Stock && wrong!(StockNeverCoalesces) {
+                        break;
+                    }
+                    if kind != Kind::Stock && !allow_mixed {
+                        break;
+                    }
+                    // SAFETY: the table says `other` is on `free.stock(order)`. `unlink_clean`
+                    // zeroes its 24-byte link so the interior of the joined run stays all zeros.
+                    unsafe { free.stock(order).unlink_clean(S::A::window(other)) };
+                    match kind {
+                        Kind::Stock => {
+                            if !wrong!(StockHalfStaysMarked) {
+                                self.set(other, Now::Nothing);
+                            }
+                            first = first.min(other);
+                        }
+                        Kind::Free | Kind::Mixed(_) => {
+                            let first_leaf = match kind {
+                                Kind::Free => Leaf::Free(order),
+                                Kind::Mixed(leaf) => leaf,
+                                Kind::Stock => Leaf::Stock(order),
+                            };
+                            self.set(first, first_leaf.as_now());
+                            let new_leaf = if first < other {
+                                first_leaf
+                            } else {
+                                Leaf::Stock(order)
+                            };
+                            first = first.min(other);
+                            kind = Kind::Mixed(new_leaf);
+                        }
+                    }
+                    order = Order(order.0 + 1);
+                }
+                Some(Now::Mixed {
+                    order: k,
+                    leaf: other_leaf,
+                }) if k == order && allow_mixed => {
+                    self.unlink_mixed(free, other, order, other_leaf);
+                    let first_leaf = match kind {
+                        Kind::Free => Leaf::Free(order),
+                        Kind::Stock => Leaf::Stock(order),
+                        Kind::Mixed(leaf) => leaf,
+                    };
+                    self.set(first, first_leaf.as_now());
+                    let new_leaf = if first < other {
+                        first_leaf
+                    } else {
+                        other_leaf
+                    };
+                    first = first.min(other);
+                    kind = Kind::Mixed(new_leaf);
+                    order = Order(order.0 + 1);
+                }
+                _ => break,
             }
-            // SAFETY: the table says that it's on this list.
-            unsafe { free.runs(n).unlink(S::A::window(other)) };
-            if !wrong!(AHalfStaysFree) {
-                self.set(other, Now::Nothing)
-            }
-            first = if wrong!(AJoinedRunBeginsInTheMiddle) {
-                first.max(other)
-            } else {
-                first.min(other)
-            };
-            n += 1;
         }
-        self.link(free, first, n)
+        self.link_kind(free, first, order, kind);
+    }
+    fn link_kind(&self, free: &mut FreeFrames<S>, first: Frame, order: Order, kind: Kind) {
+        match kind {
+            Kind::Free => self.link(free, first, order.0),
+            Kind::Stock => self.link_stock(free, first, order),
+            Kind::Mixed(leaf) => self.link_mixed(free, first, order, leaf),
+        }
     }
     /// All of these are free. Each had an owner of its own.
     fn give_all(&self, free: &mut FreeFrames<S>, all: Neighbours) {
@@ -1323,30 +1662,15 @@ impl<S: Sys> Frames<S> {
         // SAFETY: a frame has room for a link, and nobody has this one.
         unsafe { free.runs(n).push(S::A::window(first)) }
     }
-    /// Joins a clean stocked run with any neighbouring `Now::Stock` buddy up to `LARGEST`,
-    /// clearing each unlinked buddy's link back to zeros, then links it on `free.stock`.
-    fn give_stock(&self, free: &mut FreeFrames<S>, mut first: Frame, mut order: Order) {
-        self.set(first, Now::Nothing);
-        while order.0 < LARGEST && !wrong!(StockNeverCoalesces) {
-            let other = Frame(first.0 ^ (1 << order.0));
-            if self.now(other) != Some(Now::Stock(order)) {
-                break;
-            }
-            // SAFETY: the table says `other` is on `free.stock[order]`. `unlink_clean` zeroes its
-            // 24-byte link so the interior of the joined run stays all zeros.
-            unsafe { free.stock(order).unlink_clean(S::A::window(other)) };
-            if !wrong!(StockHalfStaysMarked) {
-                self.set(other, Now::Nothing);
-            }
-            first = first.min(other);
-            order = Order(order.0 + 1);
-        }
-        self.link_stock(free, first, order);
-    }
     fn link_stock(&self, free: &mut FreeFrames<S>, first: Frame, order: Order) {
         self.set(first, Now::Stock(order));
         // SAFETY: a frame has room for a link, and nobody else has this run.
         unsafe { free.stock(order).push(S::A::window(first)) }
+    }
+    fn link_mixed(&self, free: &mut FreeFrames<S>, first: Frame, order: Order, leaf: Leaf) {
+        self.set(first, Now::Mixed { order, leaf });
+        // SAFETY: a frame has room for a link, and nobody else has this run.
+        unsafe { free.mixed(order).push(S::A::window(first)) }
     }
     /// Every frame is free, stocked or out, and the table and lists agree on all of them.
     fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
@@ -1358,6 +1682,7 @@ impl<S: Sys> Frames<S> {
             self.look_through(free.untouched, free.top, Frame(free.end), &mut table)?;
             self.check_lists(&free.runs, &table.runs, ListKind::Free)?;
             self.check_lists(&free.stock, &table.stock_runs, ListKind::Stock)?;
+            self.check_lists(&free.mixed, &table.mixed_runs, ListKind::Mixed)?;
             let touched = (free.untouched - self.first.0) + (free.end - free.top.0);
             let sums = free.stocking == Pages(0)
                 && table.stock_spare == free.stock_frames
@@ -1366,7 +1691,7 @@ impl<S: Sys> Frames<S> {
             sums.then_some(()).ok_or(LOST)
         })
     }
-    /// Verifies that every free or stocked list matches the counts recorded in `table`.
+    /// Verifies that every free, stocked, or mixed list matches the counts recorded in `table`.
     #[inline(never)]
     fn check_lists(
         &self,
@@ -1375,13 +1700,16 @@ impl<S: Sys> Frames<S> {
         kind: ListKind,
     ) -> Result<(), &'static str> {
         for (n, (list, &runs)) in (0..).zip(lists.iter().zip(&counts.0)) {
-            let want = match kind {
-                ListKind::Free => Now::Free(n),
-                ListKind::Stock => Now::Stock(Order(n)),
-            };
             let listed = list.walk(|run| {
-                let there = self.now(self.frame_at(run)) == Some(want);
-                there.then_some(()).ok_or(DIFFER)
+                let got = self.now(self.frame_at(run));
+                let matches = match kind {
+                    ListKind::Free => got == Some(Now::Free(n)),
+                    ListKind::Stock => got == Some(Now::Stock(Order(n))),
+                    ListKind::Mixed => {
+                        matches!(got, Some(Now::Mixed { order: Order(m), .. }) if m == n)
+                    }
+                };
+                matches.then_some(()).ok_or(DIFFER)
             });
             if listed? != runs {
                 return Err(DIFFER);
@@ -1426,6 +1754,12 @@ impl<S: Sys> Frames<S> {
             let (n, is_stock) = match self.now(Frame(start)).ok_or(DIFFER)? {
                 Now::Free(n) => (n, false),
                 Now::Stock(Order(n)) => (n, true),
+                Now::Mixed { order, leaf } => {
+                    next = self
+                        .look_mixed(Frame(start), Frame(limit), order, leaf, table)?
+                        .0;
+                    continue;
+                }
                 Now::Stocking(_) => return Err("PAGE: a stock batch is still in flight"),
                 Now::Out => {
                     table.out += 1;
@@ -1463,6 +1797,62 @@ impl<S: Sys> Frames<S> {
         }
         Ok(())
     }
+    /// Verifies a `Now::Mixed` run's alignment, bounds, and every `Free`/`Stock` sub-block inside it.
+    fn look_mixed(
+        &self,
+        Frame(start): Frame,
+        Frame(limit): Frame,
+        Order(n): Order,
+        first_leaf: Leaf,
+        table: &mut Table,
+    ) -> Result<Frame, &'static str> {
+        let len = 1u64 << n;
+        let end = start + len;
+        if n == 0 || !start.is_multiple_of(len) || end > limit {
+            return Err("PAGE: a mixed run is where none can be");
+        }
+        *table.mixed_runs.0.get_mut(usize::from(n)).ok_or(DIFFER)? += 1;
+        let (mut at, mut saw_free, mut saw_stock) = (start, false, false);
+        while at < end {
+            let leaf = if at == start {
+                first_leaf
+            } else {
+                match self.now(Frame(at)).ok_or(DIFFER)? {
+                    Now::Free(k) => Leaf::Free(Order(k)),
+                    Now::Stock(k) => Leaf::Stock(k),
+                    Now::Nothing | Now::Mixed { .. } | Now::Stocking(_) | Now::Out => {
+                        return Err("PAGE: a mixed run has a frame that isn't");
+                    }
+                }
+            };
+            let Order(sub) = leaf.order();
+            let sub_len = 1u64 << sub;
+            let sub_end = at + sub_len;
+            if sub >= n || !at.is_multiple_of(sub_len) || sub_end > end {
+                return Err("PAGE: a mixed run has a frame that isn't");
+            }
+            match leaf {
+                Leaf::Free(_) => {
+                    saw_free = true;
+                    table.spare += sub_len;
+                }
+                Leaf::Stock(_) => {
+                    saw_stock = true;
+                    table.stock_spare.0 += index(sub_len);
+                }
+            }
+            for inner in (at + 1)..sub_end {
+                if self.now(Frame(inner)) != Some(Now::Nothing) {
+                    return Err("PAGE: a mixed run has a frame that isn't");
+                }
+            }
+            at = sub_end;
+        }
+        if !(saw_free && saw_stock) {
+            return Err("PAGE: a mixed run isn't mixed");
+        }
+        Ok(Frame(end))
+    }
     /// All of RAM is in one window, so a place in it says which frame it is.
     pub fn frame_at(&self, place: NonNull<u8>) -> Frame {
         let from = S::A::window(self.start).addr().get();
@@ -1479,7 +1869,12 @@ impl<S: Sys> Frames<S> {
     #[cfg(carrick_planted)]
     pub(crate) fn is_free(&self, frame: Frame) -> bool {
         let run = |n: u8| Frame(frame.0 >> n << n);
-        (0..=LARGEST).any(|n| self.now(run(n)) == Some(Now::Free(n)))
+        (0..=LARGEST).any(|n| {
+            matches!(
+                self.now(run(n)),
+                Some(Now::Free(k)) | Some(Now::Mixed { leaf: Leaf::Free(Order(k)), .. }) if k == n
+            )
+        })
     }
     fn set(&self, frame: Frame, now: Now) {
         self.count_of(frame).store(now.word(), Relaxed)
@@ -1504,7 +1899,7 @@ impl<S: Sys> Frames<S> {
     /// One more has it.
     pub(crate) fn share(&self, frame: Frame) {
         let old = self.count_of(frame).fetch_add(1, Relaxed);
-        let fits = Now::read(old) == Now::Out && old < Now::STOCKING - 1;
+        let fits = Now::read(old) == Now::Out && old < Now::MIXED - 1;
         check(fits, "PAGE: a frame's count is wrong")
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write

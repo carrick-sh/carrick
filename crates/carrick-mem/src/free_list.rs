@@ -51,6 +51,10 @@ impl FreeList {
     pub(crate) fn is_empty(&self) -> bool {
         self.first.is_none()
     }
+    /// First piece on the list, without unlinking it.
+    pub(crate) fn first(&self) -> Option<NonNull<u8>> {
+        self.first.map(NonNull::cast)
+    }
     pub(crate) fn pop(&mut self) -> Option<NonNull<u8>> {
         let piece = self.first?.cast();
         // SAFETY: it is the first.

@@ -93,6 +93,11 @@ fn beside_a_piece<const ONE: bool>() {
     drop(frame);
     over(all)
 }
+fn assert_zeroed<const ONE: bool>(frame: &Frame<ONE>, what: &str) {
+    let mut buf = vec![1u8; carrick_arch::PAGE];
+    frame.bytes().copy_to(&mut buf);
+    assert!(buf.iter().all(|&b| b == 0), "{what}");
+}
 /// CPU 1 claims, touches and commits a stock batch while CPU 0 drains all remaining memory and
 /// asks for one more frame. Under every interleaving CPU 0 gets a zeroed frame and is never refused.
 fn in_flight_stock<const ONE: bool>() {
@@ -117,12 +122,14 @@ fn in_flight_stock<const ONE: bool>() {
     });
     for _ in 0..keep {
         let frame = take::<ONE>().expect("no memory, and a stock batch was in flight");
+        assert_zeroed(&frame, "stocked frame wasn't zero");
         all.push(frame);
     }
     over(all)
 }
 /// Two CPUs claim, touch and commit stock batches concurrently while a third takes and drops frames.
-/// No frame is lost or handed out twice, and `Memory::check` passes in every interleaving.
+/// No frame is lost or handed out twice, every allocated frame is zeros, and `Memory::check` passes
+/// in every interleaving.
 fn stock_and_take<const ONE: bool>() {
     start_with::<ONE>(FEW, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
@@ -143,6 +150,7 @@ fn stock_and_take<const ONE: bool>() {
     for _ in 0..5 {
         let frame = take::<ONE>().expect("plenty of memory");
         assert!(seen.insert(frame.frame()), "frame handed out twice");
+        assert_zeroed(&frame, "frame wasn't zero");
         held.push(frame);
     }
     if let Some(back) = held.pop() {
@@ -152,6 +160,7 @@ fn stock_and_take<const ONE: bool>() {
     drain_here::<Loom<ONE>>(&mut top().lend());
     let again = take::<ONE>().expect("frame came back");
     assert!(seen.insert(again.frame()), "frame handed out twice");
+    assert_zeroed(&again, "reused frame wasn't zero");
     held.push(again);
     over(held)
 }

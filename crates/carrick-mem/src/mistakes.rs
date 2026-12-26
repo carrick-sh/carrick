@@ -791,4 +791,9 @@ carrick_wire::mistakes! {
             says "split between free and stock at top was lost",
         "carrick-ladder a_run_split_between_free_and_stock_is_still_found"
             says "split between free and stock was refused"];
+    /// Mixed `Free + Stock` runs are not tracked in the buddy lists; `find` falls back to scanning
+    /// `free.stock` linearly and exceeds `STEPS_IN_ONE_HOLD` when stock has many 16 KiB pieces.
+    MixedSearchUnbounded => [
+        "carrick-ladder arranged_stock_stays_within_lock_step_bound"
+            says "too many steps in one hold"];
 }

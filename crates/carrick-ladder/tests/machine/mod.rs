@@ -1,5 +1,7 @@
 //! Builds one of the ladder's own kernel files, and starts machines with it.
-use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes_and_look as look_on, run_told};
+use carrick_bare::{
+    End, Shared, TestKernel, TestSpec, build_kernel, passes_on_bell as bell_on, run_told,
+};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -35,16 +37,16 @@ pub fn passes(kernel: &TestKernel, test: &str, rounds: u32) -> End {
     passes_with(kernel, test, 2, rounds)
 }
 pub fn passes_with(kernel: &TestKernel, test: &str, cpus: u32, rounds: u32) -> End {
-    passes_and_look(kernel, test, cpus, rounds, |_, _| {})
+    passes_on_bell(kernel, test, cpus, rounds, |_, _| {})
 }
-pub fn passes_and_look(
+pub fn passes_on_bell(
     kernel: &TestKernel,
     test: &str,
     cpus: u32,
     rounds: u32,
-    after: impl FnOnce(&GuestRam, &End),
+    on_bell: impl Fn(&GuestRam, &Shared) + Send + Sync + 'static,
 ) -> End {
-    let end = alone(|| look_on::<Machine>(kernel, OPTIONS, test, cpus, rounds, after));
+    let end = alone(|| bell_on::<Machine>(kernel, OPTIONS, test, cpus, rounds, on_bell));
     println!("{test}: {end}");
     end
 }

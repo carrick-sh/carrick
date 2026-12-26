@@ -111,23 +111,38 @@ fn control_written_after_it_was_stocked() {
         "a stocked frame wasn't zero",
     );
 }
-/// On KVM, x86-64's 2 MiB stock step writes once to page 0. That faults all 512 host 4 KiB pages
-/// when the host supplies a 2 MiB transparent huge page, and only page 0 when it does not. Either
-/// way page 0 is resident and the rest stays anonymous zero memory.
+/// On KVM, x86-64's 2 MiB stock step writes once to page 0. Inspecting `mincore` on the guest
+/// doorbell right between `UntouchedBatch::touch` and `commit_stock` proves `touch` itself mapped
+/// page 0 (catching `StockTouchSkipped` before `commit_stock` writes its free-list link) and
+/// reports whether the host supplied a 2 MiB transparent huge page (512/512) or smaller pages.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn kvm_stock_step_maps_host_pages() {
     use carrick_arch::PAGE;
     use carrick_wire::Gpa;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Release},
+    };
 
-    machine::passes_and_look(
+    let saw_bell = Arc::new(AtomicBool::new(false));
+    let first_resident = Arc::new(AtomicBool::new(false));
+    let resident_pages = Arc::new(AtomicUsize::new(0));
+    let batch_pages = Arc::new(AtomicUsize::new(0));
+    let (bell, first_res, res, bpages) = (
+        saw_bell.clone(),
+        first_resident.clone(),
+        resident_pages.clone(),
+        batch_pages.clone(),
+    );
+    machine::passes_on_bell(
         &KERNEL,
         "stock_one_batch_for_host_check",
         1,
         1,
-        |ram, end| {
-            let gpa = Gpa(end.out[0]);
-            let pages = usize::try_from(end.out[1]).expect("pages fit in usize");
+        move |ram, shared| {
+            let pages = usize::try_from(shared.out[1].load(Acquire)).expect("pages fit in usize");
+            let gpa = Gpa(shared.out[0].load(Acquire));
             assert_eq!(pages, 512, "x86-64 stock step is 2 MiB (512 pages)");
             let len = pages * PAGE;
             let offset = usize::try_from(gpa.0 - ram.base().0).expect("batch inside guest RAM");
@@ -143,22 +158,30 @@ fn kvm_stock_step_maps_host_pages() {
                 )
             };
             assert_eq!(rc, 0, "mincore failed: {}", std::io::Error::last_os_error());
-            assert_ne!(
-                vec[0] & 1,
-                0,
-                "first page of touched stock batch must be resident"
-            );
-            let resident = vec.iter().filter(|&&b| b & 1 != 0).count();
-            let kind = if resident == pages {
-                "2 MiB huge page"
-            } else {
-                "4 KiB small page(s)"
-            };
-            println!("KVM 2 MiB stock step mapped {resident}/{pages} host pages ({kind})");
-            assert!(
-                resident == pages || resident == 1,
-                "expected either 2 MiB huge page ({pages}) or single 4 KiB page (1), got {resident}"
-            );
+            first_res.store(vec[0] & 1 != 0, Release);
+            res.store(vec.iter().filter(|&&b| b & 1 != 0).count(), Release);
+            bpages.store(pages, Release);
+            bell.store(true, Release);
         },
+    );
+    assert!(
+        saw_bell.load(Acquire),
+        "guest never rang the doorbell after touch"
+    );
+    let pages = batch_pages.load(Acquire);
+    let resident = resident_pages.load(Acquire);
+    let kind = if resident == pages {
+        "2 MiB huge page"
+    } else {
+        "smaller host page(s)"
+    };
+    println!("KVM 2 MiB stock step mapped {resident}/{pages} host pages ({kind})");
+    assert!(
+        first_resident.load(Acquire),
+        "first page of touched stock batch must be resident before commit_stock"
+    );
+    assert!(
+        (1..=pages).contains(&resident),
+        "expected between 1 and {pages} resident host pages, got {resident}"
     );
 }

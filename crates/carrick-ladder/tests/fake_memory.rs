@@ -5773,6 +5773,138 @@ fn stock_without_huge_pages_stays_zero() {
     })
 }
 
+/// Review P1.1: with 16 KiB steps (`Pages(4)`) and 2,047 lone 16 KiB pieces in `free.stock`
+/// (each paired with an allocated 16 KiB buddy so no pair coalesces), sequential faults and a
+/// 2 MiB run request must stay well below `STEPS_IN_ONE_HOLD` (6,000 steps). Also verifies that
+/// freeing one full 2 MiB block's buddies yields a mixed 2 MiB run within the step bound.
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn arranged_stock_stays_within_lock_step_bound() {
+    use carrick_mem::STEPS_IN_ONE_HOLD;
+
+    alone("arranged_stock_stays_within_lock_step_bound", || {
+        once(256 << 20, |cx| {
+            let frames = &memory().frames;
+            assert_eq!(
+                FakeCpu::STOCK_STEP,
+                Pages(4),
+                "test exercises arm64 16 KiB stock steps"
+            );
+            // Align `top` to a multiple of 8 frames (32 KiB) so alternating 4-frame claims form
+            // exact order-2 buddy pairs.
+            let mut tail = Vec::new();
+            loop {
+                let batch = frames.claim_stock(&mut cx.at.lend()).expect("align batch");
+                let first = batch.first().0;
+                let count = batch.pages().0;
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                for _ in 0..count {
+                    tail.push(frames.take(&mut cx.at).expect("drain tail"));
+                }
+                if first.is_multiple_of(8) {
+                    break;
+                }
+            }
+            // Arrange 2,047 lone 16 KiB (`Order(2)`) stock pieces, each paired with an allocated
+            // 16 KiB buddy. Keep each 2 MiB block's buddies grouped so we can later free one full
+            // 2 MiB block to verify mixed-run allocation too.
+            let mut pairs: Vec<Vec<_>> = Vec::with_capacity(2_047);
+            for _ in 0..2_047 {
+                // Claim high half of the 32 KiB pair and allocate it immediately so it stays `Out`.
+                let hi = frames.claim_stock(&mut cx.at.lend()).expect("hi 16 KiB");
+                assert_eq!(hi.pages(), Pages(4));
+                let touched = hi.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                let mut held = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    held.push(frames.take(&mut cx.at).expect("hold hi half"));
+                }
+                pairs.push(held);
+                // Claim low half of the 32 KiB pair and leave it in `free.stock[2]`.
+                let lo = frames.claim_stock(&mut cx.at.lend()).expect("lo 16 KiB");
+                assert_eq!(lo.pages(), Pages(4));
+                let touched = lo.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            // Drain all remaining virgin memory (`[untouched..top)`) into `Out` so allocations
+            // cannot bypass `free.stock` / mixed search via virgin memory.
+            let mut virgin_drain = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > 2_047 * 4 + 64 {
+                let mut run = Array::<u64, Fake>::new();
+                if run.reserve(&mut cx.at, 64 * PAGE / 8).is_ok() {
+                    virgin_drain.push(run);
+                } else {
+                    break;
+                }
+            }
+            let mut extra_singles = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > 2_047 * 4 {
+                extra_singles.push(frames.take(&mut cx.at).expect("drain virgin tail"));
+            }
+            assert_eq!(
+                frames.stock_stats(&mut cx.at.lend()).stocked,
+                Pages(2_047 * 4),
+                "expected 2,047 lone 16 KiB stock pieces"
+            );
+
+            // (a) Write 1,024 pages in order through a `Space` (the reviewer's exact repro:
+            // `first_touch` calls `take_singles(64)` across orders 6..=0).
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 1_024, WRITE).expect("map 4 MiB");
+            let ((), fault_steps) = Fake::longest_hold(|| {
+                for page in 0..1_024u64 {
+                    let va = pages(page, 1).start;
+                    let got = shared_tests::write(cx, &space, va, 1);
+                    assert!(got.is_ok(), "fault {page}: {got:?}");
+                }
+            });
+            println!(
+                "arranged stock (2047 x 16 KiB) 1024 faults: longest hold = {fault_steps} steps"
+            );
+            assert!(
+                fault_steps <= u64::from(STEPS_IN_ONE_HOLD),
+                "too many steps in one hold: {fault_steps} > {STEPS_IN_ONE_HOLD}"
+            );
+            drop(space);
+            cx.drain();
+
+            // (b) Direct 2 MiB run request when no 2 MiB block is completely free: must refuse
+            // cleanly within the step bound.
+            let (refused, big_steps) = Fake::longest_hold(|| {
+                let mut big = Array::<u64, Fake>::new();
+                big.reserve(&mut cx.at, 512 * PAGE / 8)
+            });
+            assert!(refused.is_err(), "no 2 MiB block is free yet");
+            println!("arranged stock 2 MiB refusal: longest hold = {big_steps} steps");
+            assert!(
+                big_steps <= u64::from(STEPS_IN_ONE_HOLD),
+                "too many steps in one hold: {big_steps} > {STEPS_IN_ONE_HOLD}"
+            );
+
+            // (c) Free all 64 allocated 16 KiB halves in one aligned 2 MiB block (pairs 0..128
+            // cover > 2 MiB at the top of RAM) and verify a mixed 2 MiB run is found and claimed
+            // within the step bound.
+            drop(pairs.drain(..128));
+            cx.drain();
+            let (got_big, mixed_steps) = Fake::longest_hold(|| {
+                let mut big = Array::<u64, Fake>::new();
+                big.reserve(&mut cx.at, 512 * PAGE / 8).map(|()| big)
+            });
+            let big = got_big.expect("mixed 2 MiB block must be found once its buddies are free");
+            println!("arranged stock mixed 2 MiB claim: longest hold = {mixed_steps} steps");
+            assert!(
+                mixed_steps <= u64::from(STEPS_IN_ONE_HOLD),
+                "too many steps in one hold: {mixed_steps} > {STEPS_IN_ONE_HOLD}"
+            );
+
+            drop((big, extra_singles, virgin_drain, pairs, tail));
+            cx.drain();
+            nothing_is_out(cx, "arranged stock bound")
+        })
+    })
+}
+
 /// A thread that runs out of memory while an idle CPU holds the last frames in `Now::Stocking`
 /// waits in `Line` and gets a frame once the batch is committed instead of being refused.
 #[test]
