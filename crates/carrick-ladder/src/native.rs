@@ -756,15 +756,6 @@ impl Layer {
         let layers = image.layers().iter().map(Layer::packed);
         layers.collect::<Result<_, _>>().map_err(io::Error::other)
     }
-    /// An archive that isn't packed.
-    fn file(path: &Path) -> io::Result<Layer> {
-        let (size, digest, _) = hash_stream(fs::File::open(path)?)?;
-        Ok(Layer {
-            unpacked: format!("sha256:{digest}"),
-            size,
-            bytes: Box::new(fs::File::open(path)?),
-        })
-    }
     fn of(entries: &[yardstick::Entry]) -> io::Result<Layer> {
         let bytes = yardstick::archive(entries)?;
         Ok(Layer {
@@ -866,14 +857,6 @@ impl Linux {
             }
             more(root)
         })
-    }
-    /// An official image as it is.
-    pub fn of_official(arch: TargetArch, which: Official) -> io::Result<Linux> {
-        Linux::load(arch, Layer::official(arch, which)?, &[])
-    }
-    /// For the same programs as [`Linux::early`], with this archive in the place of their image.
-    pub fn of_archive(arch: TargetArch, early: &Early, archive: &Path) -> io::Result<Linux> {
-        Linux::beside(arch, early, vec![Layer::file(archive)?])
     }
     /// For `against-docker`: these programs at the root of an official image, or alone.
     pub fn to_time(

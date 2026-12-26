@@ -17,7 +17,7 @@
 //! }
 //! ```
 use crate::{CpuOf, LinuxRegs, linux::Early};
-use carrick_arch::{Arch, PAGE, UserVa};
+use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     ByteCount, ChildNews, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
@@ -249,16 +249,21 @@ impl Argument<2> for RoomForNames {
         at.room_for_names(len)
     }
 }
-/// Where mincore(2) says of each page whether it's in memory: a byte for each, one behind the other. Linux looks first whether this begins in
-/// the user half, and whether a byte has a place only once it's written.
+/// Where mincore(2) says of each page whether it's in memory: a byte for each, one behind the other. Linux looks first whether all of them
+/// have a place in the user half, and whether there is memory only as it writes.
 pub struct RoomForPages {
     /// Where the next byte goes.
     next: u64,
 }
 impl RoomForPages {
-    /// EFAULT if it doesn't begin in the user half.
-    pub fn begins(self) -> Result<RoomForPages, Errno> {
-        Arg(self.next).range(0).map(|_| self)
+    /// EFAULT if the bytes of so many pages aren't all in the user half. Even if there is none, it can't be in the kernel's.
+    pub fn for_all(self, Pages(all): Pages) -> Result<RoomForPages, Errno> {
+        let all = if wrong!(OnlyItsBeginningIsInTheHalf) {
+            0
+        } else {
+            all
+        };
+        Arg(self.next).range(all as u64).map(|_| self)
     }
     /// What it says of the next `n` pages, which are the first of these.
     ///
@@ -276,7 +281,9 @@ impl RoomForPages {
             let from = must(from.part(0, n), "at most all of them");
             to.put(&mut cx.at, &cx.me, &from)
         });
-        self.next = self.next.saturating_add(n as u64);
+        if !wrong!(EachLookWritesOverTheLast) {
+            self.next = self.next.saturating_add(n as u64)
+        }
         done.map_err(|why| not_copied(cx, why))
     }
 }
