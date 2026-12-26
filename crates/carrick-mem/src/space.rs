@@ -592,7 +592,7 @@ impl<S: Sys> Layout<S> {
             {
                 Whose::Own
             }
-            whose => whose,
+            whose @ (Whose::Own | Whose::CopyOf(_) | Whose::Shared(_)) => whose,
         };
         Some((whose, rights))
     }
