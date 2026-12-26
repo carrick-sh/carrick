@@ -100,7 +100,10 @@ fn main(start: Start) {
         send(SIGUSR1);
         exit(4)
     }
-    say_end(b"  one that ends its program with 5, and that ends with ", child);
+    say_end(
+        b"  one that ends its program with 5, and that ends with ",
+        child,
+    );
     let child = fork();
     if child == 0 {
         one_comes(0);
