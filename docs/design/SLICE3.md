@@ -70,7 +70,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | List | What goes in | Who notices if you forget |
 |---|---|---|
 | `NOT_YET` in `soft_arm64.rs` | a new test file that can't run on the soft arm64 CPU yet, with the reason | its own test |
-| `docs/linux.md` | the row of each call, and what differs from Linux on purpose | a test for the call, the reviewer for the rest |
+| `docs/linux.md` | an entry for each call, and one for whatever differs from Linux on purpose. Put it beside what it's about, never at the end: two at the same place are a conflict | a test for the call, the reviewer for the rest |
 | the program's record, part `refused` | what your program says without each of its calls | `a_program_without_its_calls_says_so` |
 
 **A call and a program have a file each, and no list** (#4994). Both are in the ladder, and its `src/facts.rs` says how to write them:
