@@ -421,9 +421,13 @@ enum Answer<S: Sys> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CameAlong {
     /// With pages that nobody else had, so they could go back.
+    ///
+    /// Bare: a count of times.
     own: u64,
     /// With pages that others had too. Those can't go back yet, so nobody looks again for them before it's refused. Otherwise it would
     /// look for as long as a program moves such pages to and fro.
+    ///
+    /// Bare: a count of times.
     held: u64,
 }
 impl CameAlong {
