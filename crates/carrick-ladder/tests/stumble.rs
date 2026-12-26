@@ -463,6 +463,11 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        // `clone` writes the child's number into its caller's memory once there is a child: `CLONE_PARENT_SETTID`. If that page is missing,
+        // the caller is ended, and the call has still answered.
+        let is_a_clone = matches!(doing, Doing::Call(number) if call(number) == Call::Clone);
+        let ended = [Noted::NoPage, Noted::Ended, Noted::Answered].map(same);
+        let is_ended = is_ended || (is_a_clone && came == ended);
         // Without the last word, a program goes on without its page.
         let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
@@ -1080,6 +1085,46 @@ fn a_signal_may_come_before_the_end() {
             assert!(came_first, "{signal} never came first: {in_vain:?}");
             println!("{signal} came first, and before that {in_vain:?}")
         }
+    })
+}
+/// `clone` writes the child's number into its caller's memory once it has a child (`CLONE_PARENT_SETTID`), and there may be no memory for
+/// that page. Then the caller is ended, and its call has answered all the same, to nobody (#5105).
+///
+/// Chance seldom finds such a place. It comes last in its `clone`, so this goes to the last place of each `clone` of glibc's.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_clone_may_end_its_caller() {
+    /// No page takes as many steps, and every `clone` takes more.
+    const A_PAGE: u32 = 12;
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "forks_like_glibc");
+        let [program] = &all[..] else {
+            panic!("there is one `forks_like_glibc`")
+        };
+        let mut test = Stumbles::new(1);
+        let its = test.looks_at(program, Stumble::NoMemory, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        let list = its.list.as_ref().expect("it has few places");
+        let errands = list.iter().map(|&place| ((place.who, place.errand), place));
+        let mut last = BTreeMap::new();
+        for (errand, place) in errands.filter(|(_, place)| place.step > A_PAGE) {
+            last.insert(errand, place);
+        }
+        let mut all = BTreeMap::new();
+        for place in last.into_values().map(Spots::At) {
+            let budget = &mut Budget::of_one_in(1);
+            let came = test.stumble(program, Stumble::NoMemory, place, budget);
+            let came = came.unwrap_or_else(|why| panic!("{}: {why}", its.name(place)));
+            *all.entry(came).or_insert(0) += 1
+        }
+        println!("what came of it: {all:?}");
+        assert!(
+            all.contains_key(&Came::Ended),
+            "no `clone` has ended its caller"
+        )
     })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
