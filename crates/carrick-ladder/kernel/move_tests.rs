@@ -2,7 +2,7 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
-    shared_tests::{alone, fork, read, write},
+    shared_tests::{alone, fork, glances, read, write},
     space_tests::{Active, READ, Space, WRITE, extend, first_in, map, range, relocate, unmap, va},
 };
 use carrick_arch::{Access, Arch, PAGE, UserVa, VaRange};
@@ -20,6 +20,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_move_to_the_next_pages" => alone(cx, a_move_to_the_next_pages),
         "a_longer_mapping_is_one" => alone(cx, a_longer_mapping_is_one),
         "a_touch_beside_a_move" => a_touch_beside_a_move(cx),
+        "new_pages_stay_out_of_a_move" => new_pages_stay_out_of_a_move(cx),
         "moves_in_time" => moves_in_time(cx),
         _ => return false,
     }
@@ -377,6 +378,186 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
         cx.meet();
         cx.round_done()
     }
+}
+
+/// What is mapped where a touch comes beside a move.
+pub struct Around<'a> {
+    pub maps: &'a dyn Fn(&mut Cx, &Space, VaRange),
+    /// What a page of it holds until somebody writes to it.
+    pub begins: &'a dyn Fn(usize) -> u8,
+    /// The touch only reads.
+    pub reads: bool,
+}
+/// So many pages are mapped, and the test takes them for numbers from 0 on. Those in the [`MIDDLE`] move away.
+pub const MAPPED: usize = 3 * BLOCK;
+/// The first one that moves, and how many do. They leave some of the first block where it is, and of the last one too.
+const MIDDLE: (usize, usize) = (6, 2 * BLOCK + 2);
+const MIDDLES_END: usize = MIDDLE.0 + MIDDLE.1;
+/// Where the other one touches a page: before those that move, and behind them.
+const BESIDE: [usize; 2] = [4, MIDDLES_END + 1];
+/// Which pages somebody has written to before. The four that are right before the touch bring as many new ones. The first block and the
+/// last one have pages that stay. Of those that move, each block has one, or only the second one has.
+const BEFORE: [&[usize]; 2] = [
+    &[
+        0,
+        1,
+        2,
+        3,
+        MIDDLE.0,
+        100,
+        BLOCK + 100,
+        MIDDLES_END - 1,
+        2 * BLOCK + 100,
+    ],
+    &[0, 1, 2, 3, BLOCK + 100, 2 * BLOCK + 100],
+];
+#[derive(Clone, Copy, Debug)]
+enum When {
+    /// In the middle of this step. So it's in line, and comes right after that. Behind the last step nothing is left to move, but the
+    /// mapping hasn't moved yet.
+    Step(usize),
+    /// When the move gives way for this time. Before its first step it does that too, while it gets ready.
+    Pause(usize),
+}
+/// How many pages further on in its 2 MiB the new place begins, which of [`BEFORE`] are there, and when the other one comes.
+const WHEN: [(usize, usize, When); 12] = [
+    (0, 0, When::Step(0)),
+    (0, 0, When::Step(1)),
+    (0, 0, When::Step(2)),
+    (0, 0, When::Pause(0)),
+    (0, 1, When::Pause(0)),
+    (3, 0, When::Step(0)),
+    (3, 0, When::Step(1)),
+    (3, 0, When::Step(2)),
+    (3, 0, When::Pause(0)),
+    (3, 0, When::Pause(1)),
+    (3, 1, When::Pause(0)),
+    (3, 1, When::Pause(1)),
+];
+/// So many rounds have each of them on both sides of what moves, and with the new place above the old one and below it.
+pub const BESIDE_A_MOVE: u32 = 4 * WHEN.len() as u32;
+/// One CPU moves the middle of a mapping away. In between, another CPU touches a page right beside that, which is in the same mapping and in
+/// the same 2 MiB, and gets some more pages with it. None of them is one that moves. So the move goes on to its end, the old place is
+/// empty, and at the new one each page is what it was.
+pub fn beside_a_move(cx: &mut Cx, met: &'static Meeting, around: &Around<'_>) {
+    let rounds = cx.rounds();
+    let has_all = rounds >= BESIDE_A_MOVE || cfg!(miri);
+    assert!(has_all, "too few rounds");
+    let mut mover = (cx.cpu.0 == 0).then(|| met.stays(rounds));
+    let mut other = (cx.cpu.0 == 1).then(|| met.comes(rounds));
+    for round in 0..rounds as usize {
+        let (shift, before, when) = WHEN[round / 4 % WHEN.len()];
+        let (goes_up, touched) = (round & 1 != 0, BESIDE[round / 2 % 2]);
+        let name = (goes_up, shift, touched, before, when);
+        let (first, len) = MIDDLE;
+        let (base, to) = if goes_up {
+            (0, 4 * BLOCK)
+        } else {
+            (4 * BLOCK, 0)
+        };
+        let to = to + first + shift;
+        // Where a page is after the move.
+        let at = |page: usize| match page.checked_sub(first) {
+            Some(n) if n < len => place(to + n),
+            _ => place(base + page),
+        };
+        let space = Active::shared(cx);
+        if mover.is_some() {
+            (around.maps)(cx, &space, pages(base, MAPPED));
+            for page in BEFORE[before] {
+                let done = write(cx, &space, place(base + page), byte(*page));
+                done.expect("it may be written");
+            }
+        }
+        cx.meet();
+        if let Some(met) = &mut mover {
+            let (there, nth) = match when {
+                When::Step(nth) => (Place::Counts(Count::Flush), nth),
+                When::Pause(nth) => (Place::Pauses, nth),
+            };
+            let mut been = 0;
+            let stays = || {
+                if been == nth {
+                    met.stay()
+                }
+                been += 1;
+                false
+            };
+            let done = OneEach::during_if(there, stays, || {
+                let from = pages(base + first, len);
+                relocate(cx, &space, from, pages(to, len), Leaves::Nothing)
+            });
+            assert_eq!(done, Ok(()), "a move, {name:?}")
+        } else if let Some(met) = &mut other {
+            met.wait();
+            let mut touch = || {
+                if around.reads {
+                    let is = read(cx, &space, at(touched)).expect("it may be read").0;
+                    assert_eq!(is, (around.begins)(touched), "page {touched}, {name:?}")
+                } else {
+                    let done = write(cx, &space, at(touched), byte(touched));
+                    done.expect("it may be written");
+                }
+            };
+            if let When::Step(_) = when {
+                let mut waits = false;
+                let in_line = || {
+                    waits = true;
+                    met.come()
+                };
+                OneEach::during(Place::FallsAsleep, in_line, touch);
+                assert!(waits, "it comes in the middle of a step, {name:?}")
+            } else {
+                touch();
+                met.come()
+            }
+        }
+        cx.meet();
+        // The beginning and the end of what moves.
+        let ends = || (first..first + 64).chain(MIDDLES_END - 64..MIDDLES_END);
+        if cx.cpu.0 < 2 {
+            let old = ends().find(|page| glances(place(base + page)).is_some());
+            assert_eq!(old, None, "the old place is empty, {name:?}");
+            if touched < first {
+                let next = glances(at(touched + 1));
+                assert_eq!(next, Some((around.begins)(touched + 1)), "what comes too")
+            }
+        }
+        cx.meet();
+        if mover.is_some() {
+            let is_written =
+                |page: &usize| BEFORE[before].contains(page) || *page == touched && !around.reads;
+            for page in ends()
+                .chain([touched, MIDDLES_END])
+                .chain(BEFORE[before].iter().copied())
+            {
+                let is = read(cx, &space, at(page)).expect("it may be read").0;
+                let was = if is_written(&page) {
+                    byte(page)
+                } else {
+                    (around.begins)(page)
+                };
+                assert_eq!(is, was, "page {page} after a move, {name:?}")
+            }
+            unmap(cx, &space, pages(0, 8 * BLOCK)).expect("room")
+        }
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+fn new_pages_stay_out_of_a_move(cx: &mut Cx) {
+    static MET: Meeting = Meeting::new("a touch brings new pages beside a move");
+    let around = Around {
+        maps: &|cx, space, all| {
+            map(cx, space, Some(all.start), all.pages.0, WRITE).expect("room");
+        },
+        begins: &|_| 0,
+        reads: false,
+    };
+    beside_a_move(cx, &MET, &around)
 }
 
 /// How long one CPU takes to move 32 MiB that somebody has touched, while the others have the space too: to the same place in 2 MiB,
