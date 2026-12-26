@@ -1273,4 +1273,156 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (1, 0, failed));
         lending.ends()
     }
+    /// Each round begins behind the input that was served last, so an earlier input cannot starve a later one.
+    #[test]
+    fn inputs_take_fair_turns() {
+        let (tap, mut woken) = Tap::new().unwrap();
+        let (a1, mut a_writer) = lent(&tap);
+        let (b1, mut b_writer) = lent(&tap);
+        let a2 = again(&tap, &a1);
+        let a3 = again(&tap, &a1);
+        let lending = Lending::without_a_thread(tap.clone());
+        // Queue A, B, A, A with bytes ready on both inputs before the tap thread starts.
+        lending.recv_most(1, &a1, 2);
+        lending.recv_most(2, &b1, 2);
+        lending.recv_most(3, &a2, 2);
+        lending.recv_most(4, &a3, 2);
+        a_writer.write_all(b"a1a2a3").unwrap();
+        b_writer.write_all(b"b1").unwrap();
+
+        let its = tap.clone();
+        let thread = thread::spawn(move || its.run(&mut woken));
+        let lending = Lending {
+            thread: Some(thread),
+            ..lending
+        };
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let (slot, len, err) = lending.kernel.hears();
+            assert_eq!((len, err), (2, None));
+            order.push(slot);
+        }
+        assert_eq!(
+            order,
+            [1, 2, 3, 4],
+            "the first input took every turn before the second"
+        );
+        lending.ends()
+    }
+    /// Stopping 200 programs during hanging reads drops unmatchable descriptors immediately and bounds matchable ones.
+    #[test]
+    fn stopped_programs_bound_kept_descriptors() {
+        const STOPPED: usize = 200;
+
+        let count_open = |writers: &mut [PipeWriter]| -> usize {
+            writers
+                .iter_mut()
+                .filter(|writer| match (&**writer).write(b"z") {
+                    Ok(_) => true,
+                    Err(why) if why.kind() == ErrorKind::WouldBlock => true,
+                    Err(why) if why.kind() == ErrorKind::BrokenPipe => false,
+                    Err(why) => panic!("unexpected pipe write error: {why}"),
+                })
+                .count()
+        };
+
+        // 1. 200 unmatchable (`Place::Unique`) inputs: none stays open once its read returns.
+        let (tap, _) = Tap::new().unwrap();
+        let mut unique_writers = Vec::with_capacity(STOPPED);
+        for _ in 0..STOPPED {
+            let (reader, mut writer) = pipe().unwrap();
+            dont_block(&writer).unwrap();
+            let loan = tap
+                .lend_placed(File::from(OwnedFd::from(reader)), Place::Unique)
+                .unwrap();
+            let lending = Lending::without_a_thread(tap.clone());
+            lending.recv(1, &loan);
+            let reading = hangs(&tap, &loan);
+            lending.hang_up(2, &loan);
+            assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
+            assert_eq!(lending.kernel.hears(), (2, 0, None));
+            drop(loan);
+            writer.write_all(b"lost").unwrap();
+            reading.join().unwrap();
+            unique_writers.push(writer);
+        }
+        assert_eq!(
+            count_open(&mut unique_writers),
+            0,
+            "unmatchable inputs kept descriptors open after their read returned"
+        );
+
+        // 2. 200 matchable pipes: only a bounded number stay open while the machine lives.
+        let (tap, _) = Tap::new().unwrap();
+        let mut matchable_writers = Vec::with_capacity(STOPPED);
+        for _ in 0..STOPPED {
+            let (reader, mut writer) = pipe().unwrap();
+            dont_block(&writer).unwrap();
+            let loan = tap.lend(File::from(OwnedFd::from(reader))).unwrap();
+            let lending = Lending::without_a_thread(tap.clone());
+            lending.recv(1, &loan);
+            let reading = hangs(&tap, &loan);
+            lending.hang_up(2, &loan);
+            assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
+            assert_eq!(lending.kernel.hears(), (2, 0, None));
+            drop(loan);
+            writer.write_all(b"kept").unwrap();
+            reading.join().unwrap();
+            matchable_writers.push(writer);
+        }
+        let open = count_open(&mut matchable_writers);
+        assert!(
+            open > 0 && open <= 16,
+            "expected a bounded number of kept descriptors (1..=16), found {open}"
+        );
+    }
+    /// If the front waiter changes between `poll` and `read`, `read` returns without touching the next descriptor.
+    #[test]
+    fn read_asks_again_when_first_in_line_changed() {
+        // 1. Even with bytes present, `read(&one)` does not read from `same` once `one` is gone.
+        let (tap, _) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
+        lending.recv(1, &one);
+        lending.recv(2, &same);
+        lending.hang_up(3, &one);
+        assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
+        assert_eq!(lending.kernel.hears(), (3, 0, None));
+        writer.write_all(b"untouched").unwrap();
+        tap.read(&one, &mut Vec::new());
+        assert_eq!(
+            lending.kernel.hears_within(Duration::ZERO),
+            None,
+            "read used a descriptor that poll did not name"
+        );
+        tap.read(&same, &mut Vec::new());
+        lending.has(2, b"untouched");
+
+        // 2. With an empty blocking pipe, `read(&one)` returns immediately instead of hanging on `same`.
+        let (tap, _) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
+        lending.recv(1, &one);
+        lending.recv(2, &same);
+        lending.hang_up(3, &one);
+        assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
+        assert_eq!(lending.kernel.hears(), (3, 0, None));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (its, stale) = (tap.clone(), one.clone());
+        let reader = thread::spawn(move || {
+            its.read(&stale, &mut Vec::new());
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(Duration::from_secs(20)).is_err() {
+            let _ = writer.write_all(b"unblock");
+            let _ = reader.join();
+            panic!("read hung on a descriptor that poll did not name");
+        }
+        reader.join().unwrap();
+        writer.write_all(b"for second").unwrap();
+        tap.read(&same, &mut Vec::new());
+        lending.has(2, b"for second");
+    }
 }

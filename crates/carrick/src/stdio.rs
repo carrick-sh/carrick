@@ -1041,4 +1041,41 @@ pub(crate) mod tests {
             );
         }
     }
+    /// `> log 2>&1` (cloned open file) and `>> log 2>> log` (same file opened twice) must stay one output stream.
+    #[test]
+    fn outputs_to_one_file_are_one_stream() {
+        let pid = std::process::id();
+        let path_a = std::env::temp_dir().join(format!("carrick-stdio-out-a-{pid}"));
+        let path_b = std::env::temp_dir().join(format!("carrick-stdio-out-b-{pid}"));
+        drop(std::fs::remove_file(&path_a));
+        drop(std::fs::remove_file(&path_b));
+        let write_one = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path_a)
+            .unwrap();
+        let write_clone = write_one.try_clone().unwrap();
+        let append_one = File::options().append(true).open(&path_a).unwrap();
+        let append_two = File::options().append(true).open(&path_a).unwrap();
+        let other_file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path_b)
+            .unwrap();
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+
+        assert!(
+            are_one(&write_one, &write_clone).unwrap(),
+            "outputs to the same file became two streams (> log 2>&1)"
+        );
+        assert!(
+            are_one(&append_one, &append_two).unwrap(),
+            "outputs to the same file became two streams (>> log 2>> log)"
+        );
+        assert!(
+            !are_one(&write_one, &other_file).unwrap(),
+            "two distinct output files matched as one stream"
+        );
+    }
 }
