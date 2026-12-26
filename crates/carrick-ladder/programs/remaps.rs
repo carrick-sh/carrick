@@ -36,10 +36,14 @@ const PRIVATE: u64 = 0x2;
 const FIXED: u64 = 0x10;
 const ANONYMOUS: u64 = 0x20;
 const NO_RESERVE: u64 = 0x4000;
-/// No computer that runs this has so much memory. The user half has four times as much.
+/// No computer that runs this has so much memory. The user half has at least four times as much.
 const TOO_MUCH: u64 = 1 << 45;
-/// The first address behind the user half, but for a page that Linux keeps free on x86-64.
-const END: u64 = number((1 << 47) - P, 1 << 48);
+/// From here on no address is a program's, whatever CPU it has. An x86-64 CPU with five levels of page tables gives it 2^56 bytes, but for
+/// a page that Linux keeps free, and arm64 has up to 2^52. With four levels, or 48 bits, this is only further outside.
+///
+/// 2^47 and 2^48 aren't enough here. Linux gives out nothing above them by itself, but a program may name such an address, and this one does.
+/// On some of GitHub's machines a move to 2^47 worked, and then a shorter length took the program's own stack away (#5056).
+const END: u64 = number((1 << 56) - P, 1 << 52);
 
 /// Nothing is there, and there is room behind it for `TOO_MUCH`.
 const LOW: u64 = 1 << 40;
