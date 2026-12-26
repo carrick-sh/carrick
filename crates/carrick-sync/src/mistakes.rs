@@ -214,6 +214,24 @@ carrick_wire::mistakes! {
     /// A timer goes ahead of those that were set earlier for the same moment.
     EqualTimerGoesFirst => ["carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
         says "[5, 5, 5, 5]"];
+    /// A state reports `is_over` while a waiter could still go.
+    OverTooSoon => ["carrick-sync model::threads::many::a_wake_that_is_over"
+        says "I2: somebody waits for what is there"];
+    /// `settle` never asks `State::is_over`, so waking one scans the whole queue.
+    OverIsNeverAsked => ["carrick-sync gate::tests::a_wake_of_one_looks_at_few"
+        says "waking one of 1000 looked at"];
+    /// A timer descends the wrong branch of the clock's tree.
+    ATimeTakesTheWrongSide => [
+        "carrick-sync model::objects::many::timers_in_any_order"
+            says "I2: a clock's queue is out of order",
+        "carrick-sync gate::tests::random_clock_matches_a_list"
+            says "I2: somebody waits for what is there"];
+    /// Removing an equal-deadline timer with two children picks a later equal node as its replacement.
+    EqualTimesChangePlaces => ["carrick-sync gate::tests::random_clock_matches_a_list"
+        says "wrong firing order"];
+    /// The clock's tree never rebalances after an insert or removal.
+    ClockTreeNeverBalances => ["carrick-sync gate::tests::a_time_finds_its_place"
+        says "limit 32"];
     /// Not in this crate: a personality that looks at its signals, and then clears the alert.
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];

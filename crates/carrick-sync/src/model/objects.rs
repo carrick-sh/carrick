@@ -51,6 +51,7 @@ scenarios! {
     equal_timers_in_the_order_they_came = equal_timers_in_the_order_they_came(), None;
     timers_set_and_cancelled = timers_set_and_cancelled(), None;
     earlier_timer_while_ticking = earlier_timer_while_ticking(), None;
+    timers_race_set_cancel_and_tick = timers_race_set_cancel_and_tick(), None;
 }
 stops! {
     gate_dropped_with_an_object_enrolled = gate_dropped(),
@@ -1122,4 +1123,35 @@ fn earlier_timer_while_ticking<const ONE: bool>() {
     w.clock(0).tick(&mut top(), Ticks(9));
     drain();
     assert_eq!(log.calls(), 1);
+}
+/// One CPU cancels the middle timer while another sets an earlier one and a third ticks past it.
+fn timers_race_set_cancel_and_tick<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let (a, log_a) = alarm::<ONE>();
+    let (b, log_b) = alarm::<ONE>();
+    let (c, log_c) = alarm::<ONE>();
+    let (d, log_d) = alarm::<ONE>();
+    w.clock(0)
+        .enrol(&mut top(), &a, |a: &Alarm<ONE>| &a.node, Ticks(7));
+    w.clock(0)
+        .enrol(&mut top(), &b, |a: &Alarm<ONE>| &a.node, Ticks(5));
+    w.clock(0)
+        .enrol(&mut top(), &c, |a: &Alarm<ONE>| &a.node, Ticks(9));
+    // `a` (7) is the root with two children (`b` at 5 and `c` at 9).
+    let cancel = go!([w, a] w.clock(0).withdraw(&mut top(), &a.node));
+    let add_early = go!([w, d] {
+        w.clock(0)
+            .enrol(&mut top(), &d, |a: &Alarm<ONE>| &a.node, Ticks(3));
+    });
+    let next = w.clock(0).tick(&mut top(), Ticks(5));
+    drain();
+    let cancelled = join(cancel);
+    join(add_early);
+    assert!(cancelled.is_none() && log_a.calls() == 0);
+    // Advance past all remaining deadlines and verify exact firing counts.
+    let end = w.clock(0).tick(&mut top(), Ticks(9));
+    drain();
+    assert!(next.is_none_or(|n| n > Ticks(5)));
+    assert_eq!(end, None);
+    assert_eq!((log_b.calls(), log_c.calls(), log_d.calls()), (1, 1, 1));
 }
