@@ -39,9 +39,13 @@ pub const RUN: [Part; 7] = [
             ladder("kernel"),
             ladder("kernel_exec"),
             ladder("line"),
+            ladder("load"),
             ladder("stacks"),
         ],
-        long: &[(ladder("children"), "storm")],
+        long: &[
+            (ladder("children"), "storm"),
+            (ladder("children"), "two_parents_end_at_the_same_moment"),
+        ],
         libraries: &[],
     },
     Part {
@@ -58,7 +62,7 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("load"), ladder("shared")],
+        files: &[ladder("shared")],
         long: &[],
         libraries: &[],
     },
