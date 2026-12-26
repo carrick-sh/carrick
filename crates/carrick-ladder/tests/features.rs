@@ -94,8 +94,10 @@ fn a_call_that_works_is_no_gap() {
     alone("a_call_that_works_is_no_gap", || {
         let mut host = boot_linux(2);
         let end = Step::Call([x86_64::SYS_EXIT_GROUP.into(), 0, 0]);
-        // `exit_group` is in every program anyway.
-        for (job, call) in (1..).zip(WRITTEN.iter().filter(|call| **call != Call::ExitGroup)) {
+        // `exit_group` is in every program anyway. And `pause` would sleep for ever, because no handler comes: that it works says
+        // `cuts::only_a_handler_ends_a_sleep` in `fake_linux.rs`.
+        let asked = |call: &&Call| ![Call::ExitGroup, Call::Pause].contains(*call);
+        for (job, call) in (1..).zip(WRITTEN.iter().filter(asked)) {
             let (n, _) = x86_64::CALLS
                 .iter()
                 .find(|(_, one)| one == call)

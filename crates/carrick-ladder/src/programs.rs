@@ -716,7 +716,8 @@ pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static C
     cases.filter(move |case| case.spec().is_for(arch))
 }
 static OTHERWISE_IN_A_CHILD: LazyLock<Vec<Case>> = LazyLock::new(|| {
-    let its = facts::cases().filter(|facts| facts.otherwise_in_a_child.is_some());
+    // Nobody asks about a case in a child before it's due: `ask::in_a_child`.
+    let its = facts::cases().filter(|facts| facts.is_due() && facts.otherwise_in_a_child.is_some());
     let in_a_child = its.map(|facts| Case {
         name: format!("{}-in-a-child", facts.case.name).leak(),
         brings: &[],

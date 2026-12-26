@@ -49,16 +49,16 @@ fn pid(number: u32) -> Pid {
     Pid::new(number).expect("a number")
 }
 /// Each ends with its own number.
-fn has_ended(number: u32) -> Got {
+pub fn has_ended(number: u32) -> Got {
     let code = ExitCode::new(number).expect("a code");
     Got::Child(pid(number), Status::Exited(code))
 }
 /// As `wait4` waits without any options.
-fn usual() -> WaitOptions {
+pub fn usual() -> WaitOptions {
     WaitOptions::from_arg(0).expect("no option")
 }
 /// `WNOHANG`
-fn at_once() -> WaitOptions {
+pub fn at_once() -> WaitOptions {
     WaitOptions::from_arg(1).expect("a good one")
 }
 /// `WNOWAIT` and `WEXITED`
@@ -67,7 +67,7 @@ fn only_looks() -> WaitOptions {
     how
 }
 /// So this signal waits from now on, and its children's do too.
-fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, signal: Signal) {
+pub fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, signal: Signal) {
     let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
     (its.member().signals).changes_mask(&mut cx.at, Some(change), &thread);
 }
@@ -86,7 +86,7 @@ fn everybody_was_heard_of<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<
 }
 
 /// Runs `first` as process 1, to its end and to everybody else's.
-fn runs<const ONE: bool>(first: Program<Loom<ONE>>) {
+pub fn runs<const ONE: bool>(first: Program<Loom<ONE>>) {
     start::<ONE>(add);
     let first = launch(kernel::<ONE>(), first);
     run_the_first::<ONE>();
@@ -96,7 +96,7 @@ fn runs<const ONE: bool>(first: Program<Loom<ONE>>) {
     nothing_is_left::<ONE>()
 }
 /// Whoever has started runs to the end on another CPU, and everybody whom it starts. Each has only its family still to leave.
-fn all_but_leave<const ONE: bool>() -> Vec<Leaves> {
+pub fn all_but_leave<const ONE: bool>() -> Vec<Leaves> {
     put_off(|| {
         beside::<ONE>(run_all::<ONE>);
         join_the_last::<ONE>()
@@ -109,7 +109,7 @@ fn leaves(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
 }
 /// On a CPU of its own. What comes back has to stay until that one has stopped, or it would have all of that to give back too.
 #[must_use]
-fn leaves_beside<const ONE: bool>(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
+pub fn leaves_beside<const ONE: bool>(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
     beside::<ONE>(move || now(&mut top().lend()));
     rest
 }

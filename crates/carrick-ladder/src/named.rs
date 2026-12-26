@@ -6,6 +6,7 @@
 //! ways, and the first one ends the test. So its list names the place too, and with the mistake the test goes there and nowhere else:
 //! [`Spot`].
 use crate::{
+    early::{Image, SLICES},
     facts::{self, Stumbles},
     programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
 };
@@ -34,7 +35,7 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 3] = [
+const BY_CASE: [ByCase; 4] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -49,6 +50,11 @@ const BY_CASE: [ByCase; 3] = [
         test: "carrick-ladder memory_may_run_out_anywhere",
         cases: stumble,
         names: Names::APlace,
+    },
+    ByCase {
+        test: "carrick-ladder cases_that_run_already",
+        cases: run_already,
+        names: Names::ACase,
     },
 ];
 /// Each case of a program from the manual pages that has to pass.
@@ -80,6 +86,15 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
     let its = NAMES.map(|name| case(name).expect("it is on the list"));
     its.to_vec()
 }
+/// They are of a slice that isn't done, and carrick runs them all the same. All are in images of our own.
+pub fn run_already(arch: TargetArch) -> Vec<&'static Case> {
+    run_in(arch, |image| !matches!(image, Image::Official(_)))
+}
+/// Those in these images: [`Early::run`](crate::early::Early::run).
+pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static Case> {
+    let slices = SLICES.iter().filter(|early| which(early.image));
+    slices.flat_map(|early| early.run(arch)).collect()
+}
 /// They stumble in a pull request: `tests/stumble.rs`.
 pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here = facts::names(|its| match its.stumbles {
@@ -88,7 +103,9 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);
-    slice_2(arch).filter(its).collect()
+    // Those of the small image come along, though their slice isn't done.
+    let later = run_in(arch, |image| image == Image::Small);
+    slice_2(arch).chain(later).filter(its).collect()
 }
 
 /// Where a mistake shows, as a list and the test's own words have it: `again at Clone`, or `again from Clone on` if it happens there and
@@ -279,6 +296,9 @@ mod tests {
         );
         // The kernel says so, in whichever case.
         assert_eq!(named(MANUAL, "two children have one turn"), None);
+        let already = "carrick-ladder cases_that_run_already";
+        let stack = "other_stack: not as on Linux";
+        assert_eq!(named(already, stack), Some("other_stack"));
         // This one doesn't go through cases by itself.
         assert_eq!(named("carrick-ladder thousand", heirs), None);
         // Here the case alone isn't enough.
