@@ -1312,6 +1312,10 @@ fn no_hold_is_long() {
                 },
             );
             assert_eq!(undone, Err(Errno::EIO));
+            // Also keep 63 closed low slots before exec so `drop_closed_low` is timed on a full table.
+            for n in 1..64.min(MANY) {
+                assert_eq!(child.close(at, fd(n)), Ok(()));
+            }
             short(at, "an exec", |at| close_for_exec(at, &child));
             assert!(child.get(at, fd(MANY / 2)).is_err() && files.get(at, fd(MANY / 2)).is_ok());
             short(at, "close_range", |at| {
@@ -1665,8 +1669,13 @@ fn a_closed_low_number_keeps_its_place() {
                     );
                     assert_eq!(names(at, &child, &all), [(0, 0), (1, 1), (2, 2)]);
 
-                    // Exec cost: `close_for_exec` on the table with 37 closed low slots takes 0 pieces
-                    // and the exact same number of lock holds as on `child` (which has 0 closed slots).
+                    // Exec cost: `close_for_exec` takes 0 new pieces, walks only open descriptors
+                    // (0 extra lock holds for closed low slots), and gives back all closed low
+                    // places (including any newly closed close-on-exec low descriptor).
+                    assert_eq!(
+                        files.dup_over(at, fd(0), fd(10), high_limit, CLOSES),
+                        Ok(fd(10))
+                    );
                     let count_exec_holds = |at: &mut At<'_, Top>, table: &Files<Fake>| {
                         let mut holds = 0usize;
                         let before_exec = pieces();
@@ -1678,18 +1687,32 @@ fn a_closed_low_number_keeps_its_place() {
                             },
                             || close_for_exec(at, table),
                         );
-                        assert_eq!(
-                            pieces(),
-                            before_exec,
+                        assert!(
+                            pieces() <= before_exec,
                             "close_for_exec takes no table pieces (pieces())"
                         );
                         holds
                     };
-                    let child_holds = count_exec_holds(at, &child);
+                    // `files` has 3 surviving fds (0, 1, 2), 1 close-on-exec fd (10), and 36 closed low slots;
+                    // `child` holds 3 open descriptors (0, 1, 2) and 0 closed slots.
                     let parent_holds = count_exec_holds(at, &files);
+                    drain(at);
                     assert_eq!(
-                        parent_holds, child_holds,
+                        table_pieces() - before_table,
+                        6,
+                        "close_for_exec gives back all closed low places (3 left in files + 3 in child)"
+                    );
+                    // Now `files` has only 0, 1, 2 (same as `child`); walking takes the exact same holds.
+                    let child_holds = count_exec_holds(at, &child);
+                    let parent_after_holds = count_exec_holds(at, &files);
+                    assert_eq!(
+                        parent_holds,
+                        child_holds + 1,
                         "closed low numbers cost no extra lock holds at exec"
+                    );
+                    assert_eq!(
+                        parent_after_holds, child_holds,
+                        "after exec, lock holds match a fresh table"
                     );
 
                     // Dropping both tables frees every OpenFile (pool().live()) and every table slot

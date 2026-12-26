@@ -298,6 +298,8 @@ struct Table<S: Sys> {
     all: Taken<S>,
     /// Bit `n` is set iff descriptor `n < KEPT_BELOW` is free (absent from `all` or `Entry::Closed`).
     free_low: u64,
+    /// Bit `n` is set iff descriptor `n < KEPT_BELOW` is currently kept as `Entry::Closed` in `all`.
+    kept_closed: u64,
     /// How many of them are only reserved.
     ///
     /// Bare: a count of numbers.
@@ -659,13 +661,14 @@ impl<S: Sys> Files<S> {
         Some(from)
     }
 
-    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up. It needs
-    /// no memory. The process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
-    /// Says where the next stretch begins.
+    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec, from this number up,
+    /// and gives back every closed low descriptor place kept since the last exec. It needs no memory. The process
+    /// has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own. Says where
+    /// the next stretch begins.
     ///
     /// So no fork is half way through the table either. If one ever is, it hears of these as of any other close.
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>, first: Fd) -> Option<Fd> {
-        self.walk(at, first, |table, fd| {
+        let next = self.walk(at, first, |table, fd| {
             let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
             if closes && !wrong!(ExecClosesNothing)
                 || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
@@ -673,12 +676,18 @@ impl<S: Sys> Files<S> {
                 drop(if wrong!(NoCopyHearsOfAnExec) {
                     table.mark_free(fd);
                     table.all.remove(&fd)
-                } else {
+                } else if wrong!(AClosedLowNumberSurvivesAnExec) {
                     table.remove(fd)
+                } else {
+                    table.remove_for_exec(fd)
                 })
             }
             ControlFlow::Continue(())
-        })
+        });
+        if next.is_none() && !wrong!(AClosedLowNumberSurvivesAnExec) {
+            self.table.with(at, |table, _| table.drop_closed_low());
+        }
+        next
     }
     /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
     /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
@@ -823,6 +832,7 @@ impl<S: Sys> Table<S> {
         Table {
             all: Map::new(),
             free_low: u64::MAX,
+            kept_closed: 0,
             reserved: 0,
             copies: Map::new(),
         }
@@ -830,11 +840,19 @@ impl<S: Sys> Table<S> {
     fn mark_taken(&mut self, fd: Fd) {
         if let Some(bit) = low_bit(fd) {
             self.free_low &= !bit;
+            self.kept_closed &= !bit;
         }
     }
     fn mark_free(&mut self, fd: Fd) {
         if let Some(bit) = low_bit(fd) {
             self.free_low |= bit;
+            self.kept_closed &= !bit;
+        }
+    }
+    fn mark_kept_closed(&mut self, fd: Fd) {
+        if let Some(bit) = low_bit(fd) {
+            self.free_low |= bit;
+            self.kept_closed |= bit;
         }
     }
     /// Each copy that has this number if this table has it.
@@ -908,6 +926,36 @@ impl<S: Sys> Table<S> {
         }
         self.take_out(fd)
     }
+    /// Removes an open descriptor at `execve` without keeping a closed low slot behind.
+    fn remove_for_exec(&mut self, fd: Fd) -> Option<Entry<S>> {
+        if self.descriptor(fd).is_err() {
+            return None;
+        }
+        let gone = self.all.remove(&fd)?;
+        if !wrong!(ACopyKeepsWhatWasClosed) {
+            self.each_copy(fd, |copy| drop(copy.remove(&fd)))
+        }
+        self.mark_free(fd);
+        Some(gone)
+    }
+    /// Gives back every closed low descriptor slot kept in `all` (at most `KEPT_BELOW` = 64).
+    fn drop_closed_low(&mut self) {
+        let mut kept = self.kept_closed;
+        if kept == 0 {
+            return;
+        }
+        self.kept_closed = 0;
+        while kept != 0 {
+            let n = kept.trailing_zeros();
+            kept &= kept.wrapping_sub(1);
+            let fd = must(Fd::new(u64::from(n)), "below KEPT_BELOW is a descriptor");
+            let gone = self.all.remove(&fd);
+            check(
+                matches!(gone, Some(Entry::Closed)),
+                "kept_closed marks only Entry::Closed",
+            );
+        }
+    }
     fn fill(&mut self, (fd, descriptor): (Fd, Descriptor<S>)) {
         const STAYS: &str = "a reserved number stays";
         let Entry::Reserved(CloseOnExec(marked)) = *must(self.all.get(&fd), STAYS) else {
@@ -921,24 +969,28 @@ impl<S: Sys> Table<S> {
         self.reserved = self.reserved.saturating_sub(1)
     }
     fn take_out(&mut self, fd: Fd) -> Option<Entry<S>> {
-        let gone = if is_low(fd) && !wrong!(AClosedLowNumberLosesItsPlace) {
+        let (gone, kept) = if is_low(fd) && !wrong!(AClosedLowNumberLosesItsPlace) {
             let slot = self.all.get_mut(&fd)?;
             if matches!(slot, Entry::Closed) {
                 return None;
             }
-            mem::replace(slot, Entry::Closed)
+            (mem::replace(slot, Entry::Closed), true)
         } else {
             let gone = self.all.remove(&fd)?;
             if matches!(gone, Entry::Closed) {
                 return None;
             }
-            gone
+            (gone, false)
         };
         if !wrong!(ACopyKeepsWhatWasClosed) {
             // In-flight fork copies keep only open or reserved entries so closed low slots cost nothing at fork.
             self.each_copy(fd, |copy| drop(copy.remove(&fd)))
         }
-        self.mark_free(fd);
+        if kept {
+            self.mark_kept_closed(fd);
+        } else {
+            self.mark_free(fd);
+        }
         if let Entry::Reserved(_) = gone {
             self.reserved = self.reserved.saturating_sub(1)
         }
@@ -1078,6 +1130,7 @@ impl<S: Sys> Table<S> {
         let mut copy = Table {
             all: whole.all,
             free_low: self.free_low,
+            kept_closed: 0,
             reserved: self.reserved,
             copies: Map::new(),
         };

@@ -44,6 +44,10 @@ carrick_wire::mistakes! {
     AClosedLowNumberCostsAnExec => [
         "carrick-guest-linux descriptors::tests::a_closed_low_number_keeps_its_place"
             says "closed low numbers cost no extra lock holds at exec"];
+    /// Closed low slots are kept across `execve` instead of being given back when the new program starts.
+    AClosedLowNumberSurvivesAnExec => [
+        "carrick-guest-linux descriptors::tests::a_closed_low_number_keeps_its_place"
+            says "close_for_exec gives back all closed low places"];
     /// A second number for a file is closed on exec because the first one is.
     DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
         says "close on exec"];
