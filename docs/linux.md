@@ -233,7 +233,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
-- **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. The clocks for a device are EINVAL, because there is none.
+- **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
 
@@ -613,10 +613,6 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The wall clock is as right as it was at the start.**
   It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices.
   *Why:* Reading the time stays inside of the machine, and the host's clock can't make it go back. A page that corrects it is planned.
-
-- **Coarse clocks are as fine as the others.**
-  `clock_getres` says 4 ms for them, as on Debian, and they show each nanosecond that the counter can tell. On Linux they are behind by up to such a step.
-  *Why:* Nothing here ticks every 4 ms.
 
 - **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's.**
   On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead.

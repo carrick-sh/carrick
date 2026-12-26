@@ -64,9 +64,6 @@ impl InTime {
         self.one.slow.news.contains(&(job, EXITED))
     }
 }
-/// What the wall clock shows at zero, in whole seconds, and what is behind them.
-const SECONDS_AT_ZERO: u64 = SINCE_1970[0] - SINCE_ZERO[0];
-const NANOS_AT_ZERO: u64 = SINCE_1970[1] - SINCE_ZERO[1];
 
 /// A time ends with the first tick that isn't too early. One CPU, because each has a clock of its own, and somebody has to come to that one.
 #[test]

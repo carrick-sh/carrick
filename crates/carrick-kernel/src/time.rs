@@ -16,6 +16,27 @@ pub struct Now {
     /// here notices.
     pub wall: WallTime,
 }
+impl Now {
+    /// What both clocks showed at their last step, for one that goes on only every `step`. Both do so at the same moment. So such a clock
+    /// is never ahead of a fine one, and the steps of the wall clock begin anywhere in a second.
+    #[must_use]
+    pub fn at_the_last_step(self, step: Duration) -> Now {
+        let Now { since_zero, wall } = self;
+        let behind = since_zero.as_nanos().checked_rem(step.as_nanos());
+        let behind = Duration::from_nanos_u128(behind.unwrap_or(0));
+        if wrong!(ACoarseClockIsAhead) {
+            let ahead = step.saturating_sub(behind);
+            return Now {
+                since_zero: since_zero.saturating_add(ahead),
+                wall: wall.saturating_add(ahead),
+            };
+        }
+        Now {
+            since_zero: since_zero.saturating_sub(behind),
+            wall: wall.saturating_sub(behind),
+        }
+    }
+}
 /// A moment that somebody waits for, by how long the counter has run then. No clock here shows a later one than 292 years after zero,
 /// as far as a [`WallTime`] reaches. Whoever waits for longer waits until then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
