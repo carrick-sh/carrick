@@ -84,7 +84,7 @@ mod libcs {
             SYS_MMAP SYS_mmap, SYS_MPROTECT SYS_mprotect, SYS_MUNMAP SYS_munmap, SYS_BRK SYS_brk,
             SYS_RT_SIGACTION SYS_rt_sigaction, SYS_RT_SIGPROCMASK SYS_rt_sigprocmask,
             SYS_RT_SIGRETURN SYS_rt_sigreturn,
-            SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_CHDIR SYS_chdir,
+            SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_CHDIR SYS_chdir, SYS_FCHDIR SYS_fchdir,
             SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
             SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,

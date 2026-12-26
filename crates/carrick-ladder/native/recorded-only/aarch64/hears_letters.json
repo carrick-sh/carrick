@@ -1,0 +1,40 @@
+{
+  "program": "hears_letters",
+  "arch": "aarch64",
+  "program_sha256": "bf3717cb50a1008a1dacae834172f394efa7c93988471d75899e5bc581f8d12b",
+  "input": "Letters",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "6a3f817d8ba7c87438bde47a8915f997744db95e5e208c8daee6315a615c7ca9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 798,
+  "stdout_sha256": "d7d7179bb96decfe879564437b0e741e51cde5c67cf8eff26a47ac7ef57627ed",
+  "stdout": "what it is\n  its kind 1\n  lseek -29\n  FIONREAD 0\n    so many 0\nmore 1\n  a letter, with room for more 97\nmore 3\n  a letter 98\n  a letter 99\n  a letter 100\nnothing is there\n  a read without room 0\n  one that doesn't want to wait -11\nit counts, and reads nothing before all are there\nmore 1\n  so many 1\nmore 1\n  so many 2\nmore 4\n  so many 6\n  a read with room for more 6\na child reads, and then its parent\nmore 2\n  the child 107\n  its parent 108\na child waits, and is killed\n  of 100 the signal has ended 100\nmore 1\n  the next letter 109\ntwo children wait, and each gets one of two letters\nmore 2\n  the first in the alphabet 110\n  and the other 111\na lot, however it comes\nmore 200000\n  bytes 200000\n  of them wrong 0\nthe end\n  nobody gives any more 0\n  and it stays so 0\n  without room 0\n  a child 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6f51ed8ab5e195c86f3cf4d058008e468e1a1146a9af40a0b2541982b061768c",
+    "noticed": [
+      24,
+      25,
+      29,
+      57,
+      59,
+      62,
+      63,
+      64,
+      80,
+      124,
+      129,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

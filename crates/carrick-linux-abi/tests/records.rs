@@ -213,6 +213,18 @@ fn a_folders_entry_is_linuxs() {
     }
     assert!(kinds.contains(&FileKind::File) && kinds.contains(&FileKind::Folder));
 }
+/// A record says in 16 bits how long it is, and is a multiple of 8. No sum wraps before that is asked, however long the name is.
+#[test]
+fn no_entry_has_a_name_that_is_too_long() {
+    let new = |name| EntryHead::new(Inode(1), Position::START, name, FileKind::File);
+    let longest = usize::from(u16::MAX) - 7 - size_of::<EntryHead>() - 1;
+    assert_eq!(EntryHead::whole(longest), 0xfff8);
+    assert!(new(longest).is_some());
+    let too_long = [longest + 1, usize::MAX - 27, usize::MAX - 20, usize::MAX];
+    for name in too_long {
+        assert!(new(name).is_none(), "for a name of {name}")
+    }
+}
 /// In a mode, and in a list of a folder. Whatever else a mode says is no kind.
 #[test]
 fn each_kind_is_linuxs() {
