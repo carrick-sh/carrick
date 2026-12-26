@@ -212,4 +212,7 @@ carrick_wire::mistakes! {
     /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
     ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
         says "how the parent ended"];
+    /// A second thread sleeps in `rt_sigsuspend` while the first calls `execve`, and the new program keeps that temporary mask.
+    AnExecKeepsATemporaryMask => ["carrick-ladder threads::an_exec_clears_a_siblings_temporary_mask"
+        says "how the new program ended"];
 }

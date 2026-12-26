@@ -477,6 +477,11 @@ impl<S: Sys> OfProcess<S> {
                 let action = all.actions.of(signal);
                 *action = next(*action)
             }
+            if !wrong!(AnExecKeepsATemporaryMask)
+                && let Some(before) = all.before.take()
+            {
+                all.held_back = before
+            }
             if wrong!(AnExecHoldsNothingBack) {
                 all.held_back = SignalSet::EMPTY
             }

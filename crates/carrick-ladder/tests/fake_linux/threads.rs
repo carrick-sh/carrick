@@ -484,3 +484,54 @@ fn only_one_thread_sleeps_with_a_mask() {
         stop(host)
     })
 }
+/// A second thread sleeps in `rt_sigsuspend`, and the first one calls `execve`. The new program keeps the mask from before that sleep,
+/// and its own `rt_sigsuspend` works.
+#[test]
+fn an_exec_clears_a_siblings_temporary_mask() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let hup = Signal::SIGHUP;
+    let int = Signal::SIGINT;
+    let a_sleep = [cuts::RT_SIGSUSPEND, TAKES.into(), SET.into()];
+    let mut old = Family::new();
+    let second = old.here();
+    old.puts(&[bit(int)]);
+    old.does(a_sleep);
+    let begins = old.here();
+    old.puts(&[bit(hup)]);
+    old.does(hold_back(TAKES, 0));
+    old.adds(second, 2, NUMBER);
+    old.does([SCHED_YIELD, 0, 0]);
+    old.does([EXECVE, FAR, 0]);
+
+    let mut next = Family::new();
+    let handler = next.here();
+    next.does([RT_SIGRETURN, 0, 0]);
+    let starts = next.here();
+    next.does(hold_back(0, GIVES));
+    next.finds_at(GIVES.into(), bit(hup));
+    next.catches(hup, handler, 0, 0);
+    next.does([KILL, 1, u64::from(hup.get())]);
+    next.puts(&[0]);
+    next.asks(a_sleep, Errno::EINTR.into());
+    next.does(hold_back(0, GIVES));
+    next.finds_at(GIVES.into(), bit(hup));
+    next.ends();
+
+    let first = file(b"/other\0", &old.0, begins.0);
+    let other = file(b"", &next.0, starts.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone("threads::an_exec_clears_a_siblings_temporary_mask", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &image);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, 0, "nothing here is unwritten");
+        stop(host)
+    })
+}
