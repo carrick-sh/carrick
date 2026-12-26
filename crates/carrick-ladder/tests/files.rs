@@ -1015,8 +1015,7 @@ fn every_file_op_waits_and_hears_a_kill() {
                         })
                         .map(drop),
                     Op::Read => {
-                        let range = UserRange::new(0x10_0000, 11).expect("range");
-                        let mut to = Transfer::new(space, range);
+                        let mut to = Transfer::new(space, range(0x10_0000, 11));
                         match file.read(at, me, 0, &mut to, Until::default()) {
                             Ok(n) => {
                                 assert_eq!(n, 11, "read whole file");

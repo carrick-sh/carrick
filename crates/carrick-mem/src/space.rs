@@ -2755,7 +2755,7 @@ impl<S: Sys> Supplies<S> {
     ) -> Result<(), TouchError> {
         if needs.object_page && !self.object_page {
             let done = S::memory()
-                .page_later
+                .later
                 .wait(at, me, crate::later::PAGE, Until::default());
             match done {
                 Ok(()) => self.object_page = true,

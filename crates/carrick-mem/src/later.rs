@@ -34,23 +34,29 @@ pub struct WaitKind(
 static HOLD_FILE: AtomicU8 = AtomicU8::new(0);
 /// How many threads have parked because of [`HOLD_FILE`].
 static HELD_FILE: AtomicU32 = AtomicU32::new(0);
-/// Total waits observed per [`WaitKind`] on [`Memory::file_later`](crate::Memory::file_later).
+/// Total waits observed per [`WaitKind`] on [`Memory::later`](crate::Memory::later).
 static SEEN_FILE: [AtomicU32; KINDS] = [const { AtomicU32::new(0) }; KINDS];
 
 /// The gate's state: open for every kind unless a test has closed it for one.
 struct Open {
-    held: Option<WaitKind>,
-    /// True when `held` came from a one-shot host hold and should clear once the waiter leaves.
-    one_shot: bool,
+    /// Bitmask of held `WaitKind`s (`bit k` = `WaitKind(k)`).
+    held: u16,
+    /// Bitmask of held kinds armed via a one-shot host hold.
+    one_shot: u16,
     /// Bare: how many waits of each kind have reached this gate.
     seen: [u32; KINDS],
+}
+impl Open {
+    const fn bit(kind: WaitKind) -> u16 {
+        1u16 << kind.0
+    }
 }
 impl State for Open {
     type Want = WaitKind;
     type Got = ();
     const NAME: &'static str = "a host wait";
     fn ready(&self, want: &WaitKind) -> bool {
-        self.held != Some(*want)
+        self.held & Open::bit(*want) == 0
     }
     fn take(&mut self, _: &WaitKind) {}
 }
@@ -59,27 +65,15 @@ impl Prompt for Open {}
 /// An always-open gate that only exists in a planted build.
 pub struct Later<S: Sys> {
     gate: Gate<Open, ObjectL, S>,
-    is_file: bool,
 }
 impl<S: Sys> Later<S> {
-    pub(crate) fn for_files() -> Later<S> {
+    pub(crate) fn new() -> Later<S> {
         Later {
             gate: Gate::new(Open {
-                held: None,
-                one_shot: false,
+                held: 0,
+                one_shot: 0,
                 seen: [0; KINDS],
             }),
-            is_file: true,
-        }
-    }
-    pub(crate) fn for_pages() -> Later<S> {
-        Later {
-            gate: Gate::new(Open {
-                held: None,
-                one_shot: false,
-                seen: [0; KINDS],
-            }),
-            is_file: false,
         }
     }
     /// Waits once for `kind`. Returns `Ended` if killed (including under `Spots::Late`) or if an
@@ -92,22 +86,22 @@ impl<S: Sys> Later<S> {
         kind: WaitKind,
         until: Until,
     ) -> Result<(), Ended> {
+        let bit = Open::bit(kind);
         let mut armed_one_shot = false;
         let Ok(got) = self.gate.wait_unless(at, me, kind, until, |state, _| {
             if let Some(slot) = state.seen.get_mut(usize::from(kind.0)) {
                 *slot = slot.saturating_add(1);
             }
-            if self.is_file {
+            if kind.0 != 0 {
                 if let Some(counter) = SEEN_FILE.get(usize::from(kind.0)) {
                     counter.fetch_add(1, Relaxed);
                 }
-                if kind.0 != 0
-                    && HOLD_FILE
-                        .compare_exchange(kind.0, 0, AcqRel, Acquire)
-                        .is_ok()
+                if HOLD_FILE
+                    .compare_exchange(kind.0, 0, AcqRel, Acquire)
+                    .is_ok()
                 {
-                    state.held = Some(kind);
-                    state.one_shot = true;
+                    state.held |= bit;
+                    state.one_shot |= bit;
                     armed_one_shot = true;
                     HELD_FILE.fetch_add(1, Release);
                 }
@@ -116,9 +110,9 @@ impl<S: Sys> Later<S> {
         });
         if armed_one_shot {
             self.gate.with(at, |state, _| {
-                if state.one_shot && state.held == Some(kind) {
-                    state.held = None;
-                    state.one_shot = false;
+                if state.one_shot & bit != 0 {
+                    state.held &= !bit;
+                    state.one_shot &= !bit;
                 }
             });
         }
@@ -136,43 +130,44 @@ impl<S: Sys> Later<S> {
         me: &Current<'_, S>,
         kind: WaitKind,
     ) {
+        let bit = Open::bit(kind);
         self.gate.wait_prompt_after(at, me, kind, |state| {
             if let Some(slot) = state.seen.get_mut(usize::from(kind.0)) {
                 *slot = slot.saturating_add(1);
             }
-            if self.is_file {
+            if kind.0 != 0 {
                 if let Some(counter) = SEEN_FILE.get(usize::from(kind.0)) {
                     counter.fetch_add(1, Relaxed);
                 }
-                if kind.0 != 0
-                    && HOLD_FILE
-                        .compare_exchange(kind.0, 0, AcqRel, Acquire)
-                        .is_ok()
+                if HOLD_FILE
+                    .compare_exchange(kind.0, 0, AcqRel, Acquire)
+                    .is_ok()
                 {
-                    state.held = Some(kind);
-                    state.one_shot = true;
+                    state.held |= bit;
+                    state.one_shot |= bit;
                     HELD_FILE.fetch_add(1, Release);
                 }
             }
             if me.word().alive().is_err() {
-                state.held = Some(kind);
-                state.one_shot = true;
+                state.held |= bit;
+                state.one_shot |= bit;
             }
         });
     }
     /// Closes this gate for `kind`, so any thread reaching it parks until [`let_go`](Later::let_go)
     /// or a kill/signal ends its wait.
     pub fn hold<H: Level>(&self, at: &mut At<'_, H>, kind: WaitKind) {
+        let bit = Open::bit(kind);
         self.gate.with(at, |state, _| {
-            state.held = Some(kind);
-            state.one_shot = false;
+            state.held |= bit;
+            state.one_shot &= !bit;
         });
     }
     /// Opens this gate for every kind and wakes any parked waiters.
     pub fn let_go<H: Level>(&self, at: &mut At<'_, H>) {
         self.gate.with(at, |state, _| {
-            state.held = None;
-            state.one_shot = false;
+            state.held = 0;
+            state.one_shot = 0;
         });
     }
     /// How many waits of `kind` have reached this gate.
@@ -220,15 +215,15 @@ pub const PAGE: WaitKind = WaitKind(0);
 
 /// Closes the object-page gate for tests.
 pub fn hold_page<S: Sys, H: Level>(at: &mut At<'_, H>) {
-    S::memory().page_later.hold(at, PAGE);
+    S::memory().later.hold(at, PAGE);
 }
 /// Opens the object-page gate and wakes any parked waiters.
 pub fn let_go_page<S: Sys, H: Level>(at: &mut At<'_, H>) {
-    S::memory().page_later.let_go(at);
+    S::memory().later.let_go(at);
 }
 /// How many object-page waits have reached the gate.
 ///
 /// Bare: a count of waits.
 pub fn seen_page<S: Sys, H: Level>(at: &mut At<'_, H>) -> u32 {
-    S::memory().page_later.seen(at, PAGE)
+    S::memory().later.seen(at, PAGE)
 }

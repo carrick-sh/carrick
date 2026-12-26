@@ -180,7 +180,7 @@ fn take<S: Sys>(
             });
             got.map(ByteCount::capped)
         }
-        What::File(node, next) => read::on(cx, me, &file, node, next, asked, len, buffers),
+        What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
             let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);

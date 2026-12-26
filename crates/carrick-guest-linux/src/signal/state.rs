@@ -771,12 +771,6 @@ impl<S: Sys> OfProcess<S> {
             .with(at, |all, at| all.gets(signal, to).happens_to(at, its))
     }
 }
-/// Which pending signal queue to inspect.
-#[derive(Clone, Copy)]
-enum Queue {
-    Thread,
-    Process,
-}
 /// The signal would stop the process.
 pub(crate) struct Unwritten;
 

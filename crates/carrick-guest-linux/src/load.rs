@@ -46,8 +46,8 @@ const IN_A_STEP: usize = 512;
 /// Whoever loads a program: a thread, and its token.
 pub trait Loader<S: Sys> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R;
-    /// Runs a file operation under the loader's wait policy. In Linux ([`Steps`]), this waits
-    /// through [`signal::wait_until_fatal`] so fatal signals end the wait while caught signals
+    /// Runs a file operation under the loader's wait policy. In Linux (`Steps`), this waits
+    /// through `signal::wait_until_fatal` so fatal signals end the wait while caught signals
     /// stay pending for the way out.
     fn file_wait<T>(
         &mut self,

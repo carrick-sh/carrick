@@ -30,6 +30,7 @@ impl Op {
 }
 
 /// Waits once at the always-open gate before answering.
+#[inline(never)]
 pub(crate) fn wait<S: Sys, H: MayWaitForever>(
     at: &mut At<'_, H>,
     me: &Current<'_, S>,
@@ -40,7 +41,7 @@ pub(crate) fn wait<S: Sys, H: MayWaitForever>(
         return Ok(());
     }
     S::memory()
-        .file_later
+        .later
         .wait(at, me, op.kind(), until)
         .map_err(FileEnd::Ended)
 }
@@ -51,22 +52,22 @@ pub fn wait_ignoring_kill<S: Sys, H: MayWaitForever>(
     me: &Current<'_, S>,
     op: Op,
 ) {
-    S::memory().file_later.wait_ignoring_kill(at, me, op.kind());
+    S::memory().later.wait_ignoring_kill(at, me, op.kind());
 }
 
 /// Closes the gate for `op` until [`let_go`] opens it again or a kill/signal ends the wait.
 pub fn hold<S: Sys, H: Level>(at: &mut At<'_, H>, op: Op) {
-    S::memory().file_later.hold(at, op.kind());
+    S::memory().later.hold(at, op.kind());
 }
 /// Opens the gate and wakes any parked waiters.
 pub fn let_go<S: Sys, H: Level>(at: &mut At<'_, H>) {
-    S::memory().file_later.let_go(at);
+    S::memory().later.let_go(at);
 }
 /// How many waits for `op` have reached this machine's gate.
 ///
 /// Bare: a count of waits.
 pub fn seen<S: Sys, H: Level>(at: &mut At<'_, H>, op: Op) -> u32 {
-    S::memory().file_later.seen(at, op.kind())
+    S::memory().later.seen(at, op.kind())
 }
 
 /// Arms a one-shot hold on the next wait for `op`, for host-driven fake-CPU tests.

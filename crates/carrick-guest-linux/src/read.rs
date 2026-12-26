@@ -55,7 +55,14 @@ impl Stretch {
 pub(crate) fn attr_of<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    #[cfg_attr(not(carrick_planted), expect(unused_variables))] open: &OpenFile<S>,
+    #[cfg_attr(
+        not(carrick_planted),
+        expect(
+            unused_variables,
+            reason = "only planted builds inspect OpenFile::kept_attr"
+        )
+    )]
+    open: &OpenFile<S>,
     file: &Node<S>,
     other_kind: Errno,
 ) -> Result<Attr, Early> {
@@ -85,9 +92,7 @@ fn attr<S: Sys>(
 pub(crate) fn on<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    open: &OpenFile<S>,
-    file: &Node<S>,
-    next: &Locked<Next, ObjectL, S>,
+    (open, file, next): (&OpenFile<S>, &Node<S>, &Locked<Next, ObjectL, S>),
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,

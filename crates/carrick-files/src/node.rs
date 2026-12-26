@@ -290,12 +290,20 @@ impl<S: Sys> Node<S> {
         me: &Current<'_, S>,
         after: Mark,
         until: Until,
-        mut each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
+        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::List, until)?;
         #[cfg(not(carrick_planted))]
         let _ = (me, until);
+        self.list_now(at, after, each)
+    }
+    fn list_now<H: MayWaitForever, B>(
+        &self,
+        at: &mut At<'_, H>,
+        after: Mark,
+        mut each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, FileEnd> {
         let (image, folder) = self.folder()?;
         // An image's mark is how many names came before it. No folder has as many as the largest number.
         let mut place = u32::try_from(after.0).unwrap_or(u32::MAX);

@@ -375,12 +375,25 @@ impl<A: Arch> Home<A> {
         let free = Gpa(behind.next_multiple_of(PAGE as u64))..Gpa(end - end % PAGE as u64);
         // SAFETY: the caller's. RAM that nobody has used is zero.
         unsafe {
-            (&raw mut (*home).memory).write(Memory::new(free, record.images()));
+            Self::lay_memory(home, free, record.images());
             (&raw mut (*home).lock).write(SpinLock::new());
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
             (&raw mut (*home).queue).write(Locked::new(RunQueue::new(record.cpus)));
         }
+    }
+    /// Separated from `lay_the_ground` so `Memory` and `Requests` don't share one unoptimized stack frame.
+    ///
+    /// # Safety
+    /// Same as `lay_the_ground`.
+    #[inline(never)]
+    unsafe fn lay_memory(
+        home: *mut Self,
+        free: core::ops::Range<Gpa>,
+        images: core::ops::Range<Gpa>,
+    ) {
+        // SAFETY: the caller's.
+        unsafe { (&raw mut (*home).memory).write(Memory::new(free, images)) }
     }
     /// This CPU's own record, with which it can allocate.
     ///
