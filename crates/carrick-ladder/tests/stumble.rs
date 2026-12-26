@@ -42,6 +42,8 @@
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
 use carrick_ladder::{
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
@@ -53,6 +55,7 @@ use carrick_ladder::{
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
     Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
+    wrong,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,7 +63,7 @@ use std::{
     num::NonZeroU32,
     ops::{ControlFlow, Range},
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
         mpsc::{RecvTimeoutError, channel},
     },
@@ -79,6 +82,8 @@ const HANGS: Limits = Limits {
     silent: Duration::from_secs(30),
     at_all: Duration::from_secs(120),
 };
+/// Longer than most programs take. Once something is wrong, nobody waits longer than that for one.
+const IN_VAIN: Duration = Duration::from_secs(1);
 
 /// Each of these takes so long that one is enough.
 const HANGS_ON: &str = "it still ran";
@@ -143,12 +148,7 @@ impl Program {
     }
     /// All of the slice's that may be on one of these lists or not.
     fn all(may: impl Fn(&str) -> bool) -> Vec<Program> {
-        let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-        let all = first.chain(slice_2(host()).copied());
-        let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
-        here.filter(|case| may(case.name))
-            .map(|case| Program::new(&case))
-            .collect()
+        cases(may).iter().map(Program::new).collect()
     }
     fn runs_in(&self, machine: &Machine) -> Result<Running, Error> {
         machine.run(LaunchSpec {
@@ -165,6 +165,13 @@ impl Program {
             .map_err(|why| format!("not as on Linux: {why:?}\n{}", String::from_utf8_lossy(out)))
     }
 }
+/// The same, before anybody has unpacked their files.
+fn cases(may: impl Fn(&str) -> bool) -> Vec<Case> {
+    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+    let all = first.chain(slice_2(host()).copied());
+    let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
+    here.filter(|case| may(case.name)).collect()
+}
 fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // `touches` has 100 MiB of its own. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
@@ -180,6 +187,8 @@ struct Stumbles {
     launches: u32,
     had: [u64; HAS.len()],
     hello: Program,
+    /// Somebody has found something wrong, perhaps on another machine.
+    is_wrong: Arc<AtomicBool>,
 }
 /// One run of a program, and what the kernel says about it.
 struct Ran {
@@ -204,6 +213,7 @@ impl Stumbles {
             launches: 0,
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
+            is_wrong: Arc::default(),
         };
         new.greets(Stumble::NoMemory)
             .expect("the first program runs");
@@ -295,6 +305,9 @@ impl Stumbles {
             scope.spawn(move || tell.send(running.wait().map(drop)));
             let now_and_then = Duration::from_millis(if never_ends { 1 } else { 1_000 });
             while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(now_and_then) {
+                if self.is_wrong.load(Relaxed) {
+                    machine.waits_in_vain(IN_VAIN)
+                }
                 let stuck = machine.looks(Instant::now(), Work(self.work()));
                 if stuck.is_some() || never_ends && self.lost_a_child() {
                     let lost = if self.lost_a_child() {
@@ -727,7 +740,7 @@ struct Together {
     /// Only this case runs, and the test has time for all of its places.
     only: Option<String>,
     /// Some program has gone wrong.
-    enough: AtomicBool,
+    is_wrong: Arc<AtomicBool>,
     /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
     tried: AtomicU32,
     missed: AtomicU32,
@@ -746,8 +759,16 @@ impl Together {
     /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
     /// most. And if all names are out of date, it's every one (#4759).
     const ONE_IN: u32 = 4;
-    fn runs(&self, program: &Program) -> bool {
-        self.only.as_ref().is_none_or(|only| only == program.name)
+    fn runs(&self, case: &Case) -> bool {
+        self.only.as_ref().is_none_or(|only| only == case.name)
+    }
+    /// Whatever goes wrong on another machine, this one hears of it.
+    fn machine(&self, cpus: u32) -> Stumbles {
+        let mut new = Stumbles::new(cpus);
+        if !wrong!(ItKeepsItToItself) {
+            new.is_wrong = Arc::clone(&self.is_wrong)
+        }
+        new
     }
     fn went(&self, deepest: u64, who: impl FnOnce() -> String) {
         let mut most = self.deepest.lock().expect("nobody panics with it");
@@ -826,7 +847,7 @@ impl Trial<'_> {
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
-        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
         match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
@@ -837,10 +858,10 @@ impl Trial<'_> {
     }
     fn stumbles(&mut self, its: &Places, place: Spots) -> ControlFlow<()> {
         // Once one program has gone wrong, the others needn't go on.
-        if self.wrong.is_empty() && self.together.enough.load(Relaxed) {
+        if self.wrong.is_empty() && self.together.is_wrong.load(Relaxed) {
             return ControlFlow::Break(());
         }
-        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
         let who = || format!("{} on {} CPUs", self.program.name, self.cpus);
         self.together.went(test.test().deepest(), who);
@@ -871,7 +892,7 @@ impl Trial<'_> {
         // At once, in case the rest takes too long.
         println!("{what}");
         self.wrong.push(what);
-        self.together.enough.store(true, Relaxed)
+        self.together.is_wrong.store(true, Relaxed)
     }
 }
 /// Says what is wrong with this program, for each place.
@@ -920,17 +941,16 @@ fn everywhere(what: Stumble) {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
         let is_night = times() > 1;
-        let mut programs = Program::all(|name| {
-            !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name))
-        });
+        let mut cases =
+            cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
         // This one knows best what is wrong.
-        programs.sort_by_key(|program| program.name != AGAIN);
-        let each = programs.iter();
+        cases.sort_by_key(|case| case.name != AGAIN);
+        let each = cases.iter();
         let all: Vec<_> = each
-            .flat_map(|program| [(program, 1), (program, 2)])
-            .filter(|(program, cpus)| {
+            .flat_map(|case| [(case, 1), (case, 2)])
+            .filter(|(case, cpus)| {
                 let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
-                !not_on.contains(&program.name)
+                !not_on.contains(&case.name)
             })
             .collect();
         let together = Together {
@@ -941,18 +961,19 @@ fn everywhere(what: Stumble) {
             println!("{CASE} is {only:?}, so no other case runs")
         }
         assert!(
-            all.iter().any(|(program, _)| together.runs(program)),
+            all.iter().any(|(case, _)| together.runs(case)),
             "{CASE} is {:?}, and this test has no such case",
             together.only
         );
-        let wrong = side_by_side(&all, |i, &(program, cpus)| {
-            if !together.runs(program) {
+        let wrong = side_by_side(&all, |i, &(case, cpus)| {
+            // Once one program has gone wrong, nobody needs to hear of the others.
+            if !together.runs(case) || together.is_wrong.load(Relaxed) {
                 return Vec::new();
             }
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
             let budget = Budget::of_one_in(all.len());
-            stumbles(program, what, cpus, budget, chance, &together)
+            stumbles(&Program::new(case), what, cpus, budget, chance, &together)
         });
         let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
         println!("{missed} of {tried} runs never got to their place");
@@ -998,6 +1019,33 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// Once a program has gone wrong, nobody waits long for the others. A mistake can let one run for ever, and then this test would
+/// take minutes to say what it knows after a second.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn nobody_waits_beside_a_mistake() {
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == AGAIN);
+        let [program] = &all[..] else {
+            panic!("there is one `{AGAIN}`")
+        };
+        let together = Together::default();
+        let mut test = together.machine(1);
+        let its = test.looks_at(program, Stumble::NoMemory, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        let mut faults = (its.kinds.iter()).filter(|turns| turns.kind.doing == Doing::Fault);
+        let first = faults.next().expect("it touches a page").first;
+        together.is_wrong.store(true, Relaxed);
+        // It lacks a page and waits for somebody who ends it, and nobody will.
+        let place = Spots::Late(first);
+        let ran = test.stumble(program, Stumble::NoMemory, place, &mut Budget::of_one_in(1));
+        let why = ran.expect_err("it can't end").to_string();
+        assert!(why.contains("nobody waited for its end"), "{why}")
+    })
 }
 /// There is no memory for a page of a child, and before the child can end for that, a signal has ended it. Its parent can't tell.
 /// In `carries` that happens by chance too (#4908).

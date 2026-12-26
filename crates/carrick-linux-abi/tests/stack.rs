@@ -2,7 +2,11 @@
 //! Linux gives to the same program. So here are scripts and interpreters too: what becomes of the arguments, and who hears what.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{AuxKey, CpuCan, Ends, FirstStack, Told, Word};
+#[cfg(target_arch = "aarch64")]
+use carrick_linux_abi::Aarch64 as HostCpu;
+#[cfg(not(target_arch = "aarch64"))]
+use carrick_linux_abi::X86_64 as HostCpu;
+use carrick_linux_abi::{AuxKey, Cpu, CpuCan, Ends, FirstStack, Told, Word};
 #[cfg(target_os = "linux")]
 use carrick_linux_abi::{Errno, Script, ThreadName, path_of_interpreter};
 use carrick_wire::{Cursor, Racy};
@@ -128,7 +132,9 @@ fn made_with(
     can: CpuCan,
 ) -> Stack {
     let program = parse(file, OURS).ok().unwrap();
-    let first = FirstStack::new(told, PATH, &program, PLATFORM, can, RANDOM).unwrap();
+    let min_sig_stack = Word::from(HostCpu::LONGEST_FRAME as u64);
+    let first =
+        FirstStack::new(told, PATH, &program, PLATFORM, can, min_sig_stack, RANDOM).unwrap();
     // It ends where a page does.
     let sp = 0x7000_0000 - first.len() as u64;
     let mut memory = Memory {
@@ -236,6 +242,11 @@ fn a_program_can_read_its_first_stack() {
             assert_eq!(&*stack.text(aux(AuxKey::EXECFN)), PATH);
             let headers = AT + HEADER as u64;
             assert_eq!(aux(AuxKey::PHDR), headers, "where its headers are");
+            assert_eq!(
+                aux(AuxKey::MINSIGSTKSZ),
+                HostCpu::LONGEST_FRAME as u64,
+                "minimum signal stack size"
+            );
             let can = [AuxKey::HWCAP, AuxKey::HWCAP2].map(|key| found.aux.get(&key.0).copied());
             assert_eq!(can, says);
         }
@@ -358,7 +369,6 @@ mod linux {
         (29, "AT_HWCAP3"),
         (30, "AT_HWCAP4"),
         (33, "AT_SYSINFO_EHDR"),
-        (51, "AT_MINSIGSTKSZ"),
     ];
     /// What the kernel tells our programs.
     fn this_cpu_can() -> CpuCan {
@@ -396,6 +406,14 @@ mod linux {
                 // On arm64 it's the same on every host, and this one may have more. `tests/arm64_cpu.rs` has the bits.
                 key @ (AuxKey::HWCAP | AuxKey::HWCAP2) if cfg!(target_arch = "aarch64") => {
                     assert_eq!(value & !theirs, 0, "{name}: {key:?} is {theirs:#x}")
+                }
+                // Carrick exposes a fixed vector feature set (x87/SSE/AVX on x86-64, FPSIMD on arm64), while the host
+                // Linux may have AVX-512 or SVE and report a larger AT_MINSIGSTKSZ.
+                AuxKey::MINSIGSTKSZ => {
+                    assert!(
+                        value.is_multiple_of(16) && value <= theirs,
+                        "{name}: AT_MINSIGSTKSZ {value} vs Linux {theirs}"
+                    )
                 }
                 key => assert_eq!(value, theirs, "{name}: {key:?}"),
             }

@@ -1,0 +1,39 @@
+{
+  "program": "bad_frames",
+  "arch": "aarch64",
+  "program_sha256": "5bbb78dac61fbe3d3b76f8091f5ed0734c81a94234bf440876023e22bf4d4c18",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3267,
+  "stdout_sha256": "69d80dd63a40872148ed9a7e7d9520ed5cd4cf7cf4e487bbfcb0c59e261e01ec",
+  "stdout": "frame setup fails with SIGUSR2 blocked and SIGUSR1 wanting SIGCONT\n  read-only altstack, SIGSEGV on main stack\n      signal 11\n      code 128\n      address 0\n      context mask 1\n      12\n      blocked in SIGSEGV 2\n      11\n      12\n    it ends with 1280\n  stack pointer near zero, SIGSEGV on good altstack\n      signal 11\n      code 128\n      address 0\n      context mask 1\n      12\n      blocked in SIGSEGV 2\n      11\n      12\n    it ends with 1280\n  second signal on altstack overflows into writable memory below\n      should not have fit\n    it ends with 2304\n  second signal on altstack overflows into unmapped page below\n    it ends with 11\nframe setup fails with SIGSEGV blocked, ignored, on same bad stack, or recursive\n  SIGSEGV blocked\n    it ends with 11\n  SIGSEGV ignored\n    it ends with 11\n  SIGSEGV on same bad altstack\n    it ends with 11\n  SIGSEGV itself on bad altstack\n    it ends with 11\nrt_sigreturn with unmapped stack\n  default SIGSEGV\n    it ends with 11\n  SIGSEGV handler on good altstack\n      signal 11\n      code 2\n      address 0\n      context mask 0\n      blocked in SIGSEGV 1\n      11\n    it ends with 1280\nforged pstate and pc\n  pstate mode 1\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate mode 4 (EL1t)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate mode 5 (EL1h)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate AArch32 (0x10)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate FIQ mask (bit 6)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate IRQ mask (bit 7)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate SError mask (bit 8)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  pstate Debug mask (bit 9)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  kernel pc (default SIGSEGV)\n    it ends with 11\nbroken tagged records in __reserved\n  valid ESR record after FPSIMD\n      it goes on\n    it ends with 0\n  missing FPSIMD (immediate terminator)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  duplicate FPSIMD record\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  unknown record magic\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  record size < 8 (size 4)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  nonzero magic with size 0\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  record size not multiple of 16 (size 24)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  FPSIMD wrong size (512)\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  record size overflows 4096\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  record size wraps u32\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n  no terminator before end of 4096\n      signal 11\n      code 2\n      address from frame 4704\n    it ends with 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d98b40d8d67bec09e4e29bdfe213f2284f9866e32cbc699be19d8076020e3ccf",
+    "noticed": [
+      64,
+      129,
+      131,
+      132,
+      134,
+      135,
+      167,
+      172,
+      178,
+      215,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

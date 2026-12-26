@@ -2,6 +2,7 @@
 //! machine with Linux can say what a Mac will miss.
 //!
 //! This reads text as `rustfmt` leaves it. It doesn't see a test that a macro makes.
+use crate::soft_arm64::NO_MACHINE;
 use carrick_wire::{Planted, wrong};
 use std::{
     collections::BTreeSet,
@@ -630,4 +631,41 @@ pub fn missing_somewhere(tests: &[Test], all: &[Planted]) -> Vec<String> {
         }
     }
     missing
+}
+
+/// Do we know that this program has no machine, on any CPU? The runner asks the symbols of what it has built, and we read only the
+/// sources. If we take one for a program with a machine, the runner still says so.
+fn has_no_machine(package: &str, of: &Program) -> bool {
+    match (package, of) {
+        ("carrick-hvf" | "carrick-kvm", _) | ("carrick", Program::Library) => false,
+        // It starts none on arm64, so it's on that list.
+        ("carrick-bare", Program::Tests(name)) if name == "kvm" => false,
+        ("carrick" | "carrick-bare" | "carrick-ladder", Program::Tests(name)) => {
+            let mut its = NO_MACHINE.iter();
+            its.any(|file| file.package == package && file.name == name)
+        }
+        _ => true,
+    }
+}
+/// The mistakes that say `only_waits` with a test that has no machine to wait beside. The runner calls that an error, but only at the
+/// end of a whole run.
+pub fn waits_without_a_machine(tests: &[Test], all: &[Planted]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for mistake in all.iter().filter(|mistake| mistake.only_waits.is_some()) {
+        for witness in mistake.tests {
+            let its = || tests.iter().filter(|test| test.name == witness.test);
+            let package = witness.test.split(' ').next().unwrap_or_default();
+            // A macro may have made it.
+            let Some(Test { at, .. }) = its().next() else {
+                continue;
+            };
+            if its().all(|test| has_no_machine(package, &test.of)) && !wrong!(AnyoneMayOnlyWait) {
+                let (name, test) = (mistake.name, witness.test);
+                errors.push(format!(
+                    "{at}: `{test}` has no machine to wait beside, and {name} says `only_waits`. Give that test a mistake of its own"
+                ))
+            }
+        }
+    }
+    errors
 }

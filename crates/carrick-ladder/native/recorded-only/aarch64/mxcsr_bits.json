@@ -1,0 +1,29 @@
+{
+  "program": "mxcsr_bits",
+  "arch": "aarch64",
+  "program_sha256": "744dcba5bacd7bb182681a9e0ed415b7c7ba030ab801f29c192a9f87927ba6c3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 30,
+  "stdout_sha256": "0e97b5ee0c4833580e917e41065cd9ac2a1f6cab9142cd9d9b10bfdd1f3df442",
+  "stdout": "this CPU has no such register\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9bd8dc347b1746c04ab7809f32da13930cda7300ece6ee209c97f61bba9d898d",
+    "noticed": [
+      64,
+      134,
+      135
+    ],
+    "unnoticed": []
+  }
+}
