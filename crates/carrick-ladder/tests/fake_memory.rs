@@ -3920,8 +3920,9 @@ fn what_a_wish_took_is_there_for_others() {
 #[test]
 fn whoever_waits_for_a_right_has_no_frames() {
     static BRINGS: Meeting = Meeting::new("a page comes while somebody has frames for it");
-    static CHANGES: Meeting =
-        Meeting::new("a touch comes in the first piece of a change of rights");
+    static CHANGES: Meeting = Meeting::new(
+        "a touch comes in the first piece of a change of rights, and waits for its end",
+    );
     alone("whoever_waits_for_a_right_has_no_frames", || {
         on(2, 16 << 20, 0, |cx| {
             let long = pages(512, 600);
@@ -3935,32 +3936,42 @@ fn whoever_waits_for_a_right_has_no_frames() {
             let space = Active::new(space_tests::from_the_first(cx, first));
             let at = pages(8, 1).start;
             if cx.cpu.0 == 0 {
-                let (mut brings, mut changes) = (BRINGS.comes(1), CHANGES.stays(1));
+                let (mut brings, changes) = (BRINGS.comes(1), RefCell::new(CHANGES.stays(2)));
                 brings.wait();
                 write(cx, &space, at, 1).expect("it may be written");
                 let mut pieces = 0;
-                let done = space.change(&mut cx.at, &cx.me, |mapped, at| {
-                    mapped.protect(at, &cx.me, long, |part| {
-                        pieces += 1;
-                        if pieces == 1 {
-                            brings.come();
-                            changes.stay()
-                        }
-                        let (rights, mark) = (Some(WRITE), part.mark);
-                        Some(Allowed { rights, mark })
+                let changes_rights = || {
+                    space.change(&mut cx.at, &cx.me, |mapped, at| {
+                        mapped.protect(at, &cx.me, long, |part| {
+                            pieces += 1;
+                            if pieces == 1 {
+                                brings.come();
+                                changes.borrow_mut().stay()
+                            }
+                            let (rights, mark) = (Some(WRITE), part.mark);
+                            Some(Allowed { rights, mark })
+                        })
                     })
-                });
-                done.expect("it's mapped")
+                };
+                // Between the two pieces. Not before the other one waits for the end of all: it could be slow to get the list, and find
+                // that everything is over.
+                let mut pauses = 0;
+                let first_pause = || {
+                    pauses += 1;
+                    if pauses == 1 {
+                        changes.borrow_mut().stay()
+                    }
+                };
+                at_each_pause(first_pause, changes_rights).expect("it's mapped");
+                assert!(pauses >= 1, "a change of rights in one piece")
             } else {
-                let (mut brings, mut changes) = (BRINGS.stays(1), CHANGES.comes(1));
-                // First it waits for the list, and is next. Then it waits for the change.
+                let (mut brings, mut changes) = (BRINGS.stays(1), CHANGES.comes(2));
+                // First it waits for the list. Then it waits for the change.
                 let mut out = Vec::new();
                 let falls_asleep = || {
                     out.push(left()[0]);
-                    if out.len() == 1 {
-                        changes.wait();
-                        changes.come()
-                    }
+                    changes.wait();
+                    changes.come();
                     out.len() == 2
                 };
                 let has_frames = Place::Counts(Count::FrameOut);
