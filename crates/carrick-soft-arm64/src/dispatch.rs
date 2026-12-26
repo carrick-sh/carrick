@@ -1341,7 +1341,7 @@ pub fn run<'ram, X: ExecuteBlock>(
             stop: Stop::Broken,
         };
     }
-    crate::state::guard_panic(cpu, |cpu| {
+    carrick_soft::guard_panic(cpu, |cpu| {
         run_inner(
             cpu,
             monitor,

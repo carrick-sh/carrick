@@ -1455,43 +1455,12 @@ impl Broken {
     }
 }
 
-/// Anything that owns a running or stepping [`SoftCpuContext`].
-pub(crate) trait GuardedCpu {
-    fn cpu_context_mut(&mut self) -> &mut SoftCpuContext;
-}
-
-impl GuardedCpu for SoftCpuContext {
-    #[inline]
-    fn cpu_context_mut(&mut self) -> &mut SoftCpuContext {
-        self
+impl carrick_soft::GuardedCpu for SoftCpuContext {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        self.break_from_panic();
     }
-}
-
-/// Runs `work` on `target`. If `work` panics, the guard's drop marks its CPU
-/// broken and parks it before the panic goes on to the caller.
-///
-/// Normal returns disarm the guard at zero cost: the drop glue lives only on
-/// the unwind path.
-#[inline]
-pub(crate) fn guard_panic<T: GuardedCpu, R>(target: &mut T, work: impl FnOnce(&mut T) -> R) -> R {
-    struct PanicGuard<'a, T: GuardedCpu> {
-        target: &'a mut T,
-        armed: bool,
-    }
-    impl<T: GuardedCpu> Drop for PanicGuard<'_, T> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.target.cpu_context_mut().break_from_panic();
-            }
-        }
-    }
-    let mut guard = PanicGuard {
-        target,
-        armed: true,
-    };
-    let result = work(guard.target);
-    guard.armed = false;
-    result
 }
 
 impl SoftCpuContext {
@@ -1534,11 +1503,10 @@ impl SoftCpuContext {
     /// Called on unwind when a panic leaves the engine while this CPU is running or stepping.
     #[cold]
     #[inline(never)]
-    fn break_from_panic(&mut self) {
+    pub(crate) fn break_from_panic(&mut self) {
         if !wrong!(PanicBetweenBlocksLeavesCpuWhole) {
             self.mark_broken(self.rip, "panicked while running");
         }
-        self.give_back();
         self.park_if_broken();
     }
 

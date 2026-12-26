@@ -212,7 +212,7 @@ impl SoftCpu {
         }
     }
 }
-impl crate::state::GuardedCpu for SoftCpu {
+impl carrick_soft::GuardedCpu for SoftCpu {
     #[cold]
     #[inline(never)]
     fn break_on_panic(&mut self) {
@@ -225,10 +225,10 @@ impl carrick_machine::Cpu for SoftCpu {
         &self.seat
     }
     fn run(&mut self, _: &Sealed) -> Stop {
-        if self.cpu.state.broken {
+        if self.cpu.is_broken() {
             return broken("the soft CPU panicked and cannot run again".to_owned());
         }
-        crate::state::guard_panic(self, |this| {
+        carrick_soft::guard_panic(self, |this| {
             let id = this.seat.id();
             loop {
                 if this.vm.kicks[id.0 as usize].wanted() {

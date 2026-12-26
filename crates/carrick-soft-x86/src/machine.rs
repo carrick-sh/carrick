@@ -244,10 +244,11 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
     }
 }
 
-impl<M: SoftMmuMemory> crate::context::GuardedCpu for SoftMachine<M> {
-    #[inline]
-    fn cpu_context_mut(&mut self) -> &mut SoftCpuContext {
-        self.cpu.context_mut()
+impl<M: SoftMmuMemory> carrick_soft::GuardedCpu for SoftMachine<M> {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        self.cpu.context_mut().break_from_panic();
     }
 }
 
@@ -333,7 +334,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         mut retired: impl FnMut(u64, u64),
     ) -> Result<ChainedLaunch, EmitError> {
         self.machine.cpu.context().whole()?;
-        crate::context::guard_panic(self.machine, |machine| {
+        carrick_soft::guard_panic(self.machine, |machine| {
             let head_rip = machine.cpu.context().rip;
             // This comes before an interrupt is delivered, too: whoever kicks wants the CPU as it is.
             if !wrong!(KickWaitsForABlock) && host_kicked() {
@@ -499,7 +500,7 @@ impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
         // the next time.
         let gone = cpu.context().is_broken() && !wrong!(BrokenCpuAsksTheTime);
         if !gone && !std::thread::panicking() {
-            crate::context::guard_panic(cpu.context_mut(), |ctx| {
+            carrick_soft::guard_panic(cpu.context_mut(), |ctx| {
                 ctx.msrs().publish_blocks();
             });
         }

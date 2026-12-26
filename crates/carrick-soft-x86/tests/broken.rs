@@ -501,462 +501,401 @@ impl CpuidAuthority for PanickingCpuid {
     }
 }
 
-/// Whole instructions executed by the engine between blocks (`SMSW [RBX]`, `RET`) mark the CPU
-/// `Broken` if a panic leaves them, whether caught inside an open session or outside it.
-#[test]
-fn a_panic_in_an_instruction_between_blocks_breaks_the_cpu() {
-    // 1. `SMSW [RBX]` across code page + APIC MMIO: clock panics, caught while session stays open.
-    {
-        let data = CODE_AGAIN + 0xfff;
-        let (memory, mut cpu, clock) = ready(&[0x66, 0x0f, 0x01, 0x23], data);
-        let mut mem = memory.clone();
-        let mut session = cpu.running();
-        for _ in 0..BEFORE {
-            assert_eq!(session.step_with_kick(&|| false), Ok(None));
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    SoftMachine,
+    SoftCpu,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PanicCase {
+    SmswClock,
+    SmswMemory(Via),
+    RetCflow,
+    ColdFetch(Via),
+    CachedCodeTlb,
+    SeatMember,
+    ExternalIdt,
+    ExceptionIdt,
+    ApicTimer(Via),
+    MidChainPublish,
+    HltWait,
+    SessionDrop,
+    HostKickedEntry,
+    HostKickedMidChain,
+    RetiredCallback,
+    Cpuid(Via),
+}
+
+impl PanicCase {
+    const ALL: &[PanicCase] = &[
+        PanicCase::SmswClock,
+        PanicCase::SmswMemory(Via::SoftMachine),
+        PanicCase::SmswMemory(Via::SoftCpu),
+        PanicCase::RetCflow,
+        PanicCase::ColdFetch(Via::SoftMachine),
+        PanicCase::ColdFetch(Via::SoftCpu),
+        PanicCase::CachedCodeTlb,
+        PanicCase::SeatMember,
+        PanicCase::ExternalIdt,
+        PanicCase::ExceptionIdt,
+        PanicCase::ApicTimer(Via::SoftMachine),
+        PanicCase::ApicTimer(Via::SoftCpu),
+        PanicCase::MidChainPublish,
+        PanicCase::HltWait,
+        PanicCase::SessionDrop,
+        PanicCase::HostKickedEntry,
+        PanicCase::HostKickedMidChain,
+        PanicCase::RetiredCallback,
+        PanicCase::Cpuid(Via::SoftMachine),
+        PanicCase::Cpuid(Via::SoftCpu),
+    ];
+
+    fn expected_words(self) -> &'static str {
+        match self {
+            Self::SmswClock | Self::ApicTimer(_) | Self::MidChainPublish | Self::SessionDrop => {
+                "the clock has stopped at 1"
+            }
+            Self::SmswMemory(_)
+            | Self::RetCflow
+            | Self::ColdFetch(_)
+            | Self::CachedCodeTlb
+            | Self::ExternalIdt
+            | Self::ExceptionIdt => "the fuse has blown",
+            Self::SeatMember => "the seat fuse has blown",
+            Self::HltWait => "internal error: entered unreachable code: nobody waits here",
+            Self::HostKickedEntry => "host_kicked entry panicked",
+            Self::HostKickedMidChain => "host_kicked mid-chain panicked",
+            Self::RetiredCallback => "retired callback panicked",
+            Self::Cpuid(_) => "the cpuid fuse has blown",
         }
-        clock.stopped.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| session.step_with_kick(&|| false)));
-        assert_eq!(
-            panic_words(caught.expect_err("SMSW clock did not panic")).as_deref(),
-            Some("the clock has stopped at 1")
-        );
-        let at_panic = Snapshot::of(session.context());
-        assert!(
-            matches!(
-                session.step_with_kick(&|| false),
-                Err(EmitError::Broken { .. })
-            ),
-            "it ran again after a panic between blocks (SMSW open session)"
-        );
-        assert!(
-            matches!(
-                session.step_with_kick(&|| true),
-                Err(EmitError::Broken { .. })
-            ),
-            "it ran again after a panic between blocks (SMSW open session kicked)"
-        );
-        assert!(
-            matches!(
-                session.run_chain(10, &|| false, |_, _| panic!("retired on broken CPU")),
-                Err(EmitError::Broken { .. })
-            ),
-            "it ran again after a panic between blocks (SMSW open session run_chain)"
-        );
-        assert_eq!(
-            Snapshot::of(session.context()),
-            at_panic,
-            "registers changed in open session after SMSW panic"
-        );
-        // Dropping the session must not ask the broken clock again.
-        let drop_res = catch_unwind(AssertUnwindSafe(|| drop(session)));
-        assert!(drop_res.is_ok(), "it asked the time again after SMSW panic");
-        // Clear clock panic so a non-broken CPU would execute cleanly instead of re-panicking.
-        clock.stopped.store(false, SeqCst);
-        assert_broken_and_frozen(&mut cpu, &mut mem, "SMSW clock");
-        assert_eq!(memory.next(), 0, "the instruction after SMSW ran");
     }
 
-    // 2. `SMSW [RBX]` with a memory hook panic via RunningMachine and via SoftCpu::step_block.
-    for via_soft_cpu in [false, true] {
-        let data = CODE_AGAIN + 0xfff;
-        let (memory, mut cpu, _clock) = ready(&[0x66, 0x0f, 0x01, 0x23], data);
-        let mut mem = memory.clone();
-        if via_soft_cpu {
-            let mut run = cpu.cpu_mut().run();
-            for _ in 0..BEFORE {
-                run.step_block(&mut mem).unwrap();
+    fn setup(self) -> (Memory, SoftMachine<Memory>, Arc<Clock>, Arc<AtomicBool>) {
+        let cpuid_fuse = Arc::new(AtomicBool::new(false));
+        let plain = |code: &[u8]| {
+            let memory = Memory::new(code);
+            let cpu = memory.cpu(DATA);
+            let clock = Arc::new(Clock::default());
+            (memory, cpu, clock)
+        };
+        let (memory, cpu, clock) = match self {
+            Self::SmswClock | Self::SmswMemory(_) => {
+                ready(&[0x66, 0x0f, 0x01, 0x23], CODE_AGAIN + 0xfff)
             }
-            memory.0.fuse.store(true, SeqCst);
-            let caught = catch_unwind(AssertUnwindSafe(|| run.step_block(&mut mem)));
-            assert_eq!(
-                panic_words(caught.expect_err("SMSW memory did not panic")).as_deref(),
-                Some("the fuse has blown")
-            );
-            let at_panic = Snapshot::of(run.context());
-            assert!(
-                matches!(run.step_block(&mut mem), Err(EmitError::Broken { .. })),
-                "it ran again after a panic between blocks (SMSW RunningCpu::step_block)"
-            );
-            assert_eq!(Snapshot::of(run.context()), at_panic);
-            drop(run);
-            assert_broken_and_frozen(&mut cpu, &mut mem, "SMSW memory via SoftCpu");
-        } else {
-            let mut session = cpu.running();
-            for _ in 0..BEFORE {
-                assert_eq!(session.step_with_kick(&|| false), Ok(None));
+            Self::SessionDrop => ready(&[0x90], CODE_AGAIN + 0xfff),
+            Self::RetCflow => {
+                let mut code = vec![0x90u8; 0x104];
+                code[0] = 0xc3;
+                code[0x100..0x104].copy_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
+                let (memory, mut cpu, clock) = plain(&code);
+                let target: u64 = CODE + 0x100;
+                memory
+                    .0
+                    .ram
+                    .write(Gpa(0x8800), &[bytes_of(&target)])
+                    .unwrap();
+                cpu.context_mut().gpr[reg::RSP] = DATA + 0x800;
+                assert!(is_out(cpu.run(10)), "RET warmup failed");
+                assert_eq!(memory.next(), 1, "RET warmup did not store");
+                memory.0.ram.write(NEXT_IN_RAM, &[&[0; 8]]).unwrap();
+                let ctx = cpu.context_mut();
+                ctx.rip = CODE;
+                ctx.gpr[reg::RSP] = DATA + 0x800;
+                ctx.evict_tlb_va(DATA);
+                (memory, cpu, clock)
             }
-            memory.0.fuse.store(true, SeqCst);
-            let caught = catch_unwind(AssertUnwindSafe(|| session.step_with_kick(&|| false)));
-            assert_eq!(
-                panic_words(caught.expect_err("SMSW memory did not panic")).as_deref(),
-                Some("the fuse has blown")
-            );
-            drop(session);
-            assert_broken_and_frozen(&mut cpu, &mut mem, "SMSW memory via RunningMachine");
-        }
-        assert_eq!(memory.next(), 0, "the instruction after SMSW ran");
+            Self::ColdFetch(_) | Self::SeatMember | Self::HostKickedEntry => {
+                plain(&[0x90, 0x89, 0x0e, 0xe6, 0xf4])
+            }
+            Self::CachedCodeTlb => {
+                let (memory, mut cpu, clock) = plain(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
+                assert!(is_out(cpu.run(10)), "warmup failed");
+                memory.0.ram.write(NEXT_IN_RAM, &[&[0; 8]]).unwrap();
+                let ctx = cpu.context_mut();
+                ctx.rip = CODE;
+                ctx.evict_tlb_va(CODE);
+                (memory, cpu, clock)
+            }
+            Self::ExternalIdt => {
+                let (memory, mut cpu, clock) = plain(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
+                let ctx = cpu.context_mut();
+                ctx.lapic_mmio_write(0xf0, bytes_of(&0x1ff_u32));
+                ctx.idtr = DescriptorTablePtr::new(0xfff, DATA);
+                ctx.rflags |= 1 << 9;
+                ctx.evict_tlb_va(DATA);
+                cpu.inject_interrupt(0x41);
+                (memory, cpu, clock)
+            }
+            Self::ExceptionIdt => {
+                let (memory, mut cpu, clock) = plain(&[0x0f, 0x0b]);
+                cpu.context_mut().idtr = DescriptorTablePtr::new(0xfff, DATA);
+                assert!(matches!(
+                    cpu.step(),
+                    Ok(Some(SoftMachineExit::TripleFault { .. }))
+                ));
+                let ctx = cpu.context_mut();
+                ctx.rip = CODE;
+                ctx.evict_tlb_va(DATA);
+                (memory, cpu, clock)
+            }
+            Self::ApicTimer(_) => {
+                let (memory, mut cpu, clock) = plain(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
+                cpu.set_clock(clock.clone());
+                let ctx = cpu.context_mut();
+                ctx.lapic_mmio_write(0xf0, bytes_of(&0x1ff_u32));
+                ctx.lapic_mmio_write(0x320, bytes_of(&0x40_u32));
+                ctx.lapic_mmio_write(0x380, bytes_of(&1000_u32));
+                (memory, cpu, clock)
+            }
+            Self::MidChainPublish => {
+                let mut code = [0xeb, 0].repeat(BLOCK_TSC_FOLD_BLOCKS as usize + 2);
+                code.extend_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
+                let (memory, mut cpu, clock) = plain(&code);
+                cpu.set_clock(clock.clone());
+                (memory, cpu, clock)
+            }
+            Self::HltWait => {
+                let (memory, mut cpu, clock) = plain(&[0xf4, 0x89, 0x0e, 0xe6, 0xf4]);
+                cpu.set_clock(clock.clone());
+                cpu.set_hlt_wait_timeout(Some(Duration::from_millis(10)));
+                (memory, cpu, clock)
+            }
+            Self::HostKickedMidChain | Self::RetiredCallback => {
+                let mut code = [0xeb, 0].repeat(4);
+                code.extend_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
+                let (memory, mut cpu, clock) = plain(&code);
+                cpu.cpu_mut().set_jit_chaining(false);
+                (memory, cpu, clock)
+            }
+            Self::Cpuid(_) => {
+                let memory = Memory::new(&[0x0f, 0xa2, 0x89, 0x0e, 0xe6, 0xf4]);
+                let cpuid = Box::new(PanickingCpuid {
+                    inner: GuestCpuidView::default(),
+                    fuse: cpuid_fuse.clone(),
+                });
+                let mut cpu = SoftMachine::new(memory.clone(), cpuid).unwrap();
+                let ctx = cpu.context_mut();
+                (ctx.cr3, ctx.rip) = (PML4, CODE);
+                (ctx.gpr[reg::RSI], ctx.gpr[reg::RCX]) = (NEXT, 1);
+                ctx.set_cpl(0);
+                ctx.cs = SoftSegment::kernel_code64(8);
+                ctx.ss = SoftSegment::kernel_data(16);
+                (memory, cpu, Arc::new(Clock::default()))
+            }
+        };
+        (memory, cpu, clock, cpuid_fuse)
     }
 
-    // 3. `RET` (control-flow resolution in `resolve_cflow`) panicking in memory hook on cold stack.
-    {
-        // At CODE: RET (0xc3). At CODE + 0x100: MOV [RSI], ECX; OUT 0xf4, AL.
-        let mut code = vec![0x90u8; 0x104];
-        code[0] = 0xc3;
-        code[0x100..0x104].copy_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
-        let memory = Memory::new(&code);
-        let return_target: u64 = CODE + 0x100;
-        memory
-            .0
-            .ram
-            .write(Gpa(0x8800), &[bytes_of(&return_target)])
-            .unwrap();
-        let mut cpu = memory.cpu(DATA);
-        cpu.context_mut().gpr[reg::RSP] = DATA + 0x800;
-        assert!(is_out(cpu.run(10)), "RET warmup failed");
-        assert_eq!(memory.next(), 1, "RET warmup did not store");
-
-        memory.0.ram.write(NEXT_IN_RAM, &[&[0; 8]]).unwrap();
-        let ctx = cpu.context_mut();
-        ctx.rip = CODE;
-        ctx.gpr[reg::RSP] = DATA + 0x800;
-        ctx.evict_tlb_va(DATA);
-        let mut mem = memory.clone();
-        memory.0.fuse.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| cpu.step()));
-        assert_eq!(
-            panic_words(caught.expect_err("RET did not panic")).as_deref(),
-            Some("the fuse has blown")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "RET resolve_cflow");
-        assert_eq!(memory.next(), 0, "RET target ran after panic");
+    fn trigger(
+        self,
+        memory: &Memory,
+        cpu: &mut SoftMachine<Memory>,
+        mem: &mut Memory,
+        clock: &Clock,
+        cpuid_fuse: &AtomicBool,
+    ) {
+        let step_via = |via: Via, cpu: &mut SoftMachine<Memory>, mem: &mut Memory| match via {
+            Via::SoftMachine => drop(cpu.step()),
+            Via::SoftCpu => drop(cpu.cpu_mut().step_block(mem)),
+        };
+        match self {
+            Self::SmswClock => {
+                let mut session = cpu.running();
+                for _ in 0..BEFORE {
+                    assert_eq!(session.step_with_kick(&|| false), Ok(None));
+                }
+                clock.stopped.store(true, SeqCst);
+                drop(session.step_with_kick(&|| false));
+            }
+            Self::SmswMemory(Via::SoftMachine) => {
+                let mut session = cpu.running();
+                for _ in 0..BEFORE {
+                    assert_eq!(session.step_with_kick(&|| false), Ok(None));
+                }
+                memory.0.fuse.store(true, SeqCst);
+                drop(session.step_with_kick(&|| false));
+            }
+            Self::SmswMemory(Via::SoftCpu) => {
+                let mut run = cpu.cpu_mut().run();
+                for _ in 0..BEFORE {
+                    run.step_block(mem).unwrap();
+                }
+                memory.0.fuse.store(true, SeqCst);
+                drop(run.step_block(mem));
+            }
+            Self::RetCflow | Self::CachedCodeTlb | Self::ExternalIdt | Self::ExceptionIdt => {
+                memory.0.fuse.store(true, SeqCst);
+                drop(cpu.step());
+            }
+            Self::ColdFetch(via) => {
+                memory.0.fuse.store(true, SeqCst);
+                step_via(via, cpu, mem);
+            }
+            Self::SeatMember => {
+                memory.0.seat_fuse.store(true, SeqCst);
+                drop(cpu.cpu_mut().step_block(mem));
+            }
+            Self::ApicTimer(via) => {
+                clock.stopped.store(true, SeqCst);
+                step_via(via, cpu, mem);
+            }
+            Self::MidChainPublish => {
+                clock.stopped.store(true, SeqCst);
+                let mut session = cpu.running();
+                drop(session.run_chain(BLOCK_TSC_FOLD_BLOCKS + 4, &|| false, |_, _| {}));
+            }
+            Self::HltWait => drop(cpu.step()),
+            Self::SessionDrop => {
+                let mut session = cpu.running();
+                for _ in 0..BEFORE {
+                    assert_eq!(session.step_with_kick(&|| false), Ok(None));
+                }
+                clock.stopped.store(true, SeqCst);
+                drop(session);
+            }
+            Self::HostKickedEntry => {
+                drop(cpu.step_with_kick(&|| panic!("host_kicked entry panicked")));
+            }
+            Self::HostKickedMidChain => {
+                let calls = AtomicUsize::new(0);
+                let mut session = cpu.running();
+                drop(session.run_chain(
+                    4,
+                    &|| {
+                        assert!(
+                            calls.fetch_add(1, SeqCst) == 0,
+                            "host_kicked mid-chain panicked"
+                        );
+                        false
+                    },
+                    |_, _| {},
+                ));
+            }
+            Self::RetiredCallback => {
+                let mut session = cpu.running();
+                drop(session.run_chain(4, &|| false, |_, _| panic!("retired callback panicked")));
+            }
+            Self::Cpuid(via) => {
+                cpuid_fuse.store(true, SeqCst);
+                step_via(via, cpu, mem);
+            }
+        }
     }
 }
 
-/// Memory hook panics during fetch, cached block validation, seat membership check, and IDT
-/// delivery mark the CPU `Broken`.
+/// Every kind of panic between two blocks (whole instructions, memory hooks, clock, and embedder
+/// callbacks) leaves the CPU `Broken` across all run/step entry points with every register intact.
 #[test]
-fn a_panic_in_memory_hooks_between_blocks_breaks_the_cpu() {
-    // 1. Cold block fetch (`plan_block_from_memory`) via SoftMachine::step and SoftCpu::step_block.
-    for via_soft_cpu in [false, true] {
-        let memory = Memory::new(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
+fn a_panic_between_blocks_breaks_the_cpu() {
+    for &case in PanicCase::ALL {
+        let label = format!("{case:?}");
+        let (memory, mut cpu, clock, cpuid_fuse) = case.setup();
         let mut mem = memory.clone();
-        memory.0.fuse.store(true, SeqCst);
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            if via_soft_cpu {
-                drop(cpu.cpu_mut().step_block(&mut mem));
-            } else {
-                drop(cpu.step());
-            }
+            case.trigger(&memory, &mut cpu, &mut mem, &clock, &cpuid_fuse);
         }));
         assert_eq!(
-            panic_words(caught.expect_err("cold fetch did not panic")).as_deref(),
-            Some("the fuse has blown")
+            panic_words(caught.expect_err(&format!("{label} did not panic"))).as_deref(),
+            Some(case.expected_words()),
+            "{label}"
         );
-        assert_broken_and_frozen(
-            &mut cpu,
-            &mut mem,
-            if via_soft_cpu {
-                "plan_block via SoftCpu"
-            } else {
-                "plan_block via SoftMachine"
-            },
-        );
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 2. Cached block validation (`code_page_tlb_matches_running`) on cold code TLB.
-    {
-        let memory = Memory::new(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
-        assert!(is_out(cpu.run(10)), "warmup failed");
-        memory.0.ram.write(NEXT_IN_RAM, &[&[0; 8]]).unwrap();
-        let ctx = cpu.context_mut();
-        ctx.rip = CODE;
-        ctx.evict_tlb_va(CODE);
-        let mut mem = memory.clone();
-        memory.0.fuse.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| cpu.step()));
-        assert_eq!(
-            panic_words(caught.expect_err("cached validation did not panic")).as_deref(),
-            Some("the fuse has blown")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "code_page_tlb_matches_running");
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 3. `SoftMmuMemory::is_seat_member` panic via SoftCpu::step_block.
-    {
-        let memory = Memory::new(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
-        let mut mem = memory.clone();
-        memory.0.seat_fuse.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| cpu.cpu_mut().step_block(&mut mem)));
-        assert_eq!(
-            panic_words(caught.expect_err("is_seat_member did not panic")).as_deref(),
-            Some("the seat fuse has blown")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "is_seat_member");
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 4. External interrupt IDT read (`deliver_external_interrupt` -> `deliver_idt_vector`).
-    {
-        let memory = Memory::new(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
-        let ctx = cpu.context_mut();
-        ctx.lapic_mmio_write(0xf0, bytes_of(&0x1ff_u32));
-        ctx.idtr = DescriptorTablePtr::new(0xfff, DATA);
-        ctx.rflags |= 1 << 9;
-        ctx.evict_tlb_va(DATA);
-        cpu.inject_interrupt(0x41);
-        let mut mem = memory.clone();
-        memory.0.fuse.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| cpu.step()));
-        assert_eq!(
-            panic_words(caught.expect_err("external interrupt IDT did not panic")).as_deref(),
-            Some("the fuse has blown")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "deliver_external_interrupt");
-    }
-
-    // 5. Exception IDT delivery (`UD2` -> `deliver_exception_with_escalation` -> `deliver_idt_vector`).
-    {
-        let memory = Memory::new(&[0x0f, 0x0b]);
-        let mut cpu = memory.cpu(DATA);
-        cpu.context_mut().idtr = DescriptorTablePtr::new(0xfff, DATA);
-        // Warm up the UD2 block and CODE TLB (all-zero IDT escalates cleanly to TripleFault).
-        assert!(matches!(
-            cpu.step(),
-            Ok(Some(SoftMachineExit::TripleFault { .. }))
-        ));
-        let ctx = cpu.context_mut();
-        ctx.rip = CODE;
-        ctx.evict_tlb_va(DATA);
-        let mut mem = memory.clone();
-        memory.0.fuse.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| cpu.step()));
-        assert_eq!(
-            panic_words(caught.expect_err("exception IDT did not panic")).as_deref(),
-            Some("the fuse has blown")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "deliver_exception_with_escalation");
-    }
-}
-
-/// Clock (`TscClock`) panics in timer polling, mid-chain block publication, `HLT` wait, and
-/// session close (`RunningMachine::drop`) mark the CPU `Broken`.
-#[test]
-fn a_panic_in_the_clock_between_blocks_breaks_the_cpu() {
-    // 1. `poll_apic_timer` at run_chain entry and in SoftCpu::step_block.
-    for via_soft_cpu in [false, true] {
-        let memory = Memory::new(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
-        let clock = Arc::new(Clock::default());
-        cpu.set_clock(clock.clone());
-        let ctx = cpu.context_mut();
-        ctx.lapic_mmio_write(0xf0, bytes_of(&0x1ff_u32));
-        // Arm a one-shot APIC timer (unmasked, vector 0x40, initial count 1000).
-        ctx.lapic_mmio_write(0x320, bytes_of(&0x40_u32));
-        ctx.lapic_mmio_write(0x380, bytes_of(&1000_u32));
-        let mut mem = memory.clone();
-        clock.stopped.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            if via_soft_cpu {
-                drop(cpu.cpu_mut().step_block(&mut mem));
-            } else {
-                drop(cpu.step());
-            }
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("poll_apic_timer did not panic")).as_deref(),
-            Some("the clock has stopped at 1")
-        );
+        // Clear fuses so a non-broken CPU would run cleanly instead of panicking again.
         clock.stopped.store(false, SeqCst);
-        assert_broken_and_frozen(
-            &mut cpu,
-            &mut mem,
-            if via_soft_cpu {
-                "poll_apic_timer via SoftCpu"
-            } else {
-                "poll_apic_timer via SoftMachine"
-            },
-        );
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 2. Mid-chain `msrs.publish_blocks()` inside `RunningMachine::run_chain`.
-    {
-        let mut code = [0xeb, 0].repeat(BLOCK_TSC_FOLD_BLOCKS as usize + 2);
-        code.extend_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
-        let memory = Memory::new(&code);
-        let mut cpu = memory.cpu(DATA);
-        let clock = Arc::new(Clock::default());
-        cpu.set_clock(clock.clone());
-        let mut mem = memory.clone();
-        clock.stopped.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            let mut session = cpu.running();
-            drop(session.run_chain(BLOCK_TSC_FOLD_BLOCKS + 4, &|| false, |_, _| {}));
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("mid-chain publish_blocks did not panic")).as_deref(),
-            Some("the clock has stopped at 1")
-        );
-        clock.stopped.store(false, SeqCst);
-        assert_broken_and_frozen(&mut cpu, &mut mem, "mid-chain publish_blocks");
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 3. `HLT` wait (`wait_for_apic_event` -> `Clock::wait_until` panics).
-    {
-        let memory = Memory::new(&[0xf4, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
-        let clock = Arc::new(Clock::default());
-        cpu.set_clock(clock);
-        cpu.set_hlt_wait_timeout(Some(Duration::from_millis(10)));
-        let mut mem = memory.clone();
-        let caught = catch_unwind(AssertUnwindSafe(|| cpu.step()));
-        assert_eq!(
-            panic_words(caught.expect_err("HLT wait_until did not panic")).as_deref(),
-            Some("internal error: entered unreachable code: nobody waits here")
-        );
         cpu.set_hlt_wait_timeout(None);
-        assert_broken_and_frozen(&mut cpu, &mut mem, "HLT wait_until");
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 4. `RunningMachine::drop` (`msrs.publish_blocks()` on session close).
-    {
-        let data = CODE_AGAIN + 0xfff;
-        let (memory, mut cpu, clock) = ready(&[0x90], data);
-        let mut mem = memory.clone();
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            let mut session = cpu.running();
-            for _ in 0..BEFORE {
-                assert_eq!(session.step_with_kick(&|| false), Ok(None));
-            }
-            clock.stopped.store(true, SeqCst);
-            drop(session);
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("RunningMachine::drop did not panic")).as_deref(),
-            Some("the clock has stopped at 1")
-        );
-        clock.stopped.store(false, SeqCst);
-        assert_broken_and_frozen(&mut cpu, &mut mem, "RunningMachine::drop");
-        assert_eq!(memory.next(), 0);
+        assert_broken_and_frozen(&mut cpu, &mut mem, &label);
+        if !matches!(case, PanicCase::ExternalIdt | PanicCase::ExceptionIdt) {
+            assert_eq!(memory.next(), 0, "the instruction after {label} ran");
+        }
     }
 }
 
-/// Embedder callbacks (`host_kicked`, `retired`, `CpuidAuthority`) that panic while running or
-/// stepping mark the CPU `Broken`.
+/// If a CPU panics between blocks while its session (`RunningMachine` or `RunningCpu`) stays open,
+/// its seat is parked immediately so another CPU doing a cross-line `LOCK INC` gets through — even
+/// after the broken CPU is asked to run again on that same open session.
 #[test]
-fn a_panic_in_embedder_callbacks_breaks_the_cpu() {
-    // 1. `host_kicked` panicking at `run_chain` entry.
-    {
-        let memory = Memory::new(&[0x90, 0x89, 0x0e, 0xe6, 0xf4]);
-        let mut cpu = memory.cpu(DATA);
-        let mut mem = memory.clone();
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            cpu.step_with_kick(&|| panic!("host_kicked entry panicked"))
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("host_kicked entry did not panic")).as_deref(),
-            Some("host_kicked entry panicked")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "host_kicked entry");
-        assert_eq!(memory.next(), 0);
-    }
+fn a_panic_between_blocks_leaves_no_other_cpu_waiting() {
+    in_a_child("a_panic_between_blocks_leaves_no_other_cpu_waiting", || {
+        #[derive(Clone, Copy, Debug)]
+        enum OpenSessionKind {
+            Clock,
+            Memory,
+            HostKicked,
+            RunningCpuMemory,
+        }
+        for kind in [
+            OpenSessionKind::Clock,
+            OpenSessionKind::Memory,
+            OpenSessionKind::HostKicked,
+            OpenSessionKind::RunningCpuMemory,
+        ] {
+            let (memory, mut cpu, clock) = ready(&[0x66, 0x0f, 0x01, 0x23], CODE_AGAIN + 0xfff);
+            let mut mem = memory.clone();
+            match kind {
+                OpenSessionKind::Clock | OpenSessionKind::Memory | OpenSessionKind::HostKicked => {
+                    let mut session = cpu.running();
+                    for _ in 0..BEFORE {
+                        assert_eq!(session.step_with_kick(&|| false), Ok(None));
+                    }
+                    let caught = match kind {
+                        OpenSessionKind::Clock => {
+                            clock.stopped.store(true, SeqCst);
+                            catch_unwind(AssertUnwindSafe(|| session.step_with_kick(&|| false)))
+                        }
+                        OpenSessionKind::Memory => {
+                            memory.0.fuse.store(true, SeqCst);
+                            catch_unwind(AssertUnwindSafe(|| session.step_with_kick(&|| false)))
+                        }
+                        OpenSessionKind::HostKicked => catch_unwind(AssertUnwindSafe(|| {
+                            session.step_with_kick(&|| panic!("kick callback panicked"))
+                        })),
+                        OpenSessionKind::RunningCpuMemory => unreachable!(),
+                    };
+                    assert!(caught.is_err(), "{kind:?} did not panic");
+                    assert!(another_gets_on(&memory), "another CPU doesn't get on");
 
-    // 2. `host_kicked` panicking mid-chain (on the 2nd check, after block 0 retires).
-    {
-        let mut code = [0xeb, 0].repeat(4);
-        code.extend_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
-        let memory = Memory::new(&code);
-        let mut cpu = memory.cpu(DATA);
-        cpu.cpu_mut().set_jit_chaining(false);
-        let mut mem = memory.clone();
-        let calls = AtomicUsize::new(0);
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            let mut session = cpu.running();
-            drop(session.run_chain(
-                4,
-                &|| {
-                    assert!(
-                        calls.fetch_add(1, SeqCst) == 0,
-                        "host_kicked mid-chain panicked"
-                    );
-                    false
-                },
-                |_, _| {},
-            ));
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("host_kicked mid-chain did not panic")).as_deref(),
-            Some("host_kicked mid-chain panicked")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "host_kicked mid-chain");
-        assert_eq!(memory.next(), 0);
-    }
+                    let at_panic = Snapshot::of(session.context());
+                    for outcome in [
+                        session.step_with_kick(&|| false).map(|_| ()),
+                        session.step_with_kick(&|| true).map(|_| ()),
+                        session
+                            .run_chain(10, &|| false, |_, _| panic!("retired on broken CPU"))
+                            .map(|_| ()),
+                    ] {
+                        assert!(
+                            matches!(outcome, Err(EmitError::Broken { .. })),
+                            "it ran again after a panic between blocks ({kind:?}): {outcome:?}"
+                        );
+                    }
+                    assert_eq!(Snapshot::of(session.context()), at_panic, "{kind:?}");
+                    assert!(another_gets_on(&memory), "another CPU doesn't get on");
+                    let drop_res = catch_unwind(AssertUnwindSafe(|| drop(session)));
+                    assert!(drop_res.is_ok(), "it asked the time again ({kind:?})");
+                    assert!(another_gets_on(&memory), "another CPU doesn't get on");
+                }
+                OpenSessionKind::RunningCpuMemory => {
+                    let mut run = cpu.cpu_mut().run();
+                    for _ in 0..BEFORE {
+                        run.step_block(&mut mem).unwrap();
+                    }
+                    memory.0.fuse.store(true, SeqCst);
+                    let caught = catch_unwind(AssertUnwindSafe(|| run.step_block(&mut mem)));
+                    assert!(caught.is_err(), "{kind:?} did not panic");
+                    assert!(another_gets_on(&memory), "another CPU doesn't get on");
 
-    // 3. `retired` callback panicking mid-chain in `RunningMachine::run_chain`.
-    {
-        let mut code = [0xeb, 0].repeat(4);
-        code.extend_from_slice(&[0x89, 0x0e, 0xe6, 0xf4]);
-        let memory = Memory::new(&code);
-        let mut cpu = memory.cpu(DATA);
-        cpu.cpu_mut().set_jit_chaining(false);
-        let mut mem = memory.clone();
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            let mut session = cpu.running();
-            drop(session.run_chain(4, &|| false, |_, _| panic!("retired callback panicked")));
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("retired callback did not panic")).as_deref(),
-            Some("retired callback panicked")
-        );
-        assert_broken_and_frozen(&mut cpu, &mut mem, "retired callback");
-        assert_eq!(memory.next(), 0);
-    }
-
-    // 4. `CpuidAuthority::cpuid` callback panicking during guest `CPUID` (`0F A2`).
-    for via_soft_cpu in [false, true] {
-        let memory = Memory::new(&[0x0f, 0xa2, 0x89, 0x0e, 0xe6, 0xf4]);
-        let fuse = Arc::new(AtomicBool::new(false));
-        let cpuid = Box::new(PanickingCpuid {
-            inner: GuestCpuidView::default(),
-            fuse: fuse.clone(),
-        });
-        let mut cpu = SoftMachine::new(memory.clone(), cpuid).unwrap();
-        let ctx = cpu.context_mut();
-        (ctx.cr3, ctx.rip) = (PML4, CODE);
-        (ctx.gpr[reg::RSI], ctx.gpr[reg::RCX]) = (NEXT, 1);
-        ctx.set_cpl(0);
-        ctx.cs = SoftSegment::kernel_code64(8);
-        ctx.ss = SoftSegment::kernel_data(16);
-        let mut mem = memory.clone();
-        fuse.store(true, SeqCst);
-        let caught = catch_unwind(AssertUnwindSafe(|| {
-            if via_soft_cpu {
-                drop(cpu.cpu_mut().step_block(&mut mem));
-            } else {
-                drop(cpu.step());
+                    let at_panic = Snapshot::of(run.context());
+                    for _ in 0..3 {
+                        assert!(
+                            matches!(run.step_block(&mut mem), Err(EmitError::Broken { .. })),
+                            "it ran again after a panic between blocks ({kind:?})"
+                        );
+                    }
+                    assert_eq!(Snapshot::of(run.context()), at_panic, "{kind:?}");
+                    assert!(another_gets_on(&memory), "another CPU doesn't get on");
+                    drop(run);
+                    assert!(another_gets_on(&memory), "another CPU doesn't get on");
+                }
             }
-        }));
-        assert_eq!(
-            panic_words(caught.expect_err("CPUID did not panic")).as_deref(),
-            Some("the cpuid fuse has blown")
-        );
-        assert_broken_and_frozen(
-            &mut cpu,
-            &mut mem,
-            if via_soft_cpu {
-                "CpuidAuthority via SoftCpu"
-            } else {
-                "CpuidAuthority via SoftMachine"
-            },
-        );
-        assert_eq!(memory.next(), 0);
-    }
+        }
+    });
 }

@@ -173,12 +173,7 @@ pub struct CpuState {
     pub counter: CounterSource,
 }
 
-/// Anything that owns a running arm64 [`CpuState`].
-pub(crate) trait GuardedCpu {
-    fn break_on_panic(&mut self);
-}
-
-impl GuardedCpu for CpuState {
+impl carrick_soft::GuardedCpu for CpuState {
     #[cold]
     #[inline(never)]
     fn break_on_panic(&mut self) {
@@ -186,33 +181,6 @@ impl GuardedCpu for CpuState {
             self.broken = true;
         }
     }
-}
-
-/// Runs `work` on `target`. If `work` panics, the guard's drop marks its CPU
-/// broken before the panic goes on to the caller.
-///
-/// Normal returns disarm the guard at zero cost: the drop glue lives only on
-/// the unwind path.
-#[inline]
-pub(crate) fn guard_panic<T: GuardedCpu, R>(target: &mut T, work: impl FnOnce(&mut T) -> R) -> R {
-    struct PanicGuard<'a, T: GuardedCpu> {
-        target: &'a mut T,
-        armed: bool,
-    }
-    impl<T: GuardedCpu> Drop for PanicGuard<'_, T> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.target.break_on_panic();
-            }
-        }
-    }
-    let mut guard = PanicGuard {
-        target,
-        armed: true,
-    };
-    let result = work(guard.target);
-    guard.armed = false;
-    result
 }
 
 /// D11.1.2 The provider's system counter, read live at every guest access

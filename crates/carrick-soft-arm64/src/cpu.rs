@@ -27,6 +27,8 @@ pub struct Cpu {
     pub work: RunWork,
     /// The CPU is alone for a load-exclusive, for so many more blocks.
     window: Option<u64>,
+    /// A panic ended this CPU while it was running; replacing `state` cannot clear it.
+    broken: bool,
 }
 
 impl Cpu {
@@ -42,7 +44,13 @@ impl Cpu {
             cache: DispatchCache::new(budget),
             work: RunWork::default(),
             window: None,
+            broken: false,
         })
+    }
+
+    /// Whether a panic has left this CPU broken.
+    pub(crate) const fn is_broken(&self) -> bool {
+        self.broken || self.state.broken
     }
 
     /// All of the host's memory that this CPU takes for translated code now. It stays within its share of the machine's budget.
@@ -61,10 +69,10 @@ impl Cpu {
     pub fn run(&mut self, blocks: u64) -> (u64, Stop<HostError>) {
         /// Only for a planted mistake: the CPUs take turns.
         static TURN: Mutex<()> = Mutex::new(());
-        if self.state.broken {
+        if self.is_broken() {
             return (0, Stop::Broken);
         }
-        crate::state::guard_panic(self, |this| {
+        carrick_soft::guard_panic(self, |this| {
             let Cpu {
                 state,
                 shared,
@@ -74,6 +82,7 @@ impl Cpu {
                 cache,
                 work,
                 window,
+                broken: _,
             } = this;
             let control = &shared.interrupts.door(*id).control;
             let mut memory = Memory::new(shared, id.0 as usize);
@@ -138,12 +147,91 @@ impl Cpu {
     }
 }
 
-impl crate::state::GuardedCpu for Cpu {
+impl carrick_soft::GuardedCpu for Cpu {
     #[cold]
     #[inline(never)]
     fn break_on_panic(&mut self) {
-        self.state.break_on_panic();
-        self.window = None;
-        self.monitor.clear();
+        if !wrong!(PanicLeavesCpuWhole) {
+            self.broken = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{
+        CounterSource, ExceptionLevel, InterruptMasks, ProgramCounter, Pstate, StackSelect,
+    };
+    use carrick_machine::{CpuCount, GuestRam, Images, RAM_BASE};
+    use carrick_soft::budget::TranslationBudget;
+    use carrick_wire::bytes_of;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// `Cpu::run` marks the `Cpu` broken on a panic outside `dispatch::run`, and replacing the
+    /// public `Cpu::state` cannot un-break a broken `Cpu`.
+    #[test]
+    fn a_cpu_that_panicked_never_runs_again() {
+        const RAM: u64 = 2 << 20;
+        let ram = Arc::new(GuestRam::new(RAM_BASE, RAM).unwrap());
+        let images = Images::after(RAM, 1 << crate::cpu_profile::PA_BITS).unwrap();
+        let shared = Arc::new(
+            Shared::new(
+                ram.clone(),
+                images,
+                CpuCount::new(1).unwrap(),
+                TranslationBudget::DEFAULT,
+            )
+            .unwrap(),
+        );
+
+        // 1. Panic directly inside `Cpu::run` before `dispatch::run` is ever entered.
+        let mut out_of_range = Cpu::new(shared.clone(), CpuId(1), CpuState::default()).unwrap();
+        let caught = catch_unwind(AssertUnwindSafe(|| out_of_range.run(1)));
+        assert!(caught.is_err(), "expected panic on out-of-range CPU id");
+        let retry = catch_unwind(AssertUnwindSafe(|| out_of_range.run(1)));
+        assert_eq!(
+            retry.ok(),
+            Some((0, Stop::Broken)),
+            "it ran again after a panic"
+        );
+
+        // 2. Panic inside `dispatch::run`: `Cpu` keeps its own broken flag, so overwriting
+        // `pub Cpu::state` with a fresh unbroken state still refuses to run.
+        static COUNTER_FUSE: AtomicBool = AtomicBool::new(false);
+        fn panicking_counter() -> u64 {
+            assert!(!COUNTER_FUSE.swap(false, SeqCst), "counter fuse blown");
+            42
+        }
+        // MRS X0, CNTPCT_EL0; MOVZ X0, #7
+        let code: [u32; 2] = [0xd53b_e020, 0xd280_00e0];
+        ram.write(RAM_BASE, &[bytes_of(&code)]).unwrap();
+
+        let el1 = Pstate {
+            el: ExceptionLevel::El1,
+            sp: StackSelect::El1,
+            daif: InterruptMasks::ALL,
+            ..Default::default()
+        };
+        let mut initial = CpuState::default();
+        initial.pc = ProgramCounter(RAM_BASE.0);
+        initial.pstate = el1;
+        initial.counter = CounterSource::provider(panicking_counter, 0);
+        COUNTER_FUSE.store(true, SeqCst);
+
+        let mut cpu = Cpu::new(shared, CpuId(0), initial).unwrap();
+        let caught = catch_unwind(AssertUnwindSafe(|| cpu.run(2)));
+        assert!(caught.is_err(), "expected counter panic");
+
+        let mut fresh = CpuState::default();
+        fresh.pc = ProgramCounter(RAM_BASE.0 + 4);
+        fresh.pstate = el1;
+        cpu.state = fresh.clone();
+        assert_eq!(cpu.run(1), (0, Stop::Broken), "it ran again after a panic");
+        assert_eq!(
+            cpu.state, fresh,
+            "replacing Cpu::state let a broken CPU run"
+        );
     }
 }
