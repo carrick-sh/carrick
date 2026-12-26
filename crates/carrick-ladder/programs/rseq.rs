@@ -365,15 +365,12 @@ fn sequences() {
 
     title(b"a sequence that is none. The end of a child that");
     a_child(b"  has a right one ", at(&sequence));
-    let wrong: [(&[u8], fn(&mut Sequence)); 6] = [
+    // Another version, a flag that nobody has or a length that goes round the end isn't asked: Linux 6.12 ends such a program, and
+    // Linux 7.0 takes the sequence like any other.
+    let wrong: [(&[u8], fn(&mut Sequence)); 3] = [
         (b"  goes on where no signature is ", |one| one.goes_on += 1),
         (b"  goes on in the sequence ", |one| one.goes_on = one.from),
         (b"  goes on nowhere ", |one| one.goes_on = NOWHERE),
-        (b"  has version 1 ", |one| one.version = 1),
-        (b"  has a flag that nobody has ", |one| one.flags = 1 << 30),
-        (b"  is so long that it goes round the end ", |one| {
-            one.len = u64::MAX
-        }),
     ];
     for (words, makes_wrong) in wrong {
         let mut sequence = sequence;
