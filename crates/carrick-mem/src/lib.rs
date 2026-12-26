@@ -73,6 +73,27 @@ pub trait Sys: Platform {
     /// goes over while it holds the lock on the tables. A checked kernel counts them, and so does a test's machine, to see how long a
     /// lock is held.
     fn step() {}
+    /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
+    /// the wait running and stay pending for the way out. Only present in planted builds until
+    /// slice 9 brings real host-backed page waits.
+    #[cfg(carrick_planted)]
+    fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
+        at: &mut At<'_, H>,
+        me: &Current<'_, Self>,
+        mut once: impl FnMut(
+            &mut At<'_, H>,
+            &Current<'_, Self>,
+            carrick_sync::Until,
+        ) -> Result<(), carrick_sync::Ended>,
+    ) -> Result<(), carrick_sync::Killed> {
+        match once(at, me, carrick_sync::Until::default()) {
+            Ok(()) => Ok(()),
+            Err(carrick_sync::Ended::Killed(why)) => Err(why),
+            Err(carrick_sync::Ended::Attention(_) | carrick_sync::Ended::TimedOut) => {
+                carrick_wire::stop("only a kill ends a wait for a page")
+            }
+        }
+    }
 }
 /// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. For now all of the kernel's are one lock, so
 /// every other CPU may be waiting meanwhile. On a machine of today it's about 15 us. The most that we know of is 4,885: a

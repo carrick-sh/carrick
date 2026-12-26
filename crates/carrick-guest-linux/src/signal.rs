@@ -174,6 +174,25 @@ pub(crate) fn waits<S: Sys, T>(
     }
 }
 
+/// Consumes any pending unblocked fatal signal, ends `process`, and accounts for any unwritten core.
+fn take_fatal_at<S: Sys, H: Level>(
+    at: &mut At<'_, H>,
+    me: &LinuxThread<S>,
+    process: &Process<S>,
+) -> Option<Signal> {
+    let signal = me.signals().takes_fatal(at, process)?;
+    leaves_no_core_at(at, me, signal);
+    Some(signal)
+}
+/// For a personality-neutral object-page wait: ends `process` if a fatal signal is pending.
+#[cfg(carrick_planted)]
+pub(crate) fn take_fatal_for_page<S: Sys>(
+    at: &mut At<'_, carrick_sync::Drain>,
+    me: &LinuxThread<S>,
+    process: &Process<S>,
+) -> bool {
+    take_fatal_at(at, me, process).is_some()
+}
 /// Waits for a short kernel turn (such as a folder's position lock) or a file operation that only
 /// a signal ending the process may cut short. A caught signal is left pending for the way out, and
 /// the wait resumes.
@@ -193,9 +212,7 @@ pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
                 // while any subsequent fatal signal posts a fresh alert.
                 let fatal = at.with_wait(|tok, current, process, _| {
                     current.word().take_attention();
-                    let signal = me.signals().takes_fatal(tok, process)?;
-                    leaves_no_core_at(tok, me, signal);
-                    Some(signal)
+                    take_fatal_at(tok, me, process)
                 });
                 if fatal.is_some() {
                     break Err(Early::Dying);

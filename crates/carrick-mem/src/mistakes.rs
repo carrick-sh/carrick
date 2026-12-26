@@ -880,4 +880,16 @@ carrick_wire::mistakes! {
     AnObjectPageNeverWaits => [
         "carrick-ladder objects::pauses::an_object_page_waits_without_the_layout" says "object page wait",
         "carrick-ladder a_kill_ends_file_and_page_waits" says "one_position has no object-page waits"];
+    /// After a page fault meets a fork, mprotect, or mremap, it waits for the object page while still holding `Space::change`.
+    APageWaitHoldsChange => [
+        "carrick-ladder objects::pauses::an_object_page_wait_holds_no_change_lock"
+            says "unmap blocked on ChangeL across object page wait"];
+    /// Waiting for an object page keeps list and page-table frames pinned instead of giving back all cached supplies.
+    APageWaitKeepsSupplies => [
+        "carrick-ladder objects::pauses::an_object_page_wait_keeps_no_supplies"
+            says "kept 4 frames pinned while parked"];
+    /// Waiting for an object page uses `Until::default()` and ignores fatal signals like SIGQUIT.
+    APageWaitIsDeafToSignals => [
+        "carrick-guest-linux paths::tests::a_fatal_signal_ends_a_page_wait"
+            says "signal did not end the wait"];
 }

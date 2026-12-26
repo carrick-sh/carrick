@@ -30,7 +30,7 @@ pub struct WaitKind(
     pub u8,
 );
 
-/// One-shot hold armed by a host test thread (`0` = none, `1..KINDS` = `WaitKind`).
+/// One-shot hold armed by a host test thread (`0` = none, `kind + 1` = `WaitKind(kind)`).
 static HOLD_FILE: AtomicU8 = AtomicU8::new(0);
 /// How many threads have parked because of [`HOLD_FILE`].
 static HELD_FILE: AtomicU32 = AtomicU32::new(0);
@@ -92,19 +92,18 @@ impl<S: Sys> Later<S> {
             if let Some(slot) = state.seen.get_mut(usize::from(kind.0)) {
                 *slot = slot.saturating_add(1);
             }
-            if kind.0 != 0 {
-                if let Some(counter) = SEEN_FILE.get(usize::from(kind.0)) {
-                    counter.fetch_add(1, Relaxed);
-                }
-                if HOLD_FILE
-                    .compare_exchange(kind.0, 0, AcqRel, Acquire)
+            if let Some(counter) = SEEN_FILE.get(usize::from(kind.0)) {
+                counter.fetch_add(1, Relaxed);
+            }
+            if let Some(armed) = kind.0.checked_add(1)
+                && HOLD_FILE
+                    .compare_exchange(armed, 0, AcqRel, Acquire)
                     .is_ok()
-                {
-                    state.held |= bit;
-                    state.one_shot |= bit;
-                    armed_one_shot = true;
-                    HELD_FILE.fetch_add(1, Release);
-                }
+            {
+                state.held |= bit;
+                state.one_shot |= bit;
+                armed_one_shot = true;
+                HELD_FILE.fetch_add(1, Release);
             }
             Ok::<_, Infallible>(())
         });
@@ -135,18 +134,17 @@ impl<S: Sys> Later<S> {
             if let Some(slot) = state.seen.get_mut(usize::from(kind.0)) {
                 *slot = slot.saturating_add(1);
             }
-            if kind.0 != 0 {
-                if let Some(counter) = SEEN_FILE.get(usize::from(kind.0)) {
-                    counter.fetch_add(1, Relaxed);
-                }
-                if HOLD_FILE
-                    .compare_exchange(kind.0, 0, AcqRel, Acquire)
+            if let Some(counter) = SEEN_FILE.get(usize::from(kind.0)) {
+                counter.fetch_add(1, Relaxed);
+            }
+            if let Some(armed) = kind.0.checked_add(1)
+                && HOLD_FILE
+                    .compare_exchange(armed, 0, AcqRel, Acquire)
                     .is_ok()
-                {
-                    state.held |= bit;
-                    state.one_shot |= bit;
-                    HELD_FILE.fetch_add(1, Release);
-                }
+            {
+                state.held |= bit;
+                state.one_shot |= bit;
+                HELD_FILE.fetch_add(1, Release);
             }
             if me.word().alive().is_err() {
                 state.held |= bit;
@@ -188,7 +186,8 @@ pub struct HoldFile {
 impl HoldFile {
     pub fn arm(kind: WaitKind) -> HoldFile {
         let before = HELD_FILE.load(Acquire);
-        HOLD_FILE.store(kind.0, Release);
+        let armed = kind.0.saturating_add(1);
+        HOLD_FILE.store(armed, Release);
         HoldFile { before }
     }
     /// Whether the armed file wait has been reached.
@@ -216,6 +215,10 @@ pub const PAGE: WaitKind = WaitKind(0);
 /// Closes the object-page gate for tests.
 pub fn hold_page<S: Sys, H: Level>(at: &mut At<'_, H>) {
     S::memory().later.hold(at, PAGE);
+}
+/// Arms a one-shot hold on the next object-page wait from a host test thread.
+pub fn hold_next_page() -> HoldFile {
+    HoldFile::arm(PAGE)
 }
 /// Opens the object-page gate and wakes any parked waiters.
 pub fn let_go_page<S: Sys, H: Level>(at: &mut At<'_, H>) {

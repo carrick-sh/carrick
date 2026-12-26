@@ -411,3 +411,257 @@ fn an_object_page_waits_without_the_layout() {
         },
     )
 }
+
+/// After a page fault collides with `fork`, `mprotect`, or `mremap` and waits on `Space::change`
+/// (`ChangeL`), entering the object-page wait must still release `ChangeL` first so unrelated
+/// space changes do not block behind the host wait (SLICE3.md, 3.12).
+#[cfg(carrick_planted)]
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn an_object_page_wait_holds_no_change_lock() {
+    use carrick_mem::later::{hold_page, let_go_page};
+    use std::sync::atomic::AtomicBool;
+    static FORK_PAUSE: Meeting = Meeting::new("fork pauses while holding ChangeL");
+    static WAITER_QUEUED: Meeting = Meeting::new("fault waiter queued on ChangeL");
+    static PAGE_WAIT: Meeting = Meeting::new("fault waiter parked in wait_for_page");
+    static RELEASE_PAGE: Meeting = Meeting::new("release page gate");
+    static BLOCKED_ON_CHANGE: AtomicBool = AtomicBool::new(false);
+    const BLOCKS: u64 = 70;
+    alone(
+        "objects::pauses::an_object_page_wait_holds_no_change_lock",
+        || {
+            BLOCKED_ON_CHANGE.store(false, Relaxed);
+            on(3, 32 << 20, 0, |cx| {
+                let space = Active::shared(cx);
+                let target = pages(0, 1);
+                let unrelated = pages(1, 1);
+                let _files = if cx.cpu.0 == 0 {
+                    let files = Files::new(&[('a', text('a', PAGE))]);
+                    files.map(cx, &space, ('a', 0), target, READ);
+                    map(cx, &space, Some(unrelated.start), 1, WRITE).expect("room");
+                    let long = BLOCK as usize * BLOCKS as usize;
+                    map(cx, &space, Some(pages(BLOCK, 1).start), long, WRITE).expect("room");
+                    write_in_each(cx, &space, 1..BLOCKS);
+                    Some(files)
+                } else {
+                    None
+                };
+                cx.meet();
+
+                match cx.cpu.0 {
+                    0 => {
+                        let mut fork_pause = FORK_PAUSE.stays(1);
+                        let mut queued = WAITER_QUEUED.comes(1);
+                        let mut page_wait = PAGE_WAIT.comes(1);
+                        let mut release = RELEASE_PAGE.stays(1);
+                        let mut pauses = 0u32;
+                        let child = Fake::during_if(
+                            Place::Pauses,
+                            || {
+                                pauses += 1;
+                                if pauses == 1 {
+                                    fork_pause.stay();
+                                    queued.wait();
+                                    queued.come();
+                                }
+                                false
+                            },
+                            || fork(cx, &space),
+                        );
+                        // CPU 1 now wakes from ChangeL and parks in Supplies::wait_for_page.
+                        page_wait.wait();
+                        page_wait.come();
+                        let mut woke_cpu2 = false;
+                        let done = Fake::during_if(
+                            Place::Sleeps,
+                            || {
+                                BLOCKED_ON_CHANGE.store(true, Relaxed);
+                                if !woke_cpu2 {
+                                    woke_cpu2 = true;
+                                    release.stay();
+                                }
+                                true
+                            },
+                            || unmap(cx, &space, unrelated),
+                        );
+                        assert_eq!(done, Ok(()));
+                        if !woke_cpu2 {
+                            release.stay();
+                        }
+                        drop(child);
+                    }
+                    1 => {
+                        let mut fork_pause = FORK_PAUSE.comes(1);
+                        let mut queued = WAITER_QUEUED.stays(1);
+                        let mut page_wait = PAGE_WAIT.stays(1);
+                        fork_pause.wait();
+                        fork_pause.come();
+                        let mut sleeps = 0u32;
+                        let got = Fake::during_if(
+                            Place::Sleeps,
+                            || {
+                                sleeps += 1;
+                                if sleeps == 1 {
+                                    // Parked on Space::change (ChangeL) inside Space::alone.
+                                    queued.stay();
+                                    false
+                                } else {
+                                    // Woke from ChangeL and parked in Supplies::wait_for_page.
+                                    page_wait.stay();
+                                    true
+                                }
+                            },
+                            || space.resolve(&mut cx.at, &cx.me, target.start, Access::Read),
+                        );
+                        assert!(got.is_ok(), "resolve failed: {got:?}");
+                        assert_eq!(sleeps, 2, "expected sleep on ChangeL then on PAGE");
+                    }
+                    _ => {
+                        let mut release = RELEASE_PAGE.comes(1);
+                        hold_page::<Fake, _>(&mut cx.at);
+                        release.wait();
+                        let_go_page::<Fake, _>(&mut cx.at);
+                        release.come();
+                    }
+                }
+                cx.meet();
+                drop(space);
+                cx.meet();
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    assert!(
+                        !BLOCKED_ON_CHANGE.load(Relaxed),
+                        "unmap blocked on ChangeL across object page wait"
+                    );
+                    nothing_is_out(cx, "object page wait after fork");
+                }
+                cx.meet();
+            })
+        },
+    )
+}
+
+/// If a fault takes frames for lists or page tables before a concurrent remap turns the address
+/// into a file-backed mapping, waiting for the object page must release all of those cached
+/// supplies before parking so no frames stay pinned across the host wait.
+#[cfg(carrick_planted)]
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn an_object_page_wait_keeps_no_supplies() {
+    use carrick_mem::later::{hold_page, let_go_page};
+    use std::sync::atomic::AtomicUsize;
+    static TOOK_SUPPLIES: Meeting = Meeting::new("took supplies before second layout look");
+    static PARKED: Meeting = Meeting::new("parked in wait_for_page");
+    static TAKEN_FRAMES: AtomicUsize = AtomicUsize::new(0);
+    static STILL_HELD_FRAMES: AtomicUsize = AtomicUsize::new(0);
+    alone(
+        "objects::pauses::an_object_page_wait_keeps_no_supplies",
+        || {
+            TAKEN_FRAMES.store(0, Relaxed);
+            STILL_HELD_FRAMES.store(0, Relaxed);
+            on(2, 32 << 20, 0, |cx| {
+                let space = Active::shared(cx);
+                let va_start = UserVa::new(512u64 << 30).expect("valid user va");
+                let target = VaRange {
+                    start: va_start,
+                    pages: Pages(1),
+                };
+                // Pre-create the file object and warm mapping/block slabs before measuring.
+                let file_source = if cx.cpu.0 == 1 {
+                    let files = Files::new(&[('a', text('a', PAGE))]);
+                    let obj = files.object(cx, 'a');
+                    let scratch = pages(0, 1);
+                    map(cx, &space, Some(scratch.start), 1, WRITE).expect("room");
+                    write(cx, &space, scratch.start, 1).expect("warm");
+                    unmap(cx, &space, scratch).expect("unmap");
+                    Some((files, obj))
+                } else {
+                    None
+                };
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    map(cx, &space, Some(target.start), 1, WRITE).expect("room");
+                }
+                cx.drain();
+                cx.meet();
+                let baseline = left()[0];
+                cx.meet();
+
+                if cx.cpu.0 == 0 {
+                    let mut took = TOOK_SUPPLIES.stays(1);
+                    let mut parked = PARKED.stays(1);
+                    let mut frame_outs = 0u32;
+                    // On first touch of anon target in a fresh 512 GiB region, Supplies::take
+                    // takes 1 list frame + 3 page-table frames + 1 data page frame = 5 frames.
+                    // Pause right on the 5th FrameOut, before iteration 2 acquires LayoutL,
+                    // then pause again when wait_for_page parks on PAGE.
+                    let got = OneEach::during(
+                        Place::Sleeps,
+                        || parked.stay(),
+                        || {
+                            Fake::during_if(
+                                Place::Counts(Count::FrameOut),
+                                || {
+                                    frame_outs += 1;
+                                    if frame_outs == 5 {
+                                        took.stay();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                                || space.resolve(&mut cx.at, &cx.me, target.start, Access::Write),
+                            )
+                        },
+                    );
+                    assert!(got.is_ok(), "resolve failed: {got:?}");
+                } else {
+                    let mut took = TOOK_SUPPLIES.comes(1);
+                    let mut parked = PARKED.comes(1);
+                    let (_files, obj) = file_source.expect("cpu 1 owns file object");
+                    took.wait();
+                    cx.drain();
+                    let with_all_supplies = left()[0];
+                    // Replace `target` with the pre-created file mapping (0 extra frames).
+                    let new = NewMapping {
+                        rights: Some(WRITE),
+                        mark: Mark::default(),
+                        what: Mapped::Private(Some(Source {
+                            object: obj,
+                            first: PageNr(0),
+                            most: ALL,
+                        })),
+                    };
+                    map_at(cx, &space, Some(target.start), 1, new).expect("remap");
+                    hold_page::<Fake, _>(&mut cx.at);
+                    took.come();
+
+                    // CPU 0 has now entered wait_for_page and parked on PAGE.
+                    parked.wait();
+                    cx.drain();
+                    let while_parked = left()[0];
+                    TAKEN_FRAMES.store((with_all_supplies - baseline) as usize, Relaxed);
+                    STILL_HELD_FRAMES.store((while_parked - baseline) as usize, Relaxed);
+                    let_go_page::<Fake, _>(&mut cx.at);
+                    parked.come();
+                }
+                cx.meet();
+                drop(space);
+                cx.meet();
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    let taken = TAKEN_FRAMES.load(Relaxed);
+                    let still_held = STILL_HELD_FRAMES.load(Relaxed);
+                    assert_eq!(
+                        still_held, 0,
+                        "wait_for_page took {taken} frames before remap and kept {still_held} frames pinned while parked"
+                    );
+                    nothing_is_out(cx, "object page wait supplies");
+                }
+                cx.meet();
+            })
+        },
+    )
+}

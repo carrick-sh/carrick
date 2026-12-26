@@ -2342,25 +2342,42 @@ impl<S: Sys> Space<S> {
         if wrong!(TheBytesComeTooLate) && !self.is_active() {
             return self.with_page_of_before(at, me, va, access, f);
         }
-        if let Some(done) = self.touch(at, me, va, access, has, &f)? {
-            return Ok(done);
-        }
-        // It sleeps now, and somebody else may need a page.
-        if !wrong!(ASleeperKeepsItsFrames) {
-            has.give_back(at)
-        }
-        #[cfg(carrick_planted)]
-        while wrong!(AWaitForAChangeIsNoTurn) {
-            self.alone(at, me, |_, _| Ok::<_, Killed>(()))?;
+        #[cfg_attr(
+            not(carrick_planted),
+            expect(clippy::never_loop, reason = "only slice 9's wait comes back")
+        )]
+        loop {
             if let Some(done) = self.touch(at, me, va, access, has, &f)? {
                 return Ok(done);
             }
+            #[cfg(carrick_planted)]
+            if has.waits_for_page(at, me)? {
+                continue;
+            }
+            // It sleeps now, and somebody else may need a page.
+            if !wrong!(ASleeperKeepsItsFrames) {
+                has.give_back(at)
+            }
+            #[cfg(carrick_planted)]
+            while wrong!(AWaitForAChangeIsNoTurn) {
+                self.alone(at, me, |_, _| Ok::<_, Killed>(()))?;
+                if let Some(done) = self.touch(at, me, va, access, has, &f)? {
+                    return Ok(done);
+                }
+                if has.waits_for_page(at, me)? {
+                    continue;
+                }
+            }
+            if wrong!(AWaitForAChangeIsTwo) {
+                self.alone(at, me, |_, _| Ok::<_, Killed>(()))?
+            }
+            let done = self.alone(at, me, |_, at| self.touch(at, me, va, access, has, &f))?;
+            #[cfg(carrick_planted)]
+            if done.is_none() && has.waits_for_page(at, me)? {
+                continue;
+            }
+            return Ok(must(done, "nobody else changes or forks this space"));
         }
-        if wrong!(AWaitForAChangeIsTwo) {
-            self.alone(at, me, |_, _| Ok::<_, Killed>(()))?
-        }
-        let done = self.alone(at, me, |_, at| self.touch(at, me, va, access, has, &f))?;
-        Ok(must(done, "nobody else changes or forks this space"))
     }
     /// `None` if it has to wait for whoever has `change`.
     fn touch<H: MayWaitForever, R>(
@@ -2397,7 +2414,14 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => {
                     #[cfg(carrick_planted)]
-                    has.wait_for_page(at, me, needs)?;
+                    if needs.object_page && !has.object_page {
+                        if wrong!(APageWaitHoldsChange) {
+                            has.wait_for_page(at, me, needs)?;
+                        } else {
+                            has.lacks_page = true;
+                            return Ok(None);
+                        }
+                    }
                     let took = has.take(at, needs);
                     took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
                 }
@@ -2528,6 +2552,34 @@ impl<S: Sys> Space<S> {
         if !mapping.is_touched {
             layout.first_touch(start, access)
         }
+        let plan = Plan {
+            page,
+            rights,
+            access,
+            nearby,
+            needs,
+            does,
+        };
+        self.install_page(at, me, layout, plan, has);
+        Ok(layout.front.frame(page))
+    }
+    /// Commits a prepared repair once `has` holds everything in `plan.needs`.
+    fn install_page(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        layout: &mut Layout<S>,
+        plan: Plan<S>,
+        has: &mut Supplies<S>,
+    ) {
+        let Plan {
+            page,
+            rights,
+            access,
+            nearby,
+            needs,
+            does,
+        } = plan;
         self.put_list(at, layout, page, &needs, has);
         let was_there = matches!(does, Does::Keep);
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
@@ -2543,10 +2595,9 @@ impl<S: Sys> Space<S> {
         let new = nearby.from(page, many);
         self.show_new(at, me, &mut layout.front, new, rights, has);
         // The page was there, and only its entry wasn't. So it is with the others, if this is a new child.
-        if was_there && (!writes || wrong!(AWriteBringsToo)) {
+        if was_there && (!matches!(access, Access::Write) || wrong!(AWriteBringsToo)) {
             self.bring_neighbours(at, me, &mut layout.front, nearby, rights)
         }
-        Ok(layout.front.frame(page))
     }
     /// The page is there after this, and has an entry with these rights.
     fn put_page(
@@ -2791,6 +2842,15 @@ impl<S: Sys> Does<S> {
         }
     }
 }
+/// What [`Space::repair`] commits once [`Supplies`] holds everything in `needs`.
+struct Plan<S: Sys> {
+    page: UserVa,
+    rights: Rights,
+    access: Access,
+    nearby: Nearby,
+    needs: Needs,
+    does: Does<S>,
+}
 /// What it takes to make a page usable, besides what is there.
 #[derive(Clone, Copy)]
 struct Needs {
@@ -2834,6 +2894,10 @@ struct Supplies<S: Sys> {
     /// Whether this touch has already waited for its object's page (3.12).
     #[cfg(carrick_planted)]
     object_page: bool,
+    /// `touch` hit a missing object page and returned so `with_page_and` can release `Space::change`
+    /// before waiting for the page (3.12).
+    #[cfg(carrick_planted)]
+    lacks_page: bool,
 }
 impl<S: Sys> Drop for Supplies<S> {
     fn drop(&mut self) {
@@ -2851,6 +2915,8 @@ impl<S: Sys> Supplies<S> {
             tables: Spare::none(),
             #[cfg(carrick_planted)]
             object_page: false,
+            #[cfg(carrick_planted)]
+            lacks_page: false,
         }
     }
     /// Bare: a count of frames.
@@ -2934,7 +3000,19 @@ impl<S: Sys> Supplies<S> {
 }
 #[cfg(carrick_planted)]
 impl<S: Sys> Supplies<S> {
-    /// Waits for a page of an object with `LayoutL` released, modeling slice 9's host wait (3.12).
+    fn waits_for_page<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+    ) -> Result<bool, TouchError> {
+        let lacks = mem::take(&mut self.lacks_page);
+        if lacks {
+            self.wait_for_page(at, me, Needs::only_object_page())?;
+        }
+        Ok(lacks)
+    }
+    /// Waits for a page of an object with `Space::change`, `LayoutL`, and all cached supplies
+    /// released, modeling slice 9's host wait (3.12).
     fn wait_for_page<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,
@@ -2943,16 +3021,18 @@ impl<S: Sys> Supplies<S> {
     ) -> Result<(), TouchError> {
         if needs.object_page && !self.object_page {
             self.give_back(at);
-            let done = S::memory()
-                .later
-                .wait(at, me, crate::later::PAGE, Until::default());
-            match done {
-                Ok(()) => self.object_page = true,
-                Err(Ended::Killed(why)) => return Err(TouchError::Killed(why)),
-                Err(Ended::Attention(_) | Ended::TimedOut) => {
-                    stop("only a kill ends a wait for a page")
-                }
+            if !wrong!(APageWaitKeepsSupplies) {
+                *self = Supplies::none();
             }
+            S::wait_until_fatal(at, me, |at, me, until| {
+                let until = if wrong!(APageWaitIsDeafToSignals) {
+                    Until::default()
+                } else {
+                    until
+                };
+                S::memory().later.wait(at, me, crate::later::PAGE, until)
+            })?;
+            self.object_page = true;
         }
         Ok(())
     }
