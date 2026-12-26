@@ -276,11 +276,9 @@ fn x86_frame_round_trip_and_modifications() {
         frame::x86_64::FpstateNeed::LegacyOnly => panic!("expected extended xsave"),
     };
     assert_eq!(tail_va.get(), fp_va.get() + 512);
-    let mode = frame::x86_64::validate_fpstate_tail(
-        FrameView::new(&fp_bytes[frame::x86_64::FXSAVE_LEN..]),
-        fp_va,
-    )
-    .unwrap();
+    let mode =
+        frame::x86_64::validate_whole_fpstate(FrameView::new(fp_bytes), fp_va, MxcsrBits::of(&xs))
+            .unwrap();
     assert_eq!(mode, frame::x86_64::FpstateMode::Extended);
 
     let mut restored = XSave::default();
@@ -316,7 +314,7 @@ fn x86_frame_round_trip_and_modifications() {
     let mut bad_m2 = fp_bytes.to_vec();
     write_u32_at(&mut bad_m2, 832, 0xdead_beef);
     assert_eq!(
-        frame::x86_64::validate_fpstate_tail(FrameView::new(&bad_m2[512..]), fp_va),
+        frame::x86_64::validate_whole_fpstate(FrameView::new(&bad_m2), fp_va, MxcsrBits::of(&xs)),
         Ok(frame::x86_64::FpstateMode::LegacyOnly)
     );
 }
@@ -441,11 +439,25 @@ fn rt_sigreturn_filters_or_rejects_forbidden_flags() {
 }
 
 /// Real Linux has said all of this: `loose_frames` in the ladder's programs.
+/// How `rt_sigreturn` takes these vector registers, of a frame that has them there.
+fn takes_vectors(
+    fp: &[u8],
+    at: UserVa,
+    bits: MxcsrBits,
+) -> Result<frame::x86_64::FpstateMode, BadFrame> {
+    use frame::x86_64::{
+        FXSAVE_LEN, FpstateMode, FpstateNeed, inspect_fpstate_legacy, validate_whole_fpstate,
+    };
+    match inspect_fpstate_legacy(FrameView::new(&fp[..FXSAVE_LEN]), at, bits)? {
+        FpstateNeed::LegacyOnly => Ok(FpstateMode::LegacyOnly),
+        FpstateNeed::ExtendedAt(_) => validate_whole_fpstate(FrameView::new(fp), at, bits),
+    }
+}
+
 #[test]
 fn an_x86_frame_may_be_loose() {
     use frame::x86_64::{
-        FXSAVE_LEN, FpstateMode, FpstateNeed, FpstatePlan, UC_FLAGS, UC_STRICT_RESTORE_SS,
-        inspect_fpstate_legacy, validate_fpstate_tail, validate_ucontext,
+        FpstateMode, FpstatePlan, UC_FLAGS, UC_STRICT_RESTORE_SS, validate_ucontext,
     };
     let regs = sample_x86_regs();
     let xs = sample_xsave();
@@ -513,17 +525,7 @@ fn an_x86_frame_may_be_loose() {
             let said = match validate_ucontext(FrameView::new(&uc)) {
                 Err(why) => Err(why),
                 Ok(FpstatePlan::Reset) => Ok(FpstateMode::Reset),
-                Ok(FpstatePlan::LegacyAt(at)) => {
-                    let (legacy, tail) = fp.split_at(FXSAVE_LEN);
-                    let bits = MxcsrBits::of(&xs);
-                    match inspect_fpstate_legacy(FrameView::new(legacy), at, bits) {
-                        Err(why) => Err(why),
-                        Ok(FpstateNeed::LegacyOnly) => Ok(FpstateMode::LegacyOnly),
-                        Ok(FpstateNeed::ExtendedAt(_)) => {
-                            validate_fpstate_tail(FrameView::new(tail), at)
-                        }
-                    }
-                }
+                Ok(FpstatePlan::LegacyAt(at)) => takes_vectors(fp, at, MxcsrBits::of(&xs)),
             };
             let round = if tells_mode == FpstateMode::Extended {
                 64
@@ -540,6 +542,90 @@ fn an_x86_frame_may_be_loose() {
                 "{what}, {behind} bytes behind a multiple of 64"
             );
         }
+    }
+}
+
+/// A frame says twice which kinds of registers it has: `xfeatures` is the kernel's own word, and the CPU has `XSTATE_BV`. Only what both have
+/// comes back, and `MXCSR` with SSE. All else is as in a new program. `kinds_in_frames` asks real Linux, with the same numbers.
+#[test]
+fn an_x86_frame_says_which_kinds_come_back() {
+    use frame::x86_64::{FPSTATE_LEN, FXSAVE_LEN, FrameData, apply_fpstate, frame_below};
+    const NEW: u32 = 0x1f80;
+    const FRAMES: u32 = 0x5f81;
+    const IMPOSSIBLE: u32 = 1 << 31 | FRAMES;
+    const UNKNOWN: u64 = 1 << 62;
+    let regs = sample_x86_regs();
+    let xs = sample_xsave();
+    let chosen = choose_stack(regs.rsp.word(), SigStack::NONE, StackChoice::Current).unwrap();
+    let places = frame_below(chosen).unwrap();
+    let mut buf = vec![0u8; frame::x86_64::FRAME_LEN];
+    assert!(frame::x86_64::write_frame(
+        FrameBuf::new(&mut buf),
+        &FrameData {
+            places,
+            restorer: Word::from(0x40_1000),
+            regs: &regs,
+            stack: SigStack::NONE,
+            mask: SignalSet::EMPTY,
+            info: &SigInfo::EMPTY,
+            vectors: &xs,
+        },
+    ));
+    let whole = &buf[456..456 + FPSTATE_LEN];
+    // Which kinds the CPU loads from it, and which `MXCSR`.
+    let loads = |fp: &[u8]| {
+        let mode = takes_vectors(fp, places.extra, MxcsrBits::of(&xs)).ok()?;
+        let mut into = sample_xsave();
+        apply_fpstate(mode, FrameView::new(fp), &mut into);
+        Some((into.xstate_bv, into.mxcsr))
+    };
+    let frame = |xfeatures: u64, xstate_bv: u64, mxcsr: u32| {
+        let mut fp = whole.to_vec();
+        write_u32_at(&mut fp, 24, mxcsr);
+        write_u64_at(&mut fp, 472, xfeatures);
+        write_u64_at(&mut fp, FXSAVE_LEN, xstate_bv);
+        fp
+    };
+    for xfeatures in 0..8 {
+        let has_sse = xfeatures & 2 != 0;
+        let mxcsr = if has_sse { FRAMES } else { NEW };
+        for xstate_bv in 0..8 {
+            assert_eq!(
+                loads(&frame(xfeatures, xstate_bv, FRAMES)),
+                Some((xfeatures & xstate_bv, mxcsr)),
+                "xfeatures {xfeatures:#x} and XSTATE_BV {xstate_bv:#x}"
+            )
+        }
+        // The CPU looks at `MXCSR` for SSE and for AVX.
+        let is_seen = xfeatures & 6 != 0;
+        assert_eq!(
+            loads(&frame(xfeatures, 7, IMPOSSIBLE)),
+            (!is_seen).then_some((xfeatures, NEW)),
+            "xfeatures {xfeatures:#x} and an MXCSR that no CPU takes"
+        );
+        // Without one of its two marks, it's the 512 bytes of `fxsave`, whatever `xfeatures` says.
+        for (which, mark) in [("first", 464), ("last", FPSTATE_LEN - 4)] {
+            let mut fp = frame(xfeatures, 0, FRAMES);
+            write_u32_at(&mut fp, mark, 0);
+            let what = format!("xfeatures {xfeatures:#x}, without the {which} mark");
+            assert_eq!(loads(&fp), Some((3, FRAMES)), "{what}");
+            write_u32_at(&mut fp, 24, IMPOSSIBLE);
+            assert_eq!(loads(&fp), None, "{what}, and no CPU takes its MXCSR")
+        }
+    }
+    // A bit that no CPU knows. Only the CPU's own word may not have it.
+    for (xfeatures, xstate_bv, right) in [
+        (UNKNOWN | 7, 7, Some((7, FRAMES))),
+        (UNKNOWN, 7, Some((0, NEW))),
+        (7, UNKNOWN | 7, None),
+        (0, UNKNOWN, None),
+        (UNKNOWN | 7, UNKNOWN | 7, None),
+    ] {
+        assert_eq!(
+            loads(&frame(xfeatures, xstate_bv, FRAMES)),
+            right,
+            "xfeatures {xfeatures:#x} and XSTATE_BV {xstate_bv:#x}"
+        )
     }
 }
 
@@ -633,7 +719,11 @@ fn forged_x86_and_arm64_frames_are_rejected() {
         let mut fp = base_fp.to_vec();
         write_u64_at(&mut fp, off, val);
         assert_eq!(
-            frame::x86_64::validate_fpstate_tail(FrameView::new(&fp[512..]), places.extra),
+            frame::x86_64::validate_whole_fpstate(
+                FrameView::new(&fp),
+                places.extra,
+                MxcsrBits::of(&xs)
+            ),
             Err(BadFrame::BadFpstate)
         );
     }
@@ -756,9 +846,10 @@ fn random_byte_strings_never_panic_on_either_cpu() {
             dummy_va,
             MxcsrBits::of(&XSave::default()),
         ) && len_x86 >= frame::x86_64::FPSTATE_LEN
-            && let Ok(mode) = frame::x86_64::validate_fpstate_tail(
-                FrameView::new(&x86_buf[frame::x86_64::FXSAVE_LEN..len_x86]),
+            && let Ok(mode) = frame::x86_64::validate_whole_fpstate(
+                FrameView::new(&x86_buf[..len_x86]),
                 dummy_va,
+                MxcsrBits::of(&XSave::default()),
             )
         {
             let mut dst = XSave::default();
