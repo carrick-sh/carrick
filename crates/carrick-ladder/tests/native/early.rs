@@ -446,6 +446,52 @@ fn every_source_is_on_a_list() {
     assert_eq!(sources, ours, "the sources, and our lists");
 }
 
+/// What real Linux says to this case once it has lost something, by these facts.
+#[cfg(target_os = "linux")]
+fn loses(facts: &carrick_ladder::facts::Facts) -> carrick_ladder::loses::Losses {
+    let arch = TargetArch::host().expect("supported Linux architecture");
+    let linux = Linux::that_kills(arch).expect("a container with our programs");
+    let losses = linux.takes_from(facts, arch);
+    let losses = losses.unwrap_or_else(|why| panic!("{}: {why}", facts.case.name));
+    eprintln!("{}: {losses:#?}", facts.case.name);
+    losses
+}
+/// The facts of a case say how it may end once a call had no memory or a child has gone. Real Linux takes both away from it, and it ends
+/// like that. **It tries the case in `CARRICK_CASE`:** `scripts/mistakes.sh --since` names each one that a change brings. Without a name
+/// it tries one, or it would take hours.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_case_ends_as_its_facts_say() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{facts, named::CASE};
+        let name = std::env::var(CASE).unwrap_or("behind_the_end".to_owned());
+        let facts = facts::cases().find(|facts| facts.case.name == name);
+        let facts = facts.unwrap_or_else(|| panic!("{CASE} is {name:?}, and nobody has that case"));
+        let losses = loses(facts);
+        assert!(losses.lost > 0, "it loses nothing");
+        assert!(
+            losses.wrong.is_empty(),
+            "its facts don't have these ends: {:#?}",
+            losses.wrong
+        );
+    }
+}
+/// #5055 was red in its batch, because the facts of its programs didn't say that they also end with 0.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn facts_that_say_too_little_are_named() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::facts::{self, Facts};
+        let its = facts::cases().find(|facts| facts.case.name == "behind_the_end");
+        let its = *its.expect("it is ours");
+        assert!(its.after.is_some());
+        let losses = loses(&Facts { after: None, ..its });
+        assert!(!losses.wrong.is_empty(), "nobody misses `after`");
+    }
+}
+
 /// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
 /// times, and then once without each call that the program makes. Then it prints the new record and fails, unless somebody came
 /// for it. With `CARRICK_RECORD=all` it does so for all of them. `src/ask.rs` says which cases are for this run.

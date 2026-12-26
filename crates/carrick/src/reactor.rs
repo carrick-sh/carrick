@@ -538,22 +538,6 @@ pub(crate) fn until_ready(
     let is_ready = |one: &libc::pollfd| failed || one.revents != 0;
     all.iter().map(is_ready).collect()
 }
-/// Whether `fd` has something to read right now, or its other end has gone, without waiting.
-pub(crate) fn is_ready(fd: RawFd) -> bool {
-    let mut one = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: `one` is one valid `pollfd`, and `poll` with timeout 0 changes nothing else.
-        let count = unsafe { libc::poll(&mut one, 1, 0) };
-        if count < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        return count > 0 && one.revents != 0;
-    }
-}
 
 #[cfg(test)]
 mod tests {
