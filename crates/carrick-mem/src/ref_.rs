@@ -64,7 +64,7 @@ impl<T: Pooled> Ref<T> {
     }
     /// As [`new`](Ref::new), for a large object (STACK). `make` runs only once there is room. `fill` then has the object where it
     /// stays, and nobody else knows of it yet. So what it brings goes there at once, and never over this thread's stack.
-    pub fn made<H: MaySleep>(
+    pub fn made<H: MayWaitForever>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         make: impl FnOnce() -> T,

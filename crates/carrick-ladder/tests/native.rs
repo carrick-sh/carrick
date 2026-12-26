@@ -95,6 +95,11 @@ fn the_programs_are_built_from_their_source() {
                         arch.name()
                     )
                 });
+                if let ProgramKind::Std(archive) = spec.kind
+                    && !archive.comes_out_alike_here()
+                {
+                    continue;
+                }
                 assert_eq!(
                     sha256_hex(&built1),
                     sha256_hex(&committed),

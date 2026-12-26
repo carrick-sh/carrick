@@ -3,14 +3,15 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
-use carrick_arch::{Arch, KernelStack};
+use carrick_arch::{Arch, KernelStack, Ticks};
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, LastOut, Launch, Personality, ProcessRole, Real, Roles,
     StallReport, ThreadRole, Trouble, run,
 };
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Asked, FakeCpu, Host, Step},
+    barrier::Barrier,
+    fake_cpu::{Asked, FakeCpu, Host, Step, stops_at},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, Loads, PAGE, ROOM, SLEEPER, Sleeper,
@@ -21,14 +22,19 @@ use carrick_ladder::{
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Counted, Goes, Pool, Pooled, Ref, STOCK_FLOOR, Space, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, Law, Level, Locked, ObjectL, Top};
+use carrick_sync::{
+    Alerts, At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL,
+    Timers, Top,
+};
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
     Verb, bytes_of,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hint::spin_loop,
     mem::take,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 const NEVER_RAN: News = News::NotStarted(StartError::Killed);
@@ -748,6 +754,141 @@ fn a_time_comes_before_its_alarm() {
         host.let_go(WAIT);
         serve(&mut host, &mut slow);
         host.wait_for_the_end()
+    })
+}
+/// A personality for [`a_machine_stops_before_an_old_alarm`]. Its first program starts three more, and each of the four leaves an
+/// object that waits for an hour, on the clock of a CPU of its own. The fifth takes them all back. Then each is the toy's.
+struct Leaver {
+    toy: Toy<Machine>,
+    threads: Pool<Thread<Machine>>,
+    waits: &'static Pool<Waits>,
+    left: Locked<Left, ObjectL, Machine>,
+}
+type Machine = Real<FakeCpu>;
+const LEAVER: PersonalityName = PersonalityName::of(b"leaver");
+const CPUS: u32 = 4;
+/// Where the fifth program is held, before it takes back what the others have left.
+const TAKES_BACK: u64 = Host::A_TESTS_OWN;
+struct Waits(Node<Clock, TimerL, Machine>);
+impl Pooled for Waits {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Observer<Clock> for Waits {
+    type Ref = Ref<Waits>;
+    fn granted(_: &Ref<Waits>, _: &mut At<'_, Drain>, (): ()) {
+        unreachable!("an hour is over")
+    }
+}
+/// Whoever waits, and at which clock.
+struct Left(Vec<(Ref<Waits>, &'static Timers<Machine>)>);
+impl Law for Left {
+    /// Nothing waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl Leaver {
+    fn leave_one(&self, at: &mut At<'_, Top>) -> Result<(), StartError> {
+        let (one, clock) = (Waits(Node::new()), Machine::clock());
+        let one = Ref::new(at, self.waits, one)?;
+        let later = Ticks(FakeCpu::now().0 + HOUR.0);
+        clock.enrol(at, &one, |one: &Waits| &one.0, later);
+        self.left.with(at, |left, _| left.0.push((one, clock)));
+        Ok(())
+    }
+}
+impl Loads<Machine> for Leaver {
+    fn loads(
+        &self,
+        cx: &mut Cx<'_, Machine>,
+        what: &Launch<Machine>,
+        toy: &dyn ThreadRole<Machine>,
+    ) -> Result<(), StartError> {
+        static COME: AtomicU32 = AtomicU32::new(0);
+        static EACH_HAS_ONE: Barrier = Barrier::new();
+        let n = COME.fetch_add(1, Relaxed);
+        if n == 0 {
+            for _ in 1..CPUS {
+                let another = Launch {
+                    personality: LEAVER,
+                    payload: what.payload.clone(),
+                    stdio: [None, None, None],
+                    image: None,
+                };
+                cx.kernel().launch(&mut cx.at, another)?;
+            }
+        }
+        if n < CPUS {
+            // Each keeps its CPU meanwhile, so there is one on each.
+            let all = EACH_HAS_ONE.come(CPUS, || {
+                spin_loop();
+                true
+            });
+            assert!(all);
+            self.leave_one(&mut cx.at)?
+        } else {
+            stops_at(TAKES_BACK);
+            let all = self.left.with(&mut cx.at, |left, _| take(&mut left.0));
+            assert_eq!(all.len(), CPUS as usize);
+            for (one, clock) in all {
+                assert!(clock.withdraw(&mut cx.at, &one.0).is_none())
+            }
+        }
+        toy.load(cx, what)
+    }
+}
+impl Personality<Machine> for Leaver {
+    fn name(&self) -> PersonalityName {
+        LEAVER
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Machine>,
+    ) -> Result<Roles<Machine>, StartError> {
+        let roles = self.toy.admit(at, what)?;
+        Thread::of(at, &self.threads, roles, self)
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        let left = self.left.with(&mut idle.at(), |left, _| left.0.clone());
+        for (one, clock) in left {
+            idle.look(clock, &one.0)?
+        }
+        self.toy.audit(idle)
+    }
+}
+/// An object waits on the clock of each CPU. All but one of them sleep, and a program on that one takes the objects back. Nobody tells
+/// the sleepers. Then the host stops the machine, and that is over at once. It doesn't wait for alarms that no longer mean
+/// anything.
+///
+/// The stop wakes one CPU for the host's answer, and one more at most for the control thread. So at least one of the other three
+/// sleeps on, whoever has been where. With two CPUs the stop itself would wake the only sleeper.
+#[test]
+fn a_machine_stops_before_an_old_alarm() {
+    alone("a_machine_stops_before_an_old_alarm", || {
+        let mut host = boot_with(CPUS, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                let waits = Machine::memory().keep(at, Pool::new::<Machine>())?;
+                let leaver = Leaver {
+                    toy: Toy::new(|| ()),
+                    threads: Pool::new::<Machine>(),
+                    waits,
+                    left: Locked::new(Left(Vec::new())),
+                };
+                kinds.add(at, leaver)
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        host.stop_the_clock();
+        launch_as(&mut host, LEAVER, 1, [0; 3], &code(&[LEAVE]));
+        serve(&mut host, &mut slow);
+        host.hold(TAKES_BACK);
+        launch_as(&mut host, LEAVER, 2, [0; 3], &code(&[LEAVE]));
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, TAKES_BACK);
+        host.let_go(TAKES_BACK);
+        serve(&mut host, &mut slow);
+        let both = [1, 2].map(|job| [(job, News::Loaded), (job, EXITED)]);
+        assert_eq!(slow.news, both.concat());
+        stop(host)
     })
 }
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never

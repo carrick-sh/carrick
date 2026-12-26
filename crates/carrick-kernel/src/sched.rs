@@ -457,7 +457,8 @@ pub(crate) struct RunQueue {
     ///
     /// Bare until #4616: a set of CPUs, a bit for each.
     coming: u64,
-    /// These of them will wake by themselves: they have set their alarm, or the host owes them a reply.
+    /// The host owes these of them a reply, so they will wake by themselves. An alarm wakes one too, but only the clocks
+    /// say whether anybody still waits for that: [`sleep`](RunQueue::sleep).
     ///
     /// Bare until #4616: a set of CPUs, a bit for each.
     expecting: u64,
@@ -476,6 +477,7 @@ impl Law for RunQueue {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wakes {
+    /// The host owes it a reply.
     ByItself,
     IfAnotherWants,
 }
@@ -642,10 +644,19 @@ impl RunQueue {
         self.coming == 0 || wrong!(EachWakerGivesWay)
     }
     /// `more` is how many objects have enrolled on this CPU since it last slept, less those that it has granted or
-    /// taken back.
+    /// taken back. `has_a_waiter` says whether anybody waits for a time on that CPU's clock. If so, it has set its alarm.
+    ///
+    /// Another CPU may take back what waits there, and doesn't tell the sleeper. So the last one that goes to sleep asks every
+    /// clock. Once all sleep, none of them changes any more: each CPU needs this lock before it goes on.
     ///
     /// Bare: a count of objects that wait. One CPU alone may be below 0.
-    fn sleep(&mut self, cpu: CpuId, wakes: Wakes, more: isize) -> Rest {
+    fn sleep(
+        &mut self,
+        cpu: CpuId,
+        wakes: Wakes,
+        more: isize,
+        has_a_waiter: impl Fn(CpuId) -> bool,
+    ) -> Rest {
         if self.first.is_some() && !wrong!(SleepsBesideAThread) {
             return Rest::No;
         }
@@ -660,7 +671,8 @@ impl RunQueue {
             Life::Goes | Life::Quiet => return Rest::Sleep,
             Life::Over => return Rest::Halt,
         }
-        if self.expecting != 0 {
+        let is_asked = |its: &CpuId| *its == cpu || !wrong!(OnlyItsOwnClockCounts);
+        if self.expecting != 0 || each(self.all).filter(is_asked).any(has_a_waiter) {
             return if cfg!(debug_assertions) {
                 Rest::Last(self.waiting)
             } else {
@@ -1015,7 +1027,7 @@ pub(crate) struct Desk<A: Arch> {
 }
 impl<A: Arch> Desk<A> {
     /// # Safety
-    /// As for [`ThisCpu::install`].
+    /// As for [`ThisCpu::install`]. `place` is this CPU's in a row of desks, which has one for each CPU, the first CPU's first.
     pub(crate) unsafe fn install(
         place: *mut Desk<A>,
         ground: Ground<Real<A>>,
@@ -1046,6 +1058,17 @@ impl<A: Arch> Desk<A> {
         let desk = NonNull::new(A::cpu().kernel().cast::<Desk<A>>());
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(desk, "this CPU has no record yet").as_ref() }
+    }
+    /// Does anybody wait for a time on the clock of `cpu`? Every CPU has gone to sleep, or is this one.
+    fn clock_has_a_waiter(cpu: CpuId, at: &At<'_, CpuL>) -> bool {
+        let here = A::cpu();
+        // SAFETY: the desks are in a row, one for each CPU, and never go away: `install`. That CPU has slept, so it has written its
+        // own. Nobody holds a clock and takes the run queue's lock.
+        unsafe {
+            let first = here.kernel().cast::<Desk<A>>().sub(here.id.0 as usize);
+            let clock = &raw const (*first.add(cpu.0 as usize)).cpu.timers;
+            (*clock).has_a_waiter(at)
+        }
     }
     /// All that this CPU does on its own stack: whatever the last thread has left behind, what it owes
     /// others, and then the next thread. If there is none, it sleeps.
@@ -1180,9 +1203,9 @@ impl<A: Arch> Desk<A> {
                 first.is_none_or(|first| rings_at.is_some_and(|at| at <= first)),
                 "TIME: a CPU goes to sleep, and its alarm comes too late",
             );
-            let alarm = first.is_some() && !wrong!(IdleForgetsTheAlarm);
+            let old = first.is_some() && wrong!(AnOldAlarmCounts);
             let reply = self.cpu.host.has_requests_out() && !wrong!(IdleForgetsTheHost);
-            let wakes = if alarm || reply {
+            let wakes = if reply || old {
                 Wakes::ByItself
             } else {
                 Wakes::IfAnotherWants
@@ -1199,7 +1222,10 @@ impl<A: Arch> Desk<A> {
                 if wants_stock {
                     return Rest::No;
                 }
-                let rest = queue.sleep(id, wakes, enrolled - self.told.get());
+                let has_a_waiter =
+                    |cpu| Self::clock_has_a_waiter(cpu, at) && !wrong!(IdleForgetsTheAlarm);
+                let more = enrolled - self.told.get();
+                let rest = queue.sleep(id, wakes, more, has_a_waiter);
                 if rest != Rest::No {
                     self.told.set(enrolled)
                 }
@@ -1351,6 +1377,8 @@ mod tests {
     use super::*;
 
     const LAST_ON_1: CpuId = CpuId(1);
+    /// No alarm is set.
+    const NOBODY_WAITS: fn(CpuId) -> bool = |_| false;
     /// Of a thread that has been saved.
     fn seat(cpu: CpuId) -> Seat {
         let seat = Seat::new();
@@ -1376,7 +1404,7 @@ mod tests {
             } else {
                 (Wakes::IfAnotherWants, Rest::Sleep)
             };
-            assert_eq!(queue.sleep(CpuId(cpu), wakes, 0), rest);
+            assert_eq!(queue.sleep(CpuId(cpu), wakes, 0, NOBODY_WAITS), rest);
         }
         // Each is woken once, and the first to come is the first to run.
         let woken = [0, 1, 2, 3].map(|n| put(&mut queue, &all[n]).map(|cpu| cpu.0));
@@ -1392,7 +1420,7 @@ mod tests {
         assert_eq!(queue.take(CpuId(0)), None);
         // It comes just before the CPU goes to sleep, and there's nobody to wake.
         assert_eq!(put(&mut queue, &thread), None);
-        let rest = queue.sleep(CpuId(0), Wakes::IfAnotherWants, 0);
+        let rest = queue.sleep(CpuId(0), Wakes::IfAnotherWants, 0, NOBODY_WAITS);
         assert_eq!(rest, Rest::No, "a CPU sleeps beside a thread");
     }
     /// Nobody is in the middle of anything then: no other CPU, and no thread that has given way or has just been woken.
@@ -1403,7 +1431,7 @@ mod tests {
         let thread = seat(LAST_ON_1);
         for other in [1, 2] {
             assert!(!queue.has_only(ME), "CPU {other} is awake");
-            let rest = queue.sleep(CpuId(other), Wakes::IfAnotherWants, 0);
+            let rest = queue.sleep(CpuId(other), Wakes::IfAnotherWants, 0, NOBODY_WAITS);
             assert_eq!(rest, Rest::Sleep);
         }
         assert!(queue.has_only(ME));
@@ -1411,7 +1439,7 @@ mod tests {
         assert!(!queue.has_only(ME), "a CPU comes for a thread");
         assert!(queue.take(ME).is_some());
         assert!(!queue.has_only(ME), "it comes, and there's nothing for it");
-        queue.sleep(LAST_ON_1, Wakes::IfAnotherWants, 0);
+        queue.sleep(LAST_ON_1, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
         assert!(queue.has_only(ME));
         // With one CPU nobody else is ever awake.
         let mut queue = RunQueue::new(1);
@@ -1424,7 +1452,7 @@ mod tests {
         let mut queue = RunQueue::new(2);
         let mut sleep = |cpu, wakes, waiting| {
             queue.awake(CpuId(cpu));
-            queue.sleep(CpuId(cpu), wakes, waiting)
+            queue.sleep(CpuId(cpu), wakes, waiting, NOBODY_WAITS)
         };
         assert_eq!(sleep(0, Wakes::ByItself, 1), Rest::Sleep);
         let rest = sleep(1, Wakes::IfAnotherWants, 3);
@@ -1436,8 +1464,23 @@ mod tests {
         assert_eq!(rest, Rest::Sleep, "it's said once");
         queue.life = Life::Over;
         for cpu in [0, 1] {
-            let rest = queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0);
+            let rest = queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0, NOBODY_WAITS);
             assert_eq!(rest, Rest::Halt);
+        }
+    }
+    /// Another CPU takes back what a sleeper waited for, and the sleeper doesn't hear of it.
+    #[test]
+    fn an_alarm_counts_while_somebody_waits_for_it() {
+        for (waits, wanted) in [(Some(CpuId(0)), Rest::Last(0)), (None, Rest::ForEver(0))] {
+            let mut queue = RunQueue::new(2);
+            let has_a_waiter = |cpu| Some(cpu) == waits;
+            let rest = queue.sleep(CpuId(0), Wakes::IfAnotherWants, 0, has_a_waiter);
+            assert_eq!(rest, Rest::Sleep);
+            let rest = queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0, has_a_waiter);
+            assert_eq!(
+                rest, wanted,
+                "CPU 0 has set its alarm, and {waits:?} has a waiter"
+            );
         }
     }
     /// Takes all that are there.
@@ -1481,7 +1524,7 @@ mod tests {
         let mut queue = RunQueue::new(3);
         let all = [CpuId(0), CpuId(1), CpuId(0)].map(seat);
         for cpu in [0, 1] {
-            let rest = queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0);
+            let rest = queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0, NOBODY_WAITS);
             assert_eq!(rest, Rest::Sleep);
         }
         for one in &all {
@@ -1522,7 +1565,10 @@ mod tests {
     #[test]
     fn take_clears_coming_even_when_queue_is_empty() {
         let mut queue = RunQueue::new(2);
-        assert_eq!(queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0), Rest::Sleep);
+        assert_eq!(
+            queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0, |_| false),
+            Rest::Sleep
+        );
         queue.awake(CpuId(1));
         assert!(!queue.nobody_comes(), "CPU 1 was woken");
         assert_eq!(queue.take(CpuId(1)), None);
@@ -1535,8 +1581,14 @@ mod tests {
     fn wake_for_stock_wakes_sleeping_cpus_and_respects_life() {
         let mut queue = RunQueue::new(3);
         assert_eq!(queue.wake_for_stock(), CpuSet(0));
-        assert_eq!(queue.sleep(CpuId(1), Wakes::ByItself, 0), Rest::Sleep);
-        assert_eq!(queue.sleep(CpuId(2), Wakes::IfAnotherWants, 0), Rest::Sleep);
+        assert_eq!(
+            queue.sleep(CpuId(1), Wakes::ByItself, 0, |_| false),
+            Rest::Sleep
+        );
+        assert_eq!(
+            queue.sleep(CpuId(2), Wakes::IfAnotherWants, 0, |_| false),
+            Rest::Sleep
+        );
         let woken = queue.wake_for_stock();
         assert_eq!(woken, CpuSet(bit(CpuId(1)) | bit(CpuId(2))));
         assert_eq!(queue.wake_for_stock(), CpuSet(0), "nobody sleeps now");
@@ -1544,7 +1596,10 @@ mod tests {
         assert!(!queue.nobody_comes(), "CPU 2 still comes");
         assert_eq!(queue.take(CpuId(2)), None);
         assert!(queue.nobody_comes(), "both checked the queue");
-        assert_eq!(queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0), Rest::Sleep);
+        assert_eq!(
+            queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0, |_| false),
+            Rest::Sleep
+        );
         queue.life = Life::Quiet;
         assert_eq!(queue.wake_for_stock(), CpuSet(0), "quiet wakes nobody");
         queue.life = Life::Over;

@@ -499,6 +499,14 @@ impl<S: Sys> Layout<S> {
         let (at, mapping) = self.mappings.up_to(&va)?;
         (va.get() < end_of(*at, mapping.pages)).then_some((*at, mapping))
     }
+    /// The same with its rights, if they allow this.
+    ///
+    /// Two questions in one answer, because each way out of [`repair`](Space::repair) makes its frame larger (STACK).
+    fn allows(&self, va: UserVa, access: Access) -> Option<(UserVa, &Mapping<S>, Rights)> {
+        let (start, mapping) = self.at(va)?;
+        let rights = mapping.rights.filter(|rights| may(*rights, access))?;
+        Some((start, mapping, rights))
+    }
     /// A mapping like the one that has this page, from there on, and so many `pages` long. That may be more than there is.
     fn goes_on_from(&self, start: UserVa, pages: Pages) -> Mapping<S> {
         let (first, mapping) = must(self.at(start), NOBODY_ELSE);
@@ -2426,9 +2434,7 @@ impl<S: Sys> Space<S> {
         if layout.moves.as_ref().is_some_and(|moves| moves.has(va)) && !wrong!(ATouchMeetsAMove) {
             return Err(NotYet::AChangeIsOver);
         }
-        let (start, mapping) = layout.at(va).ok_or(NO)?;
-        let rights = mapping.rights.filter(|rights| may(*rights, access));
-        let rights = rights.ok_or(NO)?;
+        let (start, mapping, rights) = layout.allows(va, access).ok_or(NO)?;
         let pages = mapping.pages;
         let n = index((va.get() - start.get()) / PAGE as u64);
         let page = page_of(VaRange { start, pages }, n);

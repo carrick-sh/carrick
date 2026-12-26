@@ -1,7 +1,7 @@
 {
   "program": "remaps",
   "arch": "aarch64",
-  "program_sha256": "c2714e29b7b7532e008d0ef6a628dcf86967dc72eeaadecaba06e94a3d66cd12",
+  "program_sha256": "6a496d93e7c61815cf226783612de54b1432da3f934f5181f60f1a08f60f9402",
   "args": [
     "limits"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "13c79c0ce1243a420f36ba6e01a06783e08bdd706c7d1c3383d3f5424e1f6d31",
+    "by_sha256": "32c6998e850ffd7e6b56258fd84547774d1e7480c29854d6b2bc17d48a08278e",
     "noticed": [
       64,
       215,
