@@ -106,6 +106,10 @@ carrick_wire::mistakes! {
     /// A thread that ends by itself takes its whole process with it.
     ExitEndsAll => ["carrick-ladder the_last_thread_says_how_its_process_has_ended"
         says "how the last one left"];
+    /// Two threads leave, and the last one to be out says how the process has ended. It may have said farewell first, and the other one
+    /// left only when it heard that.
+    WhoGoesLastSaysHow => ["carrick-ladder the_last_thread_says_how_its_process_has_ended"
+        says "how the last one left"];
     /// A thread is out of its process, and still has the memory. So another one is alone too soon.
     RetiresWithTheMemory => ["carrick-kernel model::threads::one::alone_beside_one_who_goes"
         says "a thread is alone, and another still has its memory"];

@@ -130,6 +130,9 @@ carrick_wire::mistakes! {
     /// The last thread leaves by itself, and what it says counts, though somebody has ended the process before.
     APlainEndWins => ["carrick-kernel model::threads::one::the_last_one_and_an_end"
         says "how it ended   left: End { how: Exited, code: 2 }"];
+    /// A process has ended by itself, its last thread is on its way out, and a kill still changes how it has ended.
+    AKillComesTooLate => ["carrick-ladder a_kill_comes_after_the_last_farewell"
+        says "it had ended before that"];
     /// The container looks for a process by the number of the thread that was its last. That may be another than its first.
     TheFirstNumberGoesWithItsThread => [
         "carrick-kernel model::threads::one::two_last_ones"

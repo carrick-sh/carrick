@@ -23,6 +23,11 @@ fn the_last_thread_says_how_its_process_has_ended() {
     machine::passes(&KERNEL, test, 200);
 }
 #[test]
+fn a_kill_comes_after_the_last_farewell() {
+    let test = "a_kill_comes_after_the_last_farewell";
+    machine::passes(&KERNEL, test, 200);
+}
+#[test]
 fn each_thread_hears_of_an_end() {
     machine::passes(&KERNEL, "each_thread_hears_of_an_end", 60);
 }

@@ -5197,11 +5197,11 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// knows of a process and its thread, and the rest for the kernel's half. That part grows by one for each mapping, and by one for
 /// each 2 MiB in which the program has touched a page. The list of those pages needs nothing, because the child gets its parent's.
 /// It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be one more.
-const PLACES: u32 = 29;
+const PLACES: u32 = 30;
 /// The first fourteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
-/// is five there: the vector state, the process, its place in the container, the thread and its stack. Nobody copies a mapping or a
-/// page table.
-const PLACES_OF_A_VFORK: u32 = 18;
+/// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
+/// copies a mapping or a page table.
+const PLACES_OF_A_VFORK: u32 = 19;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.

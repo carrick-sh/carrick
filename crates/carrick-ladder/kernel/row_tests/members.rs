@@ -25,6 +25,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "the_last_thread_says_how_its_process_has_ended" => {
             the_last_thread_says_how_its_process_has_ended(row)
         }
+        "a_kill_comes_after_the_last_farewell" => a_kill_comes_after_the_last_farewell(row),
         "each_thread_hears_of_an_end" => each_thread_hears_of_an_end(row),
         "a_container_ends_in_small_holds" => a_container_ends_in_small_holds(row),
         "a_thread_is_alone_and_makes_others_again" => a_thread_is_alone_and_makes_others_again(row),
@@ -59,15 +60,52 @@ const FIVE: End = End {
     how: How::Exited,
     code: 5,
 };
-/// The first thread goes with 3, and the other one with 5. The one that is to be the last waits until the other's stack is back.
+/// The first thread goes with 3, and the other one with 5. The one that is to be the last waits until the other one's stack is back, or
+/// only until it hears that one's farewell. Then the other one stays until the last one's stack is back, so the last to go isn't the last
+/// to be there.
 fn the_last_thread_says_how_its_process_has_ended(row: &mut Row<'_, '_, '_>) {
     for n in 0..rounds() {
-        let first_goes_first = n % 2 == 0;
         // Whoever had a program before may still be on its stack, and that would look like one of ours.
         row.wait_for_stacks(OURS);
-        let process = launch(row, Crews::Two, u32::from(first_goes_first));
-        let how = if first_goes_first { FIVE } else { THREE };
+        let order = Order {
+            first_goes_first: n % 2 == 0,
+            at_the_farewell: n % 4 >= 2,
+        };
+        let process = launch(row, Crews::Two, order.into());
+        let how = if order.first_goes_first { FIVE } else { THREE };
         assert_eq!(row.end_of(&process), how, "how the last one left");
+        round_done()
+    }
+}
+/// How two threads leave.
+#[derive(Clone, Copy)]
+struct Order {
+    first_goes_first: bool,
+    /// The second one to go hears the farewell of the other one, and goes at once.
+    at_the_farewell: bool,
+}
+impl From<Order> for u32 {
+    fn from(order: Order) -> u32 {
+        u32::from(order.first_goes_first) | u32::from(order.at_the_farewell) << 1
+    }
+}
+impl From<u32> for Order {
+    fn from(how: u32) -> Order {
+        Order {
+            first_goes_first: how & 1 != 0,
+            at_the_farewell: how & 2 != 0,
+        }
+    }
+}
+/// The only thread goes by itself. Somebody hears its farewell and kills the process, and only then the thread leaves.
+fn a_kill_comes_after_the_last_farewell(row: &mut Row<'_, '_, '_>) {
+    for _ in 0..rounds() {
+        let process = launch(row, Crews::IsKilledLate, 0);
+        row.wait_for_turn(FIRST);
+        process.end(row.at, Kill::Asked);
+        ARE_THERE.store(1, Release);
+        assert_eq!(row.end_of(&process), THREE, "it had ended before that");
+        row.give_turn_to(NOBODYS);
         round_done()
     }
 }
@@ -135,6 +173,7 @@ enum Crews {
     /// The numbers below are for the rows of `exec.rs`.
     GivesANumber = 100,
     Two,
+    IsKilledLate,
     HasACrew,
     ForksThree,
     IsAlone,
@@ -156,6 +195,7 @@ impl Crews {
         let all = [
             Crews::GivesANumber,
             Crews::Two,
+            Crews::IsKilledLate,
             Crews::HasACrew,
             Crews::ForksThree,
             Crews::IsAlone,
@@ -295,6 +335,28 @@ impl CrewThread {
     fn is_the_last(&self) {
         while left(Count::StackOut, Count::StackBack) > OURS + 1 {
             spin_loop()
+        }
+    }
+    /// One of [`Crews::Two`].
+    fn goes_in_turn(&self, cx: &mut Cx<'_, Machine>, is_the_first: bool, own: End) {
+        let order = Order::from(self.how);
+        if is_the_first != order.first_goes_first {
+            if order.at_the_farewell {
+                while ARE_THERE.load(Acquire) == 0 {
+                    cx.breathe().expect("nobody ends it")
+                }
+            } else {
+                self.is_the_last()
+            }
+        }
+        cx.end_thread(own)
+    }
+    /// The first of the two to go is heard here, and stays until the other one has gone.
+    fn says_farewell(&self) {
+        let order = Order::from(self.how);
+        if (self.does == Crews::Two) == order.first_goes_first && order.at_the_farewell {
+            ARE_THERE.store(1, Release);
+            self.is_the_last()
         }
     }
     fn is_alone(&self, cx: &mut Cx<'_, Machine>) {
@@ -450,17 +512,10 @@ impl ThreadRole<Machine> for CrewThread {
             }
             Crews::Two => {
                 self.adds(cx, Crews::Second);
-                if self.how == 0 {
-                    self.is_the_last()
-                }
-                cx.end_thread(THREE)
+                self.goes_in_turn(cx, true, THREE)
             }
-            Crews::Second => {
-                if self.how == 1 {
-                    self.is_the_last()
-                }
-                cx.end_thread(FIVE)
-            }
+            Crews::IsKilledLate => cx.end_thread(THREE),
+            Crews::Second => self.goes_in_turn(cx, false, FIVE),
             Crews::HasACrew => {
                 self.adds_many(cx);
                 if self.how == 0 {
@@ -493,7 +548,29 @@ impl ThreadRole<Machine> for CrewThread {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts an alert")
     }
-    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+    fn ending(&self, exiting: &mut Exiting<'_, Machine>) {
+        match self.does {
+            Crews::Two | Crews::Second => self.says_farewell(),
+            Crews::IsKilledLate => {
+                turn().with(&mut exiting.at(), |turn, _| turn.0 = FIRST);
+                while ARE_THERE.load(Acquire) == 0 {
+                    spin_loop()
+                }
+            }
+            Crews::GivesANumber
+            | Crews::HasACrew
+            | Crews::ForksThree
+            | Crews::IsAlone
+            | Crews::GivesUp
+            | Crews::HasNoMemory
+            | Crews::HasANumber
+            | Crews::Sleeps
+            | Crews::Computes
+            | Crews::LeavesAtOnce
+            | Crews::EndsAll
+            | Crews::IsNeverThere => {}
+        }
+    }
 }
 struct CrewProcess;
 impl Pooled for CrewProcess {

@@ -490,21 +490,23 @@ pub(crate) enum Goes { Others, Last(End) }
 impl<S: Sys> Process<S> {
     /// Refused unless it's `Open`. The place was taken before, so nothing can run out.
     pub(crate) fn joins<H: Spin>(&self, at: &mut At<'_, H>, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) -> Result<(), Killed>;
+    /// The first thing that a thread does on its way out. If all others have done so and nobody has ended the process, `own` has.
+    pub(crate) fn goes(&self, at: &mut At<'_, Top>, own: Option<End>);
     /// The very last thing that a thread does in its process. Exactly one of them hears `Last`.
-    pub(crate) fn retires(&self, at: &mut At<'_, Top>, thread: ThreadId, own: End) -> Goes;
+    pub(crate) fn retires(&self, at: &mut At<'_, Top>, thread: ThreadId) -> Goes;
 }
 ```
 
 **How a thread goes.** One order, for each of them:
 
-1. It has obeyed its kill, or has said that it wants to go. From here on nothing cuts it short.
+1. It has obeyed its kill, or has said that it wants to go. From here on nothing cuts it short. **`goes`:** the process hears of it now, before anybody else can.
 2. `ThreadRole::ending`: robust list, its word, its number (4.6).
 3. It drops what it had in its hands, drains, and lets go of the memory.
 4. **`retires`, in one hold:** it's taken out of the map. If the process is ending, the next few that haven't been told are told. If one thread wants to be alone and is the only one left, it's granted that. If nobody is left, the answer is `Last`.
 5. Only the last one goes on as `last_out` does today: the container's end if this was its first process, the memory, `ProcessRole::ending`, `Closed`, out of the container.
 6. It leaves its stack.
 
-**The process's end** is the first of: what `exit_group`, a kill or a fault said, or what the last thread itself brings. So `retires` with `Open` and nobody left sets `Ending(own)` in the same hold, and no `clone` can come in between: there's nobody left to call it.
+**The process's end** is the first of: what `exit_group`, a kill or a fault said, or what the last thread itself brings. The last one is whoever is the last to call `goes`, and not the last to retire. A thread may hear another one's farewell, leave at once, and be out before it. On Linux the later `exit` still gives the code, 1,600 times out of 1,600 *(`two_threads`, 6.12, x86-64)*. No `clone` can come in between: there's nobody left to call it. A kill that comes after that changes nothing about the code, but still ends what the others wait for on their way out.
 
 **An end tells at most 16 threads in one hold.** `end` is called under other locks, such as the family's, so it can't open its own in between. It marks the phase, tells the first 16, and leaves `told` behind them. The others are told by those who leave, each telling 16 more. *Why nobody is forgotten:* whoever is told leaves for certain, because every wait ends with a kill, and what doesn't end is short. As long as anybody hasn't been told, somebody who has been is still in the map: he can only go by telling the next ones, in the same hold. So 1,000 threads take three rounds. `Container::end` counts threads too, and stops after 16 in one hold.
 

@@ -319,8 +319,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn end_process(&mut self, end: End) {
         self.program.process.ends_itself(&mut self.at, end)
     }
-    /// Only this thread ends, when it next leaves the kernel. `own` is how its process has ended if nobody else is left in there by then,
-    /// and nobody has ended it. Unlike after [`end_process`](Cx::end_process), the rest of this call can still wait.
+    /// Only this thread ends, when it next leaves the kernel. `own` is how its process has ended if all others have gone or are on their
+    /// way by then, and nobody has ended it. Unlike after [`end_process`](Cx::end_process), the rest of this call can still wait.
     pub fn end_thread(&mut self, own: End) {
         if wrong!(ExitEndsAll) {
             return self.end_process(own);
@@ -533,12 +533,12 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
         }
     }
-    /// How a thread goes (LEAVE). Its role says farewell to the program, while the thread still has the memory. Then it lets go of that, and
+    /// How a thread goes (LEAVE). It says so in its process, which may have ended with that. Its role says farewell to the program, while the thread still has the memory. Then it lets go of that, and
     /// its CPU does too. After that it retires, and only the last one of its process does the rest.
     fn leave(self) {
         S::is_about(Doing::Leaves);
         let Cx {
-            at,
+            mut at,
             me,
             space,
             thread,
@@ -546,27 +546,35 @@ impl<'a, S: Sys> Cx<'a, S> {
             goes,
             ..
         } = self;
+        let process = &program.process;
+        // Whoever hears its farewell may go at once, and is later than this one.
+        if !wrong!(WhoGoesLastSaysHow) {
+            process.goes(&mut at, goes)
+        }
         let mut exiting = Exiting {
             at,
             me,
             space,
             thread,
-            process: &program.process,
+            process,
         };
         program.role.ending(&mut exiting);
         let Exiting { mut at, space, .. } = exiting;
+        if wrong!(WhoGoesLastSaysHow) {
+            process.goes(&mut at, goes)
+        }
         if wrong!(RetiresWithTheMemory) {
-            let goes = program.process.retires(&mut at, thread.id(), goes);
+            let goes = process.retires(&mut at, thread.id());
             space.leave(thread, &mut at);
             if let Goes::Last(end) = goes {
-                program.process.last_out(at, thread, end)
+                process.last_out(at, thread, end)
             }
             return;
         }
         space.leave(thread, &mut at);
-        match program.process.retires(&mut at, thread.id(), goes) {
+        match process.retires(&mut at, thread.id()) {
             Goes::Others => {}
-            Goes::Last(end) => program.process.last_out(at, thread, end),
+            Goes::Last(end) => process.last_out(at, thread, end),
         }
     }
 }

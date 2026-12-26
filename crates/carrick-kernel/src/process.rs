@@ -98,6 +98,8 @@ impl<S: Sys> Process<S> {
                 phase: Phase::Open,
                 load,
                 all: Map::new(),
+                stay: 0,
+                own: None,
                 told: ThreadId::NONE,
             }),
             space: Locked::new(CurrentSpace {
@@ -182,17 +184,20 @@ impl<S: Sys> Process<S> {
         self.members
             .with(at, |members, at| members.goes_on_with(at, thread))
     }
+    /// The first thing that a thread does on its way out, before anybody can hear of it. If all others have done this and nobody has
+    /// ended the process by now, `own` is how it has ended. No other thread can come after that, because nobody is left who could make
+    /// one.
+    pub(crate) fn goes(&self, at: &mut At<'_, Top>, own: Option<End>) {
+        self.members.with(at, |members, _| members.goes(own))
+    }
     /// The very last thing that a thread does in its process. It has let go of the memory, and its CPU has too.
     ///
-    /// Exactly one of them hears that it is the last. If nobody has ended the process by then, `own` is how it has ended. No other
-    /// thread can come in between, because nobody is left who could make one.
-    pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId, own: Option<End>) -> Goes {
+    /// Exactly one of them hears that it is the last. It needn't be the one that was the last to say that it [goes](Self::goes).
+    pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId) -> Goes {
         // In a hold of its own, and the other one may do the same just now.
         let sees_another =
             wrong!(NobodyIsTheLast) && (self.members).with(at, |members, _| !members.has_only(me));
-        let (its, goes) = self
-            .members
-            .with(at, |members, at| members.retires(at, me, own));
+        let (its, goes) = self.members.with(at, |members, at| members.retires(at, me));
         drop(its);
         if sees_another {
             return Goes::Others;
@@ -545,6 +550,11 @@ pub(crate) struct Members<S: Sys> {
     load: Option<Result<(), StartError>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
+    /// So many of them haven't said yet that they go.
+    stay: u32,
+    /// How the last one that stayed says that the process has ended. Whoever ends it after that changes nothing, but still tells the
+    /// others, who may wait for something on their way out.
+    own: Option<End>,
     /// Everybody up to here has heard that it has to go, but for the one that wants to be alone. Nobody has while the process is
     /// [`Open`](Phase::Open).
     told: ThreadId,
@@ -572,6 +582,7 @@ impl<S: Sys> Members<S> {
         first.is_some_and(|(first, _)| *first == me) && self.all.starting_at(&me.next()).is_none()
     }
     fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
+        self.stay += 1;
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")
     }
@@ -593,19 +604,20 @@ impl<S: Sys> Members<S> {
             Phase::Narrowing(_) | Phase::Open | Phase::Ending(_) | Phase::Closed(_) => None,
         };
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
-            self.phase = Phase::Ending(end)
+            let own = self.own.filter(|_| !wrong!(AKillComesTooLate));
+            self.phase = Phase::Ending(own.unwrap_or(end))
         }
         let caller = self.caller();
         let any = || self.all.starting_at(&ThreadId::NONE).map(|(_, any)| any);
         if end.how == How::OutOfMemory
             && let Some(thread) = caller.or_else(any)
         {
-            let noted = if first {
+            let noted = if first && self.own.is_none() {
                 Noted::Ended
             } else {
                 Noted::EndedBefore
             };
-            if first || !wrong!(NobodySaysItCameSecond) {
+            if noted == Noted::Ended || !wrong!(NobodySaysItCameSecond) {
                 thread.errand.note(noted)
             }
         }
@@ -649,14 +661,16 @@ impl<S: Sys> Members<S> {
         }
         thread.word().alive()
     }
+    fn goes(&mut self, own: Option<End>) {
+        let left = self.stay.checked_sub(1);
+        self.stay = must(left, "LEAVE: more threads go than have come");
+        if self.stay == 0 {
+            self.own = own
+        }
+    }
     /// It isn't in here any more. The first of the two is dropped once the lock is open.
     #[must_use = "the thread is dropped once the lock is open"]
-    fn retires(
-        &mut self,
-        at: &mut At<'_, MembersL>,
-        me: ThreadId,
-        own: Option<End>,
-    ) -> (Ref<Thread<S>>, Goes) {
+    fn retires(&mut self, at: &mut At<'_, MembersL>, me: ThreadId) -> (Ref<Thread<S>>, Goes) {
         let was_alone = self.has_only(me);
         let its = must(
             self.all.remove(&me),
@@ -668,7 +682,7 @@ impl<S: Sys> Members<S> {
         if !was_alone && !wrong!(EverybodyIsTheLast) {
             return (its, Goes::Others);
         }
-        if let Some(own) = own
+        if let Some(own) = self.own
             && (self.phase == Phase::Open || wrong!(APlainEndWins))
         {
             self.phase = Phase::Ending(own)
