@@ -11,6 +11,10 @@ pub const PROGRAM: Program = Program::manual(
         }),
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how a child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "sigaltstack-handler",
                 args: &["handler"],

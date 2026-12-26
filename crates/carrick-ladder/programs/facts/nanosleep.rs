@@ -13,6 +13,7 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            may_never_end: Some("it waits for a signal that a child would have sent"),
             ..Facts::of(Case {
                 name: "nanosleep-signals",
                 args: &["signals"],
@@ -25,6 +26,10 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how a child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "nanosleep-stopped",
                 args: &["stopped"],
