@@ -204,6 +204,9 @@ impl Store {
         };
         // From before the first look at what is there already.
         let blobs_stay = Lock::take(&self.blobs_lock(), How::Shared, watch)?;
+        if !wrong!(NoCheckAfterBlobsLock) {
+            registry.check_time()?;
+        }
         self.keep(&itself, &mut &*bytes, &|why| registry.failed(why), watch)?;
         if wrong!(NameFirst) {
             self.give(&name, &id, watch)?;
@@ -217,6 +220,7 @@ impl Store {
                 self.get(layer, &mut registry, watch)?;
             }
         }
+        registry.check_time()?;
         // Also those that another pull has just brought. The image's name mustn't be on the disk before they are.
         partial::sync(&self.blobs())?;
         let image = self.put_together(&id, platform, blobs_stay)?;
@@ -434,6 +438,7 @@ impl Store {
         // It was small enough when it came, whatever the limit was then.
         let any = Limits {
             image: u64::MAX,
+            layers: usize::MAX,
             ..Limits::default()
         };
         match Document::read(&self.short(id)?, &any)? {
@@ -488,6 +493,7 @@ impl Store {
     /// Gets a blob from the registry, unless it's here already. Somebody may pull again to mend what is damaged, so
     /// this reads all of it.
     fn get(&self, blob: &Blob, registry: &mut Registry, watch: Watch<'_>) -> Result<(), Error> {
+        registry.check_time()?;
         if self.has_it_whole(blob) {
             return go_on(watch, Step::Known(&blob.digest));
         }
