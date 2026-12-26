@@ -528,9 +528,9 @@ struct Line {
     x86_64: Option<Cost>,
     aarch64: Option<Cost>,
 }
-/// glibc has its `memcpy` and the like several times, for older and newer CPUs, each in another page. So how many pages a program touches
-/// would depend on the CPU that it runs on: with AVX hidden, perl had 559 faults and not 554. With this each CPU takes the plainest. The manual
-/// of glibc has it under "Hardware Capability Tunables".
+/// glibc has its `memcpy` and the like several times, for older and newer CPUs, each in another page. So how many pages a program
+/// touches would depend on the CPU that it runs on: with AVX hidden, perl had 559 faults and not 554. With this each CPU takes the
+/// plainest. The manual of glibc has it under "Hardware Capability Tunables".
 fn the_plainest() -> &'static str {
     match host() {
         TargetArch::X86_64 => {
@@ -539,8 +539,8 @@ fn the_plainest() -> &'static str {
         TargetArch::Aarch64 => "GLIBC_TUNABLES=glibc.cpu.name=generic",
     }
 }
-/// The image has a digest, there is one CPU, and each C library takes [`the_plainest`]. So each number is the same each time. They are what `DESIGN.md`, section 7, "Speed",
-/// and `SLICE3.md`, 3.6, ask for:
+/// The image has a digest, there is one CPU, and the C library takes [`the_plainest`]. So each number is the same each time. They are
+/// what `DESIGN.md`, section 7, "Speed", and `SLICE3.md`, 3.6, ask for:
 ///
 /// - Whoever opens a file of the image and reads it pays for the calls, and for nothing else. A megabyte takes no page fault and no
 ///   frame more than 10 bytes.
