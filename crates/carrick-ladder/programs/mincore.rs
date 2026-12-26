@@ -101,12 +101,8 @@ fn mistakes() {
         ),
         (b"  the whole of what can be asked ", 0, u64::MAX, to),
         (b"  from here to the end ", at, u64::MAX, to),
-        (
-            b"  up to the end of its half ",
-            at,
-            (1 << 47) - ONE - at,
-            to,
-        ),
+        // A byte for each of these has room behind `at`, wherever that is. It wouldn't behind `to`, because the stack may be at the end.
+        (b"  up to the end of its half ", at, FAR_UP + 1 - at, at),
     ] {
         say(words, call(MINCORE, [from, len, to]));
     }
