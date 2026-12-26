@@ -8,6 +8,7 @@ use crate::{
     linux::LinuxThread,
     load::{Loader, Steps},
     paths::{Last, Path, Place, WalkEnd, walk},
+    signal,
 };
 use carrick_arch::Arch;
 use carrick_files::{FileEnd, Kind, Node};
@@ -29,7 +30,11 @@ where
     let mut by = Steps::new(cx);
     let from = goes_to(&mut by, me, payload.first().folder)?;
     let found = find(&mut by, &from, payload)?;
-    enter(&mut by, me, &from, found, payload)
+    let start = enter(&mut by, me, &from, found, payload)?;
+    let space = by.cx.space.share();
+    let way_back = signal::maps(&space, &mut by, &me.process.linux.way_back)?;
+    me.about().comes_back_to(&mut by.cx.at, way_back);
+    Ok(start)
 }
 fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
@@ -54,10 +59,7 @@ where
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
     let space = by.cx.space.share();
-    let page = &me.process.linux.way_back;
-    let start = chain::begin(&chain, &space, by, given.told, path.text(), &mut rest, page)?;
-    me.about().comes_back_to(&mut by.cx.at, start.way_back);
-    Ok(start)
+    chain::begin(&chain, &space, by, given.told, path.text(), &mut rest)
 }
 /// Where a path in a launch leads, and the path. It may be in parts.
 ///

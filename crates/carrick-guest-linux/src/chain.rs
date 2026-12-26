@@ -259,7 +259,6 @@ where
         by: &mut Steps<'a, 'b, S>,
         stack: &FirstStack<'_>,
         rest: &mut F,
-        page: &signal::OnePage<S>,
     ) -> Result<Start, F::Error> {
         let interpreter = self.interpreter.as_ref();
         let mut strings = Both {
@@ -267,9 +266,7 @@ where
             rest,
         };
         let object = &self.program.object;
-        let start = place(space, by, object, interpreter, stack, &mut strings)?;
-        let way_back = signal::maps(space, by, page)?;
-        Ok(Start { way_back, ..start })
+        place(space, by, object, interpreter, stack, &mut strings)
     }
 }
 /// The first program of a container, which nobody has to ask whether it fits.
@@ -280,14 +277,13 @@ pub(crate) fn begin<'a, 'b, S: Sys, F: Strings<Steps<'a, 'b, S>>>(
     told: Told,
     path: &CStr,
     rest: &mut F,
-    page: &signal::OnePage<S>,
 ) -> Result<Start, F::Error>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let program = chain.program()?;
     let stack = first_stack(by.cx, told, path, &program)?;
-    chain.enter(space, by, &stack, rest, page)
+    chain.enter(space, by, &stack, rest)
 }
 /// Another program that has to load this one, if it says so.
 fn loads<S: Sys>(
