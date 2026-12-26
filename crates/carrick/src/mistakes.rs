@@ -213,6 +213,15 @@ carrick_wire::mistakes! {
     OutputsUseStrictRule => ["carrick stdio::tests::outputs_to_one_file_are_one_stream" says "outputs to the same file became two streams"];
     /// Every round starts from the smallest `InputId`, so an earlier ready input starves later ones.
     FirstInputAlwaysWins => ["carrick tap::tests::inputs_take_fair_turns" says "the first input took every turn before the second"];
+    /// Only the first waiter of each lent input is passed to `poll`, so an earlier reader of a named pipe misses its end behind a later open.
+    OnlyFrontWaiterIsPolled => ["carrick tap::tests::whoever_waits_behind_is_asked_about_too"
+        says "an earlier reader of a named pipe missed its end"];
+    /// Leftover bytes are capped at 16 across active and dormant inputs alike, evicting by age even when a program still waits for them.
+    ActiveInputLosesItsRest => ["carrick tap::tests::active_inputs_keep_their_leftover_bytes_past_sixteen"
+        says "a live input lost its leftover bytes"];
+    /// A read that returns `WouldBlock` does not advance the round-robin turn, letting that input starve later ones.
+    WouldBlockKeepsTurn => ["carrick tap::tests::a_wouldblock_read_moves_the_turn_on"
+        says "WouldBlock kept the turn and starved the next input"];
     /// A second `Recv` of an input comes beside the first, and the host takes it.
     TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
         "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];
@@ -242,6 +251,14 @@ carrick_wire::mistakes! {
     NoSecondGrace => ["carrick process::a_late_reader_gets_all_of_it" says "nobody had time to read the rest"];
     /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
     CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
+    /// A `Close` of a lent output with nothing in line stands behind another stream's write.
+    CloseStandsBehindOtherStreams => [
+        "carrick stdio::tests::a_close_passes_another_streams_stuck_write"
+            says "a close with nothing in line waits behind another stream"];
+    /// A `Close` of a lent output is answered before that stream's own write has gone out.
+    CloseOvertakesOwnWrite => [
+        "carrick stdio::tests::a_close_waits_for_its_own_stuck_write"
+            says "a close passed its own stuck write"];
     /// Standard output and error go to one place in two streams, and overtake each other there.
     OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2"];
     /// A thread of ours still hangs in a write, and `shutdown` says that all is well.

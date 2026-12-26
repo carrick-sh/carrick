@@ -105,10 +105,7 @@ fn launched_as_on_linux(machine: &Machine, case: &Case, launch: LaunchSpec) {
 /// The same for one that has hundreds of children, one after the other. It takes a second or two, and beside other work it may take
 /// minutes. Without a signal that it waits for, a child becomes itself for ever, and [`LONG`] ends that.
 fn as_on_linux_in_its_own_time(machine: &Machine, case: &Case) {
-    let work = || {
-        let count = |what| machine.count_so_far(what);
-        Work(count(Count::Call) + count(Count::Fault))
-    };
+    let work = || Work::of(machine);
     let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));

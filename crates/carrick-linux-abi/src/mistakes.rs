@@ -275,4 +275,31 @@ carrick_wire::mistakes! {
     /// AMD's CPUs have one bit more in `MXCSR`. A program has set it, and ends when its handler returns.
     EveryCpuHas16Bits => [
         "carrick-linux-abi forged_x86_and_arm64_frames_are_rejected" says "bit 17 of a CPU that has it"];
+    /// The room for a handler is that of a CPU with AVX and no more, whatever the CPU says.
+    EveryCpuHasJustAvx => [
+        "carrick-linux-abi x86_frame_and_minsigstksz_follow_cpuid_xsave_size" says "no AVX (x87+SSE)"];
+    /// A frame says that its `ss` doesn't count, and `rt_sigreturn` refuses it for that one all the same.
+    EverySsCounts => [
+        "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x3, cs 0x33 and ss 0x0",
+        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// A frame says that its `ss` counts, and `rt_sigreturn` takes any.
+    NoSsCounts => [
+        "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x7, cs 0x33 and ss 0x0",
+        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// The privilege level in a frame's segments counts too, though Linux sets that itself.
+    ASegmentsLevelCounts => [
+        "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x7, cs 0x33 and ss 0x28",
+        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// The 512 bytes of `fxsave` have to lie at a multiple of 64, as whole registers do.
+    ShortRegistersLieAsWholeOnes => [
+        "carrick-linux-abi an_x86_frame_may_be_loose" says "short ones, 16 bytes behind",
+        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// Whole registers may lie at a multiple of 16. The CPU wouldn't take them from there.
+    WholeRegistersLieAnywhere => [
+        "carrick-linux-abi an_x86_frame_may_be_loose" says "whole registers, 16 bytes behind",
+        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// A frame's registers have lost their end, so only the first 512 bytes count, and `rt_sigreturn` wants them where whole ones lie.
+    RegistersWithoutAnEndAreWhole => [
+        "carrick-linux-abi an_x86_frame_may_be_loose" says "some without an end, 16 bytes behind",
+        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
 }

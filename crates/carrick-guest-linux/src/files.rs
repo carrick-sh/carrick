@@ -564,8 +564,8 @@ arguments! {
 /// Linux's order: the time (EFAULT, then EINVAL), how long the mask is (EINVAL), the mask (EFAULT), and then the list as in
 /// `poll`. Without a mask nobody looks at its length.
 ///
-/// In the end the rest of the time goes back to where it came from, and it's no error if it can't. A look takes none, so
-/// all of it is left.
+/// If the time wasn't zero, Linux writes the rest back once it has looked at the list — even if that failed with EINVAL or
+/// EFAULT, and ignoring EFAULT on the write-back itself. A time of zero is never written back.
 pub(crate) fn ppoll<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -575,7 +575,9 @@ pub(crate) fn ppoll<S: Sys>(
     if let Some(time) = args.time.read() {
         let (time, back) = time.get_to_change(cx)?;
         patience = time.duration().ok_or(Errno::EINVAL)?.into();
-        rest = Some((time, back))
+        if patience != Patience::None || wrong!(ALookWritesItsTime) {
+            rest = Some((time, back))
+        }
     }
     if let Some(mask) = args.mask.read() {
         args.mask_len.read()?;
@@ -583,8 +585,16 @@ pub(crate) fn ppoll<S: Sys>(
         let _: SignalSet = mask.get(cx)?;
     }
     let found = look(cx, me, args.list.read(), patience);
-    if let Some((time, back)) = rest {
-        let (Ok(()) | Err(_)) = back.put(cx, time);
+    let writes = match &found {
+        Ok(_) => true,
+        Err(Early::Refused(_) | Early::NoMemory(_)) => !wrong!(AnErrorKeepsTheTime),
+        Err(Early::Dying | Early::Unwritten | Early::Again | Early::Moved) => false,
+    };
+    if writes && let Some((time, back)) = rest {
+        match back.put(cx, time) {
+            Ok(()) | Err(crate::args::NotCopied::Fault) => {}
+            Err(why) => return Err(why.into()),
+        }
     }
     found
 }

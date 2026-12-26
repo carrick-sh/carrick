@@ -1,0 +1,35 @@
+{
+  "program": "same_page",
+  "arch": "x86_64",
+  "program_sha256": "c08a07a1492e96e1ba3bb53a4c8d7119785bd9b2c0093c176c261c04b0d99b76",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 432,
+  "stdout_sha256": "e464b5b9bb7e1ba66dbcff111e56d6761d9f2e18fa8f632a1fac3da74533891b",
+  "stdout": "new pages\n  so many writes are lost 0\n  so many other numbers have changed 0\nnew pages that somebody has read before\n  so many writes are lost 0\n  so many other numbers have changed 0\nnew pages that processes can have together\n  so many writes are lost 0\n  so many other numbers have changed 0\na page of this program's file, MAP_PRIVATE\n  so many writes are lost 0\n  so many other numbers have changed 0\n  the file has none of it 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cd130e367326971e7451c5292f351b709343a02dce3c89d812cf2c5775d7881a",
+    "noticed": [
+      1,
+      9,
+      11,
+      24,
+      56,
+      202,
+      204,
+      228,
+      257
+    ],
+    "unnoticed": []
+  }
+}

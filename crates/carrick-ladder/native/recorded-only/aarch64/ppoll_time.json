@@ -1,0 +1,35 @@
+{
+  "program": "ppoll_time",
+  "arch": "aarch64",
+  "program_sha256": "1190a014a8ea16435ca73e5cd94fc03c61d3de14ffe2177b7ad72624c84f848d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 452,
+  "stdout_sha256": "25db067bb1fe3afe3076623e60647dbc61b485bed9a4818737ebb9e3ff7e56a8",
+  "stdout": "time {0, 0}\n  ready\n    answer 1\n    written 0\n  too many descriptors\n    answer -22\n    written 0\n  bad list\n    answer -14\n    written 0\n  bad mask length\n    answer -22\n    written 0\n  bad mask\n    answer -14\n    written 0\ntime {5, 0}\n  ready\n    answer 1\n    written 1\n  too many descriptors\n    answer -22\n    written 1\n  bad list\n    answer -14\n    written 1\n  bad mask length\n    answer -22\n    written 0\n  bad mask\n    answer -14\n    written 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "edbbf44df2a19f6a53a03cc5f1f555281bd565b74bd2b1b84cd620b160616c70",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}
