@@ -28,6 +28,7 @@ its slice3 programs_of_an_official_image
 # What has to hold before slice 3 closes.
 its images closing::debians_line_a_thousand_times closing::alpines_line_a_thousand_times
 its images closing::debians_line_on_a_busy_host closing::alpines_line_on_a_busy_host closing::lines_that_need_a_handler
+its images closing::debians_sort_with_threads
 its images closing::a_loop_reads_all_of_a_pipeline closing::a_loop_waits_for_the_embedder
 its images closing::a_megabyte_is_sorted closing::a_neighbour_is_killed closing::nothing_is_left_of_two_thousand_starts
 its images closing::what_a_start_costs closing::each_timed_line_runs
