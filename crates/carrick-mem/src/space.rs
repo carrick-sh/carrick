@@ -1754,7 +1754,10 @@ impl<S: Sys> Space<S> {
                 if wrong!(AMoveKeepsTheLock) {
                     self.entries_go(at, me, moves.from)
                 }
-                self.move_pages(at, me, &moves, moves.from);
+                // With this mistake they have all gone already.
+                if !wrong!(AMoveBeginsTooEarly) {
+                    self.move_pages(at, me, &moves, moves.from)
+                }
                 self.arrive(at, me, moves, leaves, rooms);
                 Ok(())
             }
