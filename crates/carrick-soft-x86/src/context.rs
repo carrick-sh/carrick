@@ -1329,6 +1329,18 @@ impl SoftCpuContext {
         Ring::new(self.cpl)
     }
 
+    /// Whether the engine must plan and run one instruction at a time (no multi-instruction
+    /// blocks or in-JIT chaining) because TF/RF, an STI shadow, DR7 breakpoints, CR0.EM/TS,
+    /// or `CR4.OSFXSR == 0` requires per-instruction checks.
+    pub(crate) fn steps_single_instruction(&self) -> bool {
+        (self.rflags & ((1 << 8) | (1 << 16))) != 0
+            || self.interrupt_shadow
+            || (self.dr[7] & 0xff) != 0
+            || (self.cr0 & 0xc) != 0
+            || (!wrong!(MidBlockSseRunsWithoutOsfxsr)
+                && (self.cr4 & crate::privileged::CR4_OSFXSR) == 0)
+    }
+
     #[inline]
     pub fn set_cpl(&mut self, cpl: u8) {
         self.cpl = cpl;
@@ -1857,11 +1869,16 @@ fn step_complex_inner(
                 2
             };
             let new_rsp = ctx.gpr[reg::RSP].wrapping_sub(width as u64);
+            let mask = if wrong!(PushfDropsVifVip) {
+                0x0024_7fd5
+            } else {
+                0x003c_7fd5
+            };
             write_int(
                 ctx,
                 Linear::stack(new_rsp),
-                // SDM Vol. 2B PUSHF: the saved image clears RF and VM.
-                (ctx.rflags & 0x0024_7fd5) | 0x2,
+                // SDM Vol. 2B PUSHF/PUSHFQ: the saved image clears RF and VM and keeps VIF and VIP.
+                (ctx.rflags & mask) | 0x2,
                 width,
                 insn_va,
             )?;
@@ -1872,11 +1889,14 @@ fn step_complex_inner(
             let is_64 = insn.mnemonic() == Mnemonic::Popfq;
             let (width, old_rsp) = (if is_64 { 8 } else { 2 }, ctx.gpr[reg::RSP]);
             let popped = read_int(ctx, Linear::stack(old_rsp), width, insn_va)?;
+            // SDM Vol. 2B Table 4-16: in 64-bit mode at CPL 1-3, NT is loaded from the stack for
+            // both 16-bit POPF and 64-bit POPFQ; RF is always cleared.
+            let nt = if wrong!(PopfForgetsNt) { 0 } else { 1 << 14 };
             let mut mask: u64 = match (is_64, ctx.cpl == 0) {
-                (true, true) => 0x0025_7fd5,
-                (true, false) => 0x0024_0dd5,
+                (true, true) => 0x0024_7fd5,
+                (true, false) => 0x0024_0dd5 | nt,
                 (false, true) => 0x7fd5,
-                (false, false) => 0x0dd5,
+                (false, false) => 0x0dd5 | nt,
             };
             // SDM Vol. 2B POPF: IF is writable iff CPL <= the *old* IOPL.
             if u64::from(ctx.cpl) <= ((ctx.rflags >> 12) & 3) {
@@ -2159,6 +2179,25 @@ pub(crate) fn after_exceptions(mxcsr: u32, status: u32) -> (u32, bool) {
         status
     };
     (mxcsr | seen, wanted != 0)
+}
+
+/// Intel SDM Vol. 3A §13.1.4 / Table 13-1: legacy SSE instructions accessing XMM/MXCSR raise
+/// `#UD` when `CR0.EM == 1` or `CR4.OSFXSR == 0`, taking priority over `CR0.TS == 1` (`#NM`).
+#[inline]
+pub(crate) fn check_legacy_sse_controls(
+    ctx: &SoftCpuContext,
+    ip: u64,
+    enforce_osfxsr: bool,
+) -> Result<(), X86Exception> {
+    if (ctx.cr0 & (1 << 2)) != 0
+        || (enforce_osfxsr && (ctx.cr4 & crate::privileged::CR4_OSFXSR) == 0)
+    {
+        return Err(X86Exception::invalid_opcode(ip));
+    }
+    if (ctx.cr0 & (1 << 3)) != 0 {
+        return Err(X86Exception::device_not_available(ip));
+    }
+    Ok(())
 }
 
 fn step_fp(

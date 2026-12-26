@@ -195,8 +195,11 @@ impl<S: Sys> Stream<S> {
             requests.wrote(*id, written)
         }
         match copied {
-            // Whoever asks for the rest hears of it.
-            Err(_) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
+            // Whoever asks for the rest hears of it. Only a fault of the program's own buffer answers a count; running out
+            // of memory or a kill ends the thread instead.
+            Err(AccessError::Fault { .. }) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
+            Err(AccessError::NoMemory) if n > 0 && wrong!(NoMemoryAnswersAPart) => Ok(n),
+            Err(AccessError::Killed(_)) if n > 0 && wrong!(AKilledCopyAnswersAPart) => Ok(n),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(n),
         }
@@ -343,13 +346,20 @@ impl<S: Sys> Stream<S> {
         }
         let gone = if copied.is_err() && wrong!(AFaultTakesTheBytes) {
             there.iter().map(|span| index(span.len.into())).sum()
+        } else if matches!(copied, Err(AccessError::NoMemory | AccessError::Killed(_)))
+            && wrong!(ADeadReaderLeavesItsBytes)
+        {
+            0
         } else {
             n
         };
         self.took(at, gone);
         match copied {
-            // Whoever asks for the rest hears of it.
-            Err(_) if n > 0 => Ok(Some(n)),
+            // Whoever asks for the rest hears of it. Only a fault of the program's own buffer answers a count; running out
+            // of memory or a kill ends the thread instead.
+            Err(AccessError::Fault { .. }) if n > 0 => Ok(Some(n)),
+            Err(AccessError::NoMemory) if n > 0 && wrong!(NoMemoryAnswersAPart) => Ok(Some(n)),
+            Err(AccessError::Killed(_)) if n > 0 && wrong!(AKilledCopyAnswersAPart) => Ok(Some(n)),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(Some(n)),
         }

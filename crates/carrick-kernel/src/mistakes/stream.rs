@@ -133,9 +133,24 @@ carrick_wire::mistakes! {
     /// A program's buffer is bad, and the bytes are gone.
     AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:",
         "carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
-        "carrick-ladder memory_may_run_out_anywhere" says "not as on Linux"];
+        "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended"];
     /// There is no memory for the second page of a buffer, and the program hears that all bytes have come.
-    NoMemoryCountsTheRest => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended"];
+    NoMemoryCountsTheRest => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
+        "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended"];
+    /// There is no memory for the second page of a buffer, and the stream returns a partial count instead of `NoMemory`.
+    NoMemoryAnswersAPart => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
+        "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended",
+        "carrick-ladder a_write_with_memory_for_one_page" says "no memory during a write returned a partial count"];
+    /// A reader or writer is killed after copying its first page, and the stream returns a partial count instead of `Killed`.
+    AKilledCopyAnswersAPart => ["carrick-ladder a_read_killed_in_the_middle_of_a_copy"
+        says "a killed copy returned a partial count",
+        "carrick-ladder a_write_killed_in_the_middle_of_a_copy"
+        says "a killed copy returned a partial count"];
+    /// A reader ends on page 2 (from no memory or a kill), and the page it had already copied stays in the ring for another reader.
+    ADeadReaderLeavesItsBytes => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
+        "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended",
+        "carrick-ladder a_read_killed_in_the_middle_of_a_copy"
+        says "dead reader's page came twice"];
     /// A read has copied three good bytes and then none, and says three. On Linux it has read nothing.
     AFaultCountsEachByte => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
     /// A read that mustn't wait stands behind one that waits for the host.
