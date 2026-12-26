@@ -592,6 +592,37 @@ fn a_test_that_a_mac_lacks_is_named() {
     }
 }
 
+/// A test of a reader has sources in its strings. Those aren't ours, and none of their braces ends a module of ours.
+#[test]
+fn what_a_string_says_is_no_test() {
+    let string = |begin: &str, end: &str| {
+        let words = "mod theirs {\n#[test]\nfn theirs() {}\n}\n}\n    }\n// \\\"";
+        [
+            "mod ours {",
+            "    #[test]",
+            "    fn first<'a>() {",
+            &format!("        let _ = ('\"', '\\'', b'\\\\', {begin}\\"),
+            &format!("{words}{end}); // it's \"done"),
+            "    }",
+            "    #[test]",
+            "    fn second() {}",
+            "}",
+            "#[test]",
+            "fn third() {}",
+        ]
+        .join("\n")
+    };
+    for (begin, end) in [("\"", "\""), ("r##\"\"#", "\"##"), ("br#\"", "\"#")] {
+        let tests = tests_in(&with_tests(&string(begin, end))).expect("one file");
+        let names: Vec<_> = tests.iter().map(|test| test.path()).collect();
+        let ours = ["ours::first", "ours::second", "third"];
+        assert_eq!(names, ours, "a string is code: {begin}");
+        // All of it belongs to the first one, so whoever changes a word there has changed that test.
+        assert!(tests[0].code.contains("fn theirs"), "{:?}", tests[0].code);
+        assert!(tests[0].code.ends_with("\n}\n"), "{:?}", tests[0].code);
+    }
+}
+
 /// `OneMistakeIsntEnough` had a unit test too, and only a whole run said that this one has no machine (#5070).
 #[test]
 fn whoever_only_waits_has_a_machine() {
@@ -822,10 +853,29 @@ fn a_case_that_somebody_left_behind_is_an_error() {
     let all = run(None, None);
     assert_eq!(all.how, How::Passed, "{}", all.said);
     assert!(all.said.contains("it has all of its cases"), "{}", all.said);
-    let left_behind = run(None, Some("heirs"));
+    let mut by_hand = Command::new(&binaries[0].exe);
+    by_hand.args([
+        "--include-ignored",
+        "--exact",
+        "stand_in::goes_through_cases",
+    ]);
+    by_hand
+        .env("CARRICK_CASE", "heirs")
+        .env_remove("CARRICK_ALONE")
+        .env_remove("CARRICK_PLANTED");
+    let left_behind = watch(by_hand, LONG);
     assert_eq!(left_behind.how, How::Failed, "{}", left_behind.said);
     let why = "CARRICK_CASE is \"heirs\", and this run plants no mistake";
     assert!(left_behind.said.contains(why), "{}", left_behind.said);
+    // `scripts/ready.sh` runs a new program like this, and knows that the others don't run.
+    let alone = run(None, Some("heirs"));
+    // In one line, because the runner of the mistakes reads this and counts results.
+    assert_eq!(alone.how, How::Passed, "a case alone: {:?}", alone.said);
+    assert!(
+        alone.said.contains("it has only some of its cases"),
+        "{}",
+        alone.said
+    );
     // Only a build with mistakes can plant one.
     let planted = run(Some("m::Any"), Some("heirs"));
     let (how, says) = match cfg!(carrick_planted) {

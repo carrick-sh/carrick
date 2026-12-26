@@ -12,13 +12,14 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
-    use carrick_ladder::named::{case_of, never_run};
+    use carrick_ladder::named::{LEFT_OUT, alone_too, case_of, healthy, never_run, who_tries_some};
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_healthy, check_scheduled, forgotten, left_to_nobody, listed, parts_missing,
-        run_built, share, slow_no_more, test_uses_vm, watch,
+        check_healthy, check_scheduled, every_mistake, forgotten, left_to_nobody, listed,
+        parts_missing, run_built, share, slow_no_more, test_uses_vm, watch,
     };
+    use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
         Asked, Change, Rule, SOFT, Tree, Why, left_alone, who_left_it_out,
     };
@@ -42,32 +43,7 @@ fn main() -> ExitCode {
     const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
-    let all = [
-        carrick::mistakes::MISTAKES,
-        carrick_bare::mistakes::MISTAKES,
-        carrick_cpu_arm64::mistakes::MISTAKES,
-        carrick_cpu_model::mistakes::MISTAKES,
-        carrick_cpu_x86::mistakes::MISTAKES,
-        carrick_files::mistakes::MISTAKES,
-        carrick_guest_linux::mistakes::MISTAKES,
-        carrick_hvf::mistakes::MISTAKES,
-        carrick_kernel::mistakes::MISTAKES,
-        carrick_kvm::mistakes::MISTAKES,
-        carrick_ladder::mistakes::MISTAKES,
-        carrick_linux::mistakes::MISTAKES,
-        carrick_linux_abi::mistakes::MISTAKES,
-        carrick_machine::mistakes::MISTAKES,
-        carrick_mem::mistakes::MISTAKES,
-        carrick_oci::mistakes::MISTAKES,
-        carrick_soft::mistakes::MISTAKES,
-        carrick_soft_arm64::mistakes::MISTAKES,
-        carrick_soft_x86::mistakes::MISTAKES,
-        carrick_sync::mistakes::MISTAKES,
-        carrick_wire::mistakes::MISTAKES,
-        loom::mistakes::MISTAKES,
-    ]
-    .concat()
-    .concat();
+    let all = every_mistake();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let has_a_list =
@@ -103,6 +79,7 @@ fn main() -> ExitCode {
         part: of_soft,
         since,
         all: try_all,
+        near,
     } = match Asked::read(env::args().skip(1)) {
         Ok(asked) => asked,
         Err(why) => {
@@ -114,19 +91,43 @@ fn main() -> ExitCode {
     let reached = since.as_deref().map(|commit| -> Result<_, String> {
         let tree = Tree::read(&root).map_err(|why| why.to_string())?;
         let change = Change::since(commit, &root, &all)?;
-        Ok(Rule::new(&tests, &tree).reach(&all, &change))
+        let reached = Rule::new(&tests, &tree).reach(&all, &change);
+        Ok((reached, change))
     });
-    let reached: Option<Vec<Option<Why>>> = match reached.transpose() {
-        Ok(reached) => reached,
+    let (reached, change): (Option<Vec<Option<Why>>>, _) = match reached.transpose() {
+        Ok(both) => both.unzip(),
         Err(why) => {
             eprintln!("mistakes.sh --since: {why}");
             return ExitCode::FAILURE;
         }
     };
-    let alone = match &reached {
+    let far = |why: &Option<Why>| why.as_ref().is_some_and(|why| !why.is_near());
+    let mut for_others: BTreeSet<&str> = BTreeSet::new();
+    let reached = reached.map(|mut reached| {
+        let its = all.iter().zip(&mut reached);
+        for (mistake, why) in its.filter(|(_, why)| near && far(why)) {
+            for_others.insert(mistake.name);
+            *why = None
+        }
+        reached
+    });
+    // Whatever a batch brings has had this in its own pull request.
+    let new = match &change {
+        Some(change) if !try_all => change.programs(),
+        _ => Vec::new(),
+    };
+    let mut alone = match &reached {
         Some(reached) if !try_all => left_alone(&all, reached, &tests),
         _ => Vec::new(),
     };
+    if near && !new.is_empty() {
+        // No mistake that is left may name these, and a new program needs them.
+        alone.extend(
+            who_tries_some()
+                .filter(|test| !alone.contains(test))
+                .collect::<Vec<_>>(),
+        )
+    }
     // Without a commit it's empty, and then each of them is tried.
     let reached = reached.into_iter().flatten();
     let reached: BTreeMap<&str, Option<Why>> = all
@@ -206,11 +207,13 @@ fn main() -> ExitCode {
     let whole = all.len();
     all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
     let could = all.len();
+    let is_for_others = |mistake: &&Planted| !try_all && for_others.contains(mistake.name);
+    let left_to_others = all.iter().filter(is_for_others).count();
     all.retain(|mistake| try_all || !is_left_out(mistake.name));
     let mut only = Vec::new();
     if let Some(commit) = &since {
-        let left = could - all.len();
-        if left > 0 {
+        let left = could - all.len() - left_to_others;
+        if left + left_to_others > 0 {
             only.push(format!("change since {commit}"))
         }
         let of_all = |why: &&Why| matches!(why, Why::Everything(_));
@@ -222,12 +225,19 @@ fn main() -> ExitCode {
                 "All {could} mistakes are tried. A pull request would leave {} out.",
                 reached.values().filter(|why| why.is_none()).count()
             ),
+            _ if left == 0 && left_to_others > 0 => {}
             Some(_) | None => println!(
                 "{left} of {could} mistakes are left out, because we know each file that has changed, and none of them reaches these. \
                  `scripts/mistakes.sh list --since {commit}` names them, and says why the others are tried. A batch and the night try \
                  them all."
             ),
         }
+    }
+    if left_to_others > 0 {
+        println!(
+            "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. GitHub \
+             tries them"
+        )
     }
     let ours = part.unwrap_or(Part::All);
     // Which of them have a machine there shows only in what has been built.
@@ -339,7 +349,19 @@ fn main() -> ExitCode {
         true => soft_arm64::has_a_machine(&binaries, test),
         false => test_uses_vm(&binaries, test),
     };
+    let arch = TargetArch::host().expect("our programs run on this CPU");
     let run = |test: &str, plant: Option<&str>| -> Ran {
+        if plant.is_none() {
+            return healthy(&alone_too(test, &new, arch), |case| {
+                // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
+                let limit = if case.is_some() {
+                    LIMIT.time() * 4
+                } else {
+                    LIMIT.time()
+                };
+                run_built(&binaries, test, None, case, &cargo, &[], limit)
+            });
+        }
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);

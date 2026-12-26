@@ -5,9 +5,13 @@
 //! **A test that has no time for all of a case** tries some of its places, and chance says which. There a mistake can go wrong in several
 //! ways, and the first one ends the test. So its list names the place too, and with the mistake the test goes there and nowhere else:
 //! [`Spot`].
+//!
+//! Without a mistake, such a test tries all of a case that is alone. A pull request that brings a program, or changes its facts, runs each
+//! of its cases alone too: [`alone_too`]. Else chance would say whether that one is red, or somebody else's a week later.
 use crate::{
-    early::{Image, SLICES},
+    early::{Image, RUN_ALREADY, SLICES},
     facts::{self, Stumbles},
+    plant::{How, Ran},
     programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
 };
 use carrick_linux_abi::{aarch64, x86_64};
@@ -16,6 +20,10 @@ use std::{env, fmt};
 
 /// So the runner tells it to the test.
 pub const CASE: &str = "CARRICK_CASE";
+/// Our runner sets this beside it if it wants one case with nothing planted. It knows that the others don't run.
+pub const ALONE: &str = "CARRICK_ALONE";
+/// A line that begins like this says what a run hasn't tried. It goes to whoever asked for the run, also if all is well.
+pub const LEFT_OUT: &str = "left out: ";
 /// What stands behind the name of a case that differs.
 const DIFFERS: &str = ": not as on Linux";
 /// A test that tries some places of each case says this of all of them together. No single place shows it.
@@ -26,6 +34,14 @@ struct ByCase {
     test: &'static str,
     cases: fn(TargetArch) -> Vec<&'static Case>,
     names: Names,
+    tries: Tries,
+}
+/// What a test does with each of its cases when it has them all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tries {
+    All,
+    /// Another part each time. Of a case that is alone it tries all.
+    Some,
 }
 /// What a list names that wants words of this test.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,26 +51,37 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 4] = [
+const BY_CASE: [ByCase; 5] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
         names: Names::ACase,
+        tries: Tries::All,
     },
     ByCase {
         test: "carrick-ladder programs_that_only_need_children",
         cases: only_need_children,
         names: Names::ACase,
+        tries: Tries::All,
     },
     ByCase {
         test: "carrick-ladder memory_may_run_out_anywhere",
         cases: stumble,
         names: Names::APlace,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder every_wait_may_take_a_while",
+        cases: stumble,
+        // In its first run every wait takes a while, and there each of its mistakes shows.
+        names: Names::ACase,
+        tries: Tries::Some,
     },
     ByCase {
         test: "carrick-ladder cases_that_run_already",
         cases: run_already,
         names: Names::ACase,
+        tries: Tries::All,
     },
 ];
 /// Each case of a program from the manual pages that has to pass.
@@ -106,6 +133,96 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     // Those of the small image come along, though their slice isn't done.
     let later = run_in(arch, |image| image == Image::Small);
     slice_2(arch).chain(later).filter(its).collect()
+}
+
+/// The cases of these programs that stumble nowhere in a pull request. Most of them wait for a later slice.
+pub fn waits(programs: &[&str], arch: TargetArch) -> Vec<&'static str> {
+    let stumble: Vec<_> = stumble(arch).iter().map(|case| case.name).collect();
+    let its = facts::cases().filter(|its| programs.contains(&its.case.program));
+    let its = its.map(|its| its.case.name);
+    its.filter(|name| !stumble.contains(name) && !wrong!(NobodySaysWhoWaits))
+        .collect()
+}
+/// The cases of these programs that have to pass on carrick, each with the test that can run it alone, if one can. Those of a slice that
+/// isn't done are among them if they run already.
+pub fn have_to_pass(
+    programs: &[&str],
+    arch: TargetArch,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    let not_yet: Vec<_> = unfinished(arch, Form::First).collect();
+    // The others of their slice run too, but nobody holds them to Linux yet.
+    let already = run_in(arch, |_| !wrong!(WhatRunsAlreadyMayFail));
+    let already = already
+        .into_iter()
+        .filter(|case| RUN_ALREADY.contains(&case.name));
+    let cases = slice_2(arch).chain(already);
+    let cases = cases.filter(|case| programs.contains(&case.program));
+    let cases = cases.filter(|case| !not_yet.contains(&case.name));
+    let runs_it = |by: &&ByCase, case: &Case| {
+        by.tries == Tries::All && (by.cases)(arch).iter().any(|its| its.name == case.name)
+    };
+    let all = cases.map(|case| {
+        let by = BY_CASE.iter().find(|by| runs_it(by, case));
+        (case.name, by.map(|by| by.test))
+    });
+    all.collect()
+}
+
+/// A change of so many cases is more than somebody's new programs, and their runs alone would take too long. Then chance decides, as it
+/// does for a batch. Each of these runs takes 5 to 30 seconds.
+///
+/// Bare: a count of cases.
+const TOO_MANY: usize = 30;
+/// The cases of these new programs that this test tries alone too, because it tries only some of each otherwise.
+pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
+    let by = BY_CASE.iter().find(|by| by.test == test);
+    let by = by.filter(|by| by.tries == Tries::Some && !wrong!(ChanceDecidesAboutNewOnes));
+    let mut cases = by.map_or(Vec::new(), |by| (by.cases)(arch));
+    cases.retain(|case| new.contains(&case.program));
+    if cases.len() > TOO_MANY {
+        println!(
+            "{LEFT_OUT}most places of {} new cases, because each of them alone would take too long. Chance says where they stumble",
+            cases.len()
+        );
+        cases.clear()
+    }
+    cases
+}
+/// The tests that try only some of each case, and all of one that is alone.
+pub fn who_tries_some() -> impl Iterator<Item = &'static str> {
+    let some = BY_CASE.iter().filter(|by| by.tries == Tries::Some);
+    some.map(|by| by.test)
+}
+/// Has a test that tries only some of each case the time for all of them? It has if this is the only one that runs.
+pub fn has_time_for_all(only: Option<&str>) -> bool {
+    only.is_some() && !wrong!(ChanceDecidesAboutOneAlone)
+}
+/// Runs a test with nothing planted: all of its cases, and then each of these alone. The first run that doesn't pass is the last one.
+pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
+    let mut all = run(None);
+    for case in alone {
+        if all.how != How::Passed {
+            break;
+        }
+        let ran = run(Some(case.name));
+        println!(
+            "          {} alone  ({:.2}s)",
+            case.name,
+            ran.took.as_secs_f64()
+        );
+        let left_out = ran.said.lines().filter(|line| line.starts_with(LEFT_OUT));
+        left_out.for_each(|line| println!("{line}"));
+        all = Ran {
+            how: if wrong!(NobodyHearsOfARunAlone) {
+                all.how
+            } else {
+                ran.how
+            },
+            said: format!("{} alone:\n{}", case.name, ran.said),
+            took: all.took + ran.took,
+        }
+    }
+    all
 }
 
 /// Where a mistake shows, as a list and the test's own words have it: `again at Clone`, or `again from Clone on` if it happens there and
@@ -168,20 +285,25 @@ pub fn case_of(witness: &Witness) -> Option<&'static str> {
 /// What this run of a test goes through: all of its cases, or the one that the runner wants.
 ///
 /// # Panics
-/// If it has no such case, or if this run plants nothing. Either way a test would pass that has gone through less than it says.
+/// If it has no such case. Or if this run plants nothing, and our runner hasn't asked for one [`ALONE`]. Either way a test would pass
+/// that has gone through less than it says.
 pub fn asked(all: Vec<&'static Case>) -> Vec<&'static Case> {
-    chosen(all, case().as_deref(), plants_one()).unwrap_or_else(|why| panic!("{why}"))
+    let is_meant = plants_one() || is_alone();
+    chosen(all, case().as_deref(), is_meant).unwrap_or_else(|why| panic!("{why}"))
 }
-/// The only place where this run of a test may stumble. `None` if chance says where.
+/// The only case that stumbles in this run of a test, if there is one, and its only place. Without a place it tries all of them.
 ///
 /// # Panics
-/// If that is no [`Spot`], or if this run plants nothing.
-pub fn asked_spot() -> Option<Spot> {
-    spot(case().as_deref(), plants_one()).unwrap_or_else(|why| panic!("{why}"))
+/// Where [`asked`] does. And [`ALONE`] is no reason for a [`Spot`]: one place says nothing about a healthy kernel.
+pub fn asked_spot() -> (Option<String>, Option<Spot>) {
+    spot(case().as_deref(), plants_one(), is_alone()).unwrap_or_else(|why| panic!("{why}"))
 }
 /// What the runner has put into the environment, or somebody by hand.
 fn case() -> Option<String> {
     env::var_os(CASE).map(|case| case.to_string_lossy().into_owned())
+}
+fn is_alone() -> bool {
+    env::var_os(ALONE).is_some()
 }
 fn plants_one() -> bool {
     let mistake = env::var_os("CARRICK_PLANTED").filter(|name| !name.is_empty());
@@ -190,27 +312,28 @@ fn plants_one() -> bool {
 fn chosen(
     all: Vec<&'static Case>,
     case: Option<&str>,
-    plants_one: bool,
+    is_meant: bool,
 ) -> Result<Vec<&'static Case>, String> {
-    match meant(case, plants_one)? {
+    match meant(case, is_meant)? {
         None => Ok(all),
         Some(name) => only(all, name),
     }
 }
-fn spot(case: Option<&str>, plants_one: bool) -> Result<Option<Spot>, String> {
-    let Some(words) = meant(case, plants_one)? else {
-        return Ok(None);
-    };
-    let spot = Spot::of(words);
-    let no_spot = || {
-        format!("{CASE} is {words:?}, and this test wants a place as well, as in `again at Clone`")
-    };
-    spot.ok_or_else(no_spot).map(Some)
+fn spot(
+    case: Option<&str>,
+    plants_one: bool,
+    is_alone: bool,
+) -> Result<(Option<String>, Option<Spot>), String> {
+    let spot = case.and_then(Spot::of);
+    let alone_will_do = spot.is_none() || wrong!(APlaceAloneWillDo);
+    let name = meant(case, plants_one || is_alone && alone_will_do)?;
+    let name = spot.as_ref().map(|spot| &spot.case[..]).or(name);
+    Ok((name.map(str::to_owned), spot))
 }
-fn meant(case: Option<&str>, plants_one: bool) -> Result<Option<&str>, String> {
+fn meant(case: Option<&str>, is_meant: bool) -> Result<Option<&str>, String> {
     match case {
         // Somebody has tried a mistake by hand, and the name is still there.
-        Some(name) if !plants_one && !wrong!(ALeftoverCaseCounts) => Err(format!(
+        Some(name) if !is_meant && !wrong!(ALeftoverCaseCounts) => Err(format!(
             "{CASE} is {name:?}, and this run plants no mistake. So this test would pass with one of its cases. Take {CASE} out of the \
              environment"
         )),
@@ -278,6 +401,7 @@ pub fn never_run(all: &[Planted]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, time::Duration};
 
     const fn by(test: &'static str, says: &'static str) -> Witness {
         Witness { test, says }
@@ -310,6 +434,78 @@ mod tests {
     }
 
     #[test]
+    fn a_new_program_runs_alone_too() {
+        let names = |test, new: &[&str]| -> Vec<_> {
+            let cases = alone_too(test, new, TargetArch::X86_64);
+            cases.iter().map(|case| case.name).collect()
+        };
+        const STUMBLES: &str = "carrick-ladder memory_may_run_out_anywhere";
+        // Carrick can't run `stop_threads` yet, so it stumbles nowhere.
+        let new = ["forks_like_glibc", "stop_threads", "no_program"];
+        let both = ["forks_like_glibc", "forks_like_glibc-shared"];
+        assert_eq!(
+            names(STUMBLES, &new),
+            both,
+            "chance decides about a new one"
+        );
+        // This one does all of it at once, and another test has no cases.
+        assert_eq!(names(MANUAL, &new), [""; 0]);
+        assert_eq!(names("carrick-ladder thousand", &new), [""; 0]);
+        let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
+        assert_eq!(names(STUMBLES, &every), [""; 0], "that would take an hour");
+    }
+
+    #[test]
+    fn a_later_case_waits() {
+        let arch = TargetArch::X86_64;
+        let new = ["forks_like_glibc", "stop_threads", "nobody"];
+        let later = ["stop_threads", "stop_threads-waits"];
+        assert_eq!(waits(&new, arch), later, "nobody hears of the later ones");
+        let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
+        let pass = pass.map(|case| (case, Some(MANUAL)));
+        assert_eq!(have_to_pass(&new, arch), pass);
+        // Its slice isn't done, and it has to pass all the same.
+        let alone = "carrick-ladder cases_that_run_already";
+        assert_eq!(
+            have_to_pass(&["other_stack"], arch),
+            [("other_stack", Some(alone))],
+            "nobody runs it beside busy processes"
+        )
+    }
+
+    #[test]
+    fn the_last_run_alone_can_be_the_bad_one() {
+        let alone = |name| slice_2(TargetArch::X86_64).find(|case| case.name == name);
+        let alone = ["forks", "heirs"].map(|name| alone(name).expect("a case"));
+        let runs = |bad: Option<&str>| {
+            let cases = RefCell::new(Vec::new());
+            let ran = healthy(&alone, |case| {
+                cases.borrow_mut().push(case.map(str::to_owned));
+                Ran {
+                    how: match case == bad {
+                        true => How::Failed,
+                        false => How::Passed,
+                    },
+                    said: "its words".into(),
+                    took: Duration::from_secs(1),
+                }
+            });
+            (ran, cases.into_inner().len())
+        };
+        let (ran, count) = runs(Some("nobody"));
+        assert_eq!((ran.how, count), (How::Passed, 3));
+        assert_eq!(ran.took.as_secs(), 3);
+        let (ran, count) = runs(Some("heirs"));
+        assert_eq!((ran.how, count), (How::Failed, 3), "nobody hears of it");
+        assert_eq!(ran.said, "heirs alone:\nits words");
+        // Nobody can make it good again.
+        let (ran, count) = runs(None);
+        assert_eq!((ran.how, count), (How::Failed, 1));
+        let (ran, count) = runs(Some("forks"));
+        assert_eq!((ran.how, count), (How::Failed, 2))
+    }
+
+    #[test]
     fn a_case_that_nobody_has_is_no_pass() {
         let all = || from_the_manuals(TargetArch::X86_64);
         let names = |cases: Vec<&Case>| cases.iter().map(|case| case.name).collect::<Vec<_>>();
@@ -338,17 +534,35 @@ mod tests {
             run(Some(""), true).is_err(),
             "it would run nothing and pass"
         );
-        // One that wants a place is no better off.
-        assert_eq!(spot(None, false), Ok(None));
-        assert_eq!(
-            spot(Some("again at Clone"), true),
-            Ok(Spot::of("again at Clone"))
-        );
-        let why =
-            spot(Some("again at Clone"), false).expect_err("an ordinary run leaves places out");
-        assert!(why.contains("this run plants no mistake"), "{why}");
-        let why = spot(Some("again"), true).expect_err("nobody knows where");
-        assert!(why.contains("wants a place"), "{why}")
+        assert!(
+            run(Some("forks at Clone"), true).is_err(),
+            "it has no places"
+        )
+    }
+
+    /// The same where a test stumbles. Our runner may ask for a case with nothing planted, but never for a place.
+    #[test]
+    fn only_a_mistake_has_one_place() {
+        let clone = "again at Clone";
+        let again = || Some("again".to_owned());
+        for (plants_one, is_alone) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(spot(None, plants_one, is_alone), Ok((None, None)));
+            let all_of_it = spot(Some("again"), plants_one, is_alone);
+            assert_eq!(all_of_it, Ok((again(), None)));
+            let there = spot(Some(clone), plants_one, is_alone);
+            match plants_one {
+                true => assert_eq!(there, Ok((again(), Spot::of(clone)))),
+                false => {
+                    let why = there.expect_err("a healthy kernel passes at one place");
+                    assert!(why.contains("this run plants no mistake"), "{why}")
+                }
+            }
+        }
+        assert_eq!(spot(None, false, false), Ok((None, None)));
+        for left_over in ["again", clone] {
+            let why = spot(Some(left_over), false, false).expect_err("it leaves places out");
+            assert!(why.contains("this run plants no mistake"), "{why}")
+        }
     }
 
     #[test]
