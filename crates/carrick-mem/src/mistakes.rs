@@ -673,6 +673,10 @@ carrick_wire::mistakes! {
     /// The same for a page that nobody has touched. A program that runs its zeros runs what was in the frame before.
     ZerosNotPublished => ["carrick-ladder a_new_page_runs_no_old_code"
         says "it runs what was in the frame before"];
+    /// The same on real CPUs. Each remembers what it ran in that frame, though zeros are there now.
+    ANewPageRunsOldCode => ["carrick-ladder code_runs_whichever_way_it_comes"
+        says "a CPU ran old code, and it was another program's"]
+        only_on "aarch64";
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
         says "the child sees what came after the fork"];

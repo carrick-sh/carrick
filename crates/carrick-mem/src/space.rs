@@ -2718,6 +2718,7 @@ impl<S: Sys> Space<S> {
             Does::Keep => false,
             Does::Show(_) => wrong!(ImageCodeNotPublished),
             Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) if wrong!(ANewPageRunsOldCode) => true,
             Does::Fill(None) => wrong!(ZerosNotPublished),
         };
         if matches!(does, Does::Fill(Some(_)))
