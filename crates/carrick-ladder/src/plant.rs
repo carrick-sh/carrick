@@ -4,6 +4,7 @@
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
 use crate::{
+    named::CASE,
     part::{Part, parts_of},
     under_miri,
 };
@@ -458,11 +459,13 @@ pub fn test_uses_vm(binaries: &[TestBinary], test: &str) -> bool {
         .any(|bin| bin.package == package && bin.tests.contains(path) && bin.uses_vm)
 }
 
-/// Runs a single witness directly against its built test binary (or binaries, if more than one matches).
+/// Runs a single witness directly against its built test binary (or binaries, if more than one matches). With a `case` it runs only that
+/// one of its cases.
 pub fn run_built(
     binaries: &[TestBinary],
     test: &str,
     plant: Option<&str>,
+    case: Option<&str>,
     cargo: &str,
     extra_args: &[&str],
     limit: Duration,
@@ -492,6 +495,10 @@ pub fn run_built(
         match plant {
             Some(name) => cmd.env("CARRICK_PLANTED", name),
             None => cmd.env_remove("CARRICK_PLANTED"),
+        };
+        match case {
+            Some(name) => cmd.env(CASE, name),
+            None => cmd.env_remove(CASE),
         };
         watch(cmd, limit)
     };

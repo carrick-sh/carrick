@@ -4,6 +4,7 @@ mod stub;
 
 use carrick_ladder::folder::Folder;
 use carrick_ladder::lanes::{LANES, Lane, misplaced};
+use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
     How, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
@@ -11,6 +12,7 @@ use carrick_ladder::plant::{
     parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
     symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
+use carrick_ladder::programs::TargetArch;
 use carrick_ladder::sources::{Build, missing_somewhere, only_with, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
@@ -37,6 +39,22 @@ const SAYS: &str = "there is a mistake";
 mod stand_in {
     use super::*;
 
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn wants_the_case_of_heirs() {
+        assert_eq!(std::env::var("CARRICK_CASE").as_deref(), Ok("heirs"))
+    }
+    /// As `programs_from_the_manuals` does, but it runs none of them.
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn goes_through_cases() {
+        let host = TargetArch::host().expect("one of our two CPUs");
+        let all = named::from_the_manuals(host).len();
+        let its = named::asked(named::from_the_manuals(host)).len();
+        let has = if its == all { "all" } else { "only some" };
+        // Past what keeps the words of a test that passes.
+        writeln!(io::stderr(), "it has {has} of its cases").expect("our own stderr");
+    }
     #[test]
     #[ignore = "a stand-in, for the tests below"]
     fn fails_if_planted() {
@@ -713,7 +731,63 @@ fn run_ours(binaries: &[TestBinary], test: &str, plant: Option<&str>) -> Ran {
         LONG
     };
     let cargo = env!("CARGO");
-    run_built(binaries, test, plant, cargo, &["--include-ignored"], limit)
+    run_built(
+        binaries,
+        test,
+        plant,
+        None,
+        cargo,
+        &["--include-ignored"],
+        limit,
+    )
+}
+
+/// The test itself hears which case the list names, and hears of none when nothing is planted.
+#[test]
+fn a_test_hears_which_case_is_meant() {
+    let binaries = [ours()];
+    let its = "carrick-ladder stand_in::wants_the_case_of_heirs";
+    let run = |case| {
+        let args = &["--include-ignored"];
+        run_built(
+            &binaries,
+            its,
+            Some("m::Any"),
+            case,
+            env!("CARGO"),
+            args,
+            LONG,
+        )
+        .how
+    };
+    assert_eq!(run(Some("heirs")), How::Passed);
+    assert_eq!(run(Some("nested")), How::Failed);
+    assert_eq!(run(None), How::Failed);
+}
+/// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run would go through one case and pass.
+#[test]
+fn a_case_that_somebody_left_behind_is_an_error() {
+    let binaries = [ours()];
+    let run = |plant, case| {
+        let its = "carrick-ladder stand_in::goes_through_cases";
+        let args = &["--include-ignored"];
+        run_built(&binaries, its, plant, case, env!("CARGO"), args, LONG)
+    };
+    let all = run(None, None);
+    assert_eq!(all.how, How::Passed, "{}", all.said);
+    assert!(all.said.contains("it has all of its cases"), "{}", all.said);
+    let left_behind = run(None, Some("heirs"));
+    assert_eq!(left_behind.how, How::Failed, "{}", left_behind.said);
+    let why = "CARRICK_CASE is \"heirs\", and this run plants no mistake";
+    assert!(left_behind.said.contains(why), "{}", left_behind.said);
+    // Only a build with mistakes can plant one.
+    let planted = run(Some("m::Any"), Some("heirs"));
+    let (how, says) = match cfg!(carrick_planted) {
+        true => (How::Passed, "it has only some of its cases"),
+        false => (How::Failed, why),
+    };
+    assert_eq!(planted.how, how, "{}", planted.said);
+    assert!(planted.said.contains(says), "{}", planted.said);
 }
 
 #[test]

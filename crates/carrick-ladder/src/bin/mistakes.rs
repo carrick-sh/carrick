@@ -12,6 +12,7 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
+    use carrick_ladder::named::{case_of, never_run};
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
@@ -89,6 +90,7 @@ fn main() -> ExitCode {
         &night.expect("what the night does"),
     ));
     wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut never_run(&all));
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
@@ -335,7 +337,10 @@ fn main() -> ExitCode {
         false => test_uses_vm(&binaries, test),
     };
     let run = |test: &str, plant: Option<&str>| -> Ran {
-        run_built(&binaries, test, plant, &cargo, &[], LIMIT.time())
+        let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
+        let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
+        let case = its.and_then(case_of);
+        run_built(&binaries, test, plant, case, &cargo, &[], LIMIT.time())
     };
     let broken = check_healthy(&alone, &run);
     let mut report = if !broken.is_empty() || all.is_empty() {

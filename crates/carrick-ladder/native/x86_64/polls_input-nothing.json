@@ -1,0 +1,28 @@
+{
+  "program": "polls_input",
+  "arch": "x86_64",
+  "program_sha256": "848ca8d29a8d64ce01d3cc7f8e543503837ed8b3eed592f1362a3fdbab738ddf",
+  "args": [
+    "nothing"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 138,
+  "stdout_sha256": "288a52e6b57b24725bd5ef695c4f5ddeafcf2348f713f287bff34e815ba3961d",
+  "stdout": "the null device\n  POLLIN, for ever 1\n    events 1\n  POLLIN and POLLOUT, at once 1\n    events 5\n  nothing, at once 0\n    events 0\n  read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "60e3c3532a6fdcc8713cb3257736dc54fe94f0a0a7d9b680d328b54eb66d2335",
+    "noticed": [
+      0,
+      1,
+      271
+    ],
+    "unnoticed": []
+  }
+}
