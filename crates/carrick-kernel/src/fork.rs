@@ -145,6 +145,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         let id = kernel.next_id(&mut self.at);
         let begin = Begin::Copy(regs, copied);
         let thread = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
+        if !wrong!(ASiblingIsAChilds) {
+            thread.errand.is_beside(&self.thread().errand)
+        }
         Ok(SiblingReady {
             maker: self.thread(),
             thread,
