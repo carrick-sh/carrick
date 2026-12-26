@@ -4,11 +4,11 @@
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
 use crate::{
-    AltstackBounds, AltstackRestoreCheck, Errno, Fd, FileInfo, Group, HandlerEntry, Pid, Position,
-    RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, frame,
+    AltstackBounds, AltstackRestoreCheck, Errno, Fd, FileInfo, Gives, Group, HandlerEntry, Pid,
+    Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, TimerSlack, frame,
 };
 use carrick_arch::UserVa;
-use carrick_wire::{Record, low_half, wrong};
+use carrick_wire::{low_half, wrong};
 use core::fmt::{self, Debug, Formatter};
 
 /// Declares [`Call`], and how `{:?}` writes each: from a table. With a derived `Debug` there is a `match` with an arm for each
@@ -401,7 +401,7 @@ pub mod aarch64 {
 /// What else Linux does differently on its two CPUs, for whoever doesn't know which one it is.
 pub trait Cpu: Copy + Debug + Eq + 'static {
     /// What fstat(2) writes.
-    type Stat: Record + From<FileInfo>;
+    type Stat: Gives + From<FileInfo>;
     /// Flags of an open file: open(2).
     const O_DIRECT: u32;
     const O_LARGEFILE: u32;
@@ -593,7 +593,8 @@ impl ByteCount {
 /// ```
 ///
 /// The only minus sign in this crate is where an [`Errno`] becomes one (NUMBER). So it is a very large number, and
-/// nothing else that becomes an answer is nearly as large. Only the [`Seconds`] of a clock that shows a time just before 1970 are.
+/// nothing else that becomes an answer is nearly as large. Only the [`Seconds`] of a clock that shows a time just before 1970 are, and a
+/// [`TimerSlack`] of centuries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer(u64);
 
@@ -673,5 +674,10 @@ impl From<Position> for Answer {
 impl From<Seconds> for Answer {
     fn from(Seconds(at): Seconds) -> Self {
         Answer(at)
+    }
+}
+impl From<TimerSlack> for Answer {
+    fn from(TimerSlack(late): TimerSlack) -> Self {
+        Answer(late)
     }
 }

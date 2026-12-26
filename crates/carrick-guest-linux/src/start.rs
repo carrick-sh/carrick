@@ -13,11 +13,11 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, MoreRights, Prctl, Resource,
-    Rlimit, RobustList, Tid, UtsText, Utsname, Word, Zero,
+    ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Resource, Rlimit, RobustList, Tid,
+    UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Ref, Sys, Transfer, UserRange};
-use carrick_wire::{Count, Racy, must, wrong};
+use carrick_wire::{Racy, must, wrong};
 use core::ffi::CStr;
 
 arguments! {
@@ -58,55 +58,6 @@ where
         }
         ArchPrctl::Cpuid | ArchPrctl::States | ArchPrctl::ShadowStack => Err(Early::Unwritten),
     }
-}
-arguments! {
-    pub(crate) struct PrctlArgs {
-        operation: Prctl,
-        value: Arg,
-        third: Arg,
-        fourth: Arg,
-        fifth: Arg,
-    }
-}
-/// prctl(2), so far only for whether the process may leave a core file, and whether another program may give it more rights. What the
-/// second one doesn't need has to be 0. The first one takes anything there.
-///
-/// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
-/// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
-pub(crate) fn prctl<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    args: PrctlArgs,
-) -> Result<Answer, Early> {
-    match args.operation.read() {
-        Prctl::Dumpable => Ok(me.about().dumpable(&mut cx.at).into()),
-        Prctl::SetDumpable => {
-            let to = args.value.read().read(Errno::EINVAL)?;
-            me.about().sets_dumpable(&mut cx.at, to);
-            Ok(().into())
-        }
-        Prctl::SetNoNewPrivs => {
-            let to: MoreRights = args.value.read().read(Errno::EINVAL)?;
-            let others = [args.third, args.fourth, args.fifth];
-            others.into_iter().try_for_each(|one| zero(one.read()))?;
-            me.about().sets_more_rights(&mut cx.at, to);
-            Ok(().into())
-        }
-        Prctl::NoNewPrivs => {
-            let others = [args.value, args.third, args.fourth, args.fifth];
-            others.into_iter().try_for_each(|one| zero(one.read()))?;
-            Ok(me.about().more_rights(&mut cx.at).into())
-        }
-        Prctl::Another => {
-            if !wrong!(AnotherOperationIsNoGap) {
-                S::count(Count::UnknownCall)
-            }
-            Err(Errno::EINVAL.into())
-        }
-    }
-}
-fn zero(what: Arg) -> Result<(), Errno> {
-    what.read::<Zero>(Errno::EINVAL).map(|_| ())
 }
 arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }

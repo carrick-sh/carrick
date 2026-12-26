@@ -32,6 +32,7 @@ mod fd;
 )]
 mod features;
 pub mod frame;
+mod gives;
 mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
@@ -40,6 +41,7 @@ mod open;
 mod owner;
 mod payload;
 mod pid;
+mod prctl;
 mod program;
 mod records;
 mod signal;
@@ -64,10 +66,11 @@ pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
     FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, choose_stack,
 };
+pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
-    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
-    Stretch,
+    Advice, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, MoveFlags,
+    NewRights, PageSize, Stretch,
 };
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
@@ -75,6 +78,10 @@ pub use payload::{File, First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
+};
+pub use prctl::{
+    Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
+    ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;

@@ -75,12 +75,14 @@ const NOT_HERE: [(&str, &str); 2] = [
 ];
 
 /// Of slice 2, those that need no feature. `tests/forms.rs` has all of that slice, with every feature.
-const SLICE_2: [&str; 6] = [
+const SLICE_2: [&str; 8] = [
     "null",
     "descriptors",
     "manyfiles",
     "maps",
     "mappings",
+    "moves",
+    "remaps",
     "orders",
 ];
 

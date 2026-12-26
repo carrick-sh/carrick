@@ -122,6 +122,10 @@ fn a_fork_looks_for_signals_to_many() {
     })
 }
 impl OfProcess<Fake> {
+    /// From now on, so that it waits.
+    pub(crate) fn holds_back(&self, at: &mut At<'_, Top>, signal: Signal) {
+        (self.all).with(at, |all, _| all.held_back = all.held_back.with(signal.into()))
+    }
     /// Whether this signal has come since the last time. From now on it's held back, so that it waits.
     pub(crate) fn has_come(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
         self.all.with(at, |all, _| {

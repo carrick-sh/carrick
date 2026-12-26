@@ -1,4 +1,5 @@
-//! What a program says about its memory: mmap(2), munmap(2), mprotect(2). The program `mappings` asks real Linux.
+//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2), madvise(2). The programs `mappings`,
+//! `moves`, `remaps` and `advice` ask real Linux.
 use crate::{Cpu, FromAnyArg, FromArg, Position, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
@@ -65,11 +66,15 @@ impl FromAnyArg for NewRights {
 }
 
 /// A length in bytes, as the whole pages that it takes. What none and too many are depends on the call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Length(Pages);
 impl Length {
     pub const fn is_none(self) -> bool {
         self.0.0 == 0
+    }
+    /// As mremap(2) has it: nothing is left if the last page is more than an address can say *(record of `remaps`)*.
+    pub fn or_none(self) -> Length {
+        self.in_large(Pages(1))
     }
     /// Up to whole large pages of this size. Nothing is left if that is more than an address can say *(record of `orders`)*.
     pub fn in_large(self, its_pages: Pages) -> Length {
@@ -129,8 +134,8 @@ impl FromArg for MapOffset {
         whole.then_some(MapOffset(Pages(index(raw.div_ceil(PAGE as u64)))))
     }
 }
-/// The address that munmap(2) and mprotect(2) take. A program on arm64 may keep a mark of its own in the top byte, and these
-/// two look away from it. mmap(2) and brk(2) don't, nor do calls that copy.
+/// The address that munmap(2) and mprotect(2) take, and the old one of mremap(2). A program on arm64 may keep a mark of its own in
+/// the top byte, and these look away from it. mmap(2) and brk(2) don't, nor do calls that copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkedVa<C: Cpu>(
     /// Without the mark. Any number that a program passes for an address.
@@ -151,6 +156,10 @@ pub enum Stretch {
 impl<C: Cpu> MarkedVa<C> {
     pub const fn is_whole_page(self) -> bool {
         self.0.is_multiple_of(PAGE as u64)
+    }
+    /// `None` if it's outside of the user half.
+    pub const fn start(self) -> Option<UserVa> {
+        UserVa::new(self.0)
     }
     /// So many pages from here on. This has to be the start of one.
     pub fn stretch(self, Length(pages): Length) -> Stretch {
@@ -294,5 +303,83 @@ impl<C: Cpu> OnlyHere for MapFlags<C> {}
 impl<C: Cpu> FromAnyArg for MapFlags<C> {
     fn from_any_arg(raw: u64) -> Self {
         MapFlags(low_half(raw), PhantomData)
+    }
+}
+
+/// The flags of mremap(2). Each combination that it refuses is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveFlags {
+    /// None of them: the mapping stays where it is, whatever length it gets.
+    Stays,
+    /// `MREMAP_MAYMOVE`: it goes elsewhere if there is no room.
+    May,
+    /// And `MREMAP_FIXED`: it goes to this place, whatever is there.
+    To,
+    /// `MREMAP_DONTUNMAP`: its pages go elsewhere, and a mapping without any stays. The place is a hint, unless it's fixed.
+    LeavesZeros { is_fixed: bool },
+}
+impl OnlyHere for MoveFlags {}
+impl FromArg for MoveFlags {
+    fn from_arg(raw: u64) -> Option<MoveFlags> {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        const DONTUNMAP: u64 = 4;
+        const TO: u64 = MAYMOVE | FIXED;
+        const LEAVES: u64 = MAYMOVE | DONTUNMAP;
+        const LEAVES_TO: u64 = LEAVES | FIXED;
+        match raw {
+            0 => Some(MoveFlags::Stays),
+            MAYMOVE => Some(MoveFlags::May),
+            TO => Some(MoveFlags::To),
+            FIXED if wrong!(APlaceIsLeaveToMove) => Some(MoveFlags::To),
+            LEAVES => Some(MoveFlags::LeavesZeros { is_fixed: false }),
+            LEAVES_TO => Some(MoveFlags::LeavesZeros { is_fixed: true }),
+            _ => None,
+        }
+    }
+}
+
+/// The advice of madvise(2). What Linux doesn't know is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advice {
+    /// How a program is going to use its memory, or what somebody outside may see of it. No program can tell whether Linux has done
+    /// anything, so nothing is a right answer. Also `MADV_KEEPONFORK`, which takes back what nobody has written yet.
+    Hint,
+    /// `MADV_DONTNEED`: the pages go at once. And `MADV_DONTNEED_LOCKED`, which takes those too that `mlock` keeps. We have none.
+    DontNeed,
+    /// `MADV_FREE`: private pages without a file may go, now or later.
+    Free,
+    /// `MADV_DONTFORK`: a child doesn't get it.
+    DontFork,
+    /// `MADV_DOFORK`: a child gets it again.
+    DoFork,
+    /// Linux does this, and a program can tell: `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and
+    /// `MADV_COLLAPSE`. Nobody has written them yet.
+    Unwritten,
+}
+impl OnlyHere for Advice {}
+impl FromArg for Advice {
+    fn from_arg(raw: u64) -> Option<Advice> {
+        let half = low_half(raw);
+        if raw != u64::from(half) && wrong!(AdviceHasTwoHalves) {
+            return None;
+        }
+        match half {
+            // `NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`.
+            0..=3 => Some(Advice::Hint),
+            4 | 24 => Some(Advice::DontNeed),
+            8 => Some(Advice::Free),
+            10 => Some(Advice::DontFork),
+            11 => Some(Advice::DoFork),
+            // `MERGEABLE`, `UNMERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE`, `DONTDUMP`, `DODUMP`.
+            12..=17 => Some(Advice::Hint),
+            // `KEEPONFORK`, `COLD`, `PAGEOUT`.
+            19..=21 => Some(Advice::Hint),
+            9 | 18 | 22 | 23 | 25 => Some(Advice::Unwritten),
+            // 100 and 101 break a page on purpose, and only a Linux that was built for that knows them. 102 and 103 are guard pages,
+            // which came with Linux 6.13.
+            _ if wrong!(AnyAdviceWillDo) => Some(Advice::Hint),
+            _ => None,
+        }
     }
 }

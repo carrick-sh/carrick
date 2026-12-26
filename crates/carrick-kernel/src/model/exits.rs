@@ -7,8 +7,8 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
-    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, who_is},
-    linux_family::{Got, Stays},
+    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, waits_as, who_is},
+    linux_family::{Got, Member, Stays},
     machine::{
         beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
         run_the_last, start, wait_for,
@@ -17,8 +17,10 @@ use super::{
 };
 use crate::Cx;
 use carrick_linux_abi::{
-    ExitCode, FromArg, Pid, Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
+    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, Status, Tid,
+    ToGroup, WaitOptions, WaitidOptions, Whom,
 };
+use carrick_mem::Ref;
 use std::any::Any;
 
 scenarios! {
@@ -29,6 +31,17 @@ scenarios! {
     what_one_has_seen_is_so_for_all = what_one_has_seen::<ONE>, Some(2), Some(2);
     an_exec_beside_the_parents_end = an_exec_beside_the_parents_end::<ONE>, None, None;
     process_1_ends_beside_a_parent = process_1_ends_beside_a_parent::<ONE>, Some(2), Some(2);
+    whoever_has_its_signal_asks_for_its_parent = a_signal_beside_its_parent::<ItsParent, ONE>, Some(2), Some(2);
+    whoever_knows_of_a_signal_waits_for_the_parent = a_signal_beside_its_parent::<TheParent, ONE>, Some(2), Some(2);
+    whoever_knows_of_a_signal_waits_for_the_orphan = a_signal_beside_its_parent::<TheOrphan, ONE>, Some(2), Some(2);
+    a_child_dies_of_its_parents_end = a_child_ends_because_its_parent_has::<false, ONE>, Some(2), Some(2);
+    a_child_kills_another_at_their_parents_end = a_child_ends_because_its_parent_has::<true, ONE>, Some(2), Some(2);
+    a_child_that_asks_for_a_signal = a_child_that_asks::<ONE>, Some(2), Some(2);
+    a_child_that_wants_no_signal_any_more = a_child_that_wants_none::<ONE>, Some(2), Some(2);
+    one_begins_to_want_orphans = one_begins_to_want_orphans::<ONE>, Some(2), Some(2);
+    one_wishes_and_another_one_no_more = one_wishes_and_another_one_no_more::<ONE>, Some(2), Some(2);
+    the_parent_and_the_heir_are_two_and_the_parent_waits = the_parent_and_the_heir_are_two::<true, ONE>, Some(2), Some(2);
+    the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, ONE>, Some(2), Some(2);
 }
 
 type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
@@ -52,6 +65,11 @@ fn at_once() -> WaitOptions {
 fn only_looks() -> WaitOptions {
     let WaitidOptions(how) = WaitidOptions::from_arg(1 << 24 | 4).expect("good ones");
     how
+}
+/// So this signal waits from now on, and its children's do too.
+fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, signal: Signal) {
+    let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
+    (its.member().signals).changes_mask(&mut cx.at, Some(change), &thread);
 }
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
@@ -170,8 +188,11 @@ fn two_parents<const ONE: bool>() {
 }
 /// Process 1 forks 4 while its child 2 ends and leaves it 3, which has ended already. If 2 is still there after the fork, 4 was
 /// process 1's child before 3 was. So a wait gets it before that one.
+///
+/// Process 1 doesn't ask for 2 to know that. Whoever asks helps it to its end. But if 2 had ended, there would be a signal.
 fn a_fork_beside_orphans<const ONE: bool>() {
     runs::<ONE>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         its.forks(cx, |cx, its| {
             its.forks(cx, |cx, _| leaves_with(cx, 3));
             leaves_with(cx, 2)
@@ -182,7 +203,11 @@ fn a_fork_beside_orphans<const ONE: bool>() {
         let rest: Vec<_> = (parent.into_iter()).map(leaves_beside::<ONE>).collect();
         its.commit(&mut cx.at, child)
             .expect("nobody ends process 1");
-        let still_there = its.sees(cx, pid(2)) == Got::NotYet;
+        let still_there = !its
+            .member()
+            .signals
+            .waiting(&mut cx.at)
+            .has(Signal::SIGCHLD);
         join_all::<ONE>();
         drop(rest);
         beside::<ONE>(run_all::<ONE>);
@@ -286,6 +311,297 @@ fn process_1_ends_beside_a_parent<const ONE: bool>() {
         (parent.into_iter())
             .map(leaves_beside::<ONE>)
             .for_each(drop);
+        leaves_with(cx, 0)
+    })
+}
+
+/// The signal that a child wants when its parent ends.
+const IT: Signal = Signal::SIGTERM;
+/// Process 1 forks 2, and that one forks 3, which holds the signal back. All but the last part of both is over after this: 2 can still leave
+/// its family, and 3 lives for it, and does whatever its [`Member`] does.
+fn a_parent_and_its_living_child<const ONE: bool>(
+    cx: Cpu<'_, '_, ONE>,
+    its: &Its<Loom<ONE>>,
+    wants: AtItsParentsEnd,
+) -> [Leaves; 2] {
+    its.forks(cx, |cx, its| {
+        its.forks(cx, |cx, its| {
+            holds_back(cx, its, IT);
+            leaves_with(cx, 3)
+        });
+        leaves_with(cx, 2)
+    });
+    let both = all_but_leave::<ONE>().try_into();
+    let both = both.unwrap_or_else(|_| panic!("both have ended"));
+    child_3(its).hears_of_its_parent(&mut cx.at, wants);
+    both
+}
+fn child_3<const ONE: bool>(its: &Its<Loom<ONE>>) -> Ref<Member<Loom<ONE>>> {
+    who_is(its.member(), pid(3))
+}
+/// Both have left after this, and process 1 hears of them, and ends.
+fn both_go<const ONE: bool>(
+    cx: Cpu<'_, '_, ONE>,
+    its: &Its<Loom<ONE>>,
+    child: Leaves,
+    heard: &[u32],
+) {
+    drop(leaves(child));
+    for number in heard {
+        assert_eq!(hears(cx, its), *number, "whom it hears of")
+    }
+    everybody_was_heard_of(cx, its);
+    leaves_with(cx, 0)
+}
+
+/// Who asks after 3 has its signal.
+trait Knows {
+    /// Whom process 1 still hears of after that.
+    const THEN: &'static [u32] = &[2, 3];
+    fn asks<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>);
+}
+/// It asks itself who its parent is.
+struct ItsParent;
+impl Knows for ItsParent {
+    fn asks<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
+        let parent = child_3(its).parent(&mut cx.at);
+        assert_eq!(
+            parent,
+            Some(Pid::FIRST),
+            "its parent, and it has its signal"
+        )
+    }
+}
+/// Process 1 waits for 2, and not for long.
+struct TheParent;
+impl Knows for TheParent {
+    const THEN: &'static [u32] = &[3];
+    fn asks<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
+        let got = its.waits(cx, Whom::One(pid(2)), at_once());
+        assert_eq!(
+            got,
+            has_ended(2),
+            "whoever has ended for its child has ended for its parent"
+        )
+    }
+}
+/// Process 1 waits for 3 in the same way.
+struct TheOrphan;
+impl Knows for TheOrphan {
+    fn asks<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
+        let got = its.waits(cx, Whom::One(pid(3)), at_once());
+        assert_eq!(
+            got,
+            Got::NotYet,
+            "whoever has its signal is its new parent's"
+        )
+    }
+}
+/// 2 ends, and its child 3 wants a signal then. If that has come, 2 has ended for everybody, and 3 is process 1's child: on real Linux all of
+/// that is one step.
+fn a_signal_beside_its_parent<K: Knows, const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
+        let rest = leaves_beside::<ONE>(parent);
+        let has_it = child_3(its).signals.waiting(&mut cx.at).has(IT);
+        if has_it {
+            K::asks(cx, its)
+        }
+        join_all::<ONE>();
+        let has_it_then = child_3(its).signals.waiting(&mut cx.at).has(IT);
+        assert!(has_it_then, "its parent has ended, and it has no signal");
+        drop(rest);
+        both_go(cx, its, child, if has_it { K::THEN } else { &[2, 3] })
+    })
+}
+/// 2 ignores SIGCHLD and ends, and its child 3 wants a signal then. Once that has come, 3 dies of it, or it kills 4, which is 2's child too and
+/// wants none. So 2 has ended before either of them, and process 1 hears of all. That one ignores nothing.
+fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, its| {
+            its.forks(cx, |cx, its| {
+                holds_back(cx, its, IT);
+                leaves_with(cx, 3)
+            });
+            if KILLS {
+                its.forks(cx, |cx, _| leaves_with(cx, 4));
+            }
+            leaves_with(cx, 2)
+        });
+        let mut children = all_but_leave::<ONE>();
+        let parent = children.remove(0);
+        let [two, three] = [2, 3].map(|number| who_is(its.member(), pid(number)));
+        let ignores = SigAction {
+            handler: SigAction::IGNORE,
+            ..SigAction::NONE
+        };
+        two.signals.wants(&mut cx.at, Signal::SIGCHLD, ignores);
+        three.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        let rest = leaves_beside::<ONE>(parent);
+        if !three.signals.waiting(&mut cx.at).has(IT) {
+            join_all::<ONE>()
+        }
+        drop((two, three));
+        // The last one is whoever ends now.
+        children.into_iter().rev().map(leaves).for_each(drop);
+        join_all::<ONE>();
+        drop(rest);
+        let mut all = vec![];
+        while let Got::Child(who, _) = its.waits(cx, Whom::Everybody, at_once()) {
+            all.push(who.get())
+        }
+        let last = if KILLS { 4 } else { 3 };
+        assert!(
+            all.iter().copied().eq(2..=last),
+            "whom it hears of, once a child knows: {all:?}"
+        );
+        leaves_with(cx, 0)
+    })
+}
+/// 3 says that it wants a signal, and then looks whether its parent is still there: this is how a program does it that wants to be sure. If
+/// it is, the signal is still to come.
+fn a_child_that_asks<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(None));
+        let rest = leaves_beside::<ONE>(parent);
+        child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
+        join_all::<ONE>();
+        let has_it = child_3(its).signals.waiting(&mut cx.at).has(IT);
+        assert!(
+            has_it || !is_there,
+            "its parent was there, it wants a signal, and it never comes"
+        );
+        drop(rest);
+        both_go(cx, its, child, &[2, 3])
+    })
+}
+/// 3 says that it wants no signal any more. None comes after that.
+fn a_child_that_wants_none<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
+        let rest = leaves_beside::<ONE>(parent);
+        child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(None));
+        let had_it = child_3(its).signals.waiting(&mut cx.at).has(IT);
+        let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
+        assert!(
+            !(had_it && is_there),
+            "it has its signal, and its parent is there"
+        );
+        join_all::<ONE>();
+        let has_it = child_3(its).signals.waiting(&mut cx.at).has(IT);
+        assert_eq!(has_it, had_it, "a signal comes that nobody wants");
+        drop(rest);
+        both_go(cx, its, child, &[2, 3])
+    })
+}
+/// 3 ends, and has a child 4. Meanwhile 2, which is 3's parent, says that it wants orphans. If 4 is still 3's child after that, 2 gets it.
+fn one_begins_to_want_orphans<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, its| {
+            its.forks(cx, |cx, its| {
+                its.forks(cx, |cx, _| leaves_with(cx, 4));
+                leaves_with(cx, 3)
+            });
+            leaves_with(cx, 2)
+        });
+        let all = all_but_leave::<ONE>().try_into();
+        let [nearest, parent, child]: [Leaves; 3] = all.unwrap_or_else(|_| panic!("three"));
+        let [second, third, fourth] = [2, 3, 4].map(|number| who_is(its.member(), pid(number)));
+        let rest = leaves_beside::<ONE>(parent);
+        second.gets_orphans(&mut cx.at, Orphans::ComeHere);
+        let is_still_3s = fourth.parent(&mut cx.at) == Some(pid(3));
+        join_all::<ONE>();
+        let is_2s = fourth.parent(&mut cx.at) == Some(pid(2));
+        assert!(is_2s || !is_still_3s, "2 wants orphans, and gets no 4");
+        drop((rest, second, third, fourth));
+        drop([nearest, child].map(leaves));
+        // If 4 has come to process 1 before 2 has ended, 3 comes behind it.
+        let all = if is_2s { [2, 3, 4] } else { [2, 4, 3] };
+        assert_eq!([(); 3].map(|()| hears(cx, its)), all, "whom it hears of");
+        everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
+    })
+}
+/// 4 ends, and has a child 5. Above it are 3 and 2, and 2 wants orphans. Meanwhile 3 says that it wants some too, and then 2 that it wants none
+/// any more. So one of the two wants 5 at every moment.
+fn one_wishes_and_another_one_no_more<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, its| {
+            its.forks(cx, |cx, its| {
+                its.forks(cx, |cx, its| {
+                    its.forks(cx, |cx, _| leaves_with(cx, 5));
+                    leaves_with(cx, 4)
+                });
+                leaves_with(cx, 3)
+            });
+            leaves_with(cx, 2)
+        });
+        let all = all_but_leave::<ONE>().try_into();
+        let [second, third, fourth, fifth]: [Leaves; 4] = all.unwrap_or_else(|_| panic!("four"));
+        let [two, three, five] = [2, 3, 5].map(|number| who_is(its.member(), pid(number)));
+        two.gets_orphans(&mut cx.at, Orphans::ComeHere);
+        let rest = leaves_beside::<ONE>(fourth);
+        three.gets_orphans(&mut cx.at, Orphans::ComeHere);
+        two.gets_orphans(&mut cx.at, Orphans::GoOn);
+        join_all::<ONE>();
+        let whose = five.parent(&mut cx.at);
+        assert!(
+            whose == Some(pid(2)) || whose == Some(pid(3)),
+            "5 is the child of {whose:?}, and somebody wanted it all the time"
+        );
+        drop((rest, two, three, five));
+        drop([second, third, fifth].map(leaves));
+        let mut heard = [(); 4].map(|()| hears(cx, its));
+        heard.sort();
+        assert_eq!(heard, [2, 3, 4, 5], "whom it hears of");
+        everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
+    })
+}
+/// 3 ends. Its parent is 2, and its children 4 and 5 go to process 1, one in each hold. 4 wants a signal then. Once that has come, 3 has ended
+/// for 2 as well, and 4 is process 1's child.
+fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, its| {
+            its.forks(cx, |cx, its| {
+                its.forks(cx, |cx, its| {
+                    let (hold_back, thread) = ((MaskChange::Block, IT.into()), cx.thread().clone());
+                    (its.member().signals).changes_mask(&mut cx.at, Some(hold_back), &thread);
+                    leaves_with(cx, 4)
+                });
+                its.forks(cx, |cx, _| leaves_with(cx, 5));
+                leaves_with(cx, 3)
+            });
+            leaves_with(cx, 2)
+        });
+        let all = all_but_leave::<ONE>().try_into();
+        let [second, third, fourth, fifth]: [Leaves; 4] = all.unwrap_or_else(|_| panic!("four"));
+        let [two, four] = [2, 4].map(|number| who_is(its.member(), pid(number)));
+        four.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        let rest = leaves_beside::<ONE>(third);
+        let has_it = four.signals.waiting(&mut cx.at).has(IT);
+        if has_it && THE_PARENT_WAITS {
+            let got = waits_as(&two, cx, Whom::One(pid(3)), at_once());
+            assert_eq!(
+                got,
+                has_ended(3),
+                "whoever has ended for its child has ended for its parent"
+            )
+        } else if has_it {
+            let got = its.waits(cx, Whom::One(pid(4)), at_once());
+            assert_eq!(
+                got,
+                Got::NotYet,
+                "whoever has its signal is its new parent's"
+            )
+        }
+        join_all::<ONE>();
+        let has_it_then = four.signals.waiting(&mut cx.at).has(IT);
+        assert!(has_it_then, "its parent has ended, and it has no signal");
+        drop((rest, two, four));
+        drop([second, fourth, fifth].map(leaves));
+        while its.waits(cx, Whom::Everybody, at_once()) != Got::Nobody {}
         leaves_with(cx, 0)
     })
 }
