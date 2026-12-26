@@ -239,8 +239,15 @@ fn by_its_name(features: Features, image: Image, args: &[CString], env: &[CStrin
     start(image, &first, args, env)
 }
 
-/// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
+/// A case as [`native`] runs it on real Linux: each program is at `/` and its name. Its image is kept for the next time.
 pub fn launch_case(case: &Case) -> LaunchSpec {
+    case_with(case, |runs| kept(runs.name, runs.form, || image_for(runs)))
+}
+/// The same for whoever runs each case once. Its image goes with its machine: each one is an open file, and a Mac allows 256.
+pub fn launch_case_once(case: &Case) -> LaunchSpec {
+    case_with(case, image_for)
+}
+fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     if wrong!(OneNeverEnds) {
         match case.name {
             "first_child" => return launch(named("toy_spins"), &[]),
@@ -248,15 +255,16 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
-    let (image, args) = started(case);
+    let runs = runs_as(case);
+    let args: Vec<_> = runs.started().iter().map(|arg| text(arg)).collect();
     let env: Vec<_> = case.env.iter().map(|one| text(one)).collect();
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
-        ..by_its_name(Features::default(), image, &args, &env)
+        ..by_its_name(Features::default(), image(&runs), &args, &env)
     })
 }
-/// All that its image has then, and what process 1 is.
-fn started(case: &Case) -> (Image, Vec<CString>) {
+/// The form in which it really runs.
+fn runs_as(case: &Case) -> Case {
     let mut runs = *case;
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
@@ -264,12 +272,14 @@ fn started(case: &Case) -> (Image, Vec<CString>) {
     if runs.form == Form::Execed && wrong!(NobodyBecomesAProgram) {
         runs.form = Form::Child;
     }
-    let image = kept(case.name, runs.form, || match runs.files {
-        Files::NotAsked => image_of(files(&runs)),
-        Files::Image => packed(what_linux_has(), [files(&runs), shells()].concat()),
-    });
-    let args = runs.started();
-    (image, args.iter().map(|arg| text(arg)).collect())
+    runs
+}
+/// All that its image has then.
+fn image_for(runs: &Case) -> Image {
+    match runs.files {
+        Files::NotAsked => image_of(files(runs)),
+        Files::Image => packed(what_linux_has(), [files(runs), shells()].concat()),
+    }
 }
 /// What `Linux::in_an_image` puts there for real Linux. Docker adds the names of the machine and the null device to that, and carrick
 /// does it by itself: [`Packer`].
@@ -372,9 +382,7 @@ mod tests {
         let runs_it = file(named("runs_it"));
         for case in slice_2(host()) {
             let case = case.as_a(Form::Execed);
-            let (_, begins) = started(&case);
-            let text = |text: &CString| text.to_str().expect("our own names").to_owned();
-            let args: Vec<_> = begins.iter().map(text).collect();
+            let args = runs_as(&case).started();
             let program = format!("/{}", case.program);
             let want = [&["/runs_it", &program], case.args].concat();
             assert_eq!(args, want, "{} begins as itself", case.name);
