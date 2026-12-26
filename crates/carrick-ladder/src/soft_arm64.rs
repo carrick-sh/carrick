@@ -97,6 +97,7 @@ pub const RUN: [Part; 7] = [
     Part {
         files: &[
             ladder("code"),
+            ladder("elsewhere"),
             ladder("embedder"),
             ladder("kernel_family"),
             ladder("kernel_idle_check"),

@@ -29,6 +29,10 @@ fn a_personality_changes_a_thread_pointer() {
     passes("a_personality_changes_a_thread_pointer", 200);
 }
 #[test]
+fn a_load_sets_a_thread_pointer() {
+    passes("a_load_sets_a_thread_pointer", 200);
+}
+#[test]
 fn a_copy_goes_on_where_it_was() {
     passes("a_copy_goes_on_where_it_was", 200);
 }
