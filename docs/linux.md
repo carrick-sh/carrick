@@ -46,17 +46,16 @@ Descriptor 0 is its input. Whoever starts it gives it some bytes, writes into a 
 lends it their own standard input. If they give none, it's `/dev/null`. 1 and 2 are its
 outputs.
 
-How far a program with a C library gets depends on the library. All of this was seen on
-x86-64:
+How far a program with a C library gets depends on the library. The first two were seen only
+on x86-64, and the others on both CPUs:
 
-- **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
+- **C with musl:** one small program prints, takes 10 MiB of memory, forks, and
   waits for its child, all as on Linux.
 
-- **C with glibc:** one was run on carrick, with glibc 2.41. It prints, takes 10 MiB of
-  memory, forks, and waits for its child, all as on Linux.
+- **C with glibc 2.41:** the same.
 
-- **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
-  real Linux.
+- **Rust's standard library with musl:** those of our test programs that use it say the same
+  as on real Linux.
 
 - **Programs of Debian 13 and Alpine 3.25,** from their official images: `sh`, `bash`, perl, and
   small ones such as `seq`, `sort`, `head` and `grep` say the same as under Docker. So does a
@@ -72,7 +71,7 @@ is missing.
 
 | What | How much |
 |---|---|
-| All files of a launch, its arguments and its environment together, less a few bytes | 1 MiB |
+| The arguments of a launch, its environment and the folder that it begins in, together, less a few bytes | 1 MiB |
 | Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
@@ -327,9 +326,8 @@ Real Linux has answered all of that: `cuts`, `cut_short` and `first_wait` in `cr
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
 can map. It also takes along what the image says about how to start its program, and that is
 ["How an image's program is started"](#how-an-images-program-is-started). The shells of
-Debian and Alpine and their small programs were tried so far, and many others still ask for something
-that is missing: ["Which programs start"](#which-programs-start) says more. That was on x86-64.
-On arm64 a Mac with an M4 has run both shells with `seq`, `sort` and `head`, and Debian's `true` and perl.
+Debian and Alpine and their small programs are tested, on x86-64 and on a Mac with an M4. Many others
+ask for something that is missing: ["Which programs start"](#which-programs-start) says more.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -435,10 +433,10 @@ without that part: its calls answer ENOSYS, and nothing can switch it on again. 
 that it doesn't know. Everything but `rseq` is on unless you say otherwise:
 
 ```rust
-let program = Program {
-    file: std::fs::read("hello")?,
+let image = Image::pack("rootfs")?;
+let hello = Container {
     features: carrick_linux::without(["internet", "ptrace"])?,
-    ..Program::default()
+    ..Container::new(image).command(["/bin/hello"])
 };
 ```
 
@@ -466,8 +464,8 @@ the list above.
 ## Files that carrick puts into each image
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
-will map, and `carrick-oci` does the same with the images that it has pulled. **No program can start from one yet.** Docker mounts some files over each image, and carrick
-has no mounts yet. So it puts these into the packed file, in place of what the image has there:
+maps, and `carrick-oci` does the same with the images that it has pulled. Each program starts from
+such a file. Docker mounts some files over each image, and carrick has no mounts. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
 |---|---|---|
@@ -520,7 +518,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 
 - **An atomic instruction on an odd address may work.**
   One such as `ldadd` or `cas` whose address isn't a multiple of its size, but that stays within 16 aligned bytes, works on a host's CPU that has FEAT_LSE2. It ends the program with SIGBUS on any other, and always on a soft CPU. So does Linux, from CPU to CPU. Linux tells a program whether it works (`HWCAP_USCAT`), and here a program isn't told of it.
-  *Why:* It's as with the row above.
+  *Why:* It's as with the entry above.
 
 - **Addresses are the same in each run.**
   A program always finds its stack at the same address. One that can go anywhere is always 2^46 above the addresses in its file. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)).
@@ -636,7 +634,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 
 - **An input is always a pipe.**
   `fstat` says so also if `Stdin::Inherit` leads to a file or a terminal. After an end there is never more, where a terminal goes on after Ctrl-D.
-  *Why:* A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 5.
+  *Why:* A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 7.
 
 - **An output that somebody wants is a pipe.**
   `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device.
@@ -645,6 +643,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **How many names a folder has.**
   2, and 1 for each folder in it, as on most file systems. In Docker, a folder that comes from more than one layer has 1.
   *Why:* Here nobody can tell how many layers there were.
+
+- **The order of the names in a folder.**
+  `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
+  *Why:* It's the same on every host, and in each run.
 
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
@@ -797,7 +799,7 @@ Nobody has chosen these for good. Don't rely on them.
   A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it.
 
 - **How many processes there may be.**
-  Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others.
+  The machine's memory is a limit. There are also 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. And each process that runs needs a stack in the kernel. There are 32,704 places for those, for all containers of a machine together. Without one `fork` answers ENOMEM. Linux has settings for how many processes there may be, and Docker can set a limit for each container. Here nobody can. So one program that forks without end can use up the memory of the others.
 
 - **Two parts of a program in one page.**
   It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part. The same goes for an interpreter that can't go anywhere else, and lies on the program.
@@ -870,8 +872,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 ## Missing, and often wanted
 
-- **Files.** A program can read the files of an image, but no program can start with one yet, and it
-  can't write any. There is no `/proc` or `/tmp`.
+- **Files that can be written.** A program can read the files of its image, and can't write any or
+  make a new one. There is no `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
@@ -885,5 +887,3 @@ Nobody has chosen these for good. Don't rely on them.
   sleep.
 
 - **The network, and terminals.**
-
-- **Shared libraries.**
