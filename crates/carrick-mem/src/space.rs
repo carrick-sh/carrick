@@ -2081,8 +2081,11 @@ impl<S: Sys> Space<S> {
     ///
     /// Both have each page from now on, until one of them writes to it. So first of all no CPU may write to any
     /// through an old entry, and only then does the new space count them. Memory can't run out after the first entry
-    /// has changed, so without memory this space stays as it was. A kill can come at any time, and is noticed within
+    /// has changed, so without memory no program sees a difference here. A kill can come at any time, and is noticed within
     /// `AT_ONCE` pages. Then some pages have lost the right to write, and get it back at the next write.
+    ///
+    /// No page that maybe nobody has used gets a second owner. Those that are still zeros go back first, and they may have gone even if
+    /// the fork finds no memory or is killed. The next touch brings them again: `space/unused.rs`.
     ///
     /// Many mappings or pages take several pieces. In between it lets go of the list, and [gives way](Sys::pauses). The child still
     /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
