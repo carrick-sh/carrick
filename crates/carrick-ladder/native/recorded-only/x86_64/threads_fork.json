@@ -1,0 +1,36 @@
+{
+  "program": "threads_fork",
+  "arch": "x86_64",
+  "program_sha256": "6d3ff127e16195dde49e66a54f47db89cc40e6ed739e8ee666d65af9de900c06",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 479,
+  "stdout_sha256": "7640b9bd6323527c2dc1f2986b43c1b2f10df84ff394d45fd0f5c817407f6b27",
+  "stdout": "four threads fork, and each waits for its own child by its number\n  so many children weren't as they should be 0\n  so many waits had another answer than its own child 0\n  so many ends were another child's 0\n  so often there was still one after that 0\neach waits for any child, with __WNOTHREAD\n  so many children weren't as they should be 0\n  so many waits had another answer than its own child 0\n  so many ends were another child's 0\n  so often there was still one after that 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0c329e1f93e65ff5c6e02d21eff6c461955a0679acca99c3735642a6d4fb5d5b",
+    "noticed": [
+      1,
+      9,
+      39,
+      56,
+      61,
+      110,
+      186,
+      202,
+      204,
+      228
+    ],
+    "unnoticed": []
+  }
+}

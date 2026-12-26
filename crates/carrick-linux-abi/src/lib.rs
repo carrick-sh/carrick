@@ -65,7 +65,8 @@ pub use fd::{
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
-    FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, choose_stack,
+    FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, WayBack,
+    choose_stack,
 };
 pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};

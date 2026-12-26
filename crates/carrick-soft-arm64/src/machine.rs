@@ -212,54 +212,67 @@ impl SoftCpu {
         }
     }
 }
+impl carrick_soft::GuardedCpu for SoftCpu {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        self.cpu.break_on_panic();
+    }
+}
+
 impl carrick_machine::Cpu for SoftCpu {
     fn seat(&self) -> &Seated {
         &self.seat
     }
     fn run(&mut self, _: &Sealed) -> Stop {
-        let id = self.seat.id();
-        loop {
-            if self.vm.kicks[id.0 as usize].wanted() {
-                return Stop::Kicked;
-            }
-            let interrupts = &self.vm.shared.interrupts;
-            interrupts.collect(id, &mut self.settings, &mut self.cpu.state.gic);
-            let (_, left) = self.cpu.run(u64::MAX);
-            match left {
-                Left::Kicked => {
-                    self.vm.exits.fetch_add(1, Relaxed);
-                }
-                Left::SgiSent => {
-                    for value in core::mem::take(&mut self.cpu.state.sgi_writes) {
-                        self.vm.shared.interrupts.cpu_sends(id, value);
-                    }
-                }
-                Left::Event {
-                    event: Event::Hint(Hint::Wfi),
-                    ..
-                } => self.sleep(),
-                // The CPU may go on whenever it likes. Whoever it waits for may need this one to run.
-                Left::Event {
-                    event: Event::Hint(_),
-                    ..
-                } => std::thread::yield_now(),
-                Left::Event {
-                    event: Event::ProviderExit(call),
-                    ..
-                } => {
-                    self.vm.exits.fetch_add(1, Relaxed);
-                    if let Some(stop) = self.called(call.immediate) {
-                        return stop;
-                    }
-                }
-                // Something has come, or there is more to run.
-                Left::Reschedule | Left::GoOut | Left::Budget => {}
-                other => {
-                    self.vm.exits.fetch_add(1, Relaxed);
-                    return broken(self.why(other));
-                }
-            }
+        if self.cpu.is_broken() {
+            return broken("the soft CPU panicked and cannot run again".to_owned());
         }
+        carrick_soft::guard_panic(self, |this| {
+            let id = this.seat.id();
+            loop {
+                if this.vm.kicks[id.0 as usize].wanted() {
+                    return Stop::Kicked;
+                }
+                let interrupts = &this.vm.shared.interrupts;
+                interrupts.collect(id, &mut this.settings, &mut this.cpu.state.gic);
+                let (_, left) = this.cpu.run(u64::MAX);
+                match left {
+                    Left::Kicked => {
+                        this.vm.exits.fetch_add(1, Relaxed);
+                    }
+                    Left::SgiSent => {
+                        for value in core::mem::take(&mut this.cpu.state.sgi_writes) {
+                            this.vm.shared.interrupts.cpu_sends(id, value);
+                        }
+                    }
+                    Left::Event {
+                        event: Event::Hint(Hint::Wfi),
+                        ..
+                    } => this.sleep(),
+                    // The CPU may go on whenever it likes. Whoever it waits for may need this one to run.
+                    Left::Event {
+                        event: Event::Hint(_),
+                        ..
+                    } => std::thread::yield_now(),
+                    Left::Event {
+                        event: Event::ProviderExit(call),
+                        ..
+                    } => {
+                        this.vm.exits.fetch_add(1, Relaxed);
+                        if let Some(stop) = this.called(call.immediate) {
+                            return stop;
+                        }
+                    }
+                    // Something has come, or there is more to run.
+                    Left::Reschedule | Left::GoOut | Left::Budget => {}
+                    other => {
+                        this.vm.exits.fetch_add(1, Relaxed);
+                        return broken(this.why(other));
+                    }
+                }
+            }
+        })
     }
     fn registers(&mut self) -> Result<RegisterFile, CpuError> {
         let state = &mut self.cpu.state;
@@ -276,6 +289,7 @@ impl SoftCpu {
     /// Why the CPU can't go on.
     fn why(&self, left: Left<crate::host::HostError>) -> String {
         match left {
+            Left::Broken => "the soft CPU panicked and cannot run again".to_owned(),
             Left::Event {
                 event: Event::MemoryFault(fault),
                 ..

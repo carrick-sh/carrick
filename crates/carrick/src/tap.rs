@@ -8,9 +8,9 @@
 //!       \------------------------------\--------------cut-------> answered: `Closed`
 //! ```
 //! Which input a descriptor belongs to is worked out once when it is lent ([`Tap::lend_placed`]), and kept as an [`InputId`]. Each input
-//! owns its own line of waiting programs, leftover bytes, and in-flight close. The thread polls only the first waiter of each
-//! input, and reads into memory of its own. So once a request is cut, a read that hangs holds nothing of the machine. It can hang
-//! if somebody else was faster. What it has read for a request that was cut, the next program on that same input gets first.
+//! owns its own line of waiting programs, leftover bytes, and in-flight close. The thread polls all waiting descriptors of each
+//! input in turn, and reads into memory of its own. So once a request is cut, a read that hangs holds nothing of the machine. It can
+//! hang if somebody else was faster. What it has read for a request that was cut, the next program on that same input gets first.
 #[cfg(target_os = "linux")]
 use crate::stdio::{FileNode, same_open_file};
 use crate::{
@@ -26,16 +26,17 @@ use std::{
     io::{self, ErrorKind, Read},
     mem::take,
     ops::Bound,
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, RawFd},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
 
-/// At most this many distinct matchable inputs may hold leftover bytes at once. Each entry keeps one host file
-/// descriptor open (plus up to 64 KiB of bytes), so 16 stays well below macOS's 256-descriptor default limit and caps
-/// buffered leftovers at 1 MiB while still covering multi-input machines. When full, the oldest kept rest is evicted.
+/// At most this many dormant matchable inputs (inputs no running program still holds) may keep leftover bytes at once.
+/// Each dormant entry keeps one host file descriptor open (plus up to 64 KiB of bytes), so 16 stays well below macOS's
+/// 256-descriptor default limit and caps idle leftovers at 1 MiB. Live inputs keep their leftover bytes without this cap
+/// and without holding an extra file descriptor.
 const MOST_KEPT_RESTS: usize = 16;
 
 /// Which lent input a program reads from, worked out once when the input is lent.
@@ -115,11 +116,12 @@ pub(crate) struct Tap {
     /// Decides which [`InputId`] a newly lent descriptor belongs to. Never taken under [`Tap::now`] or by [`Tap::end`].
     known: Mutex<Known>,
     /// Per-input lines, leftover bytes, and in-flight answers. Never makes a host call (nor drops a descriptor) while held.
-    now: Mutex<Now>,
+    now: Arc<Mutex<Now>>,
     wake: Wake,
 }
 /// What one program was lent: this process's input, under a descriptor of its own and its decided [`InputId`].
 pub(crate) struct Loan {
+    now: Weak<Mutex<Now>>,
     group: Arc<Group>,
     file: Arc<File>,
     /// It is taken back, and the program gets nothing from it any more. Only for whoever has the lock of [`Tap::now`].
@@ -130,10 +132,30 @@ impl Loan {
         self.group.id
     }
 }
+impl Drop for Loan {
+    fn drop(&mut self) {
+        if !self.is_over.swap(true, Relaxed)
+            && let Some(now) = self.now.upgrade()
+        {
+            let evicted = lock(&now).deactivate(self.id(), &self.file);
+            drop(evicted);
+        }
+    }
+}
+/// Outcome of attempting one read in [`Tap::read`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadOutcome {
+    /// Served a request or kept leftover bytes for the input.
+    Served,
+    /// The descriptor had nothing to read (`WouldBlock`); move the turn on so other inputs are not starved.
+    WouldBlock,
+    /// The ready waiter was no longer waiting; ask `poll` again without moving the turn.
+    Stale,
+}
 #[derive(Default)]
 struct Now {
     inputs: BTreeMap<InputId, Input>,
-    /// Monotonic order so [`keep_rest`](Now::keep_rest) can evict the oldest kept rest once [`MOST_KEPT_RESTS`] is full.
+    /// Monotonic order so [`evict_dormant`](Now::evict_dormant) can evict the oldest dormant rest once [`MOST_KEPT_RESTS`] is full.
     rest_seq: u64,
     /// The thread is in a read.
     reading: bool,
@@ -142,6 +164,8 @@ struct Now {
 }
 #[derive(Default)]
 struct Input {
+    /// Live [`Loan`]s whose programs have not ended or closed this input yet.
+    active: usize,
     /// The first one that wants something gets it. The board sees to it that a program is in here once at most.
     line: VecDeque<Wish>,
     /// They were read for a program that is gone.
@@ -150,19 +174,45 @@ struct Input {
     filling: Option<Filling>,
 }
 impl Input {
+    fn is_dormant(&self) -> bool {
+        self.active == 0 && self.line.is_empty() && self.filling.is_none()
+    }
     fn is_empty(&self) -> bool {
-        self.line.is_empty() && self.rest.is_none() && self.filling.is_none()
+        self.is_dormant() && self.rest.is_none()
     }
 }
 struct Wish {
     of: Arc<Loan>,
     room: Room,
 }
+/// Whether a program has already received an earlier piece of a kept [`Rest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RestState {
+    /// No program has received any of these leftover bytes yet; evicted first when dormant.
+    Unread,
+    /// A program has already received an earlier piece; evicted last when dormant.
+    PartiallyRead,
+}
 struct Rest {
-    /// Keeps the input's [`Group`] and descriptor alive while leftover bytes wait for the next program.
-    _of: Arc<Loan>,
+    /// Keeps the input's [`Group`] alive while leftover bytes wait for the next program.
+    _group: Arc<Group>,
+    /// Keeps one descriptor open while this input is dormant so its inode and Linux open-file witness stay live.
+    /// `None` while any live program holds a [`Loan`] for the input, so active inputs hold no extra descriptor.
+    pin: Option<Arc<File>>,
     bytes: Vec<u8>,
     kept_at: u64,
+    state: RestState,
+}
+impl Rest {
+    fn from_loan(of: &Loan, bytes: Vec<u8>, state: RestState) -> Rest {
+        Rest {
+            _group: of.group.clone(),
+            pin: None,
+            bytes,
+            kept_at: 0,
+            state,
+        }
+    }
 }
 struct Filling {
     of: Arc<Loan>,
@@ -187,8 +237,8 @@ fn inputs_after(
     head.chain(tail)
 }
 impl Now {
-    /// The first in line for `ready`'s input, only if it is still `ready` itself.
-    fn next_for(&self, ready: &Arc<Loan>) -> Option<&Wish> {
+    /// Checks that `ready` is still waiting on its input, returning `ready` and the read budget (capped to the front waiter's room).
+    fn ready_wish(&self, ready: &Arc<Loan>) -> Option<(Arc<Loan>, usize)> {
         if wrong!(AsksHostForEachWaiter) {
             for input in self.inputs.values() {
                 for wish in &input.line {
@@ -197,13 +247,18 @@ impl Now {
             }
         }
         let input = self.inputs.get(&ready.id())?;
-        if wrong!(TheSecondGetsItFirst) {
-            return input.line.iter().find(|one| Arc::ptr_eq(&one.of, ready));
-        }
-        input
-            .line
-            .front()
-            .filter(|wish| Arc::ptr_eq(&wish.of, ready))
+        let ready_wish = input.line.iter().find(|one| Arc::ptr_eq(&one.of, ready))?;
+        let most = if wrong!(TheSecondGetsItFirst) {
+            ready_wish.room.len()
+        } else {
+            let front_len = input.line.front().map_or(0, |front| front.room.len());
+            if front_len > 0 {
+                front_len
+            } else {
+                ready_wish.room.len()
+            }
+        };
+        Some((ready_wish.of.clone(), most))
     }
     /// Nobody can cut it after this. The thread calls [`Tap::is_filled`] once it has its answer.
     fn takes(&mut self, of: &Arc<Loan>) -> Option<Room> {
@@ -213,14 +268,94 @@ impl Now {
         input.filling = Some(Filling { of, closed: None });
         Some(room)
     }
-    /// Stores `rest` for `id` if the input can be matched and the machine is still live.
-    /// Returns any rejected, replaced, or evicted [`Rest`] values so the caller drops their descriptors outside [`Tap::now`].
+    /// Takes the first waiter in line for `id` so bytes arriving on a shared input always go in FIFO order.
+    fn takes_front(&mut self, id: InputId) -> Option<Room> {
+        let input = self.inputs.get_mut(&id)?;
+        let Wish { of, room } = input.line.pop_front()?;
+        input.filling = Some(Filling { of, closed: None });
+        Some(room)
+    }
+    /// Records that one live [`Loan`] for `id` ended. If the input becomes dormant with leftover bytes, pins `file`
+    /// and enforces [`MOST_KEPT_RESTS`], returning evicted [`Rest`]s to drop outside [`Tap::now`].
     #[must_use]
-    fn keep_rest(&mut self, id: InputId, mut rest: Rest) -> Vec<Rest> {
+    fn deactivate(&mut self, id: InputId, file: &Arc<File>) -> Vec<Rest> {
+        if self.over {
+            return Vec::new();
+        }
+        let Some(input) = self.inputs.get_mut(&id) else {
+            return Vec::new();
+        };
+        input.active = input.active.saturating_sub(1);
+        if input.is_dormant() {
+            if let Some(rest) = &mut input.rest {
+                if rest.pin.is_none() {
+                    rest.pin = Some(file.clone());
+                }
+                return self.evict_dormant();
+            }
+            if input.is_empty() {
+                self.inputs.remove(&id);
+            }
+        }
+        Vec::new()
+    }
+    /// Bounds the number of dormant inputs keeping leftover bytes to [`MOST_KEPT_RESTS`].
+    /// Untouched dormant inputs are evicted oldest-first before inputs that a stopped program had begun to read.
+    #[must_use]
+    fn evict_dormant(&mut self) -> Vec<Rest> {
+        let mut evicted = Vec::new();
+        let count_kept = |inputs: &BTreeMap<InputId, Input>| {
+            inputs
+                .values()
+                .filter(|input| {
+                    input.rest.is_some() && (input.is_dormant() || wrong!(ActiveInputLosesItsRest))
+                })
+                .count()
+        };
+        while count_kept(&self.inputs) > MOST_KEPT_RESTS {
+            let victim = if wrong!(ActiveInputLosesItsRest) {
+                self.inputs
+                    .iter()
+                    .filter_map(|(&key, input)| input.rest.as_ref().map(|one| (key, one.kept_at)))
+                    .min_by_key(|&(_, kept_at)| kept_at)
+                    .map(|(key, _)| key)
+            } else {
+                self.inputs
+                    .iter()
+                    .filter(|(_, input)| input.is_dormant())
+                    .filter_map(|(&key, input)| {
+                        input.rest.as_ref().map(|one| (key, one.state, one.kept_at))
+                    })
+                    .min_by_key(|&(_, state, kept_at)| (state, kept_at))
+                    .map(|(key, _, _)| key)
+            };
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some(input) = self.inputs.get_mut(&victim_id)
+                && let Some(old) = input.rest.take()
+            {
+                evicted.push(old);
+                if input.is_empty() {
+                    self.inputs.remove(&victim_id);
+                }
+            }
+        }
+        evicted
+    }
+    /// Stores `rest` for `id` if the input can be matched and the machine is still live.
+    /// Returns any rejected, replaced, or evicted [`Rest`]s and unused descriptor handle so the caller drops them outside [`Tap::now`].
+    #[must_use]
+    fn keep_rest(
+        &mut self,
+        id: InputId,
+        mut rest: Rest,
+        file: Arc<File>,
+    ) -> (Vec<Rest>, Option<Arc<File>>) {
         let mut dropped = Vec::new();
-        if self.over || !rest._of.group.matchable {
+        if self.over || !rest._group.matchable {
             dropped.push(rest);
-            return dropped;
+            return (dropped, Some(file));
         }
         if wrong!(OneRestForAllInputs) {
             for input in self.inputs.values_mut() {
@@ -230,44 +365,31 @@ impl Now {
             }
             self.inputs.retain(|_, input| !input.is_empty());
         }
-        self.rest_seq = self.rest_seq.wrapping_add(1);
-        rest.kept_at = self.rest_seq;
-        if let Some(old) = self.inputs.get_mut(&id).and_then(|input| input.rest.take()) {
+        if rest.kept_at == 0 {
+            self.rest_seq = self.rest_seq.wrapping_add(1);
+            rest.kept_at = self.rest_seq;
+        }
+        let input = self.inputs.entry(id).or_default();
+        if let Some(old) = input.rest.take() {
             dropped.push(old);
         }
-        while self
-            .inputs
-            .values()
-            .filter(|input| input.rest.is_some())
-            .count()
-            >= MOST_KEPT_RESTS
-        {
-            let Some((&oldest_id, _)) = self
-                .inputs
-                .iter()
-                .filter_map(|(key, input)| input.rest.as_ref().map(|one| (key, one.kept_at)))
-                .min_by_key(|(_, kept_at)| *kept_at)
-            else {
-                break;
-            };
-            if let Some(input) = self.inputs.get_mut(&oldest_id)
-                && let Some(old) = input.rest.take()
-            {
-                dropped.push(old);
-                if input.is_empty() {
-                    self.inputs.remove(&oldest_id);
-                }
-            }
-        }
-        self.inputs.entry(id).or_default().rest = Some(rest);
-        dropped
+        let unused_file = if input.is_dormant() {
+            rest.pin = Some(file);
+            None
+        } else {
+            rest.pin = None;
+            Some(file)
+        };
+        input.rest = Some(rest);
+        dropped.extend(self.evict_dormant());
+        (dropped, unused_file)
     }
 }
 
 impl Tap {
     pub fn new() -> io::Result<(Arc<Tap>, Woken)> {
         let (wake, woken) = Wake::new()?;
-        let (known, now) = (Mutex::default(), Mutex::default());
+        let (known, now) = (Mutex::default(), Arc::default());
         Ok((Arc::new(Tap { known, now, wake }), woken))
     }
     /// Works out once which input `file` belongs to, outside [`Tap::now`].
@@ -306,8 +428,21 @@ impl Tap {
             #[cfg(target_os = "linux")]
             InputPlace::OpenFile(node) => self.lend_open_file(node, &file)?,
         };
-        let is_over = AtomicBool::new(false);
+        let (is_over, old_pin) = {
+            let mut now = lock(&self.now);
+            if now.over {
+                (true, None)
+            } else {
+                let input = now.inputs.entry(group.id).or_default();
+                input.active = input.active.saturating_add(1);
+                let old_pin = input.rest.as_mut().and_then(|rest| rest.pin.take());
+                (false, old_pin)
+            }
+        };
+        drop(old_pin);
+        let is_over = AtomicBool::new(is_over);
         Ok(Arc::new(Loan {
+            now: Arc::downgrade(&self.now),
             group,
             file,
             is_over,
@@ -395,21 +530,18 @@ impl Tap {
     /// The program gets nothing more. Whoever calls this answers all that still waited for something, with [`HostError::Closed`]. If the
     /// thread has read something already and is just handing it over, that still comes.
     pub fn takes_back(&self, of: &Arc<Loan>) -> Vec<Room> {
-        let (cut, wake) = {
+        let (cut, evicted, wake) = {
             let mut now = lock(&self.now);
-            of.is_over.store(true, Relaxed);
             let id = of.id();
             let Some(input) = now.inputs.get_mut(&id) else {
+                of.is_over.store(true, Relaxed);
                 return Vec::new();
             };
             // The kernel may have the bytes that we are still busy with, and have asked for more.
             if input.filling.is_some() && wrong!(ACloseSeesOnlyTheFirst) {
+                of.is_over.store(true, Relaxed);
                 return Vec::new();
             }
-            let was_front = input
-                .line
-                .front()
-                .is_some_and(|one| Arc::ptr_eq(&one.of, of));
             let most = if wrong!(ACloseCutsOne) { 1 } else { usize::MAX };
             let mut cut = Vec::new();
             let mut left = VecDeque::with_capacity(input.line.len());
@@ -421,12 +553,18 @@ impl Tap {
                 }
             }
             input.line = left;
-            let wake = was_front && !input.line.is_empty();
-            if input.is_empty() {
-                now.inputs.remove(&id);
-            }
-            (cut, wake)
+            let wake = !cut.is_empty() && !input.line.is_empty();
+            let evicted = if !of.is_over.swap(true, Relaxed) {
+                now.deactivate(id, &of.file)
+            } else {
+                if now.inputs.get(&id).is_some_and(Input::is_empty) {
+                    now.inputs.remove(&id);
+                }
+                Vec::new()
+            };
+            (cut, evicted, wake)
         };
+        drop(evicted);
         if wake {
             self.wake.wake();
         }
@@ -450,11 +588,15 @@ impl Tap {
     }
     /// The thread's life, until [`end`](Tap::end).
     pub fn run(&self, woken: &mut Woken) {
+        self.run_with(woken, |fds| until_ready([], fds.iter().copied()))
+    }
+    fn run_with(&self, woken: &mut Woken, mut wait: impl FnMut(&[RawFd]) -> Vec<bool>) {
         let mut bytes = Vec::new();
         let mut after: Option<InputId> = None;
+        let mut fds = Vec::new();
         loop {
             woken.empty();
-            let (with_rest, fronts): (Option<InputId>, Vec<Arc<Loan>>) = {
+            let (with_rest, waiters): (Option<InputId>, Vec<Arc<Loan>>) = {
                 let now = lock(&self.now);
                 if now.over {
                     return;
@@ -462,18 +604,27 @@ impl Tap {
                 let with_rest = inputs_after(&now.inputs, after).find_map(|(&id, input)| {
                     (input.rest.is_some() && !input.line.is_empty()).then_some(id)
                 });
-                let fronts = if with_rest.is_some() {
+                let waiters = if with_rest.is_some() {
                     Vec::new()
-                } else if wrong!(TheSecondGetsItFirst) {
-                    inputs_after(&now.inputs, after)
-                        .filter_map(|(_, input)| input.line.back().map(|one| one.of.clone()))
-                        .collect()
                 } else {
-                    inputs_after(&now.inputs, after)
-                        .filter_map(|(_, input)| input.line.front().map(|one| one.of.clone()))
-                        .collect()
+                    match (
+                        wrong!(OnlyFrontWaiterIsPolled),
+                        wrong!(TheSecondGetsItFirst),
+                    ) {
+                        (true, _) => inputs_after(&now.inputs, after)
+                            .filter_map(|(_, input)| input.line.front().map(|one| one.of.clone()))
+                            .collect(),
+                        (false, true) => inputs_after(&now.inputs, after)
+                            .flat_map(|(_, input)| {
+                                input.line.iter().rev().map(|one| one.of.clone())
+                            })
+                            .collect(),
+                        (false, false) => inputs_after(&now.inputs, after)
+                            .flat_map(|(_, input)| input.line.iter().map(|one| one.of.clone()))
+                            .collect(),
+                    }
                 };
-                (with_rest, fronts)
+                (with_rest, waiters)
             };
             if let Some(id) = with_rest {
                 if self.gives_the_rest(id) {
@@ -481,16 +632,20 @@ impl Tap {
                 }
                 continue;
             }
-            let files = fronts.iter().map(|of| of.file.as_raw_fd());
-            let ready = until_ready([], files.chain([woken.as_raw_fd()]));
-            let ready = fronts
+            fds.clear();
+            fds.extend(waiters.iter().map(|of| of.file.as_raw_fd()));
+            fds.push(woken.as_raw_fd());
+            let ready = wait(&fds);
+            let ready = waiters
                 .into_iter()
                 .zip(ready)
                 .find(|(_, is_ready)| *is_ready);
             if let Some((of, _)) = ready {
                 let id = of.id();
-                if self.read(&of, &mut bytes) {
-                    after = Some(id);
+                match self.read(&of, &mut bytes) {
+                    ReadOutcome::Served => after = Some(id),
+                    ReadOutcome::WouldBlock if !wrong!(WouldBlockKeepsTurn) => after = Some(id),
+                    ReadOutcome::WouldBlock | ReadOutcome::Stale => {}
                 }
             }
         }
@@ -517,20 +672,22 @@ impl Tap {
         };
         let count = room.fill(&rest.bytes);
         rest.bytes.drain(..count);
+        if count > 0 {
+            rest.state = RestState::PartiallyRead;
+        }
         let left = Some(rest).filter(|rest| !rest.bytes.is_empty() && !wrong!(TheRestIsLost));
         self.is_filled(id, left);
         true
     }
-    /// One read for `ready`, only if it is still first in line on its input. It may take for ever.
-    /// Returns `false` if `ready` was no longer first in line (or returned `WouldBlock`) so the caller asks `poll` again.
-    fn read(&self, ready: &Arc<Loan>, bytes: &mut Vec<u8>) -> bool {
+    /// One read for `ready` (which `poll` reported ready), only if it is still waiting on its input. It may take for ever.
+    fn read(&self, ready: &Arc<Loan>, bytes: &mut Vec<u8>) -> ReadOutcome {
         let (of, most, kept) = {
             let mut now = lock(&self.now);
-            let (of, most) = match now.next_for(ready) {
-                Some(wish) => (wish.of.clone(), wish.room.len()),
-                // If it has been cut or replaced at the front since we looked, ask `poll` again.
+            let (of, most) = match now.ready_wish(ready) {
+                Some((of, most)) => (of, most),
+                // If it has been cut since we looked, ask `poll` again.
                 None if wrong!(TakesWhatNobodyWants) => (ready.clone(), 1),
-                None => return false,
+                None => return ReadOutcome::Stale,
             };
             now.reading = true;
             let kept = wrong!(AHangingReadHoldsTheMachine)
@@ -547,54 +704,87 @@ impl Tap {
         };
         let some = done.as_ref().map_or(0, |&count| count);
         let some = bytes.get(..some).unwrap_or_default();
-        let (room, evicted) = {
+        let (room, evicted, unused_file) = {
             let mut now = lock(&self.now);
             now.reading = false;
             // Somebody was faster, and whoever shares it has seen to it that this doesn't hang.
             if (done.as_ref()).is_err_and(|why| why.kind() == ErrorKind::WouldBlock) {
-                return false;
+                return ReadOutcome::WouldBlock;
             }
-            let room = kept.or_else(|| now.takes(&of));
-            let evicted = if room.is_none() && !some.is_empty() && !wrong!(AKillTakesTheInput) {
-                let rest = Rest {
-                    _of: of.clone(),
-                    bytes: some.to_vec(),
-                    kept_at: 0,
+            let room = kept.or_else(|| {
+                if !some.is_empty() && !wrong!(TheSecondGetsItFirst) {
+                    now.takes_front(of.id())
+                } else {
+                    now.takes(&of)
+                }
+            });
+            let (evicted, unused_file) =
+                if room.is_none() && !some.is_empty() && !wrong!(AKillTakesTheInput) {
+                    let rest = Rest::from_loan(&of, some.to_vec(), RestState::Unread);
+                    now.keep_rest(of.id(), rest, of.file.clone())
+                } else {
+                    (Vec::new(), None)
                 };
-                now.keep_rest(of.id(), rest)
-            } else {
-                Vec::new()
-            };
-            (room, evicted)
+            (room, evicted, unused_file)
         };
         drop(evicted);
+        drop(unused_file);
         let Some(room) = room else {
-            return true;
+            return ReadOutcome::Served;
         };
-        match done {
-            Ok(_) => _ = room.fill(some),
-            why => room.answer(went(why)),
-        }
-        self.is_filled(of.id(), None);
-        true
+        let left = match done {
+            Ok(_) => {
+                let filled = room.fill(some);
+                let extra = some.get(filled..).unwrap_or_default();
+                let state = if filled > 0 {
+                    RestState::PartiallyRead
+                } else {
+                    RestState::Unread
+                };
+                (!extra.is_empty() && !wrong!(TheRestIsLost))
+                    .then(|| Rest::from_loan(&of, extra.to_vec(), state))
+            }
+            why => {
+                room.answer(went(why));
+                None
+            }
+        };
+        self.is_filled(of.id(), left);
+        ReadOutcome::Served
     }
     fn is_filled(&self, id: InputId, rest: Option<Rest>) {
-        let (filling, evicted) = {
+        let (filling, evicted, unused_file) = {
             let mut now = lock(&self.now);
-            let evicted = match rest {
-                Some(rest) => now.keep_rest(id, rest),
-                None => Vec::new(),
-            };
             let filling = now
                 .inputs
                 .get_mut(&id)
                 .and_then(|input| input.filling.take());
+            let (evicted, unused_file) = match (rest, filling.as_ref()) {
+                (Some(rest), Some(filling)) => now.keep_rest(id, rest, filling.of.file.clone()),
+                (Some(rest), None) => (vec![rest], None),
+                (None, Some(filling)) => {
+                    let evicted = if let Some(input) = now.inputs.get_mut(&id)
+                        && input.is_dormant()
+                        && let Some(rest) = &mut input.rest
+                    {
+                        if rest.pin.is_none() {
+                            rest.pin = Some(filling.of.file.clone());
+                        }
+                        now.evict_dormant()
+                    } else {
+                        Vec::new()
+                    };
+                    (evicted, None)
+                }
+                (None, None) => (Vec::new(), None),
+            };
             if now.inputs.get(&id).is_some_and(Input::is_empty) {
                 now.inputs.remove(&id);
             }
-            (filling, evicted)
+            (filling, evicted, unused_file)
         };
         drop(evicted);
+        drop(unused_file);
         let closed = filling.and_then(|filling| filling.closed);
         if let Some(reply) = closed {
             reply.send(went(Ok(0)))
@@ -614,7 +804,7 @@ impl Tap {
                     rests.push(rest);
                 }
             }
-            now.inputs.retain(|_, input| !input.is_empty());
+            now.inputs.retain(|_, input| input.filling.is_some());
             (lines, rests, hangs)
         };
         drop(rests);
@@ -808,7 +998,7 @@ mod tests {
         lending.recv_most(2, &one, 4);
         lending.recv(3, &same);
         writer.write_all(b"first_and_more").unwrap();
-        assert!(tap.read(&one, &mut Vec::new()));
+        assert_eq!(tap.read(&one, &mut Vec::new()), ReadOutcome::Served);
         lending.has(2, b"firs");
         lending.hang_up(4, &same);
         assert_eq!(lending.kernel.hears(), (3, 0, CLOSED));
@@ -835,8 +1025,8 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (3, 0, None));
         writer.write_all(b"for second").unwrap();
-        assert!(!tap.read(&one, &mut Vec::new()));
-        assert!(tap.read(&same, &mut Vec::new()));
+        assert_eq!(tap.read(&one, &mut Vec::new()), ReadOutcome::Stale);
+        assert_eq!(tap.read(&same, &mut Vec::new()), ReadOutcome::Served);
         lending.has(2, b"for second");
 
         // The second gives up while the first still waits: `read(&same)` asks again, and `read(&one)` serves `one`.
@@ -850,8 +1040,8 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (2, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (3, 0, None));
         writer.write_all(b"for first").unwrap();
-        assert!(!tap.read(&same, &mut Vec::new()));
-        assert!(tap.read(&one, &mut Vec::new()));
+        assert_eq!(tap.read(&same, &mut Vec::new()), ReadOutcome::Stale);
+        assert_eq!(tap.read(&one, &mut Vec::new()), ReadOutcome::Served);
         lending.has(1, b"for first");
 
         // Both give up while another input stays in line: nobody reads what nobody wants.
@@ -869,8 +1059,8 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (2, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (5, 0, None));
         writer.write_all(b"nobody wants").unwrap();
-        assert!(!tap.read(&same, &mut Vec::new()));
-        assert!(!tap.read(&one, &mut Vec::new()));
+        assert_eq!(tap.read(&same, &mut Vec::new()), ReadOutcome::Stale);
+        assert_eq!(tap.read(&one, &mut Vec::new()), ReadOutcome::Stale);
         assert_eq!(lending.kernel.hears_within(Duration::ZERO), None);
         assert_eq!(left_in(&one), b"nobody wants", "it's left alone");
     }
@@ -919,9 +1109,9 @@ mod tests {
         assert_ne!(one.id(), two.id());
         lending.recv_most(1, &one, 5);
         lending.recv_most(2, &two, 5);
-        assert!(tap.read(&two, &mut Vec::new()));
+        assert_eq!(tap.read(&two, &mut Vec::new()), ReadOutcome::Served);
         lending.has(2, b"01234");
-        assert!(tap.read(&one, &mut Vec::new()));
+        assert_eq!(tap.read(&one, &mut Vec::new()), ReadOutcome::Served);
         lending.has(1, b"56789");
 
         #[cfg(target_os = "linux")]
@@ -931,9 +1121,9 @@ mod tests {
                 assert_eq!(two.id(), two_again.id());
                 lending.recv_most(3, &two, 2);
                 lending.recv_most(4, &two_again, 3);
-                assert!(tap.read(&two, &mut Vec::new()));
+                assert_eq!(tap.read(&two, &mut Vec::new()), ReadOutcome::Served);
                 lending.has(3, b"56");
-                assert!(tap.read(&two_again, &mut Vec::new()));
+                assert_eq!(tap.read(&two_again, &mut Vec::new()), ReadOutcome::Served);
                 lending.has(4, b"789");
             }
         }
@@ -1070,15 +1260,12 @@ mod tests {
         let lending = Lending::without_a_thread(tap.clone());
         let ((first, _first_slave), (second, _second_slave)) =
             (lending.lent_pty(), lending.lent_pty());
-        let evicted = lock(&tap.now).keep_rest(
+        let (evicted, unused) = lock(&tap.now).keep_rest(
             first.id(),
-            Rest {
-                _of: first.clone(),
-                bytes: b"from first".to_vec(),
-                kept_at: 0,
-            },
+            Rest::from_loan(&first, b"from first".to_vec(), RestState::Unread),
+            first.file.clone(),
         );
-        drop(evicted);
+        drop((evicted, unused));
         lending.recv(1, &second);
         assert!(
             !tap.gives_the_rest(second.id()),
@@ -1099,15 +1286,12 @@ mod tests {
             tap.lend(File::open("/dev/null").unwrap()).unwrap(),
             tap.lend(File::open("/dev/null").unwrap()).unwrap(),
         );
-        let evicted = lock(&tap.now).keep_rest(
+        let (evicted, unused) = lock(&tap.now).keep_rest(
             null_one.id(),
-            Rest {
-                _of: null_one,
-                bytes: b"from null".to_vec(),
-                kept_at: 0,
-            },
+            Rest::from_loan(&null_one, b"from null".to_vec(), RestState::Unread),
+            null_one.file.clone(),
         );
-        drop(evicted);
+        drop((evicted, unused));
         lending.recv(3, &null_two);
         assert!(
             !tap.gives_the_rest(null_two.id()),
@@ -1196,15 +1380,12 @@ mod tests {
         let (file, mut writer) = lending.lent();
         let bytes = b"read for a program that has gone".to_vec();
         let of = lending.again(&file);
-        let evicted = lock(&lending.tap.now).keep_rest(
+        let (evicted, unused) = lock(&lending.tap.now).keep_rest(
             of.id(),
-            Rest {
-                _of: of,
-                bytes,
-                kept_at: 0,
-            },
+            Rest::from_loan(&of, bytes, RestState::Unread),
+            of.file.clone(),
         );
-        drop(evicted);
+        drop((evicted, unused));
         writer.write_all(b"new").unwrap();
         for some in [&b"read for a progr"[..], b"am that has gone", b"new"] {
             lending.recv(1, &file);
@@ -1296,22 +1477,19 @@ mod tests {
         }
         writer.write_all(b"first").unwrap();
         let (served, calls) = crate::stdio::count_host_calls(|| tap.read(&one, &mut Vec::new()));
-        assert!(served);
+        assert_eq!(served, ReadOutcome::Served);
         lending.has(1, b"first");
         assert_eq!(
             calls, 0,
             "choosing who is next asked the host for waiting descriptors"
         );
 
-        let evicted = lock(&tap.now).keep_rest(
+        let (evicted, unused) = lock(&tap.now).keep_rest(
             one.id(),
-            Rest {
-                _of: one.clone(),
-                bytes: b"leftover".to_vec(),
-                kept_at: 0,
-            },
+            Rest::from_loan(&one, b"leftover".to_vec(), RestState::Unread),
+            one.file.clone(),
         );
-        drop(evicted);
+        drop((evicted, unused));
         let (gave, rest_calls) = crate::stdio::count_host_calls(|| tap.gives_the_rest(one.id()));
         assert!(gave);
         assert_eq!(
@@ -1391,7 +1569,10 @@ mod tests {
         dont_block(&*file.file).unwrap();
         lending.recv(1, &file);
         // Somebody else was faster.
-        assert!(!lending.tap.read(&file, &mut Vec::new()));
+        assert_eq!(
+            lending.tap.read(&file, &mut Vec::new()),
+            ReadOutcome::WouldBlock
+        );
         assert_eq!(lending.kernel.hears_within(Duration::ZERO), None);
         writer.write_all(b"late").unwrap();
         lending.has(1, b"late");
@@ -1446,10 +1627,11 @@ mod tests {
         );
         lending.ends()
     }
-    /// Stopping 200 programs during hanging reads drops unmatchable descriptors immediately and bounds matchable ones.
+    /// Stopping many programs during hanging reads drops unmatchable descriptors immediately and bounds matchable ones.
     #[test]
     fn stopped_programs_bound_kept_descriptors() {
-        const STOPPED: usize = 200;
+        // More than are kept, and fewer than the 256 files that a program on a Mac may open.
+        const STOPPED: usize = 2 * MOST_KEPT_RESTS + 8;
 
         let count_open = |writers: &mut [PipeWriter]| -> usize {
             writers
@@ -1463,7 +1645,7 @@ mod tests {
                 .count()
         };
 
-        // 1. 200 unmatchable (`InputPlace::Unique`) inputs: none stays open once its read returns.
+        // 1. Unmatchable (`InputPlace::Unique`) inputs: none stays open once its read returns.
         let (tap, _) = Tap::new().unwrap();
         let mut unique_writers = Vec::with_capacity(STOPPED);
         for _ in 0..STOPPED {
@@ -1488,8 +1670,9 @@ mod tests {
             0,
             "unmatchable inputs kept descriptors open after their read returned"
         );
+        drop(unique_writers);
 
-        // 2. 200 matchable pipes: only the newest `MOST_KEPT_RESTS` stay open while the machine lives, and `end` drops them.
+        // 2. Matchable pipes: only the newest `MOST_KEPT_RESTS` stay open while the machine lives, and `end` drops them.
         let (tap, _) = Tap::new().unwrap();
         let mut matchable_writers = Vec::with_capacity(STOPPED);
         for _ in 0..STOPPED {
@@ -1539,13 +1722,13 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (3, 0, None));
         writer.write_all(b"untouched").unwrap();
-        assert!(!tap.read(&one, &mut Vec::new()));
+        assert_eq!(tap.read(&one, &mut Vec::new()), ReadOutcome::Stale);
         assert_eq!(
             lending.kernel.hears_within(Duration::ZERO),
             None,
             "read used a descriptor that poll did not name"
         );
-        assert!(tap.read(&same, &mut Vec::new()));
+        assert_eq!(tap.read(&same, &mut Vec::new()), ReadOutcome::Served);
         lending.has(2, b"untouched");
 
         // 2. With an empty blocking pipe, `read(&one)` returns immediately instead of hanging on `same`.
@@ -1569,10 +1752,446 @@ mod tests {
             let _ = reader.join();
             panic!("read hung on a descriptor that poll did not name");
         };
-        assert!(!served);
+        assert_eq!(served, ReadOutcome::Stale);
         reader.join().unwrap();
         writer.write_all(b"for second").unwrap();
-        assert!(tap.read(&same, &mut Vec::new()));
+        assert_eq!(tap.read(&same, &mut Vec::new()), ReadOutcome::Served);
         lending.has(2, b"for second");
+    }
+    /// Removes a temporary FIFO on drop so failed runs leave nothing behind.
+    struct TempFifo(std::path::PathBuf);
+    impl TempFifo {
+        fn new(tag: &str) -> TempFifo {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let path =
+                std::env::temp_dir().join(format!("carrick-tap-{tag}-{}", std::process::id()));
+            drop(std::fs::remove_file(&path));
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is NUL-terminated and creates a temporary FIFO for this test.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) };
+            assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+            TempFifo(path)
+        }
+    }
+    impl Drop for TempFifo {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+    /// Whether `poll` currently reports `fd` ready for reading or hangup without waiting.
+    fn poll_ready_now(fd: RawFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` for an open descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert!(rc >= 0, "poll: {}", io::Error::last_os_error());
+        pfd.revents != 0
+    }
+    /// Clears `O_NONBLOCK` on an open descriptor so tests can cover blocking FIFO readers too.
+    fn clear_nonblock(file: &File) {
+        let fd = file.as_raw_fd();
+        // SAFETY: `F_GETFL` and `F_SETFL` operate on an open descriptor owned by this test.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0, "F_GETFL: {}", io::Error::last_os_error());
+            assert_eq!(
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK),
+                0,
+                "F_SETFL: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+    /// When the last writer of a named pipe leaves and a later `O_NONBLOCK` open asks first,
+    /// earlier readers still hear the end at once without waiting for the later open or a timer.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "there, poll doesn't hear a named pipe's end: #5112"
+    )]
+    fn a_named_pipes_end_reaches_earlier_waiters_behind_a_later_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let fifo = TempFifo::new("fifo-eof");
+        let open_ro = |path: &std::path::Path| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        let r1_a = open_ro(&fifo.0);
+        let r1_b = open_ro(&fifo.0);
+        let w1 = File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo.0)
+            .unwrap();
+        // Cover both a blocking earlier reader (`r1_a`) and a non-blocking earlier reader (`r1_b`).
+        clear_nonblock(&r1_a);
+        drop(w1);
+        let r2 = open_ro(&fifo.0);
+
+        assert!(poll_ready_now(r1_a.as_raw_fd()), "r1_a must see POLLHUP");
+        assert!(poll_ready_now(r1_b.as_raw_fd()), "r1_b must see POLLHUP");
+        let r2_ready = poll_ready_now(r2.as_raw_fd());
+
+        let (tap, mut woken) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let loan_r2 = tap.lend(r2).unwrap();
+        let loan_r1a = tap.lend(r1_a).unwrap();
+        let loan_r1b = tap.lend(r1_b).unwrap();
+        assert_eq!(loan_r2.id(), loan_r1a.id());
+        assert_eq!(loan_r1a.id(), loan_r1b.id());
+        let (other, mut other_writer) = lending.lent();
+        assert!(loan_r2.id() < other.id());
+
+        // Queue the later open first, then the two earlier opens, and a ready sentinel on a later InputId.
+        lending.recv(1, &loan_r2);
+        lending.recv(2, &loan_r1a);
+        lending.recv(3, &loan_r1b);
+        lending.recv(4, &other);
+        other_writer.write_all(b"x").unwrap();
+
+        let its = tap.clone();
+        let thread = thread::spawn(move || its.run(&mut woken));
+        let lending = Lending {
+            thread: Some(thread),
+            ..lending
+        };
+
+        if !r2_ready {
+            // Linux: `r2` is not ready in `poll`, while `r1_a` and `r1_b` have `POLLHUP`.
+            // `r1_a` must hear EOF before the lower-priority sentinel `other` on `InputId(2)`.
+            assert_eq!(
+                lending.kernel.hears(),
+                (2, 0, None),
+                "an earlier reader of a named pipe missed its end"
+            );
+            lending.has(4, b"x");
+            assert_eq!(
+                lending.kernel.hears(),
+                (3, 0, None),
+                "an earlier reader of a named pipe missed its end"
+            );
+            // A subsequent writer still delivers to `r2`, and closing it gives `r2` its own EOF.
+            let mut w2 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            w2.write_all(b"later").unwrap();
+            lending.has(1, b"later");
+            drop(w2);
+            lending.recv(1, &loan_r2);
+            assert_eq!(lending.kernel.hears(), (1, 0, None));
+        } else {
+            // Platforms where `poll` reports `POLLHUP` on the later open too: all three hear EOF in order.
+            assert_eq!(
+                lending.kernel.hears(),
+                (1, 0, None),
+                "an earlier reader of a named pipe missed its end"
+            );
+            lending.has(4, b"x");
+            assert_eq!(
+                lending.kernel.hears(),
+                (2, 0, None),
+                "an earlier reader of a named pipe missed its end"
+            );
+            assert_eq!(
+                lending.kernel.hears(),
+                (3, 0, None),
+                "an earlier reader of a named pipe missed its end"
+            );
+        }
+        lending.ends();
+    }
+    /// `poll` is asked about whoever waits behind the first one too, whatever a host says of a named pipe.
+    #[test]
+    fn whoever_waits_behind_is_asked_about_too() {
+        let (check_tap, mut check_woken) = Tap::new().unwrap();
+        let check = Lending::without_a_thread(check_tap.clone());
+        let (front, writer) = check.lent();
+        let behind = check.again(&front);
+        drop(writer);
+        check.recv(1, &front);
+        check.recv(2, &behind);
+        let behind_fd = behind.file.as_raw_fd();
+        let its = check_tap.clone();
+        let abort = check_tap.clone();
+        let check_thread = thread::spawn(move || {
+            its.run_with(&mut check_woken, move |fds| {
+                if fds.contains(&behind_fd) {
+                    fds.iter().map(|&fd| fd == behind_fd).collect()
+                } else {
+                    abort.end();
+                    vec![false; fds.len()]
+                }
+            })
+        });
+        let check = Lending {
+            thread: Some(check_thread),
+            ..check
+        };
+        assert_eq!(
+            check.kernel.hears(),
+            (2, 0, None),
+            "an earlier reader of a named pipe missed its end"
+        );
+        check.ends();
+    }
+    /// Inputs that still have a live/waiting program keep their leftover bytes past 16, dormant inputs stay
+    /// bounded at 16, and a dormant input that a stopped program had begun to read is the last to lose its bytes.
+    #[test]
+    fn active_inputs_keep_their_leftover_bytes_past_sixteen() {
+        let cut_hanging =
+            |tap: &Arc<Tap>, loan: &Arc<Loan>, writer: &mut PipeWriter, data: &[u8]| {
+                let cut = Lending::without_a_thread(tap.clone());
+                cut.recv_most(1, loan, data.len() as u32);
+                let reading = hangs(tap, loan);
+                cut.hang_up(2, loan);
+                assert_eq!(cut.kernel.hears(), (1, 0, CLOSED));
+                assert_eq!(cut.kernel.hears(), (2, 0, None));
+                writer.write_all(data).unwrap();
+                reading.join().unwrap();
+            };
+
+        // 1. Exact #5088 scenario: 16 dormant inputs, oldest gets a waiting program before a 17th cut finishes.
+        {
+            let (tap, mut woken) = Tap::new().unwrap();
+            let (first, mut first_writer) = lent(&tap);
+            cut_hanging(&tap, &first, &mut first_writer, b"left-00");
+            let mut others = Vec::new();
+            for i in 1..MOST_KEPT_RESTS {
+                let (loan, mut writer) = lent(&tap);
+                cut_hanging(&tap, &loan, &mut writer, format!("left-{i:02}").as_bytes());
+                drop(loan);
+                others.push(writer);
+            }
+            let lending = Lending::without_a_thread(tap.clone());
+            let waiter = lending.again(&first);
+            drop(first);
+            lending.recv(1, &waiter);
+            first_writer.write_all(b"fresh").unwrap();
+
+            let (seventeenth, mut seventeenth_writer) = lent(&tap);
+            cut_hanging(&tap, &seventeenth, &mut seventeenth_writer, b"left-16");
+            drop(seventeenth);
+
+            let its = tap.clone();
+            let thread = thread::spawn(move || its.run(&mut woken));
+            let lending = Lending {
+                thread: Some(thread),
+                ..lending
+            };
+            let heard = lending.kernel.hears();
+            assert_eq!(heard, (1, 7, None), "a live input lost its leftover bytes");
+            assert_eq!(
+                lending.kernel.stream(1, 16).holds(0, 7),
+                b"left-00",
+                "a live input lost its leftover bytes"
+            );
+            lending.recv(1, &waiter);
+            lending.has(1, b"fresh");
+            lending.ends();
+            drop((others, seventeenth_writer));
+        }
+
+        // 2. 20 inputs all live simultaneously: all 20 keep their leftover bytes, then trim to 16 once dormant.
+        {
+            const MANY: usize = MOST_KEPT_RESTS + 4;
+            let (tap, mut woken) = Tap::new().unwrap();
+            let mut live = Vec::with_capacity(MANY);
+            let mut writers = Vec::with_capacity(MANY);
+            for i in 0..MANY {
+                let (cut_loan, mut writer) = lent(&tap);
+                let live_loan = again(&tap, &cut_loan);
+                cut_hanging(
+                    &tap,
+                    &cut_loan,
+                    &mut writer,
+                    format!("left-{i:02}").as_bytes(),
+                );
+                drop(cut_loan);
+                writer.write_all(b"fresh").unwrap();
+                live.push(live_loan);
+                writers.push(writer);
+            }
+            let its = tap.clone();
+            let thread = thread::spawn(move || its.run(&mut woken));
+            let lending = Lending {
+                thread: Some(thread),
+                ..Lending::without_a_thread(tap)
+            };
+            for (i, loan) in live.iter().enumerate() {
+                let expected = format!("left-{i:02}");
+                lending.recv(1, loan);
+                let heard = lending.kernel.hears();
+                assert_eq!(
+                    heard,
+                    (1, expected.len() as u64, None),
+                    "a live input lost its leftover bytes"
+                );
+                assert_eq!(
+                    lending.kernel.stream(1, 16).holds(0, expected.len()),
+                    expected.as_bytes(),
+                    "a live input lost its leftover bytes"
+                );
+                lending.recv(1, loan);
+                lending.has(1, b"fresh");
+            }
+            lending.ends();
+            drop(writers);
+        }
+
+        // 3. When 20 live inputs with leftover bytes all end without reading, dormant descriptors trim to 16.
+        {
+            const MANY: usize = MOST_KEPT_RESTS + 4;
+            let (tap, _) = Tap::new().unwrap();
+            let mut live = Vec::with_capacity(MANY);
+            let mut writers = Vec::with_capacity(MANY);
+            for i in 0..MANY {
+                let (cut_loan, mut writer) = lent(&tap);
+                dont_block(&writer).unwrap();
+                let live_loan = again(&tap, &cut_loan);
+                cut_hanging(
+                    &tap,
+                    &cut_loan,
+                    &mut writer,
+                    format!("left-{i:02}").as_bytes(),
+                );
+                drop(cut_loan);
+                live.push(live_loan);
+                writers.push(writer);
+            }
+            for loan in live {
+                let lending = Lending::without_a_thread(tap.clone());
+                lending.hang_up(1, &loan);
+                assert_eq!(lending.kernel.hears(), (1, 0, None));
+                drop(loan);
+            }
+            let open = writers
+                .iter_mut()
+                .filter(|writer| match (&**writer).write(b"z") {
+                    Ok(_) => true,
+                    Err(why) if why.kind() == ErrorKind::WouldBlock => true,
+                    Err(why) if why.kind() == ErrorKind::BrokenPipe => false,
+                    Err(why) => panic!("unexpected pipe write error: {why}"),
+                })
+                .count();
+            assert_eq!(
+                open, MOST_KEPT_RESTS,
+                "dormant inputs were not bounded after live loans ended"
+            );
+            assert!(tap.end());
+        }
+
+        // 4. A dormant input that a stopped program had begun to read is the last dormant input to lose its bytes.
+        {
+            let (tap, mut woken) = Tap::new().unwrap();
+            let (first, mut first_writer) = lent(&tap);
+            let embedder_fd = first.file.try_clone().unwrap();
+            cut_hanging(
+                &tap,
+                &first,
+                &mut first_writer,
+                b"part-one-16bytes|part-two-16byte",
+            );
+            let partial = again(&tap, &first);
+            drop(first);
+
+            let its = tap.clone();
+            let thread = thread::spawn(move || its.run(&mut woken));
+            let lending = Lending {
+                thread: Some(thread),
+                ..Lending::without_a_thread(tap.clone())
+            };
+            // `partial` reads only the first 16 bytes, then stops, making the input dormant with `|part-two-16byte`.
+            lending.recv_most(1, &partial, 16);
+            lending.has(1, b"part-one-16bytes");
+            lending.hang_up(2, &partial);
+            assert_eq!(lending.kernel.hears(), (2, 0, None));
+            drop(partial);
+            first_writer.write_all(b"fresh").unwrap();
+
+            // 16 newer untouched dormant inputs arrive: untouched ones must be evicted before the partially-read one.
+            let mut untouched_writers = Vec::new();
+            for i in 0..MOST_KEPT_RESTS {
+                let (loan, mut writer) = lent(&tap);
+                cut_hanging(&tap, &loan, &mut writer, format!("idle-{i:02}").as_bytes());
+                drop(loan);
+                untouched_writers.push(writer);
+            }
+
+            let next = tap.lend(embedder_fd).unwrap();
+            lending.recv(3, &next);
+            let heard = lending.kernel.hears();
+            assert_eq!(
+                heard,
+                (3, 16, None),
+                "a partially read input lost its leftover bytes before an untouched one"
+            );
+            assert_eq!(
+                lending.kernel.stream(3, 16).holds(0, 16),
+                b"|part-two-16byte",
+                "a partially read input lost its leftover bytes before an untouched one"
+            );
+            lending.recv(3, &next);
+            lending.has(3, b"fresh");
+            lending.ends();
+            drop(untouched_writers);
+        }
+    }
+    /// A read that finds nothing (`WouldBlock`) advances the turn so another ready input is not starved.
+    #[test]
+    fn a_wouldblock_read_moves_the_turn_on() {
+        let (tap, mut woken) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let (a, mut a_writer) = lending.lent();
+        let (b, mut b_writer) = lending.lent();
+        assert!(a.id() < b.id());
+        dont_block(&*a.file).unwrap();
+        b_writer.write_all(b"second").unwrap();
+        lending.recv(1, &a);
+        lending.recv(2, &b);
+
+        let a_fd = a.file.as_raw_fd();
+        let b_fd = b.file.as_raw_fd();
+        let its = tap.clone();
+        let abort = tap.clone();
+        let thread = thread::spawn(move || {
+            let mut both_rounds = 0usize;
+            its.run_with(&mut woken, move |fds| {
+                let has_a = fds.contains(&a_fd);
+                let has_b = fds.contains(&b_fd);
+                if has_a && has_b {
+                    if both_rounds >= 2 {
+                        abort.end();
+                        return vec![false; fds.len()];
+                    }
+                    both_rounds += 1;
+                    return fds.iter().map(|&fd| fd == a_fd || fd == b_fd).collect();
+                }
+                until_ready([], fds.iter().copied())
+            })
+        });
+        let lending = Lending {
+            thread: Some(thread),
+            ..lending
+        };
+
+        let heard = lending.kernel.hears();
+        assert_eq!(
+            heard,
+            (2, 6, None),
+            "WouldBlock kept the turn and starved the next input"
+        );
+        assert_eq!(lending.kernel.stream(2, 16).holds(0, 6), b"second");
+        a_writer.write_all(b"first").unwrap();
+        lending.has(1, b"first");
+        lending.ends();
     }
 }

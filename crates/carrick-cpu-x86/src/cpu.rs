@@ -582,6 +582,8 @@ unsafe impl Arch for X86 {
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.
     }
+    // The kernel needs this for every table and page that it touches, and a call took longer than the addition.
+    #[inline]
     fn window(frame: Frame) -> NonNull<u8> {
         window(frame.start())
     }

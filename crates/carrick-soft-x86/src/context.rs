@@ -488,8 +488,8 @@ pub struct SoftCpuContext {
     pub cr4: u64,
     pub block_start_va: u64,
     pub pending_exception: Option<X86Exception>,
-    /// A helper panicked, and this is what it said. Its instruction is done by half, so this CPU never runs again.
-    pub(crate) broken: Option<Box<str>>,
+    /// A panic ended this CPU while it was running or stepping. Its instruction may be done by half, so this CPU never runs again.
+    broken: Option<Box<Broken>>,
     /// Where the bounce buffer goes when translated code has finished with it.
     bounce: Pieces,
     active_mem_ptr: Option<NonNull<()>>,
@@ -1216,10 +1216,7 @@ impl SoftCpuContext {
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.0.give_back();
-                // It never goes in again, so nobody may wait until it is out.
-                if self.0.broken.is_some() && !wrong!(BrokenCpuStaysIn) {
-                    self.0.seat.park();
-                }
+                self.0.park_if_broken();
                 self.0.active_mem_ptr = None;
                 self.0.active_translate_fn = None;
                 self.0.active_block_insns_ptr = core::ptr::null();
@@ -1440,6 +1437,32 @@ fn place_or_record(
     }
 }
 
+/// Why a CPU stopped running after a panic.
+#[derive(Clone, Debug)]
+struct Broken {
+    va: u64,
+    why: Box<str>,
+}
+
+impl Broken {
+    #[cold]
+    #[inline(never)]
+    fn to_error(&self) -> EmitError {
+        EmitError::Broken {
+            va: self.va,
+            why: self.why.to_string(),
+        }
+    }
+}
+
+impl carrick_soft::GuardedCpu for SoftCpuContext {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        self.break_from_panic();
+    }
+}
+
 impl SoftCpuContext {
     /// The instruction that is running in translated code has finished its access, or never will. Everything that others may
     /// wait for goes back here, so a helper keeps it in the CPU and never in a variable of its own.
@@ -1457,14 +1480,49 @@ impl SoftCpuContext {
         }
     }
 
-    /// Whether no helper has [panicked](Self::broken).
+    /// Records why a panic ended this CPU, keeping the first reason if already broken.
+    #[cold]
+    #[inline(never)]
+    fn mark_broken(&mut self, va: u64, why: &str) {
+        if self.broken.is_none() {
+            self.broken = Some(Box::new(Broken {
+                va,
+                why: why.into(),
+            }));
+        }
+    }
+
+    /// Takes a broken CPU out so no other CPU waits for it.
+    fn park_if_broken(&mut self) {
+        // It never goes in again, so nobody may wait until it is out.
+        if self.broken.is_some() && !wrong!(BrokenCpuStaysIn) {
+            self.seat.park();
+        }
+    }
+
+    /// Called on unwind when a panic leaves the engine while this CPU is running or stepping.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn break_from_panic(&mut self) {
+        if !wrong!(PanicBetweenBlocksLeavesCpuWhole) {
+            self.mark_broken(self.rip, "panicked while running");
+        }
+        self.park_if_broken();
+    }
+
+    /// Whether a panic has [broken](Self::broken) this CPU.
+    #[inline]
+    pub(crate) const fn is_broken(&self) -> bool {
+        self.broken.is_some()
+    }
+
+    /// Whether no panic has [broken](Self::broken) this CPU.
+    #[inline]
     pub(crate) fn whole(&self) -> Result<(), EmitError> {
-        self.broken.as_ref().map_or(Ok(()), |why| {
-            Err(EmitError::Broken {
-                va: self.block_start_va,
-                why: why.to_string(),
-            })
-        })
+        match &self.broken {
+            None => Ok(()),
+            Some(broken) => Err(broken.to_error()),
+        }
     }
 
     /// Nobody else runs until [`give_back`](Self::give_back).
@@ -1523,7 +1581,7 @@ extern "sysv64" fn help<H: Helper>(ctx: &mut SoftCpuContext, a: u64, b: u64) -> 
         Err(why) => {
             let said = why.downcast_ref::<String>().map(String::as_str);
             let said = said.or_else(|| why.downcast_ref::<&str>().copied());
-            ctx.broken = Some(said.unwrap_or("a panic without words").into());
+            ctx.mark_broken(ctx.block_start_va, said.unwrap_or("a panic without words"));
             ctx.exit_reason = EXIT_REASON_BROKEN;
             0
         }
@@ -2851,7 +2909,15 @@ pub(crate) fn prepare_block(
         if is_avx {
             // Without the host's instruction there is no leaf, and the step is #UD.
             if crate::avx::needs_leaf(&d.raw) && crate::avx::host_has(&d.raw) {
-                leaves.push(insns.len(), &crate::avx::image(&d.raw).map_err(failed)?);
+                let image = crate::avx::image(&d.raw).map_err(failed)?;
+                if wrong!(AvxFormsKeepMemory) {
+                    static KEPT: std::sync::Mutex<Vec<Box<[u8]>>> =
+                        std::sync::Mutex::new(Vec::new());
+                    if let Ok(mut kept) = KEPT.lock() {
+                        kept.push(vec![0x90u8; 4096].into_boxed_slice());
+                    }
+                }
+                leaves.push(insns.len(), &image);
             }
         } else if crate::decode::is_fp_arithmetic(&d.raw)
             || crate::decode::is_x87(&d.raw)

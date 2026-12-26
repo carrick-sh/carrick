@@ -18,7 +18,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "mmap-descriptors",
                 args: &["descriptors"],
-                files: Files::Image,
+                files: Files::Of(Image::Small),
                 ..Case::plain("mmap")
             })
         },

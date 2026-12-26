@@ -560,7 +560,7 @@ impl Drop for Sole {
 }
 
 /// What `exec` or an exit has let go of. A vfork parent may be waiting for it.
-#[must_use = "a dropped `OldSpace` stops a test build: call `release`"]
+#[must_use = "a dropped `OldSpace` stops a test build: call `release` or `leaves`"]
 pub struct OldSpace<S: Sys> {
     /// Until it's released.
     space: Option<Ref<Space<S>>>,
@@ -568,7 +568,13 @@ pub struct OldSpace<S: Sys> {
 }
 impl<S: Sys> OldSpace<S> {
     /// The last thread out calls it at a drain point. The space goes with the last CPU that still has it.
-    pub fn release<H: Level>(mut self, at: &mut At<'_, H>) {
+    pub fn release<H: Level>(self, at: &mut At<'_, H>) {
+        if let Some(loan) = self.leaves(at) {
+            loan.release(at)
+        }
+    }
+    /// The space goes now, and whoever has lent it still waits until the [`Loan`] is released.
+    pub fn leaves<H: Level>(mut self, at: &mut At<'_, H>) -> Option<Loan<S>> {
         let space = self.space.take();
         if let Some(space) = &space
             && !wrong!(AnOldSpaceStaysCounted)
@@ -581,11 +587,7 @@ impl<S: Sys> OldSpace<S> {
         } else {
             drop(space)
         }
-        if let Some(loan) = self.loan.take()
-            && !wrong!(AnExecKeepsTheLoan)
-        {
-            loan.release(at)
-        }
+        self.loan.take().filter(|_| !wrong!(AnExecKeepsTheLoan))
     }
 }
 impl<S: Sys> Drop for OldSpace<S> {
