@@ -1,0 +1,32 @@
+{
+  "program": "polls_input",
+  "arch": "x86_64",
+  "program_sha256": "848ca8d29a8d64ce01d3cc7f8e543503837ed8b3eed592f1362a3fdbab738ddf",
+  "input": {
+    "Counted": 200000
+  },
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 421,
+  "stdout_sha256": "f2c9549dbe7c691db5260db9063246404bfee428bda22493db2ec193211d5006",
+  "stdout": "nobody has read anything\n  POLLIN, for ever 1\n    events 1\n  POLLIN, at once 1\n    events 1\n  nothing, at once 0\n    events 0\n  a byte is read 1\npoll, and then read what is there, again and again\n  before the end, poll says 1\n    events 16\n  all bytes have come 1\n  so often poll said something else than POLLIN before them 0\nbehind the end\n  POLLIN, for ever 1\n    events 16\n  nothing, for ever 1\n    events 16\n  read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3409215649c89810c37414bc6c0f1addf6a70134ed452aef96034ab07b7b1e49",
+    "noticed": [
+      0,
+      1,
+      271
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "program": "one_position",
+  "arch": "x86_64",
+  "program_sha256": "102fda24f30d960af28c95e69c6be55f34320385d7b4d63b221a124f6c8d3d0f",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 116,
+  "stdout_sha256": "0047f334f38bc459d658772e7f7fdbcc4f0c60078d77a54407fd0b8efc13703e",
+  "stdout": "two threads read small pieces from one position\n  so often each byte was read once 5\n  the position is at the end 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a8813fe035a863037f5fa4b197b72dfaea55c1ea1e9b319eb4bd9279c052f8f7",
+    "noticed": [
+      0,
+      1,
+      8,
+      9,
+      24,
+      56,
+      202,
+      257
+    ],
+    "unnoticed": []
+  }
+}

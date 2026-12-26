@@ -165,8 +165,7 @@ carrick_wire::mistakes! {
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler extra"];
     /// A handler runs on a stack with `SS_AUTODISARM`, and that stays set. So the next handler would write over the first one's frame.
     TheOtherStackStaysSet => [
-        "carrick-ladder handlers::the_other_stack_is_put_aside_and_comes_back" says "how the program ended",
-        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+        "carrick-ladder handlers::the_other_stack_is_put_aside_and_comes_back" says "how the program ended"];
     /// The way back from a handler doesn't look at the frame's `uc_stack`. After the first handler, a program with `SS_AUTODISARM` has no
     /// other stack any more.
     TheOtherStackDoesntComeBack => [

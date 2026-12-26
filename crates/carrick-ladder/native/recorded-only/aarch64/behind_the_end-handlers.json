@@ -1,0 +1,39 @@
+{
+  "program": "behind_the_end",
+  "arch": "aarch64",
+  "program_sha256": "249e856b3e4a62d6bf84e4544c0de1baf5aa0d236331598f11e8e923323fbb19",
+  "args": [
+    "handlers"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 737,
+  "stdout_sha256": "c9a5d08792fd0e70e7af658e06ede0c833129a2d6ab265688e2b57af8de916e3",
+  "stdout": "a file's last page and two more, MAP_PRIVATE\n  somebody reads the first byte behind that page\n    signal 7\n      code 2\n      it tells the address 1\n  the last one of all\n    signal 7\n      code 2\n      it tells the address 1\n  somebody writes there\n    signal 7\n      code 2\n      it tells the address 1\n  nobody may use these pages now, and somebody reads\n    signal 11\n      code 2\n      it tells the address 1\nMAP_SHARED, and only for reading\n  somebody reads the first byte behind that page\n    signal 7\n      code 2\n      it tells the address 1\n  the last one of all\n    signal 7\n      code 2\n      it tells the address 1\n  nobody may use these pages now, and somebody reads\n    signal 11\n      code 2\n      it tells the address 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f91b6ff282d012bcf5e8c049f09b2740c2ec7587d834a6e3ed142a1cc270260c",
+    "noticed": [
+      56,
+      57,
+      62,
+      64,
+      134,
+      167,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

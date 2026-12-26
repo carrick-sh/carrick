@@ -2,7 +2,7 @@
 use crate::{Digest, Name, Platform};
 use carrick_linux::PackError;
 use carrick_wire::wrong;
-use std::{fmt, io, path::PathBuf};
+use std::{fmt, io, path::PathBuf, time::Duration};
 use ureq::http::StatusCode;
 
 /// Why there is no image, or why one is still there. None of these has a token in it.
@@ -73,6 +73,11 @@ pub enum Error {
         /// Whom we were waiting for.
         host: String,
     },
+    /// The whole pull took longer than [`Limits::pull`](crate::Limits::pull) allows.
+    TookTooLong {
+        /// The most time that the pull was allowed to take.
+        most: Duration,
+    },
     /// A redirect, or an address of a token server, that nobody should follow.
     BadAddress {
         /// Who sent us there.
@@ -116,6 +121,13 @@ pub enum Error {
         what: &'static str,
         /// The most bytes that we take.
         most: u64,
+    },
+    /// The image has more layers than [`Limits::layers`](crate::Limits::layers) allows.
+    TooManyLayers {
+        /// How many layers the manifest lists.
+        got: usize,
+        /// The most layers that we take.
+        most: usize,
     },
     /// What came is no image that we know how to read.
     NotAnImage(String),
@@ -185,6 +197,7 @@ impl fmt::Display for Error {
                 }
             }
             Error::Silent { host } => write!(f, "{host} doesn't answer any more"),
+            Error::TookTooLong { most } => write!(f, "the pull took longer than {most:?}"),
             Error::BadAddress { host, why } => {
                 write!(f, "{host} sent us to an address that we don't go to: {why}")
             }
@@ -198,6 +211,9 @@ impl fmt::Display for Error {
             Error::WrongDigest { wanted, got } => write!(f, "asked for {wanted}, and got {got}"),
             Error::TooBig { what, most } => {
                 write!(f, "{what} is too big: we take {most} bytes at most")
+            }
+            Error::TooManyLayers { got, most } => {
+                write!(f, "the image has {got} layers: we take {most} at most")
             }
             Error::NotAnImage(why) => write!(f, "this is no image that we can read: {why}"),
             Error::BadLayer { layer, name, why } => {

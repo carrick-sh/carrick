@@ -494,36 +494,71 @@ fn ng_and_the_tcr_selected_asid_are_reported() {
 #[test]
 fn address_size_faults_for_ttbr_table_and_output_above_ips() {
     use Aarch64FaultKind::AddressSize;
-    // IPS = 40 bits.
-    let too_high = 1u64 << 40;
-    let mut context = el1();
-    context.regime = Aarch64Regime::new(TCR_48, too_high, ROOT1, 0).unwrap();
+    // IPS = 36 bits: 1 << 36 faults at L0 (TTBR), L1 (table), and L3 (leaf), and succeeds at IPS = 40.
+    let above_36 = 1u64 << 36;
+    let tcr_36 = (TCR_48 & !(0b111 << 32)) | (0b001 << 32);
+    let mut c36 = el1();
+    c36.regime = Aarch64Regime::new(tcr_36, above_36, ROOT1, 0).unwrap();
+    assert_eq!(c36.regime.output_bits(), 36);
     let w = page_tables(VA, OUT | PAGE | AF);
     assert_eq!(
-        fault_of(walk(&w, &context, VA, LeafAccess::Read)),
+        fault_of(walk(&w, &c36, VA, LeafAccess::Read)),
         Some((AddressSize, Aarch64Level::L0))
     );
+    c36.regime = regime(tcr_36, 0);
     let mut w = page_tables(VA, OUT | PAGE | AF);
-    w.set(0x11_0000, (VA >> 30) & 511, too_high | TABLE);
+    w.set(0x11_0000, (VA >> 30) & 511, above_36 | TABLE);
     assert_eq!(
-        fault_of(walk(&w, &el1(), VA, LeafAccess::Read)),
+        fault_of(walk(&w, &c36, VA, LeafAccess::Read)),
         Some((AddressSize, Aarch64Level::L1))
     );
-    let w = page_tables(VA, too_high | PAGE | AF);
+    let w36 = page_tables(VA, above_36 | PAGE | AF);
     assert_eq!(
-        fault_of(walk(&w, &el1(), VA, LeafAccess::Read)),
+        fault_of(walk(&w36, &c36, VA, LeafAccess::Read)),
         Some((AddressSize, Aarch64Level::L3))
     );
-    // The same output is in range with IPS = 48 bits.
-    let mut wide = el1();
-    wide.regime = regime((TCR_48 & !(0b111 << 32)) | (0b101 << 32), 0);
     assert_eq!(
-        walk(&w, &wide, VA, LeafAccess::Read)
+        walk(&w36, &el1(), VA, LeafAccess::Read)
             .unwrap()
             .output()
             .raw(),
-        too_high | 0xabc
+        above_36 | 0xabc
     );
+
+    // D13.2.120: IPS larger than ID_AA64MMFR0_EL1.PARange (40 bits) is capped at 40 bits, so
+    // 1 << 40 faults at L0, L1, and L3 even when TCR_EL1.IPS requests 42, 44, or 48 bits.
+    let too_high = 1u64 << 40;
+    let addr_size_at = |res: Result<Aarch64Leaf, WalkError<Aarch64Fault>>, level| matches!(res, Err(WalkError::Fault(f)) if f.kind == AddressSize && f.level == level);
+    for ips in [0b010u64, 0b011, 0b100, 0b101] {
+        let tcr = (TCR_48 & !(0b111 << 32)) | (ips << 32);
+        let mut context = el1();
+        context.regime = Aarch64Regime::new(tcr, too_high, ROOT1, 0).unwrap();
+        assert_eq!(
+            context.regime.output_bits(),
+            40,
+            "stage-1 walk allowed an output address above the 40-bit PARange (IPS={ips:#b} output_bits)"
+        );
+        let w = page_tables(VA, OUT | PAGE | AF);
+        let res = walk(&w, &context, VA, LeafAccess::Read);
+        assert!(
+            addr_size_at(res, Aarch64Level::L0),
+            "stage-1 walk allowed an output address above the 40-bit PARange (L0, IPS={ips:#b}, got {res:?})"
+        );
+        context.regime = regime(tcr, 0);
+        let mut w = page_tables(VA, OUT | PAGE | AF);
+        w.set(0x11_0000, (VA >> 30) & 511, too_high | TABLE);
+        let res = walk(&w, &context, VA, LeafAccess::Read);
+        assert!(
+            addr_size_at(res, Aarch64Level::L1),
+            "stage-1 walk allowed an output address above the 40-bit PARange (L1, IPS={ips:#b}, got {res:?})"
+        );
+        let w = page_tables(VA, too_high | PAGE | AF);
+        let res = walk(&w, &context, VA, LeafAccess::Read);
+        assert!(
+            addr_size_at(res, Aarch64Level::L3),
+            "stage-1 walk allowed an output address above the 40-bit PARange (L3, IPS={ips:#b}, got {res:?})"
+        );
+    }
 }
 
 #[test]
