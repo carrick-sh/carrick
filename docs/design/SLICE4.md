@@ -547,6 +547,8 @@ pub trait State {
 
 *Tests:* the random sequences of operations that exist, against a simple list, now with a clock too; `a_wake_of_one_looks_at_few` and `a_time_finds_its_place` count looks with 1,000 sleepers. Loom: `a_wake_that_is_over` (one wake, two sleepers, one of them killed at that moment: the other gets it) and the scenarios with times again. *Planted:* `OverTooSoon`, `OverIsNeverAsked`, `ATimeTakesTheWrongSide`, `EqualTimesChangePlaces`.
 
+**The second change waits** *(proposed 26 Dec, on #5168)*. Two trees are built (#5154, #5168), and both do what this says. But nothing on this slice's list has many who sleep with a time, and a time later or earlier than all others finds its place in one or two looks. A walk past 1,000 sleepers takes about 5 µs if the CPU has their places in its cache, and up to 180 µs if it doesn't *(measured outside the kernel, x86-64)*. So this is a known limit: a program with thousands of such sleepers makes that hold long. What brings a tree back is a program on a slice's list where more than some hundred threads sleep with mixed times, or such a hold over 100 µs in a trace. `poll` and `epoll` in slice 5 are likely to. Then it's #5154's: the list stays the one truth, and the tree only says where a time belongs.
+
 *Leaves out:* anything that a wake of *all* costs (section 4, item 5).
 
 *Done when* both counts hold, and loom passes every scenario that it had.
