@@ -159,7 +159,11 @@ fn is_ready() -> Result<bool, String> {
         if !built.is_empty() {
             return built;
         }
-        cargo(&["test", "--locked", "--workspace", "--no-fail-fast"])
+        let all = ["test", "--locked", "--workspace", "--no-fail-fast"];
+        let mut wrong = cargo(&[&all[..], &["--all-targets"]].concat());
+        // Some examples say what the hooks are in a build without mistakes. So they have that one, as on GitHub.
+        wrong.append(&mut runs("cargo", &[&all[..], &["--doc"]].concat()));
+        wrong
     });
     let files = Tree::read(&root).map_err(|why| why.to_string())?;
     let reached = Rule::new(&here, &files).reach(&all, &change);
