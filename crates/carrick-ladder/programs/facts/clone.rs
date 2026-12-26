@@ -10,6 +10,10 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             otherwise_on_arm64: Some("the CPUs differ"),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-old",
                 args: &["old"],

@@ -53,7 +53,10 @@ fn a_number_is_a_clock_or_isnt() {
 /// asks real Linux.
 #[test]
 fn only_one_flag_says_until_when() {
-    for others in (1..u64::BITS).map(|bit| 1 << bit).chain([0, !1]) {
+    for others in [0, !1]
+        .into_iter()
+        .chain((1..u64::BITS).map(|bit| 1 << bit))
+    {
         for (flag, means) in [(0, SleepTime::HowLong), (1, SleepTime::UntilWhen)] {
             let flags = others | flag;
             assert_eq!(SleepTime::from_any_arg(flags), means, "flags {flags:#x}")

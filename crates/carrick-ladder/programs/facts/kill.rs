@@ -20,6 +20,11 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
+            may_never_end: Some("it waits for a child's group to go, or for its pipe"),
             ..Facts::of(Case {
                 name: "kill-groups",
                 args: &["groups"],

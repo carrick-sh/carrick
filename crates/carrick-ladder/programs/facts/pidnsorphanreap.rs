@@ -5,6 +5,7 @@ pub const PROGRAM: Program = Program::old(
     "pidnsorphanreap",
     &[Facts {
         due: Due::AlreadyIn(Slice(4)),
+        after: After::ends(&[exits(0), exits(101), ABORTS], "it panics if `fork` fails"),
         may_miss: &[NANOSLEEP],
         ..Facts::of(Case::plain("pidnsorphanreap"))
     }],
