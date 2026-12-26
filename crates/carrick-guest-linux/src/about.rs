@@ -308,19 +308,25 @@ impl<S: Sys> About<S> {
     pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
         self.all.with(at, |all, _| all.name)
     }
-    /// For the next program, which has this name and a new `memory`. The limits stay, getrlimit(2), and so does what the process says about
-    /// new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
+    /// For the next program, which has this name and a new `memory`. `before` was read from the old memory once before checking
+    /// whether the new program may run, so a concurrent `PR_SET_MDWE` can't slip between the check and the commit. The limits
+    /// stay, getrlimit(2), and so does what the process says about new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
     ///
     /// Whoever else is in the old memory keeps what that says.
     pub(crate) fn begin_again(
         &self,
         at: &mut At<'_, Top>,
         memory: Ref<OfTheMemory<S>>,
+        before: ItsMemory,
         name: ThreadName,
     ) {
         // Both at once: nobody else may see the old list because the new program lets everybody look.
         let old = self.all.with(at, |all, at| {
-            let old = all.memory.now(at);
+            let old = if wrong!(TheRuleIsReadTwice) {
+                all.memory.now(at)
+            } else {
+                before
+            };
             let mut next = old.for_another_program();
             if wrong!(ANewProgramLeavesNoCore) {
                 next.dumpable = old.dumpable

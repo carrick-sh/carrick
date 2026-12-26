@@ -229,6 +229,7 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
 
     /// Run up to `max_steps` basic blocks until a [`SoftMachineExit`] occurs.
     pub fn run(&mut self, max_steps: usize) -> Result<SoftMachineExit, EmitError> {
+        self.cpu.context().whole()?;
         let mut session = self.running();
         for _ in 0..max_steps {
             if let Some(exit) = session.step_with_kick(&|| false)? {
@@ -240,6 +241,14 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
             steps: max_steps,
             rip,
         })
+    }
+}
+
+impl<M: SoftMmuMemory> carrick_soft::GuardedCpu for SoftMachine<M> {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        self.cpu.context_mut().break_from_panic();
     }
 }
 
@@ -324,142 +333,137 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         host_kicked: &dyn Fn() -> bool,
         mut retired: impl FnMut(u64, u64),
     ) -> Result<ChainedLaunch, EmitError> {
-        let head_rip = self.machine.cpu.context().rip;
-        // This comes before an interrupt is delivered, too: whoever kicks wants the CPU as it is.
-        if !wrong!(KickWaitsForABlock) && host_kicked() {
-            return Ok(ChainedLaunch {
-                blocks: 0,
-                last_rip: head_rip,
-                exit: None,
-            });
-        }
         self.machine.cpu.context().whole()?;
-        let _ = self.machine.cpu.poll_apic_timer();
-
-        let ctx = self.machine.cpu.context();
-        // IRR still latches at the deadline. Apply the grace only at CPU recognition
-        // in CPL3. CPL0 and HLT must handle a ready timer at the usual boundary.
-        let bypass_timer_grace = ctx.cpl != 3 || ctx.halted;
-        if (ctx.rflags & RFLAGS_IF) != 0
-            && !ctx.interrupt_shadow
-            && let Some(vector) = self
-                .machine
-                .cpu
-                .context_mut()
-                .accept_eligible_apic_interrupt(bypass_timer_grace)
-        {
-            self.machine.cpu.context_mut().halted = false;
-            let _ = self.machine.cpu.apic_node().take_kick();
-            if let Some(exit) = deliver_external_interrupt(
-                self.machine.cpu.context_mut(),
-                &mut self.machine.mem,
-                vector,
-            ) {
-                return Ok(ChainedLaunch::unchained(head_rip, Some(exit)));
+        carrick_soft::guard_panic(self.machine, |machine| {
+            let head_rip = machine.cpu.context().rip;
+            // This comes before an interrupt is delivered, too: whoever kicks wants the CPU as it is.
+            if !wrong!(KickWaitsForABlock) && host_kicked() {
+                return Ok(ChainedLaunch {
+                    blocks: 0,
+                    last_rip: head_rip,
+                    exit: None,
+                });
             }
-        }
+            let _ = machine.cpu.poll_apic_timer();
 
-        if self.machine.cpu.context().halted {
-            let next_rip = self.machine.cpu.context().rip;
-            let rip = self.machine.cpu.context().halted_rip;
-            return Ok(ChainedLaunch::unchained(
-                head_rip,
-                handle_cpu_exit(
-                    &mut self.machine.cpu,
-                    &mut self.machine.mem,
-                    SoftCpuExit::Hlt { rip, next_rip },
-                    self.machine.hlt_wait_timeout,
-                    self.machine.wait_for_armed_timer,
-                    host_kicked,
-                ),
-            ));
-        }
-
-        let mut blocks = 0u64;
-        // The launch counts blocks in locals: the vCPU's running total, stored
-        // back as each block retires, and the total at which it next publishes.
-        // A publication inside a block (a counter read) only moves the published
-        // mark up, so the vCPU never holds back `BLOCK_TSC_FOLD_BLOCKS` or more.
-        let msrs = self.machine.cpu.context().msrs();
-        let mut retired_total = msrs.retired_blocks();
-        let mut publish_at = msrs.published_blocks() + BLOCK_TSC_FOLD_BLOCKS;
-        let (last_rip, exit) = loop {
-            let ctx = self.machine.cpu.context();
-            let (rip, cpl_before) = (ctx.rip, ctx.cpl);
-            // Translated code may follow links for as many blocks as the
-            // launch has left, and never past the next TSC fold (#3863): it
-            // counts them in its fuel and leaves when the fuel is spent.
-            let fuel = budget
-                .saturating_sub(blocks)
-                .min(publish_at.saturating_sub(retired_total))
-                .max(1);
-            // SAFETY: `RunningMachine::drop` parks the seat on every exit or unwind,
-            // and `handle_cpu_exit` parks before blocking in `HLT`.
-            let exit = unsafe {
-                self.machine
-                    .cpu
-                    .step_block_in_run_polled(&mut self.machine.mem, fuel)
-            };
-            // Before the clock hears of this block. Perhaps it was the clock that panicked.
-            self.machine.cpu.context().whole()?;
-            // The blocks this entry ran: its first, and those it chained to
-            // inside translated code, which the CPU already added to the
-            // vCPU's retired total (before any counter read of the launch).
-            let chained = self.machine.cpu.take_chained_blocks();
-            blocks += 1 + chained;
-            let msrs = self.machine.cpu.context().msrs();
-            retired_total = msrs.retired_blocks() + 1;
-            // Before the successor runs: its counter reads include this block.
-            msrs.set_retired_blocks(retired_total);
-            if retired_total >= publish_at {
-                msrs.publish_blocks();
-                publish_at = retired_total + BLOCK_TSC_FOLD_BLOCKS;
-            }
-            if cpl_before == 3 {
-                // A block ending in a syscall, software interrupt or fault also
-                // consumes the budget. Kernel execution and user returns cannot reload it.
-                // Chained blocks run at the launch's privilege level.
-                self.machine
+            let ctx = machine.cpu.context();
+            // IRR still latches at the deadline. Apply the grace only at CPU recognition
+            // in CPL3. CPL0 and HLT must handle a ready timer at the usual boundary.
+            let bypass_timer_grace = ctx.cpl != 3 || ctx.halted;
+            if (ctx.rflags & RFLAGS_IF) != 0
+                && !ctx.interrupt_shadow
+                && let Some(vector) = machine
                     .cpu
                     .context_mut()
-                    .lapic
-                    .account_user_blocks(1 + chained);
+                    .accept_eligible_apic_interrupt(bypass_timer_grace)
+            {
+                machine.cpu.context_mut().halted = false;
+                let _ = machine.cpu.apic_node().take_kick();
+                if let Some(exit) =
+                    deliver_external_interrupt(machine.cpu.context_mut(), &mut machine.mem, vector)
+                {
+                    return Ok(ChainedLaunch::unchained(head_rip, Some(exit)));
+                }
             }
-            let exit = exit?;
-            let ctx = self.machine.cpu.context();
-            // The start of the last block that ran.
-            let last = if chained == 0 {
-                rip
-            } else {
-                ctx.block_start_va
+
+            if machine.cpu.context().halted {
+                let next_rip = machine.cpu.context().rip;
+                let rip = machine.cpu.context().halted_rip;
+                return Ok(ChainedLaunch::unchained(
+                    head_rip,
+                    handle_cpu_exit(
+                        &mut machine.cpu,
+                        &mut machine.mem,
+                        SoftCpuExit::Hlt { rip, next_rip },
+                        machine.hlt_wait_timeout,
+                        machine.wait_for_armed_timer,
+                        host_kicked,
+                    ),
+                ));
+            }
+
+            let mut blocks = 0u64;
+            // The launch counts blocks in locals: the vCPU's running total, stored
+            // back as each block retires, and the total at which it next publishes.
+            // A publication inside a block (a counter read) only moves the published
+            // mark up, so the vCPU never holds back `BLOCK_TSC_FOLD_BLOCKS` or more.
+            let msrs = machine.cpu.context().msrs();
+            let mut retired_total = msrs.retired_blocks();
+            let mut publish_at = msrs.published_blocks() + BLOCK_TSC_FOLD_BLOCKS;
+            let (last_rip, exit) = loop {
+                let ctx = machine.cpu.context();
+                let (rip, cpl_before) = (ctx.rip, ctx.cpl);
+                // Translated code may follow links for as many blocks as the
+                // launch has left, and never past the next TSC fold (#3863): it
+                // counts them in its fuel and leaves when the fuel is spent.
+                let fuel = budget
+                    .saturating_sub(blocks)
+                    .min(publish_at.saturating_sub(retired_total))
+                    .max(1);
+                // SAFETY: `RunningMachine::drop` parks the seat on every exit or unwind,
+                // and `handle_cpu_exit` parks before blocking in `HLT`.
+                let exit = unsafe { machine.cpu.step_block_in_run_polled(&mut machine.mem, fuel) };
+                // Before the clock hears of this block. Perhaps it was the clock that panicked.
+                machine.cpu.context().whole()?;
+                // The blocks this entry ran: its first, and those it chained to
+                // inside translated code, which the CPU already added to the
+                // vCPU's retired total (before any counter read of the launch).
+                let chained = machine.cpu.take_chained_blocks();
+                blocks += 1 + chained;
+                let msrs = machine.cpu.context().msrs();
+                retired_total = msrs.retired_blocks() + 1;
+                // Before the successor runs: its counter reads include this block.
+                msrs.set_retired_blocks(retired_total);
+                if retired_total >= publish_at {
+                    msrs.publish_blocks();
+                    publish_at = retired_total + BLOCK_TSC_FOLD_BLOCKS;
+                }
+                if cpl_before == 3 {
+                    // A block ending in a syscall, software interrupt or fault also
+                    // consumes the budget. Kernel execution and user returns cannot reload it.
+                    // Chained blocks run at the launch's privilege level.
+                    machine
+                        .cpu
+                        .context_mut()
+                        .lapic
+                        .account_user_blocks(1 + chained);
+                }
+                let exit = exit?;
+                let ctx = machine.cpu.context();
+                // The start of the last block that ran.
+                let last = if chained == 0 {
+                    rip
+                } else {
+                    ctx.block_start_va
+                };
+                // Clear, then look: a kick or a latched interrupt that lands
+                // after this store leaves the attention word set, and the next
+                // chained edge returns here. One that landed before it is seen
+                // by the look below. (A word left set from before the launch
+                // costs its first entry one refused edge, then is cleared here.)
+                ctx.lapic.node_ref().clear_attention();
+                let follow = blocks < budget
+                    && matches!(exit, SoftCpuExit::Continue { .. })
+                    && machine.cpu.last_exit_plain()
+                    && !interrupt_recognizable(ctx)
+                    && !host_kicked();
+                if !follow {
+                    break (last, exit);
+                }
+                retired(last, ctx.rip);
             };
-            // Clear, then look: a kick or a latched interrupt that lands
-            // after this store leaves the attention word set, and the next
-            // chained edge returns here. One that landed before it is seen
-            // by the look below. (A word left set from before the launch
-            // costs its first entry one refused edge, then is cleared here.)
-            ctx.lapic.node_ref().clear_attention();
-            let follow = blocks < budget
-                && matches!(exit, SoftCpuExit::Continue { .. })
-                && self.machine.cpu.last_exit_plain()
-                && !interrupt_recognizable(ctx)
-                && !host_kicked();
-            if !follow {
-                break (last, exit);
-            }
-            retired(last, ctx.rip);
-        };
-        Ok(ChainedLaunch {
-            blocks,
-            last_rip,
-            exit: handle_cpu_exit(
-                &mut self.machine.cpu,
-                &mut self.machine.mem,
-                exit,
-                self.machine.hlt_wait_timeout,
-                self.machine.wait_for_armed_timer,
-                host_kicked,
-            ),
+            Ok(ChainedLaunch {
+                blocks,
+                last_rip,
+                exit: handle_cpu_exit(
+                    &mut machine.cpu,
+                    &mut machine.mem,
+                    exit,
+                    machine.hlt_wait_timeout,
+                    machine.wait_for_armed_timer,
+                    host_kicked,
+                ),
+            })
         })
     }
 }
@@ -494,9 +498,11 @@ impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
         // A vCPU that is not in its block loop holds no blocks back. If something has panicked, that may have been the clock.
         // Then nobody asks it again: a second panic would hide the first, or end the process. A CPU that goes on tells it
         // the next time.
-        let gone = cpu.context().broken.is_some() && !wrong!(BrokenCpuAsksTheTime);
+        let gone = cpu.context().is_broken() && !wrong!(BrokenCpuAsksTheTime);
         if !gone && !std::thread::panicking() {
-            cpu.context().msrs().publish_blocks();
+            carrick_soft::guard_panic(cpu.context_mut(), |ctx| {
+                ctx.msrs().publish_blocks();
+            });
         }
     }
 }
