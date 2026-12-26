@@ -7,7 +7,14 @@ use carrick_mem::{Leaves, Part, Shows};
 use carrick_sync::Until;
 use shared_tests::{dares, fork, glances, read, write};
 use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
-use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
+use std::{
+    env, fs,
+    fs::File,
+    ops::Range,
+    os::unix::fs::FileExt,
+    process,
+    sync::{Barrier, OnceLock},
+};
 
 mod pauses;
 mod random;
@@ -881,6 +888,56 @@ fn an_images_code_is_published_once() {
             let own = publishes(&files, all, Access::Write);
             assert_eq!(own, 1, "a page that somebody can write to")
         }
+    })
+}
+
+/// Two programs run a page of an image for the first time, each on its own CPU. One CPU is in the middle of publishing it when the
+/// other comes to it. That one can't know how far the first is, so it does the step too.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn two_publish_one_page_at_once() {
+    static FILES: OnceLock<Files> = OnceLock::new();
+    static MEET: Barrier = Barrier::new(2);
+    alone("objects::two_publish_one_page_at_once", || {
+        on(2, 32 << 20, 0, |cx| {
+            let is_first = cx.cpu.0 == 0;
+            if is_first {
+                let mut code = bytes_of(&Step::Call([1, 0, 0]).words()).to_vec();
+                code.resize(PAGE, 0);
+                let new = FILES.set(Files::new(&[('a', code)]));
+                assert!(new.is_ok(), "only this CPU makes them")
+            }
+            MEET.wait();
+            let files = FILES.get().expect("they are there");
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, 1), RUN);
+            let at = va(place(0));
+            let mut runs = || {
+                let touched = space.resolve(&mut cx.at, &cx.me, at, Access::Execute);
+                touched.expect("it may be run");
+                let (trap, regs) = space_tests::run(at);
+                assert!(matches!(trap, Trap::Syscall { .. }), "{OTHER}: {trap:?}");
+                assert_eq!(regs.call[0], 1, "{OTHER}")
+            };
+            const OTHER: &str = "it runs other code beside whoever publishes it";
+            if is_first {
+                let stays = || {
+                    MEET.wait();
+                    MEET.wait();
+                };
+                OneEach::during(Place::Publishes, stays, runs);
+            } else {
+                MEET.wait();
+                runs();
+                MEET.wait();
+            }
+            drop(space);
+            MEET.wait();
+            if is_first {
+                assert_eq!(FakeCpu::times_published(), 2, "each did the step")
+            }
+            cx.drain();
+        })
     })
 }
 

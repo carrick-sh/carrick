@@ -757,6 +757,8 @@ carrick_wire::mistakes! {
     ImageCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
     /// Each program that starts tells every CPU once more that an image's page is code. On arm64 that takes 128 instructions for a page.
     EachProgramPublishesAgain => ["carrick-ladder objects::an_images_code_is_published_once" says "a page of an image is published again"];
+    /// An image's page counts as published before it is. Another CPU that comes to it just then runs what its cache had there.
+    ItCountsAsPublishedTooEarly => ["carrick-ladder objects::two_publish_one_page_at_once" says "it runs other code beside whoever publishes it"];
     /// Another container of an image that is there already gets bits of its own, and so all its code is published again.
     EachLaunchForgetsWhatIsPublished => ["carrick-ladder objects::an_images_code_is_published_once" says "a page of an image is published again"];
     /// After a fork, whoever writes to shared memory gets a page of its own.

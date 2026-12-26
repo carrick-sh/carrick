@@ -563,6 +563,7 @@ pub(super) fn barrier() {
 }
 /// Whoever runs it finds out in the page table, and that orders the two.
 pub(super) fn publish_code(frame: Frame) {
+    OneEach::here_is(Place::Publishes);
     machine().published.fetch_add(1, Relaxed);
     // SAFETY: a whole frame each, there for ever, and nobody has a reference to plain bytes in them.
     let page = |at| unsafe { Racy::new(at, PAGE) };
