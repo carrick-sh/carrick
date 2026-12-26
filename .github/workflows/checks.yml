@@ -408,7 +408,8 @@ jobs:
     needs: what
     if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    # These machines differ by up to 1.4, and two parts took 590 seconds. Each test has a limit of its own.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
