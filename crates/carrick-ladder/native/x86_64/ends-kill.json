@@ -1,12 +1,12 @@
 {
   "program": "ends",
   "arch": "x86_64",
-  "program_sha256": "5613b9c5628a28e343152324a2e3bcc9529ed75fd9d27c3586036e9bb60db0d9",
+  "program_sha256": "0908e182d09f43838a47883f9bda454b567af7f937f0973e694a3aa7e67a2d9d",
   "args": [
     "kill",
     "2000"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 0
@@ -17,7 +17,7 @@
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "35155f02472c602dfb77cd6f76493f2b00738abdf8ac729f4c3720aa865dd134",
+    "by_sha256": "f79382bbab08ef9391136ce400e6c23bf3bd7297bbc61ea821420bc8223738e1",
     "noticed": [
       0,
       1,
