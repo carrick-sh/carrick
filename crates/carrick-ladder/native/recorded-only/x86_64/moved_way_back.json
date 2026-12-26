@@ -1,0 +1,34 @@
+{
+  "program": "moved_way_back",
+  "arch": "x86_64",
+  "program_sha256": "6aebf313ad2ce2a3a1057b988b7c0342d188f81e528e1bb5e2777becb6f9c78c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 90,
+  "stdout_sha256": "981cf03a0422635ffd21857f188d2456a0dbc9a6e7f4dd8d5415e98f4008b08a",
+  "stdout": "a program without SA_RESTORER moves the page where its handlers go back\n  it ends with 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6fe273368921190ba44283208803fd77321cfff1afa0b59b1bfb8070b24cbac4",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      157
+    ],
+    "unnoticed": []
+  }
+}

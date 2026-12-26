@@ -1,0 +1,29 @@
+{
+  "program": "kinds_in_frames",
+  "arch": "aarch64",
+  "program_sha256": "40255d685ed55eb2719e3faf9d13fa0f1e62933d5a91d97015d45bb3cc043594",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 37,
+  "stdout_sha256": "9213c0aeb589a679161853ed639dd5c5b82cc0aecc919ac270fbfe43248e0089",
+  "stdout": "this CPU's frames have no such words\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e9f2de619699bf63da508d2aae27972ec65be02d73267fd6cf97fa519dd4fc16",
+    "noticed": [
+      64,
+      135,
+      167
+    ],
+    "unnoticed": []
+  }
+}
