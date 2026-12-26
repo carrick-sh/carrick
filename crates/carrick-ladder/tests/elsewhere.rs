@@ -1,0 +1,125 @@
+//! Somebody else's kernel file, in a folder of their own, with our crates in it. They have our build script and nothing else that
+//! says where our files are.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use carrick::{Machine, System};
+use carrick_bare::HangLimit;
+use carrick_ladder::{
+    native::compare_run,
+    programs::named,
+    run::{on_carrick, on_linux, watched},
+};
+use carrick_linux::Features;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::Duration,
+};
+
+/// Far longer than either takes.
+const LIMIT: HangLimit = HangLimit::secs(120);
+const X86: bool = cfg!(target_arch = "x86_64");
+const TARGET: &str = if X86 {
+    "x86_64-unknown-none"
+} else {
+    "aarch64-unknown-none-softfloat"
+};
+const LEAF: &str = if X86 {
+    "carrick-cpu-x86"
+} else {
+    "carrick-cpu-arm64"
+};
+const MANIFEST: &str = r#"edition = "2024"
+[workspace]
+[profile.release]
+overflow-checks = true
+[dependencies]
+"#;
+/// What a kernel file for Linux programs needs beside its CPU's crate.
+const OF_LINUX: [&str; 4] = [
+    "carrick-guest-linux",
+    "carrick-kernel",
+    "carrick-linux-abi",
+    "carrick-wire",
+];
+
+fn ours() -> PathBuf {
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    ours.canonicalize().expect("our folder")
+}
+/// Builds their kernel file, which is only a package with these crates of ours. Its source is that of our own.
+fn build(name: &str, crates: &[&str]) -> (PathBuf, Output) {
+    let ours = ours();
+    let all = Path::new(env!("CARGO_TARGET_TMPDIR")).join("elsewhere");
+    let dir = all.join(name);
+    fs::create_dir_all(dir.join("src")).expect("a folder");
+    let mut manifest = format!("[package]\nname = {name:?}\n{MANIFEST}");
+    for one in crates {
+        manifest += &format!("{one} = {{ path = {:?} }}\n", ours.join("crates").join(one));
+    }
+    fs::write(dir.join("Cargo.toml"), manifest).expect("their manifest");
+    // Cargo doesn't know that another mistake is planted, so the script names it. With another one it's a new script.
+    let planted = env::var("CARRICK_PLANTED").unwrap_or_default();
+    let script = fs::read_to_string(ours.join("build/kernel-file.rs")).expect("our script");
+    let script = format!("{script}// Planted: {planted:?}\n");
+    fs::write(dir.join("build.rs"), script).expect("their copy of it");
+    // With the versions that we have, nothing has to come from the internet.
+    fs::copy(ours.join("Cargo.lock"), dir.join("Cargo.lock")).expect("our versions");
+    for source in ["main.rs", "kernel.rs"] {
+        let from = ours.join("crates/carrick-kernel-linux/src").join(source);
+        fs::copy(from, dir.join("src").join(source)).expect("our source");
+    }
+
+    let mut flags = Vec::new();
+    if !X86 {
+        flags.push("-C target-feature=+lse")
+    }
+    if cfg!(carrick_planted) {
+        flags.push("--cfg carrick_planted")
+    }
+    let built = Command::new(env!("CARGO"))
+        .current_dir(&dir)
+        .args(["build", "--release", "--offline", "--target", TARGET])
+        .arg("--target-dir")
+        .arg(all.join("target"))
+        .env("RUSTFLAGS", flags.join(" "))
+        .output();
+    let file = all.join("target").join(TARGET).join("release").join(name);
+    (file, built.expect("run cargo"))
+}
+
+/// It's linked as the CPU's crate says, wherever it lies itself. And then it runs a program.
+#[test]
+fn a_kernel_file_from_elsewhere() {
+    let crates = [&OF_LINUX[..], &[LEAF]].concat();
+    let (file, built) = build("their-kernel", &crates);
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        built.status.success(),
+        "no kernel file from elsewhere: {said}"
+    );
+    let kernel = fs::read(file).expect("a kernel");
+    carrick_bare::alone(LIMIT, move || {
+        let machine = Machine::builder(System::from_kernel_file(kernel)).memory(64 << 20);
+        let machine = watched(machine.start(LIMIT.time() / 2).expect("a machine"));
+        let hello = named("hello");
+        let did = on_carrick(&machine, Features::default(), hello).expect("it runs");
+        let record = on_linux(hello);
+        compare_run(&record, &record.kernel, &did).expect("as on Linux");
+        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+    })
+}
+
+/// They have forgotten the CPU's crate. Without a word from us the linker would put the kernel anywhere.
+#[test]
+fn a_kernel_file_without_its_cpu() {
+    let (_, built) = build("their-kernel-without-a-cpu", &OF_LINUX);
+    let said = String::from_utf8_lossy(&built.stderr);
+    let says = format!("A kernel file needs {LEAF} among its own dependencies");
+    assert!(said.contains(&says), "nobody says what is missing: {said}");
+    assert!(!built.status.success(), "the build goes on")
+}
