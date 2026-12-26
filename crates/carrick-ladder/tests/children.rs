@@ -7,7 +7,7 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::SLICES,
+    early::{Early, SLICES},
     meetings::{Meetings, Met, Place},
     named,
     native::{
@@ -18,7 +18,7 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
-    toy::InUse,
+    toy::{InUse, WAS_APART},
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
@@ -101,7 +101,18 @@ fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
 }
 /// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
 /// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
-fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwhile: impl FnMut()) {
+fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], meanwhile: impl FnMut()) {
+    does_as(&record(case), machine, case, places, meanwhile)
+}
+
+/// The same, for a case whose record is told.
+fn does_as(
+    linux: &NativeRecord,
+    machine: &Machine,
+    case: &Case,
+    places: &[Place],
+    mut meanwhile: impl FnMut(),
+) {
     let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
@@ -122,9 +133,8 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
     };
     waits.join().expect("it has told us").expect("we listen");
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
-    let linux = record(case);
     let here = RunDigest::of(status(output.end), out, err);
-    if let Err(why) = compare_run(&linux, &linux.kernel, &here) {
+    if let Err(why) = compare_run(linux, &linux.kernel, &here) {
         panic!(
             "{}: not as on Linux: {why:?}\n{}{}",
             case.name,
@@ -137,6 +147,18 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
 /// What Linux says to it.
 fn record(case: &Case) -> NativeRecord {
     record_of(case, host()).expect("its record")
+}
+
+/// A case of a slice that isn't done, and what Linux says to it.
+fn early(name: &str) -> (&'static Early, &'static Case, NativeRecord) {
+    let its = |early: &'static Early| {
+        let mut cases = early.run(host());
+        Some((early, cases.find(|case| case.name == name)?))
+    };
+    let (early, case) = SLICES.iter().find_map(its).expect("it runs already");
+    let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
+    let linux = early_record_of(case, host(), &now).expect("its record");
+    (early, case, linux)
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -772,6 +794,34 @@ fn old_programs_find_what_they_look_for() {
         }
     })
 }
+/// A program's first handler needs room for a signal's frame, and arm64's is longer than a page. The handler runs, and goes back to
+/// where its program was, though no two free frames of the machine are side by side.
+#[test]
+fn a_handler_needs_no_neighbours() {
+    alone(|| {
+        let (_, case, linux) = early("first_handler");
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let mut hoard = machine
+                .run(LaunchSpec {
+                    stdin: Stdin::Piped,
+                    stdout: Stdio::Piped,
+                    ..launch(programs::named("toy_hoards"), &[])
+                })
+                .expect("a launch");
+            let mut out = hoard.take_stdout().expect("a pipe");
+            out.read_exact(&mut [0]).expect("it says so");
+            does_as(&linux, &machine, case, &[], || ());
+            drop(hoard.take_stdin());
+            let end = hoard.wait().expect("it ends");
+            let were_apart = (How::Exited, WAS_APART);
+            let had = (end.how, end.code);
+            assert_eq!(had, were_apart, "two frames were side by side");
+            stop(machine);
+        }
+    })
+}
+
 /// This case, with another input than its own.
 fn gets(case: &Case, stdin: Stdin) -> LaunchSpec {
     LaunchSpec {
@@ -1021,19 +1071,8 @@ fn an_input_comes_through_a_named_pipe() {
         // 4. `hears_letters` over a named pipe: guest `O_NONBLOCK` (`EAGAIN`), `FIONREAD`, children sharing the same
         //    input, killed waiters, 200,000 bytes, and EOF match real Linux.
         {
-            let arch = host();
-            let (early, case) = SLICES
-                .iter()
-                .find_map(|early| {
-                    early
-                        .run(arch)
-                        .find(|case| case.name == "hears_letters")
-                        .map(|case| (early, case))
-                })
-                .expect("hears_letters case");
-            let image = ForCarrick::new(early, arch).expect("its image");
-            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
-            let linux = early_record_of(case, arch, &now).expect("its record");
+            let (early, case, linux) = early("hears_letters");
+            let image = ForCarrick::new(early, host()).expect("its image");
             for cpus in [1, 2] {
                 let fifo = TempFifo::new("hears-letters");
                 let (reader, writer) = open_fifo_pair(&fifo, false);
