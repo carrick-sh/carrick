@@ -342,6 +342,7 @@ pub trait State: Send + 'static {
     type Want: Copy + Debug + Send;  type Got: Send;  const NAME: &'static str;  const FIFO: bool = false;
     fn ready(&self, want: &Self::Want) -> bool;  // may look only at `self` and `want`
     fn take(&mut self, want: &Self::Want) -> Self::Got;
+    fn is_over(&self) -> bool { false }  // nobody who still waits can be `ready` any more, so nobody looks at the rest
 }
 impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `Drain`
     pub fn with<H: Level, R>(&self, at: &mut At<H>, f: impl FnOnce(&mut T, &mut At<L>) -> R) -> R;  // then grants
