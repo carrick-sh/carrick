@@ -1,0 +1,43 @@
+{
+  "program": "trees",
+  "arch": "aarch64",
+  "program_sha256": "f0d6d0fe97a459250702643265be1c59fc16f2ae85b992b786e9d314532b4060",
+  "args": [
+    "4 8 20"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 47,
+  "stdout_sha256": "d97119bf7e4d3e76c5021535745f4aa47e7fa1a9868b107e3b65f75c9bc5a810",
+  "stdout": "threads=4\nnodes=21420\neach_tree_was_whole=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c08254eba9c860534c157b39f002e654eaef45aeb5290e076b632507c30ff863",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}
