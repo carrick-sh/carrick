@@ -10,7 +10,7 @@ impl FromArg for SocketFamily {
     /// The first number that no family can have. Linux 6.12 says so: from here on it doesn't look at the type any more.
     fn from_arg(raw: u64) -> Option<SocketFamily> {
         const FAMILIES: u32 = 46;
-        (low_half(raw) < FAMILIES).then_some(SocketFamily(()))
+        (low_half(raw) < FAMILIES || wrong!(AnyNumberIsAFamily)).then_some(SocketFamily(()))
     }
 }
 /// The type of a socket, and beside it `SOCK_CLOEXEC` and `SOCK_NONBLOCK`. Any other bit is EINVAL, before anybody asks for the family.
@@ -22,9 +22,9 @@ pub struct SocketKind {
 impl SocketKind {
     /// Whether Linux has such a type. If not, that is EINVAL for each number that a family can have, and comes before the question whether
     /// there is that family *(record of `no_sockets`)*. Whether a family has this type, only the family could say.
-    pub const fn is_one(self) -> bool {
-        // `SOCK_PACKET` is the last one.
-        self.kind <= 10
+    pub fn is_one(self) -> bool {
+        const PACKET: u32 = 10;
+        self.kind <= PACKET && !(wrong!(ThePacketIsNoType) && self.kind == PACKET)
     }
 }
 impl OnlyHere for SocketKind {}

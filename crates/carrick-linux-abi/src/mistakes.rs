@@ -306,6 +306,11 @@ carrick_wire::mistakes! {
     LessThanNoRoomIsRoom => [
         "carrick-linux-abi how_much_room_there_is_for_groups" says "room for -1 groups",
         "carrick-ladder programs_from_the_manuals" says "getgroups: not as on Linux"];
+    /// A program asks for a family of sockets with a number that no Linux knows, and hears that this one lacks it. On Linux its type isn't
+    /// looked at then.
+    AnyNumberIsAFamily => ["carrick-linux-abi a_family_has_a_small_number" says "family 0x2e"];
+    /// `SOCK_PACKET` is the last type. Whoever counts one too few says EINVAL for it.
+    ThePacketIsNoType => ["carrick-linux-abi there_are_so_many_types" says "type 10 with 0o0"];
     /// socket(2) takes flags that Linux doesn't know, and only then looks for the family.
     ASocketTakesAnyFlag => [
         "carrick-linux-abi only_two_flags_stand_beside_a_type" says "a type of 0x10",
