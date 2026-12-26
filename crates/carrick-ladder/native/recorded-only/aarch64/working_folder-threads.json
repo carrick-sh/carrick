@@ -1,0 +1,38 @@
+{
+  "program": "working_folder",
+  "arch": "aarch64",
+  "program_sha256": "581615ddfbfbeaffe3a0550f4c961881b8c645ddd4c88c42ab3389e617cec6e0",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 130,
+  "stdout_sha256": "121d25973af417770f7890b2c4d5035b28dba8523ed50f7e7e1995ba9fecfac8",
+  "stdout": "a thread goes to /dev\n  the first thread is in 2\nit runs another program there\n  the new program is in 2\n    dev/null is there -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "efc675c663586aea023c2f17468759d6986e6e7372f049f27acb04843ea76249",
+    "noticed": [
+      17,
+      49,
+      56,
+      64,
+      98,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

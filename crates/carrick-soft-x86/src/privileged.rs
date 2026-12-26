@@ -41,6 +41,7 @@ const CR4_TSD: u64 = 1 << 2;
 const CR4_DE: u64 = 1 << 3;
 const CR4_PAE: u64 = 1 << 5;
 const CR4_PGE: u64 = 1 << 7;
+pub(crate) const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_UMIP: u64 = 1 << 11;
 const CR4_LA57: u64 = 1 << 12;
 const CR4_FSGSBASE: u64 = 1 << 16;

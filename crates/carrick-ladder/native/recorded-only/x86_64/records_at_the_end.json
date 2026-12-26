@@ -1,0 +1,32 @@
+{
+  "program": "records_at_the_end",
+  "arch": "x86_64",
+  "program_sha256": "5ecc083b57d458a21267dab73c90466f34e4ea8806f00b14dd74c8e5ed81504e",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 561,
+  "stdout_sha256": "3666795b11f24304f2f2f7e0d8f029bcab7caff844877e2754a5600d71e08166",
+  "stdout": "gettimeofday, 1 to 15 bytes in the last page\n  1 to 7 ....... -14\n  8 to 15 *+++++++ -14\n    only the first 8 written 8\n    nothing written 0\nwaitid, 1 to 27 bytes in the last page\n  1 to 3 ... -14\n  4 to 27 *+++*+++*+++++++++++++++ -14\n    whole numbers 111122223333333344445555 -14\nwaitid, 28 to 127 bytes in the last page\n  answered 0, and the child is gone 100\n  answered EFAULT, and the child is gone 0\n  other answer, or child still there 0\n  what the child did is there 100\n  only the 6 numbers written 100\n  nothing written 0\n  written behind byte 28 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ae151aa2444d97e03eb9213acf01ea2115ed0787b2ff4f724f90518ea289a851",
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      96,
+      247
+    ],
+    "unnoticed": []
+  }
+}
