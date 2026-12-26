@@ -1,7 +1,7 @@
 {
   "program": "other_stack",
   "arch": "aarch64",
-  "program_sha256": "1e25037bdd6e62a33c18cc0674f23203de9fb5b80989d929605b100b18f0bc9d",
+  "program_sha256": "a4d9209be97c21a51186d1b95f45db44cc49a8d6edbfb096f5c3caf42a71a6e5",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,10 +18,11 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "af18f23c4f37d1aeb9453c00135419d69851932f655258809a34e6621f160481",
+    "by_sha256": "6f43fb5905afaf784048ccd86cf666df48b5c48fffec2d2f8fc3ff0473344ce6",
     "noticed": [
       64,
       129,
+      131,
       132,
       134,
       135,
@@ -31,8 +32,6 @@
       222,
       260
     ],
-    "unnoticed": [
-      131
-    ]
+    "unnoticed": []
   }
 }
