@@ -138,57 +138,6 @@ fn leave() {
     GUEST[1].store(0, SeqCst);
 }
 
-/// Keeps `[addr, addr + len)` in RAM while the real arm64 CPU runs guest code.
-/// Fails loudly naming `RLIMIT_MEMLOCK` if `mlock(2)` is refused.
-fn lock_native_ram(addr: *mut libc::c_void, len: usize) {
-    if len == 0 {
-        return;
-    }
-    // SAFETY: `[addr, addr + len)` is the page-aligned private mapping owned by `GuestRam`.
-    if unsafe { libc::madvise(addr, len, libc::MADV_DONTFORK) } != 0 {
-        panic!(
-            "madvise({addr:?}, {len} bytes, MADV_DONTFORK) failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    for (advice, name) in [
-        (libc::MADV_NOHUGEPAGE, "MADV_NOHUGEPAGE"),
-        (libc::MADV_UNMERGEABLE, "MADV_UNMERGEABLE"),
-    ] {
-        // SAFETY: as above; `EINVAL` means the optional kernel feature is compiled out.
-        if unsafe { libc::madvise(addr, len, advice) } != 0 {
-            let err = std::io::Error::last_os_error();
-            assert_eq!(
-                err.raw_os_error(),
-                Some(libc::EINVAL),
-                "madvise({addr:?}, {len} bytes, {name}) failed: {err}"
-            );
-        }
-    }
-    // SAFETY: `[addr, addr + len)` is mapped and readable; `GuestRam::drop` unmaps and unlocks it.
-    if unsafe { libc::mlock(addr, len) } == 0 {
-        return;
-    }
-    let err = std::io::Error::last_os_error();
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid out-pointer for `getrlimit(RLIMIT_MEMLOCK)`.
-    let limit_info = if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut limit) } == 0 {
-        format!(
-            " (RLIMIT_MEMLOCK soft={}, hard={})",
-            limit.rlim_cur, limit.rlim_max
-        )
-    } else {
-        String::from(" (could not read RLIMIT_MEMLOCK)")
-    };
-    panic!(
-        "mlock({addr:?}, {len} bytes) failed: {err}{limit_info}; \
-         raise RLIMIT_MEMLOCK so the host cannot page out pages compared with the real CPU"
-    );
-}
-
 impl Machine {
     /// The host's CPU may run what is in `ram` now, and whoever faults there comes back.
     fn let_it_run(&self) {
@@ -201,7 +150,6 @@ impl Machine {
             libc::mprotect(host.as_ptr().cast(), len, all)
         };
         assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-        lock_native_ram(host.as_ptr().cast(), len);
         let range = host.as_ptr().addr()..host.as_ptr().addr() + len;
         // SAFETY: the range is mapped, and no thread runs there yet.
         unsafe { __clear_cache(host.as_ptr(), host.as_ptr().add(len)) };

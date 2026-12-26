@@ -23,24 +23,6 @@ const LINUX_SYS_WRITE: u64 = 1;
 const LINUX_SYS_GETPID: u64 = 39;
 const LINUX_SYS_EXIT_GROUP: u64 = 231;
 
-#[path = "support/memlock.rs"]
-mod memlock;
-
-/// Publishes native oracle bytes and locks the published code pages in RAM (`mlock(2)`),
-/// failing loudly with `RLIMIT_MEMLOCK` if the kernel refuses.
-fn publish_locked(jit: &mut JitCodeBuffer, code: &[u8]) -> u64 {
-    let entry = jit.publish(code).unwrap();
-    let start = (entry as usize) & !4095;
-    let end = ((entry as usize) + code.len() + 4095) & !4095;
-    let len = end - start;
-    // SAFETY: `[start, end)` is page-aligned inside `jit`'s private mapping, which `Drop` unmaps.
-    unsafe {
-        memlock::advise_private(start as *mut libc::c_void, len);
-        memlock::lock_pages(start as *const libc::c_void, len);
-    }
-    entry
-}
-
 const fn regs(eax: u32, ebx: u32, ecx: u32, edx: u32) -> CpuidRegs {
     CpuidRegs { eax, ebx, ecx, edx }
 }
@@ -1469,7 +1451,7 @@ fn differential_property_tests_match_native_host_x86_64_cpu() {
             native_code.extend_from_slice(s);
         }
 
-        let native_exec = publish_locked(&mut native_jit, &native_code);
+        let native_exec = native_jit.publish(&native_code).unwrap();
         // SAFETY: `native_code` is such a function, and `native_jit` keeps it. It touches only the state.
         unsafe {
             let run_fn: unsafe extern "sysv64" fn(*mut NativeDiffState) =
@@ -1860,7 +1842,7 @@ fn legacy_save_image_matches_native_x87_formats() {
         0x0f, 0xae, 0x8f, 0, 2, 0, 0, 0xc3,
     ];
     let mut jit = JitCodeBuffer::new(4096).unwrap();
-    let entry = publish_locked(&mut jit, &code);
+    let entry = jit.publish(&code).unwrap();
     let execute: unsafe extern "sysv64" fn(*mut NativeX87) =
         // SAFETY: `code` is such a function, and `jit` keeps it.
         unsafe { std::mem::transmute(entry as usize) };
@@ -2974,7 +2956,7 @@ fn native_avx_oracle(bytes: &[u8], image: [u8; 832], memory: bool) -> AvxOracle 
     code.extend_from_slice(&832u32.to_le_bytes());
     code.push(0xc3);
     let mut buffer = JitCodeBuffer::new(code.len()).unwrap();
-    let address = publish_locked(&mut buffer, &code);
+    let address = buffer.publish(&code).unwrap();
     // SAFETY: the caller selects register-only AVX encodings touching only
     // XMM/YMM and RAX/RCX/RDX. The thunk owns aligned xstate buffers, masks
     // native exceptions, and restores host xstate before returning to Rust.
@@ -3859,7 +3841,7 @@ fn native_scalar_oracle(bytes: &[u8], xmm: u128, gprs: [u64; 3]) -> ScalarOracle
     code.extend_from_slice(&512u32.to_le_bytes());
     code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x0f, 0xc3]); // fxrstor64 [rdi]; ret
     let mut buffer = JitCodeBuffer::new(code.len()).unwrap();
-    let address = publish_locked(&mut buffer, &code);
+    let address = buffer.publish(&code).unwrap();
     // SAFETY: the private callers supply only scalar/XMM0 instructions using
     // caller-saved registers and the owned operand. The thunk preserves host
     // xstate, balances the stack and keeps RDI as the record pointer.
@@ -4674,7 +4656,7 @@ fn x87_instructions_match_native_control_status_and_extended_registers() {
                 0xae, 0x06, 0x48, 0x0f, 0xae, 0x0a, 0xc3,
             ]);
             let mut jit = JitCodeBuffer::new(native.len()).unwrap();
-            let entry = publish_locked(&mut jit, &native);
+            let entry = jit.publish(&native).unwrap();
             // SAFETY: fixed wrapper preserves host FP state, all operands point
             // to live aligned images, and only the listed x87 instructions run.
             unsafe {
@@ -4857,7 +4839,7 @@ fn cmpxchg16b_locked_updates_are_atomic_against_native_peer() {
         let peer = scope.spawn(move || {
             let native = [&[0x53][..], &loop_bytes, &[0x5b, 0xc3]].concat();
             let mut jit = JitCodeBuffer::new(native.len()).unwrap();
-            let entry = publish_locked(&mut jit, &native);
+            let entry = jit.publish(&native).unwrap();
             ready_tx.send(()).unwrap();
             start_rx.recv_timeout(RETIRE_WAIT).unwrap();
             // SAFETY: the parent retains the aligned backing allocation until join.
@@ -4953,7 +4935,7 @@ fn x87_environment_load_save_matches_native_tags_and_exception_summary() {
             code.extend_from_slice(&save);
             code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x06, 0x48, 0x0f, 0xae, 0x0a, 0xc3]);
             let mut jit = JitCodeBuffer::new(code.len()).unwrap();
-            let entry = publish_locked(&mut jit, &code);
+            let entry = jit.publish(&code).unwrap();
             // SAFETY: aligned live images, nonwaiting capture, host restored
             // before returning to Rust, no native guest addresses.
             unsafe {
@@ -5013,7 +4995,7 @@ fn x87_fxrstor_fxsave_matches_native_with_pending_exceptions() {
             0xae, 0x0e, 0xc3,
         ];
         let mut jit = JitCodeBuffer::new(code.len()).unwrap();
-        let entry = publish_locked(&mut jit, &code);
+        let entry = jit.publish(&code).unwrap();
         // SAFETY: both operands are live aligned images; host restored before Rust.
         unsafe {
             let execute: unsafe extern "sysv64" fn(*mut u8, *mut u8) = std::mem::transmute(entry);
@@ -6280,7 +6262,7 @@ fn advertised_mmx_fxsave_image_matches_native() {
             native.extend_from_slice(bytes);
             native.extend_from_slice(&[0x48, 0x0f, 0xae, 0x06, 0x48, 0x0f, 0xae, 0x0a, 0xc3]);
             let mut jit = JitCodeBuffer::new(native.len()).unwrap();
-            let entry = publish_locked(&mut jit, &native);
+            let entry = jit.publish(&native).unwrap();
             // SAFETY: the fixed leaf touches only the live aligned images and
             // eight-byte operand; it restores host FP state before returning.
             unsafe {

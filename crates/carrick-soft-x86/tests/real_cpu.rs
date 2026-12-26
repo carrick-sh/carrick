@@ -54,9 +54,6 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-#[path = "support/memlock.rs"]
-mod memlock;
-
 /// Both have the same 8 MiB here: first the code, and data in the last 2. An address of 32 bits reaches it.
 const BASE: u64 = 0x5000_0000;
 const BIG_PAGE: u64 = 2 << 20;
@@ -157,17 +154,6 @@ impl Host {
             )
         };
         assert_eq!(window as u64, BASE, "somebody else has this address");
-        let host = Host {
-            // SAFETY: it stays mapped until `drop`, `at` lends no part for longer, and nobody has a reference to it.
-            window: unsafe { Racy::new(NonNull::new(window.cast()).unwrap(), WINDOW) },
-            _one: one,
-        };
-        // SAFETY: `BASE..BASE + WINDOW` is a page-aligned private mapping owned by `host`.
-        unsafe { memlock::advise_private(BASE as *mut _, WINDOW) };
-        // Lock the pages both CPUs inspect (`FIXED` + `DATA`, plus `NATIVE`) while leaving `HOLE`
-        // unlocked so `protect()` can make `HOLE` `PROT_NONE`. Code pages are locked in `load()`.
-        host.lock(FIXED, PAGE as usize + DATA_LEN);
-        host.lock(NATIVE, PAGE as usize);
         // SAFETY: it only asks.
         let more = unsafe { libc::getauxval(libc::AT_HWCAP2) };
         assert!(more & 2 != 0, "this host's kernel doesn't allow WRFSBASE");
@@ -181,17 +167,11 @@ impl Host {
                 assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
             }
         }
-        host
-    }
-    /// Locks `[at, at + len)` inside the host window into RAM (`mlock(2)`).
-    fn lock(&self, at: u64, len: usize) {
-        let end = at.checked_add(len as u64).unwrap();
-        assert!(
-            BASE <= at && end <= BASE + WINDOW as u64,
-            "lock range {at:#x}..{end:#x} lies outside the host window"
-        );
-        // SAFETY: `[at, at + len)` lies within `self`'s live mapping and is not `PROT_NONE`.
-        unsafe { memlock::lock_pages(at as *const _, len) };
+        Host {
+            // SAFETY: it stays mapped until `drop`, `at` lends no part for longer, and nobody has a reference to it.
+            window: unsafe { Racy::new(NonNull::new(window.cast()).unwrap(), WINDOW) },
+            _one: one,
+        }
     }
     /// From here on, two pages are as the guest has them: one is gone, and one stays as it is.
     fn protect(&self) {
@@ -234,7 +214,6 @@ impl Host {
                 "wrgsbase rax",
                 "push qword ptr [{flags}]",
                 "popfq",
-                "mov rax, [{gpr}]",
                 "mov rcx, [{gpr} + 8]",
                 "mov rdx, [{gpr} + 16]",
                 "mov rbx, [{gpr} + 24]",
@@ -250,6 +229,11 @@ impl Host {
                 "mov r13, [{gpr} + 104]",
                 "mov r14, [{gpr} + 112]",
                 "mov r15, [{gpr} + 120]",
+                // Touch the read-only page immediately before entering the guest instruction so a
+                // forbidden write to `FIXED` sees `P=1` (error 7) rather than `P=0` (error 6) if
+                // the kernel swapped it out, discarded its PTE, or marked it for NUMA balancing.
+                "mov al, byte ptr [{fixed}]",
+                "mov rax, [{gpr}]",
                 "jmp qword ptr [{entry}]",
                 "2:",
                 "mov [{gpr}], rax",
@@ -297,6 +281,7 @@ impl Host {
                 fs = const FS,
                 gs = const GS,
                 gpr = const GPR,
+                fixed = const FIXED,
                 entry = const ENTRY,
                 out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
                 out("r8") _, out("r9") _, out("r10") _, out("r11") _,
@@ -1245,12 +1230,10 @@ fn differences(case: &Case, soft: (&Regs, &Data), real: (&Regs, &Data)) -> Optio
     (!text.is_empty()).then(|| format!("{}:{text}", case.text()))
 }
 
-/// Puts the code of every case where both find it, and locks the loaded code pages in RAM.
+/// Puts the code of every case where both find it.
 fn load(all: &[Case], host: &Host, guest: &Guest) {
-    let mut end = BASE;
     for case in all {
         assert!(case.at + SLOT <= FIXED, "too much code");
-        end = end.max(case.at + SLOT);
         let mut code = case.bytes.clone();
         if let InsnClass::ControlFlow(_) = classify(&case.bytes, 0).unwrap().class {
             code.extend(JUMPED_OVER);
@@ -1264,8 +1247,6 @@ fn load(all: &[Case], host: &Host, guest: &Guest) {
         code.extend(bytes_of(&(BACK as u32)));
         host.at(case.at, code.len()).copy_from(&code);
     }
-    let len = ((end - BASE) as usize).div_ceil(PAGE as usize) * PAGE as usize;
-    host.lock(BASE, len);
 }
 
 #[test]
@@ -2604,13 +2585,19 @@ fn popf_and_popfq_at_cpl3_match_the_real_cpu() {
     );
 }
 
-/// If the host pages out `FIXED` (a `PROT_READ` page), a write to it faults with `P=0`
-/// (error 6) on the real CPU instead of `P=1` (error 7). Locking the window's pages with
-/// `mlock(2)` prevents reclaim and keeps the real CPU's `#PF` error code equal to the engine's,
-/// whether or not the test wrote `FIXED` before `protect()`.
+/// If the host evicts `FIXED` (a `PROT_READ` page) before a forbidden write to it, the real CPU
+/// raises `#PF` with `P=0` (error 6) instead of `P=1` (error 7) because Linux does not page in a
+/// non-writable VMA on a write fault. Reading one byte of `FIXED` immediately before entering the
+/// guest instruction brings `FIXED` back in with `P=1` on every run—covering swap reclaim
+/// (`MADV_PAGEOUT`), PTE discard (`MADV_DONTNEED`, which also forces `P=0` on swapless hosts), and
+/// NUMA balancing marks—without needing any `RLIMIT_MEMLOCK` budget.
 #[test]
-fn a_readonly_page_stays_in_memory_under_pageout() {
-    for write_fixed in [true, false] {
+fn a_readonly_page_is_present_after_pageout() {
+    let mut wrong = Vec::new();
+    for (fill, advice, advice_name) in [
+        (0x5au8, libc::MADV_PAGEOUT, "MADV_PAGEOUT"),
+        (0x00u8, libc::MADV_DONTNEED, "MADV_DONTNEED"),
+    ] {
         let host = Host::new();
         let mut guest = Guest::new();
         // `LOCK ADC qword ptr [RBX], RAX` — the instruction from #5081.
@@ -2622,11 +2609,9 @@ fn a_readonly_page_stays_in_memory_under_pageout() {
             at: BASE,
         };
         load(std::slice::from_ref(&case), &host, &guest);
-        if write_fixed {
-            let fixed = [0x5au8; PAGE as usize];
-            guest.at(FIXED, fixed.len()).copy_from(&fixed);
-            host.at(FIXED, fixed.len()).copy_from(&fixed);
-        }
+        let fixed = [fill; PAGE as usize];
+        guest.at(FIXED, fixed.len()).copy_from(&fixed);
+        host.at(FIXED, fixed.len()).copy_from(&fixed);
         host.protect();
 
         let mut cpu = SoftCpu::new(&guest.extents).unwrap();
@@ -2645,135 +2630,72 @@ fn a_readonly_page_stays_in_memory_under_pageout() {
         before.fp[..2].copy_from_slice(bytes_of(&0x37fu16));
         before.fp[24..28].copy_from_slice(bytes_of(&0x1f80u32));
 
-        let mut ask = |stage: &str| {
+        let mut ask = |stage: &str, evict_before_real: bool| -> bool {
             let (mut soft, mut real) = (before, before);
             let ours = match run(&mut cpu, &mut guest, &case, &mut soft) {
                 Ended::Fault(fault) => Some(fault),
                 other @ (Ended::Done | Ended::Lacks | Ended::Otherwise(_)) => {
-                    panic!("{stage} (write_fixed={write_fixed}): engine did not fault: {other:?}")
+                    panic!("{stage} ({advice_name}): engine did not fault: {other:?}")
                 }
             };
+            assert_eq!(
+                ours.unwrap().error,
+                7,
+                "{stage} ({advice_name}): expected P=1 W=1 U=1 (7)"
+            );
+            if evict_before_real {
+                // Force `FIXED` out right before `host.run` enters the real CPU.
+                // SAFETY: `FIXED` is a mapped page in `host`'s window; `MADV_PAGEOUT` preserves
+                // contents via swap, and `MADV_DONTNEED` is used only when `FIXED` is all zeros.
+                let advised = unsafe { libc::madvise(FIXED as *mut _, PAGE as usize, advice) };
+                assert_eq!(
+                    advised,
+                    0,
+                    "madvise(FIXED, {advice_name}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
             let theirs = host.run(case.at, &mut real);
             let after = |fault, regs| After {
                 fault,
                 regs,
                 data: data.clone(),
             };
-            let compared = compare(
+            match compare(
                 &case,
                 (&before, &data),
                 after(ours, soft),
                 after(theirs, real),
                 Maker::of_this_cpu(),
                 None,
-            );
-            assert_eq!(
-                compared,
-                Ok(Alike::Yes),
-                "{stage} (write_fixed={write_fixed}) on {}",
-                cpu_name()
-            );
-            assert_eq!(
-                ours.unwrap().error,
-                7,
-                "{stage} (write_fixed={write_fixed}): expected P=1 W=1 U=1 (7)"
-            );
+            ) {
+                Ok(Alike::Yes) => true,
+                other => {
+                    wrong.push(format!("{stage} ({advice_name}): {other:?}"));
+                    false
+                }
+            }
         };
 
-        ask("before MADV_PAGEOUT");
-
-        // SAFETY: `FIXED` is a mapped page in `host`'s window; `MADV_PAGEOUT` is non-destructive.
-        let advised = unsafe { libc::madvise(FIXED as *mut _, PAGE as usize, libc::MADV_PAGEOUT) };
-        let advise_err = std::io::Error::last_os_error();
-
-        ask("after MADV_PAGEOUT");
-
-        // On Linux 5.4+, `madvise(MADV_PAGEOUT)` refuses locked pages with `EINVAL`, and
-        // `mincore(2)` confirms every page both CPUs look at (code, `FIXED`, `DATA`) stayed
-        // resident even on hosts without swap.
         assert!(
-            advised == -1 && advise_err.raw_os_error() == Some(libc::EINVAL),
-            "expected MADV_PAGEOUT on locked FIXED (write_fixed={write_fixed}) to fail with EINVAL, \
-             got ret={advised} ({advise_err})"
+            ask("before eviction", false),
+            "before eviction ({advice_name}) failed on {}: {}",
+            cpu_name(),
+            wrong.join("\n")
         );
-        for (name, addr, len) in [
-            ("code", BASE, PAGE as usize),
-            ("FIXED", FIXED, PAGE as usize),
-            ("DATA", DATA, DATA_LEN),
-        ] {
-            // SAFETY: `[addr, addr + len)` is a mapped, locked region in `host`'s window.
-            let res = unsafe { libc::madvise(addr as *mut _, len, libc::MADV_PAGEOUT) };
-            let err = std::io::Error::last_os_error();
-            assert!(
-                res == -1 && err.raw_os_error() == Some(libc::EINVAL),
-                "expected MADV_PAGEOUT on locked {name} to fail with EINVAL, got ret={res} ({err})"
-            );
-            let pages = len / PAGE as usize;
-            let mut resident = vec![0u8; pages];
-            // SAFETY: `resident` has one byte per page in `[addr, addr + len)`.
-            let got = unsafe { libc::mincore(addr as *mut _, len, resident.as_mut_ptr()) };
-            assert_eq!(
-                got,
-                0,
-                "mincore({name}): {}",
-                std::io::Error::last_os_error()
-            );
-            assert!(
-                resident.iter().all(|&b| b & 1 != 0),
-                "{name} has non-resident pages after MADV_PAGEOUT: {resident:x?}"
-            );
+        for _ in 0..8 {
+            if !ask("after forced eviction", true) {
+                break;
+            }
         }
+        let mut back = [0u8; PAGE as usize];
+        host.at(FIXED, back.len()).copy_to(&mut back);
+        assert_eq!(back, fixed, "FIXED contents changed across {advice_name}");
     }
-}
-
-/// If the kernel refuses `mlock(2)` because of `RLIMIT_MEMLOCK`, `Host::new()` must fail loudly
-/// naming `RLIMIT_MEMLOCK` rather than running silently with unlocked pages.
-#[test]
-fn refused_mlock_names_rlimit_memlock() {
-    const CHILD: &str = "CARRICK_TEST_ZERO_MEMLOCK";
-    if std::env::var_os(CHILD).is_none() {
-        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let has_cap_ipc_lock = status
-            .lines()
-            .find_map(|l| l.strip_prefix("CapEff:"))
-            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-            .is_some_and(|caps| caps & (1 << 14) != 0);
-        if has_cap_ipc_lock {
-            // `mlock(2)`: CAP_IPC_LOCK bypasses RLIMIT_MEMLOCK, so zeroing it cannot trigger refusal.
-            return;
-        }
-        let end = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "refused_mlock_names_rlimit_memlock",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&end.stderr);
-        assert!(
-            !end.status.success(),
-            "child succeeded despite RLIMIT_MEMLOCK=0:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("RLIMIT_MEMLOCK") && stderr.contains("mlock("),
-            "expected failure to name mlock and RLIMIT_MEMLOCK, got:\n{stderr}"
-        );
-        return;
-    }
-    let zero = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: lowering the current process's own RLIMIT_MEMLOCK to 0 is always permitted.
-    let set = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const zero) };
-    assert_eq!(
-        set,
-        0,
-        "setrlimit(RLIMIT_MEMLOCK, 0): {}",
-        std::io::Error::last_os_error()
+    assert!(
+        wrong.is_empty(),
+        "read-only page mismatch on {}:\n{}",
+        cpu_name(),
+        wrong.join("\n")
     );
-    let _host = Host::new();
 }
