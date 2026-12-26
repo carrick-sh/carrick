@@ -6,7 +6,7 @@ use crate::soft_arm64::NO_MACHINE;
 use carrick_wire::{Planted, wrong};
 use std::{
     collections::BTreeSet,
-    fs, io, mem,
+    env, fs, io, mem,
     path::{Component, Path, PathBuf},
 };
 
@@ -119,6 +119,10 @@ pub struct Test {
     there: Vec<String>,
     /// It's ignored if one of these does.
     ignored: Vec<Ignore>,
+    /// Its function, without comments. So two of them can be compared.
+    pub code: String,
+    /// Why no planted mistake names it, if a line above it says so: `/// No mistake: ` and the reason.
+    pub no_mistake: Option<String>,
 }
 /// The program that cargo builds a test into, with those beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +199,16 @@ impl Test {
             .flat_map(|on| [on, on.released()])
             .any(|on| self.runs(on.with_mistakes()) && !self.runs(on))
     }
+    /// Does a build with planted mistakes run it on this machine?
+    pub fn runs_here(&self) -> bool {
+        self.runs(Build::ordinary(env::consts::OS, env::consts::ARCH).with_mistakes())
+    }
+    /// Has any build of ours it, and runs it?
+    pub fn runs_somewhere(&self) -> bool {
+        let builds = ALL.into_iter().flat_map(|on| [on, on.released()]);
+        let mut builds = builds.flat_map(|on| [on, on.with_mistakes()]);
+        builds.any(|on| self.runs(on))
+    }
     /// Without its package.
     pub fn path(&self) -> &str {
         self.name.split_once(' ').map_or("", |(_, path)| path)
@@ -208,8 +222,14 @@ struct Attributes {
     there: Vec<String>,
     ignored: Vec<Ignore>,
     path: Option<String>,
+    no_mistake: Option<String>,
 }
 impl Attributes {
+    fn take_comment(&mut self, comment: &str) {
+        if let Some(why) = comment.strip_prefix("/// No mistake: ") {
+            self.no_mistake = Some(why.trim().to_owned()).filter(|why| !why.is_empty())
+        }
+    }
     fn take(&mut self, attribute: &str) {
         let within = |name| Some(inside(attribute.strip_prefix(name)?));
         if attribute == "test" {
@@ -308,13 +328,18 @@ fn read(
 ) -> io::Result<()> {
     let text = fs::read_to_string(file)
         .map_err(|why| io::Error::new(why.kind(), format!("{}: {why}", file.display())))?;
-    let mut lines = text.lines().zip(1..);
+    let within = begin_within_words(&text);
+    let mut lines = (text.lines().zip(1..))
+        .zip(&within)
+        .filter(|(_, within)| !**within || wrong!(WordsAreCode))
+        .map(|(line, _)| line);
     let (mut now, mut around) = (whole, Vec::new());
     let mut attributes = Attributes::default();
     while let Some((line, number)) = lines.next() {
         let mut code = line.trim().to_owned();
         let indent = line.len() - line.trim_start().len();
         if code.is_empty() || code.starts_with("//") {
+            attributes.take_comment(&code);
             continue;
         }
         if code == "}" && now.indent == Some(indent) {
@@ -352,6 +377,7 @@ fn read(
             there: mut its,
             ignored,
             path,
+            no_mistake,
         } = mem::take(&mut attributes);
         let item = match without_visibility(&code) {
             // It's in `carrick-guest-linux`, and leaves them out where `carrick-kernel` borrows the file.
@@ -409,10 +435,98 @@ fn read(
                 of: now.of.clone(),
                 there,
                 ignored,
+                code: function(&text, &within, number),
+                no_mistake,
             })
         }
     }
     Ok(())
+}
+/// The function that begins in this line, the first one being 1, without its comments. rustfmt has put its last brace below its first word.
+fn function(text: &str, within: &[bool], number: usize) -> String {
+    let mut code = String::new();
+    let mut end = None;
+    for (line, within) in text.lines().zip(within).skip(number - 1) {
+        if *within {
+            code += line;
+            code.push('\n');
+            continue;
+        }
+        let its = line.trim();
+        let left = line.len() - line.trim_start().len();
+        let end = *end.get_or_insert(left);
+        if !its.starts_with("//") {
+            code += its;
+            code.push('\n')
+        }
+        if left == end && its.ends_with('}') {
+            break;
+        }
+    }
+    code
+}
+/// Which lines begin within a string that began further up. Such a string can hold a whole source file, and that isn't ours.
+fn begin_within_words(text: &str) -> Vec<bool> {
+    /// What ends the string that we are in: a quote and so many `#`. A plain one has none, and a backslash hides its next character.
+    enum Now {
+        Code,
+        Plain,
+        Raw(String),
+    }
+    let mut now = Now::Code;
+    let mut all = Vec::new();
+    for line in text.lines() {
+        all.push(!matches!(now, Now::Code));
+        let mut rest = line;
+        loop {
+            let after = |at: usize| rest.get(at..).unwrap_or("");
+            (now, rest) = match now {
+                Now::Code => {
+                    let Some(at) = rest.find(['"', '\'', '/']) else {
+                        now = Now::Code;
+                        break;
+                    };
+                    let (before, its) = rest.split_at(at);
+                    if its.starts_with("//") {
+                        now = Now::Code;
+                        break;
+                    }
+                    let letter = before.trim_end_matches('#');
+                    if its.starts_with('"') && letter.ends_with('r') {
+                        let marks = before.len() - letter.len();
+                        (Now::Raw(format!("\"{}", "#".repeat(marks))), after(at + 1))
+                    } else if its.starts_with('"') {
+                        (Now::Plain, after(at + 1))
+                    } else if its.starts_with("'\\") || its.starts_with("'\"'") {
+                        (Now::Code, after(at + 3))
+                    } else {
+                        // The quote of a lifetime, or of a letter that is no quote itself.
+                        (Now::Code, after(at + 1))
+                    }
+                }
+                Now::Plain => match rest.find(['"', '\\']) {
+                    None => {
+                        now = Now::Plain;
+                        break;
+                    }
+                    Some(at) if after(at).starts_with('"') => (Now::Code, after(at + 1)),
+                    // It hides one character, and at the end of a line that is the end.
+                    Some(at) => {
+                        let hidden = after(at + 1).chars().next().map_or(0, char::len_utf8);
+                        (Now::Plain, after(at + 1 + hidden))
+                    }
+                },
+                Now::Raw(end) => match rest.find(&end) {
+                    None => {
+                        now = Now::Raw(end);
+                        break;
+                    }
+                    Some(at) => (Now::Code, after(at + end.len())),
+                },
+            }
+        }
+    }
+    all
 }
 /// `a/../b` is `b`, as git writes it.
 fn without_dots(path: &Path) -> PathBuf {

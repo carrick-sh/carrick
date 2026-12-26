@@ -29,7 +29,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
-            Ordering::{Acquire, Relaxed, Release},
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
     },
     thread,
@@ -356,12 +356,27 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
     static GOING: AtomicU32 = AtomicU32::new(0);
     static LOOKING: AtomicBool = AtomicBool::new(false);
     static MET: AtomicU32 = AtomicU32::new(0);
+    static HERE: Barrier = Barrier::new();
+    /// Waits for the other thread without sleeping. Neither has a timer on this CPU's clock here: before the first round
+    /// none has one yet, and after `sleep_until` each CPU has already ticked its own clock before taking a thread from the
+    /// queue.
+    ///
+    /// Sleeping on a short timer here (as [`meet`] does) would let a CPU wake from its alarm while nobody is looking, and
+    /// under `WorksBeforeItAsks` claim its thread while the run queue still counts that CPU asleep; if the other CPU then
+    /// sleeps before the woken thread is queued, the idle check notices that thread first instead of `IDLE` (#5079).
+    fn both_here() {
+        let met = HERE.come(2, || {
+            thread::yield_now();
+            true
+        });
+        assert!(met, "both threads meet")
+    }
     fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>, sets_the_time: bool) {
-        meet(at, me);
+        both_here();
         if sets_the_time {
             WAKES.store(FakeCpu::now().0 + AN_HOUR, Relaxed)
         }
-        meet(at, me);
+        both_here();
         GOING.fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
         sleep_until(at, me, WAKES.load(Relaxed));
         assert!(!LOOKING.load(Acquire), "{STAYS}")
@@ -370,11 +385,13 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
         first: |row| {
             let other = row.launch(0);
             (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me, true));
+            both_here();
             row.end_of(&other);
             assert_eq!(MET.load(Relaxed), ROUNDS, "how often they met")
         },
         program: |cx, _| {
             (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me, false));
+            both_here();
             Err(StartError::BadProgram)
         },
         audit: || {
@@ -383,8 +400,12 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
             }
             GOING.store(0, Relaxed);
             LOOKING.store(true, Release);
+            let other = CpuId(1 - FakeCpu::cpu().id.0);
+            while !FakeCpu::sleeps(other) {
+                thread::yield_now()
+            }
             FakeCpu::skip_to(Ticks(WAKES.load(Relaxed)));
-            while (0..2).any(|cpu| FakeCpu::sleeps(CpuId(cpu))) {
+            while FakeCpu::sleeps(other) {
                 thread::yield_now()
             }
             let ends = FakeCpu::now().0 + STAYS_FOR;
@@ -400,23 +421,28 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
 }
 const STAYS: &str = "a CPU has left, and another one looks at everything";
 
-/// One CPU's alarm rings, and just then the other one goes to sleep, as the last. The first has woken, but hasn't
-/// said so. It may have seen that nobody looks at anything yet. So it has to look again when it says so.
+/// First, one CPU sleeps on an alarm an hour ahead while the other sleeps with none, so the last CPU to sleep has to
+/// check the other's clock (`OnlyItsOwnClockCounts`), and `audit` skips the clock to wake it. Then, one CPU's alarm
+/// rings, and just then the other one goes to sleep, as the last. The first has woken, but hasn't said so. It may have
+/// seen that nobody looks at anything yet. So it has to look again when it says so.
 ///
-/// **This proves the rule only with the planted mistake,** which waits between the two looks until a check has begun.
-/// Nothing holds a CPU up there otherwise. If somebody really takes the second look away, that goes unnoticed about
-/// every other time. And how often a check begins just as a CPU wakes is up to the host, so this only prints it.
+/// **This proves the second rule only with the planted mistake,** which waits between the two looks until a check has
+/// begun. Nothing holds a CPU up there otherwise. If somebody really takes the second look away, that goes unnoticed
+/// about every other time. And how often a check begins just as a CPU wakes is up to the host, so this only prints it.
 ///
 /// Not for Miri: there they never met in the few rounds that it has time for.
 #[test]
 fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
     /// Half of them are for a CPU that takes long to say so.
     const ROUNDS: u32 = 200;
+    const AN_HOUR: u64 = 3_600 * FakeCpu::HZ;
     const SOON: u64 = FakeCpu::HZ / 10_000;
     static MET: AtomicU32 = AtomicU32::new(0);
     /// Which CPU the program sleeps on, and until when.
     static SLEEPS_ON: AtomicU32 = AtomicU32::new(0);
     static WAKES: AtomicU64 = AtomicU64::new(0);
+    /// The program is on its way to sleep until an hour ahead while the first thread sleeps with no alarm.
+    static WAITING_ALONE: AtomicBool = AtomicBool::new(false);
     static LOOKING: AtomicBool = AtomicBool::new(false);
     fn has_woken() -> bool {
         FakeCpu::now().0 >= WAKES.load(Relaxed) && !FakeCpu::sleeps(CpuId(SLEEPS_ON.load(Relaxed)))
@@ -424,6 +450,21 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
     let it = Test {
         first: |row| {
             let other = row.launch(0);
+            // Make the other CPU sleep first with an alarm an hour ahead, then sleep last with no alarm.
+            meet(row.at, row.me);
+            while !WAITING_ALONE.load(Acquire) {
+                thread::yield_now()
+            }
+            let sleeps_on = CpuId(SLEEPS_ON.load(Relaxed));
+            while !FakeCpu::sleeps(sleeps_on) {
+                thread::yield_now()
+            }
+            let got = token().wait(row.at, row.me, 1, Until::default());
+            got.expect("nobody kills it");
+            assert!(
+                !WAITING_ALONE.load(Acquire),
+                "the check didn't run while the other CPU held the alarm"
+            );
             for round in 0..ROUNDS {
                 meet(row.at, row.me);
                 meet(row.at, row.me);
@@ -445,6 +486,13 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
             println!("a check began {met} times of {ROUNDS} just as a CPU woke");
         },
         program: |cx, _| {
+            meet(&mut cx.at, &cx.me);
+            SLEEPS_ON.store(FakeCpu::cpu().id.0, Relaxed);
+            WAKES.store(FakeCpu::now().0 + AN_HOUR, Relaxed);
+            WAITING_ALONE.store(true, Release);
+            sleep_until(&mut cx.at, &cx.me, WAKES.load(Relaxed));
+            let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
+            got.expect("nobody kills it");
             for _ in 0..ROUNDS {
                 meet(&mut cx.at, &cx.me);
                 SLEEPS_ON.store(FakeCpu::cpu().id.0, Relaxed);
@@ -458,7 +506,9 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
             Err(StartError::BadProgram)
         },
         audit: || {
-            if has_woken() {
+            if WAITING_ALONE.swap(false, AcqRel) {
+                FakeCpu::skip_to(Ticks(WAKES.load(Relaxed)));
+            } else if has_woken() {
                 LOOKING.store(true, Release);
                 MET.fetch_add(1, Relaxed);
                 // Long enough for the other CPU to go on.

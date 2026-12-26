@@ -16,12 +16,13 @@
 //!     Ok(())
 //! }
 //! ```
-use crate::linux::Early;
-use carrick_arch::{PAGE, Pages, UserVa};
+use crate::{CpuOf, LinuxRegs, linux::Early};
+use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber, Gives,
-    InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitsFor, Word,
+    ByteCount, ChildNews, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
+    Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
+    WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -546,11 +547,17 @@ fn range(at: u64, len: usize) -> Option<UserRange> {
 /// it checks the copy. [`get`](Place::get) uses the place up, so nobody can look a second time. A call that changes the
 /// record, such as `ppoll`, takes it with [`get_to_change`](Place::get_to_change).
 pub struct Place<T> {
-    /// `None` if it isn't all in the user half.
-    range: Option<UserRange>,
+    /// Where it begins. `None` if it isn't in the user half at all. Whether the rest of it fits is asked when somebody
+    /// copies, and only for the bytes that are actually touched.
+    at: Option<UserVa>,
     what: PhantomData<fn() -> T>,
 }
 impl<T: Record> Place<T> {
+    /// All of `T` in the user half, or a fault.
+    fn whole(&self) -> Result<UserRange, NotCopied> {
+        let start = self.at.ok_or(NotCopied::Fault)?;
+        range(start.get(), size_of::<T>()).ok_or(NotCopied::Fault)
+    }
     pub fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<T, NotCopied> {
         let mut get = || self.copy(cx, |mut from, at, me| received(|to| from.get(at, me, to)));
         if wrong!(ARecordIsFetchedTwice) {
@@ -563,22 +570,22 @@ impl<T: Record> Place<T> {
         self,
         cx: &mut Cx<'_, S>,
     ) -> Result<(T, PlaceToPut<T>), NotCopied> {
-        let Place { range, what } = self;
-        let back = PlaceToPut(Place { range, what });
+        let Place { at, what } = self;
+        let back = PlaceToPut(Place { at, what });
         Ok((self.get(cx)?, back))
     }
     pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied>
     where
         T: Gives,
     {
-        give(cx, self.range.ok_or(NotCopied::Fault)?, record)
+        give(cx, self.at, record)
     }
     fn copy<S: Sys, R>(
         &self,
         cx: &mut Cx<'_, S>,
         copy: impl FnOnce(Transfer<'_, S>, &mut At<'_, Top>, &Current<'_, S>) -> Result<R, AccessError>,
     ) -> Result<R, NotCopied> {
-        let range = self.range.ok_or(NotCopied::Fault)?;
+        let range = self.whole()?;
         let done = copy(Transfer::new(&cx.space, range), &mut cx.at, &cx.me);
         done.map_err(|why| not_copied(cx, why))
     }
@@ -589,7 +596,13 @@ impl Place<SigInfo> {
         self,
         cx: &mut Cx<'_, S>,
         news: ChildNews,
-    ) -> Result<(), NotCopied> {
+    ) -> Result<(), NotCopied>
+    where
+        <S::A as Arch>::Regs: LinuxRegs,
+    {
+        if CpuOf::<S>::WAITID_BOUNDS == WaitidBounds::WholeSigInfo {
+            self.whole()?;
+        }
         let ((what_at, what), (child_at, child)) = news.parts();
         self.put_part(cx, what_at, what)?;
         self.put_part(cx, child_at, child)
@@ -603,16 +616,46 @@ impl Place<SigInfo> {
         at: usize,
         part: P,
     ) -> Result<(), NotCopied> {
-        const INSIDE: &str = "a part is inside of its record";
-        let whole = self.range.ok_or(NotCopied::Fault)?;
-        let (_, from_there) = must(whole.split_at(at), INSIDE);
-        let (its, _) = must(from_there.split_at(size_of::<P>()), INSIDE);
-        give(cx, its, part)
+        let start = self
+            .at
+            .and_then(|base| base.get().checked_add(at as u64))
+            .and_then(UserVa::new);
+        give(cx, start, part)
     }
 }
 /// As Linux does it: whole numbers, one after the other, or byte by byte. So if the end of the record has no place, the program may have
 /// what comes before.
+///
+/// Records copied byte by byte (`Whole = u8`) must fit as a whole in the user half up front (matching `copy_to_user`). Records written
+/// whole number by whole number (`Whole > u8`) ask only for each number's bytes in turn, so what fits before `UserVa::END` is written
+/// before EFAULT (#5040).
 fn give<S: Sys, T: Gives>(
+    cx: &mut Cx<'_, S>,
+    at: Option<UserVa>,
+    record: T,
+) -> Result<(), NotCopied> {
+    let whole = size_of::<T::Whole>();
+    if whole == 1 {
+        let to = at
+            .and_then(|start| range(start.get(), size_of::<T>()))
+            .ok_or(NotCopied::Fault)?;
+        return give_in_range(cx, to, record);
+    }
+    let start = at.ok_or(NotCopied::Fault)?.get();
+    sent(record, |from| {
+        (0..size_of::<T>()).step_by(whole).try_for_each(|n| {
+            let piece = start
+                .checked_add(n as u64)
+                .and_then(|here| range(here, whole))
+                .ok_or(NotCopied::Fault)?;
+            let number = must(from.part(n, whole), "a number is inside of its record");
+            let mut to = Transfer::new(&cx.space, piece);
+            to.put_whole(&mut cx.at, &cx.me, &number)
+                .map_err(|why| not_copied(cx, why))
+        })
+    })
+}
+fn give_in_range<S: Sys, T: Gives>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
     record: T,
@@ -715,7 +758,7 @@ pub(crate) fn tell_what_poll_found<S: Sys>(
     for one in all {
         let (this, later) = must(rest.split_at(size_of::<PollFd>()), SHORT);
         let (_, found) = must(this.split_at(AT), SHORT);
-        give(cx, found, one.revents)?;
+        give_in_range(cx, found, one.revents)?;
         rest = later
     }
     Ok(())
@@ -838,8 +881,15 @@ impl Arg {
     /// Where a record is. A null pointer is a bad address like any other, but nobody knows that before the copy.
     pub fn place<T: Record>(self) -> Place<T> {
         let what = PhantomData;
-        let range = self.range(size_of::<T>() as u64).ok();
-        Place { range, what }
+        let at = if wrong!(ARecordAtTheEndWantsAllItsRoom) {
+            let raw = self.0;
+            self.range(size_of::<T>() as u64)
+                .ok()
+                .and_then(|_| UserVa::new(raw))
+        } else {
+            self.address()
+        };
+        Place { at, what }
     }
     /// Where the number of futex(2) is. Not at a multiple of its size is EINVAL, and that comes before EFAULT, for one that isn't in the
     /// user half. Whether anything is there, nobody has asked then.
@@ -848,9 +898,11 @@ impl Arg {
         if !self.0.is_multiple_of(LEN) && !wrong!(AFutexIsAnywhere) {
             return Err(Errno::EINVAL);
         }
-        let range = Some(self.range(LEN)?);
+        let raw = self.0;
+        self.range(LEN)?;
+        let at = UserVa::new(raw);
         let what = PhantomData;
-        Ok(Place { range, what })
+        Ok(Place { at, what })
     }
     /// The same if null is how a program leaves the record out.
     pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {
@@ -1227,7 +1279,7 @@ mod must_not_compile {
 mod a_place {
     use super::{Arg, Place};
     use carrick_arch::UserVa;
-    use carrick_linux_abi::Rlimit;
+    use carrick_linux_abi::{Aarch64, Cpu, Rlimit, WaitidBounds, X86_64};
     use carrick_mem::UserRange;
 
     /// A bad one is no error here. `carrick-ladder/tests/copies.rs` sees that it is one for whoever copies.
@@ -1235,7 +1287,7 @@ mod a_place {
     #[expect(clippy::disallowed_methods, reason = "what a place should be")]
     fn is_all_in_the_user_half() {
         const TOP: u64 = UserVa::END;
-        let range = |place: Place<Rlimit>| place.range;
+        let range = |place: Place<Rlimit>| place.whole().ok();
         for (from, good) in [
             (0, true),
             (1, true),
@@ -1249,6 +1301,10 @@ mod a_place {
             let or_null = Arg(from).place_or_null().map(range);
             assert_eq!(or_null, (from != 0).then_some(want), "at {from:#x}");
         }
+        assert_eq!(Arg(TOP - 15).place::<Rlimit>().at, UserVa::new(TOP - 15));
+        assert_eq!(Arg(TOP).place::<Rlimit>().at, None);
+        assert_eq!(X86_64::WAITID_BOUNDS, WaitidBounds::WrittenParts);
+        assert_eq!(Aarch64::WAITID_BOUNDS, WaitidBounds::WholeSigInfo);
     }
 }
 /// Only the compiler can say that it notices, and only in this crate. If it stopped warning of a forgotten argument

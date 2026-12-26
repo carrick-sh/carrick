@@ -490,6 +490,73 @@ fn every_source_is_on_a_list() {
     assert_eq!(sources, ours, "the sources, and our lists");
 }
 
+/// What real Linux says to this case once it has lost something, by these facts.
+#[cfg(target_os = "linux")]
+fn loses(facts: &carrick_ladder::facts::Facts) -> carrick_ladder::loses::Losses {
+    let arch = TargetArch::host().expect("supported Linux architecture");
+    let linux = Linux::that_kills(arch).expect("a container with our programs");
+    let losses = linux.takes_from(facts, arch);
+    let losses = losses.unwrap_or_else(|why| panic!("{}: {why}", facts.case.name));
+    eprintln!("{}: {losses:#?}", facts.case.name);
+    losses
+}
+/// The facts of a case say how it may end once a call had no memory or a child has gone. Real Linux takes both away from it, and it ends
+/// like that. **It tries the case in `CARRICK_CASE`:** `scripts/mistakes.sh --since` names each one that a change brings. Without a name
+/// it tries one, or it would take hours.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_case_ends_as_its_facts_say() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{facts, named::CASE};
+        let name = std::env::var(CASE).unwrap_or("behind_the_end".to_owned());
+        let facts = facts::cases().find(|facts| facts.case.name == name);
+        let facts = facts.unwrap_or_else(|| panic!("{CASE} is {name:?}, and nobody has that case"));
+        let losses = loses(facts);
+        assert!(losses.lost > 0, "it loses nothing");
+        assert!(
+            losses.wrong.is_empty(),
+            "its facts don't have these ends: {:#?}",
+            losses.wrong
+        );
+    }
+}
+/// #5055 was red in its batch, because the facts of its programs didn't say that they also end with 0.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn facts_that_say_too_little_are_named() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::facts::{self, Facts};
+        let its = facts::cases().find(|facts| facts.case.name == "behind_the_end");
+        let its = *its.expect("it is ours");
+        assert!(its.after.is_some());
+        let losses = loses(&Facts { after: None, ..its });
+        assert!(!losses.wrong.is_empty(), "nobody misses `after`");
+    }
+}
+/// The container that can kill has only the files of the small image.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_case_of_another_image_is_refused() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::facts;
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::that_kills(arch).expect("a container with our programs");
+        let its = facts::cases().find(|facts| facts.case.files.image() == Image::Yardstick);
+        let its = its.expect("slice 3 has some");
+        let losses = linux.takes_from(its, arch);
+        let why = losses
+            .expect_err("nobody has put its files there")
+            .to_string();
+        assert!(
+            why.contains("it is for the image"),
+            "nobody has put its files there: {why}"
+        )
+    }
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {

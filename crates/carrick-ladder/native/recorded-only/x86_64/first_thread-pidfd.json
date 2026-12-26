@@ -1,7 +1,7 @@
 {
   "program": "first_thread",
   "arch": "x86_64",
-  "program_sha256": "04fb4921cced6c65600c23f16dbbbde61f43ef31a4c59d8516a7aa13092cad8b",
+  "program_sha256": "1cfa0438d58ea865a8bd69fdd313c947d11064c1e5c1b6b8ef55ba3cb964a7b9",
   "args": [
     "pidfd"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "68574918267a534694bcd810dfa0ca924d928e73bc84380ffd5df88c90ed5e8c",
+    "by_sha256": "34aca9163580a71aeb1d4849825e6566987d6a0a0f38a72d9a4b36575997f1b9",
     "noticed": [
       0,
       1,

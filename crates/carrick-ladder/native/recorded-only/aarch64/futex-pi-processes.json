@@ -1,7 +1,7 @@
 {
   "program": "futex",
   "arch": "aarch64",
-  "program_sha256": "e8e2095c1c1913ade92c32ab5fc41fef865682016ee7ae35fbb57332900043f6",
+  "program_sha256": "692995ed6b21787533475e621a3c8d255aca4295b2fbb71dcdba4aff4bf55672",
   "args": [
     "pi-processes"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "bfa49dbe4edddf669b1ec93edb1bf728626302d26840f824a964d28f19bda43b",
+    "by_sha256": "6b25c30672186f50eec1f3834ce9719fa3eb050cebd059a167704dae810503db",
     "noticed": [
       57,
       59,

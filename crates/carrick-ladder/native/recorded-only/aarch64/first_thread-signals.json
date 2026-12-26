@@ -1,7 +1,7 @@
 {
   "program": "first_thread",
   "arch": "aarch64",
-  "program_sha256": "68f68464e470d496c67f832367b2fa73e0821f8c4cb5f367c70e10880f72f537",
+  "program_sha256": "f700e42151652693ea2b97a7c5eed6422349cad57ee06622c903028332e3ca70",
   "args": [
     "signals"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ceefd03e8d157076526802e5f77d478f76795108b5cc16c69077074760a327b9",
+    "by_sha256": "2181352fc3109b12eae3fbaf592d3aefa1ebc8fb5337b0bf2b2c211c9d42d1d3",
     "noticed": [
       57,
       59,

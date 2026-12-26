@@ -56,7 +56,8 @@ pub use about::{
 };
 pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
-    Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
+    Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, WaitidBounds, X86_64, aarch64,
+    x86_64,
 };
 pub use clock::{ClockId, Seconds, TimeVal, TimeZone};
 pub use errno::{Errno, Refusal, or};

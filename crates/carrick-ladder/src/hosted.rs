@@ -239,12 +239,55 @@ pub const fn with_a_fourth(second: u32, fourth: u32) -> u64 {
 }
 /// The number of one that has five. This one may need 30 bits, because a step says with its two highest what it is.
 pub const fn with_a_fifth(number: u64, fifth: u32) -> u64 {
-    assert!(number >> 32 == 0 && fifth >> 30 == 0, "it has no room");
+    assert!(number >> 30 == 0 && fifth >> 30 == 0, "it has no room");
     (fifth as u64) << 32 | number
+}
+/// Bit 31 of `call[0]`: both arguments of the step are full 64-bit registers (`rdi`, `rsi`), with no third or fourth.
+const FAR_TWO: u64 = 1 << 31;
+/// Bit 30 of `call[0]`: bits 32..62 of `call[0]` hold the upper 30 bits of the third argument (`rdx`), and `r8` is 0.
+const FAR_THIRD: u64 = 1 << 30;
+const CALL_NUMBER: u64 = (1 << 30) - 1;
+/// A call with full 64-bit first and second arguments (such as `gettimeofday` or `clock_getres` near `UserVa::END`).
+pub const fn with_far_args(number: u64, first: u64, second: u64) -> [u64; 3] {
+    assert!(number <= CALL_NUMBER, "it has no room");
+    [FAR_TWO | number, first, second]
+}
+/// A call whose third argument is a 62-bit address (such as `waitid` near `UserVa::END`), with 32-bit `first`, `second` and `fourth`.
+pub const fn with_a_far_third(
+    number: u64,
+    first: u32,
+    second: u32,
+    third: u64,
+    fourth: u32,
+) -> [u64; 3] {
+    assert!(number <= CALL_NUMBER && third >> 62 == 0, "it has no room");
+    [
+        FAR_THIRD | ((third >> 32) << 32) | number,
+        with_a_third(first, third as u32),
+        with_a_fourth(second, fourth),
+    ]
 }
 fn as_on_x86(regs: &FakeRegs) -> Regs {
     let [number, first, second] = regs.call;
     let low = u64::from(u32::MAX);
+    if number & FAR_TWO != 0 {
+        return Regs {
+            rax: number & CALL_NUMBER,
+            rdi: first,
+            rsi: second,
+            ..Regs::default()
+        };
+    }
+    if number & FAR_THIRD != 0 {
+        return Regs {
+            rax: number & CALL_NUMBER,
+            rdi: first & low,
+            rsi: second & low,
+            rdx: ((number >> 32) << 32) | (first >> 32),
+            r10: second >> 32,
+            ..Regs::default()
+        };
+    }
     Regs {
         rax: number & low,
         rdi: first & low,

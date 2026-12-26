@@ -467,6 +467,19 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     const LONGEST_FRAME: usize;
     /// Contiguous bytes needed in the thread's frame buffer.
     const FRAME_ROOM: usize;
+    /// How much of `siginfo_t` `waitid` requires inside the user half before writing (#5040).
+    const WAITID_BOUNDS: WaitidBounds;
+}
+/// How much of `siginfo_t` `waitid` requires to lie inside the user half before writing (#5040).
+///
+/// Real Linux 7.0 (`records_at_the_end`): x86-64 checks each written `u32` field (within the first 28 bytes)
+/// individually; arm64 checks all 128 bytes of `siginfo_t` up front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitidBounds {
+    /// Only the 28 bytes that `waitid` writes (`SigWhat` and `SigChild`), number by number.
+    WrittenParts,
+    /// All 128 bytes of `SigInfo` must fit in the user half up front, or nothing is written.
+    WholeSigInfo,
 }
 /// Linux's [`Cpu::LOWEST`].
 ///
@@ -498,6 +511,7 @@ impl Cpu for X86_64 {
     const SIGRETURN_FAULT_CODE: SigCode = SigCode::KERNEL;
     const LONGEST_FRAME: usize = frame::x86_64::LONGEST_FRAME;
     const FRAME_ROOM: usize = frame::x86_64::FRAME_LEN;
+    const WAITID_BOUNDS: WaitidBounds = WaitidBounds::WrittenParts;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aarch64 {}
@@ -520,6 +534,7 @@ impl Cpu for Aarch64 {
     const SIGRETURN_FAULT_CODE: SigCode = SigCode::SEGV_ACCERR;
     const LONGEST_FRAME: usize = frame::aarch64::LONGEST_FRAME;
     const FRAME_ROOM: usize = frame::aarch64::FRAME_LEN;
+    const WAITID_BOUNDS: WaitidBounds = WaitidBounds::WholeSigInfo;
 }
 
 pub(crate) mod only_here {
