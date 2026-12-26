@@ -5,13 +5,14 @@ carrick_wire::mistakes! {
     FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
         says "are out after a fork has failed"];
     /// There is no memory for a child, and whoever wanted it is ended.
-    RefusedForkEndsItsCaller => ["carrick-ladder memory_may_run_out_anywhere" says "not as on Linux"];
+    RefusedForkEndsItsCaller => ["carrick-ladder memory_may_run_out_anywhere"
+        says "again at Clone: not as on Linux: OutputMismatch { detail: \"status expected Exited(0), got Signalled(9)"];
     /// A program hears that there is no memory for a child, and has one all the same.
     RefusedForkHasAChild => ["carrick-ladder memory_may_run_out_anywhere"
-        says "there was no memory for a child, and here is one"];
+        says "again at Clone: there was no memory for a child, and here is one"];
     /// A wait needs memory of its own, and says so if there is none. No program expects that.
     WaitTakesMemory => ["carrick-ladder memory_may_run_out_anywhere"
-        says "nobody has said that this may come of it"];
+        says "again at Wait4: nobody has said that this may come of it"];
     /// A parent's place for the status is bad, and the wait says all the same that it has written it.
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
