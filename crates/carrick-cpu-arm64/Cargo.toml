@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# Whoever links a kernel file hears from it where `kernel.ld` is. For that, Cargo wants a name in `links`.
+build = "../../build/cpu-leaf.rs"
+links = "carrick_cpu_arm64"
 
 [package.metadata.carrick]
 linted = ["leaf"]
