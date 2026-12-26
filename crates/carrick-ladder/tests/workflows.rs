@@ -27,14 +27,17 @@ fn workflows() -> Vec<(String, String)> {
     });
     named.collect()
 }
-/// What the shell gets: each `run:` with the lines that belong to it.
+/// What a shell gets, or an action that runs a script: each `run:` and `script:` with the lines that belong to it.
 fn commands(workflow: &str) -> Vec<String> {
     let bare = |line: &str| line.trim_start_matches([' ', '-']).to_owned();
     let mut all: Vec<String> = Vec::new();
     let mut inside = None;
     for line in workflow.lines().filter(|line| !line.trim().is_empty()) {
         let depth = line.len() - bare(line).len();
-        if bare(line).starts_with("run:") {
+        if ["run:", "script:"]
+            .iter()
+            .any(|it| bare(line).starts_with(it))
+        {
             inside = Some(depth);
             all.push(String::new())
         } else if inside.is_some_and(|its| depth <= its) {
@@ -47,22 +50,37 @@ fn commands(workflow: &str) -> Vec<String> {
     }
     all
 }
-fn takes_a_commit(workflow: &str) -> bool {
-    workflow.contains("\n    inputs:\n") && workflow.contains("\n      commit:\n")
+/// Whatever stands in one of the expressions `${{ }}` of this text.
+fn expressions(text: &str) -> Vec<&str> {
+    let begun = text.split("${{").skip(1);
+    begun
+        .filter_map(|it| Some(it.split_once("}}")?.0))
+        .collect()
 }
-/// What is wrong with any workflow. Nobody may start one that writes, and no shell may read what comes from outside.
+/// Can somebody say what it runs? Whatever the input is called, it has one then, or a checkout that takes something else than usual.
+fn may_run_a_branch(workflow: &str) -> bool {
+    workflow.contains(" inputs:") || workflow.contains(" ref: ")
+}
+/// What is wrong with a workflow. Nobody may start one that writes, and no shell may read what somebody has typed in.
 fn wrong_with(workflow: &str) -> Vec<&'static str> {
-    let typed = commands(workflow).iter().any(|one| one.contains("inputs."));
+    let commands = commands(workflow);
+    let mut read = commands.iter().flat_map(|one| expressions(one));
+    let typed = read.any(|one| one.contains("inputs"));
     let rights = workflow.contains("\npermissions:\n  contents: read\n");
     let writes = workflow.contains(": write") || workflow.contains("write-all");
-    let stranger = ["pull_request_target", "workflow_run"].map(|on| workflow.contains(on));
+    let stranger = ["pull_request_target", "workflow_run", "issue_comment"];
+    let stranger = stranger.map(|on| workflow.contains(on));
     let all = [
         (typed, TYPED_IN),
         (!rights || writes, WRITES),
         (stranger.contains(&true), STRANGER),
     ];
     let wrong = all.into_iter().filter(|&(is_wrong, _)| is_wrong);
-    wrong.map(|(_, why)| why).collect()
+    let mut wrong: Vec<_> = wrong.map(|(_, why)| why).collect();
+    if may_run_a_branch(workflow) {
+        wrong.extend(wrong_with_a_commit(workflow))
+    }
+    wrong
 }
 /// What else is wrong with one that runs a commit that somebody names.
 fn wrong_with_a_commit(workflow: &str) -> Vec<&'static str> {
@@ -77,18 +95,23 @@ fn wrong_with_a_commit(workflow: &str) -> Vec<&'static str> {
             .filter(|line| line.starts_with("run-name:"));
         title.any(|line| line.ends_with(&format!(" {which}\"")))
     });
+    // There is one checkout, whatever its step is called.
     let steps = workflow.split("\n      - ");
-    let mut checkouts = steps.filter(|step| step.starts_with("uses: actions/checkout@"));
+    let mut checkouts = steps.filter(|step| step.contains("actions/checkout@"));
     let is_it = checkouts.next().is_some_and(|step| {
         let named = WHICH
             .iter()
             .any(|which| step.contains(&format!("\n          ref: {which}\n")));
         named && step.contains("\n          persist-credentials: false")
     });
+    let is_secret = |one: &&str| one.contains("secrets") || one.contains("token");
+    let mut lines = workflow.lines().map(str::trim_start);
+    let secret = expressions(workflow).iter().any(is_secret)
+        || lines.any(|line| line.starts_with("secrets:"));
     let all = [
         (!is_whole, A_NAME),
         (!is_last, TITLE),
-        (has("secrets.") || has("github.token"), SECRET),
+        (secret, SECRET),
         (!has("\ncache-mode: none\n") || has("cache@"), CACHE),
         (!is_it || checkouts.next().is_some(), CHECKOUT),
     ];
@@ -102,10 +125,7 @@ fn no_workflow_gives_a_branch_what_it_could_misuse() {
     let mut named = 0;
     for (name, text) in &all {
         assert_eq!(wrong_with(text), [""; 0], "{name}");
-        if takes_a_commit(text) {
-            named += 1;
-            assert_eq!(wrong_with_a_commit(text), [""; 0], "{name}")
-        }
+        named += u32::from(may_run_a_branch(text))
     }
     assert!(named > 0, "none of them takes a commit: {all:?}")
 }
@@ -158,10 +178,59 @@ fn a_careless_change_is_noticed() {
             "      - uses: actions/checkout@v7\n      - run: rustup",
             CHECKOUT,
         ),
+        (
+            "--here \"$PROGRAMS\"",
+            "--here ${{ inputs['programs'] }}",
+            TYPED_IN,
+        ),
+        (
+            "      - run: rustup",
+            "      - uses: actions/github-script@v8\n        with:\n          script: ask(${{ inputs.programs }})\n      - run: rustup",
+            TYPED_IN,
+        ),
+        (
+            "  workflow_dispatch:",
+            "  issue_comment:\n  workflow_dispatch:",
+            STRANGER,
+        ),
+        (
+            "          PROGRAMS: ",
+            "          ALL: ${{ toJSON(secrets) }}\n          PROGRAMS: ",
+            SECRET,
+        ),
+        (
+            "    strategy:\n",
+            "    secrets: inherit\n    strategy:\n",
+            SECRET,
+        ),
+        (
+            "          PROGRAMS: ",
+            "          KEY: ${{ github['token'] }}\n          PROGRAMS: ",
+            SECRET,
+        ),
+        (
+            "      - run: rustup",
+            "      - name: Tools\n        uses: actions/checkout@v7\n      - run: rustup",
+            CHECKOUT,
+        ),
     ] {
         let bad = good.replacen(from, to, 1);
         assert_ne!(&bad, good, "{from} isn't there");
-        let wrong = [wrong_with(&bad), wrong_with_a_commit(&bad)].concat();
-        assert_eq!(wrong, [why], "{from} -> {to}")
+        assert_eq!(wrong_with(&bad), [why], "{from} -> {to}")
+    }
+    // However somebody writes the input, it's still a workflow of this kind.
+    let one_line = "      commit: {required: true, type: string}\n";
+    let whole = "      commit:\n        description: The commit that has these programs, with all its 40 digits\n        required: true\n        type: string\n";
+    for (from, to) in [
+        ("      commit:\n", "      sha:\n"),
+        ("      commit:\n", "      commit: # with all its digits\n"),
+        ("    inputs:\n", "    inputs: # what to try\n"),
+        (whole, one_line),
+    ] {
+        let other = good.replacen(from, to, 1);
+        assert_ne!(&other, good, "{from} isn't there");
+        assert_eq!(wrong_with(&other), [""; 0], "{to}");
+        let bad = other.replacen("\ncache-mode: none\n", "\n", 1);
+        assert_eq!(wrong_with(&bad), [CACHE], "nobody looks at it: {to}")
     }
 }
