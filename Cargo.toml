@@ -88,8 +88,15 @@ incremental = false
 codegen-units = 16
 rpath = false
 # That script says all of it for each crate too, and so for this one's own build script. Cargo makes a hash of how that is
-# built, and it is in the names of the kernel's symbols. With these two, the kernel is the same file here as there.
+# built, and it is in the names of the kernel's symbols. With these two, the kernel is the same file here as there. The CPU leaves have
+# such a script too: `build/cpu-leaf.rs`.
 [profile.release.package.carrick-kernel-linux]
+opt-level = 3
+codegen-units = 16
+[profile.release.package.carrick-cpu-x86]
+opt-level = 3
+codegen-units = 16
+[profile.release.package.carrick-cpu-arm64]
 opt-level = 3
 codegen-units = 16
 

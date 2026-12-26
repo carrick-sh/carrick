@@ -778,18 +778,33 @@ carrick_wire::mistakes! {
     RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
         says "a new page is empty"];
     /// A program that only reads a file takes a page of memory for each page of it.
-    AReadTakesACopy => ["carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
-        says "a block and three tables"];
+    AReadTakesACopy => [
+        "carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
+            says "a block and three tables",
+        "carrick-ladder objects::two_spaces_touch_an_image_page_together"
+            says "CPU 1 first read takes zero copies",
+        "carrick-guest-linux read::tests::two_containers_touch_one_image_page_together"
+            says "two containers share the image page with zero copies on read"];
     /// The entry of an image's page says that the program may write there.
-    AnImagePageIsWritable => ["carrick-ladder objects::a_write_copies_and_the_image_stays"
-        says "a program may write to an image's page",
+    AnImagePageIsWritable => [
+        "carrick-ladder objects::a_write_copies_and_the_image_stays"
+            says "a program may write to an image's page",
         "carrick-ladder objects::a_right_that_comes_and_goes"
-        says "a program may write to an image's page"];
+            says "a program may write to an image's page",
+        "carrick-ladder objects::two_spaces_touch_an_image_page_together"
+            says "a program may write to an image's page",
+        "carrick-guest-linux read::tests::two_containers_touch_one_image_page_together"
+            says "a program may write to an image's page"];
     /// A fork takes an image's page for one of RAM, and counts it.
-    AnImagePageIsCounted => ["carrick-ladder objects::a_child_shares_what_it_should"
-        says "this frame isn't ours to count",
+    AnImagePageIsCounted => [
+        "carrick-ladder objects::a_child_shares_what_it_should"
+            says "this frame isn't ours to count",
         "carrick-ladder objects::a_right_that_comes_and_goes"
-        says "this frame isn't ours to count"];
+            says "this frame isn't ours to count",
+        "carrick-ladder objects::two_spaces_touch_an_image_page_together"
+            says "this frame isn't ours to count",
+        "carrick-guest-linux read::tests::two_containers_touch_one_image_page_together"
+            says "this frame isn't ours to count"];
     /// A program writes to an image's page that it has read, and gets another one. The CPUs aren't told.
     AnImagesPageIsRemembered => ["carrick-ladder objects::a_reader_never_sees_the_images_page"
         says "it reads the image's page"];
