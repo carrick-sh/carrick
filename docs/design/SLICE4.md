@@ -1,0 +1,1205 @@
+# Building slice 4: threads
+
+**The plan for slice 4. Two questions are open for the owner** (end of section 4). The rules for every piece are in `SLICES.md`. "D4.5" is section 4.5 of `DESIGN.md`. Where section 4 says "my recommendation", that is what we build, until a piece shows that it is wrong.
+
+**What I looked at.** `main` at `66969899c3`, and these drafts: `execve` (F5, #4743) at `d8fa19b61a`; families (2.6, #4775) at `83d2cff475`; signals that end processes (2.7, #4756) at `b0b7ece80c`; the memory calls (2.2, #4710) at `e1b4bd264b`; places that stumble (2.8, #4759) at `9b1606ea2b`; this slice's Linux programs (#4735) at `96794e0984`; and the draft of slice 3's plan. A line number without a branch's name is `main`'s at that commit. The drafts will move some of them.
+
+**How far to trust a statement.**
+
+| Mark | What it means |
+|---|---|
+| *(code)* | I read it in the code at those commits |
+| *(traced)* | I ran the program on real Linux with `strace` |
+| *(asked)* | I asked the same Linux with a small program of my own |
+| *(inferred)* | I concluded it, and nobody has tried it |
+| *(record)* | Nobody has asked yet, or only 7.0 was asked where it may matter. 4.0 asks |
+
+Everything traced or asked comes from **Linux 7.0.14 on x86-64**, with glibc 2.41, on a busy virtual machine with 8 CPUs. Carrick answers like 6.12, and I couldn't ask 6.12, nor any arm64 machine. What a C library does was seen from outside for glibc, and read in the source for musl 1.2.5 (MIT). **I built nothing, so no signature here has been compiled.** That is what 4.1 is for.
+
+## 1. What will work
+
+**`sort --parallel=4` from an ordinary Debian image sorts four million lines with four threads,** on KVM on x86-64 and on a Mac, with two CPUs and with four. It takes at most twice as long as in Docker on the same host.
+
+That means: programs with threads run, whether they use glibc or musl. Threads wait for each other with futexes. A program that computes no longer keeps its CPU for ever. `exit_group`, a kill, a fork and an `execve` are right while other threads of the process run. `vfork`, and so `posix_spawn` and `system`, work. Programs can sleep.
+
+**What won't work yet,** and `docs/linux.md` says so:
+
+- Go programs. Their runtime ends itself if it can't have `epoll` *(asked)*, and that is slice 5's. So is `pthread_cancel`, which needs a signal's handler.
+- Mutexes that lend their owner a priority (`PTHREAD_PRIO_INHERIT`). glibc's `pthread_mutex_init` says "not supported" then, and goes on *(asked)*.
+- `sort` with too small a buffer for its input. It writes temporary files, and nothing can be written before slice 6 (1.1, item 7).
+
+### 1.1 What I found, and what it changes
+
+1. **Today a second thread doesn't only go wrong, it stops the kernel.** The first thread that leaves takes the process's memory, files and place in its container with it, whoever else still runs (`process.rs:151–185`). 3.4 lists the 43 places that a second thread reaches: 18 in the kernel, 6 in memory, 19 in Linux. Seven of them are right as they are, and stand there because they cost something or need a test.
+2. **`carrick-mem` is nearly ready.** Fork, `munmap`, copies and flushes were built for several CPUs in one space, and I found nothing wrong there for several threads. What it needs is a number for each space and object, for the futexes, and measurements.
+3. **No lock has to be split before we measure.** But four threads that touch new memory will meet, twice for each page at the lock of their memory's list, and about ten times at the one kernel lock *(counted by reading)*. 3.5 has all the locks and holds.
+4. **Page faults decide the demonstration, and futexes hardly matter.** Sorting four million lines made 118,357 to 118,386 page faults in five runs, and 69,000 to 78,000 of them were the first thread's *(asked)*. It made 799 to 1,010 futex calls *(traced)*. So the first thing to measure is one touch of a new page, with one thread and with four (section 4, item 1).
+5. **The design's recipe for a futex can't be built, and a simpler one is right.** `DESIGN.md:723` wants the memory's list held, shared, while the thread falls asleep. But nobody can fall asleep for ever while holding that lock: the types forbid it. One look at the word under the bucket's lock is enough (4.5).
+6. **Go's allocator can't be this slice's timed program** (`DESIGN.md:838`), because of `epoll`. That's question 1.
+7. **`sort` decides by its buffer whether it needs files.** With 99 MB of input it made temporary files with `-S 400M`, and none with `-S 600M` *(traced)*. Without `-S` it goes by how much memory the machine says it has. So the demonstration names the size.
+8. **A joining thread waits without "private", in both C libraries.** The wake at a thread's end must therefore use the other kind of key (4.5). In musl that word is also the lock of its list of threads: if the wake is lost, each later `pthread_create` hangs *(read in its source)*.
+9. **"An exiting thread always clears its thread-id word" isn't what Linux does,** and needs a mechanism that nobody wants: a reserve of frames. Linux clears it only if somebody else has the same memory *(asked)*. 4.6 does the same, without a reserve.
+10. **`RLIMIT_NPROC` doesn't bind root** (getrlimit(2)), and until slice 7 everybody is root. So `DESIGN.md:1040`'s "with slice 4" becomes one line. What is missing is a limit for a whole container, which the design has in slice 9 or later. That's question 2.
+11. **`restart_syscall` needs no mechanism.** Linux has it because it leaves a sleep and comes back. Ours stays in the call (4.12).
+
+## 2. A thin version first
+
+**The program.** `first_thread` is one Rust file without a library, for both CPUs. It maps a stack, and calls `clone` with `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`. The new thread reads a number through its thread pointer, writes it to where both can see it, and ends with a raw `exit(3)`. The first one waits at the word that `CLONE_CHILD_CLEARTID` names until it's 0, prints the number, and ends with 0. If only the thread's end ended the process, the status would be 3 and there would be no line.
+
+**The path.** The kernel makes a second thread in the same process and the same memory. In one step it becomes known and may run. The first thread falls asleep at a futex, if the word isn't 0 yet. The second leaves: it clears the word, wakes whoever waits there, lets go of the memory, and takes itself out of the process. It isn't the last, so nothing else ends. The first one goes on, and as the last one out it ends the process.
+
+**Every step is the real crate, and nothing is thrown away.** What a first cut leaves out either doesn't build, or answers as an unwritten case (3.3), or stops the ladder's kernel with a `todo!` that names its piece.
+
+**Then the second step: `first_mutex`.** Four threads of musl's, each adding to one number under a mutex, 100,000 times. It needs all of futex wait and wake, masks for each thread, and `mmap` and `mprotect` of stacks. It needs nothing of slice 3 if it's linked statically.
+
+**What widens it afterwards:** requeue and bitsets; robust lists; ends of every kind beside running threads; sleeping; time slices; `execve` beside threads; `vfork` and `clone3`; the dynamically linked `sort`; `rseq`; and then the measurements that say whether a lock must be split.
+
+## 3. The pieces
+
+### 3.1 The table
+
+| Piece | What | Needs landed first |
+|---|---|---|
+| **4.0** | The yardstick: the slice's programs, and what real Linux says on both CPUs | – |
+| **4.1** | The signatures that several pieces share | F5, 2.2, 2.6, 2.7 |
+| **4.2** | Two changes to the gates: a wake that stops looking, and a time that finds its place without a walk | – |
+| **4.3** | Several threads in one process | 4.1 |
+| **4.4** | **The first thread:** `clone`, `exit`, numbers | 4.3, first cuts of 4.5 and 4.6 |
+| **4.5** | Futexes | 4.1, 4.2 |
+| **4.6** | What a thread leaves behind: robust lists and its own word | 4.3, 4.5 |
+| **4.7** | Who gets a CPU, which one, and for how long | 4.3 |
+| **4.8** | Threads have names, signals and limits | 4.4 |
+| **4.9** | `execve` beside other threads, and memory that is lent | 4.3, 4.6 |
+| **4.10** | `vfork`, `clone3`, and a process in its parent's memory | 4.8, 4.9 |
+| **4.11** | Memory that several threads use | 4.4 |
+| **4.12** | Clocks and sleeping | 4.1, 4.2 |
+| **4.13** | `rseq` | 4.7 |
+| **4.14** | The kernel lock: count, measure, decide | 4.7, 4.11 |
+| **4.15** | "Not yet" and "no memory" at each new place | 2.8, 4.10 |
+| **4.16** | The demonstration, the exact counts, the comparison with Docker | all of them, slice 3 |
+
+**Who could do what.** A step is only an order.
+
+| Step | **A**, yardstick and time | **B**, waiting and memory | **C**, kernel, keeper of the interface | **D**, Linux |
+|---|---|---|---|---|
+| **1** | 4.0 | 4.2 | 4.1 | reviews 4.1 |
+| **2** | 4.12 | 4.5 and 4.6, first cuts | 4.3 | 4.4, as a draft on 4.1's stubs |
+| **3** | measures one touch (section 4, item 1) | 4.5 goes on | 4.7 | **4.4: `first_thread` runs.** Then 4.8 |
+| **4** | 4.16's programs | 4.6 goes on, then 4.11 | 4.9 | 4.8, 4.10. **`sort` runs** |
+| **5** | 4.16 | 4.15 | 4.14 | 4.13 |
+| **6** | 4.16 | reviews | reviews | reviews |
+
+**The longest chain** is 4.1, 4.3, 4.4, 4.8, 4.10, 4.15, 4.16. **What can start before slice 3 closes:** 4.0 and 4.2 at once. 4.1 as soon as slice 2 has landed. Then everything up to 4.15, because all of those tests are statically linked. Only `sort`, shared memory of zeros and a program in an image need slice 3.
+
+**Files.** No two pieces that can be in progress together edit the same file:
+
+| Crate | A | B | C | D |
+|---|---|---|---|---|
+| `carrick-sync` | | all | | |
+| `carrick-kernel` | *`wall.rs`* | | all the rest | |
+| `carrick-mem` | | all | | |
+| `carrick-wire` | `boot.rs` | | `record.rs`, *`cpus.rs`* | |
+| `carrick-guest-linux` | `clock.rs`, *`sleep.rs`* | *`futex.rs`, `farewell.rs`*, `memory.rs` | `exec.rs`, *`turns.rs`*, and `linux.rs`, `door.rs`, `regs.rs` in 4.1 only | `process.rs`, `family.rs`, `signal.rs`, `start.rs`, *`rseq.rs`* |
+| `carrick-linux-abi` | *`time.rs`* | *`futex.rs`* | `call.rs` in 4.1 only | `pid.rs`, *`clone.rs`* |
+
+*Names in italics are new files.* Exceptions are a line each in `Cargo.toml`, `layers.rs`, `programs.rs`, `docs/linux.md` and a crate's `mistakes.rs`, as before. **Everything is written once for both CPUs,** but for call numbers, the order of `clone`'s arguments, and where the thread pointer is.
+
+### 3.2 What this rests on, and isn't landed yet
+
+| Piece | What I rely on | Who needs it |
+|---|---|---|
+| **F5** | `narrow`, `commit_space`, `reopen`, and `OldSpace` with its `loan`. A second end that comes while one thread narrows isn't lost *(code, on its branch)* | 4.3, 4.9 |
+| **2.6** | One map of numbers, `Known`, whose entries say what a number is taken for | 4.4, 4.8 |
+| **2.7** | Everything about a process's signals under one lock, `SIGNAL` as the only alert, `until_a_signal` | 4.5, 4.8, 4.12 |
+| **2.2** | One set of pages for each space. `with_page` as on its branch | 4.5, 4.11 |
+| **2.8** | `Stumble::{NoMemory, WaitOnce}` | 4.15 |
+| **#4652** | The copy of a table of descriptors in portions | 4.14: otherwise it is the longest hold of all |
+| **Slice 3** | `PT_INTERP`; mapped files, also where the mapping is longer than the file; `mprotect` of a part; `madvise`; `MAP_SHARED \| MAP_ANONYMOUS`; `clock_gettime` with the wall clock of the boot record; `sched_getaffinity` with every CPU's bit; a first stack of 8 MiB | 4.12, 4.16 |
+
+**The dynamic linker needs nothing more from this slice than threads need anyway.** I went through what `ld.so` does *(traced)*, and compared it with slice 3's plan. These three belong in slice 3's `mapfile`, because no other program there does them:
+
+- It maps a library's whole length first, with the rights of its first part, and then puts the other parts over it with `MAP_FIXED`. So for a moment there are pages far behind the end of the file. Nobody touches them.
+- With libraries whose parts begin at multiples of 64 KiB, as Debian's are on arm64, it reserves more room than it needs with `PROT_NONE`, unmaps both ends, and takes all rights from the hole in the middle. *I saw that with such a library on x86-64, and not on a real arm64 machine* *(record)*.
+- After relocation it makes a part of the writable mapping read-only again, after some of its pages have been written.
+
+**The thread pointer** is the one new thing. On x86-64 a program sets its own with `arch_prctl`, which is there, and a new thread's comes with `CLONE_SETTLS`. On arm64 a program sets `TPIDR_EL0` by itself, and the kernel saves it at each switch already *(code: `Arch::Extra`)*. So `CLONE_SETTLS` needs one new function in `LinuxRegs`, because `base` is `None` on arm64 (`regs.rs:35`).
+
+### 3.3 The rule for what isn't written yet
+
+As in slices 2 and 3: an unwritten *case* of a call answers ENOSYS and counts as `UnknownCall`. No program on the slice's list may cause one. New in this slice: **`clone`'s flags in any combination that 4.4 and 4.10 don't name,** the futex operations with a priority, `clock_nanosleep` on a clock of CPU time, and `__WNOTHREAD`. What Linux itself refuses is an answer and isn't counted.
+
+---
+
+### 3.4 Every place that is only right with one thread
+
+Updated against `origin/main` and `work/step3-batch` (`39f2b5b040`, on which `work/step4-first-thread` sits). I read all of `carrick-kernel`, `carrick-mem`, `carrick-files`, `carrick-sync`, and `carrick-guest-linux` for this, with two threads of one process on two CPUs in mind. Whoever builds a piece crosses its rows off, and a row that turns out to be wrong is corrected here.
+
+**`carrick-kernel`**
+
+| | Status | Where now (file and function) | Mended in step 3? | Today with a second thread | What goes wrong | Mended in |
+|---|---|---|---|---|---|---|
+| **K1** | Still stands | `carrick-kernel/src/process.rs`: `Members`, `Process::gets` | No | a wrong answer | `Members` holds one `thread: Option<Ref<Thread>>`, and `gets` overwrites it. The first thread never hears of a kill | 4.3 |
+| **K2** | Still stands | `carrick-kernel/src/process.rs`: `Process::gets` | No | the kernel stops | `gets` checks `members.phase == Phase::Open` and stops the kernel if a thread joins during `Ending` or `Narrowing` | 4.3: joining can be refused |
+| **K3** | Still stands | `carrick-kernel/src/process.rs`: `Members::end`, `Process::end_as` | No | a wrong answer | An end notifies and hurries only `members.thread`. Siblings keep running in an ending process | 4.3 |
+| **K4** | No longer stands | `carrick-kernel/src/process.rs`: `Members::goes_on`, `Members::end` | **Yes** (F5 landed) | right as it is | `Members::goes_on` accepts both `Phase::Open` and `Phase::Narrowing(_)`, so a kill during `execve` moves the phase to `Ending` (telling all siblings is K3) | 4.3 keeps its test |
+| **K5** | Still stands | `carrick-kernel/src/thread.rs`: `Cx::leave`; `carrick-kernel/src/process.rs`: `Process::last_out` | No | the kernel stops | Every leaving thread runs `last_out`: it takes `Space` and `Loan`, runs `ProcessRole::ending`, closes the process's files, and leaves the container. The second thread hits `HAS_A_SPACE` or `Last::one_less` (`a program lets go of a space twice`) | 4.3 |
+| **K6** | Still stands | `carrick-kernel/src/process.rs`: `Members::ending`, `Process::last_out` | No | the kernel stops | A raw `exit` leaves `Phase::Open`, so `Members::ending` stops the kernel when the last thread leaves without a process end | 4.3 |
+| **K7** | Still stands | `carrick-kernel/src/thread.rs`: `Cx::leave`; `carrick-kernel/src/process.rs`: `Process::last_out`, `Process::is_lost`; `carrick-kernel/src/container.rs`: `Container::ends_with`, `Container::leave`, `Census::add` | No | the kernel stops | The container keys a process by its first thread's `ThreadId` and is asked with whoever leaves. If another thread leaves, `Container::leave` stops with `a process leaves a container that it isn't in` | 4.3: the process keeps its own number |
+| **K8** | Still stands | `carrick-kernel/src/container.rs`: `AT_ONCE`, `Container::end` | No | the kernel stops | Kills 16 processes in one spinlock hold; with threads that is unbounded in threads and trips `STEPS_IN_ONE_HOLD` in checked builds | 4.3 counts threads |
+| **K9** | Still stands | `carrick-kernel/src/audit.rs`: `audit` | No | a wrong answer | The idle check looks up each `thread.id()` in `container.has`. Siblings are not in the container census, so an unqueued sibling goes unnoticed | 4.3 |
+| **K10** | Still stands | `carrick-kernel/src/process.rs`: `Process::not_told`, `Process::is_lost` | No | a wrong answer | Both idle checks look only at the single `members.thread`, missing untold siblings | 4.3 |
+| **K11** | Still stands | `carrick-kernel/src/thread.rs`: `ActiveSpace::leave`; `carrick-kernel/src/sched.rs`: `ThisCpu::leave_space` | No | right as it is | A leaving thread drops the space from its CPU even if the next thread there is its sibling (TLB cost only) | – |
+| **K12** | Still stands | `carrick-kernel/src/thread.rs`: `Exiting::put` | No | the kernel stops | Still `todo!("slice 4: exit's reserve")` | 4.6, in another form |
+| **K13** | Still stands | `carrick-kernel/src/fork.rs`: `Cx::fork`, `Cx::lend`, `Cx::child_with` | Partially (`Cx::lend` added for `vfork`) | a wrong answer | Can create a new process with copied or lent memory, but still has no `Cx::sibling` to start a thread in the same process | 4.3 (`sibling`) |
+| **K14** | Still stands | `carrick-kernel/src/process.rs`: `Cx::narrow`, `Members::narrow`, `Members::ready` (`Want::Sole`) | No | the kernel stops / a wrong answer | `narrow` tells no siblings and grants `Sole` while siblings still run in the old space, risking use of replaced memory and panics on exit | 4.9 |
+| **K15** | No longer stands | `carrick-kernel/src/process.rs`: `Process::borrows`, `Loan`, `Loan::release`, `Lent`, `Cx::has_it_back`; `carrick-kernel/src/thread.rs`: `Thread::lent` | **Yes** (3.11 landed) | right as it is | `Loan` now names `lender: Ref<Thread<S>>` and each `Thread` has its own `lent` gate, so concurrent `vfork` calls from two siblings wake their own lenders | – |
+| **K16** | Still stands | `carrick-kernel/src/thread.rs`: `Cx::may_go_on`; `carrick-kernel/src/sched.rs`: `give_way`, `Desk::next` | No | a wrong answer | No time-slice preemption: spinning threads at or above the CPU count starve siblings for ever | 4.7 |
+| **K17** | Still stands | `carrick-kernel/src/sched.rs`: `Seat` (`unsafe impl Sync`/`Send`) | No | right as it is | Safety proof covers only the two current handoffs; must be revisited when time slices add a third | 4.7 |
+| **K18** | Still stands | `carrick-kernel/src/sched.rs`: `RunQueue::put`, `RunQueue::take`, `RunQueue::sleep` | No | a wrong answer | Scheduler ignores per-thread CPU affinity masks once `sched_setaffinity` exists | 4.7 |
+
+**`carrick-mem`**
+
+| | Status | Where now (file and function) | Mended in step 3? | Today with a second thread | With several threads | Mended in |
+|---|---|---|---|---|---|---|
+| **M1** | Still stands | `carrick-mem/src/space.rs`: `Space::touch`, `Space::repair`, `Space::replace` | No | right as it is | Each first touch, COW break, and refused copy takes `layout.write` twice and holds it across flush (contention only) | measured first (section 4, item 1), then 4.11 |
+| **M2** | Partially stands | `carrick-mem/src/space.rs`: `Space::duplicate`, `Space::share_all`, `Space::copies_on`, `Space::repair`, `Space::alone` | Partially (fork now yields in 64-step pieces; kills end waiting siblings at once) | right as it is | Fork releases `layout` and yields between pieces, and existing-PTE accesses proceed, but a sibling needing a new or COW page still waits on `Space::change` (`layout.is_forking`) until fork finishes | 4.11 measures it |
+| **M3** | Still stands | `carrick-mem/src/transfer.rs`: `Transfer::copy_in_one`, `Transfer::put_whole` | No (step 3 added `put_whole` with the same rule) | right as it is | Concurrent `munmap` stops hardware copy at the missing page and `with_page` reports `EFAULT` or partial progress | a test in 4.11 |
+| **M4** | Still stands | `carrick-mem/src/space.rs`: `Space::last` (`Pooled for Space`); `carrick-kernel/src/thread.rs`: `ActiveSpace::enter` | No | right as it is | `Space` ends with its last `Ref` and each thread holds one, so `munmap` and `Space` teardown never meet (separate from step 3's OOM `Last`/`Note` deadlock in **N1**) | – |
+| **M5** | Still stands | `carrick-mem/src/space.rs`: `Supplies::take`, `Supplies::give_back`, `Supplies::drop` | No (step 3 added batched `Singles` returns) | right as it is | Two threads faulting on the same page both take frames and one returns its spare, so `FrameOut` alone is not exact | 4.16 |
+| **M6** | Still stands | `carrick-mem/src/space.rs`: `Space`; `carrick-mem/src/object.rs`: `MemObject` | No | a wrong answer | Neither `Space` nor `MemObject` has a stable numeric ID for futex keys | 4.5 |
+
+**`carrick-guest-linux`**
+
+| | Status | Where now (file and function) | Mended in step 3? | Today with a second thread | What goes wrong | Mended in |
+|---|---|---|---|---|---|---|
+| **L1** | Still stands | `carrick-guest-linux/src/process.rs`: `gettid` | No | a wrong answer | Always returns `Tid::first_of(pid)`, giving every thread the same ID | 4.4 |
+| **L2** | Still stands | `carrick-guest-linux/src/process.rs`: `exit` | No | a wrong answer | Calls `cx.end_process`, ending the entire process on raw `_exit`/`exit` | 4.4 |
+| **L3** | Still stands | `carrick-guest-linux/src/process.rs`: `clone`, `CloneArgs` | Partially (reads `stack`, `parent_tid`, `child_tid` for `fork`/`vfork`) | a wrong answer | `tls` stays unread and thread flags answer `Early::Unwritten` (`ENOSYS` + `UnknownCall`) | 4.4, 4.10 |
+| **L4** | Still stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::copy` | No | a wrong answer | Always builds a new `LinuxProcess`; no `beside` constructor shares the process | 4.4 |
+| **L5** | Still stands | `carrick-guest-linux/src/family.rs`: `Known::takes_a_number`, `Known::people`, `Member::expects`, `process_of` | No | a wrong answer | Only processes take numbers in `Known::people`; threads have no TIDs in the same number space | 4.4 |
+| **L6** | No longer stands | `carrick-guest-linux/src/family.rs`: `Known::takes_a_number`, `Known::people` | **Yes** (`Map<Pid, Number<S>, S, Row<Pid>>` with `lowest_free`) | right as it is | Free-number lookup is now O(log N) down the tree (`lowest_free`) rather than a linear scan | – |
+| **L7** | Still stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::ending` (`ThreadRole::ending`) | No | a wrong answer | Empty body: never clears `CLONE_CHILD_CLEARTID` or wakes a joining futex | 4.6 |
+| **L8** | Still stands | `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending` (`ProcessRole::ending`) | No | the kernel stops / a wrong answer | Triggered early by K5 on first thread exit: calls `member.about.has_ended` (causing siblings to panic in `Whose::memory`), closes all files, and notifies the parent while siblings still run | 4.3 |
+| **L9** | Still stands | `carrick-guest-linux/src/start.rs`: `set_tid_address` | No | a wrong answer | Discards the address and returns `process::gettid` | 4.6 |
+| **L10** | Still stands | `carrick-guest-linux/src/start.rs`: `set_robust_list`, `get_robust_list`; `carrick-guest-linux/src/about.rs`: `All`, `About::{sets_robust_list, robust_list, robust_list_for_another}` | No (moved into per-process `About`) | a wrong answer | Stored once per process (so siblings overwrite each other's head) and never walked on thread exit | 4.6 |
+| **L11** | Still stands (expanded) | `carrick-guest-linux/src/signal/state.rs`: `Signals`, `OfProcess::{changes_mask, waiting, takes, restore_mask}`; `carrick-guest-linux/src/signal.rs`: `rt_sigprocmask`, `rt_sigpending` | No (step 3 also added `taken` and `before` here; see **N2**) | the kernel stops / a wrong answer | `held_back` and `for_thread` live once per process, so siblings overwrite each other's signal masks and steal thread-directed signals; step 3's `taken` and `before` turn this into a kernel stop (**N2**) | 4.8 |
+| **L12** | Still stands | `carrick-guest-linux/src/signal/state.rs`: `OfProcess::{gets, hears_of_a_child, hears_of_its_parent}`, `Now::{happens_to, happens_in_the_family}`; `carrick-guest-linux/src/signal.rs`: `send`, `tkill`, `tgkill`; `carrick-guest-linux/src/family.rs`: `Person::Lives`, `Known::runs` | No | a wrong answer | Process signals wake only the single `runs` thread and check one mask instead of picking an unblocked sibling; `tkill`/`tgkill` cannot target non-leader threads (see also **N3**) | 4.8 |
+| **L13** | Still stands | `carrick-guest-linux/src/signal.rs`: `OfThread::copy` | No | a wrong answer | Copies `SigStack` for a forked child; no sibling constructor clears the alternate stack as `sigaltstack(2)` requires | 4.8 |
+| **L14** | Still stands | `carrick-guest-linux/src/family.rs`: `process_of`, `Member::{finds, is, belongs, moves}`; `carrick-guest-linux/src/start.rs`: `about`, `get_robust_list`, `prlimit64`; `carrick-guest-linux/src/signal.rs`: `tkill`, `tgkill`; `carrick-guest-linux/src/machine.rs`: `sched_getaffinity` | No (step 3 added new callers) | a wrong answer | `process_of` only recognizes leader PIDs, so naming a non-leader TID answers `ESRCH` (and `Member::is` returns `false` for a sibling) | 4.8 |
+| **L15** | No longer stands | `carrick-guest-linux/src/about.rs`: `nobody_holds_it`, `About::limits` | **Yes** | right as it is | Root can now set `RLIMIT_NPROC` (`EVERYBODY != Uid(0)` is false while root-only) | – |
+| **L16** | Still stands | `carrick-guest-linux/src/descriptors.rs`: `Files::close_for_exec`, `Table::{remove_for_exec, drop_closed_low}`; `carrick-guest-linux/src/files.rs`: `close_for_exec`; `carrick-guest-linux/src/exec.rs`: `execve` | No (step 3 added `drop_closed_low` after the walk) | a wrong answer | Runs in stretches after `cx.reopen(sole)`; only right once K14 guarantees no sibling can still open or close descriptors concurrently | 4.9 keeps the order |
+| **L17** | Partially stands (new hazard) | `carrick-guest-linux/src/descriptors.rs`: `Copying::{new, goes_on}`, `Table::{copies_on, each_copy, starts_a_copy}` | Partially (#4652 landed 64-fd stretches, but introduced `Table::each_copy`) | the kernel stops | One fork no longer holds `ObjectL` across the whole table, but many concurrent sibling forks make `Table::each_copy` exceed `STEPS_IN_ONE_HOLD` (**N4**) | 4.14 / slice 4 |
+| **L18** | Still stands | `carrick-guest-linux/src/files.rs`: `OfProcess`, `umask`; `carrick-guest-linux/src/paths.rs`: `OfProcess`; `carrick-guest-linux/src/open.rs`: `chdir`, `fchdir`, `getcwd` | No (step 3 added working folder in `paths::OfProcess`) | right as it is | Shared per process, which is right as long as threads always pass `CLONE_FS` (without `CLONE_FS` is an unwritten case) | 4.4: without it, an unwritten case |
+| **L19** | Still stands | `carrick-guest-linux/src/about.rs`: `EVERYBODY`, `EVERYBODYS_GROUP`, `EVERYBODYS_GROUPS`; `carrick-guest-linux/src/users.rs`: `getuid`, `getgid`, `setuid`, `setgid`, `getgroups` | No | right as it is | Root-only for now; on Linux credentials belong to each thread (`credentials(7)`), so slice 7 must put them on `LinuxThread` | a note for slice 7 |
+
+#### Missing places (ordered worst first)
+
+Everything missing from the original table — mostly added by step 3 — ordered from machine-wide hang and kernel stops down to wrong answers and missing slice-4 calls:
+
+| | Where (file and function) | Today with a second thread | What goes wrong with two threads on two CPUs | Planned in |
+|---|---|---|---|---|
+| **N1** | `carrick-mem/src/frames.rs`: `FreeFrames::{ready, take}`, `Frames::take_or`, `Note::goes`, `Last::{one_more, one_less, drop}`, `Gone::of`, `gave_all`; `carrick-mem/src/space.rs`: `Space::{is_for_one_more, lets_go}`; `carrick-kernel/src/process.rs`: `Process::{gets, last_out}`; `carrick-kernel/src/thread.rs`: `Thread::note`, `Cx::see_to` | the kernel stops (permanent hang of all memory allocation, plus panics) | A page-fault OOM sets `free.line.ends = 1` and waits until the refused thread and its `Space` are gone, but a sibling sleeping behind it in `FreeFrames::line` (`Prompt`, ignoring kills) holds `ActiveSpace` (`Ref<Space>`), permanently deadlocking every allocation on the machine. `Last::programs` also panics if `last_out` runs twice, drops the space note if a non-refused sibling exits last, and `Gone` only holds one refused thread and space | 4.3 / 4.11 |
+| **N2** | `carrick-guest-linux/src/signal/state.rs`: `Signals::{taken, before}`, `OfProcess::{suspends, takes, takes_for_wait, frame_mask, apply_handler_mask, queue_sigsegv, repost_if_any}`; `carrick-guest-linux/src/signal/deliver.rs`: `on_the_way_out`, `try_deliver_one`, `sigreturn_fault`; `carrick-guest-linux/src/signal.rs`: `waits`, `comes_first`, `rt_sigsuspend` | the kernel stops / a wrong answer | Step 3 stores `taken` and `rt_sigsuspend`'s saved `before` mask once per process: two concurrent `rt_sigsuspend` calls panic (`one call sleeps in another`), and siblings steal or overwrite each other's `taken` signals (including forced `SIGSEGV` from bad `rt_sigreturn`) and clobber `before` | 4.8 |
+| **N3** | `carrick-guest-linux/src/family.rs`: `Person::Lives`, `Member::runs_on`, `Known::runs`, `Found::Lives`, `Member::means`; `carrick-guest-linux/src/linux.rs`: `LinuxThread::begins`; `carrick-guest-linux/src/signal/state.rs`: `Now::happens_in_the_family` | the kernel stops / a wrong answer / lost memory (until exit) | `LinuxThread::begins` calls `Member::runs_on`, which panics (`a process has two first threads`) on a second thread. Even without that check, `Person::Lives::runs` keeps only one `Forked` thread, so once the leader exits while siblings live, `kill`, `SIGCHLD`, and `PDEATHSIG` wake the dead leader and are lost while pinning its `Ref<Thread>` until process exit | 4.4 / 4.8 |
+| **N4** | `carrick-guest-linux/src/descriptors.rs`: `Table::{each_copy, starts_a_copy, insert, marks, remove_for_exec, fill, take_out}`, `Copying::{new, goes_on}` | the kernel stops | Each sibling fork yielding between 64-fd stretches stays in `Table::copies`; every `open`, `dup`, `close`, or `fcntl(F_SETFD)` walks and updates all of them in one `ObjectL` hold (and `starts_a_copy` probes linearly), exceeding `STEPS_IN_ONE_HOLD` (`6_000`) and stalling all CPUs | 4.14 / slice 4 |
+| **N5** | `carrick-guest-linux/src/memory.rs`: `mremap`; `carrick-guest-linux/src/about.rs`: `About::{its_way_back_moves, way_back}`, `OfTheMemory`; `carrick-guest-linux/src/signal/deliver.rs`: `way_back_of` | a wrong answer | `mremap` releases `Space::change` (leaving the old arm64 sigreturn page unmapped) before calling `About::its_way_back_moves`. A sibling delivering a signal without `SA_RESTORER` in that gap jumps to the unmapped old address and dies with `SIGSEGV`, and two concurrent `mremap`s (`A -> B` then `B -> C`) finishing `its_way_back_moves` out of order leave `way_back` permanently pointing at unmapped `B` | 4.11 |
+| **N6** | `carrick-guest-linux/src/signal/state.rs`: `OfProcess::copy`; `carrick-guest-linux/src/family.rs`: `Member::expects`; `carrick-guest-linux/src/process.rs`: `new_process`, `no_child`; `carrick-guest-linux/src/signal.rs`: `comes_first` | a wrong answer | `OfProcess::copy` rejects `fork` (`NoChild::Signal`) whenever `all.taken.is_some() || all.has_any()`, sending `new_process` to `comes_first` → `Early::Again`. Today that steals a sibling's signal and copies the shared mask; once queues are per-thread, checking any sibling's signal causes an infinite `Early::Again` livelock | 4.8 |
+| **N7** | `carrick-guest-linux/src/family.rs`: `Member::means`; `carrick-guest-linux/src/signal.rs`: `send`; `carrick-guest-linux/src/signal/state.rs`: `OfProcess::gets` | the kernel stops | `Member::means` holds `FamilyL` unchunked across every matching process. Once `OfProcess::gets` scans a process's threads for an eligible recipient inside that hold, `kill(-1, sig)` or `kill(0, sig)` over processes with many threads multiplies work inside one spinlock hold and can exceed `STEPS_IN_ONE_HOLD` | 4.8 / 4.14 |
+| **N8** | `carrick-guest-linux/src/signal.rs`: `by_mistake`, `Writer::finds_nobody`, `wait_until_fatal`, `breathe`, `take_fatal_at`; `carrick-guest-linux/src/signal/state.rs`: `Signals::{takes_fatal, has_handler}`, `OfProcess::{force_sigsegv, takes_fatal, repost_if_any}` | a wrong answer | `Writer::finds_nobody` posts `SIGPIPE` to the shared `for_thread` (where a sibling can steal it); `by_mistake`, `force_sigsegv`, and `takes_fatal` check one shared mask; `wait_until_fatal` clears `SIGNAL` on a caught process-directed signal without waking an eligible sibling | 4.8 |
+| **N9** | `carrick-guest-linux/src/signal/state.rs`: `Signals::{takes_back, wants}` | a wrong answer | `sigaction(SIG_IGN)` and `SIGCONT`/stop signals clear only a single `for_thread` set instead of every thread's private pending queue | 4.8 |
+| **N10** | `carrick-guest-linux/src/about.rs`: `All`, `About::{for_a_child, is_called, name, sets_more_rights, more_rights, itself, has_ended}`, `Whose::memory`; `carrick-guest-linux/src/prctl.rs`: `prctl`, `sets_name`, `name`; `carrick-guest-linux/src/family.rs`: `Known::hears_of_its_parents_end`, `Member::{parent, says, hears_of_its_parent}` | a wrong answer (and the kernel stops in `Whose::memory` via K5/L8) | `PR_SET_NAME`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG` (which fires when the parent *thread* dies, `prctl(2)`), `PR_SET_KEEPCAPS`, `PR_SET_TIMERSLACK`, and `PR_MCE_KILL` are per-thread on Linux, not per-process. Siblings overwrite each other's settings, `for_a_child` copies process-wide fields, and parent-thread exit never triggers `PDEATHSIG` | 4.8 |
+| **N11** | `carrick-guest-linux/src/memory.rs`: `mmap`, `mprotect`, `gets_no_new_code`, `Most::for_the_caller` | a wrong answer | Reads `PR_SET_MDWE` and memory limits (`RLIMIT_AS`, `RLIMIT_DATA`, `RLIMIT_MEMLOCK`) before taking `Space::change`. A sibling can enable `PR_SET_MDWE` or lower a limit and return `0` while a queued `mmap`/`mprotect` proceeds to create RWX / W→X mappings or exceed the new limit | 4.11 |
+| **N12** | `carrick-guest-linux/src/exec.rs`: `execve`; `carrick-guest-linux/src/linux.rs`: `LinuxThread::begin_again`; `carrick-guest-linux/src/family.rs`: `Member::begins_again` | a wrong answer | On Linux (`execve(2)`), a non-leader thread that calls `execve` assumes the process's `pid` as its TID once all siblings are gone. Nothing updates the calling thread's TID or retires sibling TIDs | 4.9 |
+| **N13** | `carrick-guest-linux/src/futex.rs`: `futex` | a wrong answer | Wake-only stub from #4941: `FUTEX_WAIT` and all other futex operations return `ENOSYS` (`Early::Unwritten`), and `FUTEX_WAKE` always answers `0` without waking any waiter | 4.5 |
+| **N14** | `carrick-guest-linux/src/process.rs`: `begins`, `new_process`, `tell_parent`, `OfThread`; `carrick-guest-linux/src/family.rs`: `Member::{begins, may_begin, waits_for_its_parent}`, `Unborn::begins_behind_its_parent`, `MayBegin` | a wrong answer | `Member::begins` is one gate per process (already open once the process exists), and `process::begins` and `tell_parent` write `Tid::first_of(member.pid())` instead of a sibling's own TID | 4.4 |
+| **N15** | `carrick-guest-linux/src/family.rs`: `Children::ready`, `Children::moves`, `Known::moves`, `Member::moves` | a wrong answer | Moving an already-ended child into a waited-for group via `setpgid` calls `parent.children.with(...)`, whose `settle` runs `Children::ready` (`self.over(wants).is_some()`) and wakes a sibling sleeping in group `wait4`; real Linux 6.12 and 7.0 sleep on until a signal or a new end (`SLICES.md`) | 4.8 |
+| **N16** | `carrick-guest-linux/src/files.rs`: `ioctl`, `fcntl` | a wrong answer | Both look up `fd` twice in separate `ObjectL` holds (`open.get(fd)` then `open.set_closes_on_exec(fd)` / `open.closes_on_exec(fd)`). A sibling's `close` + `open` in between lets `ioctl(FIOCLEX)` set `FD_CLOEXEC` on a newly opened `O_PATH` descriptor (or wrong file) after passing the `What::Place` check | 4.11 / slice 4 |
+| **N17** | `carrick-guest-linux/src/clock.rs`: `clock_gettime`, `clock_getres`; `carrick-guest-linux/src/about.rs`: `NEVER_USED`, `nobody_holds_it` | a wrong answer | `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`, and `ClockId::CpuTimeOfOne` return `ENOSYS` (`Early::Unwritten`), and `RLIMIT_CPU` below `NEVER_USED` (`2^32` s, assuming one thread cannot reach it) returns `ENOSYS` | 4.12 |
+| **N18** | `carrick-guest-linux/src/regs.rs`: `LinuxRegs::base` (arm64 `impl LinuxRegs`); `carrick-guest-linux/src/start.rs`: `arch_prctl` | a wrong answer | `LinuxRegs::base` returns `None` on arm64 (so `CLONE_SETTLS` cannot set `TPIDR_EL0`), and `arch_prctl` edits live CPU `Extra` rather than a new thread's `Copied` state | 4.1 / 4.4 |
+| **N19** | `carrick-guest-linux/src/machine.rs`: `sysinfo`; `carrick-kernel/src/boot.rs`: `Kernel::processes_now` | a wrong answer | `sysinfo.procs` returns `self.processes.live()` (processes only), whereas real Linux counts threads (asking Linux with 20 extra threads raised `sysinfo.procs` by 20) | 4.8 |
+| **N20** | `carrick-guest-linux/src/machine.rs`: `sched_getaffinity` | a wrong answer | Always returns every CPU of the machine (`cx.kernel().cpus`), ignoring per-thread affinity (and looks up `who` via `about` → `process_of`, L14) | 4.7 |
+| **N21** | `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending`; `carrick-guest-linux/src/descriptors.rs`: `Closing::goes_on`; `carrick-mem/src/space.rs`: `Space::share_all`, `Space::last` | right as it is | Process teardown (`Files::close_all`, `Space` drop) and failed-fork cleanup keep a CPU without yielding to other runnable threads until time slices exist (`SLICES.md`, related to K16) | 4.7 |
+
+#### Five worst missing places, and proofs
+
+1. **N1 — OOM refusal `Note`, `FreeFrames::line.ends`, and `Space::last` deadlock the whole machine.**
+   When one thread is refused a page on a fault, `FreeFrames::take` sets `free.line.ends = 1` so nobody behind it in `FreeFrames::line` is refused until both the thread and its `Space` have gone. Because a sibling thread in the same `Space` can sleep behind it in that `Prompt` wait (which ignores kills while holding `ActiveSpace`), `Space` can never drop while the sibling waits for `free.line.ends == 0`, hanging every memory allocation on the entire machine for ever.
+   *Proof:* proved in `loom` (`carrick-kernel/src/model/memory.rs`, without needing `Cx::sibling` in `Process`) by having two CPUs share one `Space` counted as one process (`space.is_for_one_more` once), draining all free frames, refusing CPU 0 with a `Note` (`space.lets_go(Some(note))`, drop CPU 0's `Ref<Space>`, `note.goes()` + `drain_here`), while CPU 1 holds its `Ref<Space>` and calls `frames.take`. Loom fails immediately with `a thread sleeps for ever`.
+
+2. **N2 — `Signals::taken` and `Signals::before` kept once per process.**
+   Step 3 stores an already-taken handler signal (`Signals::taken`) and `rt_sigsuspend`'s saved pre-sleep mask (`Signals::before`) once per process in `Signals` instead of per thread. Two threads calling `rt_sigsuspend` at once immediately stop the kernel (`one call sleeps in another` in `OfProcess::suspends`), and concurrent interrupted waits, bad `rt_sigreturn` calls, or handler deliveries steal or overwrite each other's `taken` signal and clobber `before`.
+   *Proof:* proved in `loom` against the real `carrick-guest-linux/src/signal/state.rs` (`carrick-kernel/src/model/sleeps.rs`) by calling `member.signals.suspends` twice on one process's `OfProcess` (failing immediately with `one call sleeps in another`) and by calling `takes_for_wait` followed by `takes` on the same `OfProcess` (showing the second caller steals `Taken { signal: Signal(10), ... }`). Reaching this through Linux syscalls on two CPUs requires `Cx::sibling`.
+
+3. **N3 — `Member::runs_on` stops on a second thread and `Person::Lives::runs` keeps only one thread.**
+   `LinuxThread::begins` calls `Member::runs_on`, which stops the kernel (`a process has two first threads`) as soon as a second thread begins in the same process. Even without that check, `Person::Lives::runs` holds only one `Forked` thread per process, so after the leader exits while siblings live, every `kill`, `SIGCHLD`, and `PDEATHSIG` wakes the dead thread and is silently lost while keeping its `Ref<Thread>` alive until process exit.
+   *Proof:* proved in `loom` against the real `carrick-guest-linux/src/family.rs` (`carrick-kernel/src/model/sleeps.rs`) by calling `member.runs_on` a second time on one process's `Member`, which fails immediately with `a process has two first threads`. Reaching this through Linux syscalls requires `Cx::sibling`.
+
+4. **N4 — Unbounded spinlock hold in `Table::each_copy` and `Table::starts_a_copy` with concurrent sibling forks.**
+   Because a fork yields between 64-descriptor stretches while staying registered in `Table::copies`, every concurrent sibling fork adds another half-built map that `Table::each_copy` walks and mutates inside a single `ObjectL` hold on every `open`, `dup`, `close`, or `fcntl(F_SETFD)` (and `Table::starts_a_copy` probes linearly). With enough sibling forks in flight at once, a single descriptor operation exceeds `STEPS_IN_ONE_HOLD` (`6_000`) and stops a checked kernel while stalling every CPU in release builds.
+   *Proof:* proved on the fake CPU (`carrick-guest-linux/src/descriptors/tests.rs`) without needing `Cx::sibling` by opening 70 descriptors in one `Files`, starting 150 concurrent `Copying::new` copies and advancing each one 64-fd stretch, closing `fd(1)`, and calling `files.dup` under `Fake::longest_hold`. The single `dup` hold took `7728` steps and panicked with `too many steps in one hold: dup beside 150 concurrent forks, 7728`.
+
+5. **N5 — `mremap` updates arm64 `way_back` outside `Space::change`.**
+   `mremap` moves the arm64 sigreturn trampoline page inside `Space::change` and releases `ChangeL` and `LayoutL` before calling `About::its_way_back_moves` to update `OfTheMemory::way_back`. A sibling on another CPU delivering a signal without `SA_RESTORER` in that gap jumps to the unmapped old address and dies with `SIGSEGV`, and two concurrent `mremap`s (`A -> B` then `B -> C`) whose `its_way_back_moves` calls finish in reverse order leave `way_back` permanently pointing at unmapped `B`.
+   *Proof:* proved in `loom` against the real `carrick-mem::Space` and `carrick-guest-linux/src/about.rs` (`carrick-kernel/src/model/memory.rs`) without needing `Cx::sibling` by running `mremap`'s exact two steps (`space.change` with `all.relocate`, then `about.its_way_back_moves`) concurrently on CPU 0 (`A -> B`) and CPU 1 (`B -> C` once `B` is mapped). Loom finds the interleaving where `C` is mapped (`B` unmapped) while `about.way_back()` returns `Some(B)` (`left: Some(UserVa(2101248))  right: Some(UserVa(2105344))`). An end-to-end syscall test of the signal crash also requires an arm64 CPU (`RestorerPolicy::WayBack`) and either two threads or a live `vfork` chain.
+
+**Looked at, and right as they are.**
+- **Mapped files and packed images** (`carrick-files/src/{image,node}.rs`, `carrick-mem/src/{image,object}.rs`, `carrick-mem/src/space.rs` `show_neighbours`): step-3 images are immutable `&'static [u8]`; `MemObject::Zeros` installs pages under `PagesL`; `show_neighbours` runs under `layout.write`.
+- **Groups of pages with notes and forks that settle** (`carrick-mem/src/space/{unused,nearby}.rs`, `carrick-mem/src/space.rs` `share_all`, `copies_on`, `Settled`, `gives_back_unused`): `layout.write` serializes `new_pages`, `show_new`, `settles`, `gives_back_unused`, and `Next::List`, and `layout.is_forking` holds new/COW pages until fork finishes (`a_touch_beside_a_fork` in `carrick-kernel` already checks a second CPU touching beside a fork).
+- **Inputs, pipes, and outputs** (`carrick-kernel/src/stream.rs`, `carrick-kernel/src/stream/inbox.rs`, `carrick-guest-linux/src/pipe.rs`): `Stream::read`, `Stream::read_at_once`, and `Stream::write` serialize with a turn under `ObjectL`, and whoever has a turn copies without holding `LayoutL`.
+- **Lists of folders and file reads/seeks** (`carrick-guest-linux/src/folders.rs`, `carrick-guest-linux/src/read.rs`): `getdents64` and folder `lseek` serialize on `Mutex<Next, PositionL>` (`in_turn`), stopping cleanly if another thread moves the offset between stretches; regular file `read`/`lseek` claim a disjoint stretch atomically under `ObjectL` (right while image files are immutable).
+- **Signal frame buffers, alternate stacks, and single-copy `rt_sigreturn`** (`carrick-guest-linux/src/signal/deliver.rs`, `carrick-guest-linux/src/signal.rs` `OfThread`): `FrameRoom` and `SigStack` are already per-thread, and `rt_sigreturn` copies each region once into kernel memory before validating so a sibling mutating the stack cannot cause a TOCTOU.
+- **Memory calls under `Space::change`** (`munmap`, `mprotect`, `madvise`, `mincore`, `brk`) and **`paths::OfProcess`** (`chdir`, `fchdir`, `getcwd` while `CLONE_FS` holds): serialized by `ChangeL`/`LayoutL` or `ObjectL` (subject to **N5** and **N11**).
+- **Monotonic and wall clocks** (`carrick-kernel/src/time.rs` `Times::now`, `carrick-guest-linux/src/clock.rs` non-CPU clocks): read-only `BootRecord` plus `Arch::counter()`.
+- **Descriptors, `wait4`, and faults:** a call keeps its own `Ref<OpenFile>` across `close` (except the double lookup in **N16**); two threads in `wait4` share `Children`'s gate so one gets each ended child; a synchronous fault ends the whole process as Linux does (`carrick-guest-linux/src/linux.rs` `LinuxThread::trouble`).
+
+---
+
+### 3.5 The kernel lock
+
+**What is there.** All spinlocks are one lock (`KernelLock`, `sched.rs:241–257`). Above it are locks that a thread sleeps for. The numbers are the order in which they are taken, and the compiler checks it.
+
+| Level | Guards | Kind |
+|---|---|---|
+| `PositionL` 8, `NameL` 10, `SizeL` 12 | a file's position; names (slice 6); a pipe's turn | sleeps, and its holder may wait for ever |
+| `LayoutL` 20 | a space's list of mappings and its pages | sleeps. Its holder may wait only for a flush |
+| `FamilyL` 30, `SignalsL` 40 | Linux's numbers and relatives; a process's signals | the one lock |
+| `ContainerL` 45, `MembersL` 50 | who is in a container; the threads of a process, and its phase | the one lock |
+| `ObjectL` 60 | gates of all kinds, descriptors, *and this slice's futex buckets* | the one lock |
+| `PagesL` 75, `TablesL` 80 | an object's pages; page-table entries | the one lock |
+| `TimerL` 85, `CpuL` 90 | a CPU's times; the run queue | the one lock |
+| `HeapL` 95, `NodeL` 100 | free memory; the result of a waiting object | the one lock |
+
+**This slice adds no level and changes no order.** 5.1 has the new pairs.
+
+**The longest holds.** While one lasts, every other CPU that wants any lock spins.
+
+| Hold | How long | What this slice does |
+|---|---|---|
+| Copying a table of descriptors, for a fork | 154 to 166 µs with 1,024 files, 319 to 445 ms with 524,288 (#4652) | nothing. #4652 has it built, in portions |
+| Looking for a free descriptor above a gap | 57 to 104 ms at the most (#4652) | nothing: #4652. With threads the table can change between two portions, so it needs the proposal there, a map that knows where its gaps are |
+| Looking for a free process number | 19 µs behind 1,000 that are taken, 9.3 ms behind 100,000 *(measured in a review of `759721042f`)* | 4.8: 64 numbers in one hold |
+| Ending a container | 16 µs for 16 processes that sleep (`container.rs:15`) | 4.3: 16 *threads* in one hold |
+| Setting a time | a walk past all later ones (`gate.rs:113–137`). Nobody can come there yet, and 4.5 and 4.12 open the way | **4.2, before either** |
+| Waking one thread at a futex | two looks at each thread that sleeps in the same bucket (`gate.rs:167–223`) | **4.2** |
+| Waking *all* threads at one futex | as many grants as threads | measured with 1,000 (section 4, item 5) |
+
+`LayoutL` isn't a spinlock, but the longest hold of all is there: a whole fork (M2).
+
+**Where four busy threads will meet,** in the order in which I expect them to hurt *(inferred)*:
+
+1. **`LayoutL`, at each first touch of a page.** One touch holds it alone twice: once to find out what is missing, and once to repair (M1).
+2. **The one lock, about ten times for each such touch** *(counted by reading 2.2's `with_page`: both turns at the list, the look at the tables, the frame, the entry)*.
+3. **The run queue,** at each sleep and wake: one list for all CPUs.
+4. **A futex's bucket.** glibc's and musl's locks touch the kernel only if two threads want one at the same moment.
+5. **`HeapL`:** all CPUs take frames from one place.
+
+**What has to be split now: nothing.** The design's rule stands (`DESIGN.md:712`): split when, on 8 CPUs, a stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. What this slice does is make that measurable, with counts by level (4.14).
+
+**What would break if it were split,** so that nobody finds out later:
+
+- `out_if_alone` (`sched.rs:636–647`) says that what other CPUs have counted stands still, because each needs this lock before it does anything again. With two locks that isn't so.
+- The idle check begins in the hold in which the last CPU goes to sleep, and others wait at the lock (`sched.rs:918–933`). It would need the run queues' locks, all of them.
+- `others_want_the_lock` (`sched.rs:83–87`) lets tests bring two CPUs together. It needs a lock's name.
+
+What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with one lock and with one for each gate *(code)*.
+
+**The order of splitting, if it comes to that:** first the run queue, then the frames, then the gates, then the page tables. The design has the gates second. I'd put the frames before them, because each touched page takes one, and a small store for each CPU does it without a new order of locks. **The counts by level decide, not this list.**
+
+---
+
+### 4.0 The yardstick (A)
+
+*Files:* `carrick-ladder/programs/`, `native/`, `src/{programs,native}.rs`.
+
+**The list for slice 4 has 36 programs** (`linux-tests.md`). 29 are ready with records (#4735). Seven are to be written anew from the manual pages: `clone3args`, `clonebasic`, `clocknanosleepcpu`, `futexextra`, `futexprivatewakeexact`, `futexrequeue`, `futexwakeexact`. #4778 shows how that is done, and its `robust_list` and `wait4` belong to what this slice must pass.
+
+**What the 36 miss** gets a program of our own, each one Rust file without a library:
+
+| Program | What it does | For |
+|---|---|---|
+| `first_thread` | section 2 | 4.4 |
+| `first_mutex` | section 2, with musl | 4.5 |
+| `ends` | each way for a thread and its process to end, beside siblings that compute, sleep, read a pipe, wait for a child, and have just begun | 4.3 |
+| `words` | everything in the futex table below, and two processes at one word | 4.5 |
+| `robust` | robust lists: right ones, one in a circle, one with 3,000 entries, one that leads nowhere; at `exit`, at a kill, at an `execve` | 4.6 |
+| `replaced` | `execve` from the first thread, from another, after the first has left, two at once, and one that fails | 4.9 |
+| `lent` | `vfork` and what a C library makes of it, with siblings, from two threads at once, and with each kind of end | 4.10 |
+| `spins` | more threads than CPUs, each waiting for the next one with a loop and no call | 4.7 |
+| `sleeps` | how long, cut short, absolute times, every clock, and which mistake comes first | 4.12 |
+| `touches`, `contended`, `trees` | timed: new pages from 1, 2, 4 and 8 threads; a mutex that four threads want; four threads that allocate and free trees with musl's allocator, which has one lock | 4.11, 4.14, 4.16 |
+| `crowd` | 1,000 threads that wait at one word, are woken by one call, and end at once | 4.3, 4.5 |
+
+**What Linux said.** All of it was *(asked)* on 7.0.14, and **4.0 asks 6.12 and an arm64 machine again before anybody builds on it.** A star means that I expect or suspect another answer there, or that the manual page says something else.
+
+*Futexes:*
+
+| Question | Answer |
+|---|---|
+| Who finds whom | In private memory, only a word at the same address of the same memory. In shared memory, every process that has the page. **"Private" is part of the name:** a private wake doesn't find somebody who waits without it, nor the other way round |
+| A page that was copied after somebody fell asleep there | makes no difference |
+| `FUTEX_WAIT` | the value differs: EAGAIN. A time of zero: ETIMEDOUT. A bad time is EINVAL even if the value differs; a bad place for the time is EFAULT |
+| Not a multiple of 4 | EINVAL |
+| A hole, or no page | waiting: EFAULT. A wake without "private": EFAULT, also for a page that may only be read. A private wake there: 0 |
+| `FUTEX_WAKE` with 0 or a negative count | wakes one |
+| Order | first come, first woken |
+| Bitsets | 0 is EINVAL. A plain wake finds everybody. A thread that was moved keeps its bits |
+| `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` | both say how many were woken *and* moved (* futex(2) says "woken" for the first). A negative count is EINVAL. The value differs: EAGAIN. From a word to itself is allowed. A moved thread's time still counts |
+| `FUTEX_WAKE_OP` | as in futex(2). An unknown operation or comparison is ENOSYS, and an unknown comparison has already changed the word |
+| `FUTEX_WAIT` with `FUTEX_CLOCK_REALTIME` | ENOSYS (* futex(2) says that it's allowed since 4.5) |
+
+*Ends:*
+
+| Question | Answer |
+|---|---|
+| The first thread ends by itself | the process stays, and no `wait4` sees an end until the last thread has gone |
+| The process's status, if all ended by themselves | the *last* one's (* ask again) |
+| `exit_group` beside them | its status, whatever the others say |
+| The word of `CLONE_CHILD_CLEARTID` | becomes 0, with a wake that isn't private. Only if somebody else has the same memory: not for the process's last thread, not at SIGKILL, not at `execve`. In memory that may only be read: nothing happens |
+| Robust list | walked before the word is cleared, at each kind of end and at `execve`. Each word that has this thread's number becomes `FUTEX_OWNER_DIED`, and keeps `FUTEX_WAITERS`. One is woken if that was set, and that wake isn't private. A list in a circle ends, because the walk stops after 2,048 (*) |
+
+*`clone`, `clone3`, `vfork`:*
+
+| Question | Answer |
+|---|---|
+| `CLONE_THREAD` without `CLONE_SIGHAND`, that without `CLONE_VM`, `CLONE_FS` with `CLONE_NEWNS` | EINVAL |
+| `CLONE_SETTLS` with an address that no program can have, x86-64 | EPERM |
+| Bad places for the numbers | no error |
+| `clone3`: a size below 64; no stack but its size, or the other way round; a signal for a thread's end, or in the flags; unknown flags; `CLONE_DETACHED`; `CLONE_CLEAR_SIGHAND` with `CLONE_SIGHAND` | EINVAL |
+| `clone3`: larger than 88 with zeros behind | works. With something else there, or above 4,096: E2BIG |
+| The parent of a `vfork` is killed while it waits | it ends at once, and the child goes on in the same memory |
+| Its siblings meanwhile | run. If one calls `exit_group`, the process ends, and the child goes on |
+
+*Numbers:* a thread's number is as good as its process's for `kill`, `getpgid`, `getsid`, `tkill`, `prlimit64`, `get_robust_list` and `sched_getaffinity`. For `waitpid` it's ECHILD, for `setpgid` EINVAL. `tgkill` wants the right pair, or it's ESRCH. After an `execve` from another thread that one has the process's number.
+
+*Sleeping:* section 4.12 has it.
+
+**Still to ask** *(record)*: everything with a star; `ld.so`'s calls on arm64, with a library whose parts begin at 64 KiB; the steps of the coarse clocks; what a program finds in the auxiliary vector about `rseq`; whether a thread of a `vfork` child gives the memory back, or only its last one; a `FUTEX_WAIT` in a mapped file that may only be read; `tkill` to a first thread that has ended.
+
+*Tests:* those of slice 2's 2.0, for more programs. `schedaffinitysibling` and `schedaffinitythreads` need two CPUs and say so.
+
+*Done when* every program has a record from both CPUs, on 6.12 where we have it, and no star is left.
+
+---
+
+### 4.1 The signatures that several pieces share (C)
+
+*Files:* `carrick-kernel/src/{thread,process,fork,sched}.rs`; `carrick-mem/src/space.rs`; `carrick-wire/src/{record,cpus}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `regs.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,clone}.rs`; the ladder's `tests/interface/`.
+
+**Threads,** which 4.3 and 4.9 fill in:
+
+```rust
+// carrick-kernel
+impl<'a, S: Sys> Cx<'a, S> {
+    /// Another thread of this process, with a copy of this one's registers as `change` leaves them. It is in this memory
+    /// already, so nobody thinks he is alone there. If this fails, `role` is dropped, and nothing has changed.
+    pub fn sibling(&mut self, role: Ref<dyn ThreadRole<S>>,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra)) -> Result<SiblingReady<'a, S>, NoThread>;
+    /// As today, but `change` gets `Extra` too, and the child's memory may be this one.
+    pub fn fork(&mut self, child: Roles<S>, memory: Memory,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra)) -> Result<ForkReady<'a, S>, NoFork>;
+    /// Only this thread ends, once it is back at its last look. `own` is the process's end if nobody else is left by then,
+    /// and nobody has ended the process.
+    pub fn end_thread(&mut self, own: End);
+}
+#[derive(Clone, Copy)] pub enum Memory {
+    Copied,
+    /// The caller's own, until the child begins another program or ends.
+    Lent,
+}
+/// `NoFork` gets the second one too.
+pub enum NoThread {
+    NoMemory,
+    /// The container has as many threads as it may have.
+    TooMany,
+}
+pub struct SiblingReady<'a, S: Sys> { /* private */ }
+impl<S: Sys> SiblingReady<'_, S> {
+    /// As `ForkReady::commit`, with the same `look`. It's refused if the process is ending, if another thread is about to
+    /// be alone in it, or if this one has been killed. Then there never was a thread.
+    pub fn commit<H: Spin, E: From<Killed>>(self, at: &mut At<'_, H>,
+        look: impl FnOnce(&mut At<'_, H>) -> Result<(), E>) -> Result<Ref<Thread<S>>, E>;
+}
+impl<S: Sys> ForkReady<'_, S> {
+    /// For a caller that will wait until the child has begun another program or ended. Each `vfork` has one of its own.
+    pub fn waited_for(&mut self, at: &mut At<'_, Top>) -> Result<Ref<Lent<S>>, NoMemory>;
+}
+/// Its caller waits here. Only a kill ends that early.
+pub struct Lent<S: Sys> { /* private: a gate */ }
+impl<S: Sys> Cx<'_, S> { pub fn waits_for(&mut self, lent: &Lent<S>) -> Result<(), Killed>; }
+/// The child's side, in its process. It goes back with the last thread, or in `OldSpace::release`.
+pub struct Loan<S: Sys> { lent: Ref<Lent<S>> }
+impl<S: Sys> Exiting<'_, S> {
+    /// One word of the program's memory, all in one step. If its page is missing, that comes first. Nothing cuts it short.
+    /// It takes the place of `put`.
+    pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError>;
+    /// Whether anybody else has this memory: a sibling, or whoever lent it or borrowed it.
+    pub fn others_have_this_memory(&self) -> bool;
+}
+```
+
+**Memory,** which 4.5 and 4.11 fill in:
+
+```rust
+// carrick-mem
+/// Nobody gets either of these a second time, as long as the machine lives.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] pub struct SpaceNr(u64);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] pub struct ObjectNr(u64);
+/// Whose a place in a program's memory is.
+pub enum Whose { Own, Shared { object: ObjectNr, at: u64 } }
+impl<S: Sys> Space<S> {
+    pub fn number(&self) -> SpaceNr;
+    /// Looks at the list of mappings, and at no page.
+    pub fn whose<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, va: UserVa, access: Access)
+        -> Result<Whose, AccessError>;
+}
+```
+
+**CPUs,** which 4.7 fills in:
+
+```rust
+// carrick-wire: the first of #4616's types for a set of CPUs
+#[derive(Clone, Copy, PartialEq, Eq)] pub struct CpuSet(u64);
+impl CpuSet { pub const fn has(self, cpu: CpuId) -> bool; pub const fn both(self, other: CpuSet) -> CpuSet; pub const fn is_empty(self) -> bool; }
+
+// carrick-kernel
+/// Processor time, in the counter's ticks.
+#[derive(Clone, Copy, Default)] pub struct Used { pub program: Ticks, pub kernel: Ticks }
+impl<S: Sys> Thread<S> {
+    pub fn may_run_on<H: Level>(&self, at: &mut At<'_, H>) -> CpuSet;
+    /// Only there from now on. If it's running elsewhere, it leaves that CPU at its next look.
+    pub fn restrict<H: Level>(&self, at: &mut At<'_, H>, to: CpuSet) -> Result<(), NoSuchCpu>;
+    pub fn used(&self) -> Used;
+}
+impl<S: Sys> Process<S> {
+    /// All its threads, and those that have gone.
+    pub fn used<H: Spin>(&self, at: &mut At<'_, H>) -> Used;
+}
+```
+
+**Counts** (`record.rs`): `LockWaited` and `LayoutSlept`. 4.14 says what for. They are counted only where somebody has to wait, so nobody pays for them who doesn't.
+
+**What `clone`'s flags mean** is one function in `carrick-linux-abi`, so that `clone`, `clone3` and `vfork` can't differ:
+
+```rust
+/// What a `clone` is to make, once its flags fit together.
+pub struct Asked { pub makes: Makes, pub tells_parent: bool, pub tells_child: bool, pub clears_word: bool, pub sets_thread_pointer: bool }
+pub enum Makes {
+    /// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD`, and `CLONE_SYSVSEM` or not: we have no such semaphores.
+    Thread,
+    /// `shares_memory` is `CLONE_VM`, and `waits` is `CLONE_VFORK`. Each may come without the other.
+    Process { shares_memory: bool, waits: bool, ends_with: Option<Signal>, forgets_handlers: bool },
+}
+pub enum NotAsked { Einval, Unwritten }
+impl CloneFlags { pub fn asked(self) -> Result<Asked, NotAsked>; }
+```
+
+**In `LinuxRegs`:** `fn thread_pointer(extra: &mut Self::Extra, to: Word) -> Result<(), Errno>`. EPERM on x86-64 for an address that no program can have. On arm64 it never fails.
+
+**Every call of this slice gets its number and an arm in `door.rs`,** which answers `Early::Unwritten`: the nine of `DESIGN.md:758`, and `sched_setaffinity` and `getcpu`, which the 36 programs call too. `sched_yield` and `waitid` have theirs from slice 2.
+
+*Tests:* `tests/interface/` has a user for each signature: a toy with two threads, a Linux `clone`, a word that is woken under `FamilyL`, a lent space. They compile for both CPUs and the fake one.
+
+*Done when* it compiles for every target, each stub names its piece, and nothing that worked has stopped.
+
+---
+
+### 4.2 Two changes to the gates (B)
+
+*Files:* `carrick-sync/src/{gate,list}.rs`, `src/model/threads.rs`, `mistakes.rs`.
+
+**1. A wake that stops looking.** Today `settle` looks at everybody in the queue, and after each grant once more from the front (`gate.rs:172–222`). So waking one of 1,000 sleepers takes about 2,000 looks under the one lock. A futex's state knows when it has found all that it was to find, so it can say so:
+
+```rust
+pub trait State {
+    /* as it is, and: */
+    /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest.
+    fn is_over(&self) -> bool { false }
+}
+```
+
+`settle` asks after each grant and before each round. With the default nothing changes for anybody. In a checked build `audit` still looks at everybody, so a state that says it too early is found.
+
+**2. A time finds its place without a walk.** A CPU's times are a list in order, and a new one looks for its place from the back (`gate.rs:109–149`). With 10,000 sleepers and falling times that is 10,000 looks in each hold. *What I'd build:* a balanced tree, threaded through the `Place`s that lie on the sleepers' stacks, only for `Clock`. No memory is taken, and a new time, the next one, and one that ends early all take about as many looks as the tree is deep. **The gate's interface stays as it is,** and equal times still go in the order in which they came.
+
+*Tests:* the random sequences of operations that exist, against a simple list, now with a clock too; `a_wake_of_one_looks_at_few` and `a_time_finds_its_place` count looks with 1,000 sleepers. Loom: `a_wake_that_is_over` (one wake, two sleepers, one of them killed at that moment: the other gets it) and the scenarios with times again. *Planted:* `OverTooSoon`, `OverIsNeverAsked`, `ATimeTakesTheWrongSide`, `EqualTimesChangePlaces`.
+
+*Leaves out:* anything that a wake of *all* costs (section 4, item 5).
+
+*Done when* both counts hold, and loom passes every scenario that it had.
+
+---
+
+### 4.3 Several threads in one process (C)
+
+*Files:* `carrick-kernel/src/{process,thread,fork,container,audit,boot}.rs`, `src/model/`.
+
+**Who is in a process** is a map by `ThreadId`, which nobody gets twice, and a mark:
+
+```rust
+pub(crate) struct Members<S: Sys> {
+    phase: Phase,
+    load: Option<Result<(), StartError>>,
+    /// All that have come and not gone.
+    all: Map<ThreadId, Ref<Thread<S>>, S>,
+    /// Everybody up to here has been told to go, but for the one who wants to be alone.
+    told: ThreadId,
+}
+pub(crate) enum Goes { Others, Last(End) }
+impl<S: Sys> Process<S> {
+    /// Refused unless it's `Open`. The place was taken before, so nothing can run out.
+    pub(crate) fn joins<H: Spin>(&self, at: &mut At<'_, H>, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) -> Result<(), Killed>;
+    /// The very last thing that a thread does in its process. Exactly one of them hears `Last`.
+    pub(crate) fn retires(&self, at: &mut At<'_, Top>, thread: ThreadId, own: End) -> Goes;
+}
+```
+
+**How a thread goes.** One order, for each of them:
+
+1. It has obeyed its kill, or has said that it wants to go. From here on nothing cuts it short.
+2. `ThreadRole::ending`: robust list, its word, its number (4.6).
+3. It drops what it had in its hands, drains, and lets go of the memory.
+4. **`retires`, in one hold:** it's taken out of the map. If the process is ending, the next few that haven't been told are told. If one thread wants to be alone and is the only one left, it's granted that. If nobody is left, the answer is `Last`.
+5. Only the last one goes on as `last_out` does today: the container's end if this was its first process, the memory, `ProcessRole::ending`, `Closed`, out of the container.
+6. It leaves its stack.
+
+**The process's end** is the first of: what `exit_group`, a kill or a fault said, or what the last thread itself brings. So `retires` with `Open` and nobody left sets `Ending(own)` in the same hold, and no `clone` can come in between: there's nobody left to call it.
+
+**An end tells at most 16 threads in one hold.** `end` is called under other locks, such as the family's, so it can't open its own in between. It marks the phase, tells the first 16, and leaves `told` behind them. The others are told by those who leave, each telling 16 more. *Why nobody is forgotten:* whoever is told leaves for certain, because every wait ends with a kill, and what doesn't end is short. As long as anybody hasn't been told, somebody who has been is still in the map: he can only go by telling the next ones, in the same hold. So 1,000 threads take three rounds. `Container::end` counts threads too, and stops after 16 in one hold.
+
+**A kill while one thread narrows** (F5): `Ending` takes the place of `Narrowing`, and the one that waits to be alone is told in that hold, because it was left out before.
+
+- **The process has a number of its own for the container,** the first thread's `ThreadId`, which it keeps when that thread goes.
+- **A thread's count on the memory is taken by its maker,** together with a count of *users*, before `commit`. If the new thread did it itself, its maker could end first and think that nobody else is there.
+- **A leaving thread still drops the space from its CPU,** before it retires. So the last one out takes the memory with it at once, and whoever waits to be alone finds no CPU that a sibling has left in the old memory.
+- **A new thread is `Begin::Copy` with its maker's registers,** as a forked one is. It needs no other path.
+- **The idle check** looks at each thread of each process: known there, told if the process ends, and `told` is right.
+
+*Tests:* `ends` on the ladder with 2 and 4 CPUs. On the fake CPU: `each_one_is_told` (1,000 threads, counting how many in one hold), `the_last_one_brings_its_status`, `a_thread_comes_beside_an_end`, `the_first_one_goes_first`, `nothing_is_left_after_many_threads`. **Loom, in the kernel's own model, both with one lock and with many:** section 5 names the scenarios. *Planted:* `AnEndTellsTheFirstOnly`, `WhoLeavesTellsNobody`, `TwoAreTheLast`, `NobodyIsTheLast`, `AThreadJoinsAnEnd`, `TheFirstNumberGoesWithItsThread`, `AMakerCountsTooLate`, `APlainEndWins` (over an `exit_group`), `TheLoneOneIsForgotten`.
+
+*Leaves out:* being alone (4.9): `Want::Sole` stays as F5 has it, and stops the test kernel if there is a second thread.
+
+*Done when* the toy personality runs 1,000 threads that end in each way, with exact counts of what is left: nothing.
+
+---
+
+### 4.4 The first thread (D)
+
+*Files:* `carrick-guest-linux/src/{process,family}.rs`, `carrick-linux-abi/src/clone.rs`.
+
+- **`clone` reads its flags with `CloneFlags::asked`.** This piece writes `Makes::Thread`. A process with a copy of the memory stays as 2.4 left it. The rest is unwritten until 4.10.
+- **`LinuxThread::beside`** makes a sibling: the same `Ref<LinuxProcess>`, and for each family of calls a new `OfThread`. As in `copy`, a part that a sibling must not simply copy doesn't build until somebody has said what becomes of it.
+- **A thread has a number,** and `LinuxThread` keeps it. `gettid` says that. `getpid` stays the process's.
+
+```rust
+// family.rs
+/// A number that nobody else has, and room for everything that a new thread needs in the family.
+pub(crate) struct Newcomer<S: Sys> { /* private */ }
+impl<S: Sys> Newcomer<S> { pub(crate) fn tid(&self) -> Tid; }
+impl<S: Sys> Member<S> {
+    pub(crate) fn expects_a_thread(&self, at: &mut At<'_, Top>) -> Result<Newcomer<S>, NoChild>;
+    /// In one hold of the family's lock it is known by its number, and may run.
+    pub(crate) fn has_a_thread(&self, at: &mut At<'_, Top>, ready: SiblingReady<'_, S>, new: Newcomer<S>) -> Result<Tid, Killed>;
+    /// Its number is free again. The first thread's stays with the process.
+    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid);
+}
+```
+
+- **The map of numbers gets a fourth kind of entry,** `Person::Thread { of: Pid, runs: Ref<Thread<S>> }`. So a process and a thread can't have one number, and whoever has a number finds the process and the thread (4.8).
+- **When the numbers are written.** The parent's place gets it *directly before* `commit`, after everything that can fail. On Linux the new thread may already run then, so a program can't count on an order, but it must find the number there. The child's own place is written by the child, before its first instruction. A bad place is no error for either *(asked)*.
+- **`exit` calls `Cx::end_thread`,** with its code as `own`. `exit_group` stays.
+- **The stack, the thread pointer:** `moves_to` as for a fork, and `thread_pointer`.
+- **EAGAIN** for no memory and for no number, as clone(2) says, and later for the container's limit (4.8).
+
+*Tests:* `first_thread`; `clonebasic`, `threadspawn`, `threadrecycle`, `manythreads`, `tlsswitch`, `clonefsumask`. On the fake CPU `a_clone_without_memory` at each place: no number, no piece and no stack is left. *Planted:* `EveryThreadHasTheProcessesNumber`, `ANumberIsWrittenTooLate`, `ASiblingHasItsMakersThreadPointer`, `ExitEndsAll`, `AThreadsNumberStaysTaken`.
+
+*Leaves out:* `CLONE_PIDFD`, all `CLONE_NEW…`, `CLONE_PTRACE`, a thread without `CLONE_FS` or `CLONE_FILES`, a `CLONE_SIGHAND` without `CLONE_THREAD`.
+
+*Done when* `first_thread` runs on KVM and on a Mac, 100,000 times.
+
+---
+
+### 4.5 Futexes (B)
+
+*Files:* `carrick-guest-linux/src/futex.rs`, `carrick-linux-abi/src/futex.rs`, both new; `carrick-mem/src/space.rs`.
+
+**What the C libraries use.** So this decides what comes first:
+
+| | Operations |
+|---|---|
+| **glibc 2.41** *(traced, asked)* | `WAIT` and `WAKE`, private. `WAIT_BITSET` with `CLOCK_REALTIME`, private, with and without a time. `pthread_join`: the same, **not private**. Waking a whole condition is `WAKE` with the largest count. I saw no requeue and no `WAKE_OP` |
+| **musl 1.2.5** *(source)* | `WAIT`, `WAKE`, and `REQUEUE` with counts 0 and 1, private, and again without "private" if that says ENOSYS. Times are relative. Its thread's end wakes **not private** |
+| **Go 1.24** *(traced)* | `WAIT` and `WAKE`, private |
+
+**The table:** 256 gates that live as long as the machine, one for all containers. A word's key is spread over them with a number from the machine's own randomness, so a program can't aim at another's gate.
+
+```rust
+/// Two waiters with the same key wait for the same word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Private { space: SpaceNr, va: UserVa },
+    /// Not private, but nobody else has that memory.
+    Own { space: SpaceNr, va: UserVa },
+    Shared { object: ObjectNr, at: u64 },
+}
+/// What one gate holds. Between two holds it's always `None`: a wake is a moment, and nobody can come too late for it.
+struct Bucket(Option<Wake>);
+struct Wake { key: Key, bits: NonZeroU32, left: u32, woken: u32 }
+#[derive(Clone, Copy)] pub(crate) struct Sleeps { key: Key, bits: NonZeroU32 }
+impl State for Bucket {
+    type Want = Sleeps;
+    type Got = ();
+    // ready: there is a wake for this key and one of these bits, and `left` isn't 0
+    // take: `left` goes down, `woken` goes up
+    // is_over: there is no wake, or its `left` is 0
+}
+/// It lives in `Linux`, which is there as long as the machine.
+pub(crate) struct Futexes<S: Sys> { all: &'static [Gate<Bucket, ObjectL, S>; 256], /* … */ }
+impl<S: Sys> Futexes<S> {
+    /// Good under the family's lock, and at a thread's end. Returns how many.
+    pub(crate) fn wake<H: Level>(&self, at: &mut At<'_, H>, key: Key, bits: NonZeroU32, most: u32) -> u32;
+}
+```
+
+**The numbers of spaces and objects are never given out twice.** An address would do as long as the space is there, and a waiter keeps its own. But a waiter that was *moved* doesn't keep the object that its new word lies in. If that ended and another object got its address, a stranger's wake would find it.
+
+**Which key.** With "private" no look at memory is needed: the space's number and the address. Without it, `Space::whose` looks at the list once. It returns `Own` for private memory, and the object and the place in it for shared memory.
+
+**How a thread falls asleep.** The word is read once under the bucket's lock, in the hold that would enrol the thread:
+
+```rust
+loop {
+    let slept = bucket.wait_unless(&mut cx.at, &cx.me, Sleeps { key, bits }, until, |_, _| {
+        match S::A::user_u32(va, UserOp::Load) {
+            Ok(now) if now == expected => Ok(()),
+            Ok(_) => Err(Not::ThatValue),
+            Err(Refused) => Err(Not::Readable),
+        }
+    });
+    match slept {
+        // Nothing is held here. Then a new look.
+        Err(Not::Readable) => cx.space.resolve(&mut cx.at, &cx.me, va, Access::Read)?,
+        // …
+    }
+    cx.me.word().alive()?
+}
+```
+
+- *Why no wake is lost.* Whoever wakes has stored the new value first, and then takes the bucket's lock. If the sleeper's look came before that store, it's in the queue by the time that the other has the lock.
+- *A page that is copied at that moment.* The store may go to a new page while this CPU still knows the old one. But a page is replaced only after every CPU has forgotten the old entry (D4.5), and this CPU answers for that also while it holds a spinlock. So a look that still saw the old page came before the store, and the first point holds.
+- *Why it ends.* Each further round follows a repair that worked. Only a sibling that takes the page away again and again could make it go on, and a kill ends that too.
+- **This replaces the recipe in `DESIGN.md:723`,** whose second step can't be built (1.1, item 5). It has the same proof and one lock less.
+
+**The other operations:**
+
+| Operation | How |
+|---|---|
+| `WAKE`, `WAKE_BITSET` | One `pulse` of the bucket |
+| `REQUEUE`, `CMP_REQUEUE` | `Gate::pulse_and_requeue`, which is there (`gate.rs:540`). The comparison goes into its `set`, which may refuse, so it's in the same hold as the wake and the move. If the word can't be read there, repair and begin again |
+| `WAKE_OP` | First the word is changed with a compare-and-swap, in a loop, and then both wakes come one after the other. *Is one step missed?* Somebody may begin to wait at the second word between the change and its wake, and be woken for nothing. futex(2) allows a wake for nothing |
+| `WAIT` with a time, `WAIT_BITSET` | `Until`. A relative time counts from the call. An absolute one on the wall clock becomes a tick once (4.12) |
+| `LOCK_PI` and its family, `FUTEX_FD`, `futex_waitv` | unwritten. glibc asks for the first when a program wants a mutex with priorities, and takes ENOSYS for "not supported" *(asked)* |
+
+**What a wait hears:** `signal::until_a_signal()`. In this slice a signal that has no handler either ends the process or does nothing, and one that does nothing never ends a wait. So EINTR comes with slice 5, and then a wait without a time begins again by itself, and one with a time doesn't *(asked)*.
+
+**Robust futexes in shared memory** are 4.6.
+
+**Which loom scenarios this needs.** The gates' own have most of it already: `futex`, `futex_deadline`, `requeue_timed_out`, `requeue_deadline`, `requeues_cross`, `requeue_to_the_same_word` and their mirror images (`carrick-sync/src/model/threads.rs:17–75`). New ones, with this bucket's shipped `State`:
+
+| Scenario | What must hold in every order |
+|---|---|
+| `a_wake_a_time_and_a_kill` | One waiter, all three at once. It ends for one reason. If the wake says 1, the waiter was woken and nobody else can have that wake. If it lost, the wake says 0 |
+| `a_lost_wake_goes_on` | Two waiters, a wake of one, and the first one's time runs out. If the first is gone, the second is woken |
+| `a_store_then_a_wake` | The look at the word beside "store, then wake". Never asleep with the new value there |
+| `a_store_to_a_new_page` | The same with a word that has two homes, and a flush in between which the sleeper's CPU has to answer. *This is the one that `DESIGN.md:723` is about* |
+| `compare_wake_and_move` | Three threads: one waits, one changes the word, one requeues. Nobody moves by an old value, and `woken` and `moved` add up |
+| `a_moved_one_is_woken_there` | A requeue beside a wake of the second word. It's found in one of the two places, and never in both |
+| `two_at_a_word_that_dies` | 4.6: a word that is marked as its owner's end, beside a waiter that has just looked |
+
+*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
+
+*Done when* `first_mutex` runs a million times, `words` agrees with its record, and `crowd` ends.
+
+---
+
+### 4.6 What a thread leaves behind (B)
+
+*Files:* `carrick-guest-linux/src/farewell.rs` (new), `start.rs`'s part for a thread; `carrick-kernel/src/thread.rs` for `Exiting` *(C lands those two functions with 4.3)*.
+
+**One function for a thread's end and for `execve`,** because both leave the memory for good:
+
+```rust
+pub(crate) enum Leaves<'a, 'b, S: Sys> { ForGood(&'a mut Exiting<'b, S>), ForAnotherProgram(&'a mut Cx<'b, S>, &'a Sole) }
+/// The robust list, and then the word that `CLONE_CHILD_CLEARTID` or `set_tid_address` named. In this order (asked).
+pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>);
+```
+
+1. **The robust list** (set_robust_list(2). The list's form is in musl's source, and what Linux does with it was asked). For each entry, at most 2,048, and at last the one that was in the making: if the word has this thread's number, it becomes `FUTEX_OWNER_DIED`, with `FUTEX_WAITERS` as it was, by compare-and-swap. If somebody waits, one is woken, by the key that isn't private. The first bad address ends the walk. An entry marked as a mutex with priorities is changed, and nobody is woken.
+2. **The word** becomes 0, and one is woken by the key that isn't private. **Only if somebody else has this memory.**
+3. **The number is free** (`thread_goes`), and not before: whoever got it while a mutex still says it would seem to own that mutex.
+
+- **What if a page is missing, and there is no memory for it?** `DESIGN.md:494` wants a reserve that only leaving threads may use. *I'd leave it out:* the process ends as `OutOfMemory`, which is what slice 2 decided for a page fault without memory. If the word is in private memory, everybody who could wait there ends with it. If it's in shared memory, other processes may wait for a robust mutex. But that word's page and its entry are there, because this thread has written to it to take the mutex. So it takes no memory. The walk only has to go on behind a word that it couldn't write. Then nobody waits for ever, and a mechanism with its own tests goes away. **This changes the design's words** (section 4).
+- **A list in a loop can't hold up a CPU:** 2,048 entries are one long stretch without a call. After each 64 it drains and gives way.
+
+*Tests:* `robust`, `robust_list` of #4778. On the fake CPU: `a_word_in_a_page_that_a_fork_shares`, `a_list_that_leads_nowhere`, `a_farewell_without_memory`. The model `two_at_a_word_that_dies`. *Planted:* `TheWordFirst`, `NoMemoryEndsTheWalk`, `AFarewellWakePrivate`, `AStrangersMutexDies`, `WaitersAreForgotten`, `ALoopForEver`, `TheNumberGoesFirst`, `TheLastOneClearsItsWord`.
+
+*Done when* `robust` agrees with its record, and 1,000 threads that are killed with a mutex in their hands leave every one of them to a survivor.
+
+---
+
+### 4.7 Who gets a CPU, which one, and for how long (C)
+
+*Files:* `carrick-kernel/src/{sched,thread,trace}.rs`; `carrick-guest-linux/src/turns.rs` (new).
+
+**One queue stays.** `DESIGN.md:880` has "stealing" on this slice's list. With one queue for all CPUs there's nothing to steal, and as long as there is one lock, several queues win nothing. If 4.14 splits the run queue, stealing comes with that.
+
+**Threads that may run only on some CPUs** have a queue for each CPU beside the common one. Whoever is queued gets a number in the order of arrival, and a CPU takes the lower of two fronts. So the first to come is still the first to run, and `take` looks at two threads and never at more. A thread that may run on some but not all CPUs waits at one of them, and which is chosen again each time that it's queued.
+
+- **`put` wakes** the CPU that the thread was on last if that sleeps and is allowed, else any that sleeps and is allowed.
+- **A sleeping CPU, the idle check, and "nobody comes"** all go by what *this* CPU may run. Today they ask whether the queue is empty (`sched.rs:515`, `:522`, `:549`).
+
+**Time slices: 3 ms, and only if somebody waits** (`core.md` 9.2). A thread that has its CPU to itself never hears an alarm.
+
+- When a thread is queued and no CPU sleeps that could take it, the CPU that queued it sets its own alarm, unless it has one for this already. If the thread may not run there, one that is allowed is interrupted instead.
+- At the end of a slice the running thread goes behind the others by `give_way`, as it does today when something has come. If still more wait, this CPU gives the next one a new slice, and interrupts *one* other CPU that has no end yet. So after a few slices every busy CPU takes turns, and nobody is interrupted by each new thread.
+- The alarm is the earlier of the slice's end and the CPU's next time. `catch_up` already sets one alarm for all (`sched.rs:115–131`).
+- `give_way` also leaves a CPU that the thread may no longer run on, even if nobody waits.
+
+**Why 3 ms,** and first come first served, and nothing better: it's the design's choice, and the programs of this slice have no more busy threads than CPUs. `nice` and a fairer share come when a program needs them. Until then `docs/linux.md` says that everybody is equal.
+
+**Processor time.** At each switch the clock is read once and the thread's sum grows: that is exact. How much of it was the *program's* needs a look at the clock at each way in and out of the kernel. The trace makes these today (`trace.rs:13–25`), and #4742 wants to save them on arm64. **Whoever does #4742 has to know that this uses them.** Without them the split would come from where each slice's end found the thread, which is coarser, and getrusage(2) promises no more.
+
+| Call | What we say |
+|---|---|
+| `sched_yield` | `give_way`: behind everybody who is ready (sched_yield(2)) |
+| `sched_setaffinity` | CPUs that don't exist are ignored. None left is EINVAL. A short mask is fine *(asked)*. When it returns, the thread is where it may be |
+| `sched_getaffinity` | the thread's own set, in place of slice 3's "all". A new thread and a child get their maker's |
+| `getcpu` | the CPU, and node 0. Either place may be null |
+| `getrusage` | for the process, the thread, and the children that somebody has waited for: both times. A thread that has gone still counts for its process *(asked)*. The other fields are 0 where we don't count, which getrusage(2) knows of real Linux too |
+| the times in `wait4` and `waitid` | the same |
+| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one |
+
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `schedaffinitysibling`, `schedaffinitythreads`; `waitidcputime`. On the fake CPU: `nobody_waits_longer_than_everybody_before_it`, `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`, `moved_while_it_waits`, `moved_while_it_runs`. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
+
+*Leaves out:* priorities, `sched_setscheduler`, several queues.
+
+*Done when* `spins` ends on fewer CPUs than it has threads, and a thread that computes alone counts no `Switch` and no alarm.
+
+---
+
+### 4.8 Threads have names, signals and limits (D)
+
+*Files:* `carrick-guest-linux/src/{family,signal,start}.rs`; `carrick-kernel/src/container.rs` for the limit *(C lands it)*.
+
+**Names.** `Known::find(number) -> Option<Who>` says which process and which thread a number means, under the family's lock. `process_of` goes. What each call makes of a second thread's number is in 4.0's list.
+
+**Signals.** 2.7's `Signals` keeps what belongs to a thread once. It becomes a map, under the same lock:
+
+```rust
+struct Signals<S: Sys> {
+    actions: Actions<S>,
+    whose: Whose,
+    for_process: SignalSet,
+    each: Map<Tid, OfOne<S>, S>,
+}
+/// What one thread holds back, and what waits for it and nobody else.
+struct OfOne<S: Sys> { held_back: SignalSet, waiting: SignalSet, runs: Ref<Thread<S>> }
+```
+
+- **A new thread** has its maker's mask, nothing that waits, and no other stack (sigaltstack(2)). Its place in the map is taken before anything is committed, and it's filled in the same hold in which the thread becomes known.
+- **A signal to a process** (kill(2)): if it ends the process, it ends it, as today. If all it could do is wait, it waits for the process. *Which thread takes one that has work to do* matters only for handlers, so in slice 5. Here: does *any* thread not hold it back? Then it acts at once. The look stops at the first such thread. *What is wrong with it:* a process with 1,000 threads that all hold it back costs 1,000 looks. Slice 5 needs a better answer anyway, and it's bounded by the container's limit.
+- **A thread that changes its mask** looks again at what waits for the process: that may be what it now lets through (sigprocmask(2)).
+- **A signal to a thread** (`tkill`, `tgkill`, `pthread_kill`): it waits for that one only. If it's deadly, the whole process ends (signal(7)).
+- **A thread that goes** takes with it what waited for it alone. What waited for the process stays.
+
+**Limits.**
+
+- `RLIMIT_NPROC` can be set and read, and holds nobody, because all are root (getrlimit(2)). `nobody_holds_it` says that in one line. Slice 7 makes it count.
+- **A container's own limit** counts threads, and so also processes. It's checked before a thread is made, and a full container is EAGAIN (clone(2), fork(2)). Whether somebody who has ended and hasn't been waited for counts in Docker is *(record)*. Question 2 has the number.
+- **The search for a free number** looks at 64 in one hold, remembers how far it came, and goes on. Looking and taking stay in one hold, so nobody gets a number twice.
+
+**Other calls that name a thread:** `get_robust_list` and `prlimit64` for another process and for a thread, `getpgid` and `getsid`. Everybody is root, so nobody is refused before slice 7.
+
+*Tests:* `altstacktid`, and slice 2's `rlimitresource` and `robustlist` again; `exitgroupthreads` and `exitgroupmainthreads` (they sleep, so they need 4.12 too); `ends` with signals; two threads in `wait4` for one child, and one of them hears ECHILD. On the fake CPU: `a_signal_beside_a_new_thread`, `a_signal_beside_a_thread_that_goes`, `a_row_of_taken_numbers` counts holds, `a_full_container`. *Planted:* `OneMaskForAll`, `ANewThreadHasItsMakersStack`, `ASignalGoesWithTheWrongThread`, `AMaskForgetsWhatWaits`, `TheSearchIsOneHold`, `AFullContainerCountsProcesses`, `AThreadsNumberIsAProcess`.
+
+*Leaves out:* handlers, and everything that depends on which thread runs one (slice 5); `pidfd`.
+
+*Done when* those programs agree with their records, and `kill` with a second thread's number ends the process.
+
+---
+
+### 4.9 `execve` beside other threads, and memory that is lent (C)
+
+*Files:* `carrick-kernel/src/{process,fork}.rs`, `carrick-guest-linux/src/exec.rs`.
+
+**`execve`.** F5's order stays, and three steps grow:
+
+1. All that can fail. The others still run, and notice nothing. **If it fails, nobody has been hurt** *(asked)*.
+2. **`narrow`:** no thread can join any more, and everybody but this one is told to go, 16 in one hold (4.3). It waits until it is the only one. If the process ends meanwhile, or if another thread was first, this one goes like the rest: its `execve` never returns.
+3. **The farewell** (4.6), in the old memory, with proof that it's alone. The word is cleared only if somebody else still has this memory, so a `vfork` child clears it.
+4. `commit_space`. **The process's number:** if the caller isn't the first thread, it takes that one's number, and its own is free (execve(2)). That is one hold of the family's lock, and its place among the signals gets the new number in the same hold.
+5. Handlers, the other stack, the registers, and then what closes at an `execve`. This is the first moment at which no sibling could open anything in between.
+6. `reopen`. **From here on the process may have threads again.**
+7. The old memory goes, and a loan goes back.
+
+*What a thread's going costs `execve`:* it waits for all of them. A sibling that is in the middle of a long call goes as soon as that call looks for a kill, as at any end.
+
+**`Loan`.** Each `vfork` has a small gate of its own, because two threads of one process may wait at the same time (K15). The child's process has the other side. It goes back when that process has let go of the memory: with its new program, or with its last thread, after the CPU has left the space. If the parent is killed while it waits, it goes at once, and the child has the memory to itself *(asked)*.
+
+*Tests:* `replaced`, `forkexecpthread`, and `exec_witness`'s rows with threads. **S2 of `core.md` 8, in every order,** in the kernel's model: the sibling is on its way out, has just gone, calls `exit_group(7)`, calls `execve` too, or somebody kills the process, before and after the caller is alone. On the fake CPU: `an_exec_waits_for_a_sibling_in_each_wait`, `two_lend_at_once`, `a_lender_is_killed`. *Planted:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `AKillWhileNarrowing`, `ClosesBesideASibling`, `TheOldNumberStays`, `ALoanWakesTheProcess`, `ALoanComesBackTooSoon`, `ADeadLenderKeepsTheChild`.
+
+*Leaves out:* the Linux calls that lend memory (4.10).
+
+*Done when* `replaced` agrees with its record, and `execve` beside 100 threads that begin, end and compute has run 100,000 times on both hosts.
+
+---
+
+### 4.10 `vfork`, `clone3`, and a process in its parent's memory (D)
+
+*Files:* `carrick-guest-linux/src/process.rs`, `carrick-linux-abi/src/clone.rs`.
+
+| What asks | Flags | What it is |
+|---|---|---|
+| `vfork` | `CLONE_VM`, `CLONE_VFORK`, SIGCHLD | the parent's memory *and stack*, and the parent waits |
+| glibc's `posix_spawn`, `system`, `popen` | `clone3` with those two, `CLONE_CLEAR_SIGHAND`, and a stack of its own *(traced)* | the same, and no handler of the parent's |
+| musl's `posix_spawn` | `clone` with `CLONE_VM`, `CLONE_VFORK`, SIGCHLD, and a stack *(source)* | the same |
+| `vforkvmshare` | also `CLONE_VM` alone | both run in one memory, and are two processes |
+| – | `CLONE_VFORK` alone | a copy, and the parent waits all the same |
+
+- **`clone3`** reads its record like any other argument of a program's: its size says how much is there. What it can refuse, and in which order, is in 4.0's list. A thread made by `clone3` may not name a signal for its end.
+- **The child has its own signals, descriptors and numbers,** as any other process. Only the memory is shared. So its `execve` narrows its own process, and its `close` closes only its own.
+- **Its other stack:** kept with `CLONE_VFORK`, none with `CLONE_VM` alone (sigaltstack(2)).
+- **ENOSYS to `clone3` isn't a way out.** glibc then uses `clone`, and works *(asked)*, but the call would be counted each time.
+
+*Tests:* `lent`, `clone3args`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AVforkCopies`, `TheParentRunsBeside`, `AChildClosesItsParentsFiles`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
+
+*Leaves out:* `set_tid` in `clone3`, cgroups, `CLONE_PIDFD`.
+
+*Done when* those pass, and 100 threads that all call `posix_spawn` at once leave nothing behind.
+
+---
+
+### 4.11 Memory that several threads use (B)
+
+*Files:* `carrick-mem/src/{space,tables,frames}.rs`; the ladder.
+
+**First, tests for what is there,** because until now only toys had two CPUs in one space. Each arranges its meeting and counts it:
+
+- `touches` with 1 to 8 threads, each in its own mapping, and all in one;
+- a fork, again and again, beside threads that write, with a check that the child sees one moment. `forkstackstorm` and `forkfpreclaim` on the list are of this kind;
+- `munmap` and `mprotect` beside a sibling that reads, writes, or is inside a `read` into those pages. The answer is EFAULT, SIGSEGV or the right bytes, and never another page's;
+- a frame that one thread gives back and another program gets, while old translations could still be there (N7);
+- `madvise(MADV_DONTNEED)` on a stack that a new thread already uses again. glibc keeps stacks, and gives their pages back at each thread's end *(traced)*.
+
+**Then, only as far as section 4's item 1 asks for it,** in this order:
+
+1. **Bring neighbours with a new page.** Slice 3 has the mechanism for pages of an image. For zeros each neighbour costs a frame, so it's right only for a program that then touches them, such as `sort`. *If built:* only if the page before was touched last, so a program that jumps around pays nothing.
+2. **Look with the list shared first.** A new page needs no flush, because the place was empty. Two threads could bring two different pages at once if each page's place says "somebody is at it". That's `Busy` in `core.md` 6.3, which slice 2 left out for lack of a need. It changes `carrick-mem` alone, and needs a model.
+3. **A few frames kept ready for each CPU,** already zeroed. That takes one hold and the zeroing out of the way of a touch.
+
+*Planted:* those of whichever is built, and `AForksChildSeesTwoMoments`.
+
+*Done when* the tests above pass on both hosts, and the numbers of section 4's item 1 are written down here.
+
+---
+
+### 4.12 Clocks and sleeping (A)
+
+*Files:* `carrick-guest-linux/src/{clock,sleep}.rs`, `carrick-linux-abi/src/time.rs`; `carrick-kernel/src/wall.rs`, `carrick-wire/src/boot.rs`, and one thread in `carrick`.
+
+**A sleep is a wait for nothing, with an end:** `wait_any` with an empty set and `Until` (`carrick-sync/src/gate.rs:899`). No other mechanism.
+
+| Call | What Linux says *(asked)*, and so do we |
+|---|---|
+| `nanosleep` | A bad time is EINVAL, a bad place EFAULT |
+| `clock_nanosleep`, relative | the same. Clocks 0, 1, 7 and 11 work. An unknown bit in the flags is ignored |
+| … absolute | A time that has passed returns at once. A negative one is EINVAL |
+| … clocks 4, 5, 6 | EOPNOTSUPP. Clock 3 too, though clock_nanosleep(2) says EINVAL *(record)* |
+| … clocks 8 and 9 | EPERM: only somebody with a right of his own may wake a machine that sleeps. *But root in Docker has or hasn't that right* *(record)* |
+| … clock 2 | sleeps until the process has *used* so much time. **Unwritten until slice 5,** whose timers need the same: something that rings when a process has used its time |
+| cut short by a handler (slice 5) | EINTR, with what is left for a relative sleep, also with `SA_RESTART`. For an absolute one nothing is written |
+| `restart_syscall` | EINTR, if a program calls it by itself. **That is all of it here** |
+
+- **Why `restart_syscall` isn't needed.** On Linux a stop and a continue send a sleeping thread out of its call and back in, and that call remembers what is left (restart_syscall(2)). Here a thread that is told something looks at it *inside* the wait and sleeps on until the same tick. A program can only see the difference with `strace`.
+- **An absolute time on the wall clock** becomes a tick when the call begins. If somebody sets the clock while it sleeps, Linux wakes it by the new time (clock_nanosleep(2)). We don't, and `docs/linux.md` says so.
+- **Coarse clocks** answer like the fine ones, but rounded down to their step. Here the step was 1 ms and they were up to 2 ms behind. The step depends on how a Linux was built, so 4.0 records 6.12's. *Slice 3 lets them be exact.* I'd round, because `clock_getres` names a step, and a program can compare.
+- **The wall clock is corrected.** Slice 3 reads it once, at the start. A thread on the host compares it once a second, and writes a new pair, "at this tick it was that time", if it's off by more than 1 ms. The two numbers are my choice, and nothing depends on them. The kernel reads the pair without a lock: a number before and after, odd while it's being written. That needs a small loom model. *What a Mac's counter does while the Mac sleeps I don't know* *(record)*.
+
+**When is a vDSO worth it?** `DESIGN.md:809`: when clock calls *alone* put a timed program over twice Docker's time.
+
+- `sort --parallel=4` makes no clock call at all, also with the vDSO taken away *(traced)*. With it taken away, Go's allocation benchmark made 5,240.
+- That benchmark, eight times with and without it, taking turns: the median was 1.53 s with and 1.67 s without, and the runs of each differed by more than that *(asked)*.
+- A clock call cost 463 to 735 ns there as a real call, and 20 ns through the vDSO. If a call costs about as much here, a program would have to ask for the time over a million times in each second to lose a factor of two by that alone.
+
+**So: none in this slice.** The count of `clock_gettime` in each timed program goes into its report, and slice 5 looks again, because servers and Go ask more often.
+
+*Tests:* `sleeps`, `clocknanosleepcpu`'s part that doesn't sleep, `clockgetres`, `mtidlesleep`, `futexdeadline`. **Six programs are in this slice only because they sleep,** and otherwise ask what slice 2 answers: `execpipe`, `forkcowwaitoutput`, `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed` (it has threads too), `reparenttoinit`. On the fake CPU, whose time the test sets: `ten_thousand_sleepers` in falling order counts looks; `an_earlier_time_beside_the_alarm`; `a_sleeper_moves_to_another_cpu_and_is_killed`. *Planted:* `ASleepEndsEarly`, `AnAbsoluteTimeCountsFromNow`, `ABadTimeSleeps`, `TheWallIsReadInHalves`, `ACoarseClockIsAhead`, `WhatIsLeftIsWhatWasAsked`.
+
+*Done when* `sleeps` agrees with its record but for what it names, and no sleep ends before its time in a million.
+
+---
+
+### 4.13 `rseq` (D)
+
+*Files:* `carrick-guest-linux/src/rseq.rs` (new), and one hook in `carrick-kernel/src/thread.rs` *(C lands it)*.
+
+**What it is.** A program registers 32 bytes for each thread. The kernel keeps the CPU's number there. The program can also name a short piece of code there that must run to its end without losing its CPU, and if it does lose it, the kernel sends it to an address that the program has given.
+
+**Is ENOSYS still a good answer? For the demonstration, yes.** glibc registers each thread, hears ENOSYS, and goes on. `sort` gave the same output *(asked)*. Slice 3 switches the feature off, so it isn't counted. What it costs a program: `sched_getcpu` takes a real call, because we have no vDSO either (2.4 ns with `rseq` *(asked)*). Allocators that keep memory for each CPU, such as tcmalloc's, fall back to one for each thread *(inferred)*.
+
+**We build it all the same, last.** The design wants it whole in this slice, `DESIGN.md:758`, it's small once 4.7 is there, and slice 5's signals need to know of it. *If the slice runs long, this is the piece to leave behind,* and nothing else changes then.
+
+**What it costs each switch:**
+
+| Thread | Cost on its way back to its program |
+|---|---|
+| never registered | one look at a flag that this path reads anyway |
+| registered, back on the same CPU after losing it | one load of 8 bytes from its memory: does it name a piece of code? |
+| registered, now on another CPU | that, and two numbers of 4 bytes |
+| registered, was never off its CPU | nothing |
+
+A page may be missing there. Then it's brought, and because that can sleep, the thread looks at everything again.
+
+```rust
+// carrick-kernel, in ThreadRole. Only called for a thread that has asked for it.
+/// The thread lost its CPU since it was last in its program. Runs before the last look at its word.
+fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
+```
+
+**The rules** *(asked, and gVisor's documentation and code, Apache-2.0)*: too short, or not a multiple of 32, is EINVAL. The same again is EBUSY, another place is EINVAL, a wrong signature EPERM. Taking it back writes 0 and −1. If the piece of code is named, and the thread was inside it, it goes to the address given, but only if the four bytes before that are the signature: otherwise SIGSEGV. The name is cleared in any case. A `fork`'s child keeps the registration, and a new thread and an `execve` have none *(record)*.
+
+- **We promise only the first form of the record.** 7.0 told glibc of a longer one with a "number within the process" *(asked: it registers 33 bytes)*. Without the entry in the auxiliary vector, a program uses the first form *(inferred, record)*.
+
+*Tests:* our own `restarts`: each thread adds to its CPU's number with such a piece of code, no atomic operation and no lock, with more threads than CPUs. The sum is right. *Planted:* `AStaleCpu`, `NobodyIsSentBack`, `AnySignatureWillDo`, `TheNameStays`, `SentBackOutsideIt`.
+
+*Done when* `restarts` is right a thousand times on both hosts, and the feature is on for everybody.
+
+---
+
+### 4.14 The kernel lock: count, measure, decide (C)
+
+*Files:* `carrick-kernel/src/{sched,trace}.rs`, `carrick-sync/src/lock.rs`'s slow path; the ladder.
+
+**What is counted,** and only by somebody who finds the lock taken, so a lock nobody wants costs what it costs today:
+
+- `LockWaited`, and in the trace the level that was wanted and how many ticks it took;
+- `LayoutSlept`: a thread had to sleep for a list of mappings;
+- in a checked build, for each level, how many holds and the longest.
+
+**What is measured,** on bare KVM with 8 CPUs, and on a Mac with as many as it gives, three times each, taking turns:
+
+| Run | What it shows |
+|---|---|
+| `touches` with 1, 2, 4, 8 threads | rate of new pages, and the share of time at each level |
+| `contended`: a mutex that four threads want, with short and long work inside | futex and run queue |
+| eight processes that pass a byte through pipes, and one | the design's own second rule |
+| `storm` with threads in each process | everything at once |
+| `sort` with 1, 2, 4 and 8 | whether it matters to a program |
+
+**What is decided:** the design's two rules (3.5), and one that I add: *if `sort` with four threads takes more than half as long as with one, and the lock is the reason, that's a reason too.* On real Linux, on a busy machine, it took 1.10 to 1.65 s against 1.66 to 2.70 s *(asked)*.
+
+**If a rule says "split",** it's one pull request for each level, and the first is whichever the counts name. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md:885`). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
+
+*Tests:* a lock that is held on purpose is counted with its level and time. *Planted:* `NobodyCountsAWait`, `AFreeLockIsCounted`.
+
+*Done when* the table is filled in, and the decision stands in section 4.
+
+---
+
+### 4.15 "Not yet" and "no memory" at each new place (B)
+
+*Files:* the ladder's `tests/stumble.rs`, `carrick-wire/src/stumble.rs`.
+
+2.8 finds places by itself. New ones: a thread's record, its stack, its place among the members, its number, its place among the signals, a `Lent`, and a page for a farewell. New waits: at a futex, for being alone, for lent memory, and in a sleep.
+
+- **`clone` without memory** is ENOMEM or EAGAIN: 4.0 records which. Nothing is left, and the number is free.
+- **A farewell without memory** ends the process, and all its other threads go (4.6).
+- **An `execve` that waits to be alone** takes no memory from there on.
+- **`WaitOnce` at a futex:** the sleeper queues although the value has changed. It must still be refused, not sleep.
+
+*Planted:* `AThreadsPlaceStays`, `AloneNeedsMemory`.
+
+*Done when* every place in `first_thread`, `first_mutex`, `lent` and `replaced` has been tried, both ways.
+
+---
+
+### 4.16 The demonstration, the counts and Docker (A)
+
+*Files:* the ladder.
+
+- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed.
+- **The same as `sort --parallel=4 -S 600M < input`,** once slice 3's standard input is there.
+- **All 36 programs and ours,** also as a second container beside one that ends.
+- **CLEAN** after 10,000 threads that ended in each way: no frame, piece, stack or number is left.
+
+**Counts that must be exact before a timing is worth taking.** *(These are my predictions, but for the zeros, which are fixed.)*
+
+| What | Calls | Faults | Flushes | Copied pages | Switches | Wakes |
+|---|---|---|---|---|---|---|
+| A lock that nobody else wants, taken and given back | 0 | 0 | 0 | 0 | 0 | 0 |
+| A wake that finds nobody | 1 | 0 | 0 | 0 | 0 | 0 |
+| From one thread to another and back, on one CPU | 4 | 0 | 0 | 0 | 2 | 0 |
+| … on two | 4 | 0 | 0 | 0 | 2 at most, for the thread that sleeps each time | 2 at most |
+| A thread's whole life in memory that has been touched: made, ends, is waited for | 3 at most | 0 | 0 | 0 | 2 at most | 2 at most |
+| A new page, whatever number of threads there is | 0 | 1 | 0 | 0 | 0 | 0 |
+| Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
+| A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
+
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages.
+
+**What decides `sort`,** worked out before anything has run on carrick:
+
+- On real Linux it took 1.10 to 1.65 s for four million lines, and 0.29 to 0.35 s of processor time were the kernel's *(asked, on a busy machine)*. So there is about 1.1 s to spend. It had up to 461 MB in use, so the guest needs 1 GiB.
+- **Page faults:** the first thread's 69,000 to 78,000 come mostly one after the other. If nothing else cost anything, each could take about 15 µs more than on Linux. `machine.md` has about 42 µs for a first touch on *nested* KVM, which would be far too much, and 7.6 µs if the host's memory is prepared. **So this has to be measured on bare KVM and on a Mac before anything else,** and Docker has to run on the same machine.
+- **Futexes:** 799 to 1,010 calls, and the number hardly grows with the lines. At 50 µs each, all of them would be about 4% of the time.
+- **Flushes:** none. Nothing that several threads have touched is unmapped before the end, but for a stack at each thread's end.
+
+*Planted:* `ACountIsRounded`.
+
+*Done when* all of it holds on both hosts.
+
+## 4. What must be decided or measured first
+
+| | Question | How it's decided | Until then |
+|---|---|---|---|
+| **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. If one thread is too slow, 4.11's first remedy; if only four are, its second and third | none is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
+| **2** | Must a lock be split, and which? | 4.14 | one lock |
+| **3** | Is 3 ms the right slice? | `spins` and `sort` with 4 threads on 2 CPUs, with 1, 3 and 10 ms | 3 ms |
+| **4** | Does a wake go to the CPU that is best for it? A CPU that sleeps takes 6 to 10 µs to come on a Mac, and one that runs 2 µs (`machine.md`) | the way from one thread to another and back, on one CPU and on two, beside Docker's. On real Linux both took 8 to 9 µs *(asked)* | as today: a sleeping one, the last one first |
+| **5** | How long is the hold that wakes 1,000 threads at one word? | `crowd` | one hold. *If it's too long,* portions need a mark for who had come before the wake. Otherwise a thread that is woken and comes back would be woken again, and the call might never end |
+| **6** | What does a fork cost the other threads of a large program? | `touches` with a sibling that forks: the longest time that one touch took | `SLICE2.md`'s way, with the list held for all of it |
+| **7** | What does 6.12 say where only 7.0 was asked, and what does arm64 say? | 4.0 | what 7.0 said |
+| **8** | How deep is the stack of a farewell, whose word is in a page that has to be copied? | the idle check's marks | the limit of 12 KiB holds |
+
+**Decided here, and why:**
+
+| Decision | Why |
+|---|---|
+| One queue for the threads, and no stealing | 4.7. There is one lock, so more queues win nothing |
+| Whoever leaves tells the next ones to go | An end is called under other locks, and can't open its own in between. One hold for 1,000 threads would stop every CPU |
+| No reserve of memory for leaving threads | 4.6. One rule for "no memory" and not two |
+| Futex keys are numbers that nobody gets twice | A thread that was moved keeps nothing alive |
+| The word is read under the bucket's lock, and nowhere else | 4.5. It's the only recipe that builds, and it has the same proof |
+| Private and not private never meet, not even in private memory | Linux does that *(asked)*. A program that mixes them hangs on Linux, and it should here |
+| `restart_syscall` says EINTR | 4.12 |
+| Sleeping on the clock of processor time waits for slice 5 | It needs something that rings when a process has used its time, and slice 5's timers need the same |
+| No vDSO | 4.12 |
+| `rseq` last, and whole | 4.13. The slice doesn't fail without it |
+| Mutexes with priorities stay unwritten | glibc takes ENOSYS for "not supported", and nothing on the list has one |
+| The demonstration names `sort`'s buffer | 1.1, item 7 |
+
+**Small changes to `DESIGN.md` that this needs:**
+
+- Line 494: a thread clears its word *if somebody else has the memory*, and there is no reserve.
+- Line 723 (M2): one look at the word under the bucket's lock. If the page isn't readable there, bring it, and look again.
+- Line 758: also `sched_setaffinity` and `getcpu`, `sched_yield` if slice 2 leaves it (it's unwritten on `main`, `process.rs:238`), the processor time in `clock_gettime`, `wait4` and `waitid`. `clocknanosleepcpu` has one part that waits for slice 5.
+- Line 838: `sort --parallel=4 -S 600M`, and Go's allocator goes to slice 5 (question 1). In its place `trees`.
+- Lines 879 to 885: no "stealing", and `kill` has long had more than SIGKILL.
+- Line 1040: `RLIMIT_NPROC` holds nobody before slice 7, and a container's own limit comes now (question 2).
+- `core.md` 7.4: a `Loan` names a gate of its own, and not the lender.
+
+**For the owner:**
+
+| | Question | My recommendation |
+|---|---|---|
+| **1** | **May Go's timed program move to slice 5?** The design wants it here, as the measurement of contended locks. But Go's runtime ends itself if `epoll_create1` isn't there: "netpollinit failed" *(asked)*. `epoll` is slice 5's, with the signals that Go interrupts its own threads with | **Yes.** `trees` and `contended` measure the same thing here: threads that allocate, and threads that want one lock. *The other way* is `epoll` in this slice, which needs a list of who is ready and waits in many places at once. That is slice 5's hardest part |
+| **2, DECIDED 25 Dec** | **Owner: follow the most common pattern. Docker and Kubernetes set no limit by default, so none here; an embedder may set one, the machine's memory bounds all, EAGAIN over it.** *Before:* **Shall a container have a limit on its threads and processes, and which?** The design has it in slice 9 or later. Until then one container that makes threads without end takes the memory of all, and it makes long holds of the one lock possible: the search for a number, a wake of everybody, a signal to everybody | **Yes, now: a number that a launch may give, and 32,768 without one.** That is Linux's own usual highest number (proc_sys_kernel(5)). Docker has `--pids-limit` for it. It's one count under a lock that each new thread takes anyway. In a small machine memory ends first: each thread has 16 KiB of kernel stack, so 32,768 of them would need 512 MiB |
+
+## 5. Where two CPUs meet
+
+*Model* means loom, *Fake* the fake CPU, which keeps old translations until it's told, and *Real* KVM and a Mac. **Each test arranges its meeting and counts it** (`carrick_bare::Meeting`). The kernel's own model runs the shipped code, with one lock and with many.
+
+| | They meet | What must hold | Test |
+|---|---|---|---|
+| **1** | `clone` beside another thread's `exit_group` | The new thread is among the members before the end, and is told. Or it never was | **Model:** `a_thread_joins_beside_an_end`. Real: `ends` |
+| **2** | `clone` beside a kill of the whole container | The same, by the same hold: the container's end comes to each process, and there to each thread | **Model:** `a_thread_joins_beside_the_containers_end` |
+| **3** | `clone` beside another thread's `execve` | The new one is told to go, or never was. The caller of `execve` isn't alone before it has gone | **Model:** `a_thread_joins_beside_one_who_wants_to_be_alone` |
+| **4** | The last two threads leave at once, each by itself | One is the last, and the process's status is that one's | **Model:** `two_last_ones`. Real: `ends` |
+| **5** | A thread leaves by itself beside an `exit_group` | The status is `exit_group`'s, unless the process was over before | **Model:** `the_last_one_and_an_end` |
+| **6** | An end in portions beside threads that go meanwhile | Everybody is told, by the end or by somebody who goes | **Model:** `an_end_in_portions`, three threads and portions of one. Fake: `each_one_is_told` |
+| **7** | A kill beside a thread that waits to be alone | It hears of it, and its `execve` never returns | **Model:** `alone_and_a_kill`, before it's granted and after |
+| **8** | Two threads call `execve` at once | One goes on, and the other leaves | **Model:** `two_want_to_be_alone`. Real: `replaced` |
+| **9** | `execve` beside a sibling at each step of leaving | Alone only once that one has let go of the memory, and its CPU too | **Model:** `alone_beside_one_who_goes`. Fake: with the old space's poison |
+| **10** | `pthread_join` beside the thread's end | The word is 0 and the wake has come, or the joining thread never slept | **Model:** `a_store_then_a_wake`. Real: `threadrecycle`, a million times |
+| **11** | A stack is unmapped by whoever joined, while its thread still leaves | The thread doesn't touch the program's stack after it has cleared the word. It's on the kernel's | Fake: `a_stack_goes_at_once` |
+| **12** | A wake, a time and a kill for one waiter | It ends for one reason, and nobody loses a wake | **Model:** `a_wake_a_time_and_a_kill` |
+| **13** | A look at the word beside a store from another CPU | Never asleep with the new value there | **Model:** `a_store_then_a_wake` |
+| **14** | The same while a write gives the word's page a copy | The same | **Model:** `a_store_to_a_new_page`. Fake: `a_futex_in_a_page_that_a_fork_copies` |
+| **15** | A requeue beside a wake at the second word | The moved one is in one of the two places | **Model:** `a_moved_one_is_woken_there` |
+| **16** | Two requeues between two words, in opposite directions | No deadlock, and nobody is lost | **Model:** `requeues_cross`, which is there |
+| **17** | A futex in shared memory, whose last mapping goes in one process while another waits there | The one who waits keeps the object, by its own mapping. A new object never has its number | Fake |
+| **18** | An owner dies beside a thread that is about to wait for its mutex | It sees the mark, or it sleeps and is woken | **Model:** `two_at_a_word_that_dies`. Real: `robust` |
+| **19** | A thread is queued beside a CPU that falls asleep and may not run it | Another CPU is woken, or the one that may. Nobody waits beside a sleeping CPU that could take him | **Model:** the run queue's own, new: `put`, `take` and `sleep` with two CPUs and one restricted thread |
+| **20** | `sched_setaffinity` beside the switch of the thread that it means | It runs on a CPU of the old set only until its next look | Fake: `moved_while_it_runs` |
+| **21** | A slice ends beside a wake of the thread that was waiting | Each thread is in the queue once | Fake. The queue checks it by itself (`sched.rs:433`) |
+| **22** | A time is set for a CPU that sleeps with a later alarm | The CPU whose list it is sets it itself, so there is no other | `carrick-sync`'s: `thread_timer_moves_cpu`, which is there |
+| **23** | Two threads touch one new page; a touch beside a fork, an `munmap`, an `mprotect` | As in slice 2, now from Linux programs | Fake, Real: 4.11 |
+| **24** | A copy to a program beside a sibling's `munmap` | EFAULT or the right bytes. Nothing goes into a page that has gone | Fake, Real: 4.11 |
+| **25** | A signal to a process beside a new thread with another mask | The new one has its mask and is known in one hold | Fake: `a_signal_beside_a_new_thread` |
+| **26** | A signal to a thread beside its end | It's the thread's, or ESRCH. It never goes to whoever gets the number next | Fake: `a_signal_beside_a_thread_that_goes` |
+| **27** | A `vfork` child ends or begins its program beside a kill of the parent | The parent goes at once and is never woken into its program. The memory stays as long as the child has it | **Model:** `a_loan_and_a_kill`. Real: `lent` |
+| **28** | Two threads of one process call `vfork` at once | Each wakes only for its own child | Fake: `two_lend_at_once` |
+| **29** | A clock that is corrected beside somebody who reads it | Both numbers belong together | **Model:** `a_wall_in_two_halves` |
+| **30** | A thread with `rseq` goes to another CPU as its page is missing | The number that it finds is that of the CPU that it's on | Real: `restarts` |
+| **31** | One thread closes a descriptor, another's call has it, a third opens a file that gets its number | The call ends on the old one (S8) | Real: with a pipe |
+| **32** | A write to a full pipe beside a sibling's fork | The writer has the pipe's turn and waits for the list of mappings. The fork has the list and never wants a turn. So both go on | Fake: with the pipe's reader waiting too |
+
+**Where `DESIGN.md:882`'s list is.** S2: rows 3, 7, 8, 9 and 4.9. S5 and N3: 12, 15, 16, and the scenarios with times that `carrick-sync` has. S6, S7, N7: 23, 24 and 4.11. S8: 31. S9: 27, 28 and 4.10. N5: 32. N8: 1 and 3. Of the rows in `lessons.md`: 11 is 4.4, 12 is 4.5 and `crowd`, 13 is 4.11, 18 and 19 are `ends`, 20 is `replaced`, 21 is 4.10. Row 10, every CPU in a program at once, is `touches` with as many threads as CPUs.
+
+**How large the models are.** A whole exit takes the one lock dozens of times, mostly to give memory back, and `SLICE2.md`'s section 6 says that two of them side by side are too many orders to try. So these scenarios run `joins`, `end`, `narrow`, `retires` and the wait, and not all of a thread's way out, with two or three threads and a small limit on forced switches. The whole way is `ends`'s, on the fake CPU and for real.
+
+### 5.1 Which locks are held together
+
+New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compiler agrees with each. A wake takes no lock under the bucket's: a thread that has been woken is queued once its waker holds no spinlock (`drain.rs:141`), and takes its own time out of the clock when it runs.
+
+| Held | Taken under it | By whom | For what |
+|---|---|---|---|
+| `FamilyL` | `SignalsL` | a new thread, in the look that `commit` runs first | its place among the process's signals |
+| `FamilyL` | `ContainerL`, and then `MembersL` | a new thread | is there room in the container, and may it still join? |
+| `MembersL` | `CpuL` | whoever tells others to go | `hurry`, for each |
+| `MembersL` | `NodeL` | the last thread, or the last but one | whoever waits for the end, or to be alone |
+| `ObjectL` | `ObjectL` | a requeue | two buckets, in the order of their addresses (`Gate::hold_pair`) |
+| `ObjectL` | – | a futex's look at the word | one load from the program's memory. It never brings a page |
+| `LayoutL` | – | `Space::whose` | one look at the list. It's open again before the bucket |
+
+**Four orders that would be wrong, and what is done instead:**
+
+- *A bucket, then the list of mappings:* a page can't be brought under a spinlock. So the look is refused, the bucket is opened, the page comes, and there's a new look.
+- *The list, then a wait:* the types forbid it. That's why the design's recipe doesn't build.
+- *`MembersL`, then `FamilyL`:* a thread's number becomes free before it `retires`, and not in the same hold. In between it's a thread without a number, which nobody can find any more.
+- *`SignalsL` of two processes:* never. A signal to a group goes from one to the next under `FamilyL`.
+
+## 6. Where I'm least sure
+
+1. **Whether one touch of a page is fast enough.** Everything about the demonstration's time hangs on it. All that I have is real Linux's number, a number from nested KVM that would be too slow, and a count of locks. That's why it's measured in the third step and not at the end.
+2. **A Mac with four busy CPUs.** I have seen nothing there. A flush is one instruction there, but the one lock's line goes back and forth between CPUs of two kinds.
+3. **Telling others in portions.** The argument in 4.3 is short, and it leans on "whoever is told leaves for certain". A wait that a kill doesn't end would break it for everybody. `wait_prompt` is one, and it's only for locks whose holders are quick. A thread that takes such a lock while it leaves must never wait for another that has to be told by it. I found no such pair, and I looked only at what exists today.
+4. **The number of a process in the container.** Today it's the first thread's `ThreadId`. I think that nothing else uses it as "the first thread is still there", but the check in `audit.rs` does, and slice 2's drafts may have more.
+5. **Who may change what on a lent stack.** A `vfork` child runs on its parent's stack. The parent's registers are safe in the kernel, but the child overwrites what is on the stack below. C libraries know that. I haven't tried a program that doesn't.
+6. **`sort` in a small machine.** I ran it with 24 GiB. How it chooses its buffer without `-S` I know only from outside.
+7. **The status of a process whose threads all ended by themselves.** On 7.0 it's the last one's. I'm not sure that 6.12 says the same, and one line depends on it.
+8. **How `gate.rs` takes a tree.** The list's code is small and well tested, and `queue_up` has two users with different wishes. If the tree makes the gate harder to read than it's worth, a list for each power of two of the distance does nearly as well, and moves a time at most a few times.
+9. **Slice 3's plan is a draft too.** If shared memory of zeros or the first stack of 8 MiB come later, `sharedanonfutexfork` and `stackgrowmain` wait, and nothing else does.
+
+**What I haven't looked at:** the soft CPUs, whose way of running several CPUs in one space is their own; the host's side of anything but the clock; Alpine's `sort`, which is another program without `--parallel`; what `perl`, `python` and Java want of threads.
+
+## 7. The end of the slice
+
+It closes when
+
+- the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs, and takes at most twice Docker's time,
+- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0,
+- the exact counts of 4.16 hold, and `contended` and `trees` take at most twice Docker's time,
+- every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
+- 10,000 threads of each kind of end leave nothing behind,
+- no row of 3.4 is open,
+- 4.14's table is filled in, and the lock is split or the numbers say why not,
+- and `docs/linux.md` says what isn't written: `epoll` and so Go, handlers and so `pthread_cancel`, mutexes with priorities, a wall clock that is set during a sleep, equal shares for everybody.
+
+**Stop and call the architect** if a wait is needed that `Gate` doesn't have; if telling threads in portions needs a second mechanism; if splitting a lock changes a caller outside `carrick-sync` and the scheduler; or if one touch of a page is still too slow after 4.11's three remedies.
+
+**What it leaves for the next ones.** Slice 5 gets `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
+
+## Handed over from slice 3
+
+- `futex(FUTEX_WAKE)` answers 0 since 3.6, because nobody can wait yet. The first operation that waits (`FUTEX_WAIT` and the rest) has to replace it; a test turns red as soon as one can.
+- `/proc/1/stat` field 35 must not be 0 for a process that sleeps, or `regroup` and `another` hang.
