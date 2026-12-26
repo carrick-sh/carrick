@@ -288,4 +288,8 @@ carrick_wire::mistakes! {
     /// On a Mac, `select` uses the legacy 1,024-descriptor entry point instead of `select$DARWIN_EXTSN`.
     MacSelectStopsAt1024 => ["carrick reactor::tests::until_ready_works_past_1024_descriptors"
         says "past 1024"] only_on "aarch64";
+    /// After one waiter of a named pipe reads EOF, sibling waiters that were already ready lose their end when `select` clears it.
+    PipeEofForgottenForSiblings => [
+        "carrick tap::tests::a_named_pipes_end_reaches_siblings_after_read_clears_readiness"
+            says "sibling waiters of a named pipe missed its end"];
 }

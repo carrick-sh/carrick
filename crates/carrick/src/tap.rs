@@ -16,7 +16,7 @@ use crate::stdio::{FileNode, same_open_file};
 use crate::{
     link::{ReplyTo, Room},
     lock,
-    reactor::{Wake, Woken, refused, until_ready, went},
+    reactor::{Patience, Wake, Woken, refused, try_ready, until_ready, went},
     stdio::{InputKey, InputPlace},
 };
 use carrick_wire::{HostError, wrong};
@@ -48,6 +48,8 @@ struct Group {
     id: InputId,
     /// Whether another loan can ever match this input. Unmatchable inputs never keep leftover bytes.
     matchable: bool,
+    /// Whether this input is a pipe or named pipe (FIFO).
+    is_pipe: bool,
 }
 
 struct Known {
@@ -184,6 +186,10 @@ impl Input {
 struct Wish {
     of: Arc<Loan>,
     room: Room,
+    /// Another waiter on this same pipe already read EOF (`0` bytes) after the OS had already reported this wish
+    /// ready in the same round. On macOS, the first EOF read clears `select(2)` readiness for remaining readers of a
+    /// named pipe even though they are still at EOF (#5112).
+    eof_pending: bool,
 }
 /// Whether a program has already received an earlier piece of a kept [`Rest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -264,14 +270,14 @@ impl Now {
     fn takes(&mut self, of: &Arc<Loan>) -> Option<Room> {
         let input = self.inputs.get_mut(&of.id())?;
         let place = input.line.iter().position(|one| Arc::ptr_eq(&one.of, of))?;
-        let Wish { of, room } = input.line.remove(place)?;
+        let Wish { of, room, .. } = input.line.remove(place)?;
         input.filling = Some(Filling { of, closed: None });
         Some(room)
     }
     /// Takes the first waiter in line for `id` so bytes arriving on a shared input always go in FIFO order.
     fn takes_front(&mut self, id: InputId) -> Option<Room> {
         let input = self.inputs.get_mut(&id)?;
-        let Wish { of, room } = input.line.pop_front()?;
+        let Wish { of, room, .. } = input.line.pop_front()?;
         input.filling = Some(Filling { of, closed: None });
         Some(room)
     }
@@ -408,6 +414,7 @@ impl Tap {
                 Arc::new(Group {
                     id,
                     matchable: false,
+                    is_pipe: false,
                 })
             }
             InputPlace::Known(key) => {
@@ -420,6 +427,7 @@ impl Tap {
                     let group = Arc::new(Group {
                         id,
                         matchable: true,
+                        is_pipe: matches!(key, InputKey::Pipe(_)),
                     });
                     known.by_place.insert(key, Arc::downgrade(&group));
                     group
@@ -479,6 +487,7 @@ impl Tap {
                     let group = Arc::new(Group {
                         id,
                         matchable: true,
+                        is_pipe: false,
                     });
                     let entry = OpenGroup {
                         group: Arc::downgrade(&group),
@@ -519,11 +528,11 @@ impl Tap {
             return room.answer(refused(HostError::Closed));
         }
         let id = of.id();
-        now.inputs
-            .entry(id)
-            .or_default()
-            .line
-            .push_back(Wish { of, room });
+        now.inputs.entry(id).or_default().line.push_back(Wish {
+            of,
+            room,
+            eof_pending: false,
+        });
         drop(now);
         self.wake.wake()
     }
@@ -588,15 +597,22 @@ impl Tap {
     }
     /// The thread's life, until [`end`](Tap::end).
     pub fn run(&self, woken: &mut Woken) {
-        self.run_with(woken, |fds| until_ready([], fds.iter().copied()))
+        self.run_with(woken, |fds, patience| match patience {
+            Patience::Wait => until_ready([], fds.iter().copied()),
+            Patience::Now => try_ready([], fds.iter().copied()),
+        })
     }
-    fn run_with(&self, woken: &mut Woken, mut wait: impl FnMut(&[RawFd]) -> Vec<bool>) {
+    fn run_with(&self, woken: &mut Woken, mut wait: impl FnMut(&[RawFd], Patience) -> Vec<bool>) {
+        struct Waiter {
+            of: Arc<Loan>,
+            eof_pending: bool,
+        }
         let mut bytes = Vec::new();
         let mut after: Option<InputId> = None;
         let mut fds = Vec::new();
         loop {
             woken.empty();
-            let (with_rest, waiters): (Option<InputId>, Vec<Arc<Loan>>) = {
+            let (with_rest, waiters): (Option<InputId>, Vec<Waiter>) = {
                 let now = lock(&self.now);
                 if now.over {
                     return;
@@ -607,20 +623,22 @@ impl Tap {
                 let waiters = if with_rest.is_some() {
                     Vec::new()
                 } else {
+                    let waiter = |one: &Wish| Waiter {
+                        of: one.of.clone(),
+                        eof_pending: one.eof_pending,
+                    };
                     match (
                         wrong!(OnlyFrontWaiterIsPolled),
                         wrong!(TheSecondGetsItFirst),
                     ) {
                         (true, _) => inputs_after(&now.inputs, after)
-                            .filter_map(|(_, input)| input.line.front().map(|one| one.of.clone()))
+                            .filter_map(|(_, input)| input.line.front().map(waiter))
                             .collect(),
                         (false, true) => inputs_after(&now.inputs, after)
-                            .flat_map(|(_, input)| {
-                                input.line.iter().rev().map(|one| one.of.clone())
-                            })
+                            .flat_map(|(_, input)| input.line.iter().rev().map(waiter))
                             .collect(),
                         (false, false) => inputs_after(&now.inputs, after)
-                            .flat_map(|(_, input)| input.line.iter().map(|one| one.of.clone()))
+                            .flat_map(|(_, input)| input.line.iter().map(waiter))
                             .collect(),
                     }
                 };
@@ -632,23 +650,72 @@ impl Tap {
                 }
                 continue;
             }
+            let has_eof = waiters.iter().any(|one| one.eof_pending);
             fds.clear();
-            fds.extend(waiters.iter().map(|of| of.file.as_raw_fd()));
+            fds.extend(waiters.iter().map(|one| one.of.file.as_raw_fd()));
             fds.push(woken.as_raw_fd());
-            let ready = wait(&fds);
-            let ready = waiters
-                .into_iter()
-                .zip(ready)
-                .find(|(_, is_ready)| *is_ready);
-            if let Some((of, _)) = ready {
-                let id = of.id();
-                match self.read(&of, &mut bytes) {
+            let patience = if has_eof {
+                Patience::Now
+            } else {
+                Patience::Wait
+            };
+            let ready = wait(&fds, patience);
+            let chosen = waiters
+                .iter()
+                .zip(ready.iter().copied())
+                .find(|(one, os_ready)| *os_ready || one.eof_pending);
+            if let Some((chosen, os_ready)) = chosen {
+                let id = chosen.of.id();
+                let outcome = if os_ready {
+                    let ready_siblings: Vec<Arc<Loan>> = if chosen.of.group.is_pipe {
+                        waiters
+                            .iter()
+                            .zip(ready.iter().copied())
+                            .filter(|(other, is_ready)| {
+                                *is_ready
+                                    && other.of.id() == id
+                                    && !Arc::ptr_eq(&other.of, &chosen.of)
+                            })
+                            .map(|(other, _)| other.of.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.read_with_siblings(&chosen.of, &ready_siblings, &mut bytes)
+                } else {
+                    self.answer_eof(&chosen.of)
+                };
+                match outcome {
                     ReadOutcome::Served => after = Some(id),
                     ReadOutcome::WouldBlock if !wrong!(WouldBlockKeepsTurn) => after = Some(id),
                     ReadOutcome::WouldBlock | ReadOutcome::Stale => {}
                 }
             }
         }
+    }
+    /// Answers a sibling waiter whose pipe was already reported ready at EOF without issuing a blocking `read`.
+    fn answer_eof(&self, ready: &Arc<Loan>) -> ReadOutcome {
+        let room = {
+            let mut now = lock(&self.now);
+            let Some(input) = now.inputs.get_mut(&ready.id()) else {
+                return ReadOutcome::Stale;
+            };
+            let Some(place) = input
+                .line
+                .iter()
+                .position(|one| Arc::ptr_eq(&one.of, ready) && one.eof_pending)
+            else {
+                return ReadOutcome::Stale;
+            };
+            let Some(Wish { of, room, .. }) = input.line.remove(place) else {
+                return ReadOutcome::Stale;
+            };
+            input.filling = Some(Filling { of, closed: None });
+            room
+        };
+        room.answer(went(Ok(0)));
+        self.is_filled(ready.id(), None);
+        ReadOutcome::Served
     }
     /// If some of this input was read for somebody who is gone.
     fn gives_the_rest(&self, id: InputId) -> bool {
@@ -663,7 +730,7 @@ impl Tap {
             let Some(rest) = input.rest.take() else {
                 return false;
             };
-            let Some(Wish { of, room }) = input.line.pop_front() else {
+            let Some(Wish { of, room, .. }) = input.line.pop_front() else {
                 input.rest = Some(rest);
                 return false;
             };
@@ -679,8 +746,23 @@ impl Tap {
         self.is_filled(id, left);
         true
     }
-    /// One read for `ready` (which `poll` reported ready), only if it is still waiting on its input. It may take for ever.
+    /// One read for `ready` (which `poll`/`select` reported ready), only if it is still waiting on its input.
+    #[cfg(test)]
     fn read(&self, ready: &Arc<Loan>, bytes: &mut Vec<u8>) -> ReadOutcome {
+        self.read_with_siblings(ready, &[], bytes)
+    }
+    /// One read for `ready` (which `poll`/`select` reported ready), only if it is still waiting on its input. It may take for ever.
+    ///
+    /// On macOS, once one waiter reads `0` (EOF) from a named pipe, `select(2)` clears readiness for every remaining
+    /// reader on that pipe even though each is still at EOF (#5112). Any sibling waiter in `ready_siblings` (already
+    /// reported ready by the OS in the same round) is marked `eof_pending` so it still hears the end on its turn
+    /// without blocking if a new writer opens in between.
+    fn read_with_siblings(
+        &self,
+        ready: &Arc<Loan>,
+        ready_siblings: &[Arc<Loan>],
+        bytes: &mut Vec<u8>,
+    ) -> ReadOutcome {
         let (of, most, kept) = {
             let mut now = lock(&self.now);
             let (of, most) = match now.ready_wish(ready) {
@@ -718,6 +800,25 @@ impl Tap {
                     now.takes(&of)
                 }
             });
+            if most > 0
+                && matches!(done, Ok(0))
+                && of.group.is_pipe
+                && !wrong!(PipeEofForgottenForSiblings)
+            {
+                if let Some(input) = now.inputs.get_mut(&of.id()) {
+                    for wish in &mut input.line {
+                        if ready_siblings.iter().any(|sib| Arc::ptr_eq(&wish.of, sib)) {
+                            wish.eof_pending = true;
+                        }
+                    }
+                }
+            } else if !some.is_empty()
+                && let Some(input) = now.inputs.get_mut(&of.id())
+            {
+                for wish in &mut input.line {
+                    wish.eof_pending = false;
+                }
+            }
             let (evicted, unused_file) =
                 if room.is_none() && !some.is_empty() && !wrong!(AKillTakesTheInput) {
                     let rest = Rest::from_loan(&of, some.to_vec(), RestState::Unread);
@@ -1913,7 +2014,7 @@ mod tests {
         let its = check_tap.clone();
         let abort = check_tap.clone();
         let check_thread = thread::spawn(move || {
-            its.run_with(&mut check_woken, move |fds| {
+            its.run_with(&mut check_woken, move |fds, _| {
                 if fds.contains(&behind_fd) {
                     fds.iter().map(|&fd| fd == behind_fd).collect()
                 } else {
@@ -2154,7 +2255,7 @@ mod tests {
         let abort = tap.clone();
         let thread = thread::spawn(move || {
             let mut both_rounds = 0usize;
-            its.run_with(&mut woken, move |fds| {
+            its.run_with(&mut woken, move |fds, patience| {
                 let has_a = fds.contains(&a_fd);
                 let has_b = fds.contains(&b_fd);
                 if has_a && has_b {
@@ -2165,7 +2266,10 @@ mod tests {
                     both_rounds += 1;
                     return fds.iter().map(|&fd| fd == a_fd || fd == b_fd).collect();
                 }
-                until_ready([], fds.iter().copied())
+                match patience {
+                    Patience::Wait => until_ready([], fds.iter().copied()),
+                    Patience::Now => try_ready([], fds.iter().copied()),
+                }
             })
         });
         let lending = Lending {
@@ -2267,6 +2371,198 @@ mod tests {
                     "Tap didn't hear a named pipe's end that came while waiting (nonblock={nonblock})"
                 );
             }
+        }
+    }
+
+    /// When one waiter reads EOF from a named pipe and the OS clears readiness for remaining readers (as macOS
+    /// `select(2)` does), sibling waiters that were already ready still hear EOF without blocking if a new idle writer
+    /// opens in between, and still read fresh data (clearing pending EOF for those behind them) if a new writer writes.
+    #[test]
+    fn a_named_pipes_end_reaches_siblings_after_read_clears_readiness() {
+        use std::{os::unix::fs::OpenOptionsExt, sync::mpsc};
+        const WAIT: Duration = Duration::from_secs(3);
+
+        let open_ro = |path: &std::path::Path| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+
+        // 1. Idle new writer opens between `r2`'s EOF and blocking `r1_a`'s turn: `other` still gets its fair turn,
+        //    blocking `r1_a` and non-blocking `r1_b` both hear EOF without hanging, and `w2`'s later bytes and EOF work.
+        {
+            let fifo = TempFifo::new("siblings-idle-w2");
+            let r1_a = open_ro(&fifo.0);
+            let r1_b = open_ro(&fifo.0);
+            let w1 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            clear_nonblock(&r1_a);
+            drop(w1);
+            let r2 = open_ro(&fifo.0);
+
+            let (tap, mut woken) = Tap::new().unwrap();
+            let lending = Lending::without_a_thread(tap.clone());
+            let loan_r2 = tap.lend(r2).unwrap();
+            let loan_r1a = tap.lend(r1_a).unwrap();
+            let loan_r1b = tap.lend(r1_b).unwrap();
+            let (other, mut other_writer) = lending.lent();
+            let other_fd = other.file.as_raw_fd();
+            assert_eq!(loan_r2.id(), loan_r1a.id());
+            assert_eq!(loan_r1a.id(), loan_r1b.id());
+            assert!(loan_r2.id() < other.id());
+
+            lending.recv(1, &loan_r2);
+            lending.recv(2, &loan_r1a);
+            lending.recv(3, &loan_r1b);
+            lending.recv(4, &other);
+            other_writer.write_all(b"x").unwrap();
+
+            let (tell_r2, at_r2) = mpsc::channel();
+            let (go_r2, wait_r2) = mpsc::channel();
+            let its = tap.clone();
+            let abort = tap.clone();
+            let thread = thread::spawn(move || {
+                let mut round = 0usize;
+                its.run_with(&mut woken, move |fds, patience| {
+                    round += 1;
+                    match round {
+                        1 => {
+                            // All four waiters ready (exact macOS `select` behavior before first EOF read).
+                            let last = fds.len().saturating_sub(1);
+                            fds.iter().enumerate().map(|(i, _)| i < last).collect()
+                        }
+                        2 => {
+                            let _ = tell_r2.send(());
+                            let _ = wait_r2.recv();
+                            // After `r2` read EOF, `select` only reports `other` ready.
+                            fds.iter().map(|&fd| fd == other_fd).collect()
+                        }
+                        3 | 4 => {
+                            if patience == Patience::Wait {
+                                // Without `eof_pending`, Tap tries to sleep in `select` forever.
+                                abort.end();
+                            }
+                            vec![false; fds.len()]
+                        }
+                        _ => match patience {
+                            Patience::Wait => until_ready([], fds.iter().copied()),
+                            Patience::Now => try_ready([], fds.iter().copied()),
+                        },
+                    }
+                })
+            });
+            let lending = Lending {
+                thread: Some(thread),
+                ..lending
+            };
+
+            assert_eq!(lending.kernel.hears_within(WAIT), Some((1, 0, None)));
+            at_r2.recv_timeout(WAIT).expect("tap reached round 2");
+            // Open an idle new writer BEFORE `r1_a`'s turn so a blocking `read(r1_a)` would hang.
+            let mut w2 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            go_r2.send(()).unwrap();
+
+            lending.has(4, b"x");
+            assert_eq!(
+                lending.kernel.hears_within(WAIT),
+                Some((2, 0, None)),
+                "sibling waiters of a named pipe missed its end"
+            );
+            assert_eq!(
+                lending.kernel.hears_within(WAIT),
+                Some((3, 0, None)),
+                "sibling waiters of a named pipe missed its end"
+            );
+
+            // Subsequent data and EOF from `w2` still reach `r1_a`.
+            w2.write_all(b"after").unwrap();
+            lending.recv(5, &loan_r1a);
+            lending.has(5, b"after");
+            drop(w2);
+            lending.recv(6, &loan_r1a);
+            assert_eq!(lending.kernel.hears_within(WAIT), Some((6, 0, None)));
+            lending.ends();
+        }
+
+        // 2. If a new writer opens AND writes fresh bytes before `r1_a`'s turn, `r1_a` reads those bytes instead of a
+        //    stale EOF, and `r1_b` behind it has its pending EOF cleared so it waits for `w2`.
+        {
+            let fifo = TempFifo::new("siblings-writing-w2");
+            let r1_a = open_ro(&fifo.0);
+            let r1_b = open_ro(&fifo.0);
+            let w1 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            clear_nonblock(&r1_a);
+            drop(w1);
+            let r2 = open_ro(&fifo.0);
+
+            let (tap, mut woken) = Tap::new().unwrap();
+            let lending = Lending::without_a_thread(tap.clone());
+            let loan_r2 = tap.lend(r2).unwrap();
+            let loan_r1a = tap.lend(r1_a).unwrap();
+            let loan_r1b = tap.lend(r1_b).unwrap();
+
+            lending.recv(1, &loan_r2);
+            lending.recv(2, &loan_r1a);
+            lending.recv(3, &loan_r1b);
+
+            let (tell_r2, at_r2) = mpsc::channel();
+            let (go_r2, wait_r2) = mpsc::channel();
+            let its = tap.clone();
+            let thread = thread::spawn(move || {
+                let mut round = 0usize;
+                its.run_with(&mut woken, move |fds, patience| {
+                    round += 1;
+                    if round == 1 {
+                        let last = fds.len().saturating_sub(1);
+                        return fds.iter().enumerate().map(|(i, _)| i < last).collect();
+                    }
+                    if round == 2 {
+                        let _ = tell_r2.send(());
+                        let _ = wait_r2.recv();
+                    }
+                    match patience {
+                        Patience::Wait => until_ready([], fds.iter().copied()),
+                        Patience::Now => try_ready([], fds.iter().copied()),
+                    }
+                })
+            });
+            let lending = Lending {
+                thread: Some(thread),
+                ..lending
+            };
+
+            assert_eq!(lending.kernel.hears_within(WAIT), Some((1, 0, None)));
+            at_r2.recv_timeout(WAIT).expect("tap reached round 2");
+            let mut w2 = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo.0)
+                .unwrap();
+            w2.write_all(b"fresh").unwrap();
+            go_r2.send(()).unwrap();
+
+            lending.has(2, b"fresh");
+            assert_eq!(
+                lending.kernel.hears_within(Duration::from_millis(50)),
+                None,
+                "r1_b must wait for the live writer instead of receiving a stale EOF"
+            );
+            drop(w2);
+            assert_eq!(lending.kernel.hears_within(WAIT), Some((3, 0, None)));
+            lending.ends();
         }
     }
 }

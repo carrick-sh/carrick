@@ -588,6 +588,14 @@ unsafe extern "C" {
         timeout: *mut libc::timeval,
     ) -> libc::c_int;
 }
+/// Whether a readiness check should sleep until a descriptor is ready or return immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Patience {
+    /// Sleep until at least one descriptor is ready.
+    Wait,
+    /// Report which descriptors are ready right now without sleeping.
+    Now,
+}
 /// Until one of these has room, or one of those has something to read. Or its other end has gone. Says of each whether
 /// it's so, in this order.
 ///
@@ -598,18 +606,33 @@ pub(crate) fn until_ready(
     room: impl IntoIterator<Item = RawFd>,
     bytes: impl IntoIterator<Item = RawFd>,
 ) -> Vec<bool> {
-    #[cfg(target_os = "macos")]
-    if !wrong!(MacUsesPoll) {
-        until_ready_select(room, bytes)
-    } else {
-        until_ready_poll(room, bytes)
-    }
-    #[cfg(not(target_os = "macos"))]
-    until_ready_poll(room, bytes)
+    wait_ready(room, bytes, Patience::Wait)
 }
-fn until_ready_poll(
+/// Like [`until_ready`], without sleeping if none of the descriptors are ready yet.
+pub(crate) fn try_ready(
     room: impl IntoIterator<Item = RawFd>,
     bytes: impl IntoIterator<Item = RawFd>,
+) -> Vec<bool> {
+    wait_ready(room, bytes, Patience::Now)
+}
+fn wait_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+    patience: Patience,
+) -> Vec<bool> {
+    #[cfg(target_os = "macos")]
+    if !wrong!(MacUsesPoll) {
+        select_ready(room, bytes, patience)
+    } else {
+        poll_ready(room, bytes, patience)
+    }
+    #[cfg(not(target_os = "macos"))]
+    poll_ready(room, bytes, patience)
+}
+fn poll_ready(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: impl IntoIterator<Item = RawFd>,
+    patience: Patience,
 ) -> Vec<bool> {
     let on = |events| {
         move |fd| libc::pollfd {
@@ -623,16 +646,21 @@ fn until_ready_poll(
     let mut all: Vec<_> = room.chain(bytes).collect();
     // There are never so many.
     let len = libc::nfds_t::try_from(all.len()).unwrap_or(0);
+    let timeout = match patience {
+        Patience::Wait => -1,
+        Patience::Now => 0,
+    };
     // SAFETY: there are as many of them, and it changes nothing else.
-    let failed = unsafe { libc::poll(all.as_mut_ptr(), len, -1) } < 0;
+    let failed = unsafe { libc::poll(all.as_mut_ptr(), len, timeout) } < 0;
     // Then nobody knows, and the caller has to try each.
     let is_ready = |one: &libc::pollfd| failed || one.revents != 0;
     all.iter().map(is_ready).collect()
 }
 #[cfg(target_os = "macos")]
-fn until_ready_select(
+fn select_ready(
     room: impl IntoIterator<Item = RawFd>,
     bytes: impl IntoIterator<Item = RawFd>,
+    patience: Patience,
 ) -> Vec<bool> {
     let room: Vec<RawFd> = room.into_iter().collect();
     let bytes: Vec<RawFd> = bytes.into_iter().collect();
@@ -661,14 +689,22 @@ fn until_ready_select(
     let write_ptr = write_set
         .as_mut()
         .map_or(ptr::null_mut(), FdSet::as_mut_ptr);
+    let mut zero = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let timeout_ptr = match patience {
+        Patience::Wait => ptr::null_mut(),
+        Patience::Now => &raw mut zero,
+    };
     let rc = if wrong!(MacSelectStopsAt1024) {
         // SAFETY: `read_ptr` and `write_ptr` are either null or heap-allocated bitsets of at least
-        // `size_of::<libc::fd_set>()` bytes covering `0..nfds`; `errorfds` and `timeout` are null.
-        unsafe { libc::select(nfds, read_ptr, write_ptr, ptr::null_mut(), ptr::null_mut()) }
+        // `size_of::<libc::fd_set>()` bytes covering `0..nfds`; `errorfds` is null and `timeout_ptr` is null or `&mut zero`.
+        unsafe { libc::select(nfds, read_ptr, write_ptr, ptr::null_mut(), timeout_ptr) }
     } else {
         // SAFETY: `read_ptr` and `write_ptr` are either null or heap-allocated bitsets sized for `nfds`
-        // (and at least `size_of::<libc::fd_set>()` bytes); `errorfds` and `timeout` are null.
-        unsafe { darwin_select(nfds, read_ptr, write_ptr, ptr::null_mut(), ptr::null_mut()) }
+        // (and at least `size_of::<libc::fd_set>()` bytes); `errorfds` is null and `timeout_ptr` is null or `&mut zero`.
+        unsafe { darwin_select(nfds, read_ptr, write_ptr, ptr::null_mut(), timeout_ptr) }
     };
     let failed = rc < 0;
     let mut ready = Vec::with_capacity(total);
