@@ -227,7 +227,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 | `forks_like_glibc` | `clone` with glibc's flags: the child finds its number in its own memory, and the parent doesn't | 3.11 |
 | `starts` | starts one program from the image again and again. The timed row | 3.6, 3.13 |
 
-**Three lines for a shell** need handlers, and they are recorded now all the same: `waits_behind`, which is `seq 3 & wait`, `waits_for_it`, which is `false & wait $!; echo $?`, and `traps`, which is `trap 'echo hi' INT; kill -INT $$`. In both images they wait for slice 5, which brings handlers: `Until::Slice(5)` in the ladder's `src/images/theirs.rs`. If the thin version of handlers lands before that, whoever builds it moves them to what must pass. No check asks for that, because carrick has `rt_sigaction` already and runs no handler.
+**Three lines for a shell** need handlers, and they are recorded now all the same: `waits_behind`, which is `seq 3 & wait`, `waits_for_it`, which is `false & wait $!; echo $?`, and `traps`, which is `trap 'echo hi' INT; kill -INT $$`. With the thin version of handlers (#4825) both images say what these records say, and `programs_of_an_official_image` holds them to it.
 
 **Each record has a part `refused`:** what the program says if one of its calls, each in turn, answers ENOSYS. #4735 wants that of every program of the ladder, from the day that it lands. For the pipelines from an image it's enough to do that once, for the whole line.
 
@@ -1502,7 +1502,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 It closes when
 
 - the demonstration runs 1,000 times on both hosts, with two CPUs, in both images,
-- every program on the list says what its record says, with an `UnknownCall` count of 0, and the three that need handlers are right, or their facts still say that they wait for slice 5 (3.13),
+- every program on the list says what its record says, with an `UnknownCall` count of 0, the three that need handlers too (3.13),
 - the exact counts hold, and each timed program takes at most twice Docker's time,
 - `escape` finds no way out, and no changed byte of a packed file stops the kernel,
 - "not yet" and "no memory" have been tried at each place of 3.12,
@@ -1511,4 +1511,4 @@ It closes when
 - `DESIGN.md` has what this plan changes there,
 - and `docs/linux.md` says what an image can do, what differs from Docker (links of folders, times, order of names), and the limits: 16 GiB for all images of a machine, read-only, root, and no handlers if they aren't there yet.
 
-**What it leaves for the next ones:** slice 4 gets threads in dynamically linked programs, `rseq`, CPU time and the page with the clock. The thin version of handlers gets `waits_behind`, `waits_for_it` and `traps`, with their records, if it lands after this slice, and slice 5 gets them if it hasn't landed by then. Slice 6 gets `Node`'s second kind, files for each container, and extended attributes. Slices 7 and 8 get the receiving half of a stream (the table at the end of 3.10). Slice 7 also gets users, and must add `/proc/self/root` and `/proc/self/fd` to `escape`. Slice 9 gets the places where a wait fits, tried since 3.12.
+**What it leaves for the next ones:** slice 4 gets threads in dynamically linked programs, `rseq`, CPU time and the page with the clock. Slice 6 gets `Node`'s second kind, files for each container, and extended attributes. Slices 7 and 8 get the receiving half of a stream (the table at the end of 3.10). Slice 7 also gets users, and must add `/proc/self/root` and `/proc/self/fd` to `escape`. Slice 9 gets the places where a wait fits, tried since 3.12.
