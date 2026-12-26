@@ -360,7 +360,15 @@ fn on_carrick(
         let look = || (two.known != Known::Virtual).then(counted);
         let (before, busy) = (look(), cpu_time());
         let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, two, has_been, when));
+        let on = cores();
         let runs: Vec<_> = runs.collect();
+        let is = cores();
+        let [time, fast, cycles, fast_cycles]: [f64; 4] = std::array::from_fn(|n| is[n] - on[n]);
+        println!(
+            "  good: on fast cores {:.2} at {:.2} GHz, slow ones {:.2} GHz; first {:.2} ms, last {:.2} ms",
+            fast / time, fast_cycles / fast * 0.024, (cycles - fast_cycles) / (time - fast) * 0.024,
+            runs[0].took.as_secs_f64() * 1e3, runs[runs.len() - 1].took.as_secs_f64() * 1e3
+        );
         let (after, busy) = (look(), cpu_time() - busy);
         for once in &runs {
             if let Err(why) = right.is(once.status, &once.output) {
@@ -392,6 +400,21 @@ fn on_carrick(
             stock,
         }
     })
+}
+#[cfg(target_os = "macos")]
+fn cores() -> [f64; 4] {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, to: *mut u64) -> i32;
+    }
+    let mut all = [0u64; 128];
+    // SAFETY: only for the study: it writes less than that.
+    assert_eq!(unsafe { proc_pid_rusage(libc::getpid(), 6, all.as_mut_ptr()) }, 0);
+    let at = |n: usize| all[n + 2] as f64;
+    [at(0) + at(1), at(36) + at(37), at(30), at(39)]
+}
+#[cfg(not(target_os = "macos"))]
+fn cores() -> [f64; 4] {
+    [0.0; 4]
 }
 /// What one start took.
 struct Once {
