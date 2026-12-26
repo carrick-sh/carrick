@@ -1,6 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    ContainerNr, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     process::{Goes, Lent},
     trace::{count, trace},
 };
@@ -640,6 +640,9 @@ impl<S: Sys> Exiting<'_, S> {
     }
     pub fn space(&self) -> SpaceNr {
         self.space.number()
+    }
+    pub fn container(&self) -> ContainerNr {
+        self.process.container().number()
     }
     /// As [`Space::whose`].
     pub fn whose(&mut self, at: UserVa) -> Option<(Whose, Rights)> {

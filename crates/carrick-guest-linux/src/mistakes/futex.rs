@@ -4,6 +4,10 @@ carrick_wire::mistakes! {
     WakesOneTooMany => [
         "carrick-kernel model::futexes::many::a_wake_a_time_and_a_kill" says "one was to be woken",
         "carrick-kernel model::futexes::one::a_wake_a_time_and_a_kill" says "one was to be woken"];
+    /// A wake lets go of the lock after each sleeper, so a thread that sleeps again right away can be woken twice by one call.
+    AWakeGoesOneByOne => [
+        "carrick-kernel model::futexes::many::a_wake_never_wakes_the_same_thread_twice" says "woken",
+        "carrick-kernel model::futexes::one::a_wake_never_wakes_the_same_thread_twice" says "woken"];
     /// A wake finds fewer sleepers than it may wake. Those who come later don't sleep.
     AWakeLeavesItsMark => [
         "carrick-kernel model::futexes::many::a_wake_is_a_moment" says "were woken",
@@ -34,4 +38,6 @@ carrick_wire::mistakes! {
     ALostChangeCounts => ["carrick-guest-linux futex::tests::no_change_is_lost" says "somebody else was faster"];
     /// The number's page isn't in memory yet, and the program hears EFAULT.
     ARefusedLookIsAFault => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// A key of a file's page has no container.
+    AFileKeyHasNoContainer => ["carrick-ladder futexes::a_file_key_has_its_container" says "container 2 woke nobody in container 1"];
 }

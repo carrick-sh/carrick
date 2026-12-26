@@ -197,6 +197,12 @@ pub struct ObjectPlace {
     /// Bare: so many bytes into the page.
     within: u16,
 }
+impl ObjectPlace {
+    /// Whether this byte is in a file of an image.
+    pub fn is_a_file(&self) -> bool {
+        matches!(self.object.0, Name::File { .. })
+    }
+}
 /// Who can get to a byte in a program's memory: [`Space::whose`](crate::Space::whose).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Whose {

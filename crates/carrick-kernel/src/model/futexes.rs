@@ -11,17 +11,20 @@ use carrick_arch::Refused;
 use carrick_linux_abi::{FromArg, FutexBits, FutexNumber};
 use carrick_sync::{Alerts, Ended, Until};
 use carrick_wire::Ticks;
+use core::convert::Infallible;
 use loom::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::{boxed::Box, sync::Arc};
-use table::{Awake, Bucket, Futex, Moves, Sleeps};
+use table::{Awake, Moves, Sleeps, Table};
 
 #[path = "../../../carrick-guest-linux/src/futex/table.rs"]
+#[expect(dead_code, reason = "`with_secret` is for the kernel's random secret")]
 mod table;
 
 scenarios! {
     a_store_then_a_wake = a_store_then_a_wake::<ONE>, None;
     a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<ONE>, Some(3);
     a_wake_is_a_moment = a_wake_is_a_moment::<ONE>, None;
+    a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<ONE>, None;
     a_move_beside_a_store = a_move_beside_a_store::<ONE>, None;
     a_moved_one_is_woken_there = a_moved_one_is_woken_there::<ONE>, Some(3);
 }
@@ -39,10 +42,9 @@ const SOON: Until = Until {
     accept: Alerts::NONE,
 };
 
-/// Two gates, as in a table that is never freed, and a number in a program's memory.
+/// The shipping table of futexes, and a number in a program's memory.
 struct Memory<const ONE: bool> {
-    here: &'static Futex<u32, Loom<ONE>>,
-    there: &'static Futex<u32, Loom<ONE>>,
+    table: Table<u32, Loom<ONE>>,
     number: AtomicU32,
     world: Arc<World<ONE>>,
 }
@@ -59,16 +61,14 @@ enum Slept {
 }
 impl<const ONE: bool> Memory<ONE> {
     fn new() -> Arc<Self> {
-        let gate = || &*Box::leak(Box::new(Futex::new(Bucket::NOTHING)));
+        let Ok(table) = Table::new([1, 2], || {
+            Ok::<_, Infallible>(&*Box::leak(Box::new(table::empty_rack())))
+        });
         Arc::new(Memory {
-            here: gate(),
-            there: gate(),
+            table,
             number: AtomicU32::new(0),
             world: World::new(),
         })
-    }
-    fn gate(&self, key: u32) -> &'static Futex<u32, Loom<ONE>> {
-        if key == HERE { self.here } else { self.there }
     }
     fn stores(&self, number: u32) {
         self.number.store(number, Relaxed)
@@ -79,7 +79,7 @@ impl<const ONE: bool> Memory<ONE> {
         let look = || Ok::<_, Refused>(FutexNumber(self.number.load(Relaxed)));
         let whom = Sleeps { key: HERE, bits };
         let expected = FutexNumber(expected);
-        match table::sleep(self.here, &mut top(), &me, whom, until, expected, look) {
+        match self.table.sleep(&mut top(), &me, whom, until, expected, look) {
             Ok(Ok(())) => Slept::Woken,
             Ok(Err(Ended::TimedOut)) => Slept::TooLong,
             Ok(Err(Ended::Killed(_))) => Slept::Killed,
@@ -89,7 +89,7 @@ impl<const ONE: bool> Memory<ONE> {
     }
     /// FUTEX_WAKE_BITSET.
     fn wakes(&self, key: u32, bits: FutexBits, most: u32) -> u32 {
-        table::wake(self.gate(key), &mut top(), Sleeps { key, bits }, most)
+        self.table.wake(&mut top(), Sleeps { key, bits }, most)
     }
     /// FUTEX_CMP_REQUEUE from here to there, of all who sleep. `None` if another number is there.
     fn moves(&self, expected: u32) -> Option<u32> {
@@ -103,7 +103,7 @@ impl<const ONE: bool> Memory<ONE> {
             now if now == expected => Ok(()),
             _ => Err(Awake::AnotherNumber),
         };
-        match table::requeue(self.here, self.there, &mut top(), &how, look) {
+        match self.table.requeue(&mut top(), &how, look) {
             Ok(moved) => Some(moved),
             Err(Awake::AnotherNumber) => None,
             Err(why) => panic!("{why:?}"),
@@ -143,6 +143,23 @@ fn a_wake_is_a_moment<const ONE: bool>() {
     let slept = join(one);
     let awake = u32::from(slept == Slept::Woken);
     assert_eq!(awake, first, "{slept:?}, and {first} were woken");
+}
+/// A thread sleeps, and as soon as it is woken it sleeps at the same number again. A wake for two still wakes it at most once.
+fn a_wake_never_wakes_the_same_thread_twice<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] {
+        let first = it.sleeps(0, 0, FutexBits::ANY, SOON);
+        if first == Slept::Woken {
+            let second = it.sleeps(0, 0, FutexBits::ANY, SOON);
+            assert_ne!(second, Slept::Woken, "woken twice by one call");
+        }
+        first
+    });
+    let woken = it.wakes(HERE, FutexBits::ANY, 2);
+    assert!(woken <= 1, "one thread was woken {woken} times");
+    it.world.tick();
+    let first = join(sleeper);
+    assert_eq!(u32::from(first == Slept::Woken), woken);
 }
 /// Somebody moves all who sleep, if the number is still the old one. Another one stores a new number and then sleeps, expecting that. It is
 /// never moved.

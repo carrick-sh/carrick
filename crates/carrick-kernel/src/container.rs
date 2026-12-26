@@ -1,6 +1,6 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
 use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
-use carrick_mem::{Map, NoMemory, Pooled, Ref, Sys, Vacant};
+use carrick_mem::{Map, NoMemory, Nr, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
@@ -9,8 +9,13 @@ use carrick_wire::{End, StartError, check, must, stop, wrong};
 ///
 /// Nobody can take it away under its members, because each has a count on it. The two would keep each other for
 /// ever. So a process that leaves takes itself out of the census, and one that never got in isn't in there.
+/// Tells a container from all others, as long as the machine lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContainerNr(Nr);
+
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
+    nr: ContainerNr,
 }
 /// So many threads are killed in one hold of the lock, or a few more: the last process may bring as many as an end
 /// [tells at once](crate::process::AT_ONCE). Every other CPU may be waiting for that: for 16 µs if they
@@ -40,7 +45,12 @@ impl<S: Sys> Container<S> {
                 first: First::Comes,
                 ended: None,
             }),
+            nr: ContainerNr(Nr::new::<S>()),
         }
+    }
+    /// Tells this container from all others, as long as the machine lives.
+    pub fn number(&self) -> ContainerNr {
+        self.nr
     }
     /// Its first process, which will run from now on. If somebody has ended the container before that, there
     /// never was one.

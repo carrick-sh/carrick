@@ -13,7 +13,7 @@ use crate::{
     signal::{self, Cut, NotYet, waits},
 };
 use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
-use carrick_kernel::{Cx, Kinds, Moment};
+use carrick_kernel::{ContainerNr, Cx, Kinds, Moment};
 use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, TimeSpec,
@@ -21,11 +21,7 @@ use carrick_linux_abi::{
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
 use carrick_sync::{At, Current, Ended, Level, MaySleep, Top, Until};
 use carrick_wire::{Ticks, must, wrong};
-use core::{
-    array,
-    hash::{Hash, Hasher},
-};
-use table::{Awake, Bucket, Futex, Moves, Sleeps};
+use table::{Awake, Moves, Rack, Sleeps, Table};
 
 mod table;
 #[cfg(test)]
@@ -44,11 +40,17 @@ pub(crate) enum Key {
         space: SpaceNr,
         at: UserVa,
     },
+    /// A key of a file's page also has its container.
+    File {
+        container: ContainerNr,
+        place: ObjectPlace,
+    },
     Shared(ObjectPlace),
 }
 impl Key {
     /// `None` is EFAULT: nobody can have a number there. Linux looks for the memory to find out who else has it.
     pub(crate) fn new<S: Sys, H: MaySleep>(
+        container: ContainerNr,
         space: &Space<S>,
         cpu: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -63,74 +65,47 @@ impl Key {
         let Some((whose, rights)) = space.whose(cpu, me, at) else {
             return wrong!(NobodyLooksForTheNumber).then_some(own);
         };
-        Key::from_whose(nr, at, whose, rights)
+        Key::from_whose(container, nr, at, whose, rights)
     }
     /// Without `FUTEX_PRIVATE_FLAG`, for whoever already asked [`Space::whose`].
     pub(crate) fn from_whose(
+        container: ContainerNr,
         space: SpaceNr,
         at: UserVa,
         whose: Whose,
         rights: Rights,
     ) -> Option<Key> {
         let own = Key::Own { space, at };
+        let shared = |place: ObjectPlace| {
+            if place.is_a_file() && !wrong!(AFileKeyHasNoContainer) {
+                Key::File { container, place }
+            } else {
+                Key::Shared(place)
+            }
+        };
         Some(match whose {
             Whose::Shared(_) if wrong!(SharedMemoryIsOnesOwn) => own,
-            Whose::Shared(place) => Key::Shared(place),
+            Whose::Shared(place) => shared(place),
             Whose::Own | Whose::CopyOf(_) if rights.write => own,
             // Until somebody may write there, it's the file's own page.
-            Whose::CopyOf(place) => Key::Shared(place),
+            Whose::CopyOf(place) => shared(place),
             Whose::Own if wrong!(WhoCantWriteCanSleep) => own,
             Whose::Own => return None,
         })
     }
 }
 
-/// How many gates there are. Two numbers rarely come to the same one, and it does no harm but for a longer look.
-const GATES: usize = 64;
-/// So many are made at once. All of them wouldn't fit on a kernel stack.
-const IN_A_RACK: usize = 4;
-type Rack<S> = [Futex<Key, S>; IN_A_RACK];
 /// On a stack frame of its own, which is gone again before the next one.
 #[inline(never)]
-fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<S>, NoMemory> {
-    let gates = array::from_fn(|_| Futex::new(Bucket::NOTHING));
-    S::memory().keep(at, gates)
+fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, S>, NoMemory> {
+    S::memory().keep(at, table::empty_rack())
 }
 /// All who sleep at a number, in every container of the machine.
-pub(crate) struct Futexes<S: Sys> {
-    racks: [&'static Rack<S>; GATES / IN_A_RACK],
-    /// So nobody can choose a number that comes to another program's gate, and hold that one up with a thousand sleepers.
-    ///
-    /// Bare: random bits.
-    secret: [u64; 2],
-}
+pub(crate) struct Futexes<S: Sys>(Table<Key, S>);
 impl<S: Sys> Futexes<S> {
     pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let first = rack(at)?;
-        let mut all = Futexes {
-            racks: [first; GATES / IN_A_RACK],
-            secret: [0; 2],
-        };
-        for next in &mut all.racks[1..] {
-            *next = rack(at)?
-        }
-        all.secret = kinds.random(at);
-        Ok(all)
-    }
-    fn of(&self, key: &Key) -> &'static Futex<Key, S> {
-        #[expect(
-            deprecated,
-            reason = "`std` has another name for it, and `core` has none"
-        )]
-        let mut hash = {
-            let [one, other] = self.secret;
-            core::hash::SipHasher::new_with_keys(one, other)
-        };
-        key.hash(&mut hash);
-        let nr = hash.finish().checked_rem(GATES as u64);
-        let nr = nr.and_then(|nr| usize::try_from(nr).ok());
-        let gate = nr.and_then(|nr| self.racks.get(nr / IN_A_RACK)?.get(nr % IN_A_RACK));
-        must(gate, "less than there are gates")
+        let table = Table::new([0; 2], || rack(at))?;
+        Ok(Futexes(table.with_secret(kinds.random(at))))
     }
     /// Wakes at most so many of those who sleep there and have one of these bits. Good under any lock above a gate's, and for a thread that
     /// ends.
@@ -143,7 +118,7 @@ impl<S: Sys> Futexes<S> {
         bits: FutexBits,
         most: u32,
     ) -> FutexFound {
-        FutexFound(table::wake(self.of(&key), at, Sleeps { key, bits }, most))
+        FutexFound(self.0.wake(at, Sleeps { key, bits }, most))
     }
 }
 
@@ -291,7 +266,8 @@ fn find<S: Sys>(
     among: FutexAmong,
 ) -> Result<(UserVa, Key), Early> {
     let at = number.futex_number()?;
-    let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, among);
+    let container = cx.process().container().number();
+    let key = Key::new(container, &cx.space, &mut cx.at, &cx.me, at, among);
     Ok((at, key.ok_or(Errno::EFAULT)?))
 }
 /// Sleeps until somebody wakes it (0), another number is there (EAGAIN), the time is over (ETIMEDOUT), or a handler has run (EINTR).
@@ -317,9 +293,9 @@ fn wait<S: Sys>(
     waits(cx, me, cut, |cx| {
         let is_again = core::mem::take(&mut was_woken) && !wrong!(ASignalReadsTheNumberAgain);
         loop {
-            let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, among);
+            let container = cx.process().container().number();
+            let key = Key::new(container, &cx.space, &mut cx.at, &cx.me, at, among);
             let key = key.ok_or(Errno::EFAULT)?;
-            let futex = me.futexes().of(&key);
             let look = || {
                 if is_again {
                     Ok(expected)
@@ -328,7 +304,11 @@ fn wait<S: Sys>(
                 }
             };
             let whom = Sleeps { key, bits };
-            match table::sleep(futex, &mut cx.at, &cx.me, whom, until, expected, look) {
+            match me
+                .futexes()
+                .0
+                .sleep(&mut cx.at, &cx.me, whom, until, expected, look)
+            {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(Ended::TimedOut)) => return Err(Errno::ETIMEDOUT.into()),
                 Ok(Err(why)) => {
@@ -348,7 +328,6 @@ fn requeue<S: Sys>(
     how: &Moves<Key>,
     expected: Option<(UserVa, FutexNumber)>,
 ) -> Result<FutexFound, Early> {
-    let [from, to] = [how.from, how.to].map(|key| me.futexes().of(&key));
     loop {
         let look = || match expected {
             None => Ok(()),
@@ -357,7 +336,7 @@ fn requeue<S: Sys>(
                 _ => Err(Awake::AnotherNumber),
             },
         };
-        match table::requeue(from, to, &mut cx.at, how, look) {
+        match me.futexes().0.requeue(&mut cx.at, how, look) {
             Ok(found) => return Ok(FutexFound(found)),
             Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
             Err(Awake::Refused) => {
