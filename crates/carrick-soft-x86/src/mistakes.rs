@@ -86,4 +86,14 @@ carrick_wire::mistakes! {
     /// Legacy `LDMXCSR` and `STMXCSR` ignore `CR4.OSFXSR == 0` (#5052).
     MxcsrIgnoresOsfxsr => ["carrick-soft-x86 old_sse_instructions_raise_ud_without_osfxsr"
         says "LDMXCSR/STMXCSR ran while CR4.OSFXSR was 0"] only_on "x86_64";
+    /// A panic between two blocks leaves the CPU whole, so it runs again when asked (#4902).
+    PanicBetweenBlocksLeavesCpuWhole => [
+        "carrick-soft-x86 a_panic_in_an_instruction_between_blocks_breaks_the_cpu"
+        says "it ran again after a panic between blocks",
+        "carrick-soft-x86 a_panic_in_memory_hooks_between_blocks_breaks_the_cpu"
+        says "it ran again after a panic between blocks",
+        "carrick-soft-x86 a_panic_in_the_clock_between_blocks_breaks_the_cpu"
+        says "it ran again after a panic between blocks",
+        "carrick-soft-x86 a_panic_in_embedder_callbacks_breaks_the_cpu"
+        says "it ran again after a panic between blocks"] only_on "x86_64";
 }

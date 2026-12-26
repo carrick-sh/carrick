@@ -343,11 +343,20 @@ pub struct RunningCpu<'c> {
     cpu: &'c mut SoftCpu,
 }
 
+impl crate::context::GuardedCpu for SoftCpu {
+    #[inline]
+    fn cpu_context_mut(&mut self) -> &mut SoftCpuContext {
+        &mut self.ctx
+    }
+}
+
 impl RunningCpu<'_> {
     /// One block; this CPU stays running until the guard drops.
     pub fn step_block<M: SoftMmuMemory>(&mut self, mem: &mut M) -> Result<SoftCpuExit, EmitError> {
-        // SAFETY: this guard parks the CPU on drop.
-        unsafe { self.cpu.step_block_in_run(mem) }
+        crate::context::guard_panic(self.cpu, |cpu| {
+            // SAFETY: this guard parks the CPU on drop.
+            unsafe { cpu.step_block_in_run(mem) }
+        })
     }
 
     pub fn context(&self) -> &SoftCpuContext {
