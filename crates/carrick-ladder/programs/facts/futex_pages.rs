@@ -10,8 +10,8 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::Later {
                 slice: Slice(4),
-                until: Until::Slice(6),
-                why: "it needs a file that nobody else has, and `/dev/shm` comes with slice 6",
+                until: Until::ItsCalls,
+                why: "it needs a file that nobody else has. `ftruncate` and `/dev/shm` come with slice 6",
             },
             ..Facts::of(Case {
                 name: "futex_pages-files",
