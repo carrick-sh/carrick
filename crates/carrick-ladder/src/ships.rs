@@ -1,0 +1,224 @@
+//! The tests on real CPUs boot a kernel that checks itself, and it stops at a broken rule. The one that ships goes on, and may get to
+//! a wrong result that the other one never reaches. So the program `ships` runs the same tests with that kernel, and
+//! [`KERNEL`](carrick_bare::KERNEL) is all that differs (#5110). [`NEEDS_CHECKS`] has those that can't pass there.
+use crate::sources::{Program, entries, files_of_tests, text_below};
+use carrick_wire::wrong;
+use std::{io, path::Path};
+
+/// A test that fails with the kernel that ships, although nothing is wrong.
+#[derive(Clone, Copy, Debug)]
+pub struct NeedsChecks {
+    /// `package test::path`, as a list of mistakes has it.
+    pub test: &'static str,
+    /// What only a kernel that checks itself does for it.
+    pub why: &'static str,
+    /// It says this with the kernel that ships. If it passes there, or says something else, its reason is an old one.
+    pub says: &'static str,
+}
+impl NeedsChecks {
+    /// Is that still so? `said` is what the test has written with the kernel that ships.
+    ///
+    /// # Errors
+    /// If it isn't.
+    pub fn still_does(&self, passed: bool, said: &str) -> Result<(), String> {
+        let NeedsChecks { test, says, .. } = self;
+        if !said.contains("running 1 test\n") {
+            return Err(format!("{test} isn't there"));
+        }
+        if passed && !wrong!(AnOldReasonStays) {
+            return Err(format!(
+                "{test} passes with the kernel that ships, so take it off the list"
+            ));
+        }
+        if !said.contains(says) && !wrong!(AnyFailureWillDo) {
+            return Err(format!("{test} fails, but doesn't say {says:?}"));
+        }
+        Ok(())
+    }
+}
+
+const IDLE: &str = "only a checked kernel looks at itself whenever nobody has anything to do";
+const NOTHING_STOPS_IT: &str = "every thread sleeps, and the row isn't over";
+const POISON: &str = "only a checked kernel looks whether somebody has written to free memory";
+const COUNTS: &str = "only a checked kernel can say what it has in use";
+const NOBODY_COUNTS: &str = "only a checked build counts";
+/// All others that boot such a kernel also pass with the one that ships. This list may get shorter. If a new test needs a line here,
+/// think first whether a part of it doesn't, and make that a test of its own.
+pub const NEEDS_CHECKS: &[NeedsChecks] = &[
+    NeedsChecks {
+        test: "carrick-ladder a_late_nudge_waits_for_the_check",
+        why: IDLE,
+        says: "stuck: the pot after 2 rounds",
+    },
+    NeedsChecks {
+        test: "carrick-ladder nobody_leaves_idle_during_the_check",
+        why: IDLE,
+        says: "one is too late each time",
+    },
+    NeedsChecks {
+        test: "carrick-ladder the_idle_check_asks_each_process",
+        why: IDLE,
+        says: NOTHING_STOPS_IT,
+    },
+    NeedsChecks {
+        test: "carrick-ladder the_idle_check_counts_every_object",
+        why: IDLE,
+        says: NOTHING_STOPS_IT,
+    },
+    NeedsChecks {
+        test: "carrick-ladder the_idle_check_counts_no_object_twice",
+        why: IDLE,
+        says: NOTHING_STOPS_IT,
+    },
+    NeedsChecks {
+        test: "carrick-ladder the_idle_check_looks_at_the_memory",
+        why: IDLE,
+        says: NOTHING_STOPS_IT,
+    },
+    NeedsChecks {
+        test: "carrick-ladder the_idle_check_measures_each_cpus_own_stack",
+        why: IDLE,
+        says: NOTHING_STOPS_IT,
+    },
+    NeedsChecks {
+        test: "carrick-ladder the_idle_check_names_a_lost_wake",
+        why: IDLE,
+        says: NOTHING_STOPS_IT,
+    },
+    NeedsChecks {
+        test: "carrick-ladder a_process_has_to_be_reopened",
+        why: "only a checked kernel looks whether whoever becomes another program has reopened its process",
+        says: "halt 0 (done=[1, 1]",
+    },
+    NeedsChecks {
+        test: "carrick-ladder an_old_space_has_to_be_released",
+        why: "only a checked kernel looks whether somebody has released the old space",
+        says: "LEAVE: a space goes, and a program still has it",
+    },
+    NeedsChecks {
+        test: "carrick-ladder control_piece_written_after_it_was_freed",
+        why: POISON,
+        says: "halt 0 (done=[0]",
+    },
+    NeedsChecks {
+        test: "carrick-ladder control_written_after_it_was_freed",
+        why: POISON,
+        says: "halt 0 (done=[0]",
+    },
+    NeedsChecks {
+        test: "carrick-ladder kernel_memory_comes_back",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder nothing_is_left_after_two_thousand_children",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder storm",
+        why: "only a checked kernel notes that a CPU waits for another one, and `storm` counts who has met whom. \
+            `a_storm_on_one_cpu_and_on_many` has the same programs, and doesn't count",
+        says: "round 2, after storm-exit-orphan: Met({})",
+    },
+];
+
+/// The programs of tests that ask for the kernel which the switch is about, below the root of the repository, with their packages.
+/// The others don't boot any, or say themselves which one they want.
+///
+/// # Errors
+/// If a file can't be read.
+pub fn programs(root: &Path) -> io::Result<Vec<(String, Program)>> {
+    // In pieces, or this file would do so too.
+    let asks = |text: &str| text.contains(concat!("build_", "kernel("));
+    let mut all = Vec::new();
+    for package in entries(&root.join("crates"))? {
+        let name = package.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(io::ErrorKind::InvalidFilename)?;
+        if asks(&text_below(&package.join("src"))?) {
+            all.push((name.to_owned(), Program::Library))
+        }
+        for (file, text) in files_of_tests(&package)? {
+            if asks(&text) {
+                all.push((name.to_owned(), Program::Tests(file)))
+            }
+        }
+    }
+    Ok(all)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::{Build, tests_in};
+    use std::path::PathBuf;
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// Or `ships` would leave out nothing, or the wrong one, and say so only on a machine with a hypervisor.
+    #[test]
+    fn whoever_is_left_out_is_there() {
+        let (tests, programs) = (
+            tests_in(&root()).expect("ours"),
+            programs(&root()).expect("ours"),
+        );
+        for (at, NeedsChecks { test, why, says }) in NEEDS_CHECKS.iter().enumerate() {
+            let twice = NEEDS_CHECKS.iter().skip(at + 1).any(|it| it.test == *test);
+            assert!(!twice, "{test} is there twice");
+            assert!(!why.is_empty() && !says.is_empty(), "{test} has no reason");
+            let its: Vec<_> = tests.iter().filter(|it| it.name == *test).collect();
+            let [it] = its[..] else {
+                panic!("{} tests are {test}", its.len())
+            };
+            for on in [Build::KVM, Build::MAC] {
+                assert!(it.runs(on), "{test} doesn't run on {on:?}")
+            }
+            let (package, _) = test.split_once(' ').expect("`package test::path`");
+            assert!(
+                programs.contains(&(package.to_owned(), it.of.clone())),
+                "{test} says itself which kernel it wants"
+            )
+        }
+    }
+
+    #[test]
+    fn whoever_asks_for_a_kernel_is_found() {
+        let programs = programs(&root()).expect("ours");
+        let has = |package: &str, of| programs.contains(&(package.to_owned(), of));
+        let tests = |name: &str| Program::Tests(name.to_owned());
+        assert!(has("carrick-ladder", tests("children")), "by itself");
+        assert!(
+            has("carrick-ladder", tests("kernel")),
+            "it has the kernel from the module `machine`"
+        );
+        assert!(has("carrick", Program::Library), "in one of its files");
+        assert!(
+            !has("carrick-ladder", tests("stacks")),
+            "it says itself which kernel it wants"
+        );
+        assert!(!has("carrick-ladder", Program::Library), "it only looks");
+    }
+
+    #[test]
+    fn an_old_reason_is_an_error() {
+        let needs = NeedsChecks {
+            test: "p a_test",
+            why: "only a checked kernel counts",
+            says: "nobody counts",
+        };
+        let said = |words: &str| format!("\nrunning 1 test\ntest a_test ...\n{words}\n");
+        assert_eq!(needs.still_does(false, &said("nobody counts")), Ok(()));
+        for (passed, said, why) in [
+            (true, said("nobody counts"), "it passes, whatever it says"),
+            (false, said("it hangs"), "it fails for another reason"),
+            (true, "\nrunning 0 tests\n".to_owned(), "it has gone"),
+            (false, "error: no test target".to_owned(), "it has gone too"),
+        ] {
+            assert!(
+                needs.still_does(passed, &said).is_err(),
+                "nobody says: {why}"
+            )
+        }
+    }
+}

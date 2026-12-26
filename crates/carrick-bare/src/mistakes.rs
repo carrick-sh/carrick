@@ -14,6 +14,9 @@ carrick_wire::mistakes! {
         says "a reader has gone on, and its old copies count"];
     /// Our own arm64 CPU has no longer than a real one before a test counts as hanging.
     OurOwnCpuIsAsFast => ["carrick-bare host::tests::only_our_own_arm64_cpu_has_longer" says "how much longer"];
+    /// Somebody asks for tests of the kernel that ships, and they run with the one that checks itself. All are green.
+    NobodyBootsWhatShips => ["carrick-bare host::tests::one_switch_says_which_kernel_a_test_boots"
+        says "it isn't the one that ships"];
     /// A test that never ends doesn't say how far it got.
     NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
         says "nobody hears how far it got"];

@@ -43,6 +43,7 @@ pub const RUN: [Part; 7] = [
         ],
         long: &[
             (ladder("children"), "storm"),
+            (ladder("children"), "a_storm_on_one_cpu_and_on_many"),
             (ladder("children"), "two_parents_end_at_the_same_moment"),
         ],
         libraries: &[],

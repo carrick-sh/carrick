@@ -6,7 +6,7 @@ use carrick_ladder::{
     soft_arm64::{
         NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, ignored, left_out, too_slow,
     },
-    sources::{Build, Program, Test, holds, inside, parts, tests_in},
+    sources::{Build, Program, Test, files_of_tests, holds, inside, parts, tests_in},
 };
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -23,34 +23,11 @@ fn files() -> Vec<(TestFile, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut all = Vec::new();
     for package in PACKAGES {
-        for entry in fs::read_dir(crates.join(package).join("tests")).expect("its tests") {
-            let path = entry.expect("a file").path();
-            // Cargo takes `name.rs` for a file of tests, and `name/main.rs` too.
-            let folder = path.join("main.rs").exists();
-            if folder || path.extension().is_some_and(|it| it == "rs") {
-                let name = path.file_stem().expect("a name").to_str().expect("UTF-8");
-                let name = name.to_owned().leak();
-                let mut text = String::new();
-                if !folder {
-                    text += &fs::read_to_string(&path).expect("text");
-                }
-                for module in fs::read_dir(path.with_extension("")).into_iter().flatten() {
-                    text += &fs::read_to_string(module.expect("a file").path()).expect("text")
-                }
-                let shared = text
-                    .split("\nmod ")
-                    .skip(1)
-                    .filter_map(|it| it.split_once(';'));
-                let shared: Vec<_> = shared
-                    .filter_map(|(module, _)| {
-                        fs::read_to_string(path.with_file_name(module).join("mod.rs")).ok()
-                    })
-                    .collect();
-                // This one names the CPU for all the others, so it has a line for ours.
-                let ours = "#[cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))]\nuse carrick_soft_arm64::Soft as Machine;";
-                text += &shared.concat().replace(ours, "");
-                all.push((TestFile { package, name }, text));
-            }
+        for (name, text) in files_of_tests(&crates.join(package)).expect("its tests") {
+            // The module `machine` names the CPU for all the others, so it has a line for ours.
+            let ours = "#[cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))]\nuse carrick_soft_arm64::Soft as Machine;";
+            let name = name.leak();
+            all.push((TestFile { package, name }, text.replace(ours, "")));
         }
     }
     all

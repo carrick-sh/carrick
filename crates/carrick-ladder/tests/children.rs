@@ -568,14 +568,33 @@ const MOST_ROUNDS: u32 = 100;
 /// More than the host may have. If others keep the host busy, it seldom runs two of our CPUs at the same moment, and then only two that
 /// run can meet. Of 8 there are such two far more often than of 4 (#4954).
 const STORM_CPUS: u32 = 8;
-/// 2,000 children, and each comes to its end in one of five ways: `programs/storm.rs` has them. Each says something, and every end is
-/// heard, as on Linux.
+/// The storms: 2,000 children in each, and each child comes to its end in one of five ways. `programs/storm.rs` has them. Each says
+/// something, and every end is heard, as on Linux.
 ///
+/// The second one has only children that end by themselves. In the whole one so many become other programs that the rest seldom meet
+/// each other.
+const STORMS: [&str; 2] = ["storm", "storm-exit-orphan"];
+fn for_a_storm(cpus: u32) -> (Machine, Vec<Place>) {
+    let machine = machine(cpus, 128 << 20);
+    let places = places(&machine, "storm");
+    (machine, places)
+}
+/// One CPU goes from one to the next at any instruction, and many are at it side by side. The kernel that ships does this too. How
+/// much happened at the same moment only a checked one can say: that is `storm`.
+#[test]
+fn a_storm_on_one_cpu_and_on_many() {
+    alone(|| {
+        for cpus in [1, STORM_CPUS] {
+            let (machine, places) = for_a_storm(cpus);
+            for case in STORMS.map(case) {
+                does_as_on_linux(&machine, case, &places, || ())
+            }
+            has_all_its_calls(&stop(machine))
+        }
+    })
+}
 /// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts the calls of which one
 /// had what the other one wanted at that moment, and begins again until each of these pairs has met so often.
-///
-/// Each second storm has only children that end by themselves. In the whole one so many become other programs that the rest seldom
-/// meet each other.
 ///
 /// A `fork` meets a `kill` because the program aims: process 1 kills when a child has said that it forks now. On KVM (x86-64) with 8
 /// CPUs this takes 3 rounds, and with 32 busy processes beside it 8 to 16.
@@ -587,25 +606,14 @@ fn storm() {
         "this host has one CPU for us, and on that no two calls can meet"
     );
     alone(|| {
-        let storms = ["storm", "storm-exit-orphan"].map(case);
-        let begin = |cpus| {
-            let machine = machine(cpus, 128 << 20);
-            let places = places(&machine, "storm");
-            (machine, places)
-        };
-        let (single, its) = begin(1);
-        for case in storms {
-            does_as_on_linux(&single, case, &its, || ())
-        }
-        has_all_its_calls(&stop(single));
-        let (machine, places) = begin(STORM_CPUS);
+        let (machine, places) = for_a_storm(STORM_CPUS);
         let mut met = Met::default();
         let short = |met: &Met| {
             let mut all = HAVE_TO_MEET.iter();
             all.any(|(pair, so_often)| met.times(*pair) < *so_often)
         };
         for round in 1.. {
-            for case in storms {
+            for case in STORMS.map(case) {
                 let mut meetings = Meetings::from_now_on(&machine);
                 does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
                 met.add(meetings.met(&places));

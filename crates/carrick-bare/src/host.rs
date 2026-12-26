@@ -106,13 +106,14 @@ pub fn target_dir(program: &Path) -> &Path {
     let mut dirs = dirs.skip_while(|dir| dir.ends_with("deps"));
     dirs.nth(1).expect("a target directory")
 }
-/// Which kernel the tests on real CPUs boot: with `ships` in this variable, it's built as the one that ships. Nothing else hangs on it.
+/// Which kernel the tests on real CPUs boot. With `ships` in this variable it's built as the one that ships, and nothing else is
+/// different. The program `ships` of carrick-ladder sets it, and knows which tests can't pass then.
 pub const KERNEL: &str = "CARRICK_KERNEL";
 /// The profile of that kernel.
 fn asked_profile(asked: Option<&OsStr>) -> &'static str {
     match asked {
         None => "checked",
-        Some(ships) if ships == "ships" => "release",
+        Some(ships) if ships == "ships" && !wrong!(NobodyBootsWhatShips) => "release",
         Some(other) => panic!("{KERNEL} is {other:?}, and we know only `ships`"),
     }
 }
@@ -987,6 +988,16 @@ mod tests {
         let mut kernels = kernels.iter().flatten();
         let first = kernels.next().expect("some");
         assert!(kernels.all(|kernel| kernel == first), "not the whole file");
+    }
+
+    /// An unknown word would mean the checked kernel, and nobody would hear of it.
+    #[test]
+    fn one_switch_says_which_kernel_a_test_boots() {
+        assert_eq!(asked_profile(None), "checked");
+        let ships = asked_profile(Some(OsStr::new("ships")));
+        assert_eq!(ships, "release", "it isn't the one that ships");
+        let other = std::panic::catch_unwind(|| asked_profile(Some(OsStr::new("release"))));
+        assert!(other.is_err(), "nobody knows this word");
     }
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
