@@ -95,7 +95,7 @@ fn leaves_room_for_the_next(test: &str, until_enomem: Step) {
     const ENOMEM: u64 = -12_i64 as u64;
     alone(test, || {
         let mut host = boot_with(1, 14 << 20, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| Linux::add(kinds, at))
+            run::<FakeCpu>(record, cpu, Linux::add)
         });
         let greedy = [
             Step::Store(MEMORY, MOST_FILES),

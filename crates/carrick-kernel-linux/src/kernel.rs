@@ -18,7 +18,7 @@ static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
-    run::<Cpu>(record, cpu, |kinds, at| Linux::add(kinds, at))
+    run::<Cpu>(record, cpu, Linux::add)
 }
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {

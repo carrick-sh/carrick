@@ -1,6 +1,6 @@
 //! What a program says to futex(2). That real Linux means the same is for `futex`, `futex_wake` and `futex_requeue` in the ladder.
 use carrick_linux_abi::{
-    FromAnyArg, FromArg, FutexBits, FutexChange, FutexCommand, FutexCount, FutexNumber,
+    FromAnyArg, FromArg, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexNumber,
     FutexOperation,
 };
 
@@ -46,7 +46,7 @@ fn an_operation_says_what_it_is() {
                 assert_eq!(said.what, what, "{raw:#x}");
                 if number < PRIVATE {
                     assert_eq!(
-                        (said.is_private, said.by_the_wall),
+                        (said.among == FutexAmong::OneProcess, said.by_the_wall),
                         (is_private, by_the_wall),
                         "{raw:#x}"
                     );

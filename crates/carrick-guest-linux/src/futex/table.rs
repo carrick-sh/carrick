@@ -59,8 +59,8 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
     }
     fn take(&mut self, _: &Sleeps<K>) {
         if let Some(wake) = &mut self.0 {
-            wake.left -= 1;
-            wake.woken += 1
+            wake.left = wake.left.saturating_sub(1);
+            wake.woken = wake.woken.saturating_add(1)
         }
     }
     fn is_over(&self) -> bool {
@@ -159,14 +159,12 @@ pub(crate) fn requeue<K: Copy + PartialEq + Debug + Send + 'static, P: Platform,
         Ok::<_, Awake>(())
     };
     let goes = |it: &Sleeps<K>| {
-        (it.key == how.from).then(|| Sleeps {
-            key: how.to,
-            bits: if wrong!(AMovedOneLosesItsBits) {
-                FutexBits::ANY
-            } else {
-                it.bits
-            },
-        })
+        let bits = if wrong!(AMovedOneLosesItsBits) {
+            FutexBits::ANY
+        } else {
+            it.bits
+        };
+        (it.key == how.from).then_some(Sleeps { key: how.to, bits })
     };
     let (woken, moved) = from.pulse_and_requeue(to, at, how.moves, begins, goes, Bucket::ends)?;
     Ok(woken.saturating_add(moved))

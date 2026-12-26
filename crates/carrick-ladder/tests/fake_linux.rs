@@ -556,7 +556,7 @@ fn linux() -> Host {
 }
 fn linux_with(cpus: u32) -> Host {
     boot_with(cpus, RAM, |record, cpu| {
-        run::<FakeCpu>(record, cpu, |kinds, at| Linux::add(kinds, at))
+        run::<FakeCpu>(record, cpu, Linux::add)
     })
 }
 /// A wait takes the children in the order in which they came, or the first process doesn't end well.

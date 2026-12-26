@@ -15,7 +15,7 @@ use crate::{
 use carrick_arch::{Access, Arch, Refused, UserOp, UserVa};
 use carrick_kernel::{Cx, Kinds, Moment};
 use carrick_linux_abi::{
-    Errno, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
+    Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, TimeSpec,
 };
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
@@ -53,10 +53,10 @@ impl Key {
         cpu: &mut At<'_, H>,
         me: &Current<'_, S>,
         at: UserVa,
-        is_private: bool,
+        among: FutexAmong,
     ) -> Option<Key> {
         let nr = space.number();
-        if is_private {
+        if among == FutexAmong::OneProcess {
             return Some(Key::Private { space: nr, at });
         }
         let own = Key::Own { space: nr, at };
@@ -76,10 +76,16 @@ impl Key {
 }
 
 /// How many gates there are. Two numbers rarely come to the same one, and it does no harm but for a longer look.
-const GATES: usize = 256;
+const GATES: usize = 64;
 /// So many are made at once. All of them wouldn't fit on a kernel stack.
-const IN_A_RACK: usize = 16;
+const IN_A_RACK: usize = 4;
 type Rack<S> = [Futex<Key, S>; IN_A_RACK];
+/// On a stack frame of its own, which is gone again before the next one.
+#[inline(never)]
+fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<S>, NoMemory> {
+    let gates = array::from_fn(|_| Futex::new(Bucket::NOTHING));
+    S::memory().keep(at, gates)
+}
 /// All who sleep at a number, in every container of the machine.
 pub(crate) struct Futexes<S: Sys> {
     racks: [&'static Rack<S>; GATES / IN_A_RACK],
@@ -90,18 +96,16 @@ pub(crate) struct Futexes<S: Sys> {
 }
 impl<S: Sys> Futexes<S> {
     pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let mut rack = || {
-            let gates = array::from_fn(|_| Futex::new(Bucket::NOTHING));
-            S::memory().keep(at, gates)
+        let first = rack(at)?;
+        let mut all = Futexes {
+            racks: [first; GATES / IN_A_RACK],
+            secret: [0; 2],
         };
-        let first = rack()?;
-        let mut racks = [first; GATES / IN_A_RACK];
-        for next in &mut racks[1..] {
-            *next = rack()?
+        for next in &mut all.racks[1..] {
+            *next = rack(at)?
         }
-        let mut secret = [0; 2];
-        kinds.random(at, &mut secret);
-        Ok(Futexes { racks, secret })
+        kinds.random(at, &mut all.secret);
+        Ok(all)
     }
     fn of(&self, key: &Key) -> &'static Futex<Key, S> {
         #[expect(
@@ -113,12 +117,10 @@ impl<S: Sys> Futexes<S> {
             core::hash::SipHasher::new_with_keys(one, other)
         };
         key.hash(&mut hash);
-        let nr = usize::from(hash.finish().to_ne_bytes()[0]);
-        let rack = self.racks.get(nr / IN_A_RACK);
-        must(
-            rack.and_then(|rack| rack.get(nr % IN_A_RACK)),
-            "a byte names one of 256 gates",
-        )
+        let nr = hash.finish().checked_rem(GATES as u64);
+        let nr = nr.and_then(|nr| usize::try_from(nr).ok());
+        let gate = nr.and_then(|nr| self.racks.get(nr / IN_A_RACK)?.get(nr % IN_A_RACK));
+        must(gate, "less than there are gates")
     }
     /// Wakes at most so many of those who sleep there and have one of these bits. Good under any lock above a gate's, and for a thread that
     /// ends.
@@ -149,6 +151,15 @@ arguments! {
         last: Arg,
     }
 }
+/// What they say. What most of them mean depends on the operation.
+struct Asked {
+    operation: FutexOperation,
+    number: Arg,
+    value: Arg,
+    time_or_count: Arg,
+    second: Arg,
+    last: Arg,
+}
 /// Mistakes come in this order (asked: `futex` and `futex_wake` in the ladder). A bad time (EFAULT, EINVAL). An operation that Linux doesn't
 /// have (ENOSYS). Bad counts and bits (EINVAL). Then for each number that it isn't at a multiple of 4 (EINVAL) or can't be there (EFAULT).
 pub(crate) fn futex<S: Sys>(
@@ -156,61 +167,88 @@ pub(crate) fn futex<S: Sys>(
     me: &LinuxThread<S>,
     args: FutexArgs,
 ) -> Result<FutexFound, Early> {
-    let operation = args.operation.read();
-    let (number, value) = (args.number.read(), args.value.read());
-    let (time_or_count, last) = (args.time_or_count.read(), args.last.read());
-    let is_private = operation.is_private;
+    let args = Asked {
+        operation: args.operation.read(),
+        number: args.number.read(),
+        value: args.value.read(),
+        time_or_count: args.time_or_count.read(),
+        second: args.second.read(),
+        last: args.last.read(),
+    };
+    let operation = args.operation;
     match operation.what {
-        FutexCommand::Wait | FutexCommand::WaitBits => {
-            let deadline = deadline(cx, operation, time_or_count)?;
-            if !operation.is_there() {
-                return Err(Errno::ENOSYS.into());
-            }
-            let bits = bits(operation, last)?;
-            let whom = (number.futex_number()?, is_private, bits);
-            wait(cx, me, whom, deadline, value.any())?;
-            Ok(FutexFound(0))
-        }
+        FutexCommand::Wait | FutexCommand::WaitBits => sleeps(cx, me, args),
         FutexCommand::OfAnOwner => Err(Early::Unwritten),
         _ if !operation.is_there() => Err(Errno::ENOSYS.into()),
         FutexCommand::Nothing => Err(Errno::ENOSYS.into()),
         FutexCommand::Wake | FutexCommand::WakeBits => {
-            let bits = bits(operation, last)?;
-            let (_, key) = find(cx, number, is_private)?;
-            let most = value.any::<FutexCount>().at_least_one();
+            let bits = bits(operation, args.last)?;
+            let (_, key) = find(cx, args.number, operation.among)?;
+            let most = args.value.any::<FutexCount>().at_least_one();
             Ok(me.futexes().wake(&mut cx.at, key, bits, most))
         }
-        FutexCommand::Requeue | FutexCommand::CompareRequeue => {
-            let [wakes, moves] = [value, time_or_count].map(|it| it.any::<FutexCount>().exactly());
-            let (wakes, moves) = wakes.zip(moves).ok_or(Errno::EINVAL)?;
-            let (at, from) = find(cx, number, is_private)?;
-            let (_, to) = find(cx, args.second.read(), is_private)?;
-            let how = Moves {
-                from,
-                to,
-                wakes,
-                moves,
-            };
-            let compares = operation.what == FutexCommand::CompareRequeue;
-            requeue(cx, me, &how, compares.then(|| (at, last.any())))
-        }
-        FutexCommand::WakeOp => {
-            let [first, more] =
-                [value, time_or_count].map(|it| it.any::<FutexCount>().at_least_one());
-            let (_, one) = find(cx, number, is_private)?;
-            let (at, other) = find(cx, args.second.read(), is_private)?;
-            let change: FutexChange = last.read(Errno::ENOSYS)?;
-            let old = changes(cx, at, change)?;
-            let wakes_too = change.wakes_too(old).ok_or(Errno::ENOSYS)?;
-            let mut wake = |key, most| {
-                let FutexFound(woken) = me.futexes().wake(&mut cx.at, key, FutexBits::ANY, most);
-                woken
-            };
-            let woken = wake(one, first);
-            let more = if wakes_too { wake(other, more) } else { 0 };
-            Ok(FutexFound(woken.saturating_add(more)))
-        }
+        FutexCommand::Requeue | FutexCommand::CompareRequeue => moves(cx, me, args),
+        FutexCommand::WakeOp => wakes_at_two(cx, me, args),
     }
+}
+fn sleeps<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Asked,
+) -> Result<FutexFound, Early> {
+    let operation = args.operation;
+    let deadline = deadline(cx, operation, args.time_or_count)?;
+    if !operation.is_there() {
+        return Err(Errno::ENOSYS.into());
+    }
+    let bits = bits(operation, args.last)?;
+    let whom = (args.number.futex_number()?, operation.among, bits);
+    wait(cx, me, whom, deadline, args.value.any())?;
+    Ok(FutexFound(0))
+}
+/// `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`: some wake, and some sleep on at another number.
+fn moves<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Asked,
+) -> Result<FutexFound, Early> {
+    let count = |arg: Arg| arg.any::<FutexCount>().exactly();
+    let wakes = count(args.value).ok_or(Errno::EINVAL)?;
+    let moves = count(args.time_or_count).ok_or(Errno::EINVAL)?;
+    let (at, from) = find(cx, args.number, args.operation.among)?;
+    let (_, to) = find(cx, args.second, args.operation.among)?;
+    let how = Moves {
+        from,
+        to,
+        wakes,
+        moves,
+    };
+    let compares = args.operation.what == FutexCommand::CompareRequeue;
+    requeue(cx, me, &how, compares.then(|| (at, args.last.any())))
+}
+/// `FUTEX_WAKE_OP`: changes the second number, wakes at the first, and at the second too if its old value was right.
+fn wakes_at_two<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Asked,
+) -> Result<FutexFound, Early> {
+    let count = |arg: Arg| arg.any::<FutexCount>().at_least_one();
+    let (_, one) = find(cx, args.number, args.operation.among)?;
+    let (at, other) = find(cx, args.second, args.operation.among)?;
+    let change: FutexChange = args.last.read(Errno::ENOSYS)?;
+    let old = changes(cx, at, change)?;
+    let wakes_too = change.wakes_too(old).ok_or(Errno::ENOSYS)?;
+    let mut wake = |key, most| {
+        let FutexFound(woken) = me.futexes().wake(&mut cx.at, key, FutexBits::ANY, most);
+        woken
+    };
+    let woken = wake(one, count(args.value));
+    let more = if wakes_too {
+        wake(other, count(args.time_or_count))
+    } else {
+        0
+    };
+    Ok(FutexFound(woken.saturating_add(more)))
 }
 /// `None` if it may take for ever.
 fn deadline<S: Sys>(
@@ -222,22 +260,28 @@ fn deadline<S: Sys>(
         return Ok(None);
     };
     let time = at.get(cx)?.duration().ok_or(Errno::EINVAL)?;
-    let when = match operation.what {
-        FutexCommand::WaitBits if operation.by_the_wall => Moment::OnTheWall(time),
-        FutexCommand::WaitBits => Moment::SinceZero(time),
-        _ => Moment::FromNow(time),
+    let is_a_moment = operation.what == FutexCommand::WaitBits;
+    let when = match (is_a_moment, operation.by_the_wall) {
+        (true, true) => Moment::OnTheWall(time),
+        (true, false) => Moment::SinceZero(time),
+        (false, _) => Moment::FromNow(time),
     };
     Ok(Some(cx.kernel().tick_at(when)))
 }
 fn bits(operation: FutexOperation, last: Arg) -> Result<FutexBits, Errno> {
-    match operation.what {
-        FutexCommand::WaitBits | FutexCommand::WakeBits => last.read(Errno::EINVAL),
-        _ => Ok(FutexBits::ANY),
+    let names_some = [FutexCommand::WaitBits, FutexCommand::WakeBits].contains(&operation.what);
+    if names_some {
+        return last.read(Errno::EINVAL);
     }
+    Ok(FutexBits::ANY)
 }
-fn find<S: Sys>(cx: &mut Cx<'_, S>, number: Arg, is_private: bool) -> Result<(UserVa, Key), Early> {
+fn find<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    number: Arg,
+    among: FutexAmong,
+) -> Result<(UserVa, Key), Early> {
     let at = number.futex_number()?;
-    let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, is_private);
+    let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, among);
     Ok((at, key.ok_or(Errno::EFAULT)?))
 }
 /// Sleeps until somebody wakes it (0), another number is there (EAGAIN), the time is over (ETIMEDOUT), or a handler has run (EINTR).
@@ -246,7 +290,7 @@ fn find<S: Sys>(cx: &mut Cx<'_, S>, number: Arg, is_private: bool) -> Result<(Us
 fn wait<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (at, is_private, bits): (UserVa, bool, FutexBits),
+    (at, among, bits): (UserVa, FutexAmong, FutexBits),
     deadline: Option<Ticks>,
     expected: FutexNumber,
 ) -> Result<(), Early> {
@@ -261,7 +305,7 @@ fn wait<S: Sys>(
     };
     waits(cx, me, cut, |cx| {
         loop {
-            let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, is_private);
+            let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, among);
             let key = key.ok_or(Errno::EFAULT)?;
             let futex = me.futexes().of(&key);
             let look = || S::A::user_u32(at, UserOp::Load).map(FutexNumber);

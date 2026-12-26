@@ -74,7 +74,8 @@ pub use frame::{
     choose_stack,
 };
 pub use futex::{
-    FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber, FutexOperation,
+    FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
+    FutexOperation,
 };
 pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};

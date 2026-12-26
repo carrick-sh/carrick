@@ -4,7 +4,7 @@ use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random:
 use carrick_arch::{Access, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
+use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -93,7 +93,7 @@ impl<S: Sys> Kinds<S> {
         for one in into {
             let mut bytes = [0; 8];
             self.random.fill(at, &mut bytes);
-            *one = u64::from_ne_bytes(bytes)
+            *one = must(Cursor::new(&bytes).take(), "as long as the number")
         }
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {

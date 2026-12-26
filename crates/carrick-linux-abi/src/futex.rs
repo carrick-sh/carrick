@@ -7,10 +7,17 @@ use core::num::NonZeroU32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FutexOperation {
     pub what: FutexCommand,
-    /// `FUTEX_PRIVATE_FLAG`: only this process sleeps and wakes there.
-    pub is_private: bool,
+    pub among: FutexAmong,
     /// `FUTEX_CLOCK_REALTIME`: the time that it brings is one of the wall clock.
     pub by_the_wall: bool,
+}
+/// Who can meet at a number. The two never meet each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FutexAmong {
+    /// `FUTEX_PRIVATE_FLAG`: only the threads of one process.
+    OneProcess,
+    /// Whoever has the same memory.
+    Everybody,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FutexCommand {
@@ -59,7 +66,11 @@ impl FromAnyArg for FutexOperation {
                 6..=8 | 11..=13 => FutexCommand::OfAnOwner,
                 _ => FutexCommand::Nothing,
             },
-            is_private: raw & PRIVATE != 0,
+            among: if raw & PRIVATE == 0 {
+                FutexAmong::Everybody
+            } else {
+                FutexAmong::OneProcess
+            },
             by_the_wall: raw & CLOCK_REALTIME != 0,
         }
     }
