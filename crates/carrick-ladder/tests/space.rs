@@ -166,8 +166,16 @@ fn whoever_needs_memory_gets_what_came_along() {
     passes("whoever_needs_memory_gets_what_came_along", 1);
 }
 #[test]
+fn a_change_gets_what_came_along() {
+    passes("a_change_gets_what_came_along", 20);
+}
+#[test]
 fn somebody_writes_as_a_page_goes() {
     passes("somebody_writes_as_a_page_goes", 20);
+}
+#[test]
+fn somebody_writes_as_a_fork_settles() {
+    passes("somebody_writes_as_a_fork_settles", 200);
 }
 #[test]
 fn somebody_is_there_before_new_pages() {
