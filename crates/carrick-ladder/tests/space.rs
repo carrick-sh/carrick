@@ -166,6 +166,10 @@ fn whoever_needs_memory_gets_what_came_along() {
     passes("whoever_needs_memory_gets_what_came_along", 1);
 }
 #[test]
+fn pages_unmapped_without_memory_come_back() {
+    passes("pages_unmapped_without_memory_come_back", 1);
+}
+#[test]
 fn somebody_writes_as_a_page_goes() {
     passes("somebody_writes_as_a_page_goes", 20);
 }

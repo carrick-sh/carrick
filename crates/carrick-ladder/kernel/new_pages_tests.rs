@@ -26,6 +26,9 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "whoever_needs_memory_gets_what_came_along" => {
             alone(cx, whoever_needs_memory_gets_what_came_along)
         }
+        "pages_unmapped_without_memory_come_back" => {
+            alone(cx, pages_unmapped_without_memory_come_back)
+        }
         "somebody_is_there_before_new_pages" => somebody_is_there_before_new_pages(cx),
         "somebody_writes_as_a_page_goes" => somebody_writes_as_a_page_goes(cx),
         _ => return false,
@@ -440,6 +443,66 @@ pub fn whoever_needs_memory_gets_what_came_along(cx: &mut Cx) {
         let after = out(Count::FrameOut, Count::FrameBack);
         assert_eq!(after, before, "frames are out after {touches:?}")
     }
+}
+
+/// Pages unmapped from a shared list while memory is short stay in the shared list until the other space ends, and then come back
+/// when memory runs out (#5045).
+pub fn pages_unmapped_without_memory_come_back(cx: &mut Cx) {
+    const UNMAPPED: usize = 128;
+    let before = out(Count::FrameOut, Count::FrameBack);
+    let parent = Active::own(cx);
+    map(cx, &parent, Some(place(0)), UNMAPPED + 1, WRITE).expect("room");
+    for page in (0..=UNMAPPED).rev() {
+        write(cx, &parent, place(page), (page % 250 + 1) as u8).expect("written");
+        cx.drain()
+    }
+    let child = fork(cx, &parent);
+    let parent = parent.leave();
+    let filler = Active::own(cx);
+    map(cx, &filler, Some(place(0)), most(), WRITE).expect("room");
+    // Allocate `filler`'s block 0 list and page tables before exhausting RAM so every reclaimed frame goes to a new page in block 0.
+    write(cx, &filler, place(BLOCK - 1), 0x5a).expect("filler block 0");
+    cx.drain();
+    let from_the_last = |page| page / BLOCK * BLOCK + (BLOCK - 1 - page % BLOCK);
+    for page in (BLOCK..most()).map(from_the_last) {
+        match write(cx, &filler, place(page), 0x33) {
+            Ok(_) => cx.drain(),
+            Err(TouchError::NoMemory) => break,
+            Err(why) => panic!("{why:?}"),
+        }
+    }
+    unmap(cx, &parent, range(place(1), UNMAPPED)).expect("unmap needs no memory");
+    cx.drain();
+    drop(child);
+    cx.drain();
+    let mut reclaimed = 0usize;
+    for page in (0..BLOCK - 1).rev() {
+        match write(cx, &filler, place(page), 0x44) {
+            Ok(_) => {
+                reclaimed += 1;
+                cx.drain()
+            }
+            Err(TouchError::NoMemory) => break,
+            Err(why) => panic!("{why:?}"),
+        }
+    }
+    assert!(
+        reclaimed >= UNMAPPED,
+        "left-behind pages came back on real CPU: got {reclaimed}, expected at least {UNMAPPED}"
+    );
+    drop(filler);
+    cx.drain();
+    Active::with(cx, &parent, |cx, parent| {
+        assert_eq!(
+            read(cx, parent, place(0)).expect("parent page 0").0,
+            1,
+            "parent's mapped page 0 kept its byte"
+        );
+    });
+    drop(parent);
+    cx.drain();
+    let after = out(Count::FrameOut, Count::FrameBack);
+    assert_eq!(after, before, "frames are out after left-behind reclaim")
 }
 
 /// What another thread does in the middle of a touch that brings 8 pages, from page 8 on.
