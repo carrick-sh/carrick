@@ -106,7 +106,7 @@ impl Process {
             both().begins.load(Ordering::SeqCst) != 0
                 && both().counts.load(Ordering::SeqCst) != 0
                 && both().threads[2].load(Ordering::SeqCst) != 0
-                && sleeps_in(id, both().threads[1].load(Ordering::SeqCst)) == Ok(Some(READ))
+                && is_in(id, both().threads[1].load(Ordering::SeqCst), READ)
         });
         its
     }
@@ -146,6 +146,14 @@ impl Process {
         say(b"  its end ", end_of(self.id).into());
         self.reader.close();
         self.writer.close();
+    }
+}
+/// Whether this thread sleeps in this call. If nobody can say that, this program can't go on.
+#[track_caller]
+fn is_in(process: u64, thread: u64, wanted: u64) -> bool {
+    match sleeps_in(process, thread) {
+        Ok(call) => call == Some(wanted),
+        Err(why) => stop(b"  nobody says where the thread is: ", why),
     }
 }
 #[track_caller]
@@ -227,13 +235,13 @@ fn threads() {
     its.end();
 }
 
-/// A child that waits for its end.
+/// A child that waits for its end. After a stop it reads on, as if nothing had happened.
 #[track_caller]
 fn child() -> u64 {
+    let quiet = Pipe::silent();
     let id = fork();
     if id == 0 {
-        let long = [1000u64, 0];
-        call(NANOSLEEP, [long.as_ptr() as u64]);
+        quiet.take();
         exit(97)
     }
     id
@@ -301,7 +309,7 @@ fn waits() {
     until(|| {
         THREADS.iter().all(|thread| {
             let thread = thread.load(Ordering::SeqCst);
-            thread != 0 && sleeps_in(me, thread) == Ok(Some(WAIT4))
+            thread != 0 && is_in(me, thread, WAIT4)
         })
     });
     let so_many = |what: u32| {
