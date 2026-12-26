@@ -153,7 +153,8 @@ fn an_unknown_operation_is_far_behind_all_others() {
     let written = (0..1000).filter(|&number| is(number) != Prctl::Unwritten);
     let written: Vec<_> = written.collect();
     let ours = [
-        0, 1, 2, 3, 4, 7, 8, 13, 14, 23, 27, 29, 30, 33, 34, 36, 37, 38, 39, 41, 42, 47, 65, 66,
+        0, 1, 2, 3, 4, 7, 8, 13, 14, 15, 16, 23, 27, 29, 30, 33, 34, 36, 37, 38, 39, 41, 42, 47,
+        65, 66,
     ];
     assert_eq!(written, ours);
     // PR_SET_VMA and PR_SET_PTRACER
