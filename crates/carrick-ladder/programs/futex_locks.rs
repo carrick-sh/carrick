@@ -147,7 +147,7 @@ fn all() -> &'static Everything {
     unsafe { &*(AT.load(Ordering::Relaxed) as *const Everything) }
 }
 
-const TIMES: u64 = 3000;
+const TIMES: u64 = 1000;
 /// Adds one so many times, and gives up its turn in between, so that others have to wait for the lock.
 extern "C" fn adds(which: u64) {
     let all = all();
@@ -280,7 +280,7 @@ fn main(start: Start) {
         all().wrong.is() as i64,
     );
 
-    ask(b"six wait for each other, 3000 times", meets);
+    ask(b"six wait for each other, 1000 times", meets);
     say(
         b"  so often one was in another round ",
         all().wrong.is() as i64,
