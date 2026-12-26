@@ -3,13 +3,10 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "working_folder",
     &[
-        Facts {
-            due: Due::With(Slice(3)),
-            ..Facts::of(Case::plain("working_folder"))
-        },
+        Facts::of(Case::plain("working_folder")),
         Facts {
             due: Due::Later {
-                slice: Slice(3),
+                slice: Slice(4),
                 until: Until::ItsCalls,
                 why: "`fchdir` comes with slice 6",
             },
