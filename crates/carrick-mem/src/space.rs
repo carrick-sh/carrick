@@ -18,9 +18,11 @@ use core::{iter, mem, ops::ControlFlow, ptr::null, sync::atomic};
 mod nearby;
 mod there;
 mod unused;
+mod whose;
 use nearby::Nearby;
 pub use there::{AreThere, Behind};
 pub(crate) use unused::{Looked, Settled};
+pub use whose::{SharedPlace, SpaceNr, Whose};
 
 pub struct Space<S: Sys> {
     /// Whoever changes what is mapped, or copies it, has this all the while. So nobody else changes it in between, though

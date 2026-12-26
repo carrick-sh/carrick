@@ -9,6 +9,7 @@ use crate::{
     heap::{Heap, Room},
     list::SLOTS,
     live::{Links, Live},
+    object::LastObject,
     space::{AT_ONCE, Looked},
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
@@ -97,6 +98,7 @@ pub struct Memory<S: Sys> {
     all_spaces: Live<S>,
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
+    pub(crate) last_object: Locked<LastObject, HeapL, S>,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
     /// Always-open gate for slice 3 file and object-page waits (3.12).
@@ -124,6 +126,7 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Links::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
+            last_object: Locked::new(LastObject::new()),
             images,
             #[cfg(carrick_planted)]
             later: crate::later::Later::new(),

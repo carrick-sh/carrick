@@ -5,7 +5,9 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Access, Arch, Trap, UserOp, UserRegs, UserVa};
-use carrick_mem::{AccessError, NoMemory, Note, Pooled, Ref, Space, Sys, TouchError};
+use carrick_mem::{
+    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Whose,
+};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
@@ -629,6 +631,13 @@ impl<S: Sys> Exiting<'_, S> {
                 TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
             })?
         }
+    }
+    pub fn space(&self) -> SpaceNr {
+        self.space.number()
+    }
+    /// As [`Space::whose`].
+    pub fn whose(&mut self, at: UserVa, access: Access) -> Option<Whose> {
+        self.space.whose(&mut self.at, &self.me, at, access)
     }
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
