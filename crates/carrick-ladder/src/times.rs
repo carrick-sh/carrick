@@ -233,13 +233,17 @@ impl StockAtStart {
 impl fmt::Display for StockAtStart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const PAGES_PER_MIB: f64 = 256.0;
+        let full = carrick_mem::STOCK_FLOOR.0 as f64 / PAGES_PER_MIB;
         let median = self.median_pages as f64 / PAGES_PER_MIB;
         let least = self.least_pages as f64 / PAGES_PER_MIB;
         let most = self.most_pages as f64 / PAGES_PER_MIB;
         if self.least_pages == self.most_pages {
-            write!(f, "{median:.1} MiB")
+            write!(f, "{median:.1} of {full:.1} MiB")
         } else {
-            write!(f, "{median:.1} MiB, from {least:.1} to {most:.1} MiB")
+            write!(
+                f,
+                "{median:.1} of {full:.1} MiB, from {least:.1} to {most:.1} MiB"
+            )
         }
     }
 }
@@ -1021,10 +1025,14 @@ mod tests {
     #[test]
     fn first_touch_later_reports_stock_beside_time() {
         assert_eq!(LATER_REST, Duration::from_millis(50));
+        let full = format!("{:.1}", carrick_mem::STOCK_FLOOR.0 as f64 / 256.0);
         let stock = StockAtStart::of(&[7_680, 8_192, 8_192, 8_192]).expect("non-empty");
-        assert_eq!(stock.to_string(), "32.0 MiB, from 30.0 to 32.0 MiB");
+        assert_eq!(
+            stock.to_string(),
+            format!("32.0 of {full} MiB, from 30.0 to 32.0 MiB")
+        );
         let steady = StockAtStart::of(&[8_192; 40]).expect("non-empty");
-        assert_eq!(steady.to_string(), "32.0 MiB");
+        assert_eq!(steady.to_string(), format!("32.0 of {full} MiB"));
         let make = |docker_ms, carrick_ms, huge_given| {
             let mut docker = in_docker(run(docker_ms));
             docker.huge.given = huge_given;
@@ -1045,9 +1053,9 @@ mod tests {
         assert_eq!(later64.starts, Starts(320));
         let turns = make(1_400, 1_800, 320 * 32);
         assert!(
-            turns[0]
-                .to_string()
-                .contains(", stock 32.0 MiB, from 30.0 to 32.0 MiB"),
+            turns[0].to_string().contains(&format!(
+                ", stock 32.0 of {full} MiB, from 30.0 to 32.0 MiB"
+            )),
             "turn omits stock: {}",
             turns[0]
         );
@@ -1055,7 +1063,9 @@ mod tests {
         assert_eq!(good.answer, Answer::Good);
         let text = good.to_string();
         assert!(
-            text.contains("(stock at start: 32.0 MiB, from 30.0 to 32.0 MiB)"),
+            text.contains(&format!(
+                "(stock at start: 32.0 of {full} MiB, from 30.0 to 32.0 MiB)"
+            )),
             "summary omits stock beside carrick's time:\n{text}"
         );
         let slow_turns = make(1_400, 2_801, 320 * 32);

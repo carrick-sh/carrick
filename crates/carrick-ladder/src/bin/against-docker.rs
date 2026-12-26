@@ -11,6 +11,7 @@
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
 //! each start has a machine of its own. Once for each large memory size (64 and 512 MiB), `first-touch-later` runs the same touching
 //! after a rest of 50 ms (once per fresh carrick machine and once per Docker container), printing the pre-touched stock beside the time.
+//! Each start runs on its own rested machine; a second program right after the first on the same machine may find less stock.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
 //! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
@@ -259,7 +260,7 @@ fn said_as(timed: &Timed, when: When) -> String {
         (Some(Rounds(0)), When::AfterRest(rest)) => {
             let Starts(starts) = timed.starts;
             format!(
-                "first-touch-later of {} (after a rest of {} ms per fresh carrick machine and per Docker container), {starts} starts",
+                "first-touch-later of {} (after a rest of {} ms per fresh carrick machine and per Docker container; a second program right after the first on the same machine may find less), {starts} starts",
                 timed.name,
                 rest.as_millis()
             )

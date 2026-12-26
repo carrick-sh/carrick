@@ -512,6 +512,8 @@ impl Timed {
     }
     /// The same after a rest of 50 ms (`first-touch-later`), once for each large memory size (64
     /// and 512 MiB) so resting adds at most three minutes while each turn clears Docker's 1 s floor.
+    /// Each start runs on its own rested machine; a second program right after the first on the same
+    /// machine may find less stock.
     pub fn first_touch_later(&self) -> Option<Timed> {
         self.memory
             .filter(|memory| memory.then == Then::Nothing || wrong!(LaterTouchRunsEveryVariant))?;
