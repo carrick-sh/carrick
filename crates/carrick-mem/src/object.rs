@@ -42,6 +42,7 @@ enum Back<S: Sys> {
 #[repr(C, align(4096))]
 pub struct KernelPage<T: Record, const REST: usize> {
     begins_with: T,
+    /// Bare: nothing, to the end of the page.
     zeros: [u8; REST],
 }
 impl<T: Record, const REST: usize> KernelPage<T, REST> {
@@ -87,6 +88,8 @@ impl<S: Sys> MemObject<S> {
         MemObject::new(at, Back::Zeros { len, touched })
     }
     /// A page of the kernel's own file.
+    ///
+    /// Bare: `REST` is a part of the page's type.
     pub fn of_the_kernel<H: MaySleep, T: Record, const REST: usize>(
         at: &mut At<'_, H>,
         page: &'static KernelPage<T, REST>,
