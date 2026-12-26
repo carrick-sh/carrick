@@ -425,7 +425,8 @@ Loops that can run long call `breathe` every 512 pages or so. It handles pending
 ```rust
 pub trait Level { const RANK: u8; }
 pub trait MaySleep: Level {}             // no spinlock is held
-pub trait MayWaitForever: MaySleep {}    // and nothing that others need promptly is held
+pub trait MayAllocate: MaySleep {}       // and no space's list, which somebody may have to look through for memory
+pub trait MayWaitForever: MayAllocate {} // and nothing that others need promptly is held
 
 /// "The latest lock I hold is L." Zero-sized, not Send. Only the sync crate can make one.
 pub struct At<'c, L: Level>(PhantomData<(&'c mut (), *mut L)>);
@@ -600,7 +601,7 @@ If memory runs out, drop the half-made child. The parent needs no repair, becaus
 
 **TLB flush** is the machine layer's. The core decides what to flush, holds the pages until it's done, and never waits for one under a spinlock.
 
-**Who hears that there is no memory** (#4964). Whoever finds no free frame gets in line, and whatever comes back goes to that line in order. Only the first in line can be refused. That happens once each CPU that had memory on its drain list when it became the first has emptied that list. A page fault that is refused ends its program. Then nobody else is refused until that program's memory is back. So one program ends where one is enough. The end needs no memory and waits for nobody, so everybody's wait ends. A call or a launch that is refused may go on without the memory, so nobody waits for its end. A kill isn't waited for either (SLICE2.md, 2.1). Before all that, pages go back that only came along with another one, if nobody has used them (SLICE3.md, "New memory comes in groups").
+**Who hears that there is no memory** (#4964). Whoever finds no free frame gets in line, and whatever comes back goes to that line in order. Only the first in line can be refused. That happens once each CPU that had memory on its drain list when it became the first has emptied that list, and nobody is looking for unused pages any more. A page fault that is refused ends its program. Then nobody else is refused until that program's memory is back. So one program ends where one is enough. The end needs no memory and waits for nobody, so everybody's wait ends. A call or a launch that is refused may go on without the memory, so nobody waits for its end. A kill isn't waited for either (SLICE2.md, 2.1). Before all that, pages go back that only came along with another one, if nobody has used them (SLICE3.md, "New memory comes in groups").
 
 **Out of memory.** Holding no lock, the core frees clean file pages. If that isn't enough, it picks a victim (10.3) and waits, killably, for pages to come free. Fork is the one operation that can't know its needs beforehand. On a shortage it drops the half-made child, lets go of the lock, waits in the same way, and starts again.
 

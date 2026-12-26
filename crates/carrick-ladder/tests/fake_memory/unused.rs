@@ -2,7 +2,8 @@
 //! hears that there is no memory.
 use super::*;
 use crate::space_tests::relocate;
-use carrick_mem::Leaves;
+use carrick_mem::{Leaves, NoFork, Part};
+use std::sync::atomic::AtomicBool;
 
 /// In little memory, because the fake CPU looks at every page after each fault.
 #[test]
@@ -15,10 +16,29 @@ fn whoever_needs_memory_gets_what_came_along() {
     })
 }
 #[test]
+fn a_change_gets_what_came_along() {
+    alone("unused::a_change_gets_what_came_along", || {
+        once(SMALL, new_pages_tests::a_change_gets_what_came_along)
+    })
+}
+#[test]
 fn somebody_writes_as_a_page_goes() {
     alone("unused::somebody_writes_as_a_page_goes", || {
         on(2, SMALL, 3, |cx| {
             new_pages_tests::somebody_writes_as_a_page_goes(cx);
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "all that")
+            }
+            cx.meet()
+        })
+    })
+}
+#[test]
+fn somebody_writes_as_a_fork_settles() {
+    alone("unused::somebody_writes_as_a_fork_settles", || {
+        on(2, SMALL, 3, |cx| {
+            new_pages_tests::somebody_writes_as_a_fork_settles(cx);
             cx.meet();
             if cx.cpu.0 == 0 {
                 nothing_is_out(cx, "all that")
@@ -63,56 +83,80 @@ fn glances(page: u64) -> Option<u8> {
 fn has(pages: Range<u64>) -> impl Iterator<Item = u64> {
     pages.filter(|page| glances(*page).is_some())
 }
-/// A program and its child have the same pages, and some of them came along. While both live, none of those goes: it would bring no
-/// memory. Once one of the two has ended, the other one's go, whichever it is. It's the same if the child has written to one of its
-/// pages, and so has a list of its own.
+/// A program and its child live, and the program hasn't used all that came along with its pages. Whoever needs memory gets as much as if
+/// nothing had come along: a fork gives back what is still zeros, before the child gets anything. What the program has used is there for
+/// both. It's the same if the child has written to one of its pages, and so has a list of its own, and if there is one more child.
 #[test]
-fn what_a_child_has_too_stays() {
-    alone("unused::what_a_child_has_too_stays", || {
+fn a_fork_leaves_no_unused_page() {
+    /// It came along, and the program has used it since.
+    const USED: u64 = 12;
+    const ITS_OWN: [(bool, usize); 3] = [(false, 1), (true, 1), (true, 2)];
+    alone("unused::a_fork_leaves_no_unused_page", || {
         once(SMALL, |cx| {
-            for (own_list, parent_ends) in
-                [(false, false), (false, true), (true, false), (true, true)]
-            {
-                let name = format!("own list: {own_list}, the parent ends: {parent_ends}");
-                let parent = begun(cx, BEGUN);
-                let child = shared_tests::fork(cx, &parent);
-                let parent = parent.leave();
-                Active::with(cx, &child, |cx, child| {
-                    // Its page tables are there before memory runs out.
-                    let was = shared_tests::read(cx, child, pages(12, 1).start);
-                    assert_eq!(was.expect("it may be read").0, 0);
-                    if own_list {
-                        write(cx, child, pages(0, 1).start, 2).expect("it may be written");
+            for (own_list, children) in ITS_OWN {
+                let name = format!("own list: {own_list}, children: {children}");
+                let gets = [false, true].map(|came_along| {
+                    let parent = begun(cx, BEGUN);
+                    write(cx, &parent, pages(USED, 1).start, 5).expect("it came along");
+                    if !came_along {
+                        for (first, n) in [(BEGUN, USED - BEGUN), (USED + 1, 15 - USED)] {
+                            space_tests::forget(cx, &parent, pages(first, n as usize))
+                                .expect("it's mapped")
+                        }
                     }
+                    let parent = parent.leave();
+                    let forks = |_| {
+                        let child = Active::with(cx, &parent, shared_tests::fork);
+                        Active::with(cx, &child, |cx, child| {
+                            let there = [USED, USED + 1].map(|page| byte(cx, child, page));
+                            assert_eq!(there, [Some(5), Some(0)], "what a child has: {name}");
+                            if own_list {
+                                write(cx, child, pages(0, 1).start, 2).expect("it may be written");
+                            }
+                        });
+                        child
+                    };
+                    let children: Vec<_> = (0..children).map(forks).collect();
+                    cx.drain();
+                    let others = as_many_as_there_are(cx);
+                    let gets = others.len();
+                    drop(others);
+                    cx.drain();
+                    let there: Vec<_> = Active::with(cx, &parent, |_, _| has(0..16).collect());
+                    drop((children, parent));
+                    nothing_is_out(cx, &name);
+                    (gets, there)
                 });
-                let others = all_frames(cx);
-                let before = left();
-                let more = memory().frames.take(&mut cx.at);
+                let [(alone, there), (along, there_too)] = gets;
                 assert_eq!(
-                    more.map(drop),
-                    Err(NoMemory),
-                    "there was memory, of pages that two have: {name}"
+                    along, alone,
+                    "frames for others while a program and its child live, if pages came along: {name}"
                 );
-                cx.drain();
-                assert_eq!(left(), before, "something went: {name}");
-                for space in [&parent, &child] {
-                    Active::with(cx, space, |_, _| {
-                        assert_eq!(glances(12), Some(0), "a page went for nothing: {name}")
-                    })
-                }
-                let (stays, ends) = if parent_ends {
-                    (child, parent)
-                } else {
-                    (parent, child)
-                };
-                drop(ends);
-                cx.drain();
-                let its_own = all_frames(cx);
-                let came = as_many_as_there_are(cx);
-                assert_eq!(came.len(), CAME_ALONG, "pages that came back: {name}");
-                drop((stays, others, its_own, came));
-                nothing_is_out(cx, &name)
+                let wants: Vec<_> = (0..BEGUN).chain([USED]).collect();
+                assert_eq!(
+                    [there, there_too],
+                    [wants.clone(), wants],
+                    "what the program has now: {name}"
+                )
             }
+        })
+    })
+}
+/// A child doesn't get every mapping. What came along in the others stays where it is: the program is still the only one who has it, and
+/// whoever needs memory gets it later.
+#[test]
+fn a_fork_leaves_alone_what_stays() {
+    alone("unused::a_fork_leaves_alone_what_stays", || {
+        once(SMALL, |cx| {
+            let space = begun(cx, BEGUN);
+            let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::StaysHere);
+            let child = child.map_err(|_| "refused").expect("there is memory");
+            assert!(has(0..16).eq(0..16), "the child has none of them");
+            let others = all_frames(cx);
+            let came = as_many_as_there_are(cx);
+            assert_eq!(came.len(), CAME_ALONG, "pages that came back");
+            drop((child, space, others, came));
+            nothing_is_out(cx, "a child without memory")
         })
     })
 }
@@ -416,9 +460,9 @@ fn whoever_has_looked_looks_again() {
 /// one that is waited for here.
 #[test]
 fn a_look_has_one_space_at_a_time() {
-    /// 1 once the second space's list is held, 2 once somebody waits for it, and 3 when the first space has gone.
+    /// 1 once the older space's list is held, 2 once somebody waits for it, and 3 when the newer one has gone.
     static STEP: AtomicU32 = AtomicU32::new(0);
-    /// Of the first space.
+    /// Of the newer space, where a look begins.
     const PAGES: u64 = 16;
     fn comes_to(step: u32) {
         while STEP.load(Acquire) < step {
@@ -427,13 +471,14 @@ fn a_look_has_one_space_at_a_time() {
     }
     alone("unused::a_look_has_one_space_at_a_time", || {
         on(3, SMALL, 0, |cx| {
+            let second = (cx.cpu.0 == 0).then(|| begun(cx, BEGUN).leave());
             // Its program has used all that came along. Whoever looks finds that out.
             let first = (cx.cpu.0 == 0).then(|| begun(cx, PAGES).leave());
             let first = space_tests::from_the_first(cx, first);
             match cx.cpu.0 {
                 0 => {
                     drop(first);
-                    let second = begun(cx, BEGUN);
+                    let second = Active::new(second.expect("this CPU has made it"));
                     let others = all_frames(cx);
                     cx.meet();
                     let is_held = || {
@@ -563,19 +608,25 @@ fn long(cx: &mut Cx, there: u64) -> Active {
     space
 }
 /// So many pages move from one place to the other.
-fn moves(cx: &mut Cx, space: &Active, n: usize, [from, to]: [u64; 2]) {
+fn moves(cx: &mut Cx, space: &Space, n: usize, [from, to]: [u64; 2]) {
     let done = relocate(cx, space, pages(from, n), pages(to, n), Leaves::Nothing);
     done.expect("it needs no memory")
 }
 /// The one that comes does so once, as `body` gives way for the first time.
 fn at_first_pause<R>(both: &Meeting, body: impl FnOnce() -> R) -> R {
-    let mut both = Some(both.stays(1));
-    let stays = || {
-        if let Some(mut both) = both.take() {
-            both.stay()
+    let mut both = both.stays(1);
+    at_each_of(1, || both.stay(), body)
+}
+/// Calls `then` each of the first `n` times that `body` gives way.
+fn at_each_of<R>(n: u32, mut then: impl FnMut(), body: impl FnOnce() -> R) -> R {
+    let mut pauses = 0;
+    let counts = || {
+        pauses += 1;
+        if pauses <= n {
+            then()
         }
     };
-    at_each_pause(stays, body)
+    at_each_pause(counts, body)
 }
 /// Somebody looks for unused pages, and gives way in the middle of a space. Just then its program moves some to where the look has been.
 /// Whoever needs memory gets them all the same.
@@ -614,126 +665,665 @@ fn pages_move_past_a_look() {
         })
     })
 }
-/// A program and its child have the same pages, and some of them came along. The child has written to these pages. So for the blocks
-/// around those, each of the two has a list of its own.
-fn long_with_a_child(cx: &mut Cx, writes: &[u64]) -> (Active, Ref<Space>) {
-    let parent = long(cx, BEGUN);
-    let child = shared_tests::fork(cx, &parent);
-    let parent = parent.leave();
-    Active::with(cx, &child, |cx, child| {
-        for page in writes {
-            write(cx, child, pages(*page, 1).start, 2).expect("it may be written");
-        }
-    });
-    cx.drain();
-    (Active::new(parent), child)
-}
-/// The same with pages that a child has too, and the child ends before anybody looks at its space. So nobody has seen that these pages
-/// were there, and only the next look finds them.
+/// Somebody looks for unused pages, each time that a move gives way. Some of them are at the old place then, and others are at the new one or
+/// don't move at all. All of them go back, and the move goes on to its end. Every page that the program has used is at the new place.
 #[test]
-fn pages_of_two_move_past_a_look() {
-    static BOTH: Meeting = Meeting::new("a move and an end come in the middle of a look");
-    alone("unused::pages_of_two_move_past_a_look", || {
-        on(2, SMALL, 0, |cx| {
-            if cx.cpu.0 == 1 {
-                let (parent, child) = long_with_a_child(cx, &[100, FAR]);
-                cx.meet();
-                let mut both = BOTH.comes(1);
-                both.wait();
-                moves(cx, &parent, 16, [FAR, 0]);
+fn a_look_beside_a_move() {
+    const BLOCK: u64 = 512;
+    /// It begins in the first of three blocks and ends in the last one. Each of them has pages that came along.
+    const FROM: (u64, usize) = (6, 2 * BLOCK as usize + 12);
+    static BOTH: Meeting = Meeting::new("a look comes in the middle of a move");
+    // How many pages further on in its block the new place begins, and how often the move gives way before.
+    const WHEN: [(u64, u32); 3] = [(0, 0), (3, 0), (3, 1)];
+    alone("unused::a_look_beside_a_move", || {
+        on(2, 8 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 1).then(|| BOTH.stays(3));
+            let mut comes = (cx.cpu.0 == 0).then(|| BOTH.comes(3));
+            for (shift, before) in WHEN {
+                let to = 4 * BLOCK + FROM.0 + shift;
+                if let Some(both) = &mut stays {
+                    let space = Active::own(cx);
+                    map(cx, &space, Some(pages(0, 1).start), 3 * 512, WRITE).expect("room");
+                    let used =
+                        || (0..3).flat_map(|block| (0..BEGUN).map(move |n| block * BLOCK + n));
+                    for page in used() {
+                        write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+                    }
+                    cx.drain();
+                    cx.meet();
+                    let mut pauses = 0;
+                    let stay = || {
+                        if pauses == before {
+                            both.stay()
+                        }
+                        pauses += 1
+                    };
+                    let [old, new] = [FROM.0, to].map(|first| pages(first, FROM.1));
+                    let done =
+                        at_each_pause(stay, || relocate(cx, &space, old, new, Leaves::Nothing));
+                    assert_eq!(done, Ok(()));
+                    let moves = |page: &u64| (FROM.0..FROM.0 + FROM.1 as u64).contains(page);
+                    let is_at = |page: u64| {
+                        if moves(&page) {
+                            page - FROM.0 + to
+                        } else {
+                            page
+                        }
+                    };
+                    let mut wants: Vec<_> = used().map(is_at).collect();
+                    wants.sort_unstable();
+                    // A page without an entry comes back with a touch, and one that isn't there would be zeros.
+                    let there = |page: &u64| byte(cx, &space, *page).is_some_and(|byte| byte == 1);
+                    let there: Vec<_> = (0..8 * BLOCK).filter(there).collect();
+                    assert_eq!(there, wants, "what the program has used");
+                    drop(space);
+                    cx.drain();
+                    cx.meet()
+                } else if let Some(both) = &mut comes {
+                    cx.drain();
+                    cx.meet();
+                    both.wait();
+                    let others = all_frames(cx);
+                    let came = as_many_as_there_are(cx);
+                    let went = came.len();
+                    drop((others, came));
+                    cx.drain();
+                    both.come();
+                    assert_eq!(went, 3 * CAME_ALONG, "pages that came back");
+                    cx.meet();
+                    nothing_is_out(cx, "a look beside a move")
+                }
+                cx.meet()
+            }
+        })
+    })
+}
+/// Nobody has an unused page, and somebody has found that out. Whoever is refused after that hears it at once, however large the programs
+/// are. That is so until pages come along again.
+#[test]
+fn whoever_is_refused_again_doesnt_look() {
+    alone("unused::whoever_is_refused_again_doesnt_look", || {
+        once(SMALL, |cx| {
+            let space = long(cx, 16);
+            let mut others = all_frames(cx);
+            let looks = |cx: &mut Cx| {
+                let mut pauses = 0;
+                let one = at_each_pause(|| pauses += 1, || memory().frames.take(&mut cx.at));
+                (one.is_ok(), pauses)
+            };
+            assert_eq!(looks(cx), (false, 1), "the program has used them all");
+            assert_eq!(
+                looks(cx),
+                (false, 0),
+                "nothing has come since the last look"
+            );
+            others.truncate(others.len() / 2);
+            cx.drain();
+            for page in FAR + 16..FAR + 16 + BEGUN {
+                write(cx, &space, pages(page, 1).start, 1).expect("there is memory");
+            }
+            let rest = all_frames(cx);
+            // It gives way once more in the end, and with that they are there for others.
+            assert_eq!(looks(cx), (true, 2), "more have come along");
+            drop((space, others, rest));
+            nothing_is_out(cx, "three looks")
+        })
+    })
+}
+/// A program with many blocks has pages in the first one that came along. A fork finds no memory for one of the later blocks, and gets those
+/// pages, as if they had been free all the time. So by then it hasn't shared them with its own child.
+#[test]
+fn a_fork_never_meets_its_own_half() {
+    /// So a child needs three pages of the heap for their places, and two others.
+    const BLOCKS: u64 = 130;
+    fn forks(cx: &mut Cx, came_along: bool, free: usize) -> bool {
+        let space = Active::own(cx);
+        map(
+            cx,
+            &space,
+            Some(pages(0, 1).start),
+            512 * BLOCKS as usize,
+            WRITE,
+        )
+        .expect("room");
+        for block in 1..BLOCKS {
+            write(cx, &space, pages(512 * block, 1).start, 1).expect("it may be written");
+        }
+        // From here on, whoever needs a piece of the heap needs a page for it.
+        let all = all_frames(cx);
+        let mut pieces = Vec::new();
+        for shift in 0..6 {
+            let bytes = &[0; PAGE][..64 << shift];
+            pieces.extend(iter::from_fn(|| Bytes::<Fake>::new(&mut cx.at, bytes).ok()));
+        }
+        drop(all);
+        cx.drain();
+        for page in 0..BEGUN {
+            write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+        }
+        let mut others = all_frames(cx);
+        others.truncate(others.len() - free);
+        cx.drain();
+        if !came_along {
+            space_tests::forget(cx, &space, pages(BEGUN, CAME_ALONG)).expect("it's mapped");
+            cx.drain()
+        }
+        let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+        let is_there = child.is_ok();
+        drop((child, others, pieces, space));
+        cx.drain();
+        is_there
+    }
+    alone("unused::a_fork_never_meets_its_own_half", || {
+        once(16 << 20, |cx| {
+            assert!(forks(cx, false, 0), "{CAME_ALONG} free ones are enough");
+            // It lacks the first one, the next one, and so on.
+            for free in 0..CAME_ALONG {
+                assert!(
+                    forks(cx, true, free),
+                    "a fork was refused, with {free} free pages and {CAME_ALONG} that nobody has used"
+                )
+            }
+            nothing_is_out(cx, "all those forks")
+        })
+    })
+}
+/// So many blocks, and in each of them these pages have been written. All others came along.
+const MANY: u64 = 3;
+fn is_used(page: &u64) -> bool {
+    BRING_ALL.contains(&(page % 512))
+}
+/// Three times 2 MiB, in which nobody has used most of the pages.
+fn with_many_unused(cx: &mut Cx) -> Active {
+    let space = Active::own(cx);
+    let all = pages(0, 512 * MANY as usize);
+    map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+    for page in (0..512 * MANY).filter(is_used) {
+        write(cx, &space, pages(page, 1).start, 3).expect("it may be written");
+    }
+    assert!(has(0..512 * MANY).eq(0..512 * MANY), "they came along");
+    space
+}
+/// All that the program had is there, and it can write to each of its pages: to those that it has used and to others, to those that have
+/// gone and to those that no fork has come to.
+fn writes_to_all(cx: &mut Cx, space: &Space, after: &str) {
+    let all = || 0..512 * MANY;
+    for page in all().filter(is_used) {
+        assert_eq!(byte(cx, space, page), Some(3), "page {page} after {after}")
+    }
+    for page in all().filter(is_used).chain(all().skip(3).step_by(37)) {
+        let done = write(cx, space, pages(page, 1).start, 7);
+        done.expect("the program can write to all of its pages");
+        assert_eq!(glances(page), Some(7), "page {page} after {after}")
+    }
+}
+/// A fork is refused some memory, each time another piece. By then it has given back what came along in some blocks, or in all. Nothing is
+/// left of the child, and the program has all of its pages.
+#[test]
+fn a_refused_fork_that_has_settled() {
+    alone("unused::a_refused_fork_that_has_settled", || {
+        once(16 << 20, |cx| {
+            let refused = each_refused(cx, |cx, refuse, now| {
+                let space = with_many_unused(cx);
+                now(cx);
+                let forks = || space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+                let (child, no) = refuse.during(forks);
+                assert_eq!(child.is_err(), no, "a fork without some memory");
                 drop(child);
                 cx.drain();
-                both.come();
-                cx.meet();
-                let there: Vec<_> = has(0..16).collect();
-                let wants: Vec<_> = (0..BEGUN).collect();
-                assert_eq!(
-                    there, wants,
-                    "pages that moved past a look, and had two owners"
+                writes_to_all(cx, &space, "a refused fork");
+                drop(space);
+                cx.drain();
+                no
+            });
+            println!("frames and pieces of the heap that were refused: {refused:?}");
+            assert!(
+                refused.iter().sum::<usize>() > MANY as usize,
+                "a place for each block"
+            )
+        })
+    })
+}
+/// A fork gives back 1,494 pages that came along, and lets go of the space's list after each turn of 64. If the program has used them all, it
+/// does so after 512. So whoever waits for that, or for the CPU, waits no longer. It looks at each only once: the next fork takes as many
+/// steps as if nothing had come along.
+#[test]
+fn a_fork_settles_in_turns() {
+    alone("unused::a_fork_settles_in_turns", || {
+        once(16 << 20, |cx| {
+            let mut pauses = 0;
+            let forks = [true, false].map(|came_along| {
+                let space = with_many_unused(cx);
+                if !came_along {
+                    for page in (0..512 * MANY).filter(|page| !is_used(page)) {
+                        write(cx, &space, pages(page, 1).start, 3).expect("it's there");
+                    }
+                }
+                let count = |cx: &mut Cx, space: &Space| {
+                    let mut pauses = 0;
+                    let child = at_each_pause(|| pauses += 1, || shared_tests::fork(cx, space));
+                    drop(child);
+                    pauses
+                };
+                let first = count(cx, &space);
+                pauses = first;
+                let least = MANY as u32 * if came_along { 512 / 64 } else { 1 };
+                assert!(
+                    first >= least,
+                    "holds of a fork that settles: {first}, and at least {least}. Came along: {came_along}"
                 );
-                drop(parent);
+                let there = |page: &u64| !came_along || is_used(page);
+                assert!(
+                    has(0..512 * MANY).eq((0..512 * MANY).filter(there)),
+                    "what the program has after a fork"
+                );
+                cx.drain();
+                let writes = |cx: &mut Cx, space: &Space| {
+                    for block in 0..MANY {
+                        write(cx, space, pages(512 * block, 1).start, 4).expect("it's there");
+                    }
+                };
+                writes(cx, &space);
+                let (child, steps) = OneEach::steps_of(|| shared_tests::fork(cx, &space));
+                drop(child);
+                cx.drain();
+                writes(cx, &space);
+                let second = count(cx, &space);
+                drop(space);
+                nothing_is_out(cx, "two forks");
+                (second, steps)
+            });
+            assert_eq!(forks[0], forks[1], "holds and steps of the second fork");
+            println!("{pauses} holds of the first fork, and {forks:?} of the second")
+        })
+    })
+}
+/// Somebody kills a thread while it forks a program with many pages that nobody has used. It ends within a turn. The child is nowhere, and
+/// some of the pages have gone back. The program can write to each of its pages all the same: to those that it had used and to the others.
+#[test]
+fn a_kill_ends_a_fork_that_settles() {
+    static KILLER: Killer = Killer::new("a kill comes while a fork looks for unused pages");
+    const KILLS: u32 = if cfg!(miri) { 2 } else { 40 };
+    /// Each page is looked at twice, and each has four page tables on the way to its entry. Then the child goes, with its lists.
+    const TURN: u32 = 64 * (2 + 4) + 5 + 4 * MANY as u32;
+    /// A frame that goes back is looked at so often.
+    const BACK: u32 = 3;
+    alone("unused::a_kill_ends_a_fork_that_settles", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                return KILLER.kills(cx, KILLS);
+            }
+            let forks =
+                |cx: &mut Cx, space: &Space| space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+            // Twice, because the first fork finds memory that nobody has had, and looks at less or more of it.
+            let [_, looks] = [(); 2].map(|()| {
+                let space = with_many_unused(cx);
+                let (child, looks) = at_look(u32::MAX, || (), || forks(cx, &space));
+                assert!(child.is_ok(), "there is memory");
+                drop((child, space));
+                cx.drain();
+                looks
+            });
+            let victim = KILLER.victim(KILLS);
+            let mut most = 0;
+            for n in 0..KILLS {
+                let space = with_many_unused(cx);
+                let at = looks / KILLS * n;
+                let (child, more) = victim.dies(cx, at, || (), |cx| forks(cx, &space));
+                let went = 512 * MANY as u32 - has(0..512 * MANY).count() as u32;
+                assert!(
+                    more <= TURN + BACK * went,
+                    "a fork went on for {more} looks after a kill at {at} of {looks}, and {went} pages went"
+                );
+                most = most.max(more);
+                assert!(
+                    matches!(child, Err(NoFork::Killed(_))),
+                    "a child is there after a kill at {at} of {looks}"
+                );
+                drop(child);
+                cx.drain();
+                writes_to_all(cx, &space, &format!("a kill at {at}"));
+                drop(space);
+                cx.drain();
+                nothing_is_out(cx, "a kill")
+            }
+            println!("at most {most} looks of {looks} after a kill")
+        })
+    })
+}
+/// A fork has just given back what came along in one turn, and lets go of the space's list. Another thread of the program touches one of
+/// those pages. It waits until the fork is over, and then the page is the program's own. So a fork has an end, whatever the others do.
+#[test]
+fn a_touch_waits_for_a_fork_that_settles() {
+    static BOTH: Meeting = Meeting::new("a touch comes after the first turn of a fork");
+    const AT: u64 = 3;
+    alone("unused::a_touch_waits_for_a_fork_that_settles", || {
+        on(2, 16 << 20, 0, |cx| {
+            let space = (cx.cpu.0 == 0).then(|| with_many_unused(cx).leave());
+            let space = Active::new(space_tests::from_the_first(cx, space));
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                let child = at_first_pause(&BOTH, || shared_tests::fork(cx, &space));
+                cx.meet();
+                Active::with(cx, &child, |cx, child| {
+                    let has = byte(cx, child, AT);
+                    assert_eq!(
+                        has,
+                        Some(0),
+                        "a child has a page that came in the middle of its fork"
+                    )
+                });
+                assert_eq!(byte(cx, &space, AT), Some(5), "the program has its write");
+                cx.meet();
+                drop((child, space));
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a touch beside a fork")
+            } else {
+                let both = BOTH.comes(1);
+                both.wait();
+                assert_eq!(glances(AT), None, "it has just gone back");
+                let mut both = Some(both);
+                let mut come = || {
+                    if let Some(mut both) = both.take() {
+                        both.come()
+                    }
+                };
+                let at = pages(AT, 1).start;
+                let wrote =
+                    OneEach::during(Place::HasToWait, &mut come, || write(cx, &space, at, 5));
+                come();
+                wrote.expect("it may be written");
+                cx.meet();
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet()
+            }
+            cx.meet()
+        })
+    })
+}
+/// A program has written one byte in a page that came along, wherever that is. The page stays, and the byte is there.
+#[test]
+fn one_byte_is_enough() {
+    alone("unused::one_byte_is_enough", || {
+        once(SMALL, |cx| {
+            // The first words and the last ones, and some of all others.
+            let bytes = (0..24)
+                .chain((24..PAGE - 24).step_by(97))
+                .chain(PAGE - 24..PAGE);
+            let bytes: Vec<_> = bytes.collect();
+            for some in bytes.chunks(CAME_ALONG) {
+                let space = begun(cx, BEGUN);
+                let places = || (BEGUN..).zip(some);
+                for (page, byte) in places() {
+                    let at = va(pages(page, 1).start.get() + *byte as u64);
+                    write(cx, &space, at, 9).expect("it came along");
+                }
+                let others = as_many_as_there_are(cx);
+                for (page, byte) in places() {
+                    let at = va(pages(page, 1).start.get() + *byte as u64);
+                    assert_eq!(
+                        shared_tests::glances(at),
+                        Some(9),
+                        "byte {byte} of a page is lost"
+                    )
+                }
+                drop((others, space));
+                nothing_is_out(cx, "a look at used pages")
+            }
+        })
+    })
+}
+/// A program goes on having children while all the others are there, and somebody looks for memory. Each time that he gives way there is
+/// one more space. He goes through those that were there as he began, and then he's refused.
+#[test]
+fn a_look_ends_beside_a_loop_of_forks() {
+    /// Odd as long as somebody waits for the next turn.
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    static IS_OVER: AtomicBool = AtomicBool::new(false);
+    /// One in each of the two spaces.
+    const PAUSES: u32 = 2;
+    /// A child needs a few pages for its lists, and one page table.
+    const FOR_A_CHILD: u32 = 16;
+    alone("unused::a_look_ends_beside_a_loop_of_forks", || {
+        on(2, SMALL, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let parent = long(cx, 0);
+                touch(cx, &parent, pages(0, 16));
+                let mut children = vec![shared_tests::fork(cx, &parent)];
+                let mut aside = Vec::new();
+                for _ in 0..2 * PAUSES * FOR_A_CHILD {
+                    aside.push(memory().frames.take(&mut cx.at).expect("there is memory"))
+                }
+                cx.drain();
+                cx.meet();
+                while !IS_OVER.load(Acquire) {
+                    if TURN.load(Acquire).is_multiple_of(2) {
+                        thread::yield_now();
+                        continue;
+                    }
+                    // Whatever comes back is for the child, and nobody else.
+                    aside.clear();
+                    cx.drain();
+                    children.push(shared_tests::fork(cx, &parent));
+                    aside = all_frames(cx);
+                    TURN.fetch_add(1, Release);
+                }
+                cx.meet();
+                drop((parent, children, aside));
                 cx.drain();
                 cx.meet()
             } else {
                 cx.drain();
                 cx.meet();
                 let others = all_frames(cx);
-                let came = at_first_pause(&BOTH, || as_many_as_there_are(cx));
+                let mut pauses = 0;
+                let goes_on = || {
+                    pauses += 1;
+                    assert!(
+                        pauses <= PAUSES,
+                        "it goes on looking as long as a program has children"
+                    );
+                    let turn = TURN.fetch_add(1, Release) + 2;
+                    while TURN.load(Acquire) < turn {
+                        thread::yield_now()
+                    }
+                };
+                let one = at_each_pause(goes_on, || memory().frames.take(&mut cx.at));
+                assert_eq!(one.map(drop), Err(NoMemory), "nobody has an unused page");
+                IS_OVER.store(true, Release);
                 cx.meet();
                 cx.meet();
-                drop((others, came));
-                nothing_is_out(cx, "a move and an end beside a look")
+                drop(others);
+                nothing_is_out(cx, "a look beside a loop of forks")
             }
             cx.meet()
         })
     })
 }
-/// A program moves pages to and fro that a child has too: some of a block, or all of it with its list. They can't go back, wherever they
-/// are. So whoever needs memory looks once, and is refused. If he looked again because of each move, he would do so as long as the
-/// program goes on.
+/// Somebody looks for unused pages in a program's space, and the program ends. So only the look still has the space, and all that is in it
+/// comes back once the look is through. Whoever needs memory meanwhile waits for that.
 #[test]
-fn nobody_looks_again_for_pages_of_two() {
-    static BOTH: Meeting = Meeting::new("pages of two move in the middle of a look");
-    /// One in each of the two spaces.
-    const PAUSES: u32 = 2;
-    /// How many pages go where, and which the child has written to before.
-    const WAYS: [(usize, u64, &[u64]); 2] = [(16, 0, &[100, FAR]), (512, FAR + 1024, &[])];
-    alone("unused::nobody_looks_again_for_pages_of_two", || {
+fn a_program_ends_in_the_middle_of_a_look() {
+    static ENDS: Meeting = Meeting::new("a program ends in the middle of a look");
+    alone("unused::a_program_ends_in_the_middle_of_a_look", || {
         on(2, SMALL, 0, |cx| {
-            let all = PAUSES * WAYS.len() as u32;
-            let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(all));
-            let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(all));
-            for (n, there, writes) in WAYS {
-                if let Some(both) = &mut comes {
-                    let (parent, child) = long_with_a_child(cx, writes);
-                    // It's the child that moves them. If it hasn't written, it has no page table that could come back.
-                    let (parent, child) = (parent.leave(), Active::new(child));
-                    cx.meet();
-                    for way in [[FAR, there], [there, FAR]] {
-                        both.wait();
-                        moves(cx, &child, n, way);
-                        cx.drain();
-                        both.come()
-                    }
-                    cx.meet();
-                    drop((parent, child));
-                    cx.drain();
-                    cx.meet()
-                }
-                if let Some(both) = &mut stays {
-                    cx.drain();
-                    cx.meet();
-                    let others = all_frames(cx);
-                    let mut pauses = 0;
-                    let looks_on = || {
-                        pauses += 1;
-                        assert!(
-                            pauses <= PAUSES,
-                            "it looks again, for pages that can't go back: {n} at once"
-                        );
-                        both.stay()
-                    };
-                    let one = at_each_pause(looks_on, || memory().frames.take(&mut cx.at));
-                    assert_eq!(one.map(drop), Err(NoMemory), "two have each of them");
-                    cx.meet();
-                    cx.meet();
-                    drop(others);
-                    nothing_is_out(cx, "moves beside a look")
-                }
+            if cx.cpu.0 == 1 {
+                let space = long(cx, 16).leave();
+                cx.drain();
+                cx.meet();
+                let mut ends = ENDS.comes(1);
+                ends.wait();
+                drop(space);
+                cx.drain();
+                let one = OneEach::during(
+                    Place::Sleeps,
+                    || ends.come(),
+                    || memory().frames.take(&mut cx.at),
+                );
+                assert!(one.is_ok(), "it was refused, and a program has just ended");
+                cx.meet();
+                drop(one);
+                cx.drain();
                 cx.meet()
+            } else {
+                cx.drain();
+                cx.meet();
+                let others = all_frames(cx);
+                let one = at_first_pause(&ENDS, || memory().frames.take(&mut cx.at));
+                assert!(one.is_ok(), "whoever looked gets some of it too");
+                cx.meet();
+                cx.meet();
+                drop((others, one));
+                nothing_is_out(cx, "an end beside a look")
             }
+            cx.meet()
         })
     })
 }
-/// Two CPUs look for unused pages, and find none. While the first one gives way, the second one is done, and then pages come along
-/// again, just as often as before. The first one hears of them.
+/// A move first clears its new place, and needs a list for that. There is no memory but what came along with others in the same space. So
+/// somebody looks through this very space, which says already that a move is on its way.
+#[test]
+fn a_look_before_a_move() {
+    alone("unused::a_look_before_a_move", || {
+        once(SMALL, |cx| {
+            let space = Active::own(cx);
+            let [from, to, other] = [0, 1024, 2048];
+            // Only what has been written stays, because a page that was only read is zeros.
+            let uses = |cx: &mut Cx, first: u64, n| {
+                map(cx, &space, Some(pages(first, 1).start), 64, WRITE).expect("room");
+                for page in first..first + n {
+                    write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+                }
+            };
+            for first in [from, to] {
+                uses(cx, first, 32);
+            }
+            let child = shared_tests::fork(cx, &space);
+            // Of the pages of these two blocks, the child has each too.
+            uses(cx, other, BEGUN);
+            let others = all_frames(cx);
+            let done = relocate(
+                cx,
+                &space,
+                pages(from + 4, 8),
+                pages(to + 8, 8),
+                Leaves::Nothing,
+            );
+            assert_eq!(done, Ok(()), "there are {CAME_ALONG} unused pages");
+            assert!(
+                has(other..other + 64).eq(other..other + BEGUN),
+                "they went back"
+            );
+            assert!(has(from..from + 64).eq((from..from + 4).chain(from + 12..from + 32)));
+            assert!(has(to..to + 64).eq(to..to + 32));
+            drop((space, child, others));
+            nothing_is_out(cx, "a look before a move")
+        })
+    })
+}
+/// A fork finds no memory for a place in a list, and another CPU is waiting for the fork's space to look for some there. That one finds
+/// all the pages that came along, takes one, and leaves the others. By the time that the fork looks there is no such page any more, but
+/// there are free frames.
+#[test]
+fn a_fork_goes_on_with_what_another_one_found() {
+    /// Each is a piece of the heap.
+    const MAPPINGS: u64 = 120;
+    static LOOKS: Meeting = Meeting::new("somebody waits for the space of a fork");
+    static FOUND: Meeting = Meeting::new("somebody has found the unused pages of a fork");
+    alone("unused::a_fork_goes_on_with_what_another_one_found", || {
+        on(2, SMALL, 0, |cx| {
+            if cx.cpu.0 == 0 {
+                let mut hoard = Hoard(Default::default());
+                let space = begun(cx, BEGUN);
+                for page in 0..MAPPINGS {
+                    let rights = [READ, WRITE][page as usize % 2];
+                    let at = pages(1000 + page, 1).start;
+                    map(cx, &space, Some(at), 1, rights).expect("room");
+                }
+                hoard.leave(&mut cx.at, None);
+                // Enough for the space, but not for all that is mapped.
+                let bytes = |shift| Bytes::<Fake>::new(&mut cx.at, &[0; PAGE][..64usize << shift]);
+                let sizes = (0..3).flat_map(|shift| [shift; 50]);
+                let pieces: Vec<_> = sizes.map(bytes).collect();
+                assert!(pieces.iter().all(Result::is_ok), "there is memory");
+                let mut others = all_frames(cx);
+                drop(others.pop());
+                cx.drain();
+                cx.meet();
+                let (mut looks, mut found) = (Some(LOOKS.stays(1)), Some(FOUND.stays(1)));
+                let has_begun = Cell::new(false);
+                let has_let_go = || {
+                    let is_it = has_begun.get();
+                    if is_it && let Some(mut found) = found.take() {
+                        found.stay()
+                    }
+                    is_it
+                };
+                let goes = |_: &Part| {
+                    if let Some(mut looks) = looks.take() {
+                        has_begun.set(true);
+                        looks.stay()
+                    }
+                    Goes::Too
+                };
+                let child = OneEach::during_if(Place::LetsGo, has_let_go, || {
+                    space.duplicate(&mut cx.at, &cx.me, goes)
+                });
+                let free = memory().frames.free(&mut cx.at.lend());
+                assert!(child.is_ok(), "a fork was refused, and {free:?} are free");
+                cx.meet();
+                drop((child, others, pieces, hoard, space));
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a fork beside a look")
+            } else {
+                cx.drain();
+                cx.meet();
+                let mut looks = LOOKS.comes(1);
+                looks.wait();
+                let one = OneEach::during(
+                    Place::Sleeps,
+                    || looks.come(),
+                    || memory().frames.take(&mut cx.at),
+                );
+                assert!(one.is_ok(), "there are {CAME_ALONG}");
+                let mut found = FOUND.comes(1);
+                found.wait();
+                found.come();
+                cx.meet();
+                drop(one);
+                cx.drain();
+                cx.meet()
+            }
+            cx.meet()
+        })
+    })
+}
+/// Two CPUs look for unused pages, and find none. While the first one gives way, the second one is done, stands in line, and gets a frame
+/// that comes back. Then pages come along again, just as often as before. The first one hears of them.
 #[test]
 fn a_look_ends_long_after_another() {
     static BOTH: Meeting = Meeting::new("a whole look, and new pages, in the middle of a look");
+    static STANDS: Meeting = Meeting::new("whoever has looked second stands in line");
     alone("unused::a_look_ends_long_after_another", || {
-        on(2, SMALL, 0, |cx| {
-            if cx.cpu.0 == 1 {
-                // It's before the other one's space, so that look has been here already.
+        on(3, SMALL, 0, |cx| {
+            if cx.cpu.0 == 2 {
+                let one = memory().frames.take(&mut cx.at);
+                cx.drain();
+                cx.meet();
+                cx.meet();
+                cx.meet();
+                STANDS.stays(1).stay();
+                drop(one);
+                cx.drain();
+                cx.meet();
+                cx.meet()
+            } else if cx.cpu.0 == 1 {
+                cx.meet();
+                // It's newer than the other one's space, so that look has been here already.
                 let space = Active::own(cx);
                 map(cx, &space, Some(pages(0, 1).start), 64, WRITE).expect("room");
                 let frame = |_| memory().frames.take(&mut cx.at).expect("there is memory");
@@ -743,8 +1333,15 @@ fn a_look_ends_long_after_another() {
                 cx.meet();
                 let mut both = BOTH.comes(1);
                 both.wait();
-                assert_eq!(memory().frames.take(&mut cx.at).map(drop), Err(NoMemory));
-                drop(some);
+                let mut stands = STANDS.comes(1);
+                stands.wait();
+                let one = OneEach::during(
+                    Place::Sleeps,
+                    || stands.come(),
+                    || memory().frames.take(&mut cx.at),
+                );
+                assert!(one.is_ok(), "it has the one that came back");
+                drop((one, some));
                 cx.drain();
                 touch(cx, &space, pages(0, BEGUN as usize));
                 assert!(has(0..64).eq(0..16), "there is enough memory");
@@ -755,9 +1352,10 @@ fn a_look_ends_long_after_another() {
                 cx.drain();
                 cx.meet()
             } else {
-                cx.meet();
                 // As many touches bring others as in the other space, and the program has used all of them.
                 let space = long(cx, 16);
+                cx.meet();
+                cx.meet();
                 let others = all_frames(cx);
                 cx.meet();
                 let one = at_first_pause(&BOTH, || memory().frames.take(&mut cx.at));

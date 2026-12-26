@@ -10,7 +10,7 @@ use crate::{
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
-use carrick_sync::{At, Law, Level, MaySleep};
+use carrick_sync::{At, Law, Level, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::{self, ManuallyDrop},
@@ -144,14 +144,12 @@ impl<S: Sys> Tables<S> {
             let Some((entry, table)) = table else {
                 continue;
             };
-            if cfg!(debug_assertions) {
-                let empty = entries::<S>(table).iter().all(|entry| {
-                    S::step();
-                    let entry = Pte::<S>::decode(entry.load(Relaxed));
-                    entry == Entry::Absent
-                });
-                check(empty, "PAGE: a page table goes, and something is in it");
-            }
+            // The product looks too. This is the last moment to notice, and a look takes far less than a flush.
+            let is_empty = entries::<S>(table).iter().all(|entry| {
+                S::step();
+                Pte::<S>::decode(entry.load(Relaxed)) == Entry::Absent
+            });
+            check(is_empty, "PAGE: a page table goes, and something is in it");
             entry.set::<S>(None);
             // SAFETY: `entry` got it from `into_frame`, and nobody finds it again, because its only name is gone.
             let table = unsafe { Counted::<S>::from_frame(table) };
@@ -355,7 +353,7 @@ impl<S: Sys> Spare<S> {
         self.0.len()
     }
     /// Until there are so many. If one is missing, those that came stay here.
-    pub(crate) fn fill<H: MaySleep>(
+    pub(crate) fn fill<H: MayAllocate>(
         &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,

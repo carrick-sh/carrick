@@ -1,25 +1,36 @@
-//! The line for memory that is on its way back (#4964), with `carrick-mem`'s own code. `Line` in its `frames.rs` has the rule.
+//! The line for memory that is on its way back (#4964), with `carrick-mem`'s own code. `Line` in its `frames.rs` has the rule. Here the bits
+//! that say who gives are loom's, so whoever reads one without the lock may see an old value.
 //!
-//! Here the bits that say who gives are loom's, so whoever reads one without the lock may see an old value.
+//! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
-    machine::{beside, faults, join_all, nothing_is_left, reach, runs, start_with, wait_for},
+    machine::{
+        beside, faults, have_pages, join_all, nothing_is_left, reach, runs, start_with, wait_for,
+    },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
-use carrick_mem::{Bytes, Counted, Note, Ref, Space, Sys};
+use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_mem::{
+    Bytes, Counted, Goes, MapError, Mapped, Mark, NewMapping, Note, Ref, Space, Sys, Transfer,
+    UserRange,
+};
+use carrick_wire::Racy;
 use loom::sync::atomic::{AtomicU32, Ordering::AcqRel};
 use std::iter;
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
 const FEW: usize = 64;
 
+// With the kernel's one lock, a fork and a touch take that dozens of times. A third forced switch would take a minute there.
 scenarios! {
-    two_cpus_and_a_frame_for_each = || enough::<ONE>(2, 2), Some(4);
-    three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3);
-    a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None;
-    a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3);
-    two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3);
-    a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2);
+    two_cpus_and_a_frame_for_each = || enough::<ONE>(2, 2), Some(4), Some(4);
+    three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3), Some(3);
+    a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None, None;
+    the_next_in_line_has_heard_of_a_frame = the_next_has_heard::<ONE>, Some(3), Some(3);
+    a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3), Some(3);
+    two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3), Some(3);
+    a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2), Some(2);
+    a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -73,6 +84,24 @@ fn heard_of<const ONE: bool>() {
     let frame = take::<ONE>();
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
     drop(frame);
+    over(all)
+}
+/// Two CPUs want a frame, and two frames are on their way: one CPU's own, and one of a third CPU, which looks for none itself. This CPU has
+/// heard of that one. So it gets one too if it's the next in line, and isn't refused by what the first one waited for.
+fn the_next_has_heard<const ONE: bool>() {
+    let (world, mut all) = with_free::<ONE>(0);
+    let (own, another) = (all.pop(), all.pop());
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        drop(own);
+        drop(take::<ONE>().expect("no memory, and it had given a frame itself"))
+    });
+    beside::<ONE>(move || {
+        drop(another);
+        reach::<ONE>(1)
+    });
+    wait_for::<ONE>(1);
+    drop(take::<ONE>().expect("no memory, and the next in line had heard of a frame"));
     over(all)
 }
 /// The same, and a third CPU gives a piece of the heap, which is no frame. Whoever waits has to wait for the other one too.
@@ -168,4 +197,96 @@ fn is_the_last<const ONE: bool>() {
     assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
     over(all)
+}
+
+/// Where the program has its memory.
+const HERE: u64 = 1 << 21;
+/// So many pages have been written in order. Some of them came along with others, and nobody has looked since whether they are used. The next
+/// touch brings 8 at once, because there are as many right before it.
+const NEXT: u64 = 8;
+fn page(n: u64) -> UserVa {
+    UserVa::new(HERE + n * PAGE as u64).expect("a program's address")
+}
+/// The first byte of a page.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test says itself where its bytes are"
+)]
+fn first_of<'s, const ONE: bool>(space: &'s Space<Loom<ONE>>, n: u64) -> Transfer<'s, Loom<ONE>> {
+    let range = UserRange::new(page(n).get(), 1);
+    Transfer::new(space, range.expect("a program's address"))
+}
+/// This CPU's thread touches a page, and writes this number there.
+fn writes<const ONE: bool>(space: &Space<Loom<ONE>>, n: u64, number: u8) {
+    let done = Loom::<ONE>::with_me(|me, _| {
+        first_of(space, n).put(&mut top(), me, &Racy::of(&mut [number]))
+    });
+    let done = done.expect("a thread");
+    assert!(done.is_ok(), "there is memory")
+}
+fn reads<const ONE: bool>(space: &Space<Loom<ONE>>, n: u64) -> u8 {
+    let mut byte = [0];
+    let done =
+        Loom::<ONE>::with_me(|me, _| first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte)));
+    let done = done.expect("a thread");
+    assert!(done.is_ok(), "there is memory");
+    byte[0]
+}
+/// A program has two threads. One forks, and that settles the pages that came along. The other one touches the next page meanwhile, and 7
+/// more come along with that one. In whichever order: no such page is in both spaces afterwards, and a test build looks at each. Both
+/// have an end, and the program has what it wrote.
+fn touches_beside_a_fork<const ONE: bool>() {
+    start_with::<ONE>(1024, |_, _| Ok(()));
+    have_pages();
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let space = Space::<Loom<ONE>>::new(&mut top()).expect("there is memory");
+    let done = Loom::<ONE>::with_me(|me, _| {
+        let new = NewMapping {
+            rights: Some(Rights {
+                write: true,
+                execute: false,
+            }),
+            mark: Mark::default(),
+            what: Mapped::Private(None),
+        };
+        let range = VaRange {
+            start: page(0),
+            pages: Pages(16),
+        };
+        space.change(&mut top(), me, |all, at| {
+            all.map(at, me, range, new)?;
+            Ok::<_, MapError>(())
+        })
+    });
+    done.expect("a thread").expect("there is room");
+    (0..NEXT).for_each(|n| writes(&space, n, 1));
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        writes(&theirs.space, NEXT, 2);
+        theirs.goes()
+    });
+    let child = Loom::<ONE>::with_me(|me, _| {
+        let child = space.duplicate(&mut top(), me, |_| Goes::Too);
+        child.map_err(|_| "it was refused")
+    });
+    let child = child.expect("a thread").expect("there is memory");
+    join_all::<ONE>();
+    assert_eq!(reads(&space, NEXT), 2, "the program has lost a write");
+    let was = reads(&child, NEXT);
+    assert!(
+        matches!(was, 0 | 2),
+        "a child has {was} where its parent wrote 2"
+    );
+    (0..NEXT).for_each(|n| {
+        assert_eq!(reads(&child, n), 1, "page {n} of the child");
+    });
+    drop((space, child));
+    nothing_is_left::<ONE>()
 }

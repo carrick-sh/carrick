@@ -85,6 +85,7 @@ calls! {
     Lseek,
     Pread64,
     Chdir,
+    Fchdir,
     Getcwd,
     /// Only x86-64 has it.
     Readlink,
@@ -121,6 +122,9 @@ calls! {
     RtSigprocmask,
     RtSigreturn,
     RtSigpending,
+    RtSigsuspend,
+    /// Only x86-64 has it.
+    Pause,
     Sigaltstack,
     // What a C library does before `main`.
     /// Only x86-64 has it.
@@ -204,6 +208,7 @@ pub mod x86_64 {
         SYS_MADVISE = 28 => Madvise,
         SYS_DUP = 32 => Dup,
         SYS_DUP2 = 33 => Dup2,
+        SYS_PAUSE = 34 => Pause,
         SYS_GETPID = 39 => Getpid,
         SYS_SOCKET = 41 => Socket,
         SYS_GETPEERNAME = 52 => Getpeername,
@@ -218,6 +223,7 @@ pub mod x86_64 {
         SYS_FCNTL = 72 => Fcntl,
         SYS_GETCWD = 79 => Getcwd,
         SYS_CHDIR = 80 => Chdir,
+        SYS_FCHDIR = 81 => Fchdir,
         SYS_READLINK = 89 => Readlink,
         SYS_UMASK = 95 => Umask,
         SYS_GETTIMEOFDAY = 96 => Gettimeofday,
@@ -236,6 +242,7 @@ pub mod x86_64 {
         SYS_GETPGID = 121 => Getpgid,
         SYS_GETSID = 124 => Getsid,
         SYS_RT_SIGPENDING = 127 => RtSigpending,
+        SYS_RT_SIGSUSPEND = 130 => RtSigsuspend,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
         SYS_STATFS = 137 => Statfs,
         SYS_FSTATFS = 138 => Fstatfs,
@@ -311,6 +318,7 @@ pub mod aarch64 {
         SYS_FSTATFS = 44 => Fstatfs,
         SYS_FACCESSAT = 48 => Faccessat,
         SYS_CHDIR = 49 => Chdir,
+        SYS_FCHDIR = 50 => Fchdir,
         SYS_OPENAT = 56 => Openat,
         SYS_CLOSE = 57 => Close,
         SYS_PIPE2 = 59 => Pipe2,
@@ -340,6 +348,7 @@ pub mod aarch64 {
         SYS_TKILL = 130 => Tkill,
         SYS_TGKILL = 131 => Tgkill,
         SYS_SIGALTSTACK = 132 => Sigaltstack,
+        SYS_RT_SIGSUSPEND = 133 => RtSigsuspend,
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
         SYS_RT_SIGPENDING = 136 => RtSigpending,
@@ -506,7 +515,7 @@ impl Cpu for Aarch64 {
     const LARGE_PAGES: &'static [u32] = &[21, 16, 25, 30];
     const ALTSTACK_BOUNDS: AltstackBounds = AltstackBounds::MemoryOnly;
     const HANDLER_ENTRY: HandlerEntry = HandlerEntry::KeepVectorsAndFlags;
-    const RESTORER_POLICY: RestorerPolicy = RestorerPolicy::KernelTrampolineUnwritten;
+    const RESTORER_POLICY: RestorerPolicy = RestorerPolicy::WayBack;
     const ALTSTACK_ON_SIGRETURN: AltstackRestoreCheck = AltstackRestoreCheck::AfterRestore;
     const SIGRETURN_FAULT_CODE: SigCode = SigCode::SEGV_ACCERR;
     const LONGEST_FRAME: usize = frame::aarch64::LONGEST_FRAME;

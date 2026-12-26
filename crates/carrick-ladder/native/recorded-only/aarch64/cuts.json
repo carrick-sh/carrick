@@ -1,0 +1,20 @@
+{
+  "program": "cuts",
+  "arch": "aarch64",
+  "program_sha256": "7bdb0897338e011e80bf4a0add451768058cdf960f0bc489ea6a2ebaea3ef607",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1351,
+  "stdout_sha256": "2883732822dce1a8f9a6b090894262eeb9364eb614c02dccf6c9e80b33707081",
+  "stdout": "read\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART 8\n      in its frame, the call is to be made once more\nreadv\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART 8\n      in its frame, the call is to be made once more\nwrite\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART 8\n      in its frame, the call is to be made once more\nwritev\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART 8\n      in its frame, the call is to be made once more\nwaitid\n  a handler -4\n      in its frame, the call has answered EINTR\n      it tells of nobody 1\n      other bytes that it has written 0\n  a handler with SA_RESTART 0\n      in its frame, the call is to be made once more\n      it tells of nobody 0\n      other bytes that it has written 0\nrt_sigsuspend\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART -4\n      in its frame, the call has answered EINTR\nwait4\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART 1\n      in its frame, the call is to be made once more\nwrite, and a part has gone in\n  a handler 65536\n      bytes that have come 65536\n  a handler with SA_RESTART 65536\n      bytes that have come 65536\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

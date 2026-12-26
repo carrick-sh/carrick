@@ -52,8 +52,8 @@ carrick_wire::mistakes! {
     /// Whoever becomes the first in line is refused with the last one, though somebody has had something on the way since.
     TheNextOneIsRefusedToo => ["carrick-ladder the_next_in_line_is_not_refused_too"
         says "the next in line was refused as well",
-        "carrick-kernel model::memory::many::two_cpus_and_a_frame_for_each"
-            says "no memory, and nobody had more than one frame"];
+        "carrick-kernel model::memory::many::the_next_in_line_has_heard_of_a_frame"
+            says "no memory, and the next in line had heard of a frame"];
     /// Whoever comes takes a free frame, though others stand in line.
     PassesTheLine => ["carrick-ladder a_long_run_holds_nobody_up" says "somebody passed the line"];
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
@@ -339,8 +339,20 @@ carrick_wire::mistakes! {
         "carrick-ladder first_touch_makes_no_exit" says "what the 100 MiB cost"];
     /// Whoever touches one page here and one there gets 64 pages each time.
     ATouchAlwaysBringsMany => ["carrick-ladder rows::new_pages_here_and_there_come_alone" says "page 0"];
-    /// New pages come behind the end of their mapping, where another one is.
-    NewPagesGoTooFar => ["carrick-ladder rows::new_pages_stay_in_their_place" says "up to the end of the mapping"];
+    /// A touch brings pages from behind the end of its mapping, where there may be another one with other rights.
+    ATouchGoesPastItsMapping => [
+        "carrick-ladder rows::new_pages_stay_in_their_place" says "up to the end of the mapping",
+        "carrick-ladder rows::a_read_stays_in_its_mapping" says "a read went past its mapping",
+        "carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5",
+        "carrick-ladder objects::neighbours_are_what_is_mapped_by_then" says "what came beside an unmap"];
+    /// The same before its beginning. And whoever touches the first page of a mapping gets many, because pages of another one lie before it.
+    ATouchGoesBeforeItsMapping => [
+        "carrick-ladder rows::new_pages_stay_in_their_place" says "10 pages of another mapping lie before it",
+        "carrick-ladder rows::a_read_stays_in_its_mapping" says "may not be touched"];
+    /// A mapping moves away, a block at a time, and a thread touches a page beside it. That brings some of those that move.
+    ATouchBringsWhatMoves => [
+        "carrick-ladder rows::new_pages_stay_out_of_a_move" says "the old place is empty",
+        "carrick-ladder objects::pauses::a_files_pages_stay_out_of_a_move" says "the old place is empty"];
     /// New pages come in a row, also where somebody has a page already.
     NewPagesCoverAnother => ["carrick-ladder rows::new_pages_stay_in_their_place"
         says "PAGE: an entry goes from one page to another"];
@@ -358,14 +370,24 @@ carrick_wire::mistakes! {
     /// Whoever looks for unused pages waits for a space's list, and still has the space before it. Everybody in line for memory may wait for
     /// that one, and one of them may have the list.
     ALookKeepsTheSpaceBefore => ["carrick-ladder unused::a_look_has_one_space_at_a_time" says "a space that somebody has looked through keeps"];
-    /// A page that a child has too can't go yet, and nobody looks at it ever again.
-    AHeldPageIsForgotten => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
-    /// The same goes for one that a child has got with its list.
-    AChildForgetsWhatCameAlong => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
-    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first"];
-    /// A page goes that a child has too. That brings no memory.
-    AHeldPageGoesBack => ["carrick-ladder unused::what_a_child_has_too_stays" says "there was memory, of pages that two have"];
+    AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
+        "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
+    /// A child gets a list in which nobody has looked yet. What nobody has used has two owners then, and can't go back.
+    AForkSharesUnusedPages => [
+        "carrick-ladder unused::a_fork_leaves_no_unused_page" says "PAGE: maybe nobody has used this page, and two spaces have it",
+        "carrick-ladder unused::a_fork_never_meets_its_own_half" says "PAGE: maybe nobody has used this page, and two spaces have it"];
+    /// A fork settles all of its space, lets go of the list, and doesn't ask again when it shares. Pages have come along in between.
+    AForkSettlesTooEarly => [
+        "carrick-kernel model::memory::many::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it",
+        "carrick-kernel model::memory::one::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it"];
+    /// They come along, and nobody notes in which part of the 2 MiB. So a fork takes that for settled.
+    ABlockForgetsWhatCameAlong => ["carrick-ladder unused::a_fork_leaves_no_unused_page"
+        says "PAGE: maybe nobody has used this page, and two spaces have it"];
+    /// A fork looks at all of 2 MiB and more in one hold of the space's list, and in one turn on its CPU.
+    AForkSettlesInOneHold => ["carrick-ladder unused::a_fork_settles_in_turns" says "holds of a fork that settles"];
+    /// Whoever finds the first word and the last one empty takes the page for empty.
+    TheEndsOfAPageAreEnough => ["carrick-ladder unused::one_byte_is_enough" says "of a page is lost"];
     /// Somebody looks for such pages, is killed, and looks at all the others first.
     TheKilledLookOn => ["carrick-ladder unused::a_kill_ends_a_look_within_a_turn" says "looks after a kill at"];
     /// Somebody looks at all pages of a large program, and nobody else has a turn meanwhile.
@@ -375,7 +397,8 @@ carrick_wire::mistakes! {
     /// A page goes back, and another CPU still has its entry, because nobody has told it to flush.
     NobodyFlushesForUnusedPages => ["carrick-ladder unused::somebody_writes_as_a_page_goes" says "a page is still there"];
     /// A page was zeros while others could still write to it, and nobody looks at it again after the flush.
-    OnlyTheFirstLookCounts => ["carrick-ladder unused::somebody_writes_as_a_page_goes" says "a write got lost"];
+    OnlyTheFirstLookCounts => ["carrick-ladder unused::somebody_writes_as_a_page_goes" says "a write got lost",
+        "carrick-ladder unused::somebody_writes_as_a_fork_settles" says "a write got lost beside a fork"];
     /// Somebody has looked for such pages and found none. By the time that he is in line, others have got some, and he is refused.
     OneLookIsEnough => ["carrick-ladder unused::whoever_has_looked_looks_again" says "it was refused, and there are"];
     /// The count of such pages goes up as somebody takes their frames, and not as they get their place. A look in between has seen the count,
@@ -383,14 +406,21 @@ carrick_wire::mistakes! {
     PagesCountBeforeTheyAreThere => ["carrick-ladder unused::pages_come_along_after_a_look" says "pages that came after a look"];
     /// Such pages move to where somebody has just looked, and he ends as if he had seen them all.
     NobodyHearsOfAMove => ["carrick-ladder unused::pages_move_past_a_look" says "pages that moved past a look"];
-    /// The same for pages that a child has too, and then the child ends.
-    NobodyHearsOfAHeldPage => ["carrick-ladder unused::pages_of_two_move_past_a_look" says "pages that moved past a look, and had two owners"];
-    /// Whoever needs memory looks again after each move of pages that can't go back. A program that goes on moving them is never done.
-    HeldPagesCountAsOwn => ["carrick-ladder unused::nobody_looks_again_for_pages_of_two" says "it looks again, for pages that can't go back"];
-    /// The same if they move with the list that the child has too. Each of them has only one list that names it.
-    ASharedListCountsAsOwn => ["carrick-ladder unused::nobody_looks_again_for_pages_of_two" says "it looks again, for pages that can't go back"];
     /// After a look that found nothing the count is 0 again. A longer look sees the same number as at its beginning, and new pages came.
     TheCountBeginsAnew => ["carrick-ladder unused::a_look_ends_long_after_another" says "it was refused, and there are"];
+    /// Somebody looks for memory while a program has children, and each child comes behind all the others. So he never comes to the last one.
+    ALookMeetsWhatCameLater => ["carrick-ladder unused::a_look_ends_beside_a_loop_of_forks"
+        says "it goes on looking as long as a program has children"];
+    /// A program ends while somebody looks through its space. All that it had goes when the look is over, and others are refused before that.
+    NobodyWaitsForWhoLooks => ["carrick-ladder unused::a_program_ends_in_the_middle_of_a_look"
+        says "it was refused, and a program has just ended"];
+    /// The same, and they are refused as the look is over, before its CPU has given anything back.
+    WhoHasLookedGivesNothing => ["carrick-ladder unused::a_program_ends_in_the_middle_of_a_look"
+        says "it was refused, and a program has just ended"];
+    /// Nobody has an unused page, and somebody has seen that. Whoever asks for memory next goes through all spaces again.
+    EachRefusalLooksAgain => ["carrick-ladder unused::whoever_is_refused_again_doesnt_look" says "nothing has come since the last look"];
+    /// A call that maps, unmaps or moves finds no memory in the middle of its work, where it can't look for such pages. So it fails.
+    AChangeIsRefusedAtOnce => ["carrick-ladder unused::a_change_gets_what_came_along" says "a change was refused after"];
     /// A look beside a change of rights doesn't flush for itself.
     ALookBesideAChangeDoesntFlush => ["carrick-ladder unused::a_look_beside_a_change_of_rights_flushes" says "a page is still there"];
     /// A fork finds no memory in the middle of its work, where it can't look for such pages. So it fails.
@@ -401,9 +431,6 @@ carrick_wire::mistakes! {
     ATouchKeepsWhatItMayNotNeed => ["carrick-ladder unused::a_touch_gives_back_what_it_may_not_need" says "it has the memory itself"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
     NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
-    /// Whoever touches the first page of a mapping gets many, because pages of another one lie right before it.
-    AnothersPagesCount => ["carrick-ladder rows::new_pages_stay_in_their_place"
-        says "10 pages of another mapping lie before it"];
     /// Pages that came for nothing are free only after the next drain point.
     UnusedPagesTakeTheirTime => ["carrick-ladder what_a_wish_took_is_there_for_others" says "free at once"];
     /// Whoever sleeps until a change of rights is over keeps the frames that it took before, and needs none of them.
@@ -460,9 +487,6 @@ carrick_wire::mistakes! {
     /// A read brings a page that may be written, and the next fork doesn't hear of it.
     ABroughtEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_what_a_read_brought"
         says "PAGE: a shared page may still be written"];
-    /// A read brings all pages of its 2 MiB with the rights of its own mapping, though other mappings have some of them.
-    ReadGoesPastTheMapping => ["carrick-ladder rows::a_read_stays_in_its_mapping"
-        says "a read went past its mapping"];
     /// A read writes the entries once more that are there already. If one gets a right by that, a CPU goes on refusing by the old one,
     /// because nobody flushes.
     AReadWritesEachEntry => ["carrick-ladder rows::a_read_leaves_what_has_an_entry"
@@ -597,11 +621,15 @@ carrick_wire::mistakes! {
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
     ATouchGoesOnBesideAFork => [
         "carrick-ladder rows::a_child_sees_one_moment" says "a child sees a write without the one before it",
-        "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after"];
+        "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after",
+        "carrick-ladder unused::a_touch_waits_for_a_fork_that_settles"
+            says "a child has a page that came in the middle of its fork"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
-        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody else changes or forks this space"];
+        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody else changes or forks this space",
+        "carrick-ladder unused::a_kill_ends_a_fork_that_settles" says "nobody else changes or forks this space",
+        "carrick-ladder unused::a_refused_fork_that_has_settled" says "nobody else changes or forks this space"];
     /// Its unfinished child still has some of the lists when somebody else may have the space's list again.
     AFailedForkKeepsTheLists => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
         says "PAGE: a shared list has a page that may be written"];
@@ -618,7 +646,8 @@ carrick_wire::mistakes! {
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => [
         "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on",
-        "carrick-ladder a_kill_stops_a_fork_of_very_many_mappings" says "a fork goes on after a kill"];
+        "carrick-ladder a_kill_stops_a_fork_of_very_many_mappings" says "a fork goes on after a kill",
+        "carrick-ladder unused::a_kill_ends_a_fork_that_settles" says "a fork went on"];
     /// A change of rights goes from the first page table down to the last for each page, and not once for 64 neighbours. A fork
     /// does that for all that its program has.
     EachPageGoesDownItself => ["carrick-ladder a_fork_goes_down_once_for_a_turn"
@@ -708,6 +737,12 @@ carrick_wire::mistakes! {
         says "how far it got in all pieces"];
     /// A number that begins in front of a hole goes there as far as it can.
     HalfANumberIsThere => ["carrick-ladder programs_from_the_manuals" says "half_there: not as on Linux"];
+    /// A number that straddles a page edge makes the second page ready before checking the first.
+    TheSecondPageComesFirst => [
+        "carrick-ladder a_whole_write_checks_the_first_page_first"
+            says "unmapped first page under no memory: got Err(NoMemory)",
+        "carrick-ladder a_whole_write_faults_on_its_first_page_without_memory"
+            says "how: OutOfMemory"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.
@@ -792,11 +827,10 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "a frame came back that wasn't out"];
     /// The last mapping of shared memory goes, and its pages stay behind.
     AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
+    /// A program may read one page of the kernel's file. It asks for two, and finds what is behind it there.
+    MoreOfTheKernelIsBehind => ["carrick-ladder a_program_reads_a_page_of_the_kernel" says "the page behind it"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
-    /// Behind a mapping there are more pages of its file, because a page near its end was read.
-    NeighboursGoTooFar => ["carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5",
-        "carrick-ladder objects::neighbours_are_what_is_mapped_by_then" says "what came beside an unmap"];
     /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
     NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
     /// A page comes with its neighbour, and nobody looks whether all of it is the file's.

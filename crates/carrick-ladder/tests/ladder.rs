@@ -591,6 +591,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Getdents64 | Call::Fadvise64 => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
+        // None of them is a folder.
+        Call::Fchdir => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
@@ -613,6 +615,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The mask and the actions are its own, and it never asks for them.
         Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // It has no handler, so nothing would ever wake it.
+        Call::Pause => true,
+        Call::RtSigsuspend => args[1] == 8,
         // It can only wake somebody so far, and nobody waits.
         Call::Futex => false,
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write

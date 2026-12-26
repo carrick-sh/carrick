@@ -10,6 +10,9 @@
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
+//! **A planted mistake** may go wrong in several ways, and chance decided which one came first. So its list names a place, such as
+//! `again at Clone`, and with it the test goes only there: [`carrick_ladder::named`]. Each line that says what is wrong begins like that.
+//!
 //! The threads may come in another order each time, because one CPU is faster than the other, or the host than the last time. So
 //! it may be that a run never gets to its place. The kernel says whether it did. If it did, it has to stumble there. If not, it
 //! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
@@ -31,7 +34,8 @@
 //! `carrick-guest-linux`.
 //!
 //! **Which programs.** All of the slice's that carrick can run. Those that it can't are in [`NOT_YET`], and
-//! `whoever_runs_stumbles_too` fails as soon as one of them does.
+//! `whoever_runs_stumbles_too` fails as soon as one of them does. Of slice 3 there are a few, each in the image that its record comes
+//! from: [`FROM_AN_IMAGE`] and [`SOMEBODY_ELSES`].
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -42,9 +46,12 @@ use carrick_bare::{HangLimit, build_kernel};
 #[cfg(carrick_planted)]
 use carrick_ladder::mistakes;
 use carrick_ladder::{
+    early::{Image, RUN_ALREADY, SLICES},
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
-    native::{NativeRecord, RunDigest, compare_run, record_of},
+    named::{self, OF_ALL, Spot, asked_spot},
+    native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of, record_of},
+    packed::ForCarrick,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{last_words, launch, launch_case, status, until, watched, within},
 };
@@ -87,6 +94,8 @@ const HANGS_ON: &str = "it still ran";
 /// everything that somebody adds to it. An interrupt at the deepest place takes some more, and that is luck. So this says it first.
 const DEEP: u64 = 10 << 10;
 
+const SIGSEGV: u32 = 11;
+
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
 }
@@ -113,6 +122,18 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take.
 static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
+/// Two of slice 3's programs. `paths` makes every mistake that a path can have.
+const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
+/// Programs of Debian and Alpine. The last four are shells. Two start one program after another, with `vfork`, and two start three that write
+/// to each other.
+const SOMEBODY_ELSES: [&str; 6] = [
+    "debian-true",
+    "alpine-true",
+    "debian-one_by_one",
+    "alpine-one_by_one",
+    "debian-demonstration",
+    "alpine-demonstration",
+];
 /// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`].
 static AT_NIGHT: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::AtNight(_))));
@@ -139,10 +160,35 @@ impl Program {
             name: case.name,
             has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             launch: launch_case(case),
-            linux: record_of(case, host()).expect("its record"),
+            linux: record(case),
         }
     }
-    /// All of the slice's that may be on one of these lists or not.
+    /// Cases of slice 3, each in the image that its record comes from.
+    fn in_their_images(names: &[&str]) -> Vec<Who> {
+        let mut all = Vec::new();
+        for early in SLICES.iter().filter(|early| early.slice == 3) {
+            let its = early
+                .cases(host())
+                .filter(|case| names.contains(&case.name));
+            let its: Vec<_> = its.collect();
+            if its.is_empty() {
+                continue;
+            }
+            let image = ForCarrick::new(early, host()).expect("its image");
+            let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
+            all.extend(its.into_iter().map(|case| {
+                Who::InAnImage(Box::new(Program {
+                    name: case.name,
+                    has_a_library: false,
+                    launch: image.launch(case),
+                    linux: early_record_of(case, host(), &now).expect("its record"),
+                }))
+            }))
+        }
+        assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
+        all
+    }
+    /// All of the slice's that may be on one of these lists or not, and what runs already of the later ones.
     fn all(may: impl Fn(&str) -> bool) -> Vec<Program> {
         cases(may).iter().map(Program::new).collect()
     }
@@ -161,10 +207,23 @@ impl Program {
             .map_err(|why| format!("not as on Linux: {why:?}\n{}", String::from_utf8_lossy(out)))
     }
 }
+/// What Linux says to it.
+fn record(case: &Case) -> NativeRecord {
+    let record = if RUN_ALREADY.contains(&case.name) {
+        let now = Linux::taken(host(), Image::Small).expect("the runner's files are committed");
+        early_record_of(case, host(), &now)
+    } else {
+        record_of(case, host())
+    };
+    record.expect("its record")
+}
 /// The same, before anybody has unpacked their files.
 fn cases(may: impl Fn(&str) -> bool) -> Vec<Case> {
     let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-    let all = first.chain(slice_2(host()).copied());
+    // Whatever is in another image stumbles in a test of its own.
+    let later = named::run_in(host(), |image| image == Image::Small);
+    let later = later.into_iter().copied();
+    let all = first.chain(slice_2(host()).copied()).chain(later);
     let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
     here.filter(|case| may(case.name)).collect()
 }
@@ -185,6 +244,8 @@ struct Stumbles {
     hello: Program,
     /// Somebody has found something wrong, perhaps on another machine.
     is_wrong: Arc<AtomicBool>,
+    /// What the thread was about that has stumbled first in the last [`run`](Stumbles::run). `None` if none has.
+    about: Option<Doing>,
 }
 /// One run of a program, and what the kernel says about it.
 struct Ran {
@@ -210,6 +271,7 @@ impl Stumbles {
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
             is_wrong: Arc::default(),
+            about: None,
         };
         new.greets(Stumble::NoMemory)
             .expect("the first program runs");
@@ -251,10 +313,13 @@ impl Stumbles {
         self.test().begin(what, place);
         let before = self.unused();
         let never_ends = NEVER_END.contains(&program.name);
-        let ran = self.ends(program.runs_in(&self.machine), never_ends)?;
+        let ran = self.ends(program.runs_in(&self.machine), never_ends);
+        // Also if it has never ended.
+        let first = self.test().notes().next();
+        self.about = first.map(|note| note.doing);
         Ok(Ran {
             unused: self.unused() - before,
-            ..ran
+            ..ran?
         })
     }
     /// A process that isn't the first one has lost its life or a call. Or it has written less than it wanted, and somebody may
@@ -265,7 +330,7 @@ impl Stumbles {
             Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
         };
         let is_lost = |note: Note| match note.what {
-            Noted::Ended | Noted::Refused => true,
+            Noted::Ended | Noted::NoFrame | Noted::Refused => true,
             Noted::Answered => does_a_part(note.doing),
             Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };
@@ -307,7 +372,7 @@ impl Stumbles {
                 let stuck = machine.looks(Instant::now(), Work(self.work()));
                 if stuck.is_some() || never_ends && self.lost_a_child() {
                     let lost = if self.lost_a_child() {
-                        ". A child of it is lost. If it waits for ever then on Linux too, `NEVER_END` has to say so"
+                        ". A child of it is lost. If it waits for ever then on Linux too, `may_never_end` has to say so"
                     } else {
                         ""
                     };
@@ -469,7 +534,11 @@ impl Ran {
         let of_the_new_one =
             is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
         let says_so = came == [same(Noted::Refused)] || of_the_new_one;
+        let lacks_a_frame =
+            came == [same(Noted::NoFrame)] || came == [same(Noted::NoPage), same(Noted::NoFrame)];
         let came = match doing {
+            // Whatever a program does, a handler may run behind it.
+            Doing::Begins | Doing::Fault | Doing::Call(_) if lacks_a_frame => Came::NoFrame,
             Doing::Command if came.is_empty() => Came::NotStarted,
             // The loader writes to pages of the program too.
             Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
@@ -487,6 +556,7 @@ impl Ran {
                     Came::NotStarted
                     | Came::Ended
                     | Came::EndedBefore
+                    | Came::NoFrame
                     | Came::Queued
                     | Came::Anyway
                     | Came::Missed
@@ -524,9 +594,10 @@ impl Ran {
         };
         let is_right = match came {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
+            Came::NoFrame if who == 1 => end == facts::faults(SIGSEGV),
             Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
-            Came::Ended | Came::Refused | Came::Part => {
+            Came::Ended | Came::NoFrame | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
                 let others = if program.has_a_library {
                     WITH_A_LIBRARY
@@ -620,6 +691,18 @@ fn seed() -> u64 {
         }
     }
 }
+/// `CARRICK_ONLY`. A name that nobody has would leave out every program, and all would be well.
+fn only() -> Option<String> {
+    let only = env::var("CARRICK_ONLY").ok()?;
+    let ours = cases(|name| name == only);
+    let has_it = !ours.is_empty()
+        || FROM_AN_IMAGE
+            .iter()
+            .chain(&SOMEBODY_ELSES)
+            .any(|name| *name == only);
+    assert!(has_it, "no program has the name in CARRICK_ONLY: {only}");
+    Some(only)
+}
 /// Knuth's, with a full period. Only its high bits are any good.
 struct Chance(u64);
 impl Chance {
@@ -704,6 +787,38 @@ impl Places {
         };
         grew.into_iter().flat_map(steps).collect()
     }
+    /// The words of our lists for this place, once a run was there and was about that. `None` if it's no single place, or if nobody knows.
+    fn spot(&self, case: &str, place: Spots, about: Option<Doing>) -> Option<Spot> {
+        let (place, goes_on) = match place {
+            Spots::At(place) => (place, false),
+            Spots::From(place) => (place, true),
+            Spots::Nowhere { .. } | Spots::Late(_) | Spots::Often { .. } => return None,
+        };
+        let first = || self.kinds.iter().find(|turns| turns.first == place);
+        let doing = about.or_else(|| Some(first()?.kind.doing))?;
+        Some(Spot {
+            case: case.into(),
+            doing: named(doing),
+            goes_on,
+        })
+    }
+    /// Wherever that may be, always in the same order: at the first place of each kind that is about it, and then at those of which the
+    /// kernel doesn't say what they are about. Only a run says that.
+    fn like(&self, spot: &Spot) -> Vec<Spots> {
+        let way = if spot.goes_on { Spots::From } else { Spots::At };
+        let errand = |place: Place| (place.who, place.errand);
+        let is_known: BTreeSet<_> = (self.kinds.iter())
+            .map(|turns| errand(turns.first))
+            .collect();
+        let known = (self.kinds.iter()).filter(|turns| named(turns.kind.doing) == spot.doing);
+        let others = self.list.iter().flatten().copied();
+        let others = others.filter(|place| !is_known.contains(&errand(*place)));
+        known
+            .map(|turns| turns.first)
+            .chain(others)
+            .map(way)
+            .collect()
+    }
     fn name(&self, place: Spots) -> String {
         let its = |place: Place| {
             let kind = self.kinds.iter().find(|turns| turns.first == place);
@@ -753,7 +868,8 @@ impl Together {
     /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
     /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
     /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
-    /// most. And if all names are out of date, it's every one (#4759).
+    /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
+    /// it's every one (#4759).
     const ONE_IN: u32 = 4;
     /// Whatever goes wrong on another machine, this one hears of it.
     fn machine(&self, cpus: u32) -> Stumbles {
@@ -776,9 +892,7 @@ impl Together {
         if tried < Self::SOME || missed <= tried / Self::ONE_IN {
             return Ok(());
         }
-        Err(format!(
-            ", and {missed} of {tried} runs of all programs never got to their place"
-        ))
+        Err(format!("{missed} of {tried} {OF_ALL}"))
     }
 }
 /// One program, which stumbles at one place after another.
@@ -797,6 +911,30 @@ struct Trial<'a> {
 impl Trial<'_> {
     const TOO_MANY: usize = 10;
 
+    /// To the place that the list of a mistake names, or wherever chance wants.
+    fn goes(&mut self, its: &Places, spot: Option<&Spot>) -> ControlFlow<()> {
+        match spot {
+            Some(spot) if !wrong!(ChanceFindsThePlace) => self.goes_to(its, spot),
+            _ => self.goes_through(its),
+        }
+    }
+    /// To the places that are like this one. Breaks at the first one where something is wrong: there is a mistake, and it shows there.
+    fn goes_to(&mut self, its: &Places, spot: &Spot) -> ControlFlow<()> {
+        let mut was_there = false;
+        for place in its.like(spot) {
+            self.stumbles(its, place)?;
+            if !self.wrong.is_empty() {
+                return ControlFlow::Break(());
+            }
+            let about = self.test.as_ref().and_then(|test| test.about);
+            was_there |= about.is_some_and(|doing| named(doing) == spot.doing)
+        }
+        if was_there {
+            return ControlFlow::Continue(());
+        }
+        self.goes_wrong(&spot.to_string(), "it never comes there");
+        ControlFlow::Break(())
+    }
     /// At all of its places, or at as many as the budget has room for. Breaks if it would be of no use to go on.
     fn goes_through(&mut self, its: &Places) -> ControlFlow<()> {
         let often = its.often(self.what, &mut self.chance);
@@ -843,7 +981,8 @@ impl Trial<'_> {
         match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
-                self.goes_wrong(format!(", and nothing happens to it: {why}"));
+                let there = format!("{}, and nothing happens to it", self.who());
+                self.goes_wrong(&there, &why);
                 ControlFlow::Break(())
             }
         }
@@ -855,8 +994,8 @@ impl Trial<'_> {
         }
         let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
-        let who = || format!("{} on {} CPUs", self.program.name, self.cpus);
-        self.together.went(test.test().deepest(), who);
+        let (deepest, about) = (test.test().deepest(), test.about);
+        self.together.went(deepest, || self.who());
         match came {
             Ok(came) => {
                 *self.all.entry(came).or_insert(0) += 1;
@@ -864,12 +1003,16 @@ impl Trial<'_> {
                     && !place.is_of_a_launch()
                     && let Err(why) = self.together.has_tried(came)
                 {
-                    self.goes_wrong(why);
+                    self.goes_wrong(&self.who(), &why);
                     return ControlFlow::Break(());
                 }
             }
             Err(why) => {
-                self.goes_wrong(format!(" at {}: {why}", its.name(place)));
+                let name = self.program.name;
+                let spot = its.spot(name, place, about).map(|spot| spot.to_string());
+                let there = spot.unwrap_or_else(|| format!("{name} at {}", its.name(place)));
+                let which = format!("this was {}, at {}", self.who(), its.name(place));
+                self.goes_wrong(&there, &format!("{why}\n{which}"));
                 if why.starts_with(HANGS_ON) || self.wrong.len() == Self::TOO_MANY {
                     return ControlFlow::Break(());
                 }
@@ -879,8 +1022,15 @@ impl Trial<'_> {
         }
         ControlFlow::Continue(())
     }
-    fn goes_wrong(&mut self, why: String) {
-        let what = format!("{} on {} CPUs{why}", self.program.name, self.cpus);
+    fn who(&self) -> String {
+        format!("{} on {} CPUs", self.program.name, self.cpus)
+    }
+    /// Each line says where that was. So other programs may speak at the same time, and a list may want any of the lines.
+    fn goes_wrong(&mut self, there: &str, why: &str) {
+        // `again` has a child that writes a 0 and no newline, and that is no part of the next line's words.
+        let line = |line: &str| format!("{there}: {}", line.trim_start_matches('\0'));
+        let what: Vec<_> = why.lines().map(line).collect();
+        let what = what.join("\n");
         // At once, in case the rest takes too long.
         println!("{what}");
         self.wrong.push(what);
@@ -895,6 +1045,7 @@ fn stumbles(
     budget: Budget,
     chance: Chance,
     together: &Together,
+    spot: Option<&Spot>,
 ) -> Vec<String> {
     let begin = Instant::now();
     let name = program.name;
@@ -910,13 +1061,17 @@ fn stumbles(
         together,
     };
     if let ControlFlow::Continue(its) = trial.looks() {
-        let nowhere = match what {
-            Stumble::NoMemory => "has no place where memory may run out",
-            Stumble::WaitOnce => "has no place where a wait may take a while",
-        };
-        assert!(its.all > 0, "{name} {nowhere}");
+        if its.all == 0 {
+            let nowhere = match what {
+                Stumble::NoMemory => "it has no place where memory may run out",
+                Stumble::WaitOnce => "it has no place where a wait may take a while",
+            };
+            let there = spot.map_or(name.into(), Spot::to_string);
+            trial.goes_wrong(&there, nowhere);
+            return trial.wrong;
+        }
         // Either way it has said what is wrong.
-        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes_through(&its);
+        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes(&its, spot);
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
             its.all,
@@ -927,28 +1082,61 @@ fn stumbles(
     }
     trial.wrong
 }
-/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
+/// All that slice 2 has and carrick can run.
 fn everywhere(what: Stumble) {
-    carrick_bare::alone(LIMIT * times(), move || {
-        let seed = seed();
-        println!("CARRICK_SEED={seed}");
+    each_stumbles(what, || {
         let is_night = times() > 1;
         let mut cases =
             cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
         // This one knows best what is wrong.
         cases.sort_by_key(|case| case.name != AGAIN);
-        let each = cases.iter();
+        cases.into_iter().map(Who::Ours).collect()
+    })
+}
+/// Who stumbles.
+enum Who {
+    /// One of our own programs. It's read when its turn comes, and never if something has gone wrong before.
+    Ours(Case),
+    InAnImage(Box<Program>),
+}
+impl Who {
+    fn name(&self) -> &'static str {
+        match self {
+            Who::Ours(case) => case.name,
+            Who::InAnImage(program) => program.name,
+        }
+    }
+    fn with<R>(&self, does: impl FnOnce(&Program) -> R) -> R {
+        match self {
+            Who::Ours(case) => does(&Program::new(case)),
+            Who::InAnImage(program) => does(program),
+        }
+    }
+}
+/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
+fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
+    carrick_bare::alone(LIMIT * times(), move || {
+        let seed = seed();
+        println!("CARRICK_SEED={seed}");
+        let all = all();
+        let each = all.iter();
         let all: Vec<_> = each
-            .flat_map(|case| [(case, 1), (case, 2)])
-            .filter(|(case, cpus)| {
+            .flat_map(|who| [(who, 1), (who, 2)])
+            .filter(|(who, cpus)| {
                 let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
-                !not_on.contains(&case.name)
+                !not_on.contains(&who.name())
             })
             .collect();
         let together = Together::default();
-        let only = env::var("CARRICK_ONLY").ok();
-        let wrong = side_by_side(&all, |i, &(case, cpus)| {
-            let is_another = only.as_ref().is_some_and(|only| only != case.name);
+        let spot = asked_spot();
+        let only = spot.as_ref().map(|spot| spot.case.clone()).or_else(only);
+        let is_there = |spot: &Spot| all.iter().any(|(who, _)| who.name() == spot.case);
+        assert!(
+            spot.as_ref().is_none_or(is_there),
+            "this test has no case for {spot:?}"
+        );
+        let wrong = side_by_side(&all, |i, &(who, cpus)| {
+            let is_another = only.as_ref().is_some_and(|only| only != who.name());
             // Once one program has gone wrong, nobody needs to hear of the others.
             if is_another || together.is_wrong.load(Relaxed) {
                 return Vec::new();
@@ -956,7 +1144,17 @@ fn everywhere(what: Stumble) {
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
             let budget = Budget::of_one_in(all.len());
-            stumbles(&Program::new(case), what, cpus, budget, chance, &together)
+            who.with(|program| {
+                stumbles(
+                    program,
+                    what,
+                    cpus,
+                    budget,
+                    chance,
+                    &together,
+                    spot.as_ref(),
+                )
+            })
         });
         let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
         println!("{missed} of {tried} runs never got to their place");
@@ -1002,6 +1200,90 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// A path wants a place, and so does each link, an open file, its number, and every part of a program that comes from a file.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_program_from_an_image_stumbles() {
+    for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+        each_stumbles(what, || Program::in_their_images(&FROM_AN_IMAGE))
+    }
+}
+/// It needs a build with planted mistakes too.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_program_of_an_official_image_stumbles() {
+    for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+        each_stumbles(what, || Program::in_their_images(&SOMEBODY_ELSES))
+    }
+}
+/// The test above only runs if somebody asks for it. So this one says if a demonstration is missing there.
+#[test]
+fn whichever_demonstration_runs_stumbles_too() {
+    let of = |all: &[&'static str]| -> Vec<_> {
+        let all = all.iter().copied();
+        all.filter(|name| name.ends_with("-demonstration"))
+            .collect()
+    };
+    assert_eq!(
+        of(&SOMEBODY_ELSES),
+        of(&RUN_ALREADY),
+        "`SOMEBODY_ELSES`, and what runs already"
+    )
+}
+/// Chance has no say in where a planted mistake shows: its list does, with a program and what that is about there (#5101).
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_named_place_is_the_only_one() {
+    carrick_bare::alone(LIMIT, || {
+        let again = cases(|name| name == AGAIN);
+        let program = Program::new(again.first().expect("there is one"));
+        let goes = |words: &str, seed| {
+            let together = Together::default();
+            let mut trial = Trial {
+                program: &program,
+                what: Stumble::NoMemory,
+                cpus: 1,
+                test: None,
+                budget: Budget::of_one_in(1),
+                chance: Chance(seed),
+                all: BTreeMap::new(),
+                wrong: Vec::new(),
+                together: &together,
+            };
+            let ControlFlow::Continue(its) = trial.looks() else {
+                panic!("nothing happens to it: {:?}", trial.wrong)
+            };
+            let spot = Spot::of(words).expect("a place");
+            let is_on = trial.goes(&its, Some(&spot)).is_continue();
+            assert_eq!(is_on, trial.wrong.is_empty());
+            println!("{words}: {:?}", trial.all);
+            (trial.all, trial.wrong)
+        };
+        // Everywhere it would also be one place of so many, and in the launch, which has a name of its own.
+        let (once, wrong) = goes("again at Clone", 0);
+        assert_eq!(wrong, [""; 0]);
+        let is_elsewhere = [Came::Often, Came::NotStarted].map(|came| once.contains_key(&came));
+        assert_eq!(is_elsewhere, [false; 2], "it went elsewhere: {once:?}");
+        assert!(once.contains_key(&Came::Refused), "{once:?}");
+        // The same places with another seed, and if what comes after each of them has no memory either.
+        let runs = |came: BTreeMap<Came, u32>| came.into_values().sum::<u32>();
+        let these = runs(once);
+        for (words, seed) in [("again at Clone", 1), ("again from Clone on", 0)] {
+            let (came, wrong) = goes(words, seed);
+            assert_eq!(wrong, [""; 0]);
+            assert_eq!(runs(came), these, "chance has a say in it: {words}")
+        }
+        // It never waits for a signal.
+        let (_, wrong) = goes("again at RtSigsuspend", 0);
+        assert_eq!(wrong, ["again at RtSigsuspend: it never comes there"])
+    })
 }
 /// Once a program has gone wrong, nobody waits long for the others. A mistake can let one run for ever, and then this test would
 /// take minutes to say what it knows after a second.
@@ -1081,6 +1363,46 @@ fn a_signal_may_come_before_the_end() {
             assert!(came_first, "{signal} never came first: {in_vain:?}");
             println!("{signal} came first, and before that {in_vain:?}")
         }
+    })
+}
+/// `clone` writes the child's number into its caller's memory once it has a child (`CLONE_PARENT_SETTID`), and there may be no memory for
+/// that page. Then the caller is ended without answering the call (#5105).
+///
+/// Chance seldom finds such a place. It comes last in its `clone`, so this goes to the last place of each `clone` of glibc's.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_clone_may_end_its_caller() {
+    /// No page takes as many steps, and every `clone` takes more.
+    const A_PAGE: u32 = 12;
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "forks_like_glibc");
+        let [program] = &all[..] else {
+            panic!("there is one `forks_like_glibc`")
+        };
+        let mut test = Stumbles::new(1);
+        let its = test.looks_at(program, Stumble::NoMemory, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        let list = its.list.as_ref().expect("it has few places");
+        let errands = list.iter().map(|&place| ((place.who, place.errand), place));
+        let mut last = BTreeMap::new();
+        for (errand, place) in errands.filter(|(_, place)| place.step > A_PAGE) {
+            last.insert(errand, place);
+        }
+        let mut all = BTreeMap::new();
+        for place in last.into_values().map(Spots::At) {
+            let budget = &mut Budget::of_one_in(1);
+            let came = test.stumble(program, Stumble::NoMemory, place, budget);
+            let came = came.unwrap_or_else(|why| panic!("{}: {why}", its.name(place)));
+            *all.entry(came).or_insert(0) += 1
+        }
+        println!("what came of it: {all:?}");
+        assert!(
+            all.contains_key(&Came::Ended),
+            "no `clone` has ended its caller"
+        )
     })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
