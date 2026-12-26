@@ -1,0 +1,29 @@
+{
+  "program": "one_position",
+  "arch": "aarch64",
+  "program_sha256": "7194556399fbae9a537e18fc692b8e33284d96273d6f062a5ee6c7120d0df903",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 523,
+  "stdout_sha256": "bd4160e223f632a444648cf25df8e1d33df41151cfd31b0c51e1f49d0cf343ea",
+  "stdout": "a file of more than a megabyte. Everything is read a page at a time\n  and the position is still 0\none read, and there is more room than bytes\n  it has read everything 1\n    it's the same 1\n  the position is behind that 1\n  once more 0\nreadv, into two pieces of more than half a megabyte\n  it has read both 1\n    they are the same 1\nbehind a megabyte of room there is a page where nobody may write\n  it has read a megabyte 1\n  the position is there 1\n  from there on, only into that page -14\n  the position is there still 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b7ca6c4594f2400e466624f7a23780061661c44965ccf6ec99752e5b722f0313",
+    "noticed": [
+      56,
+      62,
+      63,
+      64,
+      65,
+      67,
+      226
+    ],
+    "unnoticed": []
+  }
+}

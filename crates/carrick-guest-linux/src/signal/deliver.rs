@@ -186,7 +186,7 @@ where
     match CpuOf::<S>::RESTORER_POLICY {
         _ if wrong!(EveryActionHasARestorer) => Some(current.action.restorer_reg()),
         RestorerPolicy::FaultWithout => None,
-        RestorerPolicy::WayBack(_) => {
+        RestorerPolicy::WayBack => {
             let its = me.about().way_back(&mut cx.at);
             Some(RegVal::new(
                 must(its, "each program has one from its start").get(),

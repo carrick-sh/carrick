@@ -24,4 +24,8 @@ carrick_wire::mistakes! {
         says "with a full stream"];
     /// A program can write to what it has opened only for reading.
     AnyFileIsWritten => ["carrick-guest-linux calls::the_first_mistake_counts" says "Linux's order"];
+    /// A writer on standard output asks once whether it may wait, and never hears if another process sets `O_NONBLOCK`
+    /// while it sleeps.
+    AnOutputWriterAsksOnce => ["carrick-ladder a_sleeping_output_writer_hears_of_its_flag"
+        says "one CPU should be at"];
 }

@@ -23,9 +23,6 @@ use core::{ffi::CStr, iter::once};
 pub struct Start {
     pub pc: UserVa,
     pub sp: UserVa,
-    /// Where a handler goes back to that brings no way of its own. No register says it, so its [memory](crate::about) does. `None` on
-    /// a CPU where every handler has to bring one.
-    pub way_back: Option<UserVa>,
 }
 
 /// How long a program's stack is, with all that it finds there. That's Linux's usual limit, `RLIMIT_STACK` in setrlimit(2),
@@ -164,7 +161,6 @@ where
     let mut start = Start {
         pc: its.as_ref().unwrap_or(program).entry,
         sp: range.start,
-        way_back: None,
     };
     let base = its.as_ref().filter(|_| !wrong!(BaseIsForgotten));
     let base = base.map_or(Word::ZERO, Program::moved);

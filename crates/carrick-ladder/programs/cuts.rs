@@ -125,6 +125,12 @@ struct Seen {
     how: AtomicUsize,
     /// 1 once the call has come back.
     is_back: AtomicUsize,
+    /// Where the last handler has found the program.
+    at: AtomicU64,
+    /// So many handlers, one behind the other, have found it just there.
+    stands: AtomicUsize,
+    /// So many steps the program has made, if it counts them.
+    steps: AtomicUsize,
 }
 impl Seen {
     /// It's to be made once more.
@@ -141,6 +147,27 @@ impl Seen {
         SEEN.store(at, SeqCst);
         seen()
     }
+    /// Sends SIGUSR1 to the program until it's enough. The next one comes once the handler of the last one runs, whether that has found the
+    /// program in its call or before it or behind it.
+    ///
+    /// The program has to get on in between. On some CPUs the way back from a handler takes longer than all this. Then one more would always
+    /// wait at its end, and the program would never come to its next instruction. So whenever a handler finds it where the last one has,
+    /// this waits twice as long before the next one.
+    #[track_caller]
+    fn sends(&self, to: u64, enough: impl Fn() -> bool) {
+        while !enough() {
+            self.sends_one(to);
+            for _ in 0..1u64 << self.stands.load(SeqCst).min(32) {
+                core::hint::spin_loop()
+            }
+        }
+    }
+    #[track_caller]
+    fn sends_one(&self, to: u64) {
+        let before = self.begun.load(SeqCst);
+        must(call(KILL, [to, SIGUSR1]));
+        until(|| self.begun.load(SeqCst) != before)
+    }
 }
 static SEEN: AtomicPtr<Seen> = AtomicPtr::new(core::ptr::null_mut());
 fn seen() -> &'static Seen {
@@ -155,6 +182,11 @@ extern "C" fn cuts(_: i32, _: &Info, context: &Context) {
     } else if context.pc == &raw const behind_it as u64 && context.answer as i64 == EINTR {
         seen.how.store(Seen::EINTR, SeqCst);
         seen.cut.fetch_add(1, SeqCst);
+    }
+    if seen.at.swap(context.pc, SeqCst) == context.pc {
+        seen.stands.fetch_add(1, SeqCst);
+    } else {
+        seen.stands.store(0, SeqCst)
     }
     seen.begun.fetch_add(1, SeqCst);
 }
@@ -254,12 +286,9 @@ fn asks(nr: u64, arguments: [u64; 6], flags: u64, comes: impl FnOnce()) -> i64 {
     let me = must(call(GETPID, []));
     let sender = fork();
     if sender == 0 {
-        while seen.is_back.load(SeqCst) == 0 && seen.cut.load(SeqCst) < ENOUGH {
-            let before = seen.begun.load(SeqCst);
-            must(call(KILL, [me, SIGUSR1]));
-            // Its handler runs, whether the program is in its call or before it or behind it.
-            until(|| seen.begun.load(SeqCst) != before);
-        }
+        seen.sends(me, || {
+            seen.is_back.load(SeqCst) != 0 || seen.cut.load(SeqCst) >= ENOUGH
+        });
         comes();
         exit(0)
     }
@@ -382,11 +411,7 @@ fn a_part() {
             let from = pipe.reader().0;
             let takes = |len: usize| must(call(READ, [from, &raw mut TAKEN as u64, len as u64]));
             let mut all = takes(1);
-            while seen.is_back.load(SeqCst) == 0 {
-                let before = seen.begun.load(SeqCst);
-                must(call(KILL, [me, SIGUSR1]));
-                until(|| seen.begun.load(SeqCst) != before);
-            }
+            seen.sends(me, || seen.is_back.load(SeqCst) != 0);
             // Until the other end is closed.
             loop {
                 match takes(ROOM) {
@@ -418,7 +443,7 @@ fn a_part() {
     }
 }
 
-/// While a child sends signals without a pause, each of these calls is made so often. None of them may say EINTR.
+/// While a child sends one signal after the other, each of these calls is made so often. None of them may say EINTR.
 fn never() {
     const ROUNDS: usize = 200;
     const GETDENTS64: u64 = number(217, 61);
@@ -447,10 +472,18 @@ fn never() {
     let me = must(call(GETPID, []));
     let sender = fork();
     if sender == 0 {
-        while seen.is_back.load(SeqCst) == 0 {
-            let before = seen.begun.load(SeqCst);
-            must(call(KILL, [me, SIGUSR1]));
-            until(|| seen.begun.load(SeqCst) != before);
+        // One in each round, and each time somewhere else in there.
+        for n in 0u64.. {
+            let round = seen.steps.load(SeqCst);
+            for _ in 0..n % 64 * 32 {
+                core::hint::spin_loop()
+            }
+            seen.sends_one(me);
+            let is_back = || seen.is_back.load(SeqCst) != 0;
+            until(|| is_back() || seen.steps.load(SeqCst) != round);
+            if is_back() {
+                break;
+            }
         }
         exit(0)
     }
@@ -461,6 +494,7 @@ fn never() {
         // As many handlers have to run meanwhile.
         while rounds < ROUNDS || seen.begun.load(SeqCst) - first < ROUNDS {
             rounds += 1;
+            seen.steps.fetch_add(1, SeqCst);
             wrong += i64::from(!does());
             // With one CPU, whoever sends them needs a turn.
             must(call(SCHED_YIELD, []));
@@ -557,7 +591,14 @@ fn masks() {
     COUNT.store(0, SeqCst);
     title(b"SIGUSR1's handler has no room for a frame, and SIGSEGV has a handler");
     // `stack_t` for a stack where nobody may write.
-    let stack = [READ_ONLY.as_ptr() as u64, 0, 1 << 16];
+    const ONLY_READ: u64 = 1;
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+    const LEN: u64 = 1 << 16;
+    let nobody_writes = must(call(
+        MMAP,
+        [0, LEN, ONLY_READ, PRIVATE_ANONYMOUS, u64::MAX, 0],
+    ));
+    let stack = [nobody_writes, 0, LEN];
     must(call(SIGALTSTACK, [stack.as_ptr() as u64, 0]));
     hears(SIGSEGV, looks, 0, only(SIGTERM));
     hears(SIGUSR1, looks, SA_ONSTACK, only(SIGALRM));
