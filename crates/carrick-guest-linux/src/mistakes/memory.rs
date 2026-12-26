@@ -55,8 +55,9 @@ carrick_wire::mistakes! {
     AHoleTakesAdvice => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// `madvise` stops at a hole, and nothing behind it hears the advice.
     AHoleStopsTheAdvice => ["carrick-ladder programs_from_the_manuals" says "advice-stays: not as on Linux"];
-    /// `madvise` goes past the end of a program's addresses, and says nothing.
-    NobodyHearsOfTheEnd => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
+    /// `madvise` goes past the end of a program's addresses, and says nothing. On arm64 the program `advice` asks at Linux's end, which
+    /// is beyond ours.
+    NobodyHearsOfTheEnd => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"] only_on "x86_64";
     /// A mapping refuses the advice, and a hole before that is what the program hears of.
     ARefusalIsAHole => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// `MADV_FREE` takes shared memory too. On Linux only private pages without a file may go.
@@ -133,7 +134,7 @@ carrick_wire::mistakes! {
     /// `PROT_GROWSDOWN` where nothing is. The mapping above has none of these pages, and it's asked whether it grows down.
     AHoleBelongsToTheNextOne => ["carrick-ladder programs_from_the_manuals" says "below_the_stack: not as on Linux"];
     /// A program has set a limit on its memory, and gets more all the same.
-    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "mapflags-file: not as on Linux"];
     /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.
     NoDataIsNone => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The first stack counts as data, as every other private page does that can be written.
@@ -154,7 +155,7 @@ carrick_wire::mistakes! {
     /// The addresses that we keep free below a stack count too. On Linux nothing is mapped there.
     WhatIsKeptFreeCounts => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
     /// A mapping takes the place of another one, and both count.
-    WhatGivesWayStillCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    WhatGivesWayStillCounts => ["carrick-ladder programs_from_the_manuals" says "mmap-descriptors: not as on Linux"];
     /// The heap goes back, and nobody looks whether it's still longer than it may be. On Linux it stays then.
     AHeapOnlyGrowsIntoItsLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A heap may be as long as it is, and can't get shorter, because all of the program's data together is over the limit.
@@ -167,7 +168,7 @@ carrick_wire::mistakes! {
     /// A program's limits count what is in its own file, and not who loads it.
     NobodyCountsTheInterpreter => ["carrick-guest-linux chain::tests::an_interpreter_counts_for_the_limits" says "while a page is missing"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.
-    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "mmap-descriptors: not as on Linux"];
     /// A process has said that it gets no new code, and gets some all the same.
     NewCodeIsAlwaysWelcome => [
         "carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended",

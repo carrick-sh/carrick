@@ -2431,3 +2431,151 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
         wrong.join("\n")
     );
 }
+
+#[inline(never)]
+fn host_popf(is_64: bool, initial: u64, pushed: u64) -> (u64, u64) {
+    let before: u64;
+    let after: u64;
+    if is_64 {
+        // SAFETY: reserves space below the 128-byte red zone on a 16-byte-aligned stack so every
+        // push/pop is naturally aligned (even with AC=1), never sets TF=1, and restores host RFLAGS
+        // and RSP before returning.
+        unsafe {
+            asm!(
+                "mov r10, rsp",
+                "sub rsp, 128",
+                "and rsp, -16",
+                "pushfq",
+                "pop r8",
+                "push {initial}",
+                "popfq",
+                "pushfq",
+                "pop {before}",
+                "push {pushed}",
+                "popfq",
+                "pushfq",
+                "pop {after}",
+                "push r8",
+                "popfq",
+                "mov rsp, r10",
+                initial = in(reg) initial,
+                pushed = in(reg) pushed,
+                before = out(reg) before,
+                after = out(reg) after,
+                out("r8") _,
+                out("r10") _,
+            );
+        }
+    } else {
+        // SAFETY: same as above; writes the 16-bit operand at [rsp - 2] (2-byte aligned) and drops
+        // RSP by 2 with `lea` (preserving flags) so 16-bit `popf` reads aligned memory and restores
+        // RSP to the 16-byte boundary before `pushfq`.
+        unsafe {
+            asm!(
+                "mov r10, rsp",
+                "sub rsp, 128",
+                "and rsp, -16",
+                "pushfq",
+                "pop r8",
+                "push {initial}",
+                "popfq",
+                "pushfq",
+                "pop {before}",
+                "mov word ptr [rsp - 2], {pushed:x}",
+                "lea rsp, [rsp - 2]",
+                ".byte 0x66, 0x9d",
+                "pushfq",
+                "pop {after}",
+                "push r8",
+                "popfq",
+                "mov rsp, r10",
+                initial = in(reg) initial,
+                pushed = in(reg) pushed,
+                before = out(reg) before,
+                after = out(reg) after,
+                out("r8") _,
+                out("r10") _,
+            );
+        }
+    }
+    (before, after)
+}
+
+/// At CPL 3, both 64-bit `POPFQ` and 16-bit `POPF` update `NT` (and the other non-privileged flags)
+/// the same way the real CPU does (Intel SDM Vol. 2B Table 4-16).
+#[test]
+fn popf_and_popfq_at_cpl3_match_the_real_cpu() {
+    let mut guest = Guest::new();
+    let mut cpu = SoftCpu::new(&guest.extents).unwrap();
+    cpu.context_mut().cr3 = PML4;
+
+    const TF: u64 = 1 << 8;
+    // Initial states safe at Linux CPL 3 (IF=1, IOPL=0, TF=0): NT=0, NT=1, and NT|AC|ID|DF|arith.
+    let initials = [0x0000_0202u64, 0x0000_4202, 0x0024_4ed7];
+    // Candidate stack values (TF=0 so the host does not SIGTRAP): clear all, set NT, set all
+    // CPL-3 flags, set every bit except TF, and set only privileged/reserved bits.
+    let pushed_values = [0u64, 0x0000_4002, 0x0024_4ed7, !TF, 0x001b_3200];
+
+    let mut wrong = Vec::new();
+    for (slot, (name, bytes, width)) in [
+        ("popfq", &[0x9du8][..], 8u64),
+        ("popf", &[0x66u8, 0x9d][..], 2u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let code_va = BASE + (slot as u64) * SLOT;
+        let mut code = Vec::from(bytes);
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall terminator
+        guest.at(code_va, code.len()).copy_from(&code);
+
+        for &initial in &initials {
+            for &pushed in &pushed_values {
+                let (real_before, real_after) = host_popf(width == 8, initial, pushed);
+                assert_eq!(
+                    real_before, initial,
+                    "host did not start {name} with expected RFLAGS {initial:#x}"
+                );
+
+                let rsp = DATA + OPERAND as u64;
+                guest.at(rsp, 8).copy_from(bytes_of(&pushed));
+                let ctx = cpu.context_mut();
+                ctx.cpl = 3;
+                ctx.rip = code_va;
+                ctx.gpr[reg::RSP] = rsp;
+                ctx.rflags = real_before;
+
+                loop {
+                    match cpu.step_block(&mut guest).unwrap() {
+                        SoftCpuExit::Continue { .. } => {}
+                        SoftCpuExit::Syscall { .. } => break,
+                        other @ (SoftCpuExit::Hlt { .. }
+                        | SoftCpuExit::Sensitive { .. }
+                        | SoftCpuExit::Exception(_)
+                        | SoftCpuExit::SoftwareInterrupt { .. }) => {
+                            panic!("{name} exited unexpectedly: {other:?}")
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    cpu.context().gpr[reg::RSP],
+                    rsp + width,
+                    "RSP after {name} moved by the wrong width"
+                );
+                let soft_after = cpu.context().rflags;
+                if soft_after != real_after {
+                    wrong.push(format!(
+                        "{name} (before={real_before:#x}, pushed={pushed:#x}): \
+                         soft={soft_after:#x}, real={real_after:#x}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "flags after POPF/POPFQ at CPL 3 don't match the real CPU:\n{}",
+        wrong.join("\n")
+    );
+}
