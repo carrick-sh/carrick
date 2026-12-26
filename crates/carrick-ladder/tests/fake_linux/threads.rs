@@ -491,7 +491,8 @@ fn two_threads_sleep_with_their_own_masks() {
     // sends SIGUSR1 then SIGUSR2, then exits.
     let sender_takes = TAKES + 32;
     let sender = all.here();
-    all.0.push(Step::Store(sender_takes.into(), bit(usr1) | bit(usr2)));
+    all.0
+        .push(Step::Store(sender_takes.into(), bit(usr1) | bit(usr2)));
     all.does(hold_back(sender_takes, 0));
     all.comes_to(FIRST);
     all.does([KILL, 1, usr1.get().into()]);
@@ -703,14 +704,17 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
     all.waits_for_a_good_one(6);
     all.ends();
 
-    alone("threads::a_glibc_thread_exit_does_not_block_siblings", || {
-        // One CPU: the new thread waits for the CPU until its maker sleeps in `joins`.
-        let mut one = OneByOne::on(linux_with(1));
-        let (end, gaps) = one.goes_through(&all, begins, &[]);
-        assert_eq!(end, EXITED, "all three children ended as expected");
-        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
-        stop(one.host)
-    })
+    alone(
+        "threads::a_glibc_thread_exit_does_not_block_siblings",
+        || {
+            // One CPU: the new thread waits for the CPU until its maker sleeps in `joins`.
+            let mut one = OneByOne::on(linux_with(1));
+            let (end, gaps) = one.goes_through(&all, begins, &[]);
+            assert_eq!(end, EXITED, "all three children ended as expected");
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+            stop(one.host)
+        },
+    )
 }
 impl Family {
     /// Another thread with its own stack so its signal frames never overlap its maker's.
@@ -837,6 +841,7 @@ fn a_signal_beside_a_thread_that_goes() {
 /// 1. `rt_sigprocmask(SIG_BLOCK)`
 /// 2. another signal's handler `sa_mask`
 /// 3. returning from `ppoll` with a temporary mask (which restores the old mask via `wakes`).
+///
 /// In every case, `passes_on` alerts an eligible sibling so the signal is never lost.
 #[test]
 fn whoever_was_told_holds_it_back() {
@@ -1126,7 +1131,10 @@ fn fork_beside_siblings_pending_signal() {
     alone("threads::fork_beside_siblings_pending_signal", || {
         let mut one = OneByOne::on(linux_with(2));
         let (end, gaps) = one.goes_through(&all, begins, &[SECOND, FIRST]);
-        assert_eq!(end, EXITED, "fork succeeded beside sibling's pending signal");
+        assert_eq!(
+            end, EXITED,
+            "fork succeeded beside sibling's pending signal"
+        );
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         stop(one.host)
     })

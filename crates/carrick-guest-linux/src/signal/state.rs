@@ -239,25 +239,6 @@ struct Signals<S: Sys> {
     /// One entry per live thread of this process, keyed by its [`Tid`].
     each: Map<Tid, OfOne<S>, S>,
 }
-/// A copied [`OfProcess`] awaiting its child process's [`Pid`] so its first thread's entry can be inserted.
-pub(crate) struct CopiedSignals<S: Sys> {
-    signals: Signals<S>,
-    first_place: ThreadPlace<S>,
-    held_back: SignalSet,
-}
-impl<S: Sys> CopiedSignals<S> {
-    /// Seeds the child's first thread with the copied mask and finishes building its [`OfProcess`].
-    pub(crate) fn for_first(mut self, first: Tid) -> OfProcess<S> {
-        let prev = self
-            .signals
-            .each
-            .insert(self.first_place, first, OfOne::empty(self.held_back, None));
-        check(prev.is_none(), "a new process has no threads yet");
-        OfProcess {
-            all: Locked::new(self.signals),
-        }
-    }
-}
 /// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
 /// it began, it was sent to a group that the child isn't in yet, and the child would never hear of it.
 ///
@@ -382,11 +363,7 @@ enum Source {
 }
 impl<S: Sys> Now<S> {
     /// In the hold in which the signal was sent.
-    fn happens_to(
-        self,
-        at: &mut At<'_, SignalsL>,
-        process: &Process<S>,
-    ) -> Result<(), Unwritten> {
+    fn happens_to(self, at: &mut At<'_, SignalsL>, process: &Process<S>) -> Result<(), Unwritten> {
         match self {
             Now::Nothing => {}
             // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
@@ -417,6 +394,12 @@ fn takes_back_set(signal: Signal) -> SignalSet {
         _ if signal.does() == Does::Stops => Signal::SIGCONT.into(),
         _ => SignalSet::EMPTY,
     }
+}
+/// Whether a process-wide signal was already queued in `for_process` by an earlier portion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    NotYet,
+    Already,
 }
 impl<S: Sys> Signals<S> {
     fn empty(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
@@ -486,16 +469,12 @@ impl<S: Sys> Signals<S> {
         };
         let mut seen = 0usize;
         while seen < PORTION {
-            let Some((&tid, _)) = self.each.starting_at(&cursor) else {
-                return None;
-            };
+            let (&tid, _) = self.each.starting_at(&cursor)?;
             if let Some(one) = self.each.get_mut(&tid) {
                 one.for_thread = one.for_thread.without(gone);
             }
             seen = seen.saturating_add(1);
-            let Some(next) = tid.after() else {
-                return None;
-            };
+            let next = tid.after()?;
             if seen == PORTION {
                 return self.each.starting_at(&next).map(|_| tid);
             }
@@ -509,16 +488,18 @@ impl<S: Sys> Signals<S> {
         signal: Signal,
         to: To,
         recipient: Option<Ref<Thread<S>>>,
-        already_queued: bool,
+        queued: Queued,
     ) -> Now<S> {
         if self.is_caught(signal) {
             if matches!(to, To::Many) || wrong!(ATimerStopsAFork) {
                 let so_many = self.sent_to_many.0.checked_add(1);
                 self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals");
             }
-            if !already_queued {
+            if queued == Queued::NotYet {
                 match to {
-                    To::Process | To::Many => self.for_process = self.for_process.with(signal.into()),
+                    To::Process | To::Many => {
+                        self.for_process = self.for_process.with(signal.into())
+                    }
                     To::Thread(tid) => {
                         if let Some(one) = self.each.get_mut(&tid) {
                             one.for_thread = one.for_thread.with(signal.into());
@@ -536,7 +517,7 @@ impl<S: Sys> Signals<S> {
             Does::Stops => Now::Stops,
         };
         if !matches!(now, Now::TakeIt(_)) {
-            if already_queued {
+            if queued == Queued::Already {
                 self.for_process = self.for_process.without(signal.into());
             }
             return now;
@@ -545,7 +526,7 @@ impl<S: Sys> Signals<S> {
             let so_many = self.sent_to_many.0.checked_add(1);
             self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals");
         }
-        if !already_queued {
+        if queued == Queued::NotYet {
             match to {
                 To::Process | To::Many => self.for_process = self.for_process.with(signal.into()),
                 To::Thread(tid) => {
@@ -582,7 +563,9 @@ impl<S: Sys> Signals<S> {
         };
         let effective_to = match to {
             To::Thread(_) if wrong!(ASignalGoesWithTheWrongThread) => To::Process,
-            other => other,
+            To::Process => To::Process,
+            To::Many => To::Many,
+            To::Thread(tid) => To::Thread(tid),
         };
         if let To::Thread(target) = effective_to {
             budget.spend_one();
@@ -595,12 +578,16 @@ impl<S: Sys> Signals<S> {
                 return (Now::Nothing, Delivered::Done { clear });
             }
             let recipient = one.runs.clone();
-            let now = self.decide_unblocked(signal, To::Thread(key), recipient, false);
+            let now = self.decide_unblocked(signal, To::Thread(key), recipient, Queued::NotYet);
             return (now, Delivered::Done { clear });
         }
         // Process-wide delivery: on continuation, stop if another thread already took or cleared it.
-        let already_queued = after.is_some();
-        if already_queued && !self.for_process.has(signal) {
+        let queued = if after.is_some() {
+            Queued::Already
+        } else {
+            Queued::NotYet
+        };
+        if queued == Queued::Already && !self.for_process.has(signal) {
             return (Now::Nothing, Delivered::Done { clear });
         }
         let mut cursor = match after {
@@ -621,7 +608,7 @@ impl<S: Sys> Signals<S> {
             budget.spend_one();
             if !one.held_back.has(signal) || wrong!(IgnoredBeforeHeldBack) {
                 let recipient = one.runs.clone();
-                let now = self.decide_unblocked(signal, effective_to, recipient, already_queued);
+                let now = self.decide_unblocked(signal, effective_to, recipient, queued);
                 return (now, Delivered::Done { clear });
             }
             let Some(next) = tid.after() else {
@@ -885,9 +872,7 @@ impl<S: Sys> OfProcess<S> {
                 let mut seen = 0usize;
                 let mut last = None;
                 while seen < PORTION {
-                    let Some((&tid, one)) = all.each.starting_at(&cursor) else {
-                        return None;
-                    };
+                    let (&tid, one) = all.each.starting_at(&cursor)?;
                     last = Some(tid);
                     seen = seen.saturating_add(1);
                     if tid != skip {
@@ -913,10 +898,7 @@ impl<S: Sys> OfProcess<S> {
                             }
                         }
                     }
-                    let Some(next_tid) = tid.after() else {
-                        return None;
-                    };
-                    cursor = next_tid;
+                    cursor = tid.after()?;
                 }
                 if all.each.starting_at(&cursor).is_some() {
                     last
@@ -932,9 +914,9 @@ impl<S: Sys> OfProcess<S> {
     }
     /// Passes on any unblocked `for_process` signals when a thread in `wait_until_fatal` ignores a non-fatal alert (N8).
     pub(crate) fn pass_on_for_wait<H: Level>(&self, at: &mut At<'_, H>, tid: Tid) {
-        let open = self.all.with(at, |all, _| {
-            all.for_process.without(all.one(tid).held_back)
-        });
+        let open = self
+            .all
+            .with(at, |all, _| all.for_process.without(all.one(tid).held_back));
         self.pass_on_signals(at, tid, open);
     }
     /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
@@ -978,6 +960,19 @@ impl<S: Sys> OfProcess<S> {
             }
         })
     }
+    /// Seeds the first thread's entry of a newly copied [`OfProcess`] once its [`Pid`] is known.
+    pub(crate) fn seed_first(
+        &self,
+        at: &mut At<'_, Top>,
+        place: ThreadPlace<S>,
+        first: Tid,
+        held_back: SignalSet,
+    ) {
+        self.all.with(at, |all, _| {
+            let prev = all.each.insert(place, first, OfOne::empty(held_back, None));
+            check(prev.is_none(), "a new process has no threads yet");
+        })
+    }
     /// For a child, as its fork begins: fork(2). It wants the same and holds back what the calling thread `caller` holds back,
     /// and nothing waits for it. Checks only `caller`'s own signals and unblocked `for_process` signals (N6).
     ///
@@ -987,9 +982,8 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Top>,
         caller: Tid,
-    ) -> Result<Option<(CopiedSignals<S>, SentToMany)>, NoMemory> {
+    ) -> Result<Option<(Self, SignalSet, SentToMany)>, NoMemory> {
         let mut copy = Signals::empty(at, Whose::Another)?;
-        let first_place = Vacant::new(at)?;
         let since = self.all.with(at, |all, _| {
             let one = all.one(caller);
             if (one.taken.is_some() || one.has_any(all.for_process))
@@ -1017,16 +1011,8 @@ impl<S: Sys> OfProcess<S> {
             }
             Some((held_back, sent_to_many))
         });
-        Ok(since.map(|(held_back, sent_to_many)| {
-            (
-                CopiedSignals {
-                    signals: copy,
-                    first_place,
-                    held_back,
-                },
-                sent_to_many,
-            )
-        }))
+        let all = Locked::new(copy);
+        Ok(since.map(|(held_back, sent_to_many)| (OfProcess { all }, held_back, sent_to_many)))
     }
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
     /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is
@@ -1105,7 +1091,11 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     /// Finishes a >64-thread signal delivery once `FamilyL` has been released.
-    pub(crate) fn finish_delivery<H: Level>(&self, at: &mut At<'_, H>, pending: PendingDelivery<S>) {
+    pub(crate) fn finish_delivery<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        pending: PendingDelivery<S>,
+    ) {
         let PendingDelivery {
             process,
             signal,
@@ -1210,10 +1200,8 @@ impl<S: Sys> OfProcess<S> {
                 one.before.replace(before).is_none(),
                 "one call sleeps in another",
             );
-            if one.has_any_after_mask(for_process)
-                && !wrong!(UnblockDoesntLook)
-                && !wrong!(ASleepOverWhatWaits)
-            {
+            let wakes = one.has_any_after_mask(for_process) && !wrong!(UnblockDoesntLook);
+            if wakes && !wrong!(ASleepOverWhatWaits) {
                 thread.post(at, SIGNAL)
             }
             for_process.and(next.without(before))

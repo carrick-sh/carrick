@@ -464,7 +464,7 @@ impl<S: Sys> Known<S> {
         }
     }
     /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
-    /// on. Drop what comes back once the lock is open, and finish any >64-thread signal deliveries.
+    /// on. Drop what comes back once the lock is open, and finish any >64-thread signal deliveries recorded in `pending`.
     #[must_use]
     fn loses(
         &mut self,
@@ -472,7 +472,8 @@ impl<S: Sys> Known<S> {
         pid: Pid,
         how: Status,
         heir: Option<Pid>,
-    ) -> (Person<S>, PendingPair<S>) {
+        pending: &mut PendingPair<S>,
+    ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
         let (parent, belongs, about, the_rest) = match person {
             Person::Lives {
@@ -518,7 +519,6 @@ impl<S: Sys> Known<S> {
         {
             planted::stays(&gone)
         }
-        let mut pending: PendingPair<S> = [None, None];
         if has_heirs
             && !parent.is_some_and(|parent| is_the_heir(parent))
             && let Some(heir) = heir
@@ -551,8 +551,11 @@ impl<S: Sys> Known<S> {
                 about = orphan
             }
             let process = self.process(parent.pid);
-            let (stays, more) =
-                (parent.signals).hears_of_a_child(at, process, (sent, Some(about)), |at, remains| {
+            let (stays, more) = (parent.signals).hears_of_a_child(
+                at,
+                process,
+                (sent, Some(about)),
+                |at, remains| {
                     let mut stays = false;
                     let ends = |all: &mut Children<S>| {
                         // In the same hold, or whoever waits there could find one without the others.
@@ -563,14 +566,15 @@ impl<S: Sys> Known<S> {
                     };
                     (parent.children).pulse(at, ends, Children::all_is_told);
                     stays
-                });
+                },
+            );
             pending[1] = more.map(|more| (parent.clone(), more));
             stays
         });
         if !stays {
             drop(self.forgets(pid))
         }
-        (gone, pending)
+        gone
     }
     /// Its parent has ended, and it's just getting another one. If it wants a signal then, it gets that: PR_SET_PDEATHSIG(2const). It does
     /// what it would do if `kill` had sent it.
@@ -707,7 +711,8 @@ impl<S: Sys> Known<S> {
             let is_first = self.leaving.is_none();
             let has_children = !who.children.with(at, |all, _| all.is_empty());
             if !has_children && (is_first || wrong!(AnEndOvertakesAnother)) {
-                let (gone, pending) = self.loses(at, who.pid, how, None);
+                let mut pending = [None, None];
+                let gone = self.loses(at, who.pid, how, None, &mut pending);
                 return done(Some(gone), pending);
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
@@ -721,7 +726,8 @@ impl<S: Sys> Known<S> {
     /// The next step of whoever is just leaving.
     fn goes_on(&mut self, at: &mut At<'_, FamilyL>, for_whom: &Member<S>) -> AHold<S> {
         let mut leaving = must(self.leaving.take(), "somebody is leaving");
-        let (gone, pending) = leaving.goes_on(self, at);
+        let mut pending = [None, None];
+        let gone = leaving.goes_on(self, at, &mut pending);
         let is_done = leaving.is_over && ptr::eq(&raw const *leaving.who, for_whom);
         let over = if leaving.is_over {
             Some(leaving)
@@ -796,26 +802,27 @@ impl<S: Sys> Leaving<S> {
         &mut self,
         known: &mut Known<S>,
         at: &mut At<'_, FamilyL>,
-    ) -> (Option<Person<S>>, PendingPair<S>) {
+        pending: &mut PendingPair<S>,
+    ) -> Option<Person<S>> {
         if let Heir::IsAbove(below) = self.heir {
             self.heir = known.looks_for_an_heir(at, below)
         }
         let heir = match self.heir {
-            Heir::IsAbove(_) => return (None, [None, None]),
+            Heir::IsAbove(_) => return None,
             Heir::Is(_) if wrong!(OrphansAreNobodys) => None,
             Heir::Is(heir) => heir,
         };
         // It can't have gone once it has got one of these. Then it has children, and waits for its turn.
         let heir = heir.and_then(|heir| known.living(heir).cloned());
-        let (gone, pending) = if self.has_left {
+        let gone = if self.has_left {
             self.leaves_the_rest(known, at, heir.as_deref());
-            (None, [None, None])
+            None
         } else {
-            self.leaves_some(known, at, heir.as_deref())
+            self.leaves_some(known, at, heir.as_deref(), pending)
         };
         let nobody = self.who.children.with(at, |all, _| all.is_empty());
         self.is_over = self.has_left && (nobody || wrong!(TheDeadStayBehind));
-        (gone, pending)
+        gone
     }
     /// So many that the heir gets, or that nobody gets. If there is no more such child, their parent leaves too.
     fn leaves_some(
@@ -823,7 +830,8 @@ impl<S: Sys> Leaving<S> {
         known: &mut Known<S>,
         at: &mut At<'_, FamilyL>,
         heir: Option<&Member<S>>,
-    ) -> (Option<Person<S>>, PendingPair<S>) {
+        pending: &mut PendingPair<S>,
+    ) -> Option<Person<S>> {
         let dead_stay = heir.is_some_and(|heir| {
             heir.signals.what_remains(at) == Remains::Status || wrong!(IgnoredOrphanStays)
         });
@@ -848,8 +856,7 @@ impl<S: Sys> Leaving<S> {
             let Some((pid, place, child)) = one else {
                 self.has_left = true;
                 let heir = heir.map(|heir| heir.pid);
-                let (gone, pending) = known.loses(at, self.who.pid, self.how, heir);
-                return (Some(gone), pending);
+                return Some(known.loses(at, self.who.pid, self.how, heir, pending));
             };
             match known.people.get_mut(&pid).map(|number| &mut number.person) {
                 Some(Person::Lives { parent, .. }) => *parent = heir.map(|heir| heir.pid),
@@ -861,18 +868,19 @@ impl<S: Sys> Leaving<S> {
             if let Some(heir) = heir {
                 let from = (self.who.pid, self.batches);
                 (heir.children).with(at, |all, _| all.gets_an_orphan(place, pid, child, from));
-                let pending = known.hears_of_its_parents_end(at, pid);
+                let more = known.hears_of_its_parents_end(at, pid);
                 if wrong!(ADeadOrphanIsHeardTooEarly) {
                     let process = known.process(heir.pid);
                     let sent = Signal::SIGCHLD.into();
                     let _ = (heir.signals).hears_of_a_child(at, process, (sent, None), |_, _| ());
                 }
-                if pending.is_some() {
-                    return (None, [pending, None]);
+                if more.is_some() {
+                    pending[0] = more;
+                    return None;
                 }
             }
         }
-        (None, [None, None])
+        None
     }
     /// Those that have ended, and that nobody will wait for.
     fn leaves_the_rest(
@@ -1314,9 +1322,7 @@ impl<S: Sys> Member<S> {
                     last_pid = last;
                     group
                 });
-                let Some(start) = cursor_pid else {
-                    return None;
-                };
+                let start = cursor_pid?;
                 let mut budget = signal::Budget::ONE_HOLD;
                 for (pid, person) in known.between(start, last_pid) {
                     let its = person.belongs().map(|its| its.group);
@@ -1349,10 +1355,14 @@ impl<S: Sys> Member<S> {
                             process,
                             "somebody runs before the first process has a thread",
                         );
-                        match member
-                            .signals
-                            .gets_portion(at, process, sig, to, resume_tid, &mut budget)
-                        {
+                        match member.signals.gets_portion(
+                            at,
+                            process,
+                            sig,
+                            to,
+                            resume_tid,
+                            &mut budget,
+                        ) {
                             Ok(signal::Delivered::Done { clear }) => {
                                 if let Some((gone, last_tid)) = clear {
                                     pending_clear = Some((member.clone(), gone, last_tid));
@@ -1403,10 +1413,7 @@ impl<S: Sys> Member<S> {
         let before = (self.family.known).with(at, |known, at| {
             let before = match known.people.get_mut(&self.pid) {
                 Some(Number {
-                    person:
-                        Person::Lives {
-                            process: slot, ..
-                        },
+                    person: Person::Lives { process: slot, .. },
                     ..
                 }) => slot.replace(process),
                 _ => stop("a process that nobody knows runs"),
@@ -1433,14 +1440,16 @@ impl<S: Sys> Member<S> {
         at_its_end: Option<Signal>,
         memory: Memory,
     ) -> Result<Unborn<S>, NoChild> {
-        let (copied, sent_to_many) = self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
+        let (signals, held_back, sent_to_many) =
+            self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
+        let first_place = Vacant::new(at)?;
         let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
         let about = Ref::new(at, &self.all.abouts, about)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
         let pid = pid.ok_or(NoChild::NoNumber)?;
-        let signals = copied.for_first(Tid::first_of(pid));
+        signals.seed_first(at, first_place, Tid::first_of(pid), held_back);
         match (self.all).member(at, self.family.clone(), pid, signals, about) {
             Ok(member) => Ok(Unborn {
                 member,
@@ -1493,7 +1502,9 @@ impl<S: Sys> Member<S> {
             let known = &self.family.known;
             let forked = known.with(at, |_, at| ready.commit(at, look))?;
             known.with(at, |known, at| {
-                member.signals.runs_on(at, Tid::first_of(pid), forked.thread);
+                member
+                    .signals
+                    .runs_on(at, Tid::first_of(pid), forked.thread);
                 let Belongs { group, .. } =
                     known.begins(member, Some(self.pid), Some(forked.process));
                 (self.children).with(at, |all, _| all.gets(place, pid, at_its_end, group))
@@ -1505,9 +1516,10 @@ impl<S: Sys> Member<S> {
             if has_to_begin && !wrong!(TheChildWritesTooLate) {
                 forked.thread.post(at, BEGINS)
             }
-            member.signals.runs_on(at, Tid::first_of(pid), forked.thread);
-            let Belongs { group, .. } =
-                known.begins(member, Some(self.pid), Some(forked.process));
+            member
+                .signals
+                .runs_on(at, Tid::first_of(pid), forked.thread);
+            let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked.process));
             self.children
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group));
             Ok::<_, NotNow>(())
@@ -1554,14 +1566,15 @@ impl<S: Sys> Member<S> {
             signal_place,
         } = new;
         let done = self.family.known.with(at, |known, at| {
-            self.signals.adds_thread_in(at, signal_place, maker, tid, |at| {
-                let thread = ready.commit(at, |_| Ok::<_, Killed>(()))?;
-                match begins {
-                    Begins::AtOnce => {}
-                    Begins::WithAnAlert => thread.post(at, BEGINS),
-                }
-                Ok::<_, Killed>(thread)
-            })?;
+            self.signals
+                .adds_thread_in(at, signal_place, maker, tid, |at| {
+                    let thread = ready.commit(at, |_| Ok::<_, Killed>(()))?;
+                    match begins {
+                        Begins::AtOnce => {}
+                        Begins::WithAnAlert => thread.post(at, BEGINS),
+                    }
+                    Ok::<_, Killed>(thread)
+                })?;
             let its = must(
                 known.people.get_mut(&number),
                 "a thread begins, and nobody has kept its number",

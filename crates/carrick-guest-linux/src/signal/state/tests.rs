@@ -110,7 +110,11 @@ fn a_fork_looks_for_signals_to_many() {
                 let begins = |at: &mut At<'_, Top>| {
                     it.copy(at, Tid::FIRST)
                         .expect("memory")
-                        .map(|(copied, since)| (copied.for_first(Tid::FIRST), since))
+                        .map(|(child, mask, since)| {
+                            let place = Vacant::new(at).expect("memory");
+                            child.seed_first(at, place, Tid::FIRST, mask);
+                            (child, since)
+                        })
                 };
                 let hold = |at: &mut At<'_, Top>, how: MaskChange| {
                     it.all.with(at, |all, _| {
@@ -212,8 +216,9 @@ fn random_steps_do_what_linux_says() {
                 };
                 assert_eq!(goes(at, &first, own.trim()), None, "process 1 has ended");
                 let child = first.copy(at, Tid::FIRST).expect("memory");
-                let (copied, _) = child.expect("process 1 has none to take");
-                let child = copied.for_first(Tid::FIRST);
+                let (child, mask, _) = child.expect("process 1 has none to take");
+                let place = Vacant::new(at).expect("memory");
+                child.seed_first(at, place, Tid::FIRST, mask);
                 // Its last two words are process 1's again: how the child ended, and what waits then.
                 let words: Vec<_> = childs.split_whitespace().collect();
                 let [words @ .., by, after] = &words[..] else {

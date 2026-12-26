@@ -231,13 +231,13 @@ pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {
 pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
     let mut its = None;
     member.means(&mut top(), Whom::One(pid), |at, _, found| {
-        if let Found::Lives { member, process } = found {
-            if let (Some(process), Some(thread)) = (process, member.signals.first_thread(at)) {
-                its = Some(Forked {
-                    process: process.clone(),
-                    thread,
-                });
-            }
+        if let Found::Lives { member, process } = found
+            && let (Some(process), Some(thread)) = (process, member.signals.first_thread(at))
+        {
+            its = Some(Forked {
+                process: process.clone(),
+                thread,
+            });
         }
     });
     its.expect("it lives, and has a thread")

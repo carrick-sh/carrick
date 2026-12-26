@@ -2896,7 +2896,7 @@ fn a_thread_that_masks_all_and_exits_leaves_siblings_open() {
     let bit = |signal: Signal| 1u64 << (signal.get() - 1);
     let usr1 = bit(Signal::SIGUSR1);
     let usr2 = bit(Signal::SIGUSR2);
-    let all_blockable = (u64::MAX & !(bit(Signal::SIGKILL) | bit(Signal::SIGSTOP))) as i64;
+    let all_blockable = !(bit(Signal::SIGKILL) | bit(Signal::SIGSTOP)) as i64;
     let buf = *END - LEN;
 
     // 1. After a thread masks all signals and exits, SIGTERM still kills the process.
