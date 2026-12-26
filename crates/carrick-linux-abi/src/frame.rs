@@ -247,10 +247,12 @@ pub mod x86_64 {
         /// Constructs an `XSaveSize` from `CPUID(0xD, 0).EBX` (must be at least legacy FXSAVE + header).
         ///
         /// Bare: `cpuid_ebx` is the raw `EBX` register from `CPUID` leaf `0xD`, subleaf `0`.
-        pub const fn from_cpuid(cpuid_ebx: u32) -> Option<Self> {
+        pub fn from_cpuid(cpuid_ebx: u32) -> Option<Self> {
             let bytes = cpuid_ebx as usize;
             if bytes < Self::NO_AVX.0 {
                 None
+            } else if wrong!(EveryCpuHasJustAvx) {
+                Some(Self::AVX)
             } else {
                 Some(Self(bytes))
             }

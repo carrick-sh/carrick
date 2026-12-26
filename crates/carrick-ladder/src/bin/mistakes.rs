@@ -91,6 +91,9 @@ fn main() -> ExitCode {
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
+    wrong.append(&mut carrick_ladder::sources::waits_without_a_machine(
+        &tests, &all,
+    ));
 
     let Asked {
         what: asked,
