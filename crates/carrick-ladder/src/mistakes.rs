@@ -12,6 +12,14 @@ carrick_wire::mistakes! {
     /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
     ALeftoverCaseCounts => ["carrick-ladder named::tests::only_a_run_with_a_mistake_has_one_case"
         says "an ordinary run leaves cases out"];
+    /// A list doesn't name the place where memory has to run out. So chance finds one, and the words are another one's now and then.
+    ChanceMayFindThePlace => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
+        says "chance finds the place"];
+    /// The list names a call that only x86-64 has. Here all is well, and on a Mac nobody notices the mistake.
+    EveryCallIsThere => ["carrick-ladder named::tests::a_list_names_the_place_that_chance_may_miss"
+        says "a call that this CPU hasn't got"];
+    /// The list names the place, and the test goes wherever chance wants all the same.
+    ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
