@@ -27,6 +27,7 @@ use carrick_sync::{At, Top};
 use carrick_wire::{
     Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
     low_half,
+    x86::{MxcsrBits, XSave},
 };
 use core::{
     ffi::CStr,
@@ -50,6 +51,7 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
+    type CanLoad = MxcsrBits;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
     fn can() -> CpuCan {
@@ -107,9 +109,9 @@ impl LinuxRegs for FakeRegs {
         frame::x86_64::frame_below(chosen)
     }
     fn write_frame(&self, extra: &FakeExtra, inputs: &FrameInputs<'_>, into: FrameBuf<'_>) -> bool {
-        let mut xsave = carrick_wire::x86::XSave {
+        let mut xsave = XSave {
             xstate_bv: 7,
-            ..carrick_wire::x86::XSave::default()
+            ..XSave::default()
         };
         xsave.xmm[0][0] = extra.0;
         let regs = frame::x86_64::RegsImage {
@@ -169,11 +171,19 @@ impl LinuxRegs for FakeRegs {
             len: frame::x86_64::UCONTEXT_LEN,
         })
     }
+    /// The bits that every CPU has.
+    fn can_load(_: &FakeExtra) -> MxcsrBits {
+        MxcsrBits::of(&XSave {
+            mxcsr_mask: 0xffff,
+            ..XSave::default()
+        })
+    }
     fn sigreturn_validate(
         stage: SigreturnStage,
         room: FrameView<'_>,
+        bits: MxcsrBits,
     ) -> Result<SigreturnStep, SigreturnFailed> {
-        <carrick_cpu_x86::Regs as LinuxRegs>::sigreturn_validate(stage, room)
+        <carrick_cpu_x86::Regs as LinuxRegs>::sigreturn_validate(stage, room, bits)
     }
     fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady {
         let uc = carrick_wire::must(frame::x86_64::read_ucontext(room), "validated ucontext");
@@ -200,7 +210,7 @@ impl LinuxRegs for FakeRegs {
             ),
             RestoreVectors::Arm64(_) => return,
         };
-        let mut xsave = carrick_wire::x86::XSave::default();
+        let mut xsave = XSave::default();
         let view = room
             .slice(frame::x86_64::UCONTEXT_LEN, slice_len)
             .unwrap_or(room);

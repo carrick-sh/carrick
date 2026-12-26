@@ -9,7 +9,7 @@ use carrick_linux_abi::{
 };
 use carrick_wire::{
     Cursor, Writer,
-    x86::{StReg, XSave},
+    x86::{MxcsrBits, StReg, XSave},
 };
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -135,6 +135,12 @@ fn x86_frame_leaves_red_zone_untouched() {
     assert_eq!(places.extra.get() % 64, 0);
 }
 
+/// Where a frame ends for a thread whose stack pointer is there, if nothing is in its way.
+fn places_below(sp: Word) -> u64 {
+    let chosen = choose_stack(sp, SigStack::NONE, StackChoice::Current).unwrap();
+    frame::x86_64::frame_below(chosen).unwrap().bottom.get()
+}
+
 #[test]
 fn x86_and_arm64_altstack_bounds_follow_each_cpu() {
     // Standing on an alternate stack near its bottom: x86-64 rejects underflow, arm64 allows
@@ -159,6 +165,20 @@ fn x86_and_arm64_altstack_bounds_follow_each_cpu() {
     let first = choose_stack(main_sp, tiny, StackChoice::Alternate).unwrap();
     assert!(first.switched_to_alt);
     assert_eq!(frame::x86_64::frame_below(first), None);
+
+    // x86-64 also refuses a frame that ends just where the stack does. One byte more is enough. `other_stack` has asked.
+    let at_the_end = |more: u64| {
+        let alt = SigStack::new(
+            Word::from(places_below(low_sp) - more),
+            SigStackFlags::NONE,
+            Word::from(8192),
+        );
+        let chosen = choose_stack(low_sp, alt, StackChoice::Alternate).unwrap();
+        assert!(!chosen.switched_to_alt);
+        frame::x86_64::frame_below(chosen).is_some()
+    };
+    assert!(!at_the_end(0), "it ends just where the stack does");
+    assert!(at_the_end(1), "it ends one byte above");
 
     // Near address zero fails on both CPUs.
     for sp in [0u64, 1, 16, 128, 1291, 4703] {
@@ -248,6 +268,7 @@ fn x86_frame_round_trip_and_modifications() {
     let need = frame::x86_64::inspect_fpstate_legacy(
         FrameView::new(&fp_bytes[..frame::x86_64::FXSAVE_LEN]),
         fp_va,
+        MxcsrBits::of(&xs),
     )
     .unwrap();
     let tail_va = match need {
@@ -274,7 +295,11 @@ fn x86_frame_round_trip_and_modifications() {
     let mut bad_m1 = fp_bytes.to_vec();
     write_u32_at(&mut bad_m1, 464, 0xdead_beef);
     assert_eq!(
-        frame::x86_64::inspect_fpstate_legacy(FrameView::new(&bad_m1[..512]), fp_va),
+        frame::x86_64::inspect_fpstate_legacy(
+            FrameView::new(&bad_m1[..512]),
+            fp_va,
+            MxcsrBits::of(&xs)
+        ),
         Ok(frame::x86_64::FpstateNeed::LegacyOnly)
     );
     let mut leg = XSave::default();
@@ -480,10 +505,24 @@ fn forged_x86_and_arm64_frames_are_rejected() {
     {
         let mut fp = base_fp.to_vec();
         write_u32_at(&mut fp, 24, 0xffff_1f80);
+        let looks = |fp: &[u8], bits: MxcsrBits| {
+            frame::x86_64::inspect_fpstate_legacy(FrameView::new(&fp[..512]), places.extra, bits)
+        };
+        let intel = MxcsrBits::of(&xs);
+        assert_eq!(looks(&fp, intel), Err(BadFrame::BadFpstate));
+        // AMD's CPUs have bit 17 too, and a program may have set it. Only the CPU says whether it's there, and not the frame.
+        write_u32_at(&mut fp, 24, 0x2_1f80);
+        write_u32_at(&mut fp, 28, 0x2_ffff);
+        let amd = MxcsrBits::of(&XSave {
+            mxcsr_mask: 0x2_ffff,
+            ..XSave::default()
+        });
         assert_eq!(
-            frame::x86_64::inspect_fpstate_legacy(FrameView::new(&fp[..512]), places.extra),
-            Err(BadFrame::BadFpstate)
+            looks(&fp, intel),
+            Err(BadFrame::BadFpstate),
+            "bit 17 of a CPU that hasn't got it"
         );
+        assert!(looks(&fp, amd).is_ok(), "bit 17 of a CPU that has it");
     }
     // Bad xstate_bv, xcomp_bv, header_reserved[0].
     for (off, val) in [(512, (1u64 << 60) | 7), (520, 1u64 << 63), (528, 1u64)] {
@@ -608,9 +647,11 @@ fn random_byte_strings_never_panic_on_either_cpu() {
                 .unwrap();
         }
         let _ = frame::x86_64::validate_ucontext(FrameView::new(&x86_buf[..len_x86]));
-        if let Ok(frame::x86_64::FpstateNeed::ExtendedAt(_)) =
-            frame::x86_64::inspect_fpstate_legacy(FrameView::new(&x86_buf[..len_x86]), dummy_va)
-            && len_x86 >= frame::x86_64::FPSTATE_LEN
+        if let Ok(frame::x86_64::FpstateNeed::ExtendedAt(_)) = frame::x86_64::inspect_fpstate_legacy(
+            FrameView::new(&x86_buf[..len_x86]),
+            dummy_va,
+            MxcsrBits::of(&XSave::default()),
+        ) && len_x86 >= frame::x86_64::FPSTATE_LEN
             && let Ok(mode) = frame::x86_64::validate_fpstate_tail(FrameView::new(
                 &x86_buf[frame::x86_64::FXSAVE_LEN..len_x86],
             ))
