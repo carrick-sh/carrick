@@ -11,11 +11,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("clocks"))
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(3),
-                until: Until::Slice(4),
-                why: "it needs a count of what each thread has worked",
-            },
+            due: Due::With(Slice(4)),
             ..Facts::of(Case {
                 name: "clocks-cpu-time",
                 args: &["cpu-time"],
