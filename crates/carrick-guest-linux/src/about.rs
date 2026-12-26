@@ -6,6 +6,7 @@
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
+use carrick_arch::UserVa;
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit,
     ThreadName, Uid, Word,
@@ -45,7 +46,12 @@ pub(crate) enum Memory {
 pub(crate) struct OfTheMemory<S: Sys> {
     said: Locked<Said, ObjectL, S>,
 }
-struct Said(ItsMemory);
+struct Said {
+    its: ItsMemory,
+    /// Where a handler goes back to that brings no way of its own: `signal/way_back.rs`. Its program has a page there from its start,
+    /// if its CPU is an arm64.
+    way_back: Option<UserVa>,
+}
 impl Law for Said {
     /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -58,19 +64,24 @@ impl<S: Sys> OfTheMemory<S> {
     pub(crate) fn new(
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
+        way_back: Option<UserVa>,
     ) -> Result<Ref<Self>, NoMemory> {
-        OfTheMemory::that_says(at, all, ItsMemory::FIRST)
+        let its = ItsMemory::FIRST;
+        OfTheMemory::that_says(at, all, Said { its, way_back })
     }
     fn that_says(
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
-        what: ItsMemory,
+        what: Said,
     ) -> Result<Ref<Self>, NoMemory> {
-        let said = Locked::new(Said(what));
+        let said = Locked::new(what);
         Ref::new(at, all, OfTheMemory { said })
     }
     fn says<R>(&self, at: &mut At<'_, SignalsL>, says: impl FnOnce(&mut ItsMemory) -> R) -> R {
-        self.said.with(at, |Said(its), _| says(its))
+        self.said.with(at, |said, _| says(&mut said.its))
+    }
+    fn way_back(&self, at: &mut At<'_, SignalsL>) -> Option<UserVa> {
+        self.said.with(at, |said, _| said.way_back)
     }
 }
 /// Whose word on the memory goes for a process.
@@ -153,9 +164,16 @@ impl<S: Sys> About<S> {
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
-        let (mut limits, its, said, list) = self.all.with(at, |all, at| {
+        let (mut limits, its, said, way_back, list) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
-            (all.limits, its, all.memory.now(at), all.robust_list)
+            let way_back = its.way_back(at).filter(|_| !wrong!(AChildHasNoWayBack));
+            (
+                all.limits,
+                its,
+                all.memory.now(at),
+                way_back,
+                all.robust_list,
+            )
         });
         let mut copy = said.copied();
         let (mut name, mut more_rights) = (self.name(at), self.more_rights(at));
@@ -178,7 +196,8 @@ impl<S: Sys> About<S> {
         let its = if is_lent || wrong!(ACopyHasItsParentsWord) {
             its
         } else {
-            OfTheMemory::that_says(at, all, copy)?
+            let its = copy;
+            OfTheMemory::that_says(at, all, Said { its, way_back })?
         };
         let itself = self.itself(at, |itself| *itself).for_a_child();
         let child = About::new(limits, its, name, more_rights, itself);
@@ -213,6 +232,18 @@ impl<S: Sys> About<S> {
     ) -> R {
         self.all
             .with(at, |all, at| all.memory.memory().says(at, says))
+    }
+    /// Where a handler of its program goes back to if it brings no way of its own.
+    pub(crate) fn way_back(&self, at: &mut At<'_, Top>) -> Option<UserVa> {
+        self.all
+            .with(at, |all, at| all.memory.memory().way_back(at))
+    }
+    /// The first program of a container is there now, in the memory that its process has had before.
+    pub(crate) fn comes_back_to(&self, at: &mut At<'_, Top>, way_back: Option<UserVa>) {
+        self.all.with(at, |all, at| {
+            let memory = all.memory.memory();
+            memory.said.with(at, |said, _| said.way_back = way_back)
+        })
     }
     /// Whether another program may give the process more rights than it has.
     pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
@@ -277,19 +308,25 @@ impl<S: Sys> About<S> {
     pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
         self.all.with(at, |all, _| all.name)
     }
-    /// For the next program, which has this name and a new `memory`. The limits stay, getrlimit(2), and so does what the process says about
-    /// new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
+    /// For the next program, which has this name and a new `memory`. `before` was read from the old memory once before checking
+    /// whether the new program may run, so a concurrent `PR_SET_MDWE` can't slip between the check and the commit. The limits
+    /// stay, getrlimit(2), and so does what the process says about new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
     ///
     /// Whoever else is in the old memory keeps what that says.
     pub(crate) fn begin_again(
         &self,
         at: &mut At<'_, Top>,
         memory: Ref<OfTheMemory<S>>,
+        before: ItsMemory,
         name: ThreadName,
     ) {
         // Both at once: nobody else may see the old list because the new program lets everybody look.
         let old = self.all.with(at, |all, at| {
-            let old = all.memory.now(at);
+            let old = if wrong!(TheRuleIsReadTwice) {
+                all.memory.now(at)
+            } else {
+                before
+            };
             let mut next = old.for_another_program();
             if wrong!(ANewProgramLeavesNoCore) {
                 next.dumpable = old.dumpable

@@ -957,6 +957,11 @@ impl<S: Sys> Frames<S> {
         let from = S::A::window(self.start).addr().get();
         Frame(self.start.0 + ((place.addr().get() - from) / PAGE) as u64)
     }
+    /// The same for a page of the kernel's own file. That is in the window too, in front of all that is ever free.
+    pub(crate) fn frame_of_the_kernel(&self, page: NonNull<u8>) -> Frame {
+        let end = S::A::window(self.start).addr().get();
+        Frame(self.start.0 - ((end - page.addr().get()) / PAGE) as u64)
+    }
     fn word(&self, frame: Frame) -> Option<&'static AtomicU32> {
         self.table.get(index(frame.0.checked_sub(self.first.0)?))
     }

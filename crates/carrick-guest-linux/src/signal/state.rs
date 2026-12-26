@@ -6,12 +6,12 @@
 use super::{Remains, tests_beside, wrong};
 use carrick_kernel::{Forked, Kill, Process, Thread};
 use carrick_linux_abi::{
-    Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo, Signal, SignalSet, Status,
-    Uid, Word,
+    ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo, Signal,
+    SignalSet, Status, Uid, Word,
 };
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{Alert, Alerts, At, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
-use carrick_wire::{Count, must};
+use carrick_wire::{Count, check, must};
 use core::mem;
 
 /// All that signals are to one process. Its family has it, because whoever sends one finds it there.
@@ -20,8 +20,8 @@ use core::mem;
 pub(crate) struct OfProcess<S: Sys> {
     all: Locked<Signals<S>, SignalsL, S>,
 }
-/// A handler should run now, but isn't wired up yet (fault handlers until 5.2, SIGCHLD until step c).
-/// It has a count of its own, or nobody could tell it from a call that isn't written.
+/// A handler should run now, and nobody has written that yet: one for a fault. It has a count of its own, or nobody could tell it from
+/// a call that isn't written.
 pub(super) fn misses_a_handler<S: Sys>() {
     let what = if wrong!(AMissedHandlerIsACall) {
         Count::UnknownCall
@@ -33,13 +33,23 @@ pub(super) fn misses_a_handler<S: Sys>() {
 /// Compact `siginfo_t` payload carried by a [`Taken`] signal without putting 128 bytes in `Signals`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TakenInfo {
-    Sent { code: SigCode, pid: Pid, user: Uid },
-    Fault { code: SigCode, addr: Word },
+    Sent {
+        code: SigCode,
+        pid: Pid,
+        user: Uid,
+    },
+    /// SIGCHLD, and which child has ended.
+    Child(ChildNews),
+    Fault {
+        code: SigCode,
+        addr: Word,
+    },
 }
 impl TakenInfo {
     pub(crate) fn to_siginfo(self, signal: Signal) -> SigInfo {
         match self {
             TakenInfo::Sent { code, pid, user } => SigInfo::sent(signal, code, pid, user),
+            TakenInfo::Child(news) => news.into(),
             TakenInfo::Fault { code, addr } => SigInfo::fault(signal, code, addr),
         }
     }
@@ -63,9 +73,12 @@ struct Signals<S: Sys> {
     for_process: SignalSet,
     /// A signal already taken (by a wait or a bad `rt_sigreturn`) waiting to be delivered on the way out.
     taken: Option<Taken>,
+    /// What the thread held back before its call began to sleep with another mask: rt_sigsuspend(2). The next handler's frame gets it,
+    /// and then it's gone.
+    before: Option<SignalSet>,
     sent_to_many: SentToMany,
-    /// Pending `SIGCHLD` came from a child exiting while blocked (`#4825` step c delivers it).
-    child_sigchld_unwritten: bool,
+    /// What the SIGCHLD among [`for_process`](Signals::for_process) is about. `None` if a program has sent that, or if none waits.
+    child: Option<ChildNews>,
     /// The process has ended, and is leaving its family. Nothing that still comes does anything.
     is_over: bool,
 }
@@ -146,8 +159,8 @@ pub(crate) enum Next {
     Nothing,
     /// The process has ended of it.
     Ends(Signal),
-    /// Its handler runs now, with the old blocked mask to place in `ucontext`.
-    Runs { taken: Taken, old_mask: SignalSet },
+    /// Its handler runs now.
+    Runs(Taken),
 }
 /// What a wait hears when `SIGNAL` wakes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,8 +169,17 @@ pub(crate) enum WaitSignal {
     Nothing,
     /// The process ended because of this signal.
     Ends(Signal),
-    /// A handler was taken and saved in `Signals::taken`; `SIGNAL` has been re-posted for the way out.
-    Runs,
+    /// A handler is to run, and the thread has taken its signal: it's in `Signals::taken`, and `SIGNAL` is posted again for the way
+    /// out. Its action says what becomes of the call.
+    Runs(Then),
+}
+/// `SA_RESTART` in sigaction(2): what a handler wants for a call that its signal has cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// It's made again.
+    Again,
+    /// It answers EINTR.
+    Interrupted,
 }
 impl Now {
     /// In the hold in which the signal was sent.
@@ -196,8 +218,9 @@ impl<S: Sys> Signals<S> {
             for_thread: SignalSet::EMPTY,
             for_process: SignalSet::EMPTY,
             taken: None,
+            before: None,
             sent_to_many: SentToMany(0),
-            child_sigchld_unwritten: false,
+            child: None,
             is_over: false,
         })
     }
@@ -253,9 +276,6 @@ impl<S: Sys> Signals<S> {
             To::Process | To::Many => &mut self.for_process,
             To::Thread => &mut self.for_thread,
         };
-        if signal == Signal::SIGCHLD {
-            self.child_sigchld_unwritten = false;
-        }
         *waiting = waiting.with(signal.into());
         now
     }
@@ -272,8 +292,8 @@ impl<S: Sys> Signals<S> {
         self.for_process = self.for_process.without(gone)
     }
     /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
-    /// A handler for it counts as unwritten until #4825 step c, when it disturbs waits as any other signal.
-    fn child_has_ended(&mut self) -> Now {
+    /// Otherwise it goes as any other signal. If one waits already, that one stays, and with it which child it's about.
+    fn child_has_ended(&mut self, child: Option<ChildNews>) -> Now {
         if wrong!(ChildrenEndUnheard) {
             return Now::Nothing;
         }
@@ -282,16 +302,10 @@ impl<S: Sys> Signals<S> {
         {
             return Now::Nothing;
         }
-        // #4825, step c: then the thread is told, as for any other signal. Until then nothing disturbs whoever waits for a child.
-        if self.has_handler(Signal::SIGCHLD) {
-            if !self.is_over || wrong!(TheDeadStillHear) {
-                misses_a_handler::<S>()
-            }
-            return Now::Nothing;
-        }
+        let is_first = !self.for_process.has(Signal::SIGCHLD) || wrong!(TheLastChildCounts);
         let now = self.gets(Signal::SIGCHLD, To::Process);
-        if self.is_caught(Signal::SIGCHLD) && self.held_back.has(Signal::SIGCHLD) {
-            self.child_sigchld_unwritten = true;
+        if is_first && self.for_process.has(Signal::SIGCHLD) {
+            self.child = child
         }
         now
     }
@@ -326,10 +340,7 @@ impl<S: Sys> Signals<S> {
     /// The next signal that does something. Whatever would come before it and does nothing is gone.
     fn takes(&mut self) -> Next {
         if let Some(taken) = self.taken.take() {
-            return Next::Runs {
-                taken,
-                old_mask: self.held_back,
-            };
+            return Next::Runs(taken);
         }
         loop {
             let own = self.for_thread.without(self.held_back);
@@ -350,28 +361,22 @@ impl<S: Sys> Signals<S> {
                 return Next::Nothing;
             };
             *waits = waits.without(next.into());
-            if next == Signal::SIGCHLD && self.child_sigchld_unwritten {
-                self.child_sigchld_unwritten = false;
-                if self.is_caught(next) {
-                    misses_a_handler::<S>();
-                    continue;
-                }
-            }
+            // One that waited for the thread alone was sent by a program.
+            let is_shared = own.is_empty() || last || wrong!(EverySigchldIsAboutAChild);
+            let child = (self.child).take_if(|_| next == Signal::SIGCHLD && is_shared);
             if self.is_caught(next) {
                 let action = self.take_action(next);
-                let taken = Taken {
+                // #4825, step d: who has sent it.
+                let sent = TakenInfo::Sent {
+                    code: SigCode::USER,
+                    pid: Pid::FIRST,
+                    user: Uid(0),
+                };
+                return Next::Runs(Taken {
                     signal: next,
                     action,
-                    info: TakenInfo::Sent {
-                        code: SigCode::USER,
-                        pid: Pid::FIRST,
-                        user: Uid(0),
-                    },
-                };
-                return Next::Runs {
-                    taken,
-                    old_mask: self.held_back,
-                };
+                    info: child.map_or(sent, TakenInfo::Child),
+                });
             }
             let does = self.does(next);
             if does == Does::Stops {
@@ -434,7 +439,9 @@ impl<S: Sys> Signals<S> {
         };
         if nothing && !wrong!(AnIgnoredOneStillWaits) {
             self.for_thread = self.for_thread.without(signal.into());
-            self.for_process = self.for_process.without(signal.into())
+            self.for_process = self.for_process.without(signal.into());
+            let is_news = signal == Signal::SIGCHLD && !wrong!(AnIgnoredChildIsStillNews);
+            self.child.take_if(|_| is_news);
         }
         old
     }
@@ -466,7 +473,6 @@ impl<S: Sys> OfProcess<S> {
         };
         self.all.with(at, |all, _| {
             all.taken = None;
-            all.child_sigchld_unwritten = false;
             for signal in Signal::all() {
                 let action = all.actions.of(signal);
                 *action = next(*action)
@@ -519,12 +525,12 @@ impl<S: Sys> OfProcess<S> {
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
     /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is
     /// `sent`. That is SIGCHLD, or what this process has asked for with `clone`, or both if orphans come with it. So whoever finds the
-    /// signal finds the child too (#4694, fact 12).
+    /// signal finds the child too (#4694, fact 12). A SIGCHLD among them is about the child that `sent` has with it.
     pub(crate) fn hears_of_a_child<T>(
         &self,
         at: &mut At<'_, FamilyL>,
         runs: Option<&Forked<S>>,
-        sent: SignalSet,
+        (sent, about): (SignalSet, Option<ChildNews>),
         enters: impl FnOnce(&mut At<'_, SignalsL>, Remains) -> T,
     ) -> T {
         self.all.with(at, |all, at| {
@@ -534,7 +540,7 @@ impl<S: Sys> OfProcess<S> {
                 while let Some(signal) = rest.lowest() {
                     rest = rest.without(signal.into());
                     let now = match signal {
-                        Signal::SIGCHLD => all.child_has_ended(),
+                        Signal::SIGCHLD => all.child_has_ended(about),
                         _ if wrong!(AnotherLastSignalIsUnheard) => Now::Nothing,
                         _ => all.gets(signal, To::Process),
                     };
@@ -588,9 +594,28 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>) -> SignalSet {
         self.all.with(at, |all, _| all.waiting())
     }
-    /// Current blocked signal mask of this thread.
-    pub(crate) fn mask(&self, at: &mut At<'_, Top>) -> SignalSet {
-        self.all.with(at, |all, _| all.held_back)
+    /// What the next handler's frame says that the thread holds back, and what it holds back again after that handler. That's what it
+    /// did before its call, also if the call has [changed](Self::suspends) that for as long as it sleeps.
+    pub(crate) fn frame_mask(&self, at: &mut At<'_, Top>) -> SignalSet {
+        self.all.with(at, |all, _| {
+            let before = all.before.filter(|_| !wrong!(TheOldMaskIsLost));
+            before.unwrap_or(all.held_back)
+        })
+    }
+    /// The thread is about to sleep until a handler runs, and holds back only `these` until then: rt_sigsuspend(2). If one waits
+    /// already that it no longer holds back, it takes that before it sleeps. All of that is one hold, so no signal falls in between.
+    pub(crate) fn suspends(&self, at: &mut At<'_, Top>, these: SignalSet, thread: &Thread<S>) {
+        self.all.with(at, |all, at| {
+            let before = all.held_back;
+            let now = all.changes_mask(MaskChange::Set, these);
+            check(
+                all.before.replace(before).is_none(),
+                "one call sleeps in another",
+            );
+            if now == Now::TakeIt && !wrong!(ASleepOverWhatWaits) {
+                thread.post(at, SIGNAL)
+            }
+        })
     }
     /// The thread takes the next signal that waits for it and does something. The rest go on waiting.
     ///
@@ -627,10 +652,20 @@ impl<S: Sys> OfProcess<S> {
                 process.end_as(at, end(signal));
                 WaitSignal::Ends(signal)
             }
-            Next::Runs { taken, .. } => {
+            Next::Runs(taken) => {
                 all.taken = Some(taken);
                 thread.post(at, SIGNAL);
-                WaitSignal::Runs
+                let rest = all.for_process.without(all.held_back).lowest();
+                let decides = match rest {
+                    Some(next) if wrong!(TheLastSignalDecides) => *all.actions.of(next),
+                    _ => taken.action,
+                };
+                let restarts = decides.flags.has(SigActionFlag::RESTART);
+                WaitSignal::Runs(if restarts {
+                    Then::Again
+                } else {
+                    Then::Interrupted
+                })
             }
         })
     }
@@ -672,6 +707,7 @@ impl<S: Sys> OfProcess<S> {
                 next = next.with(signal.into());
             }
             all.held_back = next.without(SignalSet::unstoppable());
+            all.before = None
         })
     }
     /// Restores the signal mask on `rt_sigreturn`, stripping SIGKILL/SIGSTOP, and posts `SIGNAL`
