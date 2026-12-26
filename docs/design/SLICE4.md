@@ -1103,6 +1103,22 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | **7** | What does 6.12 say where only 7.0 was asked, and what does arm64 say? | 4.0 | what 7.0 said |
 | **8** | How deep is the stack of a farewell, whose word is in a page that has to be copied? | the idle check's marks | the limit of 12 KiB holds |
 
+**Item 1, measured on 26 December** on x86-64: KVM in a virtual machine, 4 CPUs on each side, Docker beside it by turns, medians of 10. In µs for a page, or for a wake. "A1 and A2" are the two changes to `carrick-mem` that take five of ten holds away from a new page (#5146).
+
+| | Docker | carrick | with A1 and A2 |
+|---|---|---|---|
+| 1 thread, pages in order | 0.32 | 0.39 | 0.51 *(Docker 0.47 in that run)* |
+| 4 threads, in order | 0.21 | 0.52 | 0.64 *(Docker 0.30)* |
+| 1 thread, pages apart | 2.08 | 1.53 | 1.45 |
+| **4 threads, apart** | 0.82 | **7.47** | **6.18** |
+| 4 processes, apart | 0.78 | 2.52 | 0.97 |
+| 1 pair of threads, a wake | 6.50 | 4.14 | 4.28 |
+| 4 pairs, a wake | 2.50 | 7.04 | 9.22 |
+
+- **One thread is fast enough. Several threads in one memory are not,** if each touch is a fault of its own. A trace says why: with 4 CPUs a CPU halts and is woken by an interrupt for every third page. The list of mappings is a sleeping lock. It's handed to somebody who sleeps, and until their CPU is awake nobody has any use of it. So **the second remedy of 4.11 comes first: a touch looks with the list shared.** The first and the third don't help here, because neither lets two touches go on at once.
+- **The kernel's one lock is over the 10% of 3.5,** with A1 and A2: 37% of the time with four processes on 4 CPUs, 71% with eight on 8 CPUs, and 47% with four pairs on 8. So it has to be split.
+- *Not measured:* a Mac, bare KVM, `sort`.
+
 **Decided here, and why:**
 
 | Decision | Why |
