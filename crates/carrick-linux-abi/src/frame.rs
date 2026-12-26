@@ -1086,7 +1086,10 @@ pub mod aarch64 {
         // that comes back, only what is in the first is ever looked at: whoever has more records than these is refused before.
         laid_out(PAGE <= FRAME_RECORD_OFFSET && FRAME_LEN <= 2 * PAGE);
         laid_out(
-            UCONTEXT_HEAD_LEN + ESR_SIZE as usize + FPSIMD_SIZE as usize + size_of::<RecordHead>()
+            UCONTEXT_HEAD_LEN
+                .saturating_add(ESR_SIZE as usize)
+                .saturating_add(FPSIMD_SIZE as usize)
+                .saturating_add(size_of::<RecordHead>())
                 <= PAGE,
         );
     };

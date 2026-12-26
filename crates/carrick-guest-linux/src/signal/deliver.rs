@@ -9,7 +9,8 @@ use super::{
     state::{Next, Taken},
 };
 use crate::{
-    Begins, CpuOf, FrameInputs, LinuxRegs, SigreturnFailed, SigreturnStage, SigreturnStep,
+    Begins, CpuOf, FrameInputs, LinuxRegs, RestoreVectors, SigreturnFailed, SigreturnStage,
+    SigreturnStep,
     linux::{Early, LinuxThread},
     regs::FrameSlice,
 };
@@ -350,23 +351,33 @@ where
     }
 }
 
-/// `rt_sigreturn(2)`. Copies each region of the signal frame into the thread's kernel buffer ONCE,
-/// validates every field before changing any state, and only then restores registers, vector state,
-/// alternate stack, and signal mask. Always returns `Early::Moved` or `Early::Dying`.
-pub(crate) fn rt_sigreturn<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early
+/// Why a frame doesn't come back.
+enum NoReturn {
+    Killed,
+    NoMemory,
+    /// SIGSEGV, with this address.
+    Fault(Word),
+}
+impl From<AccessError> for NoReturn {
+    fn from(why: AccessError) -> NoReturn {
+        match why {
+            AccessError::Killed(_) => NoReturn::Killed,
+            AccessError::NoMemory => NoReturn::NoMemory,
+            AccessError::Fault { .. } => NoReturn::Fault(Word::ZERO),
+        }
+    }
+}
+
+/// Copies each region of the frame into `room` once, and validates every field. Nothing has changed yet when it's back.
+fn read_frame<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    room: &mut FrameRoom<S>,
+) -> Result<RestoreVectors, NoReturn>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    let Ok(mut room) = take_room(cx, me) else {
-        end_with_sigsegv(cx, me);
-        return Early::Dying;
-    };
-    let old_sp = cx.regs().sp();
-    let Some(primary) = cx.regs().sigreturn_context() else {
-        me.signal.put_room(&mut cx.at, room);
-        return sigreturn_fault(cx, me, Word::ZERO);
-    };
-
+    const FAULT: NoReturn = NoReturn::Fault(Word::ZERO);
+    let primary = cx.regs().sigreturn_context().ok_or(FAULT)?;
     let mut can_load = None;
     cx.extra(|extra| can_load = Some(<S::A as Arch>::Regs::can_load(extra)));
     let can_load = must(can_load, "whoever asks for the state has it");
@@ -380,36 +391,13 @@ where
     };
     let mut read_into = primary_slice;
     let restore_vectors = loop {
-        match room.read_from((&cx.space, &mut cx.at, &cx.me), read_at, read_into) {
-            Ok(()) => {}
-            Err(AccessError::Killed(_)) => {
-                me.signal.put_room(&mut cx.at, room);
-                return Early::Dying;
-            }
-            Err(AccessError::NoMemory) => {
-                me.signal.put_room(&mut cx.at, room);
-                end_with_sigsegv(cx, me);
-                return Early::Dying;
-            }
-            Err(AccessError::Fault { .. }) => {
-                me.signal.put_room(&mut cx.at, room);
-                return sigreturn_fault(cx, me, Word::ZERO);
-            }
-        }
-        match <S::A as Arch>::Regs::sigreturn_validate(stage, room.view(), can_load) {
-            Ok(SigreturnStep::Ready(vectors)) => break vectors,
-            Ok(SigreturnStep::ReadMore { at, into }) => {
-                let Some(next) = stage.next() else {
-                    me.signal.put_room(&mut cx.at, room);
-                    return sigreturn_fault(cx, me, Word::ZERO);
-                };
-                stage = next;
-                read_at = at;
-                read_into = into;
-            }
-            Err(SigreturnFailed { addr }) => {
-                me.signal.put_room(&mut cx.at, room);
-                return sigreturn_fault(cx, me, addr);
+        room.read_from((&cx.space, &mut cx.at, &cx.me), read_at, read_into)?;
+        let step = <S::A as Arch>::Regs::sigreturn_validate(stage, room.view(), can_load);
+        match step.map_err(|SigreturnFailed { addr }| NoReturn::Fault(addr))? {
+            SigreturnStep::Ready(vectors) => break vectors,
+            SigreturnStep::ReadMore { at, into } => {
+                stage = stage.next().ok_or(FAULT)?;
+                (read_at, read_into) = (at, into);
             }
         }
     };
@@ -418,18 +406,42 @@ where
     // if another process shares the stack page.
     if wrong!(TheFrameIsReadTwice) {
         cx.give_way();
-        if room
-            .read_from((&cx.space, &mut cx.at, &cx.me), primary.at, primary_slice)
-            .is_err()
-        {}
+        let again = room.read_from((&cx.space, &mut cx.at, &cx.me), primary.at, primary_slice);
+        if again.is_err() {}
     }
+    Ok(restore_vectors)
+}
 
-    // All checks passed: infallibly commit registers, vector state, alternate stack, and mask.
-    let ready = cx.regs().sigreturn_apply_regs(room.view());
-    cx.extra(|extra| {
-        <S::A as Arch>::Regs::sigreturn_apply_extra(extra, room.view(), restore_vectors);
+/// `rt_sigreturn(2)`. Copies each region of the signal frame into the thread's kernel buffer ONCE,
+/// validates every field before changing any state, and only then restores registers, vector state,
+/// alternate stack, and signal mask. Always returns `Early::Moved` or `Early::Dying`.
+pub(crate) fn rt_sigreturn<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let Ok(mut room) = take_room(cx, me) else {
+        end_with_sigsegv(cx, me);
+        return Early::Dying;
+    };
+    let old_sp = cx.regs().sp();
+    let ready = read_frame(cx, &mut room).map(|restore_vectors| {
+        // All checks passed: infallibly commit registers, vector state, alternate stack, and mask.
+        let ready = cx.regs().sigreturn_apply_regs(room.view());
+        cx.extra(|extra| {
+            <S::A as Arch>::Regs::sigreturn_apply_extra(extra, room.view(), restore_vectors);
+        });
+        ready
     });
     me.signal.put_room(&mut cx.at, room);
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(NoReturn::Killed) => return Early::Dying,
+        Err(NoReturn::NoMemory) => {
+            end_with_sigsegv(cx, me);
+            return Early::Dying;
+        }
+        Err(NoReturn::Fault(addr)) => return sigreturn_fault(cx, me, addr),
+    };
 
     let check_sp = match (
         CpuOf::<S>::ALTSTACK_ON_SIGRETURN,
