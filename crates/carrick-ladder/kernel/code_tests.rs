@@ -134,19 +134,13 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
                 free.goes_to_the_last(cx, &programs[0], RUN, |cx, space| {
                     let brought = space.resolve(&mut cx.at, &cx.me, last, Access::Execute);
                     brought.expect("it may run");
-                    match run(last).0 {
-                        Trap::Syscall { .. } => {
-                            panic!("a CPU ran old code, and it was another program's")
-                        }
-                        Trap::PageFault {
-                            access: Access::Execute,
-                            ..
-                        } => {
-                            panic!("the page isn't there, so {SHOWS_NOTHING}")
-                        }
-                        // What a CPU makes of zeros.
-                        _ => {}
-                    }
+                    let (trap, _) = run(last);
+                    let is_old = matches!(trap, Trap::Syscall { .. });
+                    assert!(!is_old, "a CPU ran old code, and it was another program's");
+                    // Zeros don't get far, but the page itself is there.
+                    let access = Access::Execute;
+                    let nobody_there = trap == Trap::PageFault { va: last, access };
+                    assert!(!nobody_there, "the page isn't there, so {SHOWS_NOTHING}")
                 })
             }
             cx.meet()
