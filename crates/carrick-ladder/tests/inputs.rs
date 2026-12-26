@@ -13,7 +13,7 @@ use carrick_ladder::{
         CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, ROOM, Slow, THERE, WAIT, boot, boot_with,
         code, in_pieces, kill, launch, launch_as, only_one_is_at, refused, stop,
     },
-    toy::{COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
+    toy::{AWAIT, COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
 use carrick_mem::{
     Allowed, Goes, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
@@ -462,6 +462,38 @@ fn a_read_that_mustnt_wait_beside_one_that_waits() {
         host.brings(recv, b"for whoever waits");
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.closed.concat(), b"1for whoeve");
+        assert_eq!(slow.news, [LOADED, (1, EXITED)]);
+        stop(host)
+    })
+}
+/// Whoever waits for bytes and reads none asks the host itself. Somebody else may have read all that had come, and nobody has wanted any
+/// since. The bytes are there for a read then, and the end stays.
+#[test]
+fn a_wait_for_bytes_asks_the_host() {
+    alone("a_wait_for_bytes_asks_the_host", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(ROOM));
+        let awaits = Step::Call([AWAIT, 0, 0]);
+        let steps = [
+            awaits,
+            awaits,
+            copy(BUFFER, 100),
+            awaits,
+            copy(BUFFER, 100),
+            awaits,
+            Step::Until { back: 1, n: 0 },
+            awaits,
+            copy(BUFFER, 100),
+            LEAVE,
+        ];
+        launch(&mut host, 1, [1, 2, 0], &code(&steps));
+        for bytes in [&b"one "[..], b"two", b""] {
+            let recv = slow.keep_the_recv(&mut host);
+            host.brings(recv, bytes)
+        }
+        slow.serve(&mut host, |slow, request| {
+            assert!(!is_recv(slow, request), "nobody asks behind the end")
+        });
+        assert_eq!(slow.closed.concat(), b"one two");
         assert_eq!(slow.news, [LOADED, (1, EXITED)]);
         stop(host)
     })

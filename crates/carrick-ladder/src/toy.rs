@@ -12,7 +12,7 @@ use carrick_sync::{
     Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
     Top, Until,
 };
-use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, index, sent, wrong};
+use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, index, sent, stop, wrong};
 use core::{
     convert::Infallible,
     fmt::Write,
@@ -72,6 +72,8 @@ pub const COPY_NOW: u64 = 16;
 ///
 /// Nobody refuses too much. The thread runs over the end of its stack then, as with a mistake in the kernel.
 pub const GO_DOWN: u64 = 17;
+/// Takes nothing. Sleeps until standard input has bytes or ends, and leaves them there. The answer is 1, or 0 at the end.
+pub const AWAIT: u64 = 18;
 /// Nothing else in a machine's memory has many of these in a row.
 pub const MARK: u64 = 0x5bad_57ac_c0de_d017;
 /// The stack below begins 32 KiB below the top of this one, and has 16. So the lowest byte of such a frame would be in there.
@@ -476,6 +478,20 @@ impl<S: Sys> ToyThread<S> {
         let some = by.split_at(n).ok_or(Refusal::BadAddress)?.0;
         self.write_line(cx, out, some, 1)
     }
+    fn await_bytes(
+        &self,
+        cx: &mut Cx<'_, S>,
+        input: &Option<Ref<Stream<S>>>,
+    ) -> Result<u64, Early> {
+        let input = input.as_ref().ok_or(Refusal::NoInput)?;
+        let found = input.wait_for_bytes(&mut cx.at, &cx.me, Until::default());
+        match found.map_err(StreamEnd::from)? {
+            Found::Bytes { .. } => Ok(1),
+            Found::Over => Ok(0),
+            Found::Broken(_) => Err(Refusal::NoInput.into()),
+            Found::Nothing => stop("it has waited for something"),
+        }
+    }
     /// Whoever else is about to go to sleep needs no word from us, and nobody tells us once all of them do. So this looks
     /// again and again, as `meet` does.
     fn count(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
@@ -681,6 +697,7 @@ where
             WRITE_NOW => range.and_then(|line| self.write_now(cx, out, line)),
             COPY => range.and_then(|by| self.copy(cx, [input, out], by, true)),
             COPY_NOW => range.and_then(|by| self.copy(cx, [input, out], by, false)),
+            AWAIT => self.await_bytes(cx, input),
             EXIT => {
                 return cx.end_process(End {
                     how: How::Exited,
