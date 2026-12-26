@@ -19,7 +19,7 @@
 //!
 //! For all that there's a copy of the tables beside RAM, which has what a CPU finds. And a program runs what was
 //! in its frame when somebody last published that as code.
-use super::{here, machine, place};
+use super::{Host, here, machine, place};
 use crate::one_each::{OneEach, Place};
 use carrick_arch::*;
 use carrick_machine::GuestRam;
@@ -416,6 +416,7 @@ pub(super) unsafe fn new_root(table: Frame) -> FakeRoot {
 /// # Safety
 /// As [`Arch::activate`].
 pub(super) unsafe fn activate(root: &FakeRoot) {
+    machine().stop_if_held(Host::ACTIVATES + u64::from(here().0), 1);
     // Only the first time, so that it doesn't tell a CPU what others have done.
     if !root.used.load(Relaxed) {
         let mut spaces = spaces();

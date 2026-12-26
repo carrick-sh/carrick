@@ -233,9 +233,11 @@ fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
 pub(crate) fn has_only_old_code<S: Sys>(
     space: &Space<S>,
     cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    mut code: NewCode,
 ) -> Result<bool, Killed> {
-    let mut code = new_code(cx, me);
+    if wrong!(NewCodeIsAlwaysWelcome) {
+        code = NewCode::May;
+    }
     if !wrong!(TheOldMemoryCounts) {
         code = code.in_new_memory()
     }

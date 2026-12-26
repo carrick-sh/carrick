@@ -164,8 +164,9 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
     ) -> Result<(), AccessError> {
         self.copy(at, me, Ours::Put(*from))
     }
-    /// All of `from`, or nothing: a number, which Linux writes in one go. It may begin in one page and end in the next. So that one is
-    /// made ready before the first byte goes there. If the first page is missing, the copy ends before it has begun.
+    /// All of `from`, or nothing: a number, which Linux writes in one go. It may begin in one page and end in the next. Both pages
+    /// are made ready before the first byte goes there, the first page first: if that one is missing or read-only, the second stays
+    /// untouched.
     ///
     /// Another thread may take the second page away in between. Then the program has the first bytes, and that is its own doing.
     pub fn put_whole<H: MayWaitForever>(
@@ -179,9 +180,20 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         let page = |of: u64| of / PAGE as u64;
         let last = self.piece.start + (from.len() as u64).saturating_sub(1);
         if page(last) != page(self.piece.start) && !wrong!(HalfANumberIsThere) {
+            let first = must(
+                UserVa::new(self.piece.start),
+                "all of the range is in the user half",
+            );
             let last = must(UserVa::new(last), "all of the range is in the user half");
-            let ready = self.space.resolve(at, me, last, Access::Write);
-            ready.map_err(|why| not_copied(why, self.done))?
+            let order = if wrong!(TheSecondPageComesFirst) {
+                [last, first]
+            } else {
+                [first, last]
+            };
+            for page in order {
+                let ready = self.space.resolve(at, me, page, Access::Write);
+                ready.map_err(|why| not_copied(why, self.done))?;
+            }
         }
         self.put(at, me, from)
     }

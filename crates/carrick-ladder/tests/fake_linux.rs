@@ -6346,3 +6346,152 @@ fn a_group_without_its_leader() {
         in_this_order(all, begins, &[SECOND, FIRST])
     })
 }
+/// A call that writes one word across an unmapped first page and an untouched second page returns EFAULT even when no
+/// memory is free, without allocating the second page or killing the process.
+#[test]
+fn a_whole_write_faults_on_its_first_page_without_memory() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.asks([TIME, FAR - 4, 0], Errno::EFAULT.into());
+    all.ends();
+    alone(
+        "a_whole_write_faults_on_its_first_page_without_memory",
+        || without_memory_from(SECOND, &program(&all.0, begins.0)),
+    )
+}
+/// `ppoll` with a time of `{0, 0}` never writes the time back, whether it finds a ready descriptor or fails with EINVAL or
+/// EFAULT. So a forked child whose time lies on a copy-on-write page isn't killed when no memory is free.
+#[test]
+fn ppoll_with_zero_time_leaves_its_time_alone() {
+    let far = u32::try_from(FAR).expect("half a register");
+    let own = u32::try_from(OWN).expect("half a register");
+    let warm_time = u32::try_from(OWN + 16).expect("half a register");
+    let unmapped = u32::try_from(FAR - PAGE as u64).expect("half a register");
+    let ready_fd = 1u64 | (4u64 << 32); // fd 1, POLLOUT
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Load(FAR));
+    all.0.push(Step::Store(OWN, ready_fd));
+    all.0.push(Step::Store(OWN + 16, 0));
+    all.0.push(Step::Store(OWN + 24, 0));
+    // Warm up the small slabs that `LongList` uses for one entry, so only a write to `FAR` would need a frame.
+    all.asks([PPOLL, with_a_third(own, warm_time), 1], bytes(1));
+    all.comes_to(SECOND);
+    all.asks([PPOLL, with_a_third(own, far), 1], bytes(1));
+    all.asks(
+        [PPOLL, with_a_third(0, far), 1_000_000],
+        Errno::EINVAL.into(),
+    );
+    all.asks(
+        [PPOLL, with_a_third(unmapped, far), 1],
+        Errno::EFAULT.into(),
+    );
+    all.ends();
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(FAR + 8, 0));
+    all.comes_to(FIRST);
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("ppoll_with_zero_time_leaves_its_time_alone", || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}
+/// `ppoll` with a non-zero time writes it back after looking at the list — on a ready descriptor, on EINVAL (too many
+/// descriptors), and on EFAULT (bad list), though not when the signal mask fails before the list is looked at. On a
+/// copy-on-write page without free memory, the write-back kills the child with SIGKILL.
+#[test]
+fn ppoll_with_nonzero_time_writes_it_back() {
+    let far = u32::try_from(FAR).expect("half a register");
+    let own = u32::try_from(OWN).expect("half a register");
+    let warm_time = u32::try_from(OWN + 16).expect("half a register");
+    let unmapped = u32::try_from(FAR - PAGE as u64).expect("half a register");
+    let ready_fd = 1u64 | (4u64 << 32); // fd 1, POLLOUT
+
+    let cases: [(&str, [u64; 3], bool); 4] = [
+        ("ready", [PPOLL, with_a_third(own, far), 1], true),
+        (
+            "too many descriptors",
+            [PPOLL, with_a_third(0, far), 1_000_000],
+            true,
+        ),
+        ("bad list", [PPOLL, with_a_third(unmapped, far), 1], true),
+        (
+            "bad mask length",
+            [
+                with_a_fifth(PPOLL, 7),
+                with_a_third(0, far),
+                with_a_fourth(0, own),
+            ],
+            false,
+        ),
+    ];
+    alone("ppoll_with_nonzero_time_writes_it_back", || {
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        let thief = [
+            Step::Load(HERE),
+            Step::Call([TAKE, 0, 0]),
+            Step::Load(THERE),
+            Step::Call([GIVE, 0, 0]),
+        ];
+        for (round, (what, call, writes)) in cases.into_iter().enumerate() {
+            let mut all = Family::new();
+            let child = all.here();
+            all.0.push(Step::Load(FAR));
+            all.0.push(Step::Store(OWN, ready_fd));
+            all.0.push(Step::Store(OWN + 16, 0));
+            all.0.push(Step::Store(OWN + 24, 0));
+            all.asks([PPOLL, with_a_third(own, warm_time), 1], bytes(1));
+            all.comes_to(SECOND);
+            if writes {
+                all.0.push(Step::Call(call));
+            } else {
+                all.asks(call, Errno::EINVAL.into());
+            }
+            all.ends();
+
+            let begins = all.here();
+            all.0.push(Step::Store(FAR, 5));
+            all.0.push(Step::Store(FAR + 8, 0));
+            all.comes_to(FIRST);
+            all.forks(child, 2);
+            if writes {
+                all.waits_for_one_that(2, SIGKILL);
+            } else {
+                all.waits_for_a_good_one(2);
+            }
+            all.ends();
+
+            let (linux_job, thief_job) = (round as u32 * 2 + 1, round as u32 * 2 + 2);
+            [FIRST, SECOND, HERE, THERE]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_linux(&mut host, linux_job, [0, 1, 0], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            launch(&mut host, thief_job, [0; 3], &code(&thief));
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(HERE);
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert!(
+                slow.news.contains(&(linux_job, EXITED)),
+                "ppoll with 5s ({what}): {:?}",
+                slow.news
+            );
+            host.let_go(THERE);
+            slow.serve(&mut host, |_, _| ());
+            assert!(slow.news.contains(&(thief_job, EXITED)));
+            slow.news.clear();
+        }
+        stop(host)
+    })
+}

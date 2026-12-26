@@ -608,6 +608,12 @@ carrick_wire::mistakes! {
         says "how far it got in all pieces"];
     /// A number that begins in front of a hole goes there as far as it can.
     HalfANumberIsThere => ["carrick-ladder programs_from_the_manuals" says "half_there: not as on Linux"];
+    /// A number that straddles a page edge makes the second page ready before checking the first.
+    TheSecondPageComesFirst => [
+        "carrick-ladder a_whole_write_checks_the_first_page_first"
+            says "unmapped first page under no memory: got Err(NoMemory)",
+        "carrick-ladder a_whole_write_faults_on_its_first_page_without_memory"
+            says "how: OutOfMemory"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.
