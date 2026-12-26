@@ -5,10 +5,16 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(4)),
+            cpus: Cpus::Two("it goes from one to the other"),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what the call has said, and goes on",
+            ),
             ..Facts::of(Case::plain("rseq"))
         },
         Facts {
             due: Due::With(Slice(4)),
+            cpus: Cpus::Two("somebody moves it from one to the other"),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",

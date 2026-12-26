@@ -112,15 +112,16 @@ extern "C" fn the_other_one(_: u64) {
 }
 
 fn main(start: Start) {
-    let more = match start.part {
-        b"" => 2,
+    let may_use = || cpus().iter().map(|some| some.count_ones()).sum::<u32>() as usize;
+    match start.part {
+        b"" => {}
         b"one" => {
             stays_on_one();
-            2
+            say(b"so many CPUs it may use now: ", may_use() as i64)
         }
         _ => no_such_part(),
-    };
-    let count = more + cpus().iter().map(|some| some.count_ones()).sum::<u32>() as usize;
+    }
+    let count = 2 + may_use();
     if count > MOST {
         stop(b"  so many CPUs are a surprise: ", count as i64)
     }
@@ -170,10 +171,16 @@ fn main(start: Start) {
     say(b"  a child says a number and one more, up to ", number);
     let child = fork();
     if child == 0 {
-        // Its parent's threads aren't here. It has some of its own, and ends with them.
+        // Its parent's threads aren't here. It has some of its own, and ends with them once each has had a turn.
+        for far in &FAR[..count] {
+            far.store(0, Ordering::Relaxed)
+        }
         for which in 0..count {
             Thread::new(computes, which as u64);
         }
+        sleeps_until(b"  one of the child's never begins ", || {
+            far().all(|far| far != 0)
+        });
         exit(4)
     }
     ended(child, 4);

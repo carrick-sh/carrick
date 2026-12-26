@@ -13,7 +13,7 @@
 //! - `rseq sequence` asks when a sequence is left. It's an endless loop, so nothing else ends it.
 //! - `rseq signal` asks what a handler makes of a sequence.
 //!
-//! It needs two CPUs.
+//! The first two need two CPUs.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -45,15 +45,15 @@ struct Area {
     _nothing: u32,
 }
 impl Area {
-    /// As the page says that a program should leave it.
+    /// As the page says that a program should leave it. What only the kernel writes begins with a number that it never says.
     const fn new() -> Area {
         Area {
             cpu_at_first: AtomicU32::new(0),
             cpu: AtomicU32::new(u32::MAX),
             sequence: AtomicU64::new(0),
             flags: AtomicU32::new(0),
-            node: AtomicU32::new(0),
-            concurrency: AtomicU32::new(0),
+            node: AtomicU32::new(u32::MAX),
+            concurrency: AtomicU32::new(u32::MAX),
             _nothing: 0,
         }
     }
@@ -86,15 +86,15 @@ static ANOTHER: Area = Area::new();
 
 /// Room for the numbers of 8,192 CPUs.
 type Cpus = [u64; 128];
-/// The two lowest CPUs that this thread may use.
+/// The two lowest CPUs that this thread may use, and how many there are.
 #[track_caller]
-fn two_cpus() -> [u32; 2] {
+fn two_cpus() -> ([u32; 2], u32) {
     let mut set: Cpus = [0; 128];
     let args = [0, size_of::<Cpus>() as u64, set.as_mut_ptr() as u64];
     must(call(GETAFFINITY, args));
     let mut all = (0..8192).filter(|cpu| set[cpu / 64] & 1 << (cpu % 64) != 0);
     match (all.next(), all.next()) {
-        (Some(one), Some(other)) => [one as u32, other as u32],
+        (Some(one), Some(other)) => ([one as u32, other as u32], 2 + all.count() as u32),
         _ => stop(b"  it needs two CPUs ", -1),
     }
 }
@@ -115,7 +115,7 @@ fn runs_on() -> [u32; 2] {
 }
 
 fn registered() {
-    let cpus = two_cpus();
+    let (cpus, count) = two_cpus();
     goes_to(0, cpus[0]);
     let at = AREA.at();
     title(b"what can't be registered");
@@ -142,7 +142,7 @@ fn registered() {
     // Nobody else runs in this memory. "The concurrency IDs will be values close to 0."
     say(
         b"    mm_cid is below the number of CPUs ",
-        (AREA.concurrency.load(Ordering::Relaxed) < 8192).into(),
+        (AREA.concurrency.load(Ordering::Relaxed) < count).into(),
     );
     goes_to(0, cpus[1]);
     AREA.say(b"  on the second one", cpus[1]);
@@ -188,6 +188,8 @@ fn registered() {
     Thread::new(registers, 0).join();
     say(b"  the first thread still has it ", AREA.registers());
 
+    // The first CPU may be number 0, and then its number is no answer.
+    goes_to(0, cpus[1]);
     title(b"it goes at last");
     say(b"  it says ", AREA.unregisters());
     say(
@@ -211,7 +213,8 @@ fn a_new_program(start: &Start) -> ! {
     again(start.path, c"after")
 }
 
-// The sequence: it adds one to a number, for ever, or as good as. x86-64 has the arguments in rdi and rsi, arm64 in x0 and x1.
+// The sequence: it adds one to a number, for ever, or as good as. x86-64 has the arguments in rdi and rsi, arm64 in x0 and x1. In it
+// is a place behind a signature too, for whoever goes on there.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl goes_round",
@@ -219,6 +222,10 @@ core::arch::global_asm!(
     "mov [rsi], rdx",
     ".globl goes_round_from",
     "goes_round_from:",
+    "jmp goes_on_within",
+    ".long 0x5ca1ab1e",
+    ".globl goes_on_within",
+    "goes_on_within:",
     "inc qword ptr [rdi]",
     "cmp [rdi], rcx",
     "jb goes_round_from",
@@ -239,6 +246,10 @@ core::arch::global_asm!(
     "str x2, [x1]",
     ".globl goes_round_from",
     "goes_round_from:",
+    "b goes_on_within",
+    ".long 0x5ca1ab1e",
+    ".globl goes_on_within",
+    "goes_on_within:",
     "ldr x4, [x0]",
     "add x4, x4, #1",
     "str x4, [x0]",
@@ -259,6 +270,7 @@ unsafe extern "C" {
     /// If the kernel ends the sequence, this comes back with 1.
     fn goes_round(number: *const AtomicU64, place: *const AtomicU64, which: u64, most: u64) -> u64;
     fn goes_round_from();
+    fn goes_on_within();
     fn goes_round_to();
     fn goes_on_here();
 }
@@ -296,6 +308,20 @@ fn is_ended(area: &Area, which: u64) -> bool {
 fn at(sequence: &Sequence) -> u64 {
     &raw const *sequence as u64
 }
+/// The same until this has happened too. Somebody else on this machine may want this CPU before that: then the sequence is ended as well,
+/// and begins again. What hasn't happened after a minute never does.
+#[track_caller]
+fn is_ended_by(what: &[u8], has_happened: impl Fn() -> bool, sequence: &Sequence) -> bool {
+    let end = time_by(MONOTONIC) + 60_000_000_000;
+    let mut is_so = is_ended(&AREA, at(sequence));
+    while is_so && !has_happened() {
+        if time_by(MONOTONIC) > end {
+            stop(what, -1)
+        }
+        is_so = is_ended(&AREA, at(sequence))
+    }
+    is_so
+}
 
 extern "C" fn computes(_: u64) {
     loop {
@@ -322,7 +348,7 @@ fn a_child(words: &[u8], sequence: u64) {
 }
 fn sequences() {
     no_core_dumps();
-    let cpus = two_cpus();
+    let (cpus, _) = two_cpus();
     goes_to(0, cpus[0]);
     let sequence = Sequence::new();
 
@@ -341,11 +367,8 @@ fn sequences() {
     WHERE.store(cpus[1], Ordering::SeqCst);
     let thread = Thread::new(moves, 0);
     until(|| IS_THERE.load(Ordering::SeqCst) == 1);
-    // Somebody else on this machine may want this CPU before that. Then it's ended too, and begins again.
-    let mut is_so = is_ended(&AREA, at(&sequence));
-    while is_so && AREA.cpu.load(Ordering::Relaxed) != cpus[1] {
-        is_so = is_ended(&AREA, at(&sequence))
-    }
+    let is_there = || AREA.cpu.load(Ordering::Relaxed) == cpus[1];
+    let is_so = is_ended_by(b"  nobody has moved it ", is_there, &sequence);
     say_ended(is_so, &AREA);
     AREA.say(b"  it runs on the second one now", cpus[1]);
     thread.join();
@@ -368,8 +391,13 @@ fn sequences() {
     // Another version, a flag that nobody has or a length that goes round the end isn't asked: Linux 6.12 ends such a program, and
     // Linux 7.0 takes the sequence like any other.
     let wrong: [(&[u8], fn(&mut Sequence)); 3] = [
-        (b"  goes on where no signature is ", |one| one.goes_on += 1),
-        (b"  goes on in the sequence ", |one| one.goes_on = one.from),
+        // Whoever goes on there all the same ends with 1.
+        (b"  goes on where no signature is ", |one| {
+            one.goes_on = goes_round_to as *const () as u64
+        }),
+        (b"  goes on in the sequence ", |one| {
+            one.goes_on = goes_on_within as *const () as u64
+        }),
         (b"  goes on nowhere ", |one| one.goes_on = NOWHERE),
     ];
     for (words, makes_wrong) in wrong {
@@ -403,11 +431,8 @@ fn signals() {
     must(AREA.registers());
     title(b"a signal comes in the middle of a sequence, and has a handler");
     let thread = Thread::new(sends, 0);
-    // Somebody else on this machine may want this CPU before that. Then it's ended too, and begins again.
-    let mut is_so = is_ended(&AREA, at(&sequence));
-    while is_so && IN_HANDLER.load(Ordering::SeqCst) == -1 {
-        is_so = is_ended(&AREA, at(&sequence))
-    }
+    let has_come = || IN_HANDLER.load(Ordering::SeqCst) != -1;
+    let is_so = is_ended_by(b"  no signal has come ", has_come, &sequence);
     say_ended(is_so, &AREA);
     say(
         b"    it was 0 in the handler ",
