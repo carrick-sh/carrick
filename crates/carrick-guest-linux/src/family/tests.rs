@@ -383,6 +383,17 @@ fn many_numbers_hold_nobody_up() {
                 assert!(steps <= limit, "too many steps in one hold: {steps} past {many} numbers");
                 assert_eq!(steps, exactly, "steps past {many} numbers");
                 taken.push(child);
+                last_was(at, HIGHEST);
+                let (thread, thread_steps) = Fake::longest_hold(|| {
+                    first.expects_a_thread(at, Begins::AtOnce).ok().expect("a thread number")
+                });
+                assert_eq!(thread.tid(), Tid::first_of(pid(AND_THEN + many + 1)));
+                assert!(
+                    thread_steps <= limit,
+                    "too many steps in one hold: {thread_steps} past {many} numbers for a thread"
+                );
+                assert_eq!(thread_steps, exactly, "thread steps past {many} numbers");
+                first.never_comes_a_thread(at, thread);
                 taken.into_iter()
                     .for_each(|child| first.never_comes(at, child));
                 Member::never_ran(&first, &mut at.lend());
