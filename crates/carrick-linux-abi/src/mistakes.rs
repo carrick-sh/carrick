@@ -298,8 +298,37 @@ carrick_wire::mistakes! {
     WholeRegistersLieAnywhere => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "whole registers, 16 bytes behind",
         "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// A handler has taken a kind of registers out of its frame, in the word that is the kernel's own. It comes back all the same.
+    NobodyAsksWhichKinds => [
+        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
+        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+    /// A frame has no SSE, and its `MXCSR` comes back all the same.
+    TheFramesMxcsrAlwaysCounts => [
+        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
+        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+    /// `rt_sigreturn` refuses a frame for a value of `MXCSR` that nobody would load.
+    AnUnusedMxcsrIsRefused => [
+        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and an MXCSR that no CPU takes",
+        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+    /// A frame has no kind that needs `MXCSR`, and then its last mark is missing. So all of `fxsave` counts, and nobody has looked at that
+    /// value. The program goes on without the bits that its CPU doesn't know, and on Linux it gets SIGSEGV.
+    AnImpossibleMxcsrIsTaken => [
+        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "without the last mark, and no CPU takes its MXCSR",
+        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame's registers have lost their end, so only the first 512 bytes count, and `rt_sigreturn` wants them where whole ones lie.
     RegistersWithoutAnEndAreWhole => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "some without an end, 16 bytes behind",
         "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+    /// A program may ask for groups with a negative room.
+    LessThanNoRoomIsRoom => [
+        "carrick-linux-abi how_much_room_there_is_for_groups" says "room for -1 groups",
+        "carrick-ladder programs_from_the_manuals" says "getgroups: not as on Linux"];
+    /// socket(2) takes flags that Linux doesn't know, and only then looks for the family.
+    ASocketTakesAnyFlag => [
+        "carrick-linux-abi only_two_flags_stand_beside_a_type" says "a type of 0x10",
+        "carrick-ladder programs_from_the_manuals" says "no_sockets: not as on Linux"];
+    /// A program hears that it could write to an image, and finds out otherwise.
+    AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
+    /// The size of a file system is in bytes, and Linux counts blocks.
+    BlocksAreBytes => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 4096 bytes"];
 }

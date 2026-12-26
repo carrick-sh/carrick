@@ -58,6 +58,11 @@ x86-64:
 - **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
   real Linux.
 
+- **Programs of Debian 13 and Alpine 3.25,** from their official images: `sh`, `bash`, perl, and
+  small ones such as `seq`, `sort`, `head` and `grep` say the same as under Docker. So does a
+  shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
+  most of those go on without it.
+
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
 the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
@@ -140,6 +145,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`faccessat2`:** The same.
 
+- **`statfs`:** All of it. A path leads where it does for `stat`. See "Different on purpose" for what an image calls itself.
+
+- **`fstatfs`:** The same for a descriptor. A pipe is on the file system of all pipes, as on Linux, and so are an input and an output, unless they are the null device.
+
 - **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
 
 - **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
@@ -149,6 +158,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`poll`, only on x86-64:** Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most.
 
 - **`ppoll`:** The same. The signal mask changes nothing yet.
+
+- **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL.
+
+- **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
 
 - **`brk`:** All of it.
 
@@ -161,6 +174,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`mremap`:** All of it.
 
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
+
+- **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it.
 
 - **`getrandom`:** All of it. All the bytes always come at once. Linux may stop in the middle of a long one when a signal comes, and answers how many there are *(asked by hand, Linux 7.0 on x86-64: some 7.6 MB of 512 MiB after 20 ms, with `SA_RESTART` and without)*. Here the handler runs behind the whole call.
 
@@ -207,6 +222,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`getgid`:** The same.
 
 - **`getegid`:** The same.
+
+- **`getgroups`:** All of it. A program is in root's group and in no other: see "Different for now".
 
 - **`setuid`:** Only to 0, and that changes nothing. ENOSYS for any other user. The number 2^32 - 1 is no user, and EINVAL.
 
@@ -309,9 +326,10 @@ Real Linux has answered all of that: `cuts`, `cut_short` and `first_wait` in `cr
 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
 can map. It also takes along what the image says about how to start its program, and that is
-["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
-tried so far, and most others still ask for something that is missing. On arm64 nobody has run a
-program of Debian's or Alpine's image on carrick yet.
+["How an image's program is started"](#how-an-images-program-is-started). The shells of
+Debian and Alpine and their small programs were tried so far, and many others still ask for something
+that is missing: ["Which programs start"](#which-programs-start) says more. On arm64
+nobody has run a program of Debian's or Alpine's image on carrick yet.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -553,7 +571,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A pipe that has nothing in it isn't readable.
 
 - **An answer whose end is in a bad address, on arm64.**
-  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl`, `FIONREAD`, `PR_GET_PDEATHSIG` and `PR_GET_CHILD_SUBREAPER` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl`, `FIONREAD`, `PR_GET_PDEATHSIG` and `PR_GET_CHILD_SUBREAPER` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday`, `waitid` and `getgroups`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
   *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
 
 - **A child gets both ends of a new pipe, or neither.**
@@ -636,6 +654,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Its size in whole pages. A folder has 4,096 bytes. In Docker both depend on the host's file system.
   *Why:* It's the same on every host.
 
+- **What `statfs` says of an image.**
+  Its kind is a number of our own, `0x63617272`. Its size is that of the packed image, it counts all files, folders and links, and nothing in it is free. Its flags say that nobody can write there and that no reading changes a time. In Docker an image is an overlayfs, `0x794c7630`, as large as the host's disk, and `/dev` is a tmpfs of its own.
+  *Why:* No kind of Linux's is like this one, and a program that goes by the kind could rely on something that isn't there. A number that it doesn't know tells it to rely on nothing. `tail -f` of Debian treats it as it treats overlayfs, and looks again and again *(Linux 6.12)*. `stat -f` prints the number.
+
 - **Whoever is next at a pipe looks before it sleeps.**
   Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back.
   *Why:* Nobody has to pass a wake on to the next one, so none can be lost.
@@ -645,7 +667,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each number is closed once, and a file closes with the last of them.
 
 - **New memory comes in groups.**
-  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched. Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
+  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched, and `mincore` says of them that they are in memory. Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
@@ -761,6 +783,12 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Every program is root, and stays root.**
   `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user.
+
+- **Every program is only in root's group.**
+  Docker also reads the image's `/etc/group`, and puts root into each group that names it. In Debian's image that is none, so `getgroups` says the same. In Alpine's image there are ten more, such as `bin` and `wheel`. A program can't tell by what it may do, because root may do it anyway.
+
+- **No sockets.**
+  A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
 
 - **What `sysinfo` says when several containers share a machine.**
   It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.

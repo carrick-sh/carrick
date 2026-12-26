@@ -358,6 +358,43 @@ impl Stumbles {
             end => Err(format!("it was killed there, and its end is {end:?}")),
         }
     }
+    /// Kills `program` once a thread reaches `place`, or verifies it finished cleanly as on Linux
+    /// if a multi-process race ended before reaching `place`. Returns `Ok(true)` if killed there.
+    fn kills_at(&mut self, program: &Program, place: Place) -> Result<bool, String> {
+        self.test().begin(Stumble::WaitOnce, Spots::Late(place));
+        let running = program.runs_in(&self.machine).map_err(last_words)?;
+        let next = self.launches + 1;
+        let mut machine = self.gets_on();
+        let is_stuck = || machine.looks(Instant::now(), Work(self.work()));
+        until(&self.machine, is_stuck, || {
+            self.test().got_there() || self.test().is_quiet_after(next)
+        })
+        .map_err(|why| format!("it hasn't got there: {why}"))?;
+        if self.test().got_there() {
+            running.kill().map_err(last_words)?;
+            let ran = self.ends(Ok(running), false)?;
+            match ran.end {
+                Ok(output) if output.end.how == How::Killed => {
+                    self.leaves_nothing()?;
+                    let deepest = self.test().deepest();
+                    if deepest > DEEP {
+                        return Err(format!(
+                            "a thread used {deepest} bytes of its stack, and nobody should use more than {DEEP}"
+                        ));
+                    }
+                    let next = self.greets(Stumble::WaitOnce);
+                    next.map_err(|why| format!("the next program: {why}"))?;
+                    Ok(true)
+                }
+                end => Err(format!("it was killed there, and its end is {end:?}")),
+            }
+        } else {
+            let ran = self.ends(Ok(running), false)?;
+            ran.is_as_on_linux(program)?;
+            self.leaves_nothing()?;
+            Ok(false)
+        }
+    }
     /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
     /// needs this machine any more. Everybody who waits for something in it hears so now.
     fn gives_up(&self) -> String {
@@ -1623,6 +1660,149 @@ fn a_kill_ends_an_exec_at_each_wait() {
         }
         println!("it was killed at {kills} places");
         assert!(kills > 1, "an `execve` waits for more than its `narrow`")
+    })
+}
+/// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),
+/// checking that each kill ends the container, leaves nothing behind, stays under `DEEP`, and
+/// lets the next program run cleanly.
+fn kill_at_each_wait(programs: &[Program]) {
+    let only = env::var("CARRICK_ONLY").ok();
+    let wrong = side_by_side(programs, |_, program| {
+        if only.as_ref().is_some_and(|only| only != program.name) {
+            return Vec::new();
+        }
+        let cpus = if ON_TWO.contains(&program.name) { 2 } else { 1 };
+        let mut test = Stumbles::new(cpus);
+        let its = match test.looks_at(program, Stumble::WaitOnce, 0) {
+            Ok(its) => its,
+            Err(why) => return vec![format!("{}: nothing happens to it: {why}", program.name)],
+        };
+        let places: Vec<_> = its
+            .kinds
+            .iter()
+            .map(|turns| turns.first)
+            .filter(|place| !place.is_of_a_launch())
+            .collect();
+        if places.is_empty() {
+            return vec![format!("{}: has no non-launch wait places", program.name)];
+        }
+        if program.name == "folder_numbers"
+            && !its.kinds.iter().any(|t| {
+                matches!(
+                    t.kind.doing,
+                    Doing::Call(n) if matches!(call(n), Call::Openat | Call::Fstat)
+                )
+            })
+        {
+            return vec!["folder_numbers has no file waits".into()];
+        }
+        if program.name == "one_position"
+            && !its
+                .kinds
+                .iter()
+                .any(|t| t.kind.doing == Doing::Fault && t.first.step >= 2)
+        {
+            return vec!["one_position has no object-page waits".into()];
+        }
+        let (mut killed, mut missed, mut wrong) = (0u32, 0u32, Vec::new());
+        for &place in &places {
+            match test.kills_at(program, place) {
+                Ok(true) => killed += 1,
+                Ok(false) => missed += 1,
+                Err(why) => {
+                    wrong.push(format!(
+                        "{} at {}: {why}",
+                        program.name,
+                        its.name(Spots::Late(place))
+                    ));
+                    break;
+                }
+            }
+        }
+        if wrong.is_empty() && killed == 0 {
+            wrong.push(format!("{}: never reached any wait to kill", program.name));
+        }
+        let max_missed = if cpus == 1 {
+            0
+        } else {
+            places.len() as u32 / Together::ONE_IN
+        };
+        if wrong.is_empty() && missed > max_missed {
+            wrong.push(format!(
+                "{}: missed {missed} of {} waits (allowed at most {max_missed})",
+                program.name,
+                places.len()
+            ));
+        }
+        println!(
+            "{} on {cpus} CPUs: killed at {killed}/{} wait kinds (missed {missed})",
+            program.name,
+            places.len()
+        );
+        wrong
+    });
+    let wrong = wrong.concat();
+    assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
+}
+/// Slice 3's file operations and object-page faults — including `first_file` and `paths` from our
+/// image — can each be killed while waiting, leaving nothing behind (3.12).
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_kill_ends_file_and_page_waits() {
+    const SLICE_3_KILLS: [&str; 6] = [
+        "behind_the_end",
+        "folder_numbers",
+        "one_position",
+        "one_position-together",
+        "working_folder",
+        "rosharedbus",
+    ];
+    carrick_bare::alone(LIMIT, || {
+        let mut programs = Program::all(|name| SLICE_3_KILLS.contains(&name));
+        let image: Vec<_> = Program::in_their_images(&FROM_AN_IMAGE)
+            .into_iter()
+            .filter_map(|who| match who {
+                Who::InAnImage(program) => Some(*program),
+                Who::Ours(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            programs.len(),
+            SLICE_3_KILLS.len(),
+            "all slice 3 kill programs are present"
+        );
+        assert_eq!(
+            image.len(),
+            FROM_AN_IMAGE.len(),
+            "all slice 3 image kill programs are present"
+        );
+        programs.extend(image);
+        kill_at_each_wait(&programs);
+    })
+}
+/// The same for the official Debian and Alpine programs (`debian-true`, `alpine-true`, shells,
+/// and demonstrations): a kill at any file or object-page wait ends them cleanly. Needs a planted
+/// build.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_kill_ends_official_image_waits() {
+    carrick_bare::alone(LIMIT, || {
+        let programs: Vec<_> = Program::in_their_images(&SOMEBODY_ELSES)
+            .into_iter()
+            .filter_map(|who| match who {
+                Who::InAnImage(program) => Some(*program),
+                Who::Ours(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            programs.len(),
+            SOMEBODY_ELSES.len(),
+            "all official image kill programs are present"
+        );
+        kill_at_each_wait(&programs);
     })
 }
 /// Nobody has to think of these tests when a new program runs.

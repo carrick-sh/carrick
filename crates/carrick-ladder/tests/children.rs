@@ -11,7 +11,7 @@ use carrick_ladder::{
     named,
     native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch},
-    run::{launch, launch_case, status, watched},
+    run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::InUse,
 };
@@ -295,28 +295,36 @@ fn programs_that_only_need_children() {
     })
 }
 /// What `against-docker` times with memory in use fits into the machine that it has there, 512 MiB too. All of that is written to
-/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Here it forks only a few times.
+/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Whatever else of ours it can tell how often
+/// runs here too, and ends well. Here each has only a few rounds. `tests/images/closing.rs` has the lines of a shell.
 #[test]
-fn each_timed_fork_fits() {
+fn each_timed_program_runs() {
     alone(|| {
+        let mut others = Vec::new();
         for timed in programs::TIMED {
-            let Some(memory) = timed.memory else {
+            if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
-            };
+            }
             let few = programs::Timed {
                 rounds: Some(programs::Rounds(5)),
                 ..*timed
             };
-            let args = few.args();
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let machine = machine(2, MEMORY);
-            let running = machine.run(launch(programs::named(few.program), &args));
+            let running = machine.run(launch_timed(&few).expect("its image"));
             let output = running.expect("a launch").wait_with_output();
             let output = output.expect("it runs");
+            let end = status(output.end);
+            assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
-            assert_eq!(says, programs::forks_says(5, memory), "{}", few.name);
+            match timed.memory {
+                Some(memory) => {
+                    assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
+                }
+                None => others.push(few.name),
+            }
             stop(machine);
         }
+        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
@@ -932,6 +940,10 @@ const WAYS: [[[&str; 2]; 3]; 4] = [
 ];
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.
+///
+/// `ends` opens and closes a pipe once before it counts, because `kill` opens a pipe for every second child and closed low
+/// descriptor places stay in the table until `execve` or exit. Doing it once up front puts every way to end — with 0, 1,000, or
+/// 2,000 children — in the same starting state so the counts stay exact.
 ///
 /// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
 /// and nobody would see it.

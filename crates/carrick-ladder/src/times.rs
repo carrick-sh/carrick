@@ -865,6 +865,7 @@ pub fn commit_of(root: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::programs::Runs;
     use crate::{alone::alone, folder::Folder};
     use std::collections::BTreeSet;
 
@@ -1108,7 +1109,10 @@ mod tests {
             }
             let timed = Timed {
                 name: "any",
-                program: "any",
+                runs: Runs::Ours {
+                    program: "any",
+                    brings: &[],
+                },
                 rounds: None,
                 memory: None,
                 takes: mib,
@@ -1529,7 +1533,11 @@ mod tests {
         let one = Asked::new(TIMED[..1].to_vec());
         assert_eq!(one.programs(), TIMED[..1]);
         assert!(one.missing_of(later.into_iter()).is_empty());
-        let is_timed = |name: &str| TIMED.iter().any(|timed| timed.program == name);
+        let is_timed = |name: &str| {
+            TIMED
+                .iter()
+                .any(|timed| timed.ours().is_some_and(|spec| spec.name == name))
+        };
         assert!(!NOT_TIMED_YET.iter().any(|(name, _)| is_timed(name)));
     }
     /// Or nobody could ask for the second one.

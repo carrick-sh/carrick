@@ -64,6 +64,14 @@ carrick_wire::mistakes! {
     AnythingMayBeFreed => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// The pages that nobody gets, right below the stack, take advice like any others.
     WhatIsKeptFreeTakesAdvice => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
+    /// `mincore` looks at the page around an address inside a page. On Linux that is EINVAL.
+    APageMayBeginAnywhere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// `mincore` of no page at all is right at an address of the kernel too. On Linux that is ENOMEM.
+    NoPageIsAnywhere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// `mincore` comes to a hole, and doesn't write what it has seen before that.
+    AHoleHidesWhatIsBefore => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// `mincore` looks at a large mapping, and nobody else has a turn on its CPU meanwhile.
+    ALookAtPagesNeverBreathes => ["carrick-ladder a_long_change_gives_way" says "a long change gives way: Looks"];
     /// A child gets what `MADV_DONTFORK` keeps from it.
     AChildGetsWhatStays => ["carrick-ladder programs_from_the_manuals" says "advice-stays: not as on Linux"];
     /// A mapping that no child gets is longer than all memory, and its program can't fork.

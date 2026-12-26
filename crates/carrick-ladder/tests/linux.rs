@@ -287,6 +287,16 @@ mod carrick {
             assert!(has(&BOTH, name), "{name:?} has another name now");
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");
         }
+        #[cfg(not(carrick_planted))]
+        assert!(
+            !has(&SHIPS, "a host wait") && !has(&BOTH, "a host wait"),
+            "the planted wait gate is in a build without planted mistakes"
+        );
+        #[cfg(carrick_planted)]
+        assert!(
+            has(&BOTH, "a host wait"),
+            "the planted wait gate has another name now"
+        );
     }
     /// Checks the shipped kernel's idle resident memory with default stock vs `ready_memory(0)`,
     /// matching the figures documented on `carrick::Builder::ready_memory`.
@@ -2475,22 +2485,27 @@ mod on_carrick {
             (Call { n, fd, at, len }, ENOSYS)
         })
     }
-    /// Nobody has written any of these calls. So each is a gap in carrick while its feature is on, and none if it's off. The
-    /// program hears the same, writes between them, and ends well.
+    /// Has somebody written the call that has this number here?
+    fn is_written(n: u64) -> bool {
+        CALLS
+            .iter()
+            .any(|(one, call)| u64::from(*one) == n && WRITTEN.contains(call))
+    }
+    /// While its feature is on, a call that nobody has written is a gap in carrick, and none if it's off. The program hears the same, writes
+    /// between them, and ends well. One that somebody has written is asked for only while its feature is off, and then it's gone too.
     ///
     /// `tests/features.rs` has it on the fake CPU.
     #[test]
     fn a_program_without_a_feature() {
         alone(|| {
-            let calls = || Feature::ALL.iter().flat_map(|one| calls_of(*one));
-            let every = calls().count() as u64;
-            let words = calls().flat_map(|call| [call, (good(5, 5), 5)]);
-            let case = Case::calls(words);
-            let without = |off: &[Feature]| {
-                let features = Features::without(off.iter().copied());
-                features.expect("a good set")
-            };
-            let gaps = |kernel: &[u8], features: Features| {
+            let gaps = |kernel: &[u8], off: &[Feature], asks: &[(Call, i64)]| {
+                let words = asks.iter().flat_map(|call| [*call, (good(5, 5), 5)]);
+                let case = Case::calls(words);
+                // `rseq` is off unless somebody says otherwise.
+                let features = match off {
+                    [] => Features::EVERYTHING,
+                    _ => Features::without(off.iter().copied()).expect("a good set"),
+                };
                 let machine = start(kernel, None);
                 let got = run(&machine, spec_with(features, &FILE, &case)).expect("it runs");
                 let (out, err) = (&got.stdout.bytes, &got.stderr.bytes);
@@ -2503,23 +2518,31 @@ mod on_carrick {
                 );
                 stop(machine).kernel[Count::UnknownCall as usize]
             };
+            let all = || Feature::ALL.iter();
+            let every = || all().flat_map(|one| calls_of(*one));
+            let open: Vec<_> = every().filter(|(call, _)| !is_written(call.n)).collect();
             for kernel in [&SHIPS, &BOTH] {
-                let all = gaps(kernel, Features::EVERYTHING);
-                assert_eq!(all, every, "gaps with everything");
-                let none = gaps(kernel, without(Feature::ALL));
+                let on = gaps(kernel, &[], &open);
+                assert_eq!(on, open.len() as u64, "gaps with everything");
+                let none = gaps(kernel, Feature::ALL, &open);
                 assert_eq!(none, 0, "gaps without everything");
             }
             for &feature in Feature::ALL {
                 // Whatever needs it goes with it.
                 let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
                 let mut off = vec![feature];
-                off.extend(Feature::ALL.iter().filter(needs_it));
+                off.extend(all().filter(needs_it));
                 // `rseq` is off anyway.
                 off.push(Feature::Rseq);
-                let gone = Feature::ALL.iter().filter(|one| off.contains(one));
-                let own = gone.flat_map(|one| calls_of(*one)).count() as u64;
-                let left = gaps(&BOTH, without(&off));
-                assert_eq!(left, every - own, "gaps without {feature:?}");
+                let (gone, on): (Vec<&Feature>, Vec<&Feature>) =
+                    all().partition(|one| off.contains(one));
+                let left = on.into_iter().flat_map(|one| calls_of(*one));
+                let left = left.filter(|(call, _)| !is_written(call.n)).count();
+                let written = gone.into_iter().flat_map(|one| calls_of(*one));
+                let written = written.filter(|(call, _)| is_written(call.n));
+                let asks: Vec<_> = open.iter().copied().chain(written).collect();
+                let has = gaps(&BOTH, &off, &asks);
+                assert_eq!(has, left as u64, "gaps without {feature:?}");
             }
         })
     }

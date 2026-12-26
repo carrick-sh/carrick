@@ -11,6 +11,9 @@ carrick_wire::mistakes! {
     ANumberComesFirst => [
         "carrick-guest-linux open::tests::the_first_mistake_wins" says "text, number",
         "carrick-ladder programs_from_the_manuals" says "openat: not as on Linux"];
+    /// A failed `open` keeps the descriptor number that it reserved instead of giving it back.
+    AnOpenKeepsItsNumber => ["carrick-guest-linux open::tests::a_failed_open_leaves_no_number_behind"
+        says "leaves its number free"];
     /// A process goes into a file, and no name leads anywhere from there.
     AProcessCanBeInAFile => ["carrick-guest-linux open::tests::an_open_folder_is_a_place_to_go" says "a file"];
     /// `find` opens the folder where it begins with `O_PATH`, and wants to go back there. `fchdir` says that nothing is open there.

@@ -1,0 +1,28 @@
+{
+  "program": "statfs",
+  "arch": "aarch64",
+  "program_sha256": "35080155c5a7adce43e19f544b82fa5ff187f128565de70d39dfb3a4f9cc4bfa",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1091,
+  "stdout_sha256": "60dd232f74bcba918f460397497a561a348c2d3281e334431ce9d4075a6fd9f4",
+  "stdout": "statfs\n  nothing is there -2\n  an empty path -2\n  below a device -20\n  no path -14\n  nothing is there, and no place -2\n  neither path nor place -14\n  no place -14\n  a place of the kernel -14\n  a place that one may only read -14\n  has anybody written 0\nfstatfs\n  not open -9\n  the largest number -9\n  not open, and no place -9\n  no place -14\n  a place that one may only read -14\n  has anybody written 0\nthe root\n  a block 4096\n  a fragment 4096\n  the longest name 255\n  only to read 1\n  it has a kind 1\n  it has blocks 1\n  not more are free 1\n  nor for others 1\n  not more files are free than there are 1\n  the rest is 0 1\nthe same\n  a folder in it 1\n    open 1\n    only its place 1\n    with an upper half 1\n  this program 1\n    open 1\n    only its place 1\n    with an upper half 1\n  a device that is open 1\na pipe\n  its kind 1346981957\n  a block 4096\n  blocks 0\n  free 0\n  for others 0\n  files 0\n  free files 0\n  the longest name 255\n  a fragment 4096\n  only to read 0\n  the rest is 0 1\n  its other end is the same 1\n  what this is written to is the same 1\n  the input is of the same kind 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "df6772d97d0ec10c3c920e474e155d3272887ef9470975e6392fa0ffed2a17c4",
+    "noticed": [
+      43,
+      44,
+      56,
+      57,
+      59,
+      64
+    ],
+    "unnoticed": []
+  }
+}

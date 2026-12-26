@@ -670,7 +670,11 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     /// Takes only a pending unblocked signal that ends the process, leaving caught signals waiting.
-    pub(crate) fn takes_fatal(&self, at: &mut At<'_, Top>, process: &Process<S>) -> Option<Signal> {
+    pub(crate) fn takes_fatal<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        process: &Process<S>,
+    ) -> Option<Signal> {
         self.all.with(at, |all, at| {
             let signal = all.takes_fatal()?;
             process.end_as(at, Status::Signalled(signal).into());
@@ -678,7 +682,7 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     /// Re-posts `SIGNAL` if a caught or deliverable signal still waits.
-    pub(crate) fn repost_if_any(&self, at: &mut At<'_, Top>, thread: &Thread<S>) {
+    pub(crate) fn repost_if_any<H: Level>(&self, at: &mut At<'_, H>, thread: &Thread<S>) {
         self.all.with(at, |all, at| {
             if all.taken.is_some() || all.has_any() {
                 thread.post(at, SIGNAL);
