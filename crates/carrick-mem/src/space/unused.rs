@@ -230,7 +230,25 @@ impl<S: Sys> Space<S> {
                 slot.is_used()
             }
         }
+        if gone > Pages(0) {
+            gone.0 += self.empty_block_goes(at, layout, nr).0;
+        }
         Settles { had, gone }
+    }
+    /// If reclaiming pages emptied block `nr`, gives back its empty list frame and page tables and flushes CPUs.
+    ///
+    /// Has a frame of its own because [`Shootdown`] is large.
+    #[inline(never)]
+    fn empty_block_goes(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        nr: BlockNr,
+    ) -> Pages {
+        let mut old = Shootdown::new(self);
+        let gone = self.give_back_if_empty(at, layout, nr, &mut old);
+        old.release(at);
+        gone
     }
     /// The entries of those pages go, and every CPU flushes. A look beside a change of rights flushes for itself.
     ///

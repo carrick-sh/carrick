@@ -8,6 +8,8 @@
 //!   parent writes to once the child has gone. Up to 8 each, and no page is among two of them.
 //! - `costs pipe ROUNDS`: a byte goes to a child through one pipe and comes back through another.
 //! - `costs yield ROUNDS`: a child and its parent live at once, and each gives way to the other.
+//! - `costs exec ROUNDS`: what a shell does for `$(program)`. Its child becomes a program that writes a byte into a pipe and ends. The
+//!   parent reads up to the end of the pipe, and collects the child. The program is this one: `costs says`.
 //!
 //! The parent waits for no more than its child's end, and the child for a byte. So nothing in a round depends on who is faster,
 //! but for one page: both write to their stack as soon as they go on after the fork, and one of them needs a copy.
@@ -50,7 +52,9 @@ const CLOSE: u64 = number(3, 57);
 const SCHED_YIELD: u64 = number(24, 124);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
+const EXECVE: u64 = number(59, 221);
 const EXIT_GROUP: u64 = number(231, 94);
+const DUP3: u64 = number(292, 24);
 const PIPE2: u64 = number(293, 59);
 
 /// What isn't given is 0.
@@ -117,8 +121,11 @@ fn end_of(child: u64) -> u32 {
 }
 /// Its reading end, and its writing end.
 fn pipe() -> [u64; 2] {
+    pipe_with(0)
+}
+fn pipe_with(flags: u64) -> [u64; 2] {
     let mut ends = [0u32; 2];
-    must(call(PIPE2, [ends.as_mut_ptr() as u64]));
+    must(call(PIPE2, [ends.as_mut_ptr() as u64, flags]));
     ends.map(u64::from)
 }
 fn close(end: u64) {
@@ -230,6 +237,28 @@ fn yields(rounds: u64) {
         exit(1)
     }
 }
+const OUTPUT: u64 = 1;
+/// `path` is where this program is.
+fn starts(rounds: u64, path: u64) {
+    /// The child has both ends of the pipe, and the program that it becomes has only its output.
+    const CLOSE_ON_EXEC: u64 = 0o2_000_000;
+    let (arguments, nothing) = ([path, c"says".as_ptr() as u64, 0], [0u64]);
+    for _ in 0..rounds {
+        let ends = pipe_with(CLOSE_ON_EXEC);
+        let it = fork();
+        if it == 0 {
+            must(call(DUP3, [ends[1], OUTPUT, 0]));
+            let (arguments, nothing) = (arguments.as_ptr() as u64, nothing.as_ptr() as u64);
+            must(call(EXECVE, [path, arguments, nothing]));
+        }
+        close(ends[1]);
+        // The pipe ends once the child has.
+        if take(ends[0]) != 1 || take(ends[0]) != 0 || end_of(it) != 7 << 8 {
+            exit(1)
+        }
+        close(ends[0])
+    }
+}
 fn gives_way(rounds: u64) {
     for _ in 0..rounds {
         must(call(SCHED_YIELD, []));
@@ -242,6 +271,10 @@ const ARGS: usize = 7;
 extern "C" fn main(stack: *const u64) -> ! {
     // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
     let count = unsafe { *stack } as usize;
+    if count == 2 {
+        // What the child of `costs exec` becomes.
+        exit(if give(OUTPUT) == 1 { 7 } else { 1 })
+    }
     let mut args = [0u64; ARGS];
     if count < 3 || count > ARGS {
         exit(2)
@@ -260,6 +293,8 @@ extern "C" fn main(stack: *const u64) -> ! {
         (b"fork", ARGS) if pages.iter().all(|n| *n <= MOST) => forks(rounds, pages),
         (b"pipe", 3..) => passes(rounds),
         (b"yield", 3..) => yields(rounds),
+        // SAFETY: as above, and the first one is the path that it was started by.
+        (b"exec", 3..) => starts(rounds, unsafe { *stack.add(1) }),
         _ => exit(2),
     }
     let words = b"every round went well\n";

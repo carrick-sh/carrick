@@ -127,6 +127,8 @@ struct Layout<S: Sys> {
 struct Moves {
     from: VaRange,
     to: VaRange,
+    /// True once `make_step_ready` starts preparing destination blocks in `to`, so empty blocks in `to` stay until `arrive` or `give_up`.
+    is_preparing: bool,
 }
 /// The pages that go in one hold of the list. They are in one block, and come into one.
 struct Step {
@@ -141,7 +143,15 @@ impl Moves {
         let [from, to] = [from, to].map(|range| whole(range.start, range.pages));
         let (from, to) = from.zip(to)?;
         let apart = from.end() <= to.start.get() || to.end() <= from.start.get();
-        (apart && from.pages <= to.pages).then_some(Moves { from, to })
+        (apart && from.pages <= to.pages).then_some(Moves {
+            from,
+            to,
+            is_preparing: false,
+        })
+    }
+    /// Whether an empty block at `nr` must stay because `make_ready` or `move_pages` needs it for `self.to`.
+    fn keeps_empty(&self, nr: BlockNr) -> bool {
+        self.is_preparing && self.comes_to(nr)
     }
     fn has(&self, va: UserVa) -> bool {
         let is_in = |range: &VaRange| range.start <= va && va.get() < range.end();
@@ -1536,7 +1546,10 @@ impl<S: Sys> Space<S> {
             Becomes::Free | Becomes::Empty => {
                 self.take_out(at, layout, now, rooms, old);
                 if !wrong!(BlocksStay) {
-                    self.give_back(at, layout, piece, old)
+                    self.give_back(at, layout, piece, old);
+                    if !now.is_whole && rooms.has_taken {
+                        self.give_back_empty(at, layout, piece, left, old)
+                    }
                 }
             }
             Becomes::Forgotten => self.forget_piece(at, layout, now, left, rooms, old),
@@ -1605,7 +1618,7 @@ impl<S: Sys> Space<S> {
         self.own_lists(at, layout, now, rooms);
         self.pages_go(at, layout, now, rooms, old);
         if now.is_whole {
-            self.block_goes(at, layout, BlockNr::of(now.range.start), old)
+            let _ = self.block_goes(at, layout, BlockNr::of(now.range.start), old);
         } else if rooms.has_taken && !wrong!(ForgottenBlocksStay) {
             self.give_back_empty(at, layout, now.range, left, old)
         }
@@ -1703,13 +1716,12 @@ impl<S: Sys> Space<S> {
             if layout.first_in(nr.range()).is_some() && !wrong!(ABlockGoesWithItsFirstMapping) {
                 continue;
             }
-            self.block_goes(at, layout, nr, old)
+            let _ = self.block_goes(at, layout, nr, old);
         }
     }
-    /// The same for a new mapping, which reaches into all blocks of `range`: those go that have no page any more. The first touch
-    /// brings another one, as at a place that nobody has used. Whoever looks waits until the last piece in a block, with nothing
-    /// `left` behind it there, so each is looked at once. And only if the change has taken a page, or each new mapping just below
-    /// the pages in use would look through all places before them.
+    /// Gives back blocks in `range` whose list has no page left, even when an untouched mapping still reaches into
+    /// them. The first touch brings another one, as at a place that nobody has used. Whoever looks waits until the
+    /// last piece in a block, with nothing `left` behind it there, so each is looked at once.
     fn give_back_empty(
         &self,
         at: &mut At<'_, LayoutL>,
@@ -1725,37 +1737,58 @@ impl<S: Sys> Space<S> {
             }
             next = nr.next();
             let goes_on = left.is_some_and(|left| BlockNr::of(left.start) == nr);
-            if !goes_on && layout.front.is_empty(nr) {
-                self.block_goes(at, layout, nr, old)
+            if !goes_on {
+                let _ = self.give_back_if_empty(at, layout, nr, old);
             }
         }
     }
-    /// With its list, and with the page tables that nobody needs then.
+    /// The one place that removes an empty block (list frame and page tables), unless an active move needs the
+    /// prepared destination block to stay. Returns how many frames went back.
+    fn give_back_if_empty(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        nr: BlockNr,
+        old: &mut Shootdown<'_, S>,
+    ) -> Pages {
+        if layout.moves.is_some_and(|moves| moves.keeps_empty(nr)) {
+            return Pages(0);
+        }
+        if !layout.front.is_empty(nr) || wrong!(EmptyBlocksStay) {
+            return Pages(0);
+        }
+        self.block_goes(at, layout, nr, old)
+    }
+    /// With its list, and with the page tables that nobody needs then. Returns how many frames went back.
     fn block_goes(
         &self,
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         nr: BlockNr,
         old: &mut Shootdown<'_, S>,
-    ) {
+    ) -> Pages {
         let (list, tables) = layout.front.remove(nr);
-        self.tables_go(at, nr, tables, old);
-        old.keep(list)
+        let list_goes = usize::from(!list.is_shared());
+        let tables = self.tables_go(at, nr, tables, old);
+        old.keep(list);
+        Pages(list_goes + tables.0)
     }
-    /// The page tables that nobody needs without this block.
+    /// The page tables that nobody needs without this block. Returns how many tables were removed.
     fn tables_go(
         &self,
         at: &mut At<'_, LayoutL>,
         nr: BlockNr,
         tables: Missing,
         old: &mut Shootdown<'_, S>,
-    ) {
+    ) -> Pages {
         if !old.takes(tables) {
             old.release(at)
         }
         if !wrong!(APageTableStays) {
             self.tables
                 .with(at, |all, _| all.remove(nr.start(), tables, old))
+        } else {
+            Pages(0)
         }
     }
     /// From the rights that a mapping has to others.
@@ -1913,6 +1946,9 @@ impl<S: Sys> Space<S> {
         room: &mut Option<BlockRoom<S>>,
         list: &mut Option<List<S>>,
     ) -> Result<Option<VaRange>, LacksBlock> {
+        if let Some(now) = &mut layout.moves {
+            now.is_preparing = true;
+        }
         let left = moves.behind_whole_blocks(left);
         let Some(step) = left.and_then(|left| moves.step(left, &layout.front)) else {
             return Ok(None);
@@ -1997,6 +2033,15 @@ impl<S: Sys> Space<S> {
         let Some(step) = moves.step(left, &layout.front) else {
             return Ok(None);
         };
+        if !wrong!(AMoveTablesAnEmptySlice)
+            && layout
+                .front
+                .slots(step.from)
+                .iter()
+                .all(|page| page.frame().is_none())
+        {
+            return Ok(step.left);
+        }
         let part = layout.goes_on_from(step.from.start, step.to.pages);
         let places = [step.from, step.to].map(|part| part.start);
         let [old_table, new_table] =
@@ -2018,7 +2063,7 @@ impl<S: Sys> Space<S> {
         let nr = BlockNr::of(step.from.start);
         if layout.front.moves(&step, |nr| moves.comes_to(nr)) {
             let tables = layout.front.tables_without(nr);
-            self.tables_go(at, nr, tables, old)
+            let _ = self.tables_go(at, nr, tables, old);
         }
         if wrong!(AMoveForgetsTheFlush) {
             old.pretend()
@@ -2040,7 +2085,7 @@ impl<S: Sys> Space<S> {
         leaves: Leaves,
         mut rooms: Rooms<S>,
     ) {
-        let Moves { from, to } = moves;
+        let Moves { from, to, .. } = moves;
         let mut old = Shootdown::new(self);
         self.layout.write(at, me, |layout, at| {
             let new = layout.goes_on_from(from.start, to.pages);
@@ -2052,12 +2097,15 @@ impl<S: Sys> Space<S> {
             }
             layout.put(&mut rooms, to.start, new);
             layout.join(to.end(), &mut rooms);
-            // A step gives back each block that it empties. What is left are those with a page that [no mapping had
-            // reached](Rooms::lists) before. Not before that: the new place may be in the same block as the old one.
-            if !wrong!(AMoveLeavesItsBlocks) {
-                self.give_back(at, layout, from, &mut old)
-            }
             layout.moves = None;
+            // A step gives back each block that it empties. What is left are those with a page that [no mapping had
+            // reached](Rooms::lists) before, or destination blocks prepared for unused pages reclaimed during
+            // `make_ready`. Not before that: the new place may be in the same block as the old one.
+            if !wrong!(AMoveLeavesItsBlocks) {
+                self.give_back(at, layout, from, &mut old);
+                self.give_back_empty(at, layout, from, None, &mut old);
+            }
+            self.give_back_empty(at, layout, to, None, &mut old);
             old.release(at)
         })
     }
@@ -2073,7 +2121,7 @@ impl<S: Sys> Space<S> {
             };
             let nr = BlockNr::of(part.start);
             if layout.front.is_empty(nr) && !wrong!(GivingUpLeavesItsBlocks) {
-                self.block_goes(at, layout, nr, &mut old)
+                let _ = self.block_goes(at, layout, nr, &mut old);
             }
             old.release(at);
             true

@@ -3,7 +3,7 @@
   "arch": "x86_64",
   "args": [
     "-c",
-    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\ntrap 'echo the end' EXIT\n(exit 3)"
+    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\nseq 1000 | sort -n | cksum\nls /none; echo $?\ntrap 'echo the end' EXIT\n(exit 3)"
   ],
   "env": [
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -19,14 +19,14 @@
     "kind": "exited",
     "code": 3
   },
-  "stdout_bytes": 102,
-  "stdout_sha256": "6835b8b303441e580a732da1650057210121f71b08adde25f835d3b118de99f2",
-  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/bash\nroot:x:0:0:root:/root:/bin/bash\nthe end\n",
-  "stderr_bytes": 0,
-  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": "",
+  "stdout_bytes": 120,
+  "stdout_sha256": "911cce3f43c8eacef1b9f99514c93318c762664f4748151ebb8614b33cefa19f",
+  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/bash\nroot:x:0:0:root:/root:/bin/bash\n1830648734 3893\n2\nthe end\n",
+  "stderr_bytes": 53,
+  "stderr_sha256": "9f269fb0f28d8c295c9387321309622c5d3ee1a0c350b2af4864d2c125d9ae01",
+  "stderr": "ls: cannot access '/none': No such file or directory\n",
   "refused": {
-    "by_sha256": "c79b540d99217c24eb0aa162c51db867c4ec60c8ab7dbbd8f25c7357a14219a3",
+    "by_sha256": "f6bd553a7a5644d6754b9544d955cb3802f2387b7953a60c0378f99ca8ae2287",
     "noticed": [
       0,
       1,
@@ -54,17 +54,24 @@
       12,
       13,
       14,
+      16,
       21,
       39,
+      99,
       102,
       104,
       107,
       108,
       110,
+      137,
+      157,
+      204,
       218,
+      221,
       273,
       302,
       318,
+      332,
       334
     ]
   }

@@ -233,9 +233,9 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 **And one image of our own,** `yardstick`, that a test builds from a folder and from layers (`src/yardstick.rs`). It has links in chains and circles, hard links, an unreadable file, scripts, a folder with several thousand names, names of 255 bytes, and names that aren't UTF-8. In its folder form everybody's owner is whoever built it, and it can read everything, or it couldn't be packed. A Mac's file system can't hold all of these names in a folder, so there the test builds it with `Packer` alone.
 
-**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong. `scripts/official-images.sh` runs all tests that need these images, and no other command does. The night runs it. **No arm64 machine has run their programs on carrick yet.** The records for arm64 are real Linux's. GitHub's arm64 machines have no virtual machines, and an image becomes one archive with Docker's help, which a Mac may not have. A Mac without Docker needs the folder `archives` of an arm64 Linux with Docker where the script's first two tests have run, below the folder that `CARRICK_IMAGES` names. The archives' names come from the images' digests, so nobody has to rename them. Then `official-images.sh` runs the programs there on carrick. Once the ladder lets `carrick-oci` put the layers together, a Mac needs only the registry.
+**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong. `scripts/official-images.sh` runs all tests that need these images, and no other command does. The night runs it. **On arm64 only a Mac runs their programs on carrick,** and only by hand: 3.13 says what has run there. The records for arm64 are real Linux's. GitHub's arm64 machines have no virtual machines. The tests put an image's layers together with `carrick-oci`, as carrick does for whoever runs an image, so a Mac needs only the registry, and no Docker. Whether Docker puts them together the same way is a question of its own: `crates/carrick-oci/tests/oci/docker.rs` compares the two on Linux.
 
-**Before 3.8 can pack layers,** 3.6 already needs Debian's `true`. So 3.0 also keeps each image as one archive, from `docker export`. As soon as 3.2 has landed, somebody unpacks it on Linux, as root, and `Image::pack` makes the packed file from that folder. `Image::open` reads that on any machine, also on a Mac: the file belongs to a CPU, and not to a host. It has root as everybody's owner, which doesn't matter yet. When 3.8 has landed, all of this goes.
+**Before 3.8 could pack layers,** 3.0 kept each image as one archive, from `docker export`, and the tests packed that. Nothing does this any more: 3.8's own way has taken its place.
 
 **arm64 is traced too,** in both images, on 7.0 *(traced, <https://github.com/carrick-sh/carrick/issues/4805#issuecomment-8038138377>)*. In the place of `access`, `stat`, `dup2`, `pipe` and `fork` it has `faccessat`, `newfstatat`, `dup3`, `pipe2` and `clone`. Three things differ otherwise:
 
@@ -844,6 +844,8 @@ pub(crate) struct Next(pub Position);
 | `PageCopied` | only pages that it writes |
 | `Fault` | the number for each of the programs above, after section 4, item 1 |
 
+**Where the budget is held.** `a_start_costs_exactly_this` has all five for a start of our own `costs`, on one CPU and on two, and every pull request runs it. `what_a_start_costs` has them for programs of Debian, and runs at night, because those come from a registry.
+
 **What has to be cached to stay under Docker's time? Nothing new.** The image's pages are already in the machine's memory, and each start maps the same ones. *What I'd not build without a measurement:* a parsed form of the program's head (reading it is one look at a page that is there), and page tables that several programs share.
 
 **How a program is loaded.** `Program::parse` wants the whole file in one slice (`crates/carrick-linux-abi/src/program.rs`). Now it gets the head, and says what it wants mapped:
@@ -1374,9 +1376,9 @@ impl Room {
 | `rseq` | ENOSYS, and not counted (below) |
 | `getgroups` | Root's group, and no other. A program that has no room hears how many there are, whatever its place is. A negative room, or one that is too small, is EINVAL before the place is looked at *(asked)* |
 | `statfs` `fstatfs` | Which kind of file system, how large it is, and that nothing is free. A path's mistakes come before a bad place. `fstatfs` also takes a descriptor from `O_PATH` *(asked)*. An image has a kind of its own, because none of Linux's is like it: `docs/linux.md`. The device numbers are those that `stat` says |
-| `socket` | EAFNOSUPPORT for every family. An unknown flag beside the type is EINVAL before that *(asked)* |
+| `socket` | EAFNOSUPPORT for every family. An unknown flag beside the type is EINVAL before that. So is a type that there isn't, for a number that Linux could give a family *(asked)* |
 | `getpeername` | ENOTSOCK for whatever is open, and EBADF for the rest and for `O_PATH` *(asked)* |
-| `mincore` | One byte for each page. It looks at 64 pages in one hold of the list, writes what it has seen, and gives way after 2 MiB. So a hole is ENOMEM, and the program has what is before it *(asked)*. A range that isn't all in the user half is ENOMEM before anything is written, and a place that begins outside of it is EFAULT *(asked)*. No page comes by it, and it says nothing of others: a page of an image is always there, and one of shared memory is there for everybody |
+| `mincore` | One byte for each page. It looks at 64 pages in one hold of the list, writes what it has seen, and gives way after 2 MiB. So a hole is ENOMEM, and the program has what is before it *(asked)*. Before anything is written, a range that isn't all in the user half is ENOMEM, and then a place that isn't all in there is EFAULT, even for no page *(asked)*. No page comes by it, and it says nothing of others: a page of an image is always there, and one of shared memory is there for everybody |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
 - **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
@@ -1391,7 +1393,7 @@ impl Room {
 
 *Tests:* `a_clock_never_goes_back`: the clock stands still, and two CPUs show the same. `each_clock_shows_its_time`, to the nanosecond. `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. For the older calls `the_older_calls_show_the_wall_clock`, `a_bad_place_for_the_zone_keeps_the_time`, and `clocks older` on real Linux too. For the beginning `a_counter_begins_with_its_machine` in each backend, `two_cpus_never_see_time_go_back` on a Mac and on the soft CPU for arm64, `every_cpu_begins_at_the_same_tick` and `two_cpus_differ_as_the_hosts_do` on KVM, and `a_machines_clock_begins_with_it` with a program. For the loader `the_closest_look_counts`, and for the sum `a_year_is_right_to_the_nanosecond`. `users`, `sched_getaffinity` and `no_new_privs` ask real Linux about the calls that they are named after. How many CPUs there are, only the fake CPU's machine can say: `a_program_hears_of_each_cpu`. So it is with the memory and the processes of `sysinfo`: `a_program_hears_what_its_machine_has`. `linuxs_uptime_is_a_clock_too` and `a_machines_uptime_is_a_clock_too` compare its first number with the clock. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `EveryClockIsSlow`, `ABadClockIsABadAddress`, `AnyTimeIsCpuTime`, `MicrosecondsAreNanoseconds`, `TheZoneComesFirst`, `TheTimeIsOnlyAnswered`, `TheFirstLookCounts`, `ATickIsWholeNanoseconds`, `ItBeganWithTheHost`, `TheWallGoesByTheHosts`, `OnlyTheFirstCpuBegins`, `TheOtherCpusAreAhead`. For the other calls: `ADifferentUserIsFine`, `TheFirstCpuIsForgotten`, `ThereIsAWayBack`, `RseqIsOnAtFirst`, `ASecondCountsOnceItIsOver`, `AllMemoryIsFree`, `OnlyWhoeverAsksCounts`, and others beside them.
 
-*Tests of the six calls that Debian's programs ask for by the way:* `getgroups`, `statfs`, `no_sockets` and `mincore` ask real Linux, `statfs-links` asks it about links, and `half_there` about the record of `statfs`. What an image calls itself can't be a record, so `a_file_system_says_what_it_is` has it, and `whatever_is_in_a_tree_knows_how_much_there_is` counts its files. `a_long_change_gives_way` has a long `mincore`. *Planted:* `NoRoomIsTooLittle`, `LessThanNoRoomIsRoom`, `StatfsStopsAtALink`, `TheNullDeviceIsAPipe`, `AnImageCanBeWritten`, `BlocksAreBytes`, `NobodyCountsTheRoot`, `ASocketTakesAnyFlag`, `APlaceIsNoSocketEither`, `APageMayBeginAnywhere`, `NoPageIsAnywhere`, `AHoleHidesWhatIsBefore`, `ALookAtPagesNeverBreathes`, `OnlyItsOwnPagesAreThere`, `AnImagesPagesArentThere`.
+*Tests of the six calls that Debian's programs ask for by the way:* `getgroups`, `statfs`, `no_sockets` and `mincore` ask real Linux, `statfs-links` asks it about links, and `half_there` about the record of `statfs`. `records_at_the_end` asks what happens where the end of a record is no longer in the user half. What an image calls itself can't be a record, so `a_file_system_says_what_it_is` has it. `statfs_agrees_with_stat` compares its device with the one of `stat`, and `whatever_is_in_a_tree_knows_how_much_there_is` counts its files. `a_long_change_gives_way` has a `mincore` that takes long, and `mincore` one that takes four looks and says the right thing of each page. That a program which runs already makes no unknown call, is a rule of the official images' runner, and `whatever_runs_makes_no_unknown_call` holds it in each pull request. *Planted:* `NoRoomIsTooLittle`, `LessThanNoRoomIsRoom`, `StatfsStopsAtALink`, `TheNullDeviceIsAPipe`, `AnImageCanBeWritten`, `BlocksAreBytes`, `NobodyCountsTheRoot`, `ASocketTakesAnyFlag`, `APlaceIsNoSocketEither`, `APageMayBeginAnywhere`, `NoPageIsAnywhere`, `AHoleHidesWhatIsBefore`, `EachLookWritesOverTheLast`, `OnlyTheFirstLookSees`, `OnlyItsBeginningIsInTheHalf`, `AnyTypeIsOne`, `AnImageIsOnAnotherDevice`, `AnImageHasNoFiles`, `AnUnknownCallIsFine`, `ALookAtPagesNeverBreathes`, `OnlyItsOwnPagesAreThere`, `AnImagesPagesArentThere`.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 
@@ -1440,17 +1442,19 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 **Where each of these is tested.** The images come from a registry the first time, and no check may depend on somebody else's server. So whatever needs one is ignored in an ordinary run: `cargo test -p carrick-ladder --test images --test slice3 -- --include-ignored` runs it.
 
-| What | Test |
-|---|---|
-| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` |
-| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT` | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` |
-| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` |
-| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` |
-| Two containers on one image | `a_neighbour_is_killed` |
-| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` |
-| 2,000 starts | `nothing_is_left_of_two_thousand_starts` |
-| The counts | `what_a_start_costs`. How many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
-| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
+"Both" means that all of it has passed on x86-64 with KVM and on an M4 with macOS 27. On the M4 that was `--test images` with all that is ignored, at `f883953088`: 17 passed, in 18 seconds, with nothing beside it.
+
+| What | Test | Has run on |
+|---|---|---|
+| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` | both |
+| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT`, each byte that goes through a pipe, and standard error | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` | x86-64 only |
+| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` | both |
+| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` | both |
+| Two containers on one image | `a_neighbour_is_killed` | both |
+| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` | both |
+| 2,000 starts | `nothing_is_left_of_two_thousand_starts` | both |
+| The counts | `a_start_costs_exactly_this`, for a program of ours, in every run. `what_a_start_costs`, for Debian's: how many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest | both; the first one on x86-64 with KVM and on our own arm64 CPU |
+| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` | an M4, below |
 
 **The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured yet:
 
@@ -1463,7 +1467,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 *For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*.
 
-*Tests:* all of this is tests. *Planted:* slice 2's `AHandlerIsForgotten`, which a pipeline must notice too; and the runner gets a record with a wrong line, and must say so.
+*Tests:* all of this is tests. *Planted:* `ChildrenEndUnheard`, which `lines_that_need_a_handler` notices; `AnExecTakesASpare`, which `a_start_costs_exactly_this` notices; and the runner gets a record with a wrong line, and must say so. Slice 2's `AHandlerIsForgotten` was meant here too. But it's only about handlers for faults, and none of these lines has one.
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 
