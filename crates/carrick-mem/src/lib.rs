@@ -8,6 +8,8 @@ mod frames;
 mod free_list;
 mod heap;
 mod image;
+#[cfg(carrick_planted)]
+pub mod later;
 mod list;
 mod live;
 #[cfg(carrick_planted)]

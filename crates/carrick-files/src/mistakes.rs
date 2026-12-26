@@ -34,4 +34,6 @@ carrick_wire::mistakes! {
     AnythingRuns => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
     /// When memory runs out, a program hears that its image is broken.
     NoMemoryIsDamage => ["carrick-ladder without_memory_nothing_is_damaged" says "no memory for a link's way"];
+    /// A file operation skips the planted wait gate, so stumble and kills can't stop there.
+    AFileWaitIsSkipped => ["carrick-ladder every_file_op_waits_and_hears_a_kill" says "waits at"];
 }

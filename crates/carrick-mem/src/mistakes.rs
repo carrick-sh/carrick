@@ -773,4 +773,6 @@ carrick_wire::mistakes! {
     /// to there, shows it again.
     AMoveMeetsWhatWasThere => ["carrick-ladder moves::nothing_old_is_seen_again" says "after a move"];
     AGrownPartIsOld => ["carrick-ladder moves::nothing_old_is_seen_again" says "in a mapping that got longer"];
+    /// A page fault over an object skips the planted wait gate, so stumble and kills can't stop there.
+    AnObjectPageNeverWaits => ["carrick-ladder objects::pauses::an_object_page_waits_without_the_layout" says "object page wait"];
 }

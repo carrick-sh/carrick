@@ -243,6 +243,10 @@ impl<S: Sys> Mapping<S> {
             Below::Image(its) => Does::Show(PageRef::Image(its)),
             Below::Damaged(its) => Does::Fill(Some(its)),
             Below::Nothing if wrong!(PastTheEndIsZeros) => Does::Fill(None),
+            #[cfg(carrick_planted)]
+            Below::Nothing if needs.object_page && !has.object_page => {
+                return Err(NotYet::Lacks(Needs::only_object_page()));
+            }
             Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
             // Everything else has to be there before. A page that comes to the object stays, also if whoever brought it finds no memory
             // for its place then.
@@ -2238,7 +2242,7 @@ impl<S: Sys> Space<S> {
         Ok(must(done, "nobody else changes or forks this space"))
     }
     /// `None` if it has to wait for whoever has `change`.
-    fn touch<H: MaySleep, R>(
+    fn touch<H: MayWaitForever, R>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -2271,6 +2275,8 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::AChangeIsOver) => return Ok(None),
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => {
+                    #[cfg(carrick_planted)]
+                    has.wait_for_page(at, me, needs)?;
                     let took = has.take(at, needs);
                     took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
                 }
@@ -2297,7 +2303,10 @@ impl<S: Sys> Space<S> {
                 Ok(frame) => break frame,
                 Err(NotYet::AChangeIsOver) => stop("nobody changes a right or forks there"),
                 Err(NotYet::Never(why)) => return Err(why),
-                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+                Err(NotYet::Lacks(needs)) => {
+                    has.wait_for_page(at, me, needs)?;
+                    has.take(at, needs)?
+                }
             }
         };
         while !S::memory().frames.is_free(frame) {
@@ -2363,6 +2372,9 @@ impl<S: Sys> Space<S> {
             list: is_new || changes && layout.front.is_shared(nr),
             their_block: false,
             tables: there.err().unwrap_or(Missing(0)),
+            #[cfg(carrick_planted)]
+            object_page: matches!(found, Found::NoBlock | Found::Nothing)
+                && mapping.what.has_object(),
         };
         let does = match &found {
             Found::Own => Does::Keep,
@@ -2633,6 +2645,22 @@ struct Needs {
     /// One of the object's.
     their_block: bool,
     tables: Missing,
+    /// Slice 9's wait for a page of an object (3.12).
+    #[cfg(carrick_planted)]
+    object_page: bool,
+}
+#[cfg(carrick_planted)]
+impl Needs {
+    const fn only_object_page() -> Needs {
+        Needs {
+            page: false,
+            room: false,
+            list: false,
+            their_block: false,
+            tables: Missing(0),
+            object_page: true,
+        }
+    }
 }
 /// Memory for a repair, taken while nothing is held. What is left over goes back, and is counted.
 ///
@@ -2644,6 +2672,9 @@ struct Supplies<S: Sys> {
     list: Option<List<S>>,
     their_block: Option<NewBlock<S>>,
     tables: Spare<S>,
+    /// Whether this touch has already waited for its object's page (3.12).
+    #[cfg(carrick_planted)]
+    object_page: bool,
 }
 impl<S: Sys> Drop for Supplies<S> {
     fn drop(&mut self) {
@@ -2664,6 +2695,8 @@ impl<S: Sys> Supplies<S> {
             list: None,
             their_block: None,
             tables: Spare::none(),
+            #[cfg(carrick_planted)]
+            object_page: false,
         }
     }
     fn for_everybody(&mut self) -> Brings<'_, S> {
@@ -2673,11 +2706,14 @@ impl<S: Sys> Supplies<S> {
         }
     }
     fn enough(&self, needs: &Needs) -> bool {
-        (self.page.is_some() || !needs.page)
+        let enough = (self.page.is_some() || !needs.page)
             && (self.room.is_some() || !needs.room)
             && (self.list.is_some() || !needs.list)
             && (self.their_block.is_some() || !needs.their_block)
-            && self.tables.covers(needs.tables)
+            && self.tables.covers(needs.tables);
+        #[cfg(carrick_planted)]
+        let enough = enough && (self.object_page || !needs.object_page);
+        enough
     }
     fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
         if needs.page && self.page.is_none() {
@@ -2709,6 +2745,31 @@ impl<S: Sys> Supplies<S> {
 }
 #[cfg(carrick_planted)]
 impl<S: Sys> Supplies<S> {
+    /// Waits for a page of an object with `LayoutL` released, modeling slice 9's host wait (3.12).
+    fn wait_for_page<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        needs: Needs,
+    ) -> Result<(), TouchError> {
+        if needs.object_page && !self.object_page {
+            if wrong!(AnObjectPageNeverWaits) {
+                self.object_page = true;
+                return Ok(());
+            }
+            let done = S::memory()
+                .page_later
+                .wait(at, me, crate::later::PAGE, Until::default());
+            match done {
+                Ok(()) => self.object_page = true,
+                Err(Ended::Killed(why)) => return Err(TouchError::Killed(why)),
+                Err(Ended::Attention(_) | Ended::TimedOut) => {
+                    stop("only a kill ends a wait for a page")
+                }
+            }
+        }
+        Ok(())
+    }
     /// If there was no memory for what else it needs.
     fn may_lose_its_frame<T, E>(&mut self, got: &Result<T, E>) {
         if got.is_err() && wrong!(ATouchLosesItsFrame) {

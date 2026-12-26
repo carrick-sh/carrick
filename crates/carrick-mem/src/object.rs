@@ -255,6 +255,11 @@ impl<S: Sys> Mapped<S> {
             Mapped::Private(Some(source)) | Mapped::Shared(source) => Some(source),
         }
     }
+    /// Whether this mapping is backed by a [`MemObject`] (file or shared memory).
+    #[cfg(carrick_planted)]
+    pub(crate) fn has_object(&self) -> bool {
+        self.source().is_some()
+    }
     /// The same without its first pages.
     pub(crate) fn behind(&self, pages: Pages) -> Mapped<S> {
         match self {

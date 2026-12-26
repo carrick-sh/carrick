@@ -186,3 +186,208 @@ fn shared_memory_goes_on() {
         })
     })
 }
+
+/// Every object page fault (image read, COW write, damaged tail, past-the-end, and shared zeros)
+/// waits at `page_later` in a planted build with `LayoutL` dropped, re-checks layout changes on
+/// wakeup, and returns `TouchError::Killed` with zero leaked frames if killed there.
+#[cfg(carrick_planted)]
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn an_object_page_waits_without_the_layout() {
+    use carrick_mem::later::{hold_page, let_go_page, seen_page};
+    static SLEEPS: Meeting = Meeting::new("object page fault parks at page_later");
+    static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    alone(
+        "objects::pauses::an_object_page_waits_without_the_layout",
+        || {
+            on(2, 32 << 20, 0, |cx| {
+                let space = Active::shared(cx);
+                let img_read = pages(0, 1);
+                let img_cow = pages(1, 1);
+                let img_tail = pages(2, 1);
+                let img_past = pages(3, 1);
+                let zeros_p = pages(4, 1);
+                let img_unmap = pages(5, 1);
+                let img_prot = pages(6, 1);
+                let zeros_unmap = pages(7, 1);
+                let img_kill = pages(8, 1);
+                let zeros_kill = pages(9, 1);
+
+                let _files = if cx.cpu.0 == 0 {
+                    let files = Files::new(&[('a', text('a', PAGE + 17))]);
+                    let damaged_root = files.damaged(&text('a', PAGE + 17), 3, 0x55);
+                    let name = Name::new(b"a").expect("name");
+                    let damaged_obj = damaged_root
+                        .lookup(&mut cx.at, &cx.me, name, Until::default())
+                        .expect("ok")
+                        .expect("found")
+                        .object(&mut cx.at)
+                        .expect("file");
+                    let map_damaged = |cx: &mut Cx, to: VaRange| {
+                        let source = Source {
+                            object: damaged_obj.clone(),
+                            first: PageNr(1),
+                            most: ALL,
+                        };
+                        let new = NewMapping {
+                            rights: Some(READ),
+                            mark: Mark::default(),
+                            what: Mapped::Private(Some(source)),
+                        };
+                        map_at(cx, &space, Some(to.start), to.pages.0, new).expect("room");
+                    };
+
+                    files.map(cx, &space, ('a', 0), img_read, READ);
+                    files.map(cx, &space, ('a', 0), img_cow, WRITE);
+                    map_damaged(cx, img_tail);
+                    files.map(cx, &space, ('a', 2), img_past, READ);
+                    object_tests::share(cx, &space, zeros_p, WRITE);
+                    files.map(cx, &space, ('a', 0), img_unmap, READ);
+                    files.map(cx, &space, ('a', 0), img_prot, WRITE);
+                    object_tests::share(cx, &space, zeros_unmap, WRITE);
+                    files.map(cx, &space, ('a', 0), img_kill, READ);
+                    object_tests::share(cx, &space, zeros_kill, WRITE);
+
+                    // Phase 1: open gate counts every kind of object-page fault.
+                    fn check(cx: &mut Cx, what: &str, f: impl FnOnce(&mut Cx)) {
+                        let before = seen_page::<Fake, _>(&mut cx.at);
+                        f(cx);
+                        let after = seen_page::<Fake, _>(&mut cx.at);
+                        assert!(after > before, "{what}: object page wait was not reached");
+                    }
+                    check(cx, "image read", |cx| {
+                        assert_eq!(
+                            read(cx, &space, img_read.start).expect("read").0,
+                            text_at('a', 0)
+                        );
+                    });
+                    check(cx, "image cow write", |cx| {
+                        write(cx, &space, img_cow.start, 0x42).expect("write");
+                    });
+                    check(cx, "damaged tail page", |cx| {
+                        assert_eq!(
+                            read(cx, &space, img_tail.start).expect("tail").0,
+                            text_at('a', 1)
+                        );
+                    });
+                    check(cx, "past the end", |cx| {
+                        let got = space.resolve(&mut cx.at, &cx.me, img_past.start, Access::Read);
+                        assert!(
+                            matches!(got, Err(TouchError::PastTheEnd)),
+                            "past the end: {got:?}"
+                        );
+                    });
+                    check(cx, "shared zeros", |cx| {
+                        write(cx, &space, zeros_p.start, 0x77).expect("zeros write");
+                    });
+                    Some(files)
+                } else {
+                    None
+                };
+                cx.meet();
+
+                // Phase 2: hold page_later across 3 layout-change races (unmap image, protect image,
+                // unmap shared zeros) and 2 kills (image read, shared zeros write).
+                if cx.cpu.0 == 0 {
+                    let mut stays = SLEEPS.stays(5);
+                    // 1. Image read parked while CPU 1 unmaps it.
+                    hold_page::<Fake, _>(&mut cx.at);
+                    let got = OneEach::during(
+                        Place::Sleeps,
+                        || stays.stay(),
+                        || space.resolve(&mut cx.at, &cx.me, img_unmap.start, Access::Read),
+                    );
+                    assert!(
+                        matches!(got, Err(TouchError::Fault)),
+                        "unmapped during image wait: {got:?}"
+                    );
+
+                    // 2. Image COW write parked while CPU 1 strips WRITE right.
+                    hold_page::<Fake, _>(&mut cx.at);
+                    let got = OneEach::during(
+                        Place::Sleeps,
+                        || stays.stay(),
+                        || space.resolve(&mut cx.at, &cx.me, img_prot.start, Access::Write),
+                    );
+                    assert!(
+                        matches!(got, Err(TouchError::Fault)),
+                        "protected read-only during COW wait: {got:?}"
+                    );
+
+                    // 3. Shared zeros write parked while CPU 1 unmaps it.
+                    hold_page::<Fake, _>(&mut cx.at);
+                    let got = OneEach::during(
+                        Place::Sleeps,
+                        || stays.stay(),
+                        || space.resolve(&mut cx.at, &cx.me, zeros_unmap.start, Access::Write),
+                    );
+                    assert!(
+                        matches!(got, Err(TouchError::Fault)),
+                        "unmapped during zeros wait: {got:?}"
+                    );
+
+                    // 4 & 5. Killed while parked on image read and shared zeros write.
+                    for (what, at, access) in [
+                        ("image", img_kill.start, Access::Read),
+                        ("zeros", zeros_kill.start, Access::Write),
+                    ] {
+                        let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+                        VICTIM.store(word, Release);
+                        // SAFETY: leaked word owned solely by CPU 0 for this fault.
+                        let victim = unsafe { Current::new(word) };
+                        OneEach::runs(&victim);
+                        hold_page::<Fake, _>(&mut cx.at);
+                        let got = OneEach::during(
+                            Place::Sleeps,
+                            || stays.stay(),
+                            || space.resolve(&mut cx.at, &victim, at, access),
+                        );
+                        let_go_page::<Fake, _>(&mut cx.at);
+                        assert!(
+                            matches!(got, Err(TouchError::Killed(_))),
+                            "killed during {what} object page wait: {got:?}"
+                        );
+                    }
+                    OneEach::runs(&cx.me);
+                } else {
+                    let mut comes = SLEEPS.comes(5);
+                    // 1. Unmap img_unmap (takes ChangeL + LayoutL, proving CPU 0 dropped LayoutL).
+                    comes.wait();
+                    unmap(cx, &space, img_unmap).expect("unmap image");
+                    let_go_page::<Fake, _>(&mut cx.at);
+                    comes.come();
+
+                    // 2. Protect img_prot to read-only.
+                    comes.wait();
+                    protect(cx, &space, img_prot, Some(READ)).expect("protect read-only");
+                    let_go_page::<Fake, _>(&mut cx.at);
+                    comes.come();
+
+                    // 3. Unmap zeros_unmap.
+                    comes.wait();
+                    unmap(cx, &space, zeros_unmap).expect("unmap zeros");
+                    let_go_page::<Fake, _>(&mut cx.at);
+                    comes.come();
+
+                    // 4 & 5. Kill CPU 0 while parked.
+                    for _ in 0..2 {
+                        comes.wait();
+                        // SAFETY: leaked word stored with Release before CPU 0 parked.
+                        let word = unsafe { &*VICTIM.load(Acquire) };
+                        word.kill(&mut cx.at);
+                        comes.come();
+                    }
+                }
+                cx.meet();
+                drop(space);
+                cx.meet();
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, "object page waits and kills");
+                }
+                cx.meet();
+            })
+        },
+    )
+}
