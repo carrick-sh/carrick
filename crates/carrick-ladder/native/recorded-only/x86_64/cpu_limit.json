@@ -1,8 +1,8 @@
 {
   "program": "cpu_limit",
   "arch": "x86_64",
-  "program_sha256": "9c5ac5c250c4ab913b7e6992f496072b85431aff98991539e72c0e7918834719",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "f4e743bffb577ea80a73da9f4cd5dc02d7478587a24b0043af057259fe1e46e1",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "60fe5ce44f4e8688df0a209d3ac69e603ee65e3490f2b69215a65eb1960ef373",
+    "by_sha256": "610434627e682351ee6c3cd607ec040c4f2e4cd0f864f7d980ee939918ea65cf",
     "noticed": [
       0,
       1,

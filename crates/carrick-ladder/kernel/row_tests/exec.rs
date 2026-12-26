@@ -223,7 +223,7 @@ impl ExecThread {
             Ok(()) | Err(StartError::Killed) => {}
             Err(why) => panic!("no program: {why:?}"),
         }
-        cx.extra(|extra| *extra = Default::default());
+        cx.begin_extra();
         self.calls.store(0, Relaxed);
         beside(cx, Between::CommitAndReopen);
         cx.reopen(sole);

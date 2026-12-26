@@ -1,0 +1,42 @@
+{
+  "program": "robust_ends",
+  "arch": "x86_64",
+  "program_sha256": "736d151846d3777e70bc9fcff67d8eb7aff10e8cfc5794d6cefa2768b9130bc8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1430,
+  "stdout_sha256": "cea96090e748a1cc51338b8d95fa541cda0bc785b9cf7ab349638cd2069a4870",
+  "stdout": "its only thread ends with `exit`\n  its end 256\n  the lock 110\n  its other lock 10\n  the sleeper's call has said 0\nit ends with `exit_group`\n  its end 512\n  the lock 110\n  its other lock 10\n  the sleeper's call has said 0\nanother thread of it ends with `exit_group`\n  its end 768\n  the lock 110\n  its other lock 10\n  the sleeper's call has said 0\nit goes where nothing is\n  its end 11\n  the lock 110\n  its other lock 10\n  the sleeper's call has said 0\nits parent kills it\n  its end 9\n  the lock 110\n  its other lock 10\n  the sleeper's call has said 0\nnobody has told it that somebody waits\n  its end 1024\n  the lock 10\n  its other lock 10\n  so many sleep there still 1\nit runs another program\n  the new program asks for its list 0\n    there is none 1\n  it is there\n  the lock 110\n  its other lock 10\n  its end 1280\n  the sleeper's call has said 0\nthree threads have a lock each, and one ends them all\n  its end 1536\n  a lock 10\n  a lock 10\n  a lock 10\nit has given its lock back, and hasn't woken anybody\n  the lock 0\n  so many sleep there still 0\n  nor said which one that was\n  the lock 0\n  so many sleep there still 1\nsomebody else has the lock by now\n  the lock 1\n  so many sleep there still 0\n  and knows that others wait\n  the lock 101\n  so many sleep there still 1\na thread sleeps with FUTEX_PRIVATE_FLAG at another one's lock\n  the owner has gone. The lock 110\n  so many sleep there still 1\n  the sleeper's call has said 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c3144fa65c54e81933b7527421be318a43deb4396f76c04f82b48aa63f063494",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      56,
+      59,
+      61,
+      62,
+      157,
+      186,
+      202,
+      273,
+      274,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}

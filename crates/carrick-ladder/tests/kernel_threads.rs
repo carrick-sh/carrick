@@ -75,6 +75,11 @@ fn a_busy_lock(cpus: u32) {
         end.out[1], end.out[4]
     );
 }
+#[test]
+fn a_time_that_is_taken_back_keeps_nobody() {
+    let end = passes("a_time_that_is_taken_back_keeps_nobody", 1);
+    println!("over {} us after that", end.out[1]);
+}
 /// No CPU can set another's alarm, so nobody would hear of that time.
 #[test]
 fn a_time_on_another_cpus_clock() {

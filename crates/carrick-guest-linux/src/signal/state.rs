@@ -127,6 +127,16 @@ impl Now {
         }
         Ok(())
     }
+    /// The same if nobody has sent it, but a relative has ended. `runs` is what the process runs on.
+    fn happens_in_the_family<S: Sys>(self, at: &mut At<'_, SignalsL>, runs: Option<&Forked<S>>) {
+        if self == Now::Nothing {
+            return;
+        }
+        let its = must(runs, "whoever has a relative runs");
+        if self.happens_to(at, (&its.process, &its.thread)).is_err() {
+            S::count(Count::UnknownCall)
+        }
+    }
 }
 impl<S: Sys> Signals<S> {
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
@@ -405,13 +415,7 @@ impl<S: Sys> OfProcess<S> {
                         _ if wrong!(AnotherLastSignalIsUnheard) => Now::Nothing,
                         _ => all.gets(signal, To::Process),
                     };
-                    if now == Now::Nothing {
-                        continue;
-                    }
-                    let its = must(runs, "whoever has children runs");
-                    if now.happens_to(at, (&its.process, &its.thread)).is_err() {
-                        S::count(Count::UnknownCall)
-                    }
+                    now.happens_in_the_family(at, runs)
                 }
             };
             if wrong!(TheSignalComesFirst) {
@@ -421,6 +425,17 @@ impl<S: Sys> OfProcess<S> {
             let entered = enters(at, remains);
             tells(at);
             entered
+        })
+    }
+    /// Its parent has ended, and it wants this signal then. `runs` is what the process runs on.
+    pub(crate) fn hears_of_its_parent(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        runs: Option<&Forked<S>>,
+        signal: Signal,
+    ) {
+        self.all.with(at, |all, at| {
+            (all.gets(signal, To::Process)).happens_in_the_family(at, runs)
         })
     }
     /// Its process has ended. A signal can still find it until it has left its family, and no handler would run for that one.
