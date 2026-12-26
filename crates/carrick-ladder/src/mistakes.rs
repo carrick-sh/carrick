@@ -276,6 +276,8 @@ carrick_wire::mistakes! {
     AnOldReasonStays => ["carrick-ladder ships::tests::an_old_reason_is_an_error" says "it passes, whatever it says"];
     /// It fails there for a reason that nobody knows, and that is taken for the known one.
     AnyFailureWillDo => ["carrick-ladder ships::tests::an_old_reason_is_an_error" says "it fails for another reason"];
+    /// A test says the listed words on its way, and then the kernel crashes. The words are there, and nobody hears of the crash.
+    AWordOnTheWayWillDo => ["carrick-ladder ships::tests::an_old_reason_is_an_error" says "it said so on its way"];
     /// Most tests of the kernel have it from a module that they share. None of them would run with the one that ships.
     ASharedModuleIsNobodys => ["carrick-ladder ships::tests::whoever_asks_for_a_kernel_is_found"
         says "it has the kernel from the module `machine`"];

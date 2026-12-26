@@ -12,7 +12,7 @@ pub struct NeedsChecks {
     pub test: &'static str,
     /// What only a kernel that checks itself does for it.
     pub why: &'static str,
-    /// It says this with the kernel that ships. If it passes there, or says something else, its reason is an old one.
+    /// It says this with the kernel that ships, and that is why it fails. If it passes there, or fails otherwise, its reason is an old one.
     pub says: &'static str,
 }
 impl NeedsChecks {
@@ -30,8 +30,15 @@ impl NeedsChecks {
                 "{test} passes with the kernel that ships, so take it off the list"
             ));
         }
-        if !said.contains(says) && !wrong!(AnyFailureWillDo) {
-            return Err(format!("{test} fails, but doesn't say {says:?}"));
+        // Not on its way there. Then it would say so before a crash too, and nobody would hear of that. The first panic is the test's. If a
+        // kernel stopped, that one repeats what the kernel said.
+        let why = match said.split_once("panicked at") {
+            _ if wrong!(AWordOnTheWayWillDo) => said,
+            Some((_, why)) => why,
+            None => "",
+        };
+        if !why.contains(says) && !wrong!(AnyFailureWillDo) {
+            return Err(format!("{test} fails, but not because of {says:?}"));
         }
         Ok(())
     }
@@ -119,7 +126,7 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         test: "carrick-ladder storm",
         why: "only a checked kernel notes that a CPU waits for another one, and `storm` counts who has met whom. \
             `a_storm_on_one_cpu_and_on_many` has the same programs, and doesn't count",
-        says: "round 2, after storm-exit-orphan: Met({})",
+        says: "nobody has met in 3 rounds, so this kernel notes nothing",
     },
 ];
 
@@ -226,11 +233,25 @@ mod tests {
             why: "only a checked kernel counts",
             says: "nobody counts",
         };
-        let said = |words: &str| format!("\nrunning 1 test\ntest a_test ...\n{words}\n");
-        assert_eq!(needs.still_does(false, &said("nobody counts")), Ok(()));
+        let begins = "\nrunning 1 test\ntest a_test ...\n";
+        let said =
+            |words: &str| format!("{begins}thread 'a_test' panicked at a.rs:1:1:\n{words}\n");
+        for its_reason in [
+            said("nobody counts"),
+            said("it runs: a kernel panicked at b.rs:2:2:\nnobody counts"),
+        ] {
+            assert_eq!(needs.still_does(false, &its_reason), Ok(()))
+        }
+        let on_the_way =
+            said("a kernel crashed").replace("thread", "round 2: nobody counts\nthread");
         for (passed, said, why) in [
             (true, said("nobody counts"), "it passes, whatever it says"),
             (false, said("it hangs"), "it fails for another reason"),
+            (
+                false,
+                on_the_way,
+                "it said so on its way, and then it failed",
+            ),
             (true, "\nrunning 0 tests\n".to_owned(), "it has gone"),
             (false, "error: no test target".to_owned(), "it has gone too"),
         ] {

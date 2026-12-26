@@ -556,6 +556,9 @@ const HAVE_TO_MEET: [([&str; 2], u64); 12] = [
 ];
 /// Far more rounds than that takes.
 const MOST_ROUNDS: u32 = 100;
+/// After so many, somebody has met on any checked kernel, also if others keep the host busy. The one that ships notes nothing, so there
+/// `storm` would only go on until its last round.
+const FIRST_ROUNDS: u32 = 3;
 /// More than the host may have. If others keep the host busy, it seldom runs two of our CPUs at the same moment, and then only two that
 /// run can meet. Of 8 there are such two far more often than of 4 (#4954).
 const STORM_CPUS: u32 = 8;
@@ -614,6 +617,11 @@ fn storm() {
             if !short(&met) {
                 break;
             }
+            // `ships` knows these words. No round says them, so they only come if all went well until here.
+            assert!(
+                round < FIRST_ROUNDS || !met.is_empty(),
+                "nobody has met in {round} rounds, so this kernel notes nothing"
+            );
             assert!(
                 round < MOST_ROUNDS,
                 "too few have met after {round} rounds: {met:?}"
