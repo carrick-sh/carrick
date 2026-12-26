@@ -106,8 +106,7 @@ fn a_fork_leaves_no_unused_page() {
                     }
                     let parent = parent.leave();
                     let forks = |_| {
-                        let child =
-                            Active::with(cx, &parent, |cx, parent| shared_tests::fork(cx, parent));
+                        let child = Active::with(cx, &parent, shared_tests::fork);
                         Active::with(cx, &child, |cx, child| {
                             let there = [USED, USED + 1].map(|page| byte(cx, child, page));
                             assert_eq!(there, [Some(5), Some(0)], "what a child has: {name}");

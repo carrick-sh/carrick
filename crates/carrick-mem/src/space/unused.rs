@@ -300,10 +300,8 @@ impl<S: Sys> Block<S> {
     }
     /// Its list, if nobody has to look at a page there any more.
     pub(super) fn settled(&self) -> Option<Settled<'_, S>> {
-        let is_settled = !self.has_any_unused()
-            || wrong!(AForkSharesUnusedPages)
-            || wrong!(AForkSettlesTooEarly);
-        is_settled.then_some(Settled(&self.list))
+        let anyway = [wrong!(AForkSharesUnusedPages), wrong!(AForkSettlesTooEarly)].contains(&true);
+        (!self.has_any_unused() || anyway).then_some(Settled(&self.list))
     }
     /// Pages have moved here, and some of them may be such pages. The notes where they were go with the next look.
     pub(super) fn notes_unused(&mut self, pages: VaRange) {

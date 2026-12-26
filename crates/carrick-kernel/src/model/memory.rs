@@ -189,6 +189,10 @@ fn page(n: u64) -> UserVa {
     UserVa::new(HERE + n * PAGE as u64).expect("a program's address")
 }
 /// The first byte of a page.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test says itself where its bytes are"
+)]
 fn first_of<'s, const ONE: bool>(space: &'s Space<Loom<ONE>>, n: u64) -> Transfer<'s, Loom<ONE>> {
     let range = UserRange::new(page(n).get(), 1);
     Transfer::new(space, range.expect("a program's address"))
