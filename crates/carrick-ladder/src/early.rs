@@ -143,7 +143,7 @@ impl Early {
     }
     /// All its cases on this CPU.
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-        let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
+        let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "clockgetres";
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
         let must_pass = slice_2(arch).take(usize::from(wrong!(ACaseIsOnBothLists)));
         cases

@@ -28,8 +28,9 @@ fn all_cases(arch: TargetArch) -> Vec<(&'static Case, Taken)> {
     cases.collect()
 }
 
-/// Slices of which we only have programs from the manual pages so far. The old carrick's come when somebody has looked through them.
-const ONLY_OURS: [u8; 1] = [5];
+/// Slices whose early programs all come from the manual pages or from an official image. The old carrick's that the page gives slice 3 have
+/// to pass by now, and `the_list_is_the_query` has those. Slice 5's come when somebody has looked through them.
+const ONLY_OURS: [u8; 2] = [3, 5];
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
