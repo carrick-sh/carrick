@@ -433,6 +433,17 @@ carrick_wire::mistakes! {
     AWishInLineIsOneRun => ["carrick-ladder unused::a_touch_in_line_gets_pages_and_no_run" says "PAGE: "];
     /// A touch has pages that it would only like, needs a frame for something else, and is refused.
     ATouchKeepsWhatItMayNotNeed => ["carrick-ladder unused::a_touch_gives_back_what_it_may_not_need" says "it has the memory itself"];
+    /// A block whose list has become empty keeps its empty list frame and page tables until the space ends.
+    EmptyBlocksStay => [
+        "carrick-ladder unused::empty_blocks_go_after_unused_reclaim"
+            says "reclaiming empty blocks gives back unused pages, lists, and page tables",
+        "carrick-ladder unused::an_unmap_gives_back_an_empty_block"
+            says "ordinary unmap gives back empty blocks when an untouched mapping stays",
+        "carrick-ladder unused::a_move_with_only_unused_pages_leaves_no_empty_block"
+            says "move whose unused pages were reclaimed leaves no empty destination block"];
+    /// `move_step` allocates spare page tables for a slice whose unused pages were reclaimed during `make_ready`.
+    AMoveTablesAnEmptySlice => ["carrick-ladder unused::a_move_with_only_unused_pages_leaves_no_empty_block"
+        says "move_step allocates no page table for an empty slice"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
     NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
     /// Pages that came for nothing are free only after the next drain point.
