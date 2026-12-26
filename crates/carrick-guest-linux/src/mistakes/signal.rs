@@ -162,7 +162,6 @@ carrick_wire::mistakes! {
         "carrick-ladder handlers::a_handler_cannot_block_sigkill_on_return" says "SIGKILL"];
     /// Handler entry on x86-64 leaves the interrupted program's vector state in the handler instead of resetting it.
     TheHandlerHasOldVectors => [
-        "carrick-ladder cases_that_run_already" says "frames: not as on Linux",
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler extra"];
     /// A handler runs on a stack with `SS_AUTODISARM`, and that stays set. So the next handler would write over the first one's frame.
     TheOtherStackStaysSet => [

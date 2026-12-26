@@ -52,7 +52,7 @@ carrick_wire::mistakes! {
     UmipStaysOff => ["carrick-bare a_program_cant_read_the_tables_places"
         says "a program read what only the kernel may know"] only_on "x86_64";
     /// A frame says that this CPU has every bit of `MXCSR`, and is believed. Then the next frame can have one that `XRSTOR` faults on.
-    AProgramSaysWhatTheCpuHas => ["carrick-cpu-x86 set_vectors_masks_mxcsr_and_header" says "it has believed the image"];
+    AProgramSaysWhatTheCpuHas => ["carrick-cpu-x86 regs::tests::set_vectors_masks_mxcsr_and_header" says "it has believed the image"];
     /// The upper half of each AVX register isn't loaded, so a program finds what another one had in there.
     UpperHalvesStay => ["carrick-ladder what_a_new_program_finds"
         says "everything else is as at a start: no"] only_on "x86_64";
