@@ -1,0 +1,45 @@
+{
+  "program": "memory_of_a_call",
+  "arch": "x86_64",
+  "program_sha256": "5c3ca0078af68f8cc5b465a46d557cf83e8b8c9f95d563a25a0810cbd2d5c201",
+  "args": [
+    "read"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1562,
+  "stdout_sha256": "191b9256a4def0be363d72680ae889fc0fea5ad00a3ceb1ef906ee2b36236440",
+  "stdout": "a `read` waits for eight bytes. Something happens to its page, and then they come\nnothing happens\n  the call says 8\n    so many bytes are still in the pipe 0\n    it's in the page 1\nmunmap\n  the call says -14\n    so many bytes are still in the pipe 8\n    there is no page any more\nmprotect, and nobody may use it\n  the call says -14\n    so many bytes are still in the pipe 8\n    it's in the page 0\nmprotect, and one may only read it\n  the call says -14\n    so many bytes are still in the pipe 8\n    it's in the page 0\nmremap moves it\n  the call says -14\n    so many bytes are still in the pipe 8\n    it's in the page 0\na new page comes there\n  the call says 8\n    so many bytes are still in the pipe 0\n    it's in the page 1\nMADV_DONTNEED\n  the call says 8\n    so many bytes are still in the pipe 0\n    it's in the page 1\na `wait4` waits. Something happens to the page for the status, and then the child ends with 5\nnothing happens\n  the call has the child 1\n    another one says -10\n    it's in the page 1\nmunmap\n  the call says -14\n    another one says -10\n    there is no page any more\nmprotect, and nobody may use it\n  the call says -14\n    another one says -10\n    it's in the page 0\nmprotect, and one may only read it\n  the call says -14\n    another one says -10\n    it's in the page 0\nmremap moves it\n  the call says -14\n    another one says -10\n    it's in the page 0\na new page comes there\n  the call has the child 1\n    another one says -10\n    it's in the page 1\nMADV_DONTNEED\n  the call has the child 1\n    another one says -10\n    it's in the page 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7a50b03703722f36f5de7f4f1eda07158b1627f641bfa5b1170b0a6cb32e690a",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      10,
+      11,
+      16,
+      24,
+      25,
+      28,
+      39,
+      56,
+      61,
+      202,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

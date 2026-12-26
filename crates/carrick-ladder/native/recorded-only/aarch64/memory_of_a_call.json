@@ -1,0 +1,39 @@
+{
+  "program": "memory_of_a_call",
+  "arch": "aarch64",
+  "program_sha256": "5c320a215fc95561efedc0da61e437564c8566ba5f4764a108f3c8f618e88ba7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 639,
+  "stdout_sha256": "8dcd34bf5485b3e6efb08712f5e52885b32b797f186e6b366559d61873e73772",
+  "stdout": "a `write` of 131,072 letters a has done half its work. Then something happens to the rest\nnothing happens\n  the call says 131072\n    letters a have come 131072\nmunmap\n  the call says 65536\n    letters a have come 65536\nmprotect, and nobody may use it\n  the call says 65536\n    letters a have come 65536\nmprotect, and one may only read it\n  the call says 131072\n    letters a have come 131072\nmremap moves it\n  the call says 65536\n    letters a have come 65536\na new page comes there\n  the call says 131072\n    letters a have come 65536\n    letters b 65536\nMADV_DONTNEED\n  the call says 131072\n    letters a have come 65536\n    zeros 65536\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e78230b8afe0e1e85ae5a717622d0f14278a046bbda948dbfb55f197bd38df54",
+    "noticed": [
+      29,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      215,
+      216,
+      220,
+      222,
+      226,
+      233
+    ],
+    "unnoticed": []
+  }
+}

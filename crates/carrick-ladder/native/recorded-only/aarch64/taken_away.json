@@ -1,0 +1,37 @@
+{
+  "program": "taken_away",
+  "arch": "aarch64",
+  "program_sha256": "23eb074eda6ace9b440223fb4e5826ab62e1a92b78ec59c52302458715181f6f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 864,
+  "stdout_sha256": "7d237569f52c4dcc9ea80fb7226552a3144b3fde9b4a9fc1c32447ca338cc1fe",
+  "stdout": "mprotect, and one may only read it\n  so often a number has come after the call 0\n  so often one was lost 0\n  so often it hasn't ended by SIGSEGV 0\nmprotect, and nobody may use it. It has another address\n  so often a number has come after the call 0\n  so often one was lost 0\n  so often it hasn't ended by SIGSEGV 0\nmunmap. It has another address\n  so often a number has come after the call 0\n  so often one was lost 0\n  so often it hasn't ended by SIGSEGV 0\nmremap moves it\n  so often a number has come after the call 0\n  so often one was lost 0\n  so often it hasn't ended by SIGSEGV 0\nmmap puts a new page there\n  so often the last one isn't in the new page 0\nthe same, and the old one has another address\n  so often a number has come to the old page 0\n  so often the last one isn't in the new page 0\nMADV_DONTNEED\n  so often the last one isn't in the new page 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3784e363fc1a8b39586d3f95e1018ff8100dbae56eb96abff66bce9664d3d406",
+    "noticed": [
+      64,
+      123,
+      124,
+      167,
+      215,
+      216,
+      220,
+      222,
+      226,
+      233,
+      260
+    ],
+    "unnoticed": []
+  }
+}

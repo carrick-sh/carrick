@@ -1,0 +1,39 @@
+{
+  "program": "maps_beside",
+  "arch": "x86_64",
+  "program_sha256": "9ea058b92e986e781a64d379bc9f1ce27e554c179d6e99f636b200de839b28ac",
+  "args": [
+    "one"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 242,
+  "stdout_sha256": "a3fbf5872ff306465badb07c81fef2ee6863c3a878fcf20a58f5109439876c41",
+  "stdout": "four threads cut one mapping of 256 pages into pieces\n  so many pages are otherwise 0\n  so many numbers have changed 0\nfour threads ask for one address, with MAP_FIXED_NOREPLACE\n  so often nobody has got it 0\n  so often several have got it 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e1f94ca808a08da35e6c566391aef0c0fc5e9c676ead97dad44948625d8afcc3",
+    "noticed": [
+      0,
+      1,
+      9,
+      10,
+      11,
+      24,
+      56,
+      202,
+      204,
+      293
+    ],
+    "unnoticed": []
+  }
+}

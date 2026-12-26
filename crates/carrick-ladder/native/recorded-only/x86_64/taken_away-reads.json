@@ -1,0 +1,42 @@
+{
+  "program": "taken_away",
+  "arch": "x86_64",
+  "program_sha256": "96b6f87254cb5659e72e64d186b6748974bfced0d5e8af7a99f8fd32564b4efa",
+  "args": [
+    "reads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 430,
+  "stdout_sha256": "65530f3b6fb0b48d1417cd15d8ea40cfc2b6a7f51340adc4d2df02a3dfb1e0b7",
+  "stdout": "mmap puts a new page there\n  so often the reader has seen the old one after that 0\nMADV_DONTNEED, and a new number is written\n  so often the reader has seen the old one after that 0\nmremap puts another page there\n  so often the reader has seen the old one after that 0\na child has the page too since a fork, and this process writes to it\n  so often the reader has seen the old one after that 0\n  each child has seen the old one 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3438d5406eb4c65f2da08308994fc0f6f8f14c7f947ec3571a19c38371ab94c2",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      11,
+      24,
+      25,
+      28,
+      56,
+      61,
+      157,
+      204,
+      293
+    ],
+    "unnoticed": []
+  }
+}
