@@ -301,7 +301,9 @@ fn paths_in_slice(test_name: &str, slice: PathSlice) {
                 asked += 1;
             }
         });
-        assert!(asked > 0, "slice {test_name} asked nothing");
+        let mut all = 0;
+        visit_paths(&own, slice, |_| all += 2 * PATH_LASTS.len());
+        assert_eq!(asked, all, "not every path was tried");
     })
 }
 
@@ -341,6 +343,7 @@ path_slices! {
 
 /// Proves that the split tests in [`PATH_SLICES`] cover every path of up to five names from `/` and `/folder`
 /// (both relative and absolute) with no omissions and no duplicates.
+/// No mistake: it only notices a gap in the list that these tests make themselves.
 #[test]
 #[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn every_path_slice_leaves_no_path_out() {
