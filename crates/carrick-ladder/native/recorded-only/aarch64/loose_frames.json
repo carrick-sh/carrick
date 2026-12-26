@@ -1,0 +1,34 @@
+{
+  "program": "loose_frames",
+  "arch": "aarch64",
+  "program_sha256": "1d7287fd65ed7202b0dd840b622d780ab4ad63e08cbfd0544d562ce626e7e5f4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 169,
+  "stdout_sha256": "4a571e9c811c6abc7123d23ec4a69846721d071aeaabb0279c98579501393280",
+  "stdout": "what the CPU never sees\n  a link to nowhere\n    it goes on\n    it ends with 0\n  every flag\n    it goes on\n    it ends with 0\n  no flag\n    it goes on\n    it ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dce502c9c9161f9db252ddb56d98659045caa8e6007f9e11beeffebd5fd26b56",
+    "noticed": [
+      64,
+      129,
+      134,
+      135,
+      167,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
