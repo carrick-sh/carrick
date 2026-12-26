@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "prctl",
     &[
         Facts {
-            due: Due::With(Slice(3)),
+            due: Due::AlreadyIn(Slice(3)),
             ..Facts::of(Case::plain("prctl"))
         },
         Facts::of(Case {
