@@ -1,4 +1,5 @@
-//! Page tables: a cache of the page maps. Only [`Tables`] writes an entry (PAGE).
+//! Page tables: a cache of the page maps. Only [`Tables`] writes an entry (PAGE), and only whoever has the space's list alone gets a
+//! `&mut Tables`.
 #![expect(
     clippy::disallowed_types,
     reason = "an entry's partner is the CPU, which reads it at any time"
@@ -10,7 +11,7 @@ use crate::{
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
-use carrick_sync::{At, Law, Level, MayAllocate, MaySleep};
+use carrick_sync::{At, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::{self, ManuallyDrop},
@@ -39,14 +40,6 @@ pub(crate) struct Tables<S: Sys> {
     first: Counted<S>,
     /// There are new entries, and a CPU may not see them yet.
     unpublished: bool,
-}
-impl<S: Sys> Law for Tables<S> {
-    /// Nothing waits for an entry. But whoever sees the lock open may use what was filled.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {
-        if cfg!(debug_assertions) {
-            check(!self.unpublished, "PAGE: new entries weren't published");
-        }
-    }
 }
 type Pte<S> = <<S as Sys>::A as Arch>::Pte;
 fn entries<'t, S: Sys>(table: Frame) -> &'t [AtomicU64; ENTRIES] {
@@ -250,7 +243,13 @@ impl<S: Sys> Tables<S> {
         }
         self.unpublished = true
     }
-    /// Before the lock opens after [`fill`](Tables::fill).
+    /// Whoever has the list lets go of it, and then somebody may use what was filled. A test build looks.
+    pub(crate) fn are_published(&self) {
+        if cfg!(debug_assertions) {
+            check(!self.unpublished, "PAGE: new entries weren't published")
+        }
+    }
+    /// Right after [`fill`](Tables::fill), on the same CPU. Only that one can say when what it wrote is there for all others.
     pub(crate) fn publish(&mut self) {
         if wrong!(EntriesNotPublished) {
             return;
@@ -345,7 +344,7 @@ impl<S: Sys> Drop for Tables<S> {
 /// So many tables are missing on the way to a page.
 #[derive(Clone, Copy)]
 pub(crate) struct Missing(pub(crate) usize);
-/// Frames for page tables, taken before the lock on them. What is left over goes back.
+/// Frames for page tables, taken before the lock on the list. What is left over goes back.
 pub(crate) struct Spare<S: Sys>(Array<Counted<S>, S>);
 impl<S: Sys> Spare<S> {
     pub(crate) const fn none() -> Spare<S> {
