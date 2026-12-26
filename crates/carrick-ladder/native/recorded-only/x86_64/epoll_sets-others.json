@@ -1,0 +1,40 @@
+{
+  "program": "epoll_sets",
+  "arch": "x86_64",
+  "program_sha256": "3e66c890cd6a4028784a12c13ac0e46147d7025730b72a4cc5736652409a467c",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 585,
+  "stdout_sha256": "d8d50c4fba3d85db38599eb0e2c280d3b45edfcc8960f0b26774c50c2c291ced",
+  "stdout": "a child has a pipe's end, which its parent closes\n  its parent's set 1\n      for 4\n        events 1\n    nobody can take it out -9\n  the child has gone 0\na child puts something of its own into the set\n  its parent waits for ever 1\n      for 9\n        events 1\n  a second child hears of it too 1\n      for 9\n        events 1\n  the child has gone 0\ntwo children wait at the same set, and somebody writes 200 times\n  EPOLLET, and nobody reads: they have heard 200\n  EPOLLONESHOT, and whoever hears it reads 200\nwithout these, both hear of what is there\n  one has heard 1\n  one has heard 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "10d483001bebb9862ab5fff3dcb6ba1d2476b435497257c2d34b7ab505282a11",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      56,
+      61,
+      233,
+      281,
+      291,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "program": "epoll_sets",
+  "arch": "aarch64",
+  "program_sha256": "a68a9fda6399d888cd7bc61702043e9a5fcb43194e0db04115eb8d9382a9c056",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4103,
+  "stdout_sha256": "5f30e49b8ad05590c89e50ccb53fa2ea09e8bf9b85fda90af1a565261beb3d84",
+  "stdout": "many things in one set\n  nothing has happened 0\n  somebody writes to the eventfd 1\n      for 1\n        events 1\n    once more 1\n      for 1\n        events 1\n    somebody has taken it 0\n  the timer expires 1\n      for 2\n        events 1\n    once more 1\n      for 2\n        events 1\n    somebody has taken it 0\n  a signal comes 1\n      for 3\n        events 1\n    once more 1\n      for 3\n        events 1\n    somebody has taken it 0\n  somebody writes to the pipe 1\n      for 4\n        events 1\n    once more 1\n      for 4\n        events 1\n    somebody has taken it 0\n  to the pipe in the other set 1\n      for 5\n        events 1\n    once more 1\n      for 5\n        events 1\n    somebody has taken it 0\n  somebody writes to the eventfd 1\n      for 1\n        events 1\n    once more 1\n      for 1\n        events 1\n    somebody has taken it 0\n  the timer expires 1\n      for 2\n        events 1\n    once more 1\n      for 2\n        events 1\n    somebody has taken it 0\n  a signal comes 1\n      for 3\n        events 1\n    once more 1\n      for 3\n        events 1\n    somebody has taken it 0\n  somebody writes to the pipe 1\n      for 4\n        events 1\n    once more 1\n      for 4\n        events 1\n    somebody has taken it 0\n  to the pipe in the other set 1\n      for 5\n        events 1\n    once more 1\n      for 5\n        events 1\n    somebody has taken it 0\n  the process ends 1\n      for 6\n        events 1\n    once more 1\n      for 6\n        events 1\n  all five at once 5\n      for 1\n        events 1\n      for 2\n        events 1\n      for 3\n        events 1\n      for 4\n        events 1\n      for 5\n        events 1\n    once more 5\n      for 1\n        events 1\n      for 2\n        events 1\n      for 3\n        events 1\n      for 4\n        events 1\n      for 5\n        events 1\n    all is taken 0\nthe same with EPOLLET\n  nothing has happened 0\n  somebody writes to the eventfd 1\n      for 1\n        events 1\n    once more 0\n    somebody has taken it 0\n  the timer expires 1\n      for 2\n        events 1\n    once more 0\n    somebody has taken it 0\n  a signal comes 1\n      for 3\n        events 1\n    once more 0\n    somebody has taken it 0\n  somebody writes to the pipe 1\n      for 4\n        events 1\n    once more 0\n    somebody has taken it 0\n  to the pipe in the other set 1\n      for 5\n        events 1\n    once more 0\n    somebody has taken it 0\n  somebody writes to the eventfd 1\n      for 1\n        events 1\n    once more 0\n    somebody has taken it 0\n  the timer expires 1\n      for 2\n        events 1\n    once more 0\n    somebody has taken it 0\n  a signal comes 1\n      for 3\n        events 1\n    once more 0\n    somebody has taken it 0\n  somebody writes to the pipe 1\n      for 4\n        events 1\n    once more 0\n    somebody has taken it 0\n  to the pipe in the other set 1\n      for 5\n        events 1\n    once more 0\n    somebody has taken it 0\n  the process ends 1\n      for 6\n        events 1\n  all five at once 5\n      for 1\n        events 1\n      for 2\n        events 1\n      for 3\n        events 1\n      for 4\n        events 1\n      for 5\n        events 1\n    once more 0\n    all is taken 0\na timer that expires every millisecond\n  for ever 1\n      for 2\n        events 1\n    it has expired 1\n  for ever 1\n      for 2\n        events 1\n    it has expired 1\n  for ever 1\n      for 2\n        events 1\n    it has expired 1\n  EPOLLET\n  for ever 1\n      for 2\n        events 1\n  nobody reads, for 20 milliseconds 0\n    it has expired 20 times or more 1\n  somebody has read. For ever 1\n      for 2\n        events 1\n  it never expires any more 0\nsomebody has written and somebody has read before the set is asked\n  EPOLLIN 0\n    and written once more 1\n      for 4\n        events 1\n  EPOLLET 0\n    and written once more 1\n      for 4\n        events 1\na set in a set in a set, and a second thread writes to the innermost one's pipe\n  the outermost 1\n      for 3\n        events 1\n  the middle one 1\n      for 2\n        events 1\n  the innermost 1\n      for 1\n        events 1\n  somebody has read. The outermost 0\n  the middle one is closed. The outermost 0\n  the innermost 1\n      for 1\n        events 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d8025efa7cdfcfca94c1bfe67d546a7412dbc8332b3f69a4503b1ff5b430125c",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      57,
+      59,
+      63,
+      64,
+      73,
+      74,
+      85,
+      86,
+      98,
+      124,
+      129,
+      135,
+      172,
+      220,
+      222,
+      260,
+      434
+    ],
+    "unnoticed": []
+  }
+}
