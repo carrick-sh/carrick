@@ -201,7 +201,7 @@ static BOTTOM: AtomicU64 = AtomicU64::new(0);
 /// Everybody may write below, so only the kernel can say that there is no room.
 fn a_frame_ends_with_the_stack() {
     extern "C" fn first(_: i32, _: &Info, _: &mut Context) {
-        sends_itself(SIGUSR2, TOP.load(SeqCst));
+        must(sends_itself(SIGUSR2, TOP.load(SeqCst)));
     }
     extern "C" fn second(_: i32, info: &Info, context: &mut Context) {
         let bottom = if cfg!(target_arch = "x86_64") {
@@ -218,6 +218,7 @@ fn a_frame_ends_with_the_stack() {
         // On the way to its second handler, the first one has its own frame on the program's stack.
         Stack::of(at, 0, end - at).set();
         TOP.store(top, SeqCst);
+        BOTTOM.store(0, SeqCst);
         hears(SIGUSR1, first, 0);
         hears(SIGUSR2, second, SA_ONSTACK);
         send(SIGUSR1);
