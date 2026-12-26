@@ -384,9 +384,12 @@ carrick_wire::mistakes! {
     AMoveSkipsItsOwnLeftBehind => ["carrick-ladder unused::a_move_reclaims_its_own_left_behind_pages" says "mremap reclaims its own left-behind pages"];
     /// A left-behind scan ignores current mappings and drops pages at a place that was mapped again or is still mapped.
     ALeftBehindScanIgnoresMappings => [
-        "carrick-ladder unused::a_stale_left_behind_bit_keeps_new_pages" says "only still-unmapped pages go back",
-        "carrick-ladder unused::a_left_behind_search_beside_a_map" says "only the unmapped tail goes back",
-        "carrick-ladder unused::a_left_behind_search_beside_a_fork" says "reclaimed while fork is halfway"];
+        "carrick-ladder unused::a_stale_left_behind_bit_keeps_new_pages"
+            says "PAGE: a page table goes, and something is in it",
+        "carrick-ladder unused::a_left_behind_search_beside_a_map"
+            says "PAGE: a page table goes, and something is in it",
+        "carrick-ladder unused::a_left_behind_search_beside_a_fork"
+            says "PAGE: a page table goes, and something is in it"];
     /// A marked shared list drops from two owners to one without setting its CPU's alone bit, so an already-asleep waiter never hears of it.
     AListAloneDoesntCount => [
         "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
