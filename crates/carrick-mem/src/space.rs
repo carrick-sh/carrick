@@ -933,7 +933,8 @@ struct Block<S: Sys> {
     /// - [`Block::share`] during a fork, copying `left_behind` to the child's block.
     /// - [`Space::copies_on`] (`Next::List`) when a fork kept at least one `Goes::StaysHere` mapping in the parent,
     ///   marking the child's shared blocks (`u8::MAX`, with [`Frames::more_unused`] `Unused::Held` in [`Space::copy`]).
-    /// (A whole-block move in [`Front::moves`] carries `left_behind` along inside its [`Block`].)
+    ///
+    /// A whole-block move in [`Front::moves`] carries `left_behind` along inside its [`Block`].
     ///
     /// **Who clears bits:**
     /// - [`Block::new`] initializes it to `0`.

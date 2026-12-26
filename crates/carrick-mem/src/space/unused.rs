@@ -66,6 +66,14 @@ enum Next {
     /// Nothing yet, and it goes on there.
     GoesOn(Turn),
 }
+/// Whether a reclaim look may check `left_behind` turns right now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftBehind {
+    /// No `mremap` move is halfway, so unmapped slots may be reclaimed.
+    Check,
+    /// A move is halfway, so `left_behind` turns wait until `arrive` finishes.
+    Skip,
+}
 /// So many blocks are looked at in one hold at most. Most have no such page.
 const IN_ONE_HOLD: usize = 16;
 
@@ -139,10 +147,15 @@ impl<S: Sys> Space<S> {
                 goes_on(me)?
             }
             next = self.layout.write(at, me, |layout, at| {
-                let moving = layout.moves.is_some();
-                Some(match layout.front.next_unused(from, moving, finds)? {
+                let left_behind = if layout.moves.is_some() && !wrong!(ALeftBehindScanIgnoresMoves)
+                {
+                    LeftBehind::Skip
+                } else {
+                    LeftBehind::Check
+                };
+                Some(match layout.front.next_unused(from, left_behind, finds)? {
                     Next::HasSome(found) => {
-                        self.settles(at, layout, found, finds);
+                        self.settles(at, layout, found, left_behind, finds);
                         let Turn(nr, turn) = found;
                         Turn(nr, turn + 1)
                     }
@@ -165,10 +178,10 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         Turn(nr, turn): Turn,
+        left_behind: LeftBehind,
         finds: &mut Finds,
     ) {
-        let skip_left_behind = layout.moves.is_some() && !wrong!(ALeftBehindScanIgnoresMoves);
-        if !skip_left_behind && layout.front.has_left_behind_at(nr, turn) {
+        if left_behind == LeftBehind::Check && layout.front.has_left_behind_at(nr, turn) {
             Self::reclaim_left_behind(layout, Turn(nr, turn), finds);
         }
         if !layout.front.has_unused_at(nr, turn) {
@@ -330,11 +343,10 @@ impl<S: Sys> Block<S> {
     /// The first turn with a candidate page (`unused`, or `left_behind` when included), from this one on.
     ///
     /// Bare: which of the turns of a block.
-    fn first_candidate(&self, from: usize, include_left_behind: bool) -> Option<usize> {
-        let mask = if include_left_behind {
-            self.unused | self.left_behind
-        } else {
-            self.unused
+    fn first_candidate(&self, from: usize, left_behind: LeftBehind) -> Option<usize> {
+        let mask = match left_behind {
+            LeftBehind::Check => self.unused | self.left_behind,
+            LeftBehind::Skip => self.unused,
         };
         (from..SLOTS / AT_ONCE).find(|turn| mask & 1 << turn != 0)
     }
@@ -378,12 +390,16 @@ impl<S: Sys> Front<S> {
     }
     /// The next turn with such a page, from there on. It looks at so many blocks in one hold, and says where it goes on if there is
     /// nothing yet.
-    fn next_unused(&self, Turn(nr, turn): Turn, moving: bool, finds: &mut Finds) -> Option<Next> {
+    fn next_unused(
+        &self,
+        Turn(nr, turn): Turn,
+        left_behind: LeftBehind,
+        finds: &mut Finds,
+    ) -> Option<Next> {
         let (mut next, mut from) = (self.block_from(nr)?, turn);
         if next != nr {
             from = 0
         }
-        let skip_left_behind = moving && !wrong!(ALeftBehindScanIgnoresMoves);
         let most = if wrong!(ALookGoesOverAllBlocks) {
             usize::MAX
         } else {
@@ -391,10 +407,10 @@ impl<S: Sys> Front<S> {
         };
         for _ in 0..most {
             let block = must(self.blocks.get(&next), NO_SLOT);
-            if skip_left_behind && block.has_any_left_behind() {
+            if left_behind == LeftBehind::Skip && block.has_any_left_behind() {
                 finds.is_held = true;
             }
-            if let Some(turn) = block.first_candidate(from, !skip_left_behind) {
+            if let Some(turn) = block.first_candidate(from, left_behind) {
                 if !block.list.is_shared() {
                     return Some(Next::HasSome(Turn(next, turn)));
                 }
