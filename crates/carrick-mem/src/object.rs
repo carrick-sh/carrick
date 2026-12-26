@@ -1,6 +1,6 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
+    ImageBytes, ImagePage, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
     list::List,
     space::{BlockNr, Shows},
 };
@@ -98,12 +98,15 @@ impl<S: Sys> MemObject<S> {
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
             Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
         };
-        let Some(from) = image.frame(*file, nr) else {
+        let Some(its) = image.page(*file, nr) else {
             return Below::Nothing;
         };
         match image.has_more_behind(*file, nr) {
-            None => Below::Image(from),
-            Some(len) => Below::Damaged(Copied { from, len }),
+            None => Below::Image(its),
+            Some(len) => Below::Damaged(Copied {
+                from: its.frame(),
+                len,
+            }),
         }
     }
 }
@@ -178,7 +181,7 @@ pub(crate) enum Below<'a, S: Sys> {
     /// The object's own page, there or not yet.
     Everybodys(Everybodys<'a, S>),
     /// The image's own page, which nobody may write to.
-    Image(Frame),
+    Image(ImagePage),
     /// The same, but only this much of it is the file's.
     Damaged(Copied),
     /// The object has no such page.

@@ -1,7 +1,7 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
-    Vacant,
+    About, Counted, ImagePage, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref,
+    Singles, Sys, Vacant,
     frames::Unused,
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock},
@@ -244,8 +244,8 @@ impl<S: Sys> Mapping<S> {
         let copies = matches!(access, Access::Write) || wrong!(AReadTakesACopy);
         Ok(match self.what.below(before) {
             Below::Zeros => Does::Fill(None),
-            Below::Image(old) if copies => Does::Fill(Some(Copied::all_of(old))),
-            Below::Image(its) => Does::Show(PageRef::Image(its)),
+            Below::Image(old) if copies => Does::Fill(Some(Copied::all_of(old.frame()))),
+            Below::Image(its) => Does::ShowImages(its),
             Below::Damaged(its) => Does::Fill(Some(its)),
             Below::Nothing if wrong!(PastTheEndIsZeros) => Does::Fill(None),
             Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
@@ -2500,9 +2500,11 @@ impl<S: Sys> Space<S> {
         needs.pages = match does {
             Does::Fill(None) => layout.new_pages(mapping, Pages(n), page),
             Does::Fill(Some(_)) => Pages(1),
-            Does::Keep | Does::Show(_) => Pages(0),
+            Does::Keep | Does::Show(_) | Does::ShowImages(_) => Pages(0),
         };
-        if wrong!(OnlyAPageOfItsOwnChangesTheList) && matches!(does, Does::Show(_)) {
+        if wrong!(OnlyAPageOfItsOwnChangesTheList)
+            && matches!(does, Does::Show(_) | Does::ShowImages(_))
+        {
             needs.list = needs.room
         }
         if !has.enough(&needs) {
@@ -2517,7 +2519,7 @@ impl<S: Sys> Space<S> {
         }
         self.put_list(at, layout, page, &needs, has);
         let was_there = matches!(does, Does::Keep);
-        let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
+        let is_an_images = matches!(does, Does::ShowImages(_));
         self.put_page(at, &mut layout.front, page, rights, does, has);
         if is_an_images {
             self.show_neighbours(at, me, layout, page, rights)
@@ -2552,7 +2554,13 @@ impl<S: Sys> Space<S> {
         // Before any entry says that it may run.
         let forgets = match &does {
             Does::Keep => false,
-            Does::Show(_) => wrong!(ImageCodeNotPublished),
+            Does::ShowImages(its) => {
+                if rights.execute && !wrong!(ImageCodeNotPublished) {
+                    its.publish::<S>()
+                }
+                true
+            }
+            Does::Show(_) => false,
             Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
             Does::Fill(None) => wrong!(ZerosNotPublished),
         };
@@ -2631,15 +2639,18 @@ impl<S: Sys> Space<S> {
             let before = Pages(index((va.get() - start.get()) / PAGE as u64));
             let its = match mapping.what.below(before) {
                 Below::Image(its) => its,
-                Below::Damaged(its) if wrong!(ANeighbourIsShownWhole) => its.from,
+                Below::Damaged(its) if wrong!(ANeighbourIsShownWhole) => {
+                    *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its.from));
+                    continue;
+                }
                 Below::Damaged(_) | Below::Nothing | Below::Zeros | Below::Everybodys(_) => {
                     continue;
                 }
             };
             if rights.execute && !wrong!(ANeighboursCodeNotPublished) {
-                S::A::publish_code(its)
+                its.publish::<S>()
             }
-            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its))
+            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its.frame()))
         }
         self.enter(at, me, &mut layout.front, around, rights)
     }
@@ -2786,6 +2797,8 @@ enum Does<S: Sys> {
     Keep,
     /// The object's own page goes there, and it takes no memory of the space's.
     Show(PageRef<S>),
+    /// The same, from an image.
+    ShowImages(ImagePage),
     /// A page of the space's own goes there: a copy of this, or zeros.
     Fill(Option<Copied>),
 }
@@ -2795,6 +2808,7 @@ impl<S: Sys> Does<S> {
         match self {
             Does::Keep => None,
             Does::Show(its) => Some(its),
+            Does::ShowImages(its) => Some(PageRef::Image(its.frame())),
             Does::Fill(old) => {
                 let new = must(own.next(), "it has all that it needs");
                 if let Some(old) = old

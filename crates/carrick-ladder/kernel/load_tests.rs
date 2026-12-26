@@ -132,7 +132,9 @@ impl Drop for InRoom {
 /// A file of the image.
 fn file(cx: &mut Cx, name: &str) -> Node<OneEach> {
     // SAFETY: `tests/load.rs` has given the runner an image, and an image is at least one block.
-    let image = unsafe { ImageBytes::new::<OneEach>(record().images().start, BLOCK) };
+    let image =
+        unsafe { ImageBytes::new::<OneEach, _>(&mut cx.at, record().images().start, BLOCK) };
+    let image = image.expect("memory for its bits");
     let root = Node::root_of(image.expect("one block")).expect("it's packed");
     let name = Name::new(name.as_bytes()).expect("a name");
     let there = root.lookup(&mut cx.at, &cx.me, name, Until::default());

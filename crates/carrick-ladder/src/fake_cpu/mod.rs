@@ -73,6 +73,8 @@ pub struct Machine {
     kept: Vec<AtomicBool>,
     /// For each frame, what was in it when somebody last published it as code. First RAM's, and then those of the images.
     code: [OnceLock<GuestRam>; 2],
+    /// How often somebody has done that.
+    published: AtomicU64,
     /// For each frame that is a page table, what CPUs find in it.
     found: OnceLock<GuestRam>,
     spaces: Mutex<memory::Spaces>,
@@ -184,6 +186,7 @@ impl Machine {
             dawdles: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
+            published: AtomicU64::new(0),
             stands: AtomicU64::new(0),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -752,8 +755,21 @@ impl FakeCpu {
         let there = FakeCpu::map_image(file);
         let len = there.end.0 - there.start.0;
         // SAFETY: it was mapped just now.
-        let image = unsafe { ImageBytes::new::<Fake>(there.start, len) };
+        let image = unsafe { FakeCpu::image_at(there.start, len) };
         image.expect("it's in its area")
+    }
+    /// How often a page has been published as code on this machine, by anybody.
+    pub fn times_published() -> u64 {
+        machine().published.load(Relaxed)
+    }
+    /// [`ImageBytes::new`], for a test that has memory for it and holds nothing.
+    ///
+    /// # Safety
+    /// As there.
+    pub unsafe fn image_at(at: Gpa, len: u64) -> Option<ImageBytes> {
+        // SAFETY: the caller's, and a test of this kind holds no lock.
+        let image = unsafe { ImageBytes::new::<Fake, _>(&mut At::enter(), at, len) };
+        image.expect("memory for its bits")
     }
     /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
     pub fn sleeps(cpu: CpuId) -> bool {

@@ -7,6 +7,7 @@ use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, poison},
     heap::{Heap, Room},
+    image::Images,
     list::SLOTS,
     live::{Links, Live},
     space::{AT_ONCE, Looked},
@@ -71,7 +72,7 @@ pub struct Memory<S: Sys> {
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
-    pub(crate) images: Range<Gpa>,
+    pub(crate) images: Images<S>,
 }
 impl<S: Sys> Memory<S> {
     /// Takes the start of `free` for two tables of its own: a bit for each place that a stack can have, and 4 bytes for
@@ -94,7 +95,7 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Links::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
-            images,
+            images: Images::in_room(images),
         }
     }
     /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor

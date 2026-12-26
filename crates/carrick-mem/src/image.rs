@@ -1,12 +1,20 @@
 //! The packed images that the host has mapped.
-use crate::Sys;
+use crate::{NoMemory, Sys};
 use carrick_arch::{Arch, Frame, PAGE, Pages};
+use carrick_sync::{At, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
     Gpa,
     image::{BLOCK, FileBytes, Piece},
     index, wrong,
 };
-use core::{ops::Range, slice};
+use core::{
+    ops::Range,
+    slice,
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Release},
+    },
+};
 
 /// A page of a file or of an object, counted from 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,6 +23,95 @@ impl PageNr {
     /// So many pages further on. No object is as long as the highest number, so that's behind the end of each.
     pub(crate) fn behind(self, Pages(n): Pages) -> PageNr {
         PageNr(self.0.saturating_add(n as u64))
+    }
+}
+
+/// What this kernel knows of the images that a launch has named. It stays for as long as they do, and that's as long as the machine.
+pub(crate) struct Images<S: Sys> {
+    /// Where they may be.
+    room: Range<Gpa>,
+    newest: Locked<Newest, HeapL, S>,
+}
+struct Newest(Option<&'static Known>);
+impl Law for Newest {
+    /// Nobody waits for an image.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+struct Known {
+    first: Frame,
+    /// A bit for each page, once it has been published as code.
+    published: &'static [AtomicU64],
+    before: Option<&'static Known>,
+}
+impl<S: Sys> Images<S> {
+    pub(crate) fn in_room(room: Range<Gpa>) -> Images<S> {
+        Images {
+            room,
+            newest: Locked::new(Newest(None)),
+        }
+    }
+    /// The bits of the image that begins with `first`. They are made for its first launch, and all others of the machine have the same.
+    fn published<H: MaySleep>(
+        &'static self,
+        at: &mut At<'_, H>,
+        first: Frame,
+        pages: Pages,
+    ) -> Result<&'static [AtomicU64], NoMemory> {
+        let known = |newest: &Newest| {
+            let mut next = newest.0;
+            while let Some(it) = next {
+                if it.first == first && !wrong!(EachLaunchForgetsWhatIsPublished) {
+                    return Some(it.published);
+                }
+                next = it.before
+            }
+            None
+        };
+        if let Some(its) = self.newest.with(at, |newest, _| known(newest)) {
+            return Ok(its);
+        }
+        let memory = S::memory();
+        let published = memory.keep_zeroed(at, pages.0.div_ceil(BITS))?;
+        // One control thread launches, one after the other. If there were two, the second would only make bits of its own, and publish
+        // each page once more.
+        let before = self.newest.with(at, |newest, _| newest.0);
+        let new = Known {
+            first,
+            published,
+            before,
+        };
+        let new = memory.keep(at, new)?;
+        self.newest.with(at, |newest, _| newest.0 = Some(new));
+        Ok(published)
+    }
+}
+/// Pages whose bits are in one word.
+const BITS: usize = u64::BITS as usize;
+
+/// A page of an image. **Nobody in the machine can write to it.** So what has been published as code once, stays that for every
+/// program. A page that somebody can write to is only a [`Frame`], and there nobody can leave out that step.
+#[derive(Clone, Copy)]
+pub struct ImagePage {
+    frame: Frame,
+    /// The word with its bit.
+    published: &'static AtomicU64,
+    /// Bare: a mask with one bit.
+    own: u64,
+}
+impl ImagePage {
+    pub fn frame(self) -> Frame {
+        self.frame
+    }
+    /// Before any entry says that it may be run.
+    ///
+    /// The bit comes behind the step. So whoever finds it knows that every CPU has heard of this code, and whoever comes at the same
+    /// moment and doesn't find it does the step once more.
+    pub(crate) fn publish<S: Sys>(self) {
+        let is_done = self.published.load(Acquire) & self.own != 0;
+        if !is_done || wrong!(EachProgramPublishesAgain) {
+            S::A::publish_code(self.frame);
+            self.published.fetch_or(self.own, Release);
+        }
     }
 }
 
@@ -29,6 +126,7 @@ impl PageNr {
 pub struct ImageBytes {
     first: Frame,
     all: &'static [u8],
+    published: &'static [AtomicU64],
 }
 impl ImageBytes {
     /// `None` unless it is whole blocks of 2 MiB in the area that the boot record keeps for images.
@@ -38,14 +136,20 @@ impl ImageBytes {
     /// # Safety
     /// If all of it is in that area, the host has mapped an image there. A [`Command`](carrick_wire::Command) that names an
     /// image says so, and nobody else knows.
-    pub unsafe fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes> {
-        let Range { start, end } = &S::memory().images;
-        let inside = *start <= at && at.0.checked_add(len)? <= end.0;
+    pub unsafe fn new<S: Sys, H: MaySleep>(
+        holds: &mut At<'_, H>,
+        at: Gpa,
+        len: u64,
+    ) -> Result<Option<ImageBytes>, NoMemory> {
+        let images = &S::memory().images;
+        let Range { start, end } = &images.room;
+        let inside = *start <= at && at.0.checked_add(len).is_some_and(|its| its <= end.0);
         let whole = at.0.is_multiple_of(BLOCK) && len.is_multiple_of(BLOCK) && len > 0;
         if !(inside && whole || wrong!(AnImageLiesAnywhere)) {
-            return None;
+            return Ok(None);
         }
         let first = Frame(at.0 / PAGE as u64);
+        let published = images.published(holds, first, Pages(index(len / PAGE as u64)))?;
         let all = S::A::window(first).as_ptr();
         #[expect(
             clippy::disallowed_methods,
@@ -55,7 +159,11 @@ impl ImageBytes {
         // the machine can't, and on the host nobody may (`ImageFile` in `carrick-machine`). It stays for as long as the
         // machine.
         let all = unsafe { slice::from_raw_parts(all, index(len)) };
-        Some(ImageBytes { first, all })
+        Ok(Some(ImageBytes {
+            first,
+            all,
+            published,
+        }))
     }
     /// The same one, and not only one with the same bytes.
     pub(crate) fn is(&self, other: &ImageBytes) -> bool {
@@ -66,7 +174,7 @@ impl ImageBytes {
     ///
     /// Bare: it only tells images apart.
     pub fn number<S: Sys>(&self) -> u64 {
-        let first = S::memory().images.start.0 / BLOCK;
+        let first = S::memory().images.room.start.0 / BLOCK;
         let own = self.first.0 / (BLOCK / PAGE as u64);
         if wrong!(AllImagesAreOne) {
             return 1;
@@ -93,7 +201,7 @@ impl ImageBytes {
     }
     /// A page of a file in the image, for a mapping. `None` behind the file's last page, and if the file isn't in this
     /// image. It takes no other [`Piece`], or a program could get the tables.
-    pub fn frame(&self, file: FileBytes, page: PageNr) -> Option<Frame> {
+    pub fn page(&self, file: FileBytes, page: PageNr) -> Option<ImagePage> {
         let file = file.piece();
         let pages = file.len().div_ceil(PAGE as u64);
         if page >= PageNr(pages) && !wrong!(AFileGoesOnForEver) {
@@ -101,7 +209,16 @@ impl ImageBytes {
         }
         let at = (page.0.checked_mul(PAGE as u64)?).checked_add(file.at())?;
         let inside = at.checked_add(PAGE as u64)? <= self.file_len();
-        inside.then(|| Frame(self.first.0 + at / PAGE as u64))
+        if !inside {
+            return None;
+        }
+        let nr = at / PAGE as u64;
+        let (word, bit) = (index(nr) / BITS, nr % BITS as u64);
+        Some(ImagePage {
+            frame: Frame(self.first.0 + nr),
+            published: self.published.get(word)?,
+            own: 1 << bit,
+        })
     }
     /// Behind the file's end, its last page has zeros. In a damaged image there may be something else, such as another file, and
     /// no program may see that. Then this says how many bytes of the page are the file's.

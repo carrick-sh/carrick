@@ -10,7 +10,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_machine::RAM_BASE;
-use carrick_mem::{ImageBytes, PageNr};
+use carrick_mem::{ImageBytes, ImagePage, PageNr};
 use carrick_wire::{
     Command, Cursor, Gpa, Record, Verb,
     image::{BLOCK, FileBytes, NodeNr, PackedHead, PackedName, Piece, Tables, What},
@@ -138,7 +138,7 @@ fn an_image_is_in_its_area() {
             let there = FakeCpu::map_image(image(b"some").file());
             let (at, len) = (there.start.0, there.end.0 - there.start.0);
             // SAFETY: there is one at `at`, and nobody looks into any other.
-            let is_one = |at, len| unsafe { ImageBytes::new::<Fake>(Gpa(at), len) }.is_some();
+            let is_one = |at, len| unsafe { FakeCpu::image_at(Gpa(at), len) }.is_some();
             assert!(is_one(at, len));
             let wrong = [
                 (at - BLOCK, BLOCK, "in RAM"),
@@ -161,7 +161,7 @@ fn mapped(image: Image) -> (Gpa, ImageBytes) {
     let there = FakeCpu::map_image(image.file());
     let len = there.end.0 - there.start.0;
     // SAFETY: it was mapped just now.
-    let bytes = unsafe { ImageBytes::new::<Fake>(there.start, len) };
+    let bytes = unsafe { FakeCpu::image_at(there.start, len) };
     (there.start, bytes.expect("it's in its area"))
 }
 /// So a program can tell two files of two images apart, whatever the images call them.
@@ -221,21 +221,15 @@ fn a_piece_ends_with_its_image() {
             let first = Frame((at.0 + its.at()) / PAGE as u64);
             let pages = long.len().div_ceil(PAGE) as u64;
             for page in [0, 1, pages - 1] {
-                let frame = all.frame(file, PageNr(page));
+                let frame = all.page(file, PageNr(page)).map(ImagePage::frame);
                 assert_eq!(frame, Some(Frame(first.0 + page)), "page {page}");
             }
             for page in [pages, pages + 1, u64::MAX] {
-                assert_eq!(
-                    all.frame(file, PageNr(page)),
-                    None,
-                    "page {page} of {pages}"
-                );
+                let none = all.page(file, PageNr(page)).is_none();
+                assert!(none, "page {page} of {pages}");
             }
-            assert_eq!(
-                short.frame(file, PageNr(pages - 1)),
-                None,
-                "of another image"
-            );
+            let none = short.page(file, PageNr(pages - 1)).is_none();
+            assert!(none, "of another image");
         })
     })
 }

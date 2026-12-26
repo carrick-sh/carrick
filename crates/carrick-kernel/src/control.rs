@@ -183,8 +183,8 @@ fn try_to_launch<S: Sys>(
         (0, 0) => None,
         (first, len) => {
             // SAFETY: the host maps an image before it sends a command that names it.
-            let image = unsafe { ImageBytes::new::<S>(Gpa(first), len) };
-            Some(must(image, SENSELESS))
+            let image = unsafe { ImageBytes::new::<S, _>(at, Gpa(first), len) };
+            Some(must(image?, SENSELESS))
         }
     };
     let payload = payload?.share(at)?;

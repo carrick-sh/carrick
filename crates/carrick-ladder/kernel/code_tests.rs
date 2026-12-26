@@ -195,7 +195,8 @@ fn different_code_at_one_address(cx: &mut Cx) {
     assert_eq!(cx.cpus, 2, "each has a part of its own");
     let images = start::record().images();
     // SAFETY: `tests/code.rs` starts this row, and its machine has an image of one block.
-    let image = unsafe { ImageBytes::new::<OneEach>(images.start, BLOCK) };
+    let image = unsafe { ImageBytes::new::<OneEach, _>(&mut cx.at, images.start, BLOCK) };
+    let image = image.expect("memory for its bits");
     let root = Node::root_of(image.expect("it's in the area for images")).expect("a good image");
     let name = Name::new(TEXT.as_bytes()).expect("a name");
     let text = root.lookup(&mut cx.at, &cx.me, name, Until::default());

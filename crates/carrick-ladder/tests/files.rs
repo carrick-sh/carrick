@@ -213,7 +213,7 @@ impl Many {
         let first = FakeCpu::map_image(&self.file).start.0;
         (0..self.many).map(move |nr| {
             // SAFETY: the file has `many` blocks, and all of it was mapped just now.
-            let image = unsafe { ImageBytes::new::<Fake>(Gpa(first + nr * BLOCK), BLOCK) };
+            let image = unsafe { FakeCpu::image_at(Gpa(first + nr * BLOCK), BLOCK) };
             image.expect("it's in its area")
         })
     }

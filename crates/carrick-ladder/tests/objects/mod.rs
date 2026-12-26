@@ -840,6 +840,50 @@ fn an_images_code_runs() {
     })
 }
 
+/// Nobody can write to a page of an image. So one program publishes it as code, and all others of the machine find that done, also in
+/// another container of that image. Whoever may write to such a page has a copy, and that one is published each time.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn an_images_code_is_published_once() {
+    alone_with_files("objects::an_images_code_is_published_once", |cx| {
+        let mut code = bytes_of(&Step::Call([1, 0, 0]).words()).to_vec();
+        code.resize(PAGE, 0);
+        let mut files = Files::new(&[('a', code)]);
+        // The host maps an image once, so each launch of it names the same place.
+        let there = FakeCpu::map_image(files.image.file());
+        let launch = || {
+            // SAFETY: an image has been mapped there.
+            let image = unsafe { FakeCpu::image_at(there.start, there.end.0 - there.start.0) };
+            Node::root_of(image.expect("it's in its area")).expect("a good image")
+        };
+        files.root = launch();
+        let mut publishes = |files: &Files, rights: Rights, does: Access| {
+            let before = FakeCpu::times_published();
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, 1), rights);
+            let touched = space.resolve(&mut cx.at, &cx.me, va(place(0)), does);
+            touched.expect("it may do that");
+            let (trap, regs) = space_tests::run(va(place(0)));
+            assert!(matches!(trap, Trap::Syscall { .. }), "{trap:?}");
+            assert_eq!(regs.call[0], 1, "it runs other code");
+            drop(space);
+            cx.drain();
+            FakeCpu::times_published() - before
+        };
+        assert_eq!(publishes(&files, RUN, Access::Execute), 1, "the first");
+        for _ in 0..2 {
+            let more = publishes(&files, RUN, Access::Execute);
+            assert_eq!(more, 0, "a page of an image is published again");
+            files.root = launch()
+        }
+        let all = Rights { write: true, ..RUN };
+        for _ in 0..2 {
+            let own = publishes(&files, all, Access::Write);
+            assert_eq!(own, 1, "a page that somebody can write to")
+        }
+    })
+}
+
 /// A shared mapping of a file that nobody may write to can't get that right, neither at first nor later.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]

@@ -755,6 +755,10 @@ carrick_wire::mistakes! {
     AnImageIsSharedToWrite => ["carrick-ladder objects::nobody_shares_an_image_to_write" says "a new one"];
     /// A program runs an image's page, and the CPUs have never heard that it's code.
     ImageCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
+    /// Each program that starts tells every CPU once more that an image's page is code. On arm64 that takes 128 instructions for a page.
+    EachProgramPublishesAgain => ["carrick-ladder objects::an_images_code_is_published_once" says "a page of an image is published again"];
+    /// Another container of an image that is there already gets bits of its own, and so all its code is published again.
+    EachLaunchForgetsWhatIsPublished => ["carrick-ladder objects::an_images_code_is_published_once" says "a page of an image is published again"];
     /// After a fork, whoever writes to shared memory gets a page of its own.
     ASharedPageIsCopied => ["carrick-ladder rows::both_find_the_same_new_page" says "a page of shared memory"];
     /// Two programs bring the same page of shared memory, and the second one doesn't look again.
