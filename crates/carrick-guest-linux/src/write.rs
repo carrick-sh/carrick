@@ -100,7 +100,6 @@ fn send_all<S: Sys>(
     len: usize,
     mut buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
-    let until = file.waits(&mut cx.at);
     let to = match file.what() {
         // It takes everything and looks at nothing.
         What::Null(_) => return Ok(ByteCount::capped(len)),
@@ -130,8 +129,13 @@ fn send_all<S: Sys>(
             return Err(Early::Unwritten);
         }
     };
+    let mut until = file.waits(&mut cx.at);
     let (mut left, mut buffer) = (len, None);
     while left > 0 {
+        // Once some bytes have gone in, ask again, so `O_NONBLOCK` set while waiting ends the write after the next piece.
+        if left < len && !wrong!(AnOutputWriterAsksOnce) {
+            until = file.waits(&mut cx.at);
+        }
         let some = left.min(PIECE);
         let mut wanted = some;
         // As many buffers, or parts of them, as there are in one piece.

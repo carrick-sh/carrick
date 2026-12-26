@@ -8,8 +8,9 @@ use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
+    named,
     native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, Form, MANUALS, TargetArch},
+    programs::{self, Case, TargetArch},
     run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::InUse,
@@ -286,23 +287,9 @@ fn the_first_child() {
 #[test]
 fn programs_that_only_need_children() {
     alone(|| {
-        for name in [
-            "forks",
-            "forks-written",
-            "forks-written-beside",
-            "forks-read",
-            "kills-fault",
-            "subshell",
-            "inherits",
-            "mappings-child",
-            "moves",
-            "remaps",
-            "remaps-limits",
-            "remaps-shared",
-            "forks_like_glibc-shared",
-        ] {
+        for case in named::asked(named::only_need_children(host())) {
             for cpus in [1, 2] {
-                as_on_linux(cpus, case(name));
+                as_on_linux(cpus, case);
             }
         }
     })
@@ -642,11 +629,7 @@ fn storm() {
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {
-        let unfinished: Vec<_> = programs::unfinished(host(), Form::First).collect();
-        let ours = |case: &&Case| {
-            MANUALS.iter().any(|spec| spec.name == case.program) && !unfinished.contains(&case.name)
-        };
-        for case in programs::slice_2(host()).filter(ours) {
+        for case in named::asked(named::from_the_manuals(host())) {
             for cpus in [1, 2] {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));

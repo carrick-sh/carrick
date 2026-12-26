@@ -1,0 +1,35 @@
+{
+  "program": "working_folder",
+  "arch": "aarch64",
+  "program_sha256": "581615ddfbfbeaffe3a0550f4c961881b8c645ddd4c88c42ab3389e617cec6e0",
+  "args": [
+    "fchdir"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 208,
+  "stdout_sha256": "098167fda67e4d59d69615cbeac04d78c519e0d8b7003a986fd68f2b28c44f1e",
+  "stdout": "the folder: 1 is /, 2 is /dev, and 3 is /proc\n  fchdir to /dev 0\n    now it's 2\n    null is there 0\n  its descriptor is closed. It's still 2\n  fchdir to a file -20\n  to nothing that is open -9\n  it's still 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bfe83d52e904e4e0c89ecdc2a42f0eee1d7cf279e5c4c7f86e034d63cb1cde34",
+    "noticed": [
+      17,
+      49,
+      50,
+      56,
+      57,
+      64
+    ],
+    "unnoticed": []
+  }
+}
