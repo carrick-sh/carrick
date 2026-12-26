@@ -31,7 +31,8 @@
 //! `carrick-guest-linux`.
 //!
 //! **Which programs.** All of the slice's that carrick can run. Those that it can't are in [`NOT_YET`], and
-//! `whoever_runs_stumbles_too` fails as soon as one of them does.
+//! `whoever_runs_stumbles_too` fails as soon as one of them does. Of slice 3 there are a few, each in the image that its record comes
+//! from: [`FROM_AN_IMAGE`] and [`SOMEBODY_ELSES`].
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -42,11 +43,12 @@ use carrick_bare::{HangLimit, build_kernel};
 #[cfg(carrick_planted)]
 use carrick_ladder::mistakes;
 use carrick_ladder::{
-    early::RUN_ALREADY,
+    early::{Image, RUN_ALREADY, SLICES},
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
     named,
     native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of, record_of},
+    packed::ForCarrick,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{last_words, launch, launch_case, status, until, watched, within},
 };
@@ -117,6 +119,18 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take.
 static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
+/// Two of slice 3's programs. `paths` makes every mistake that a path can have.
+const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
+/// Programs of Debian and Alpine. The last four are shells. Two start one program after another, with `vfork`, and two start three that write
+/// to each other.
+const SOMEBODY_ELSES: [&str; 6] = [
+    "debian-true",
+    "alpine-true",
+    "debian-one_by_one",
+    "alpine-one_by_one",
+    "debian-demonstration",
+    "alpine-demonstration",
+];
 /// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`].
 static AT_NIGHT: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::AtNight(_))));
@@ -146,6 +160,31 @@ impl Program {
             linux: record(case),
         }
     }
+    /// Cases of slice 3, each in the image that its record comes from.
+    fn in_their_images(names: &[&str]) -> Vec<Who> {
+        let mut all = Vec::new();
+        for early in SLICES.iter().filter(|early| early.slice == 3) {
+            let its = early
+                .cases(host())
+                .filter(|case| names.contains(&case.name));
+            let its: Vec<_> = its.collect();
+            if its.is_empty() {
+                continue;
+            }
+            let image = ForCarrick::new(early, host()).expect("its image");
+            let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
+            all.extend(its.into_iter().map(|case| {
+                Who::InAnImage(Box::new(Program {
+                    name: case.name,
+                    has_a_library: false,
+                    launch: image.launch(case),
+                    linux: early_record_of(case, host(), &now).expect("its record"),
+                }))
+            }))
+        }
+        assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
+        all
+    }
     /// All of the slice's that may be on one of these lists or not, and what runs already of the later ones.
     fn all(may: impl Fn(&str) -> bool) -> Vec<Program> {
         cases(may).iter().map(Program::new).collect()
@@ -168,7 +207,7 @@ impl Program {
 /// What Linux says to it.
 fn record(case: &Case) -> NativeRecord {
     let record = if RUN_ALREADY.contains(&case.name) {
-        let now = Linux::taken(host()).expect("the runner's files are committed");
+        let now = Linux::taken(host(), Image::Small).expect("the runner's files are committed");
         early_record_of(case, host(), &now)
     } else {
         record_of(case, host())
@@ -178,7 +217,9 @@ fn record(case: &Case) -> NativeRecord {
 /// The same, before anybody has unpacked their files.
 fn cases(may: impl Fn(&str) -> bool) -> Vec<Case> {
     let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-    let later = named::run_already(host()).into_iter().copied();
+    // Whatever is in another image stumbles in a test of its own.
+    let later = named::run_in(host(), |image| image == Image::Small);
+    let later = later.into_iter().copied();
     let all = first.chain(slice_2(host()).copied()).chain(later);
     let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));
     here.filter(|case| may(case.name)).collect()
@@ -322,7 +363,7 @@ impl Stumbles {
                 let stuck = machine.looks(Instant::now(), Work(self.work()));
                 if stuck.is_some() || never_ends && self.lost_a_child() {
                     let lost = if self.lost_a_child() {
-                        ". A child of it is lost. If it waits for ever then on Linux too, `NEVER_END` has to say so"
+                        ". A child of it is lost. If it waits for ever then on Linux too, `may_never_end` has to say so"
                     } else {
                         ""
                     };
@@ -641,6 +682,18 @@ fn seed() -> u64 {
         }
     }
 }
+/// `CARRICK_ONLY`. A name that nobody has would leave out every program, and all would be well.
+fn only() -> Option<String> {
+    let only = env::var("CARRICK_ONLY").ok()?;
+    let ours = cases(|name| name == only);
+    let has_it = !ours.is_empty()
+        || FROM_AN_IMAGE
+            .iter()
+            .chain(&SOMEBODY_ELSES)
+            .any(|name| *name == only);
+    assert!(has_it, "no program has the name in CARRICK_ONLY: {only}");
+    Some(only)
+}
 /// Knuth's, with a full period. Only its high bits are any good.
 struct Chance(u64);
 impl Chance {
@@ -774,7 +827,8 @@ impl Together {
     /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
     /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
     /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
-    /// most. And if all names are out of date, it's every one (#4759).
+    /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
+    /// it's every one (#4759).
     const ONE_IN: u32 = 4;
     /// Whatever goes wrong on another machine, this one hears of it.
     fn machine(&self, cpus: u32) -> Stumbles {
@@ -948,28 +1002,55 @@ fn stumbles(
     }
     trial.wrong
 }
-/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
+/// All that slice 2 has and carrick can run.
 fn everywhere(what: Stumble) {
-    carrick_bare::alone(LIMIT * times(), move || {
-        let seed = seed();
-        println!("CARRICK_SEED={seed}");
+    each_stumbles(what, || {
         let is_night = times() > 1;
         let mut cases =
             cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
         // This one knows best what is wrong.
         cases.sort_by_key(|case| case.name != AGAIN);
-        let each = cases.iter();
+        cases.into_iter().map(Who::Ours).collect()
+    })
+}
+/// Who stumbles.
+enum Who {
+    /// One of our own programs. It's read when its turn comes, and never if something has gone wrong before.
+    Ours(Case),
+    InAnImage(Box<Program>),
+}
+impl Who {
+    fn name(&self) -> &'static str {
+        match self {
+            Who::Ours(case) => case.name,
+            Who::InAnImage(program) => program.name,
+        }
+    }
+    fn with<R>(&self, does: impl FnOnce(&Program) -> R) -> R {
+        match self {
+            Who::Ours(case) => does(&Program::new(case)),
+            Who::InAnImage(program) => does(program),
+        }
+    }
+}
+/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
+fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
+    carrick_bare::alone(LIMIT * times(), move || {
+        let seed = seed();
+        println!("CARRICK_SEED={seed}");
+        let all = all();
+        let each = all.iter();
         let all: Vec<_> = each
-            .flat_map(|case| [(case, 1), (case, 2)])
-            .filter(|(case, cpus)| {
+            .flat_map(|who| [(who, 1), (who, 2)])
+            .filter(|(who, cpus)| {
                 let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
-                !not_on.contains(&case.name)
+                !not_on.contains(&who.name())
             })
             .collect();
         let together = Together::default();
-        let only = env::var("CARRICK_ONLY").ok();
-        let wrong = side_by_side(&all, |i, &(case, cpus)| {
-            let is_another = only.as_ref().is_some_and(|only| only != case.name);
+        let only = only();
+        let wrong = side_by_side(&all, |i, &(who, cpus)| {
+            let is_another = only.as_ref().is_some_and(|only| only != who.name());
             // Once one program has gone wrong, nobody needs to hear of the others.
             if is_another || together.is_wrong.load(Relaxed) {
                 return Vec::new();
@@ -977,7 +1058,7 @@ fn everywhere(what: Stumble) {
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
             let budget = Budget::of_one_in(all.len());
-            stumbles(&Program::new(case), what, cpus, budget, chance, &together)
+            who.with(|program| stumbles(program, what, cpus, budget, chance, &together))
         });
         let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
         println!("{missed} of {tried} runs never got to their place");
@@ -1023,6 +1104,39 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// A path wants a place, and so does each link, an open file, its number, and every part of a program that comes from a file.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_program_from_an_image_stumbles() {
+    for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+        each_stumbles(what, || Program::in_their_images(&FROM_AN_IMAGE))
+    }
+}
+/// It needs a build with planted mistakes too.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_program_of_an_official_image_stumbles() {
+    for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+        each_stumbles(what, || Program::in_their_images(&SOMEBODY_ELSES))
+    }
+}
+/// The test above only runs if somebody asks for it. So this one says if a demonstration is missing there.
+#[test]
+fn whichever_demonstration_runs_stumbles_too() {
+    let of = |all: &[&'static str]| -> Vec<_> {
+        let all = all.iter().copied();
+        all.filter(|name| name.ends_with("-demonstration"))
+            .collect()
+    };
+    assert_eq!(
+        of(&SOMEBODY_ELSES),
+        of(&RUN_ALREADY),
+        "`SOMEBODY_ELSES`, and what runs already"
+    )
 }
 /// Once a program has gone wrong, nobody waits long for the others. A mistake can let one run for ever, and then this test would
 /// take minutes to say what it knows after a second.

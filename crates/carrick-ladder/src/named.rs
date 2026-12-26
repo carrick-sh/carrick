@@ -2,7 +2,7 @@
 //! could notice a mistake before the one that its list names, and the words were wrong. Now the runner says which case that is, and the
 //! test runs this one alone. Without a mistake it runs them all.
 use crate::{
-    early::{RUN_ALREADY, SLICES},
+    early::{Image, SLICES},
     programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
 };
 use carrick_wire::{Planted, Witness, wrong};
@@ -61,13 +61,14 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
     let its = NAMES.map(|name| case(name).expect("it is on the list"));
     its.to_vec()
 }
-/// They are of a slice that isn't done, and have all that they need.
+/// They are of a slice that isn't done, and carrick runs them all the same. All are in images of our own.
 pub fn run_already(arch: TargetArch) -> Vec<&'static Case> {
-    let early = || SLICES.iter().flat_map(|early| early.cases(arch));
-    let case = |name: &&str| early().find(|case| case.name == *name);
-    let its = RUN_ALREADY.iter().map(case);
-    its.map(|case| case.expect("it is on an early list"))
-        .collect()
+    run_in(arch, |image| !matches!(image, Image::Official(_)))
+}
+/// Those in these images: [`Early::run`](crate::early::Early::run).
+pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static Case> {
+    let slices = SLICES.iter().filter(|early| which(early.image));
+    slices.flat_map(|early| early.run(arch)).collect()
 }
 
 /// The case that has to notice this. `None` if the whole test does, or if the kernel itself says these words.

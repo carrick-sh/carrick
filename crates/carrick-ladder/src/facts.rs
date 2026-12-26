@@ -14,6 +14,9 @@
 //!    it. For a later slice that is `early::the_records_are_what_linux_says`.
 //! 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 //!
+//! **A program that finds files** says in [`Case::files`] which ones. Those of Debian and Alpine themselves have no source here, so
+//! they have no file either. They are in [`images::theirs`].
+//!
 //! **To make a call work,** write `calls/NAME.rs`. Until then `tests/linux.rs` and `tests/features.rs` want ENOSYS from it.
 //!
 //! **Each fact has its reason beside it.** The build stops at a file without one, or whose name is another program's.
@@ -21,7 +24,7 @@
 //! `tests/facts.rs` does.
 
 pub use crate::{
-    early::{LOCKS_WITH_AN_OWNER, Until},
+    early::{Image, LOCKS_WITH_AN_OWNER, Until},
     programs::*,
     refused::*,
 };
@@ -30,6 +33,7 @@ pub use carrick_wire::{End, How};
 
 pub mod gather;
 
+use crate::images;
 use carrick_wire::wrong;
 
 /// One program, and each way in which we run it.
@@ -115,6 +119,8 @@ pub struct Facts {
     pub unheard: Option<NotYetHeard>,
     /// Why it says the same if Linux refuses it any call but `exit` and `exit_group`.
     pub needs_nothing: Option<&'static str>,
+    /// The same if that is so only on arm64.
+    pub needs_nothing_on_arm64: Option<&'static str>,
     /// Why it makes so many calls that `refuses` can't hear them all.
     pub makes_millions: Option<&'static str>,
     /// The calls that it may miss without saying so.
@@ -137,6 +143,7 @@ impl Facts {
             may_never_end: None,
             unheard: None,
             needs_nothing: None,
+            needs_nothing_on_arm64: None,
             makes_millions: None,
             may_miss: &[],
         }
@@ -150,8 +157,7 @@ impl Facts {
 pub enum Due {
     Now,
     With(Slice),
-    /// It is this slice's, and does so already, though the slice isn't done. **No test holds it to that yet.** The one that does comes
-    /// with the first case that needs this.
+    /// It is this slice's, and does so already, though the slice isn't done. `tests/slice3.rs` holds it to that.
     AlreadyIn(Slice),
     /// It is this slice's, and asks for something that the slice doesn't bring.
     Later {
@@ -307,9 +313,10 @@ pub fn due(origin: Origin) -> Vec<Spec> {
     let its = programs().filter(|program| program.origin == origin && program.is_due());
     its.map(|program| program.spec).collect()
 }
-/// Every case, by its program's name.
+/// Every case: those of our programs, by its program's name, and then those of the official images' own.
 pub fn cases() -> impl Iterator<Item = &'static Facts> {
-    programs().flat_map(|program| program.cases)
+    let ours = programs().flat_map(|program| program.cases);
+    ours.chain(images::theirs::ALL)
 }
 /// The cases of which this says something, and what.
 pub fn each<T>(says: impl Fn(&'static Facts) -> Option<T>) -> Vec<(&'static str, T)> {
@@ -376,12 +383,13 @@ pub mod check {
     }
     /// Whether nothing special about it is without a reason.
     pub const fn says_why(program: &Program) -> bool {
-        if is_empty(program.only_on_arm64) {
-            return false;
-        }
+        !is_empty(program.only_on_arm64) && have_reasons(program.cases)
+    }
+    /// The same for cases alone.
+    pub const fn have_reasons(cases: &[Facts]) -> bool {
         let mut at = 0;
-        while at < program.cases.len() {
-            if !has_reasons(&program.cases[at]) {
+        while at < cases.len() {
+            if !has_reasons(&cases[at]) {
                 return false;
             }
             at += 1
@@ -443,6 +451,7 @@ pub mod check {
             facts.too_slow_on_soft_arm64,
             facts.may_never_end,
             facts.needs_nothing,
+            facts.needs_nothing_on_arm64,
             facts.makes_millions,
         ];
         let mut at = 0;
