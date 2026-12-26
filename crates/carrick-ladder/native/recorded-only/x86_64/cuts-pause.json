@@ -1,0 +1,23 @@
+{
+  "program": "cuts",
+  "arch": "x86_64",
+  "program_sha256": "f82c46d142e83422401c4dd59ca788bc7a35ad3b75c6d29fc8b07e3ffaf8329a",
+  "args": [
+    "pause"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 337,
+  "stdout_sha256": "fd86ddeb68426848d66df967604bf4a70bea7e3c65f3c4a0d14f42a43f57de81",
+  "stdout": "pause\n  a handler -4\n      in its frame, the call has answered EINTR\n  a handler with SA_RESTART -4\n      in its frame, the call has answered EINTR\npoll\n  a handler -4\n      in its frame, the call has answered EINTR\n      it has found 0\n  a handler with SA_RESTART -4\n      in its frame, the call has answered EINTR\n      it has found 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
