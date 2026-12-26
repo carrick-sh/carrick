@@ -4,7 +4,8 @@
 #   miri.sh TEST        one test of the list, by its name
 #   miri.sh parts       the names of all parts, as CI wants them
 #   miri.sh times 1/20  how long each test takes that is in no part, though its program is in the list: the first of 20 shares.
-#                       It only measures (#4994). One without an end after ten minutes is `late`, and only a red one is an error.
+#                       It only measures (#4994). One without an end after ten minutes is `late`, and one that does what Miri doesn't
+#                       offer is `unsupported`. Only a red one is an error.
 #   miri.sh install     the compiler that has Miri
 # Each test has a process of its own, because Miri can't start one and a fake machine lives as long as its process.
 set -eu
@@ -75,12 +76,20 @@ measure() {
         end=0
         out=$(MIRIFLAGS=$flags timeout 600 cargo +$nightly miri test --locked -p "$package" "$(option "$program")" -- \
             --exact --nocapture "$test" </dev/null 2>&1) || end=$?
+        # With several orders it may have ended in several ways, and what is wrong with the test counts first.
         case "$end$out" in
         0*"1 ignored"*) result=ignored ;;
         0*"running 1 test"*) result=passed ;;
         124*) result=late ;;
+        *"error: Undefined Behavior: "*) result=red ;;
         *"Miri can't start a process"*) result=process ;;
-        *) result=red red=1 && echo "$out" ;;
+        *"test result: FAILED"*) result=red ;;
+        *"error: unsupported operation: "*) result=unsupported ;;
+        *) result=red ;;
+        esac
+        case $result in
+        red) red=1 && echo "$out" ;;
+        unsupported) echo "$out" | sed -n 's/.*error: unsupported operation: /Miri lacks: /p' | sort -u ;;
         esac
         echo "time $(($(date +%s) - begin)) $result $package $program $test"
     done <"$all"

@@ -282,14 +282,19 @@ p t only_miri_runs_it
 #!/bin/sh
 for test; do :; done
 case $test in
---list) printf '%s: test\\n' first last passes breaks stops ignored; exit ;;
+--list) printf '%s: test\\n' first last passes breaks stops ignored lacks lacks-and-breaks lacks-and-fails; exit ;;
 esac
 echo \"$test\" >>ran
 echo running 1 test
 case $test in
-breaks) echo undefined behaviour; exit 1 ;;
+*breaks) echo 'error: Undefined Behavior: a read of what has gone' ;;
+*fails) echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored' ;;
 stops) echo \"Miri can't start a process, and this one stops\"; exit 1 ;;
 ignored) echo 'test result: ok. 0 passed; 0 failed; 1 ignored' ;;
+esac
+case $test in
+lacks*) echo \"test $test ... error: unsupported operation: no such call here\"; exit 1 ;;
+*breaks) exit 1 ;;
 esac
 ";
         let root = Folder::new("miri-sh").expect("a folder");
@@ -341,23 +346,26 @@ esac
             "red p t breaks",
             "process p t stops",
             "ignored p t ignored",
+            "unsupported p t lacks",
+            // In another order it shows what is wrong.
+            "red p t lacks-and-breaks",
+            "red p t lacks-and-fails",
         ];
         assert_eq!(results(&said), all, "{said}");
-        assert_eq!(ran, "passes\nbreaks\nstops\nignored\n");
+        assert_eq!(ran.lines().count(), all.len());
         assert!(
-            !good && said.contains("undefined behaviour"),
+            !good && said.contains("a read of what has gone"),
             "nobody hears of it: {said}"
         );
-        // Two machines share them, and each of them says how its own ended.
-        let [one, other] = ["1/2", "2/2"].map(|share| script(list, &["times", share]));
-        assert_eq!(
-            (results(&one.0), one.1),
-            (vec![all[0].to_owned(), all[2].to_owned()], true)
-        );
-        assert_eq!(
-            (results(&other.0), other.1),
-            (vec![all[1].to_owned(), all[3].to_owned()], false)
-        );
+        assert!(said.contains("Miri lacks: no such call here"), "{said}");
+        // Four machines share them, and each of them says how its own ended.
+        for share in 1..=4 {
+            let (said, good, _) = script(list, &["times", &format!("{share}/4")]);
+            let its: Vec<_> = (all.iter().skip(share - 1).step_by(4).copied()).collect();
+            assert_eq!(results(&said), its, "{said}");
+            let is_red = its.iter().any(|result| result.starts_with("red"));
+            assert_eq!(good, !is_red, "{said}")
+        }
     }
 
     #[test]
