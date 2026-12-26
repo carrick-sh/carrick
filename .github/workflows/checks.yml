@@ -180,7 +180,8 @@ jobs:
       # table that goes is empty. Both tests are ignored in any other build, so look that they ran.
       - if: matrix.part == '2/3'
         run: >-
-          cargo test --locked --release -p carrick-ladder --test fake_memory product::
+          cargo test --locked --release -p carrick-ladder --test fake_memory --
+          product::a_dropped_shootdown_still_flushes product::a_page_table_goes_empty
           | tee /dev/stderr | grep 'test result: ok. 2 passed'
         env:
           RUSTFLAGS: --cfg carrick_planted
