@@ -3,16 +3,16 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, forks, maps, no, program, runs_in},
+    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, forks, maps, no, program, runs, runs_in},
     read::tests::{numbers, words},
 };
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{ROOM, Slow, launch_in, stop},
+    hosted::{ROOM, Slow, launch_linux_in, stop},
 };
-use carrick_linux_abi::{Errno, LINUX, x86_64::*};
-use carrick_wire::{End, How, News};
+use carrick_linux_abi::{Errno, x86_64::*};
+use carrick_wire::{End, How, News, bytes_of};
 use std::vec::Vec;
 
 const P: u32 = PAGE as u32;
@@ -20,11 +20,19 @@ const READ: u32 = 1;
 const WRITE: u32 = 2;
 const SHARED: u32 = 1;
 const PRIVATE: u32 = 2;
+/// Shared, and a flag that nobody knows is a mistake.
+const VALIDATE: u32 = 3;
 const DROPPABLE: u32 = 8;
 const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
+/// `MAP_32BIT`. On arm64 it's a bit that means nothing.
+const LOW: u32 = 0x40;
+const GROWSDOWN: u32 = 0x100;
+const UNKNOWN: u32 = 0x200;
 const LOCKED: u32 = 0x2000;
 const HUGETLB: u32 = 0x4_0000;
+const SYNC: u32 = 0x8_0000;
+const LARGE: u32 = PRIVATE | ANONYMOUS | HUGETLB;
 const IF_FREE: u32 = 0x10_0000;
 const O_PATH: u32 = 0o10_000_000;
 /// Nothing is there at first.
@@ -76,6 +84,43 @@ fn a_mistake_with_a_file_is_linuxs() {
             (0, P, READ, 0, FILE, 0, Errno::EINVAL),
             (0, P, READ, 0, PIPE_TO_WRITE, 0, Errno::EINVAL),
             (0, P, READ, DROPPABLE, FILE, 0, Errno::EINVAL),
+            // And so does a flag that nobody knows, if it asks for that.
+            (0, P, READ, VALIDATE | UNKNOWN, FILE, 0, Errno::EOPNOTSUPP),
+            (0, P, READ, VALIDATE | SYNC, FILE, 0, Errno::EOPNOTSUPP),
+            (0, P, WRITE, VALIDATE | UNKNOWN, FILE, 0, Errno::EOPNOTSUPP),
+            (
+                0,
+                P,
+                READ,
+                VALIDATE | UNKNOWN | GROWSDOWN,
+                FOLDER,
+                0,
+                Errno::EOPNOTSUPP,
+            ),
+            (
+                0,
+                P,
+                READ,
+                VALIDATE | UNKNOWN,
+                PIPE_TO_WRITE,
+                0,
+                Errno::EOPNOTSUPP,
+            ),
+            (0, P, WRITE, VALIDATE, FILE, 0, Errno::EACCES),
+            // After all of these comes that it can't grow downwards.
+            (0, P, READ, PRIVATE | GROWSDOWN, FILE, 0, Errno::EINVAL),
+            (0, P, READ, SHARED | GROWSDOWN, FILE, 0, Errno::EINVAL),
+            (0, P, WRITE, SHARED | GROWSDOWN, FILE, 0, Errno::EACCES),
+            (
+                0,
+                P,
+                READ,
+                PRIVATE | GROWSDOWN,
+                PIPE_TO_WRITE,
+                0,
+                Errno::EACCES,
+            ),
+            (0, P, READ, PRIVATE | GROWSDOWN, FOLDER, 0, Errno::ENODEV),
             // And before that, how far it reaches. Only a file has to end before 2^63.
             (0, 2 * P, READ, PRIVATE, FILE, -1, Errno::EOVERFLOW),
             (0, P, READ, PRIVATE, FILE, -2, Errno::EOVERFLOW),
@@ -83,6 +128,14 @@ fn a_mistake_with_a_file_is_linuxs() {
             (0, P, READ, 0, FILE, -2, Errno::EOVERFLOW),
             (0, P, READ, PRIVATE, FOLDER, -1, Errno::EOVERFLOW),
             (0, P, READ, PRIVATE, FOLDER, -2, Errno::ENODEV),
+            // Or large pages. They need no descriptor.
+            (0, P, READ, LARGE, NULL, -1, Errno::EOVERFLOW),
+            (0, P, READ, LARGE & !PRIVATE, NULL, -1, Errno::EOVERFLOW),
+            (FREE, P, READ, LARGE | IF_FREE, NULL, -1, Errno::EEXIST),
+            // There are none, and none that have to be low either.
+            (0, P, READ, LARGE, NULL, 0, Errno::ENOMEM),
+            (0, P, READ, LARGE | LOW, NULL, 0, Errno::ENOMEM),
+            (FREE, P, READ, LARGE | FIXED, NULL, -512, Errno::EOVERFLOW),
             // The place comes first of all.
             (0, 2 * P, READ, PRIVATE | FIXED, FILE, -1, Errno::EPERM),
             (FREE, P, READ, PRIVATE | IF_FREE, FILE, -1, Errno::EEXIST),
@@ -107,8 +160,7 @@ fn a_mistake_with_a_file_is_linuxs() {
             (FREE, P, READ, PRIVATE | FIXED, FILE, -1, Errno::EOVERFLOW),
         ];
         let mut host = boot_on(1);
-        let image = numbers(1280);
-        let mapped = host.map_image(image.file());
+        let image = || numbers(1280);
         // A program has room for so many steps.
         for (job, some) in refused.chunks(20).enumerate() {
             let calls = some.iter().map(|&(at, len, rights, flags, fd, from, _)| {
@@ -121,7 +173,7 @@ fn a_mistake_with_a_file_is_linuxs() {
                 .chain([still_there])
                 .collect();
             let payload = program(&steps, &texts.0);
-            let (out, answers) = runs_in(&mut host, Some(&mapped), job as u32 + 1, &payload);
+            let (out, answers) = runs_in(&mut host, image(), job as u32 + 1, &payload);
             assert_eq!(answers[..5], [3, 4, 5, 0, there], "what it opens");
             for (one, answer) in some.iter().zip(&answers[5..]) {
                 assert_eq!(*answer, no(one.6), "{one:?}")
@@ -137,13 +189,112 @@ fn a_mistake_with_a_file_is_linuxs() {
             // Far behind the end.
             (PRIVATE, READ, 0x7fff),
             (PRIVATE | 0x800, READ, 0),
+            // Without a file nobody looks at the offset.
+            (PRIVATE | ANONYMOUS, READ, -1),
         ];
         let calls =
             good.map(|(flags, rights, from)| maps(FREE, P, rights, flags | FIXED, FILE, from));
         let steps = [&opens[..], &calls].concat();
         let payload = program(&steps, &texts.0);
-        let (_, answers) = runs_in(&mut host, Some(&mapped), 9, &payload);
-        assert_eq!(answers[5..], [there; 6], "{good:?}");
+        let (_, answers) = runs_in(&mut host, image(), 9, &payload);
+        assert_eq!(answers[5..], [there; 7], "{good:?}");
+        stop(host)
+    })
+}
+
+/// A process has as many addresses as it may have. It still hears first what is wrong with a file, or with large pages, and of the limit
+/// only if nothing is.
+/// Whatever was at a fixed place stays.
+#[test]
+fn a_limit_comes_after_a_files_mistakes() {
+    const RLIMIT_AS: u32 = 9;
+    const FOLDER: u32 = 4;
+    alone(
+        "memory::tests::a_limit_comes_after_a_files_mistakes",
+        || {
+            let mut texts = Texts::default();
+            let (file, folder) = (texts.at("/numbers"), texts.at("/folder"));
+            texts.0.resize(64, 0);
+            let one_page = DATA + 64;
+            texts.0.extend([PAGE as u64; 2].iter().flat_map(bytes_of));
+            let steps = [
+                call(SYS_OPEN, [file, 0]),
+                call(SYS_OPEN, [folder, 0]),
+                maps(FREE, P, READ, PRIVATE | FIXED, FILE, 1),
+                call(SYS_PRLIMIT64, [0, RLIMIT_AS, one_page, 0]),
+            ];
+            let all = [
+                (WRITE, SHARED, FILE, 0, Errno::EACCES),
+                (WRITE, SHARED, FOLDER, 0, Errno::EACCES),
+                (READ, PRIVATE, FOLDER, 0, Errno::ENODEV),
+                (READ, PRIVATE, NULL, 0, Errno::ENODEV),
+                (READ, SHARED, NULL_TO_WRITE, 0, Errno::EACCES),
+                (READ, 0, FILE, 0, Errno::EINVAL),
+                (READ, PRIVATE | GROWSDOWN, FILE, 0, Errno::EINVAL),
+                (READ, VALIDATE | UNKNOWN, FILE, 0, Errno::EOPNOTSUPP),
+                (READ, PRIVATE, FILE, -2, Errno::EOVERFLOW),
+                (READ, LARGE, NULL, -1, Errno::EOVERFLOW),
+                (READ, LARGE | GROWSDOWN, NULL, 0, Errno::EINVAL),
+                (READ, LARGE, NULL, 1, Errno::ENOMEM),
+                (READ, PRIVATE, FILE, 0, Errno::ENOMEM),
+                (READ, SHARED, FILE, 0, Errno::ENOMEM),
+            ];
+            let calls = all.iter().flat_map(|&(rights, flags, fd, from, _)| {
+                [(0, flags), (FREE, flags | FIXED)]
+                    .map(|(at, flags)| maps(at, P, rights, flags, fd, from))
+            });
+            let still_there = call(SYS_WRITE, [OUT, FREE, 8]);
+            let steps: Vec<_> = steps
+                .into_iter()
+                .chain(calls)
+                .chain([still_there])
+                .collect();
+            let mut host = boot_on(1);
+            let payload = program(&steps, &texts.0);
+            let (out, answers) = runs_in(&mut host, numbers(1280), 1, &payload);
+            assert_eq!(answers[..4], [3, 4, i64::from(FREE), 0], "before the calls");
+            for (one, both) in all.iter().zip(answers[4..].chunks(2)) {
+                assert_eq!(both, [no(one.4); 2], "anywhere, and at a place: {one:?}")
+            }
+            assert_eq!(words(&out), [512], "what was there stays");
+            stop(host)
+        },
+    )
+}
+/// A process says that it gets no new code. A file can still be code, but nobody may write to that, and a page that wasn't code never
+/// becomes it. What a file has against any mapping comes first: the null device and a pipe have no pages. Linux 7.0 says EPERM about
+/// the pipe.
+#[test]
+fn a_file_brings_no_new_code() {
+    const RUN: u32 = 4;
+    const ALL: u32 = READ | WRITE | RUN;
+    alone("memory::tests::a_file_brings_no_new_code", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let its = |at, rights, flags, fd| maps(at, P, rights, flags | FIXED, fd, 0);
+        let there = |page: u32| i64::from(FREE + page * P);
+        let refused = no(Errno::EACCES);
+        let steps = [
+            (call(SYS_PRCTL, [65, 1]), 0),
+            (call(SYS_OPEN, [path, 0]), FILE.into()),
+            (call(SYS_PIPE2, [DATA + 1024, 0]), 0),
+            (its(FREE, READ, PRIVATE, FILE), there(0)),
+            (its(FREE + P, READ | RUN, PRIVATE, FILE), there(1)),
+            (its(FREE + 2 * P, READ | RUN, SHARED, FILE), there(2)),
+            (its(FREE + 3 * P, ALL, PRIVATE, FILE), refused),
+            (its(FREE + 3 * P, ALL, PRIVATE, NULL), no(Errno::ENODEV)),
+            (its(FREE + 3 * P, ALL, PRIVATE, 4), no(Errno::ENODEV)),
+            (its(FREE + 3 * P, ALL, 0, FILE), no(Errno::EINVAL)),
+            (call(SYS_MPROTECT, [FREE, P, READ | RUN]), refused),
+            (call(SYS_MPROTECT, [FREE + P, P, READ | RUN]), 0),
+            (call(SYS_MPROTECT, [FREE + P, P, ALL]), refused),
+        ];
+        let mut host = boot_on(1);
+        let payload = program(&steps.map(|(step, _)| step), &texts.0);
+        let (_, answers) = runs_in(&mut host, numbers(1280), 1, &payload);
+        for (n, ((step, want), was)) in steps.iter().zip(&answers).enumerate() {
+            assert_eq!(was, want, "step {n}: {step:?}")
+        }
         stop(host)
     })
 }
@@ -218,9 +369,8 @@ fn a_call_uses_a_files_pages() {
         ];
         let mut host = boot_on(1);
         let image = numbers(1280);
-        let mapped = host.map_image(image.file());
         let payload = program(&steps.map(|(step, _)| step), &texts.0);
-        let (out, answers) = runs_in(&mut host, Some(&mapped), 1, &payload);
+        let (out, answers) = runs_in(&mut host, image, 1, &payload);
         for (n, ((step, want), was)) in steps.iter().zip(&answers).enumerate() {
             assert_eq!(was, want, "step {n}: {step:?}")
         }
@@ -244,8 +394,7 @@ fn behind_the_end_is_sigbus() {
         let mut texts = Texts::default();
         let path = texts.at("/numbers");
         let mut host = boot_on(1);
-        let image = numbers(1280);
-        let mapped = host.map_image(image.file());
+        let image = || numbers(1280);
         let last = u64::from(FREE + 3 * P - 8);
         let behind = u64::from(FREE + 3 * P);
         let hole = u64::from(FREE + 4 * P);
@@ -284,7 +433,7 @@ fn behind_the_end_is_sigbus() {
             ];
             let mut slow = Slow::new(ROOM);
             let payload = program(&steps, &texts.0);
-            launch_in(&mut host, LINUX, Some(&mapped), job, [0, 0, 0], &payload);
+            launch_linux_in(&mut host, image(), job, [0, 0, 0], &payload);
             slow.serve(&mut host, |_, _| ());
             let was = slow.news.last();
             assert_eq!(
@@ -306,8 +455,7 @@ fn a_files_promise_stays() {
         let mut texts = Texts::default();
         let path = texts.at("/numbers");
         let mut host = boot_on(1);
-        let image = numbers(8);
-        let mapped = host.map_image(image.file());
+        let image = || numbers(8);
         let too_much = no(Errno::ENOMEM);
         let both = READ | WRITE;
         let opens = call(SYS_MPROTECT, [FREE, 2 * MUCH, both]);
@@ -335,7 +483,7 @@ fn a_files_promise_stays() {
             ];
             let (steps, want): (Vec<_>, Vec<_>) = [&first, then].concat().into_iter().unzip();
             let payload = program(&steps, &texts.0);
-            let (_, answers) = runs_in(&mut host, Some(&mapped), job as u32 + 1, &payload);
+            let (_, answers) = runs_in(&mut host, image(), job as u32 + 1, &payload);
             assert_eq!(answers, want.concat(), "{flags:#x}")
         }
         stop(host)
@@ -457,7 +605,7 @@ fn a_mistake_with_shared_memory_is_linuxs() {
             for (job, (what, steps)) in cases.into_iter().enumerate() {
                 let (steps, want): (Vec<_>, Vec<_>) = steps.iter().copied().unzip();
                 let payload = program(&steps, &[]);
-                let (_, answers) = runs_in(&mut host, None, job as u32 + 1, &payload);
+                let (_, answers) = runs(&mut host, job as u32 + 1, &payload);
                 let want: Vec<_> = want.into_iter().flatten().collect();
                 assert_eq!(answers, want, "{what}")
             }
@@ -487,7 +635,7 @@ fn a_childs_write_reaches_its_parent() {
         let waits = call(SYS_WAIT4, [u32::MAX, 0, 0, 0]);
         let parent = [waits, shows(0), shows(1), shows(2)];
         let steps = [&first[..], &forks(&child, &parent)].concat();
-        let (out, _) = runs_in(&mut host, None, 1, &program(&steps, &[]));
+        let (out, _) = runs(&mut host, 1, &program(&steps, &[]));
         let want = [1, 2, 0, 2, 1, 0];
         assert_eq!(
             words(&out),

@@ -146,6 +146,7 @@ impl<S: Sys> Tables<S> {
             };
             if cfg!(debug_assertions) {
                 let empty = entries::<S>(table).iter().all(|entry| {
+                    S::step();
                     let entry = Pte::<S>::decode(entry.load(Relaxed));
                     entry == Entry::Absent
                 });
@@ -178,12 +179,13 @@ impl<S: Sys> Tables<S> {
     /// What a program may do at each page of a turn as things are. `None` for one that has no entry.
     pub(crate) fn look_at(&self, turn: VaRange) -> impl Iterator<Item = Option<Rights>> {
         let entries = self.entries_of(turn).unwrap_or_default();
-        entries
-            .iter()
-            .map(|entry| match Pte::<S>::decode(entry.load(Relaxed)) {
+        entries.iter().map(|entry| {
+            S::step();
+            match Pte::<S>::decode(entry.load(Relaxed)) {
                 Entry::Page(_, rights) => Some(rights),
                 Entry::Absent | Entry::Table(_) => None,
-            })
+            }
+        })
     }
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
@@ -221,6 +223,7 @@ impl<S: Sys> Tables<S> {
             Old::Gone => [wrong!(ShowOpensSharedPages), false],
         };
         for (page, entry) in slots.iter().zip(entries_in::<S>(table, turn.range)) {
+            S::step();
             let Some(frame) = page.frame() else { continue };
             match (Pte::<S>::decode(entry.load(Relaxed)), old) {
                 (Entry::Absent, _) => {}
@@ -262,6 +265,7 @@ impl<S: Sys> Tables<S> {
             "PAGE: a turn has as many pages",
         );
         for (n, (page, entry)) in slots.iter().zip(entries).enumerate() {
+            S::step();
             let old = Pte::<S>::decode(entry.load(Relaxed));
             let Entry::Page(frame, had) = old else {
                 continue;

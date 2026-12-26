@@ -1,0 +1,36 @@
+{
+  "program": "mapflags",
+  "arch": "x86_64",
+  "program_sha256": "b5dbed9f1ff43628437feb510bc15f9b3db3d2cfb5bddcce39579cec811ae777",
+  "args": [
+    "file"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3465,
+  "stdout_sha256": "23ed6761c9b227c8e72ac8d103e59da04d5f9e4773aa42268f9f47638260ff8a",
+  "stdout": "a file, shared, or an unknown flag is a mistake, with bit\n  04 0\n  05 -22\n  06 0\n  07 0\n  08 -22\n  09 -95\n  10 -95\n  11 0\n  12 0\n  13 0\n  14 0\n  15 0\n  16 0\n  17 0\n  18 -22\n  19 -95\n  20 -95\n  21 -95\n  22 -95\n  23 -95\n  24 -95\n  25 -95\n  26 0\n  27 0\n  28 0\n  29 0\n  30 0\n  31 -95\nto be dropped -22\nto grow downwards:\n  a file to read \n    its own -22\n    shared -22\n    shared, or an unknown flag is a mistake -22\n  a file to write \n    its own -22\n    shared -13\n    shared, or an unknown flag is a mistake -13\n  a folder to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -19\n  a pipe's end to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -19\n  a pipe's end to write \n    its own -13\n    shared -13\n    shared, or an unknown flag is a mistake -13\nwith an unknown flag:\n  a file to read \n    its own 0\n    shared 0\n    shared, or an unknown flag is a mistake -95\n  a file to write \n    its own 0\n    shared -13\n    shared, or an unknown flag is a mistake -95\n  a folder to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to write \n    its own -13\n    shared -13\n    shared, or an unknown flag is a mistake -95\nwith both:\n  a file to read \n    its own -22\n    shared -22\n    shared, or an unknown flag is a mistake -95\n  a file to write \n    its own -22\n    shared -13\n    shared, or an unknown flag is a mistake -95\n  a folder to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to write \n    its own -13\n    shared -13\n    shared, or an unknown flag is a mistake -95\nno address is left, and two more are wanted:\nto grow downwards:\n  a file to read \n    its own -22\n    shared -22\n    shared, or an unknown flag is a mistake -22\n  a file to write \n    its own -22\n    shared -13\n    shared, or an unknown flag is a mistake -13\n  a folder to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -19\n  a pipe's end to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -19\n  a pipe's end to write \n    its own -13\n    shared -13\n    shared, or an unknown flag is a mistake -13\nwith an unknown flag:\n  a file to read \n    its own -12\n    shared -12\n    shared, or an unknown flag is a mistake -95\n  a file to write \n    its own -12\n    shared -13\n    shared, or an unknown flag is a mistake -95\n  a folder to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to write \n    its own -13\n    shared -13\n    shared, or an unknown flag is a mistake -95\nwith both:\n  a file to read \n    its own -22\n    shared -22\n    shared, or an unknown flag is a mistake -95\n  a file to write \n    its own -22\n    shared -13\n    shared, or an unknown flag is a mistake -95\n  a folder to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to read \n    its own -19\n    shared -19\n    shared, or an unknown flag is a mistake -95\n  a pipe's end to write \n    its own -13\n    shared -13\n    shared, or an unknown flag is a mistake -95\nwhat was there: a\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bafba394680c9768b05ee78712c16bfc3127a3500c517509a349f57dfd46fefe",
+    "noticed": [
+      1,
+      3,
+      9,
+      11,
+      257,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

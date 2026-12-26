@@ -1,0 +1,19 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::manual(
+    "futex_requeue",
+    &[
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case::plain("futex_requeue"))
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "futex_requeue-processes",
+                args: &["processes"],
+                ..Case::plain("futex_requeue")
+            })
+        },
+    ],
+);

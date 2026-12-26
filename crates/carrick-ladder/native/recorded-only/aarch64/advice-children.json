@@ -1,7 +1,7 @@
 {
   "program": "advice",
   "arch": "aarch64",
-  "program_sha256": "d2f4375f6542ccb68182c970dba8cd4be130a490207d4b9bd5baac9086c4fac2",
+  "program_sha256": "82c259541ca66c745d499806f5ede2b9d63c54a4aca847e315e2175895385804",
   "args": [
     "children"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b0501dd0eb40b45e6803bce61e2db772f332f93632af7ffeadd6359b5f6ebfdd",
+    "by_sha256": "1e1f8868628d6d744dccefdcb4a870324e28272d045dde9908b3a8d2466461a4",
     "noticed": [
       57,
       59,
