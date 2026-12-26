@@ -21,7 +21,7 @@
 
 mod machine;
 
-use machine::{D0, Machine, Moments, OTHER, PML4, Ram, Run};
+use machine::{D0, Machine, Moment, Moments, OTHER, PML4, Ram, Run};
 use std::{
     hint,
     io::Write as _,
@@ -44,6 +44,7 @@ mod shared {
     pub const WANT: u64 = 0x8c;
     pub const NCPU: u64 = 0x84;
     pub const DONE: u64 = 0x90;
+    pub const ENOUGH: u64 = 0x94;
     pub const FAIL_A: u64 = 0x100;
     pub const FAIL_B: u64 = 0x104;
     pub const BADV: u64 = 0x108;
@@ -85,7 +86,9 @@ struct Row {
     name: &'static str,
     cpus: Vec<u64>,
     /// How many rounds, and how often the CPUs must meet in them. A row whose rounds have no number goes on
-    /// until they have met that often.
+    /// until they have met that often. Rows whose moment is rarer (`first_run`, `second_run`, `retire`, and
+    /// `sb_plain`) stop a machine early once their moment has come often enough, using `rounds` only as a
+    /// per-machine cap.
     rounds: u32,
     met: u32,
     must: Must,
@@ -99,6 +102,8 @@ struct Seen {
     met: u32,
     /// How often something was lost. Only in a row that must [`Lose`].
     lost: u32,
+    /// Non-empty if the machine ran out of its time limit while every CPU was still getting on.
+    late: Option<String>,
 }
 
 /// Rows run one at a time, or they would keep each other's CPUs apart.
@@ -159,8 +164,8 @@ impl Row {
         }
     }
 
-    /// Runs the row once. Two things can't be told while it runs: how often the engine has seen the row's moment, and whether a
-    /// row has lost what it must lose. Then it runs until that has happened often enough.
+    /// Runs the row until its moment has come often enough (and a row that must lose has lost), stopping each
+    /// machine as soon as the remaining target is reached.
     fn go_on(
         &self,
         rounds: u32,
@@ -170,28 +175,34 @@ impl Row {
         limit: Duration,
     ) -> Result<(), String> {
         let name = self.name;
-        let engine_counts = self.moments(Moments::default()).is_some();
+        let may_repeat = self.moment().is_some() || name == "retire";
         let must_lose = self.must == Lose && !self.takes_turns(host);
         let start = Instant::now();
         let (mut met, mut lost, mut machines) = (0, 0, 0);
         loop {
             machines += 1;
-            let seen = self.once(rounds, want, host, busy)?;
+            let need = if met < want { want - met } else { want };
+            let remaining = limit.saturating_sub(start.elapsed());
+            let seen = self.once(rounds, need, host, busy, remaining)?;
             met += seen.met;
             lost += seen.lost;
-            if met >= want && (lost > 0 || !must_lose) {
+            if seen.late.is_none() && met >= want && (lost > 0 || !must_lose) {
                 return Ok(());
             }
             let took = start.elapsed();
-            let so_far = format!("met {met} times, in {machines} machines and {took:.2?}");
-            if met < want && !engine_counts {
+            let detail = seen
+                .late
+                .as_deref()
+                .map_or(String::new(), |d| format!(" ({d})"));
+            let so_far = format!("met {met} times, in {machines} machines and {took:.2?}{detail}");
+            if seen.late.is_none() && met < want && !may_repeat {
                 return Err(format!("{name}: they must meet {want} times: {so_far}"));
             }
-            if took > limit {
-                return Err(if must_lose {
+            if seen.late.is_some() || took > limit {
+                return Err(if must_lose && lost == 0 {
                     let says = self.says;
                     format!("{name}: it has to go wrong, and never did: {says}: {so_far}")
-                } else if met == 0 {
+                } else if met == 0 && want > 0 {
                     format!(
                         "{name}: its moment never came, and nothing was wrong: {so_far}, and not {want}"
                     )
@@ -202,13 +213,20 @@ impl Row {
         }
     }
 
-    /// How often the row's moment came, if the engine counts it.
-    fn moments(&self, seen: Moments) -> Option<u32> {
+    /// Which engine-counted moment this row looks for, if any.
+    fn moment(&self) -> Option<Moment> {
         match self.name {
-            "first_run" => Some(seen.cut_short),
-            "second_run" => Some(seen.half_way),
+            "first_run" => Some(Moment::CutShort),
+            "second_run" => Some(Moment::HalfWay),
             _ => None,
         }
+    }
+    /// How often the row's moment came, if the engine counts it.
+    fn moments(&self, seen: Moments) -> Option<u32> {
+        self.moment().map(|kind| match kind {
+            Moment::CutShort => seen.cut_short,
+            Moment::HalfWay => seen.half_way,
+        })
     }
     /// Whether the host has too few cores for a race.
     fn takes_turns(&self, host: usize) -> bool {
@@ -219,7 +237,14 @@ impl Row {
     }
 
     /// One machine, from its start to its end.
-    fn once(&self, rounds: u32, want: u32, host: usize, busy: usize) -> Result<Seen, String> {
+    fn once(
+        &self,
+        rounds: u32,
+        want: u32,
+        host: usize,
+        busy: usize,
+        limit: Duration,
+    ) -> Result<Seen, String> {
         let ram = Ram::new();
         ram.load(self.cpus.len());
         ram.word(SH + shared::ROUNDS).store(rounds, Relaxed);
@@ -228,12 +253,14 @@ impl Row {
         let counts = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C];
         let end = machine.run(&Run {
             cpus: &self.cpus,
-            host_retires: (self.name == "retire").then_some(rounds),
+            host_retires: (self.name == "retire").then_some((rounds, want)),
+            moment: self.moment().map(|kind| (kind, want)),
             must_be_0: match self.must {
                 BeRight => &counts,
                 NotBeRubbish => &counts[1..],
                 Lose => &[],
             },
+            limit,
         });
         let get = |at| machine.ram().word(SH + at).load(Relaxed);
         let wrong = counts.map(get);
@@ -256,13 +283,14 @@ impl Row {
             get(shared::BADF),
             end.note,
         );
-        // Whoever reads "an update was lost" looks for a lost update.
-        let says = if end.too_slow {
-            "too slow, and nothing was wrong"
-        } else {
-            says
-        };
         if let Some(why) = end.why {
+            if end.too_slow {
+                return Ok(Seen {
+                    met,
+                    lost: wrong[0],
+                    late: Some(format!("{why}; {report}")),
+                });
+            }
             return Err(format!("{name}: {says}: {why}; {report}"));
         }
         let right = match self.must {
@@ -274,6 +302,7 @@ impl Row {
             Ok(Seen {
                 met,
                 lost: wrong[0],
+                late: None,
             })
         } else {
             Err(format!("{name}: {says}: {report}"))
@@ -365,7 +394,7 @@ rows! {
 
     // Which store is seen first.
     mp: [mp_0 mp_1], 0, 10 * N, BeRight, "it saw the second store and not the first";
-    sb_plain: [sb_plain_0 sb_plain_1], 10 * N, 10 * N, Lose, "without a fence each saw the other's store";
+    sb_plain: [sb_plain_0 sb_plain_1], 10 * N, 1, Lose, "without a fence each saw the other's store";
     sb_fence: [sb_fence_0 sb_fence_1], N, N, BeRight, "a load went before the fence";
     sb_cpuid: [sb_cpuid_0 sb_cpuid_1], N, N, BeRight, "a load went before CPUID";
     sb_invlpg: [sb_invlpg_0 sb_invlpg_1], N, N, BeRight, "a load went before INVLPG";
@@ -389,18 +418,41 @@ fn a_row_that_cant_lose_fails() {
     assert!(why.contains("it has to go wrong, and never did"), "{why}");
 }
 
-/// `first_run` goes on until its moment has come. If it never does, that isn't "too slow". Here it gets the CPUs of `sb_fence`,
-/// which never change any code.
+/// `first_run` and `second_run` go on until their moment has come. If it never does, that isn't "too slow". Here `first_run`
+/// gets the CPUs of `sb_fence` (which never change code: once in short machines so `go_on` notices, and once in a machine
+/// longer than the time limit so a single-machine timeout notices too), and `second_run` gets one CPU (so no second CPU
+/// can ever find a page half way to code).
 #[test]
 fn a_row_whose_moment_never_comes_says_so() {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let still = Row {
-        name: row::first_run().name,
-        ..row::sb_fence()
-    };
-    let end = still.go_on(TURNS, 1, 2, 0, Duration::from_millis(100));
-    let why = end.expect_err("nobody asked whether it ever happened");
-    assert!(why.contains("its moment never came"), "{why}");
+    for (still, rounds) in [
+        (
+            Row {
+                name: row::first_run().name,
+                ..row::sb_fence()
+            },
+            TURNS,
+        ),
+        (
+            Row {
+                name: row::first_run().name,
+                ..row::sb_fence()
+            },
+            MANY,
+        ),
+        (
+            Row {
+                name: row::second_run().name,
+                cpus: vec![at!(first_run_0)],
+                ..row::sb_fence()
+            },
+            TURNS,
+        ),
+    ] {
+        let end = still.go_on(rounds, 1, 2, 0, Duration::from_millis(100));
+        let why = end.expect_err("nobody asked whether it ever happened");
+        assert!(why.contains("its moment never came"), "{why}");
+    }
 }
 
 /// A kick that is there already when somebody enters the CPU.
@@ -447,7 +499,9 @@ fn a_new_space(cr4: u64) {
         let end = machine.run(&Run {
             cpus: &[at!(new_space_0)],
             host_retires: None,
+            moment: None,
             must_be_0: &[],
+            limit: machine::LIMIT,
         });
         let get = |at| machine.ram().word(SH + at).load(Relaxed);
         let [loads, stores] = [shared::FAIL_A, shared::FAIL_B].map(get);

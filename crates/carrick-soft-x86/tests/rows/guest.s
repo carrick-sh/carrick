@@ -30,6 +30,7 @@
 .set ROUNDS, 0x88
 .set WANT, 0x8c                 # so often the CPUs must meet
 .set DONE, 0x90
+.set ENOUGH, 0x94                 # host says the engine has seen the moment often enough
 .set GEN, 0xc0
 .set FAIL_A, 0x100
 .set FAIL_B, 0x104
@@ -284,9 +285,18 @@ mutual smc_mutual_1, FN2, FN
   jns 2b
   movl $2, 0x44(%r8)
   mov %ebx, SEQ(%rdi)
-  meet                          # whether the store has met a block that isn't finished, only the engine knows
+  cmpl $0, ENOUGH(%rdi)
+  jne 3f
+  cmp %ebp, %ebx
+  jb 4f
+3: movl $1, DONE(%rdi)
+4: meet                          # whether the store has met a block that isn't finished, only the engine knows
   add $4096, %r8
-  next_round 1b
+  incl (%r11)
+  inc %ebx
+  cmpl $0, DONE(%rdi)
+  je 1b
+  finish
 .endm
 .macro first_runner name, late
 .globl \name
@@ -315,8 +325,8 @@ mutual smc_mutual_1, FN2, FN
   add $4096, %r8
   incl (%r11)
   inc %r12d
-  cmp %ebp, %r12d
-  jbe 1b
+  cmpl $0, DONE(%rdi)
+  je 1b
   finish
 .endm
 first_store  first_run_0
@@ -719,7 +729,7 @@ tear_16_1:
 
 # Each CPU stores to its own place, and then loads the other's. With a full fence in between, one of them must
 # see the other's store.
-.macro sb name, mine, other, res, check, fence
+.macro sb name, mine, other, res, check, stop_on_loss, fence
 .globl \name
 \name:
   begin
@@ -737,22 +747,32 @@ tear_16_1:
   je 4f
   lock incl FAIL_A(%rdi)
 4: incl MET(%rdi)
+  .if \stop_on_loss
+  cmpl $0, WANT(%rdi)
+  je 5f
+  cmpl $0, FAIL_A(%rdi)
+  jne 6f
+  .endif
+5: cmp %ebp, %r14d
+  jb 7f
+6: movl $1, DONE(%rdi)
+7:
   .endif
   meet
   incl (%r11)
   inc %r14d
-  cmp %ebp, %r14d
-  jbe 1b
+  cmpl $0, DONE(%rdi)
+  je 1b
   finish
 .endm
-sb sb_plain_0, X, Y, R0, 1, ""
-sb sb_plain_1, Y, X, R1, 0, ""
-sb sb_fence_0, X, Y, R0, 1, "mfence"
-sb sb_fence_1, Y, X, R1, 0, "mfence"
-sb sb_cpuid_0, X, Y, R0, 1, "xor %eax, %eax; cpuid"
-sb sb_cpuid_1, Y, X, R1, 0, "xor %eax, %eax; cpuid"
-sb sb_invlpg_0, X, Y, R0, 1, "invlpg CODE"
-sb sb_invlpg_1, Y, X, R1, 0, "invlpg CODE"
+sb sb_plain_0, X, Y, R0, 1, 1, ""
+sb sb_plain_1, Y, X, R1, 0, 0, ""
+sb sb_fence_0, X, Y, R0, 1, 0, "mfence"
+sb sb_fence_1, Y, X, R1, 0, 0, "mfence"
+sb sb_cpuid_0, X, Y, R0, 1, 0, "xor %eax, %eax; cpuid"
+sb sb_cpuid_1, Y, X, R1, 0, 0, "xor %eax, %eax; cpuid"
+sb sb_invlpg_0, X, Y, R0, 1, 0, "invlpg CODE"
+sb sb_invlpg_1, Y, X, R1, 0, 0, "invlpg CODE"
 
 # ---- a frame that the host takes away while the guest uses it
 .globl retire_0

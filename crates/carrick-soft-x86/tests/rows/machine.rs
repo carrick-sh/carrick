@@ -86,7 +86,9 @@ impl Ram {
             for page in 0..512 {
                 let at = (big << 21) | (page << 12);
                 self.put(table + page * 8, at | 3);
-                self.returns(at + 0x43, 0);
+                // Keep block planning in the page for 50 instructions (within max_block_insns = 64)
+                // so a concurrent store meets a half-planned block reliably even on a heavily loaded host.
+                self.returns_padded(at + 0x43, 0, 48);
             }
         }
         self.put(0x5000, 0x3_0000 | 3);
@@ -131,10 +133,18 @@ impl Ram {
     }
     /// `mov $n, %eax; ret`.
     fn returns(&self, at: u64, n: u32) {
-        let all = self.0.bytes(Gpa(at), 6).unwrap();
+        self.returns_padded(at, n, 0);
+    }
+    /// `mov $n, %eax`, followed by `nops` single-byte `nop`s, then `ret`.
+    fn returns_padded(&self, at: u64, n: u32, nops: usize) {
+        let len = (6 + nops) as u64;
+        let all = self.0.bytes(Gpa(at), len).unwrap();
         all.write(0, &0xb8u8).unwrap();
         all.write(1, &n).unwrap();
-        all.write(5, &0xc3u8).unwrap();
+        for i in 0..nops {
+            all.write(5 + i, &0x90u8).unwrap();
+        }
+        all.write(5 + nops, &0xc3u8).unwrap();
     }
 }
 
@@ -168,14 +178,27 @@ unsafe impl SoftMmuMemory for Memory {
     }
 }
 
+/// Which engine-counted moment a row looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// A page changed while one of the CPUs was in the middle of a block from it.
+    CutShort,
+    /// One of the CPUs wanted to translate a page while another one was still making it into code.
+    HalfWay,
+}
+
 /// What a row wants from its machine.
 pub struct Run<'a> {
     /// Where each CPU begins.
     pub cpus: &'a [u64],
-    /// The host takes the data page away so many times.
-    pub host_retires: Option<u32>,
+    /// The host takes the data page away up to `rounds` times, stopping once it has met the CPU `want` times (if `want > 0`).
+    pub host_retires: Option<(u32, u32)>,
+    /// If the engine counts this row's moment, stop the machine once it has come `want` times (if `want > 0`).
+    pub moment: Option<(Moment, u32)>,
     /// Counts of wrong answers. The first one ends the row.
     pub must_be_0: &'a [u64],
+    /// How long this machine may run.
+    pub limit: Duration,
 }
 pub struct End {
     /// Why it didn't come to its end, if it didn't.
@@ -200,6 +223,8 @@ struct Watch {
     stop: AtomicBool,
     /// Where each was when it last left translated code.
     at: [AtomicU64; 3],
+    /// Moments counted across all CPUs so far, for rows where the engine counts them.
+    met: AtomicU32,
     nodes: Mutex<Vec<Arc<ApicNode>>>,
 }
 
@@ -288,20 +313,28 @@ impl Machine {
         let watch = Arc::new(Watch {
             stop: AtomicBool::new(false),
             at: [const { AtomicU64::new(0) }; 3],
+            met: AtomicU32::new(0),
             nodes: Mutex::new(Vec::new()),
         });
         let (tell, news) = channel();
         // Whoever takes frames away is one more that the CPU must meet.
         let shares = run.cpus.len() + usize::from(run.host_retires.is_some());
         for (id, &entry) in run.cpus.iter().enumerate() {
-            let (watch, ready, tell) = (watch.clone(), ready.clone(), tell.clone());
+            let (watch, ready, tell, vm) = (
+                watch.clone(),
+                ready.clone(),
+                tell.clone(),
+                self.memory.0.clone(),
+            );
             let mut cpu = self.cpu(&cluster, id, entry);
             watch.nodes.lock().unwrap().push(cpu.apic_node());
             let leaves_often = run.host_retires.is_some();
+            let moment = run.moment;
             thread::spawn(move || {
                 stay_apart(id, shares);
                 ready.wait();
-                let end = run_cpu(&mut cpu, id, &watch, leaves_often);
+                let enough = vm.ram.word(SH + shared::ENOUGH);
+                let end = run_cpu(&mut cpu, id, &watch, leaves_often, moment, enough);
                 let c = cpu.cpu();
                 let note = format!(
                     " [CPU {id}: {} blocks made, {} cut short, {} pages found half way, {} entered, {} by a link]",
@@ -321,11 +354,11 @@ impl Machine {
         }
         ready.wait();
         let start = Instant::now();
-        if let Some(times) = run.host_retires {
+        if let Some((times, want)) = run.host_retires {
             let (mut memory, watch) = (self.memory.clone(), watch.clone());
             thread::spawn(move || {
                 stay_apart(shares - 1, shares);
-                retire_frames(&mut memory, times, &watch.stop)
+                retire_frames(&mut memory, times, want, &watch.stop)
             });
         }
 
@@ -341,7 +374,8 @@ impl Machine {
         let mut seen: Vec<(u32, Instant)> = (0..run.cpus.len())
             .map(|id| (progress(id), start))
             .collect();
-        let mut give_up = start + LIMIT;
+        let limit = run.limit;
+        let mut give_up = start + limit;
         // Where each was when the time was over.
         let mut late: Option<Vec<u32>> = None;
         while out.contains(&true) {
@@ -386,7 +420,7 @@ impl Machine {
             if why.is_none() && (stuck.is_some() || all_get_on) {
                 let mut story = match stuck {
                     Some(id) => format!("CPU {id} got no further for {STUCK:?}"),
-                    None => format!("it wasn't over after {LIMIT:?}"),
+                    None => format!("it wasn't over after {limit:?}"),
                 };
                 for (id, at) in watch.at.iter().enumerate().take(run.cpus.len()) {
                     let at = at.load(Relaxed).wrapping_sub(run.cpus[id]) as i64;
@@ -408,7 +442,7 @@ impl Machine {
         }
         // It may have come to its end just after the time.
         if late.is_some() && why.is_none() {
-            why = Some(format!("it wasn't over after {LIMIT:?}"));
+            why = Some(format!("it wasn't over after {limit:?}"));
             too_slow = true;
         }
         let mut wrong = run.must_be_0.iter().map(|&at| self.ram().word(SH + at));
@@ -448,8 +482,11 @@ fn run_cpu(
     id: usize,
     watch: &Watch,
     leaves_often: bool,
+    moment: Option<(Moment, u32)>,
+    enough: &AtomicU32,
 ) -> Result<(), String> {
     let kicked = || watch.stop.load(SeqCst);
+    let mut last = 0u32;
     for turn in 1usize.. {
         // If the host takes pages away, it must also meet a CPU that is just coming in.
         let launches = if leaves_often {
@@ -464,6 +501,22 @@ fn run_cpu(
         for _ in 0..launches {
             let launch = session.run_chain(CHAIN_QUANTUM, &kicked, |_, _| {});
             watch.at[id].store(session.context().rip, Relaxed);
+            if let Some((kind, need)) = moment
+                && need > 0
+            {
+                let now = match kind {
+                    Moment::CutShort => session.context().moved_under_a_block(),
+                    Moment::HalfWay => session.context().found_half_way(),
+                };
+                let now = u32::try_from(now).unwrap();
+                if now > last {
+                    let delta = now - last;
+                    last = now;
+                    if watch.met.fetch_add(delta, Relaxed) + delta >= need {
+                        enough.store(1, SeqCst);
+                    }
+                }
+            }
             match launch.map(|l| l.exit) {
                 Ok(None) if kicked() => return Err("was kicked".to_owned()),
                 Ok(None) => {}
@@ -479,13 +532,18 @@ fn run_cpu(
 }
 
 /// Takes the data page away from the guest while it runs, uses it for something else, and gives it back.
-fn retire_frames(memory: &mut Memory, times: u32, stop: &AtomicBool) {
+/// Stops early once the host has met the CPU in the middle of a block `want` times (when `want > 0`).
+fn retire_frames(memory: &mut Memory, times: u32, want: u32, stop: &AtomicBool) {
     let vm = memory.0.clone();
     let (value, count) = (vm.ram.word(D0), vm.ram.word(D0 + 8));
+    let mut met_total = 0u32;
     for round in 0..times {
         let seen = count.load(SeqCst);
         while count.load(SeqCst) == seen && !stop.load(SeqCst) {
             hint::spin_loop();
+        }
+        if stop.load(SeqCst) {
+            break;
         }
         (0..round * 97 % 1024).for_each(|_| hint::spin_loop());
         let taken = memory.with_extents_mut(|e| e.remove(FrameGpa::new(D0), None));
@@ -500,9 +558,10 @@ fn retire_frames(memory: &mut Memory, times: u32, stop: &AtomicBool) {
             met = true;
             hint::spin_loop();
         };
-        vm.ram
-            .word(SH + shared::MET)
-            .fetch_add(u32::from(met), SeqCst);
+        if met {
+            met_total += 1;
+            vm.ram.word(SH + shared::MET).fetch_add(1, SeqCst);
+        }
         // Now it's ours.
         let before = count.load(SeqCst);
         value.store(POISON, SeqCst);
@@ -515,6 +574,9 @@ fn retire_frames(memory: &mut Memory, times: u32, stop: &AtomicBool) {
             e.reclaim(&done);
             assert!(e.install(data_frame()));
         });
+        if want > 0 && met_total >= want {
+            break;
+        }
     }
     vm.ram.word(SH + shared::DONE).store(1, SeqCst);
 }
