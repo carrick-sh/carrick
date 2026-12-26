@@ -1,8 +1,8 @@
 //! What `against-docker` makes of its times: D7's rule for closing a slice.
 use crate::{
-    cpus::{Taken, TwoCpus, counted},
+    cpus::{SideCpus, Taken, counted},
     native::RecordStatus,
-    programs::{NOT_TIMED_YET, Rounds, Starts, TIMED, Timed},
+    programs::{MEASURED, NOT_TIMED_YET, Rounds, Starts, TIMED, Timed},
 };
 use carrick_wire::wrong;
 use std::{
@@ -31,6 +31,7 @@ impl Asked {
     }
     pub fn programs(&self) -> Vec<Timed> {
         match self {
+            Asked::All if wrong!(ThePagesDecideToo) => [TIMED, MEASURED].concat(),
             Asked::All => TIMED.to_vec(),
             Asked::These(these) => these.clone(),
         }
@@ -156,8 +157,8 @@ pub struct InDocker {
     pub huge: HugePages,
 }
 impl InDocker {
-    /// From what `programs/times.rs` says, on these two CPUs.
-    pub fn read(words: &str, two: &TwoCpus) -> Option<InDocker> {
+    /// From what `programs/times.rs` says, on these CPUs.
+    pub fn read(words: &str, cpus: &SideCpus) -> Option<InDocker> {
         let (words, rest) = words.split_once('\n')?;
         let (setting, looks) = rest.split_once('\n')?;
         // Both looks begin with the line for all CPUs together.
@@ -181,7 +182,7 @@ impl InDocker {
             cpu,
             status,
             bytes,
-            taken: Some(two.taken(&counted(before)?, &counted(after)?, cpu)?),
+            taken: Some(cpus.taken(&counted(before)?, &counted(after)?, cpu)?),
         };
         words.next().is_none().then_some(InDocker { run, huge })
     }
@@ -545,8 +546,56 @@ fn compare(
         (Answer::NoMeasure, why)
     }
 }
+/// What became of one of [`MEASURED`]: what a new page took on both sides. Nobody judges that here.
+pub struct Measured {
+    judged: Judged,
+    pages: u64,
+    /// Why Docker's side was slower than it could be, if so.
+    small: Option<String>,
+}
+impl Measured {
+    /// `None` if it isn't one of those.
+    pub fn new(timed: &Timed, turns: &[Turn; TURNS]) -> Option<Measured> {
+        Some(Measured {
+            judged: judge(turns, timed.rounds),
+            pages: timed.touches?.pages(timed.rounds?),
+            small: had_small_pages(timed, &turns.map(|turn| turn.docker.huge)),
+        })
+    }
+}
+impl fmt::Display for Measured {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.judged.numbers(f)?;
+        // In microseconds.
+        let each = |side: &Side| {
+            let all = if wrong!(OnePageTakesAsLongAsAll) {
+                1
+            } else {
+                self.pages
+            };
+            side.took.median().as_secs_f64() * 1e6 / all as f64
+        };
+        let (docker, carrick) = (each(&self.judged.docker), each(&self.judged.carrick));
+        let more = carrick - docker;
+        write!(
+            f,
+            "  A new page took {docker:.3} µs in Docker and {carrick:.3} µs on carrick, by the medians. That is {more:+.3} µs"
+        )?;
+        if let Some(why) = &self.small {
+            write!(f, "\n  Docker could be faster: {why}")?
+        }
+        Ok(())
+    }
+}
 impl fmt::Display for Judged {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.numbers(f)?;
+        write!(f, "  {}: {}", self.answer, self.why)
+    }
+}
+impl Judged {
+    /// All but the answer.
+    fn numbers(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (docker, carrick) = (&self.docker, &self.carrick);
         let ratio = carrick.took.median().as_secs_f64() / docker.took.median().as_secs_f64();
         writeln!(f, "  Docker:  {}", docker.took)?;
@@ -565,7 +614,7 @@ impl fmt::Display for Judged {
                 "  Nobody has measured what this host took from Docker or from carrick"
             )?,
         }
-        write!(f, "  {}: {}", self.answer, self.why)
+        Ok(())
     }
 }
 
@@ -632,7 +681,7 @@ mod tests {
     use super::*;
     use crate::programs::Runs;
     use crate::{alone::alone, folder::Folder};
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, num::NonZeroUsize};
 
     fn times(millis: [u64; TURNS]) -> Times {
         Times::new(millis.map(Duration::from_millis))
@@ -865,6 +914,7 @@ mod tests {
                 rounds: None,
                 memory: None,
                 takes: mib,
+                touches: None,
                 starts: Starts(1),
             };
             let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
@@ -1102,12 +1152,40 @@ mod tests {
     /// Or nobody could ask for the second one.
     #[test]
     fn each_timed_one_has_its_own_name() {
-        let names: BTreeSet<_> = TIMED.iter().map(|timed| timed.name).collect();
-        assert_eq!(names.len(), TIMED.len());
+        let all = || TIMED.iter().chain(MEASURED);
+        let names: BTreeSet<_> = all().map(|timed| timed.name).collect();
+        assert_eq!(names.len(), all().count());
+    }
+    /// They answer another question than whether a slice may close.
+    #[test]
+    fn what_is_only_measured_closes_no_slice() {
+        let all = Asked::new(Vec::new()).programs();
+        let measured = all.iter().find(|timed| timed.touches.is_some());
+        assert_eq!(measured, None, "it would close a slice, or keep it open");
+        assert!(MEASURED.iter().all(|timed| timed.touches.is_some()));
+    }
+    /// 100 rounds of 256 MiB are 6,553,600 pages.
+    #[test]
+    fn a_new_page_has_a_time_of_its_own() {
+        let turns = [Turn {
+            docker: in_docker(run(6_553)),
+            carrick: on_carrick(run(13_107)),
+        }; TURNS];
+        let timed = MEASURED.iter().find(|timed| timed.name == "touches-4");
+        let timed = timed.expect("four threads");
+        let measured = Measured::new(timed, &turns).expect("it is one of those");
+        let said = measured.to_string();
+        let page = "A new page took 1.000 µs in Docker and 2.000 µs on carrick, by the medians. That is +1.000 µs";
+        assert!(said.contains(page), "what a page took: {said}");
+        assert!(!said.contains("GOOD"), "nobody judges it: {said}");
+        // `in_docker` handed out no huge pages.
+        assert!(said.contains("Docker could be faster"), "{said}");
+        assert!(Measured::new(&TIMED[0], &turns).is_none());
     }
     #[test]
     fn a_run_says_seven_things() {
-        let two = TwoCpus::of_a_virtual_machine();
+        let two = NonZeroUsize::new(2).expect("it isn't 0");
+        let two = SideCpus::of_a_virtual_machine(two);
         // 6.5 seconds of the two CPUs are gone.
         let looks = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\ncpu1 0 0 0 0 0 0 0 0 0 0
 cpu  650 0 0 0 0 0 0 7 0 0\ncpu0 500 0 0 0 0 0 0 7 0 0\ncpu1 150 0 0 0 0 0 0 0 0 0\n";

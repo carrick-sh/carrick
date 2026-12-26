@@ -268,7 +268,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 | `lent` | `vfork` and what a C library makes of it, with siblings, from two threads at once, and with each kind of end | 4.10 |
 | `spins` | more threads than CPUs, each waiting for the next one with a loop and no call | 4.7 |
 | `sleeps` | how long, cut short, absolute times, every clock, and which mistake comes first | 4.12 |
-| `touches`, `contended`, `trees` | timed: new pages from 1, 2, 4 and 8 threads; a mutex that four threads want; four threads that allocate and free trees with musl's allocator, which has one lock | 4.11, 4.14, 4.16 |
+| `touches`, `contended`, `trees` | timed: new pages from 1, 2, 4 and 8 threads (it's called `touches_beside`, because slice 1 has a `touches` of its own); a mutex that four threads want; four threads that allocate and free trees with musl's allocator, which has one lock | 4.11, 4.14, 4.16 |
 | `crowd` | 1,000 threads that wait at one word, are woken by one call, and end at once | 4.3, 4.5 |
 
 **What Linux said.** All of it was *(asked)* on 7.0.14, and **4.0 asks 6.12 and an arm64 machine again before anybody builds on it.** A star means that I expect or suspect another answer there, or that the manual page says something else.
@@ -834,7 +834,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, waiting: SignalSet, runs: Ref<Threa
 
 **Then, only as far as section 4's item 1 asks for it,** in this order:
 
-1. **Bring neighbours with a new page.** Slice 3 has the mechanism for pages of an image. For zeros each neighbour costs a frame, so it's right only for a program that then touches them, such as `sort`. *If built:* only if the page before was touched last, so a program that jumps around pays nothing.
+1. **Bring neighbours with a new page.** *This is there since slice 3:* one fault brings as many new pages as already lie right before it, up to 64 (`Space::new_pages`). So a program that goes through new memory in order takes few faults, and one that jumps around pays nothing.
 2. **Look with the list shared first.** A new page needs no flush, because the place was empty. Two threads could bring two different pages at once if each page's place says "somebody is at it". That's `Busy` in `core.md` 6.3, which slice 2 left out for lack of a need. It changes `carrick-mem` alone, and needs a model.
 3. **A few frames kept ready for each CPU,** already zeroed. That takes one hold and the zeroing out of the way of a touch.
 
@@ -931,7 +931,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 | Run | What it shows |
 |---|---|
-| `touches` with 1, 2, 4, 8 threads | rate of new pages, and the share of time at each level |
+| `touches-1`, `-2`, `-4`, `-8`, and each with `-apart` | rate of new pages, and the share of time at each level |
 | `contended`: a mutex that four threads want, with short and long work inside | futex and run queue |
 | eight processes that pass a byte through pipes, and one | the design's own second rule |
 | `storm` with threads in each process | everything at once |
@@ -1011,6 +1011,27 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | **6** | What does a fork cost the other threads of a large program? | `touches` with a sibling that forks: the longest time that one touch took | `SLICE2.md`'s way, with the list held for all of it |
 | **7** | What does 6.12 say where only 7.0 was asked, and what does arm64 say? | 4.0 | what 7.0 said |
 | **8** | How deep is the stack of a farewell, whose word is in a page that has to be copied? | the idle check's marks | the limit of 12 KiB holds |
+
+**Item 1: which numbers are good enough.** Written down on 2026-12-26, before anybody had measured. This says when 4.11 builds something, and which of its remedies.
+
+`against-docker` has a row for each: `touches-1`, `-2`, `-4` and `-8` go through their memory in order, as most programs do. With `-apart` behind the name every write is a fault of its own, on both sides. With `-processes`, processes do it instead of threads, and carrick runs those today. Each row has 256 MiB in a round, all of it new, however many share it. The tool says how long one page took: the time that went by, divided by all pages.
+
+```sh
+cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 touches-1 touches-4 touches-1-apart touches-4-apart
+```
+
+| Rows | Good enough, and nothing is built | Not good enough | Then |
+|---|---|---|---|
+| `touches-1` | a page takes at most 4 µs longer than in Docker | more than 10 µs longer | the third remedy: the way of one fault is too long, whoever else is there |
+| `touches-1-apart` | at most 3 times as long as in Docker | more than 5 times | the same |
+| `touches-4`, `touches-4-apart`, with 4 CPUs | what the two lines above say, *and* no longer than one thread's page | longer than one thread's page | the second remedy, because they stand in line at the list. If `touches-4-processes` shows the same, the list isn't the reason but the kernel's lock or the frames, and then it's the third |
+| `touches-2`, `touches-8` | | | nothing by themselves. They show how it goes on, and 4.14 wants them |
+
+*If it's between the two,* `sort` itself decides, and nothing is built before that.
+
+**Where the limits come from:** `sort` has 461 MB in use at most, so about 112,000 pages, and 1.1 s to spend (4.16). With 4 µs more for each page, 0.45 s of that are gone, and more than half is left for everything else. With 10 µs, all of it is gone. Its kernel time on Linux is about a quarter of the whole. If that quarter took five times as long and nothing else cost anything, `sort` would take twice as long, which is the limit. With three times, half of the room is left.
+
+**With one thread's time as the limit for four,** because Linux gets faster with more threads, and carrick can't as long as one of them has the list alone. That's allowed, since only `sort`'s sum counts. But it must not get slower than one thread that does it all.
 
 **Decided here, and why:**
 

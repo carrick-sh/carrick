@@ -327,6 +327,38 @@ fn each_timed_program_runs() {
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
     })
 }
+/// The same for what it only measures, once. Those with several threads wait for slice 4, and real Linux runs them in `tests/native.rs`.
+#[test]
+fn each_measured_program_runs() {
+    alone(|| {
+        let mut ran = 0;
+        for timed in programs::MEASURED {
+            let touches = timed.touches.expect("all of them touch pages");
+            if !touches.needs_no_thread() {
+                continue;
+            }
+            let once = programs::Rounds(1);
+            // An eighth of its pages, because our own arm64 CPU has to get through them too.
+            let touches = programs::Touches { mib: 32, ..touches };
+            let few = programs::Timed {
+                rounds: Some(once),
+                touches: Some(touches),
+                ..*timed
+            };
+            let machine = machine(4, MEMORY);
+            let running = machine.run(launch_timed(&few).expect("its image"));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let end = status(output.end);
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(end, RecordStatus::Exited(0), "{}: {says}", few.name);
+            assert_eq!(says, touches.says(once), "{}", few.name);
+            stop(machine);
+            ran += 1
+        }
+        assert_eq!(ran, 8, "one side, and 2, 4 and 8 processes, in both ways")
+    })
+}
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
 #[test]
 fn random_signals_do_what_linux_says() {
