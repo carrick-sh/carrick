@@ -66,9 +66,9 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn about(&self) -> &About<S> {
         &self.process.family.member.about
     }
-    /// Its process's, and its own among them.
-    pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
-        &self.process.family.member.signals
+    /// Its process's signals, bound to this thread's [`Tid`].
+    pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
+        signal::ForThread::new(&self.process.family.member.signals, self.family.tid)
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -190,7 +190,7 @@ impl<S: Sys> LinuxThread<S> {
         member.begins_again(at);
         // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
         // in 40,000 tries (6.12, x86-64).
-        member.signals.begin_again(at);
+        member.signals.begin_again(at, family.tid);
         its_signals.begin_again(at);
         member.about.begin_again(at, memory, before, name)
     }

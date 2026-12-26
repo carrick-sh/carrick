@@ -6,7 +6,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{Found, Remains},
+    family::Remains,
     linux::{Early, LinuxThread},
     tests_beside,
 };
@@ -22,13 +22,16 @@ use carrick_sync::{
 };
 use carrick_wire::{Count, must, stop, wrong};
 use deliver::FrameRoom;
-use state::{Then, Unwritten, WaitSignal, misses_a_handler};
+use state::{Then, WaitSignal, misses_a_handler};
 
 mod deliver;
 mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
-pub(crate) use state::{OfProcess, SentToMany, To, Whose, until_a_signal};
+pub(crate) use state::{
+    Budget, Delivered, ForThread, OfProcess, PendingDelivery, SentToMany, ThreadPlace, To,
+    Unwritten, Whose, until_a_signal,
+};
 pub(crate) use way_back::{counts, maps};
 
 impl From<Unwritten> for Early {
@@ -234,7 +237,11 @@ pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
                 // while any subsequent fatal signal posts a fresh alert.
                 let fatal = at.with_wait(|tok, current, process, _| {
                     current.word().take_attention();
-                    take_fatal_at(tok, me, process)
+                    let fatal = take_fatal_at(tok, me, process);
+                    if fatal.is_none() {
+                        me.signals().pass_on_for_wait(tok);
+                    }
+                    fatal
                 });
                 if fatal.is_some() {
                     break Err(Early::Dying);
@@ -291,20 +298,22 @@ pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal
 /// Whoever writes, for the moment when nobody reads any more.
 pub(crate) struct Writer<'a, S: Sys> {
     signals: &'a OfProcess<S>,
-    its: (&'a Process<S>, &'a Thread<S>),
+    process: &'a Process<S>,
+    tid: Tid,
 }
 impl<'a, S: Sys> Writer<'a, S> {
     pub(crate) fn new(cx: &Cx<'a, S>, me: &'a LinuxThread<S>) -> Self {
         Writer {
-            signals: me.signals(),
-            its: (cx.process(), cx.thread()),
+            signals: &me.process.family.member.signals,
+            process: cx.process(),
+            tid: me.family.tid,
         }
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
     /// much went in before.
     pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
         if !wrong!(NobodyHearsOfABrokenPipe) {
-            let sent = (self.signals).gets(at, self.its, Signal::SIGPIPE, To::Thread);
+            let sent = (self.signals).gets(at, self.process, Signal::SIGPIPE, To::Thread(self.tid));
             must(sent.ok(), "SIGPIPE stops nobody")
         }
         Errno::EPIPE
@@ -431,25 +440,24 @@ fn send<S: Sys>(
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
-    let mut sent = Ok(());
-    let anybody = me
+    let to_send = signal.ok().flatten();
+    let result = me
         .process
         .family
         .member
-        .means(&mut cx.at, whom, |at, _, found| {
-            if let (Ok(Some(signal)), Found::Lives { member, runs }) = (signal, found) {
-                let its = must(runs, "somebody runs before the first process has a thread");
-                let its = (&*its.process, &*its.thread);
-                if let Err(why) = member.signals.gets(at, its, signal, to) {
-                    sent = Err(why)
-                }
-            }
-        });
+        .send_to(&mut cx.at, whom, to_send, to);
+    let anybody = match result {
+        Ok(anybody) => anybody,
+        Err(why) => {
+            signal?;
+            return Err(why.into());
+        }
+    };
     if !anybody {
         return Err(Errno::ESRCH.into());
     }
     signal?;
-    Ok(sent?)
+    Ok(())
 }
 arguments! {
     pub(crate) struct TkillArgs {
@@ -466,7 +474,13 @@ pub(crate) fn tkill<S: Sys>(
     let thread = args.thread.read()?;
     let process = me.process.family.member.process_of(&mut cx.at, thread);
     let process = process.ok_or(Errno::ESRCH)?;
-    send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
+    send(
+        cx,
+        me,
+        Whom::One(process),
+        args.signal.read(),
+        To::Thread(thread),
+    )
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -487,7 +501,13 @@ pub(crate) fn tgkill<S: Sys>(
     let process = me.process.family.member.process_of(&mut cx.at, thread);
     let process = process.filter(is_its);
     let process = process.ok_or(Errno::ESRCH)?;
-    send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
+    send(
+        cx,
+        me,
+        Whom::One(process),
+        args.signal.read(),
+        To::Thread(thread),
+    )
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {

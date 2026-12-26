@@ -9,7 +9,7 @@ use super::{
     signal::{Next, TakenInfo, Then, WaitSignal, until_a_signal},
 };
 use crate::Cx;
-use carrick_linux_abi::{ChildNews, Pid, SigAction, Signal, SignalSet, Uid, WaitOptions, Whom};
+use carrick_linux_abi::{ChildNews, Pid, SigAction, Signal, SignalSet, Tid, Uid, WaitOptions, Whom};
 use carrick_sync::{Ended, wait_any};
 
 scenarios! {
@@ -32,12 +32,18 @@ fn has_a_handler<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
 fn takes_its_signal<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> WaitSignal {
     cx.me.word().take_attention();
     let (process, thread) = (cx.process().clone(), cx.thread().clone());
-    (its.member().signals).takes_for_wait(&mut cx.at, &process, &thread)
+    (its.member().signals).takes_for_wait(
+        &mut cx.at,
+        Tid::first_of(its.member().pid()),
+        &process,
+        &thread,
+    )
 }
 /// What the thread takes on its way out has to be the handler for this child's end. It begins, and then holds its own signal back.
 fn the_handler_begins<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> SignalSet {
     let (process, signals) = (cx.process().clone(), &its.member().signals);
-    let Next::Runs(taken) = signals.takes(&mut cx.at, &process) else {
+    let tid = Tid::first_of(its.member().pid());
+    let Next::Runs(taken) = signals.takes(&mut cx.at, tid, &process) else {
         panic!("a handler was to run, and its signal is gone")
     };
     let Got::Child(_, how) = has_ended(CHILD.get()) else {
@@ -49,8 +55,8 @@ fn the_handler_begins<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>
         (Signal::SIGCHLD, news),
         "what it hears"
     );
-    let mask = signals.frame_mask(&mut cx.at);
-    signals.apply_handler_mask(&mut cx.at, taken.signal, &taken.action);
+    let mask = signals.frame_mask(&mut cx.at, tid);
+    signals.apply_handler_mask(&mut cx.at, tid, taken.signal, &taken.action);
     mask
 }
 fn waits<const ONE: bool>(
@@ -71,7 +77,12 @@ fn a_sleep_until_a_handler<const ONE: bool>() {
         let [child] = all_but_leave::<ONE>().try_into().ok().expect("one child");
         let rest = leaves_beside::<ONE>(child);
         let thread = cx.thread().clone();
-        let sleeps = (its.member().signals).suspends(&mut cx.at, SignalSet::EMPTY, &thread);
+        let sleeps = (its.member().signals).suspends(
+            &mut cx.at,
+            Tid::first_of(its.member().pid()),
+            SignalSet::EMPTY,
+            &thread,
+        );
         assert!(sleeps.is_ok(), "nobody else sleeps like that");
         let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
         assert!(

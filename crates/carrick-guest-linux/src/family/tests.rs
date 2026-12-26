@@ -185,7 +185,10 @@ fn has_a_child_that_sends(
     parent: &Member<Fake>,
     at_its_end: Option<Signal>,
 ) -> Ref<Member<Fake>> {
-    let child = parent.expects(at, at_its_end, Memory::Copied).ok().expect("memory");
+    let child = parent
+        .expects(at, Tid::first_of(parent.pid), at_its_end, Memory::Copied)
+        .ok()
+        .expect("memory");
     let Unborn {
         member,
         place,
@@ -243,7 +246,7 @@ fn nobody_goes_before_a_child() {
         || {
             families(|at, all| {
                 let first = all.first(at).expect("memory");
-                drop(first.expects(at, CHLD, Memory::Copied))
+                drop(first.expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied))
             })
         },
     )
@@ -290,7 +293,9 @@ fn no_memory_for_a_child() {
                 let mut failed = 0;
                 for size in 0..SIZES {
                     for few in 0..=ENOUGH {
-                        let child = with_few(at, (size, few), |at| first.expects(at, CHLD, memory));
+                        let child = with_few(at, (size, few), |at| {
+                            first.expects(at, Tid::first_of(first.pid), CHLD, memory)
+                        });
                         match child {
                             Ok(child) => {
                                 first.never_comes(at, child);
@@ -306,10 +311,11 @@ fn no_memory_for_a_child() {
                 }
                 failed
             };
-            // Its actions for signals, what is said of its memory, what others may ask about it, two pieces for its place with its
-            // parent, one for its number, one for the number's place, and itself. A lent memory has its first owner's.
+            // Its actions for signals, its first thread's signal state, what is said of its memory, what others may ask about it,
+            // two pieces for its place with its parent, one for its number, one for the number's place, and itself. A lent memory
+            // has its first owner's.
             let failed = [Memory::Copied, Memory::Lent].map(|memory| places(at, memory));
-            assert_eq!(failed, [8, 7], "places where a family needs memory");
+            assert_eq!(failed, [9, 8], "places where a family needs memory");
         })
     })
 }
@@ -323,7 +329,12 @@ fn after_the_highest_number() {
             let last_was = |at: &mut At<'_, Top>, n: u32| {
                 (first.family.known).with(at, |known, _| known.last = pid(n))
             };
-            let next = |at: &mut At<'_, Top>| first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
+            let next = |at: &mut At<'_, Top>| {
+                first
+                    .expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied)
+                    .ok()
+                    .expect("a number")
+            };
             let numbers = |all: &[Unborn<Fake>]| -> Vec<u32> {
                 all.iter().map(|child| child.member().pid().get()).collect()
             };
@@ -367,7 +378,12 @@ fn many_numbers_hold_nobody_up() {
                 let last_was = |at: &mut At<'_, Top>, n: u32| {
                     (first.family.known).with(at, |known, _| known.last = pid(n))
                 };
-                let next = |at: &mut At<'_, Top>| first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
+                let next = |at: &mut At<'_, Top>| {
+                first
+                    .expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied)
+                    .ok()
+                    .expect("a number")
+            };
                 last_was(at, AND_THEN - 1);
                 let mut taken: Vec<_> = (0..many).map(|_| next(at)).collect();
                 // The search has to go past all of them, from the first on.
@@ -414,7 +430,10 @@ fn each_number_is_the_next_that_is_free() {
                     1..5 if all.len() < ROOM as usize => {
                         let mut numbers = (last + 1..=HIGHEST).chain(AND_THEN..=HIGHEST);
                         let free = numbers.find(|n| !all.contains_key(n)).expect("a number");
-                        let child = first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
+                        let child = first
+                            .expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied)
+                            .ok()
+                            .expect("a number");
                         let got = child.member().pid().get();
                         assert_eq!(got, free, "the next one after {last}, step {step}");
                         all.insert(got, child);
@@ -449,12 +468,15 @@ fn whom_a_call_means() {
             let [parent, over] = [(); 2].map(|_| has_a_child(at, first));
             let child = has_a_child(at, &parent);
             goes(&over, &mut at.lend(), end_of(over.pid));
-            let comes = first.expects(at, CHLD, Memory::Copied).ok().expect("a number");
+            let comes = first
+                .expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied)
+                .ok()
+                .expect("a number");
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
                 let (mut lives, mut left) = (Vec::new(), Vec::new());
                 let anybody = me.means(at, whom, |_, pid, found| match found {
-                    Found::Lives { member, runs } => {
-                        assert!(runs.is_none(), "nobody here has a thread");
+                    Found::Lives { member, process } => {
+                        assert!(process.is_none(), "nobody here has a thread");
                         assert_eq!(member.pid, pid);
                         lives.push(pid.get())
                     }
@@ -655,8 +677,9 @@ fn ignored_children_leave_nothing() {
             first.forgets(at, silent.pid);
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
-            let remains = parent.family.known.with(at, |_, at| {
-                (parent.signals).hears_of_a_child(at, None, (SignalSet::EMPTY, None), |_, remains| remains)
+            let (remains, _) = parent.family.known.with(at, |_, at| {
+                (parent.signals)
+                    .hears_of_a_child(at, None, (SignalSet::EMPTY, None), |_, remains| remains)
             });
             assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
             wants_with_sigchld(at, &parent, ChildSignal::Default);
@@ -846,7 +869,9 @@ fn whoever_has_its_signal_has_another_parent() {
             let end = end_of(parent.pid);
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end));
             assert!(!hold.is_done, "all of them go in one hold");
-            let has = |at: &mut At<'_, Top>, one: &Member<Fake>| one.signals.waiting(at).has(IT);
+            let has = |at: &mut At<'_, Top>, one: &Member<Fake>| {
+                one.signals.waiting(at, Tid::first_of(one.pid)).has(IT)
+            };
             let they_have = children.iter().filter(|one| has(at, one)).count();
             assert_eq!(they_have, AT_ONCE - 1, "how many have it after one hold");
             match question {
@@ -907,7 +932,10 @@ fn whoever_ends_while_its_parent_leaves_comes_after_it() {
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
             assert!(!hold.is_done, "all of them go in one hold");
-            let has_it = children[0].signals.waiting(at).has(Signal::SIGTERM);
+            let has_it = children[0]
+                .signals
+                .waiting(at, Tid::first_of(children[0].pid))
+                .has(Signal::SIGTERM);
             assert!(has_it, "the first one has its signal");
             let one = &children[ONES[round / 8]];
             if round / 4 % 2 == 1 {
@@ -1291,7 +1319,10 @@ impl<'a> World<'a> {
         let its = *self.plain.get(self.living[gone].pid.get()).expect("it lives");
         for one in &self.living {
             let plain = self.plain.get(one.pid.get()).expect("it lives");
-            let heard = one.signals.waiting(at).and(of_a_parent());
+            let heard = one
+                .signals
+                .waiting(at, Tid::first_of(one.pid))
+                .and(of_a_parent());
             let of_nobody = plain.parent != its.parent || heard.without(plain.heard) == SignalSet::EMPTY;
             assert!(of_nobody, "{plain:?} knows that its parent has ended, and {} goes before that one", its.pid)
         }
@@ -1854,7 +1885,10 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
         if has_ended(its.pid) {
             continue;
         }
-        let heard = one.signals.waiting(at).and(of_a_parent());
+        let heard = one
+            .signals
+            .waiting(at, Tid::first_of(one.pid))
+            .and(of_a_parent());
         let early = its.wants.filter(|_| has_ended(its.parent));
         let early = its.heard.with(early.map_or(SignalSet::EMPTY, SignalSet::from));
         assert!(
@@ -1975,18 +2009,18 @@ fn whoever_leaves_hears_nothing() {
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
             assert!(!hold.is_done, "all of them go in one hold");
             assert_eq!(
-                lives.signals.waiting(at),
+                lives.signals.waiting(at, Tid::first_of(lives.pid)),
                 IT.into(),
                 "the one that lives has heard of its parent"
             );
             assert_eq!(
-                ends.signals.waiting(at),
+                ends.signals.waiting(at, Tid::first_of(ends.pid)),
                 SignalSet::EMPTY,
                 "the second one hasn't yet"
             );
             goes(ends, &mut at.lend(), end_of(ends.pid));
             assert_eq!(
-                ends.signals.waiting(at),
+                ends.signals.waiting(at, Tid::first_of(ends.pid)),
                 SignalSet::EMPTY,
                 "the one that ended heard nothing"
             );
