@@ -75,36 +75,145 @@ pub(crate) fn count_host_calls<T>(f: impl FnOnce() -> T) -> (T, usize) {
         (out, calls.get().saturating_sub(before))
     })
 }
-/// Both lead to the same terminal, pipe or file. Says `false` for cloning devices such as `/dev/ptmx`, anonymous
-/// descriptors such as `eventfd`, and anything else whose identity can't be told apart safely.
+
+/// Whether a lent descriptor is borrowed to read or to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Read,
+    Write,
+}
+/// Device and inode number of a pipe or named pipe (FIFO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PipePlace {
+    dev: u64,
+    ino: u64,
+}
+/// Identity of a concrete terminal device.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TerminalPlace {
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+    tty: libc::c_uint,
+}
+/// Identity of a concrete terminal device.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TerminalPlace {
+    dev: u64,
+    ino: u64,
+    rdev: u64,
+}
+/// Slave path of a pseudoterminal master on macOS.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PtyMasterName([u8; 128]);
+/// Device and inode number used to group open-file-description checks on Linux.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileNode {
+    dev: u64,
+    ino: u64,
+}
+/// A descriptor identity that can be compared by value once worked out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PlaceKey {
+    Pipe(PipePlace),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Terminal(TerminalPlace),
+    #[cfg(target_os = "macos")]
+    PtyMaster(PtyMasterName),
+}
+/// What a lent descriptor refers to, worked out once when it is borrowed.
+///
+/// Two descriptors get a matching place only if it is certain they refer to the same input or output;
+/// anything else is [`Place::Unique`] and stays separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Place {
+    /// Matched directly by value.
+    Known(PlaceKey),
+    /// Matched only when the host confirms two descriptors share one open file description.
+    #[cfg(target_os = "linux")]
+    OpenFile(FileNode),
+    /// Treated as its own stream.
+    Unique,
+}
+impl Place {
+    /// Works out what `file` refers to for `direction`.
+    pub(crate) fn of(file: &File, direction: Direction) -> io::Result<Place> {
+        #[cfg(test)]
+        note_host_call();
+        let meta = file.metadata()?;
+        if wrong!(SharedInodesAreOne) {
+            return Ok(match meta.ino() {
+                0 => Place::Unique,
+                ino => Place::Known(PlaceKey::Pipe(PipePlace {
+                    dev: meta.dev(),
+                    ino,
+                })),
+            });
+        }
+        let kind = meta.file_type();
+        let (dev, ino, rdev) = (meta.dev(), meta.ino(), meta.rdev());
+        if kind.is_fifo() && ino != 0 {
+            return Ok(if can_use(file, direction) {
+                Place::Known(PlaceKey::Pipe(PipePlace { dev, ino }))
+            } else {
+                Place::Unique
+            });
+        }
+        if kind.is_char_device()
+            && let Some(place) = terminal_place(file, dev, ino, rdev)
+        {
+            return Ok(place);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Place::OpenFile(FileNode { dev, ino }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (dev, ino, rdev);
+            Ok(Place::Unique)
+        }
+    }
+}
+/// Whether two lent outputs are known for certain to go to the same place.
 pub(crate) fn are_one(one: &File, other: &File) -> io::Result<bool> {
-    #[cfg(test)]
-    note_host_call();
-    let (a, b) = (one.metadata()?, other.metadata()?);
-    if wrong!(SharedInodesAreOne) {
-        return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()) && a.ino() != 0);
+    are_same(one, other, Direction::Write)
+}
+/// Whether two descriptors are known for certain to be one stream for `direction`.
+pub(crate) fn are_same(one: &File, other: &File, direction: Direction) -> io::Result<bool> {
+    let (a, b) = (Place::of(one, direction)?, Place::of(other, direction)?);
+    Ok(match (a, b) {
+        (Place::Unique, _) | (_, Place::Unique) => one.as_raw_fd() == other.as_raw_fd(),
+        #[cfg(target_os = "linux")]
+        (Place::OpenFile(a), Place::OpenFile(b)) => a == b && same_open_file(one, other),
+        (a, b) => a == b,
+    })
+}
+fn can_use(file: &File, direction: Direction) -> bool {
+    // SAFETY: `F_GETFL` only inspects the open file's status flags.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return false;
     }
-    if (a.dev(), a.ino()) != (b.dev(), b.ino())
-        || a.file_type() != b.file_type()
-        || a.rdev() != b.rdev()
-    {
-        return Ok(false);
+    #[cfg(target_os = "linux")]
+    if (flags & libc::O_PATH) != 0 {
+        return false;
     }
-    if same_open_file(one, other) {
-        return Ok(true);
+    let mode = flags & libc::O_ACCMODE;
+    match direction {
+        Direction::Read => mode == libc::O_RDONLY || mode == libc::O_RDWR,
+        Direction::Write => mode == libc::O_WRONLY || mode == libc::O_RDWR,
     }
-    let kind = a.file_type();
-    if kind.is_char_device() {
-        return Ok(same_terminal(one, other, a.ino()));
-    }
-    if a.ino() == 0 {
-        return Ok(false);
-    }
-    Ok(kind.is_file() || kind.is_fifo() || kind.is_socket())
 }
 /// Whether two open descriptors refer to the exact same open file description.
 #[cfg(target_os = "linux")]
-fn same_open_file(one: &File, other: &File) -> bool {
+pub(crate) fn same_open_file(one: &File, other: &File) -> bool {
+    #[cfg(test)]
+    note_host_call();
     const F_DUPFD_QUERY: libc::c_int = 1027;
     const KCMP_FILE: libc::c_long = 0;
     let (a, b) = (one.as_raw_fd(), other.as_raw_fd());
@@ -124,31 +233,56 @@ fn same_open_file(one: &File, other: &File) -> bool {
     // SAFETY: `SYS_kcmp` with `KCMP_FILE` only compares two open descriptors of this process.
     unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, KCMP_FILE, fa, fb) == 0 }
 }
-#[cfg(not(target_os = "linux"))]
-fn same_open_file(one: &File, other: &File) -> bool {
-    one.as_raw_fd() == other.as_raw_fd()
-}
-/// Character devices can clone per-open state (like `/dev/ptmx` or `/dev/net/tun`), so only known terminals match.
-fn same_terminal(one: &File, other: &File, ino: u64) -> bool {
-    match (pty_master(one), pty_master(other)) {
-        (Some(a), Some(b)) => a == b,
-        (Some(_), None) | (None, Some(_)) => false,
-        (None, None) => ino != 0 && is_tty(one) && is_tty(other),
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_tty(file: &File) -> bool {
     // SAFETY: `isatty` only inspects whether an open descriptor refers to a terminal.
     unsafe { libc::isatty(file.as_raw_fd()) == 1 }
 }
 #[cfg(target_os = "linux")]
-fn pty_master(file: &File) -> Option<libc::c_uint> {
+fn terminal_place(file: &File, dev: u64, ino: u64, rdev: u64) -> Option<Place> {
+    if is_pty_master(file) {
+        return Some(Place::OpenFile(FileNode { dev, ino }));
+    }
+    if ino == 0 || !is_tty(file) {
+        return None;
+    }
+    let tty = terminal_device(file)?;
+    Some(Place::Known(PlaceKey::Terminal(TerminalPlace {
+        dev,
+        ino,
+        rdev,
+        tty,
+    })))
+}
+#[cfg(target_os = "linux")]
+fn is_pty_master(file: &File) -> bool {
     let mut number: libc::c_uint = 0;
     // SAFETY: `file` is open and `TIOCGPTN` writes a `c_uint` pseudoterminal number.
-    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGPTN, &mut number) };
-    (ok == 0).then_some(number)
+    unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGPTN, &mut number) == 0 }
+}
+#[cfg(target_os = "linux")]
+fn terminal_device(file: &File) -> Option<libc::c_uint> {
+    let mut dev: libc::c_uint = 0;
+    // SAFETY: `file` is open and `TIOCGDEV` writes its terminal device number into `dev`.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGDEV, &mut dev) };
+    (ok == 0).then_some(dev)
 }
 #[cfg(target_os = "macos")]
-fn pty_master(file: &File) -> Option<[u8; 128]> {
+fn terminal_place(file: &File, dev: u64, ino: u64, rdev: u64) -> Option<Place> {
+    if let Some(name) = pty_master_name(file) {
+        return Some(Place::Known(PlaceKey::PtyMaster(name)));
+    }
+    if ino == 0 || !is_tty(file) || !is_concrete_terminal(file) {
+        return None;
+    }
+    Some(Place::Known(PlaceKey::Terminal(TerminalPlace {
+        dev,
+        ino,
+        rdev,
+    })))
+}
+#[cfg(target_os = "macos")]
+fn pty_master_name(file: &File) -> Option<PtyMasterName> {
     let mut name = [0u8; 128];
     // SAFETY: `file` is open and `TIOCPTYGNAME` writes a NUL-terminated slave path into 128 bytes.
     let ok = unsafe {
@@ -165,10 +299,30 @@ fn pty_master(file: &File) -> Option<[u8; 128]> {
     if let Some(tail) = name.get_mut(len..) {
         tail.fill(0);
     }
-    Some(name)
+    Some(PtyMasterName(name))
+}
+#[cfg(target_os = "macos")]
+fn is_concrete_terminal(file: &File) -> bool {
+    let mut buf = [0u8; 256];
+    // SAFETY: `file` is open and `ttyname_r` writes a NUL-terminated device name into `buf`.
+    let rc = unsafe {
+        libc::ttyname_r(
+            file.as_raw_fd(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&buf) else {
+        return false;
+    };
+    let bytes = name.to_bytes();
+    bytes.starts_with(b"/dev/") && bytes != b"/dev/tty" && bytes != b"/dev/console"
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn pty_master(_file: &File) -> Option<()> {
+fn terminal_place(_file: &File, _dev: u64, _ino: u64, _rdev: u64) -> Option<Place> {
     None
 }
 
@@ -633,10 +787,19 @@ pub(crate) mod tests {
     fn one_place_or_two() {
         let pid = std::process::id();
 
-        // Pipes: clones match, distinct pipes don't.
-        let ((one, _), (other, _)) = (lent(), lent());
+        // Pipes: clones match, distinct pipes and opposite ends don't.
+        let ((one, reader), (other, _)) = (lent(), lent());
         assert!(are_one(&one, &one.try_clone().unwrap()).unwrap());
         assert!(!are_one(&one, &other).unwrap());
+        let reader = File::from(OwnedFd::from(reader));
+        assert!(
+            !are_same(&reader, &one, Direction::Read).unwrap(),
+            "read and write ends of a pipe"
+        );
+        assert!(
+            !are_same(&reader, &one, Direction::Write).unwrap(),
+            "read and write ends of a pipe"
+        );
 
         // Named pipes (FIFOs): same FIFO opened twice or cloned matches, two FIFOs don't.
         let fifo_a = std::env::temp_dir().join(format!("carrick-stdio-fifo-a-{pid}"));
@@ -651,12 +814,18 @@ pub(crate) mod tests {
         let open_fifo = |path: &PathBuf| {
             File::options()
                 .read(true)
+                .write(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(path)
                 .unwrap()
         };
         let (fifo_a1, fifo_a2, fifo_b1) =
             (open_fifo(&fifo_a), open_fifo(&fifo_a), open_fifo(&fifo_b));
+        let fifo_a_ro = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_a)
+            .unwrap();
         std::fs::remove_file(&fifo_a).unwrap();
         std::fs::remove_file(&fifo_b).unwrap();
         assert!(are_one(&fifo_a1, &fifo_a1.try_clone().unwrap()).unwrap());
@@ -664,9 +833,13 @@ pub(crate) mod tests {
             are_one(&fifo_a1, &fifo_a2).unwrap(),
             "same fifo opened twice"
         );
+        assert!(
+            are_same(&fifo_a1, &fifo_a_ro, Direction::Read).unwrap(),
+            "same fifo opened for reading"
+        );
         assert!(!are_one(&fifo_a1, &fifo_b1).unwrap(), "two fifos");
 
-        // Regular files: cloned or opened twice by name matches, two files don't.
+        // Regular files: matched only when the host confirms one open file.
         let path_a = std::env::temp_dir().join(format!("carrick-stdio-file-a-{pid}"));
         let path_b = std::env::temp_dir().join(format!("carrick-stdio-file-b-{pid}"));
         drop(std::fs::remove_file(&path_a));
@@ -686,11 +859,16 @@ pub(crate) mod tests {
             .unwrap();
         std::fs::remove_file(&path_a).unwrap();
         std::fs::remove_file(&path_b).unwrap();
-        assert!(are_one(&file_a1, &file_a1.try_clone().unwrap()).unwrap());
-        assert!(
-            are_one(&file_a1, &file_a2).unwrap(),
-            "same file opened twice"
-        );
+        #[cfg(target_os = "linux")]
+        {
+            let file_a1_clone = file_a1.try_clone().unwrap();
+            assert_eq!(
+                are_one(&file_a1, &file_a1_clone).unwrap(),
+                same_open_file(&file_a1, &file_a1_clone),
+                "cloned regular file"
+            );
+        }
+        assert!(!are_one(&file_a1, &file_a2).unwrap());
         assert!(!are_one(&file_a1, &file_b1).unwrap(), "two regular files");
 
         // Terminals: one slave opened twice by name or cloned matches; two slaves or master vs slave don't.
@@ -714,6 +892,16 @@ pub(crate) mod tests {
             !are_one(&slave_a1, &slave_b).unwrap(),
             "two terminal slaves"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let master_clone = master_a.try_clone().unwrap();
+            assert_eq!(
+                are_one(&master_a, &master_clone).unwrap(),
+                same_open_file(&master_a, &master_clone),
+                "cloned ptmx master"
+            );
+        }
+        #[cfg(target_os = "macos")]
         assert!(
             are_one(&master_a, &master_a.try_clone().unwrap()).unwrap(),
             "cloned ptmx master"
@@ -737,12 +925,16 @@ pub(crate) mod tests {
         );
         #[cfg(target_os = "linux")]
         {
-            assert!(
-                are_one(&one, &one.try_clone().unwrap()).unwrap(),
+            let one_clone = one.try_clone().unwrap();
+            assert_eq!(
+                are_one(&one, &one_clone).unwrap(),
+                same_open_file(&one, &one_clone),
                 "cloned tcp socket"
             );
-            assert!(
-                are_one(&unix_a, &unix_a.try_clone().unwrap()).unwrap(),
+            let unix_clone = unix_a.try_clone().unwrap();
+            assert_eq!(
+                are_one(&unix_a, &unix_clone).unwrap(),
+                same_open_file(&unix_a, &unix_clone),
                 "cloned unix socket"
             );
         }
@@ -765,6 +957,16 @@ pub(crate) mod tests {
             !are_one(&first_master, &second_master).unwrap(),
             "different files with the same inode look like one"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let first_clone = first_master.try_clone().unwrap();
+            assert_eq!(
+                are_one(&first_master, &first_clone).unwrap(),
+                same_open_file(&first_master, &first_clone),
+                "cloned ptmx master"
+            );
+        }
+        #[cfg(target_os = "macos")]
         assert!(
             are_one(&first_master, &first_master.try_clone().unwrap()).unwrap(),
             "cloned ptmx master"

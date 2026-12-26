@@ -418,10 +418,19 @@ pub enum Stdin {
     /// Once [`Running::wait`] has returned, nothing more is taken for this program. That goes for anybody who goes on after its end
     /// with the same input too: they still get what had come by then, and after that an error.
     ///
-    /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is for the next
-    /// program of this machine that inherits the same input. Without one, it's lost. It's also lost if your standard input is another file
-    /// by then, and the same happens there. And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't
-    /// hear of that.
+    /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is kept for
+    /// the next program of this machine that inherits the same input (each input keeps its own leftover bytes). Without one, it's lost.
+    /// And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't hear of that.
+    ///
+    /// Two borrowed inputs count as the same only if carrick can tell for certain:
+    ///
+    /// - **On Linux:** the same pipe or FIFO, the same terminal device, or descriptors the host confirms share one open file description
+    ///   (such as duplicates of an open regular file, socket, or pseudoterminal master).
+    /// - **On a Mac:** the same pipe or FIFO, the same pseudoterminal master, or the same named terminal device when its device name
+    ///   identifies one terminal. Regular files, sockets, and other descriptors are not matched on a Mac.
+    ///
+    /// If carrick can't tell for certain, the two descriptors are treated as separate inputs: each waits in its own line, and leftover
+    /// bytes read for one are never handed to the other.
     ///
     /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
     Inherit,
@@ -446,8 +455,9 @@ pub enum Stdio {
     /// keeps it, and whoever has taken it finds its end only once that process is over. As after a `fork`, nothing
     /// else waits for that ([`Machine`]).
     Piped,
-    /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
-    /// same place, what the program writes to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
+    /// Where this process's own goes, as it is when the program is launched. If standard output and error are known to go to the
+    /// same place, what the program writes to both keeps its order; otherwise they get separate streams and may overtake each other
+    /// (see [`Stdin::Inherit`] for which descriptors count as one on Linux and on a Mac). All programs share one thread for each of the
     /// two. So while a write hangs in what was your standard output once, nothing goes to the new one.
     ///
     /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of

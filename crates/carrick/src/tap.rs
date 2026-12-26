@@ -7,61 +7,150 @@
 //! in line --there is something--> the thread reads --> filled --> answered
 //!       \------------------------------\--------------cut-------> answered: `Closed`
 //! ```
-//! The thread reads into memory of its own. So once a request is cut, a read that hangs holds nothing of the machine. It can hang
-//! if somebody else was faster. What it has read for a request that was cut, the next program gets first.
+//! Which input a descriptor belongs to is worked out once when it is lent ([`Tap::lend_placed`]), and kept as an [`InputId`]. Each input
+//! owns its own line of waiting programs, leftover bytes, and in-flight close. The thread polls only the first waiter of each
+//! input, and reads into memory of its own. So once a request is cut, a read that hangs holds nothing of the machine. It can hang
+//! if somebody else was faster. What it has read for a request that was cut, the next program on that same input gets first.
+#[cfg(target_os = "linux")]
+use crate::stdio::{FileNode, same_open_file};
 use crate::{
     link::{ReplyTo, Room},
     lock,
-    reactor::{Wake, Woken, is_ready, refused, until_ready, went},
-    stdio::are_one,
+    reactor::{Wake, Woken, refused, until_ready, went},
+    stdio::{Direction, Place, PlaceKey, are_same},
 };
 use carrick_wire::{HostError, wrong};
 use std::{
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io::{self, ErrorKind, Read},
     mem::take,
     os::fd::AsRawFd,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
 
+/// Which lent input a program reads from, worked out once when the input is lent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct InputId(u64);
+
+/// Keeps an [`InputId`] live in [`Known`] for as long as any [`Loan`] or leftover bytes exist for it.
+struct Group {
+    id: InputId,
+}
+
+struct Known {
+    last: u64,
+    by_place: BTreeMap<PlaceKey, Weak<Group>>,
+    #[cfg(target_os = "linux")]
+    open_files: BTreeMap<FileNode, Vec<OpenGroup>>,
+    prune_at: usize,
+}
+#[cfg(target_os = "linux")]
+struct OpenGroup {
+    group: Weak<Group>,
+    files: Vec<Weak<File>>,
+}
+impl Default for Known {
+    fn default() -> Known {
+        Known {
+            last: 0,
+            by_place: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            open_files: BTreeMap::new(),
+            prune_at: 64,
+        }
+    }
+}
+impl Known {
+    fn next_id(&mut self) -> io::Result<InputId> {
+        let id = self
+            .last
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("too many lent inputs"))?;
+        self.last = id;
+        Ok(InputId(id))
+    }
+    fn len(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.by_place.len().saturating_add(self.open_files.len())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.by_place.len()
+        }
+    }
+    fn maybe_prune(&mut self) {
+        if self.len() < self.prune_at {
+            return;
+        }
+        self.by_place.retain(|_, group| group.strong_count() > 0);
+        #[cfg(target_os = "linux")]
+        self.open_files.retain(|_, groups| {
+            groups.retain_mut(|entry| {
+                if entry.group.strong_count() == 0 {
+                    return false;
+                }
+                entry.files.retain(|file| file.strong_count() > 0);
+                !entry.files.is_empty()
+            });
+            !groups.is_empty()
+        });
+        self.prune_at = self.len().saturating_mul(2).max(64);
+    }
+}
+
 pub(crate) struct Tap {
+    /// Decides which [`InputId`] a newly lent descriptor belongs to. Never taken under [`Tap::now`] or by [`Tap::end`].
+    known: Mutex<Known>,
+    /// Per-input lines, leftover bytes, and in-flight answers. Never makes a host call while held.
     now: Mutex<Now>,
     wake: Wake,
 }
-/// What one program was lent: this process's input, under a descriptor of its own.
+/// What one program was lent: this process's input, under a descriptor of its own and its decided [`InputId`].
 pub(crate) struct Loan {
-    file: File,
-    /// It is taken back, and the program gets nothing from it any more. Only for whoever has the lock of [`Tap`].
+    group: Arc<Group>,
+    file: Arc<File>,
+    /// It is taken back, and the program gets nothing from it any more. Only for whoever has the lock of [`Tap::now`].
     is_over: AtomicBool,
 }
 impl Loan {
-    pub fn of(file: File) -> Arc<Loan> {
-        let is_over = AtomicBool::new(false);
-        Arc::new(Loan { file, is_over })
+    fn id(&self) -> InputId {
+        self.group.id
     }
 }
 #[derive(Default)]
 struct Now {
-    /// The first one that wants something gets it. The board sees to it that a program is in here once at most.
-    line: Vec<Wish>,
-    /// They were read for a program that is gone.
-    rest: Option<Rest>,
-    /// Bytes go into this one's memory, or its answer is on its way.
-    filling: Option<Filling>,
+    inputs: BTreeMap<InputId, Input>,
     /// The thread is in a read.
     reading: bool,
     /// From now on, nobody gets anything any more.
     over: bool,
+}
+#[derive(Default)]
+struct Input {
+    /// The first one that wants something gets it. The board sees to it that a program is in here once at most.
+    line: VecDeque<Wish>,
+    /// They were read for a program that is gone.
+    rest: Option<Rest>,
+    /// Bytes go into this one's memory, or its answer is on its way.
+    filling: Option<Filling>,
+}
+impl Input {
+    fn is_empty(&self) -> bool {
+        self.line.is_empty() && self.rest.is_none() && self.filling.is_none()
+    }
 }
 struct Wish {
     of: Arc<Loan>,
     room: Room,
 }
 struct Rest {
-    of: Arc<Loan>,
+    /// Keeps the input's [`Group`] and descriptor alive while leftover bytes wait for the next program.
+    _of: Arc<Loan>,
     bytes: Vec<u8>,
 }
 struct Filling {
@@ -70,37 +159,141 @@ struct Filling {
     closed: Option<ReplyTo>,
 }
 impl Now {
-    /// The first in line that wants the same input as `ready` and is ready too, or `ready` itself.
-    fn first_for(&self, ready: &Arc<Loan>) -> Option<&Wish> {
-        let same = |one: &&Wish| {
-            if Arc::ptr_eq(&one.of, ready) {
-                return true;
+    /// The first in line for `ready`'s input.
+    fn next_for(&self, ready: &Arc<Loan>) -> Option<&Wish> {
+        if wrong!(AsksHostForEachWaiter) {
+            for input in self.inputs.values() {
+                for wish in &input.line {
+                    drop(are_same(&wish.of.file, &ready.file, Direction::Read));
+                }
             }
-            if wrong!(TheSecondGetsItFirst) || !are_one(&one.of.file, &ready.file).unwrap_or(false)
-            {
-                return false;
-            }
-            if wrong!(TakesAnUnreadyFirst) {
-                return true;
-            }
-            is_ready(one.of.file.as_raw_fd())
-        };
-        self.line.iter().find(same)
+        }
+        let input = self.inputs.get(&ready.id())?;
+        if wrong!(TheSecondGetsItFirst) {
+            return input.line.iter().find(|one| Arc::ptr_eq(&one.of, ready));
+        }
+        input.line.front()
     }
     /// Nobody can cut it after this. The thread calls [`Tap::is_filled`] once it has its answer.
     fn takes(&mut self, of: &Arc<Loan>) -> Option<Room> {
-        let place = self.line.iter().position(|one| Arc::ptr_eq(&one.of, of))?;
-        let Wish { of, room } = self.line.remove(place);
-        self.filling = Some(Filling { of, closed: None });
+        let input = self.inputs.get_mut(&of.id())?;
+        let place = input.line.iter().position(|one| Arc::ptr_eq(&one.of, of))?;
+        let Wish { of, room } = input.line.remove(place)?;
+        input.filling = Some(Filling { of, closed: None });
         Some(room)
+    }
+    fn keep_rest(&mut self, id: InputId, rest: Rest) {
+        if wrong!(OneRestForAllInputs) {
+            for input in self.inputs.values_mut() {
+                input.rest = None;
+            }
+            self.inputs.retain(|_, input| !input.is_empty());
+        }
+        self.inputs.entry(id).or_default().rest = Some(rest);
     }
 }
 
 impl Tap {
     pub fn new() -> io::Result<(Arc<Tap>, Woken)> {
         let (wake, woken) = Wake::new()?;
-        let now = Mutex::default();
-        Ok((Arc::new(Tap { now, wake }), woken))
+        let (known, now) = (Mutex::default(), Mutex::default());
+        Ok((Arc::new(Tap { known, now, wake }), woken))
+    }
+    /// Works out once which input `file` belongs to, outside [`Tap::now`].
+    #[cfg(test)]
+    pub fn lend(&self, file: File) -> io::Result<Arc<Loan>> {
+        let place = Place::of(&file, Direction::Read)?;
+        self.lend_placed(file, place)
+    }
+    /// Assigns an [`InputId`] for `file` using an already worked-out [`Place`], outside [`Tap::now`].
+    pub fn lend_placed(&self, file: File, place: Place) -> io::Result<Arc<Loan>> {
+        let file = Arc::new(file);
+        let group = match place {
+            Place::Unique => {
+                let mut known = lock(&self.known);
+                let id = known.next_id()?;
+                Arc::new(Group { id })
+            }
+            Place::Known(key) => {
+                let mut known = lock(&self.known);
+                known.maybe_prune();
+                if let Some(group) = known.by_place.get(&key).and_then(Weak::upgrade) {
+                    group
+                } else {
+                    let id = known.next_id()?;
+                    let group = Arc::new(Group { id });
+                    known.by_place.insert(key, Arc::downgrade(&group));
+                    group
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Place::OpenFile(node) => self.lend_open_file(node, &file)?,
+        };
+        let is_over = AtomicBool::new(false);
+        Ok(Arc::new(Loan {
+            group,
+            file,
+            is_over,
+        }))
+    }
+    #[cfg(target_os = "linux")]
+    fn lend_open_file(&self, node: FileNode, file: &Arc<File>) -> io::Result<Arc<Group>> {
+        let mut seen = Vec::new();
+        loop {
+            let pending: Vec<(Arc<Group>, Arc<File>)> = {
+                let mut known = lock(&self.known);
+                known.maybe_prune();
+                let mut pending = Vec::new();
+                if let Some(groups) = known.open_files.get_mut(&node) {
+                    groups.retain_mut(|entry| {
+                        let Some(group) = entry.group.upgrade() else {
+                            return false;
+                        };
+                        entry.files.retain(|w| w.strong_count() > 0);
+                        let Some(witness) = entry.files.iter().find_map(Weak::upgrade) else {
+                            return false;
+                        };
+                        if !seen.contains(&group.id) {
+                            pending.push((group, witness));
+                        }
+                        true
+                    });
+                    if groups.is_empty() {
+                        known.open_files.remove(&node);
+                    }
+                }
+                if pending.is_empty() {
+                    let id = known.next_id()?;
+                    let group = Arc::new(Group { id });
+                    let entry = OpenGroup {
+                        group: Arc::downgrade(&group),
+                        files: vec![Arc::downgrade(file)],
+                    };
+                    known.open_files.entry(node).or_default().push(entry);
+                    return Ok(group);
+                }
+                pending
+            };
+            for (group, witness) in pending {
+                if same_open_file(&witness, file) {
+                    let mut known = lock(&self.known);
+                    let groups = known.open_files.entry(node).or_default();
+                    if let Some(entry) = groups
+                        .iter_mut()
+                        .find(|entry| entry.group.upgrade().is_some_and(|one| one.id == group.id))
+                    {
+                        entry.files.push(Arc::downgrade(file));
+                    } else {
+                        groups.push(OpenGroup {
+                            group: Arc::downgrade(&group),
+                            files: vec![Arc::downgrade(file)],
+                        });
+                    }
+                    return Ok(group);
+                }
+                seen.push(group.id);
+            }
+        }
     }
     /// The kernel has one of these out at a time for each program.
     pub fn recv(&self, of: Arc<Loan>, room: Room) {
@@ -110,23 +303,54 @@ impl Tap {
             drop(now);
             return room.answer(refused(HostError::Closed));
         }
-        now.line.push(Wish { of, room });
+        let id = of.id();
+        now.inputs
+            .entry(id)
+            .or_default()
+            .line
+            .push_back(Wish { of, room });
         drop(now);
         self.wake.wake()
     }
     /// The program gets nothing more. Whoever calls this answers all that still waited for something, with [`HostError::Closed`]. If the
     /// thread has read something already and is just handing it over, that still comes.
     pub fn takes_back(&self, of: &Arc<Loan>) -> Vec<Room> {
-        let mut now = lock(&self.now);
-        of.is_over.store(true, Relaxed);
-        // The kernel may have the bytes that we are still busy with, and have asked for more.
-        if now.filling.is_some() && wrong!(ACloseSeesOnlyTheFirst) {
-            return Vec::new();
+        let (cut, wake) = {
+            let mut now = lock(&self.now);
+            of.is_over.store(true, Relaxed);
+            let id = of.id();
+            let Some(input) = now.inputs.get_mut(&id) else {
+                return Vec::new();
+            };
+            // The kernel may have the bytes that we are still busy with, and have asked for more.
+            if input.filling.is_some() && wrong!(ACloseSeesOnlyTheFirst) {
+                return Vec::new();
+            }
+            let was_front = input
+                .line
+                .front()
+                .is_some_and(|one| Arc::ptr_eq(&one.of, of));
+            let most = if wrong!(ACloseCutsOne) { 1 } else { usize::MAX };
+            let mut cut = Vec::new();
+            let mut left = VecDeque::with_capacity(input.line.len());
+            for wish in take(&mut input.line) {
+                if Arc::ptr_eq(&wish.of, of) && cut.len() < most {
+                    cut.push(wish.room);
+                } else {
+                    left.push_back(wish);
+                }
+            }
+            input.line = left;
+            let wake = was_front && !input.line.is_empty();
+            if input.is_empty() {
+                now.inputs.remove(&id);
+            }
+            (cut, wake)
+        };
+        if wake {
+            self.wake.wake();
         }
-        let its = |one: &mut Wish| Arc::ptr_eq(&one.of, of);
-        let most = if wrong!(ACloseCutsOne) { 1 } else { usize::MAX };
-        let cut = now.line.extract_if(.., its).take(most);
-        cut.map(|one| one.room).collect()
+        cut
     }
     /// The program needs its input no more. This never waits for whoever writes that.
     pub fn hang_up(&self, of: &Arc<Loan>, reply: ReplyTo) {
@@ -134,7 +358,8 @@ impl Tap {
             room.answer(refused(HostError::Closed))
         }
         let mut now = lock(&self.now);
-        if let Some(filling) = &mut now.filling
+        if let Some(input) = now.inputs.get_mut(&of.id())
+            && let Some(filling) = &mut input.filling
             && Arc::ptr_eq(&filling.of, of)
             && !wrong!(TheCloseOvertakesTheBytes)
         {
@@ -148,47 +373,70 @@ impl Tap {
         let mut bytes = Vec::new();
         loop {
             woken.empty();
-            let wants: Vec<_> = {
+            let (with_rest, fronts): (Option<InputId>, Vec<Arc<Loan>>) = {
                 let now = lock(&self.now);
                 if now.over {
                     return;
                 }
-                now.line.iter().map(|one| one.of.clone()).collect()
+                let with_rest = now.inputs.iter().find_map(|(&id, input)| {
+                    (input.rest.is_some() && !input.line.is_empty()).then_some(id)
+                });
+                let fronts = if with_rest.is_some() {
+                    Vec::new()
+                } else {
+                    now.inputs
+                        .values()
+                        .filter_map(|input| input.line.front().map(|one| one.of.clone()))
+                        .collect()
+                };
+                (with_rest, fronts)
             };
-            if wants.iter().any(|of| self.gives_the_rest(of)) {
+            if let Some(id) = with_rest {
+                self.gives_the_rest(id);
                 continue;
             }
-            let files = wants.iter().map(|of| of.file.as_raw_fd());
+            let files = fronts.iter().map(|of| of.file.as_raw_fd());
             let ready = until_ready([], files.chain([woken.as_raw_fd()]));
-            let ready = wants.into_iter().zip(ready).find(|(_, is_ready)| *is_ready);
+            let ready = fronts
+                .into_iter()
+                .zip(ready)
+                .find(|(_, is_ready)| *is_ready);
             if let Some((of, _)) = ready {
                 self.read(&of, &mut bytes)
             }
         }
     }
-    /// If some of the same input was read for somebody who is gone.
-    fn gives_the_rest(&self, of: &Arc<Loan>) -> bool {
-        let mut now = lock(&self.now);
-        let same = |rest: &mut Rest| are_one(&rest.of.file, &of.file).unwrap_or(false);
-        let Some(mut rest) = now.rest.take_if(same) else {
-            return false;
+    /// If some of this input was read for somebody who is gone.
+    fn gives_the_rest(&self, id: InputId) -> bool {
+        let (mut rest, room) = {
+            let mut now = lock(&self.now);
+            let Some(input) = now.inputs.get_mut(&id) else {
+                return false;
+            };
+            if input.rest.is_none() || input.line.is_empty() {
+                return false;
+            }
+            let Some(rest) = input.rest.take() else {
+                return false;
+            };
+            let Some(Wish { of, room }) = input.line.pop_front() else {
+                input.rest = Some(rest);
+                return false;
+            };
+            input.filling = Some(Filling { of, closed: None });
+            (rest, room)
         };
-        let Some(room) = now.takes(of) else {
-            now.rest = Some(rest);
-            return false;
-        };
-        drop(now);
         let count = room.fill(&rest.bytes);
         rest.bytes.drain(..count);
         let left = Some(rest).filter(|rest| !rest.bytes.is_empty() && !wrong!(TheRestIsLost));
-        self.is_filled(left);
+        self.is_filled(id, left);
         true
     }
-    /// One read for the first in line that wants the same input as `ready`. It may take for ever.
+    /// One read for the first in line on `ready`'s input. It may take for ever.
     fn read(&self, ready: &Arc<Loan>, bytes: &mut Vec<u8>) {
         let (of, most, kept) = {
             let mut now = lock(&self.now);
-            let (of, most) = match now.first_for(ready) {
+            let (of, most) = match now.next_for(ready) {
                 Some(wish) => (wish.of.clone(), wish.room.len()),
                 // If it has been cut since we looked, nobody wants these bytes.
                 None if wrong!(TakesWhatNobodyWants) => (ready.clone(), 1),
@@ -202,7 +450,7 @@ impl Tap {
         };
         bytes.resize(most, 0);
         let done = loop {
-            match (&of.file).read(bytes) {
+            match (&*of.file).read(bytes) {
                 Err(why) if why.kind() == ErrorKind::Interrupted => {}
                 done => break done,
             }
@@ -218,8 +466,11 @@ impl Tap {
             }
             let room = kept.or_else(|| now.takes(&of));
             if room.is_none() && !some.is_empty() && !wrong!(AKillTakesTheInput) {
-                let (of, bytes) = (of.clone(), some.to_vec());
-                now.rest = Some(Rest { of, bytes })
+                let rest = Rest {
+                    _of: of.clone(),
+                    bytes: some.to_vec(),
+                };
+                now.keep_rest(of.id(), rest);
             }
             room
         };
@@ -230,13 +481,22 @@ impl Tap {
             Ok(_) => _ = room.fill(some),
             why => room.answer(went(why)),
         }
-        self.is_filled(None)
+        self.is_filled(of.id(), None)
     }
-    fn is_filled(&self, rest: Option<Rest>) {
+    fn is_filled(&self, id: InputId, rest: Option<Rest>) {
         let closed = {
             let mut now = lock(&self.now);
-            now.rest = rest.or(now.rest.take());
-            now.filling.take().and_then(|filling| filling.closed)
+            if let Some(rest) = rest {
+                now.keep_rest(id, rest);
+            }
+            let closed = now
+                .inputs
+                .get_mut(&id)
+                .and_then(|input| input.filling.take().and_then(|filling| filling.closed));
+            if now.inputs.get(&id).is_some_and(Input::is_empty) {
+                now.inputs.remove(&id);
+            }
+            closed
         };
         if let Some(reply) = closed {
             reply.send(went(Ok(0)))
@@ -244,13 +504,19 @@ impl Tap {
     }
     /// Nobody gets anything any more, and the thread ends. False if it's in a read, and then nobody waits for it.
     pub fn end(&self) -> bool {
-        let (line, hangs) = {
+        let (lines, hangs) = {
             let mut now = lock(&self.now);
             now.over = true;
             let hangs = now.reading && !wrong!(AHangingReadInSilence);
-            (take(&mut now.line), hangs)
+            let mut lines = Vec::new();
+            for input in now.inputs.values_mut() {
+                lines.extend(take(&mut input.line));
+                input.rest = None;
+            }
+            now.inputs.retain(|_, input| !input.is_empty());
+            (lines, hangs)
         };
-        for one in line {
+        for one in lines {
             one.room.answer(refused(HostError::Closed))
         }
         self.wake.wake();
@@ -258,9 +524,22 @@ impl Tap {
     }
     /// The last that the thread does. If it has panicked, somebody may still wait for it.
     pub fn leave(&self) {
-        lock(&self.now).reading = false;
+        let closed = {
+            let mut now = lock(&self.now);
+            now.reading = false;
+            let mut closed = Vec::new();
+            for input in now.inputs.values_mut() {
+                if let Some(reply) = input.filling.take().and_then(|filling| filling.closed) {
+                    closed.push(reply);
+                }
+            }
+            now.inputs.retain(|_, input| !input.is_empty());
+            closed
+        };
         self.end();
-        self.is_filled(None)
+        for reply in closed {
+            reply.send(went(Ok(0)))
+        }
     }
 }
 
@@ -277,23 +556,23 @@ mod tests {
 
     const CLOSED: Option<HostError> = Some(HostError::Closed);
 
-    fn lent() -> (Arc<Loan>, PipeWriter) {
+    fn lent(tap: &Tap) -> (Arc<Loan>, PipeWriter) {
         let (reader, writer) = pipe().unwrap();
-        (Loan::of(File::from(OwnedFd::from(reader))), writer)
+        (tap.lend(File::from(OwnedFd::from(reader))).unwrap(), writer)
     }
     /// A pseudoterminal master from `posix_openpt` and its open slave.
-    fn lent_pty() -> (Arc<Loan>, File) {
+    fn lent_pty(tap: &Tap) -> (Arc<Loan>, File) {
         let (master, slave, _path) = crate::stdio::tests::pty_pair();
-        (Loan::of(master), slave)
+        (tap.lend(master).unwrap(), slave)
     }
     /// As another program has it.
-    fn again(one: &Loan) -> Arc<Loan> {
-        Loan::of(one.file.try_clone().unwrap())
+    fn again(tap: &Tap, one: &Loan) -> Arc<Loan> {
+        tap.lend(one.file.try_clone().unwrap()).unwrap()
     }
     /// What is there now, and nobody has read. Nobody blocks at this pipe any more.
     fn left_in(one: &Loan) -> Vec<u8> {
-        dont_block(&one.file).unwrap();
-        let (mut file, mut left) = (&one.file, Vec::new());
+        dont_block(&*one.file).unwrap();
+        let (mut file, mut left) = (&*one.file, Vec::new());
         let why = file.read_to_end(&mut left).expect_err("it isn't closed");
         assert_eq!(why.kind(), ErrorKind::WouldBlock);
         left
@@ -321,6 +600,15 @@ mod tests {
                 thread,
             }
         }
+        fn lent(&self) -> (Arc<Loan>, PipeWriter) {
+            lent(&self.tap)
+        }
+        fn lent_pty(&self) -> (Arc<Loan>, File) {
+            lent_pty(&self.tap)
+        }
+        fn again(&self, one: &Loan) -> Arc<Loan> {
+            again(&self.tap, one)
+        }
         /// A program with a ring of 16 bytes wants some.
         fn recv(&self, slot: u32, of: &Arc<Loan>) {
             self.recv_most(slot, of, 16)
@@ -340,7 +628,7 @@ mod tests {
         }
         /// The thread has looked at all that was there before this, because it answers this after that.
         fn has_looked(&self) {
-            let (other, mut its) = lent();
+            let (other, mut its) = self.lent();
             self.recv(7, &other);
             its.write_all(b"x").unwrap();
             self.has(7, b"x")
@@ -357,8 +645,8 @@ mod tests {
     #[test]
     fn whoever_is_first_gets_it() {
         let lending = Lending::new();
-        let ((one, mut writer), (other, mut its)) = (lent(), lent());
-        let same = again(&one);
+        let ((one, mut writer), (other, mut its)) = (lending.lent(), lending.lent());
+        let same = lending.again(&one);
         lending.recv(1, &one);
         lending.recv(2, &same);
         lending.recv(3, &other);
@@ -379,14 +667,13 @@ mod tests {
         lending.has(2, b"");
         lending.ends()
     }
-    /// `poll` looks at descriptors one after the other, so it can report only the second in line as ready. The first one with that
-    /// input still gets the bytes.
+    /// Even if `read` is named for a later waiter on the same input, the first waiter in line still gets the bytes.
     #[test]
     fn the_second_descriptor_serves_the_first() {
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let (one, mut writer) = lent();
-        let same = again(&one);
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
         lending.recv(1, &one);
         lending.recv(2, &same);
         writer.write_all(b"first").unwrap();
@@ -406,8 +693,8 @@ mod tests {
     fn the_second_descriptor_skips_another_input_and_fits_the_first() {
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let ((other, _its), (one, mut writer)) = (lent(), lent());
-        let same = again(&one);
+        let ((other, _its), (one, mut writer)) = (lending.lent(), lending.lent());
+        let same = lending.again(&one);
         lending.recv(1, &other);
         lending.recv_most(2, &one, 4);
         lending.recv(3, &same);
@@ -431,8 +718,8 @@ mod tests {
         // The first gives up while the second still waits.
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let (one, mut writer) = lent();
-        let same = again(&one);
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
         lending.recv(1, &one);
         lending.recv(2, &same);
         lending.hang_up(3, &one);
@@ -445,8 +732,8 @@ mod tests {
         // The second gives up after `poll` saw it, while the first still waits.
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let (one, mut writer) = lent();
-        let same = again(&one);
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
         lending.recv(1, &one);
         lending.recv(2, &same);
         lending.hang_up(3, &same);
@@ -459,8 +746,8 @@ mod tests {
         // Both give up while another input stays in line: nobody reads what nobody wants.
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let ((one, mut writer), (other, _its)) = (lent(), lent());
-        let same = again(&one);
+        let ((one, mut writer), (other, _its)) = (lending.lent(), lending.lent());
+        let same = lending.again(&one);
         lending.recv(1, &one);
         lending.recv(2, &same);
         lending.recv(3, &other);
@@ -476,11 +763,27 @@ mod tests {
         assert_eq!(lending.kernel.hears_within(Duration::ZERO), None);
         assert_eq!(left_in(&one), b"nobody wants", "it's left alone");
     }
-    /// Two opens of the same regular file have positions of their own, so reading through the first waiter's descriptor leaves
-    /// the second open untouched. Two clones of one open share a position, and still go in order.
+    /// When the front waiter of an input gives up while the thread sleeps, the thread switches to polling the next waiter.
+    #[test]
+    fn a_gone_front_waiter_hands_poll_to_the_next() {
+        let lending = Lending::new();
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
+        lending.recv(1, &one);
+        lending.recv(2, &same);
+        lending.has_looked();
+        lending.hang_up(3, &one);
+        assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
+        assert_eq!(lending.kernel.hears(), (3, 0, None));
+        writer.write_all(b"for second").unwrap();
+        lending.has(2, b"for second");
+        lending.ends()
+    }
+    /// Separate opens of a regular file keep their own inputs; on Linux, clones of one open share an input when confirmed.
     #[test]
     fn the_same_file_opened_twice_keeps_its_own_place() {
         let path = std::env::temp_dir().join(format!("carrick-tap-twice-{}", std::process::id()));
+        drop(std::fs::remove_file(&path));
         let mut created = File::options()
             .read(true)
             .write(true)
@@ -498,22 +801,84 @@ mod tests {
 
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let (one, two) = (Loan::of(first_file), Loan::of(second_file));
+        let (one, two) = (
+            tap.lend(first_file).unwrap(),
+            tap.lend(second_file).unwrap(),
+        );
+        assert_ne!(one.id(), two.id());
         lending.recv_most(1, &one, 5);
         lending.recv_most(2, &two, 5);
         tap.read(&two, &mut Vec::new());
-        lending.has(1, b"56789");
-        tap.read(&two, &mut Vec::new());
         lending.has(2, b"01234");
+        tap.read(&one, &mut Vec::new());
+        lending.has(1, b"56789");
 
-        // Now two clones of `two`, sharing its position at byte 5.
-        let two_again = again(&two);
-        lending.recv_most(3, &two, 2);
-        lending.recv_most(4, &two_again, 3);
-        tap.read(&two_again, &mut Vec::new());
-        lending.has(3, b"56");
-        tap.read(&two_again, &mut Vec::new());
-        lending.has(4, b"789");
+        #[cfg(target_os = "linux")]
+        {
+            let two_again = lending.again(&two);
+            if same_open_file(&two.file, &two_again.file) {
+                assert_eq!(two.id(), two_again.id());
+                lending.recv_most(3, &two, 2);
+                lending.recv_most(4, &two_again, 3);
+                tap.read(&two_again, &mut Vec::new());
+                lending.has(3, b"56");
+                tap.read(&two_again, &mut Vec::new());
+                lending.has(4, b"789");
+            }
+        }
+    }
+    /// Dropping the first loan while another loan for the same input is still alive keeps the input's identity for later loans.
+    #[test]
+    fn a_later_loan_matches_after_the_first_drops() {
+        let (tap, _) = Tap::new().unwrap();
+        let (first, _writer) = lent(&tap);
+        let second = again(&tap, &first);
+        let expected = first.id();
+        assert_eq!(second.id(), expected);
+        drop(first);
+        let third = again(&tap, &second);
+        assert_eq!(third.id(), expected);
+
+        #[cfg(target_os = "linux")]
+        {
+            let path =
+                std::env::temp_dir().join(format!("carrick-tap-witness-{}", std::process::id()));
+            drop(std::fs::remove_file(&path));
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let first = tap.lend(file).unwrap();
+            let second = again(&tap, &first);
+            if same_open_file(&first.file, &second.file) {
+                let expected = first.id();
+                assert_eq!(second.id(), expected);
+                drop(first);
+                let third = again(&tap, &second);
+                assert_eq!(third.id(), expected);
+            }
+        }
+    }
+    /// The write end of a pipe is not the same input as its read end and must not hold up readers on that pipe.
+    #[test]
+    fn opposite_ends_of_a_pipe_are_not_one() {
+        let lending = Lending::new();
+        let (reader, writer) = pipe().unwrap();
+        let write_loan = lending
+            .tap
+            .lend(File::from(OwnedFd::from(writer.try_clone().unwrap())))
+            .unwrap();
+        let read_loan = lending.tap.lend(File::from(OwnedFd::from(reader))).unwrap();
+        assert_ne!(write_loan.id(), read_loan.id());
+        let mut writer = writer;
+        lending.recv(1, &write_loan);
+        lending.recv(2, &read_loan);
+        writer.write_all(b"hello").unwrap();
+        lending.has(2, b"hello");
+        lending.ends()
     }
     /// A writer that writes its last bytes and closes, or closes an empty pipe, still answers the first waiter first.
     #[test]
@@ -521,8 +886,8 @@ mod tests {
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
 
-        let (one, mut writer) = lent();
-        let same = again(&one);
+        let (one, mut writer) = lending.lent();
+        let same = lending.again(&one);
         lending.recv(1, &one);
         lending.recv(2, &same);
         writer.write_all(b"last").unwrap();
@@ -532,8 +897,8 @@ mod tests {
         tap.read(&same, &mut Vec::new());
         lending.has(2, b"");
 
-        let (one, writer) = lent();
-        let same = again(&one);
+        let (one, writer) = lending.lent();
+        let same = lending.again(&one);
         lending.recv(3, &one);
         lending.recv(4, &same);
         drop(writer);
@@ -547,7 +912,8 @@ mod tests {
     #[test]
     fn two_terminals_from_ptmx_are_not_one() {
         let mut lending = Lending::new();
-        let ((first, mut first_slave), (second, mut second_slave)) = (lent_pty(), lent_pty());
+        let ((first, mut first_slave), (second, mut second_slave)) =
+            (lending.lent_pty(), lending.lent_pty());
         lending.recv(1, &first);
         lending.recv(2, &second);
         second_slave.write_all(b"second").unwrap();
@@ -580,63 +946,53 @@ mod tests {
     fn leftover_bytes_dont_cross_shared_inodes() {
         let (tap, _) = Tap::new().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let ((first, _first_slave), (second, _second_slave)) = (lent_pty(), lent_pty());
-        lock(&tap.now).rest = Some(Rest {
-            of: first.clone(),
-            bytes: b"from first".to_vec(),
-        });
+        let ((first, _first_slave), (second, _second_slave)) =
+            (lending.lent_pty(), lending.lent_pty());
+        lock(&tap.now).keep_rest(
+            first.id(),
+            Rest {
+                _of: first.clone(),
+                bytes: b"from first".to_vec(),
+            },
+        );
         lending.recv(1, &second);
         assert!(
-            !tap.gives_the_rest(&second),
+            !tap.gives_the_rest(second.id()),
             "another input with the same inode got its leftover bytes"
         );
-        let first_again = again(&first);
+        let first_again = lending.again(&first);
         lending.recv(2, &first_again);
-        assert!(tap.gives_the_rest(&first_again));
-        lending.has(2, b"from first");
+        #[cfg(target_os = "linux")]
+        let expects_match = same_open_file(&first.file, &first_again.file);
+        #[cfg(not(target_os = "linux"))]
+        let expects_match = true;
+        if expects_match {
+            assert!(tap.gives_the_rest(first_again.id()));
+            lending.has(2, b"from first");
+        }
 
         let (null_one, null_two) = (
-            Loan::of(File::open("/dev/null").unwrap()),
-            Loan::of(File::open("/dev/null").unwrap()),
+            tap.lend(File::open("/dev/null").unwrap()).unwrap(),
+            tap.lend(File::open("/dev/null").unwrap()).unwrap(),
         );
-        lock(&tap.now).rest = Some(Rest {
-            of: null_one,
-            bytes: b"from null".to_vec(),
-        });
+        lock(&tap.now).keep_rest(
+            null_one.id(),
+            Rest {
+                _of: null_one,
+                bytes: b"from null".to_vec(),
+            },
+        );
         lending.recv(3, &null_two);
         assert!(
-            !tap.gives_the_rest(&null_two),
+            !tap.gives_the_rest(null_two.id()),
             "another input with the same inode got its leftover bytes"
         );
-    }
-    /// Even when `are_one` says two waiters share an input, `read` switches to the first only if `poll` with timeout 0 says it
-    /// is ready too; otherwise it reads the descriptor that `poll` named.
-    #[test]
-    fn an_unready_first_waiter_is_skipped() {
-        let (tap, _) = Tap::new().unwrap();
-        let lending = Lending::without_a_thread(tap.clone());
-        let (one, mut writer) = lent();
-        let same = again(&one);
-        lending.recv(1, &one);
-        lending.recv(2, &same);
-        let reader = hangs(&tap, &same);
-        writer.write_all(b"second").unwrap();
-        reader.join().unwrap();
-        assert_eq!(
-            lending.kernel.hears(),
-            (2, 6, None),
-            "took an unready first waiter"
-        );
-        assert_eq!(lending.kernel.stream(2, 16).holds(0, 6), b"second");
-        writer.write_all(b"first").unwrap();
-        tap.read(&one, &mut Vec::new());
-        lending.has(1, b"first");
     }
     /// A program has gone while it waited. Whatever comes after that isn't ours to take.
     #[test]
     fn a_wait_can_be_cut() {
         let lending = Lending::new();
-        let (file, mut writer) = lent();
+        let (file, mut writer) = lending.lent();
         lending.recv(1, &file);
         // Time enough for the thread to sleep. The answer is the same if it doesn't yet.
         assert_eq!(lending.kernel.hears_within(Duration::from_millis(50)), None);
@@ -663,7 +1019,7 @@ mod tests {
     #[test]
     fn a_read_that_hangs_is_no_secret() {
         let (tap, _) = Tap::new().unwrap();
-        let (file, mut writer) = lent();
+        let (file, mut writer) = lent(&tap);
         let lending = Lending::without_a_thread(tap.clone());
         lending.recv(1, &file);
         let hangs = hangs(&tap, &file);
@@ -678,7 +1034,7 @@ mod tests {
     #[test]
     fn a_read_that_hangs_can_be_cut() {
         let (tap, _) = Tap::new().unwrap();
-        let (file, mut writer) = lent();
+        let (file, mut writer) = lent(&tap);
         let lending = Lending::without_a_thread(tap.clone());
         lending.recv(1, &file);
         let hangs = hangs(&tap, &file);
@@ -692,23 +1048,27 @@ mod tests {
         writer.write_all(b"more than one read").unwrap();
         hangs.join().unwrap();
         let lending = Lending::without_a_thread(tap.clone());
-        let ((other, _), same) = (lent(), again(&file));
+        let ((other, _), same) = (lending.lent(), lending.again(&file));
         for (slot, of) in [(1, &other), (2, &same)] {
             lending.recv(slot, of);
-            assert_eq!(tap.gives_the_rest(of), slot == 2, "whose bytes they are")
+            assert_eq!(
+                tap.gives_the_rest(of.id()),
+                slot == 2,
+                "whose bytes they are"
+            )
         }
         lending.has(2, b"more than one re");
-        assert!(!tap.gives_the_rest(&same), "nobody has asked again");
+        assert!(!tap.gives_the_rest(same.id()), "nobody has asked again");
         assert_eq!(left_in(&file), b"ad");
     }
     /// The next program has less room than there is. So it asks again.
     #[test]
     fn the_rest_comes_in_pieces() {
         let lending = Lending::new();
-        let (file, mut writer) = lent();
+        let (file, mut writer) = lending.lent();
         let bytes = b"read for a program that has gone".to_vec();
-        let of = again(&file);
-        lock(&lending.tap.now).rest = Some(Rest { of, bytes });
+        let of = lending.again(&file);
+        lock(&lending.tap.now).keep_rest(of.id(), Rest { _of: of, bytes });
         writer.write_all(b"new").unwrap();
         for some in [&b"read for a progr"[..], b"am that has gone", b"new"] {
             lending.recv(1, &file);
@@ -721,8 +1081,8 @@ mod tests {
     #[test]
     fn two_inputs_each_keep_their_own_rest() {
         let (tap, mut woken) = Tap::new().unwrap();
-        let (first, mut first_writer) = lent();
-        let (second, mut second_writer) = lent();
+        let (first, mut first_writer) = lent(&tap);
+        let (second, mut second_writer) = lent(&tap);
         {
             let cut = Lending::without_a_thread(tap.clone());
             cut.recv_most(1, &first, 32);
@@ -755,7 +1115,7 @@ mod tests {
         first_writer.write_all(b"first-fresh").unwrap();
         second_writer.write_all(b"second-fresh").unwrap();
 
-        let (first_next, second_next) = (again(&first), again(&second));
+        let (first_next, second_next) = (lending.again(&first), lending.again(&second));
         let expect = |slot: u32, of: &Arc<Loan>, bytes: &[u8]| {
             lending.recv(slot, of);
             let heard = lending.kernel.hears();
@@ -771,7 +1131,7 @@ mod tests {
         expect(2, &second_next, b"second-part-1|se");
         expect(1, &first_next, b"st-part-2");
         expect(2, &second_next, b"cond-part-2");
-        let (first_third, second_third) = (again(&first), again(&second));
+        let (first_third, second_third) = (lending.again(&first), lending.again(&second));
         expect(3, &first_third, b"first-fresh");
         expect(4, &second_third, b"second-fresh");
         lending.ends()
@@ -785,17 +1145,17 @@ mod tests {
         let mut _others = Vec::new();
         for _ in 0..16 {
             let extra = Kernel::new();
-            let (other, writer) = lent();
+            let (other, writer) = lending.lent();
             tap.recv(other.clone(), extra.stream(1, 16).room(0, 16));
             _kernels.push(extra);
             _others.push((other, writer));
         }
-        let (one, mut writer) = lent();
+        let (one, mut writer) = lending.lent();
         lending.recv(1, &one);
         let mut last = one.clone();
         for _ in 0..8 {
             let extra = Kernel::new();
-            let clone = again(&one);
+            let clone = lending.again(&one);
             tap.recv(clone.clone(), extra.stream(1, 16).room(0, 16));
             last = clone;
             _kernels.push(extra);
@@ -807,19 +1167,33 @@ mod tests {
             calls, 0,
             "choosing who is next asked the host for waiting descriptors"
         );
+
+        lock(&tap.now).keep_rest(
+            one.id(),
+            Rest {
+                _of: one.clone(),
+                bytes: b"leftover".to_vec(),
+            },
+        );
+        let (gave, rest_calls) = crate::stdio::count_host_calls(|| tap.gives_the_rest(one.id()));
+        assert!(gave);
+        assert_eq!(
+            rest_calls, 0,
+            "choosing who is next asked the host for waiting descriptors"
+        );
     }
     /// The kernel closes an input while its last bytes are being copied. It hears of the bytes first.
     #[test]
     fn a_close_comes_after_the_bytes() {
         let (tap, _) = Tap::new().unwrap();
-        let (file, _writer) = lent();
+        let (file, _writer) = lent(&tap);
         let lending = Lending::without_a_thread(tap.clone());
         lending.recv(1, &file);
         let room = lock(&tap.now).takes(&file).unwrap();
         lending.hang_up(2, &file);
         assert_eq!(lending.kernel.hears_within(Duration::ZERO), None);
         room.fill(b"last");
-        tap.is_filled(None);
+        tap.is_filled(file.id(), None);
         lending.has(1, b"last");
         assert_eq!(lending.kernel.hears(), (2, 0, None));
     }
@@ -828,7 +1202,7 @@ mod tests {
     #[test]
     fn a_close_cuts_whoever_asked_again() {
         let (tap, _) = Tap::new().unwrap();
-        let (file, _writer) = lent();
+        let (file, _writer) = lent(&tap);
         let lending = Lending::without_a_thread(tap.clone());
         lending.recv(1, &file);
         let room = lock(&tap.now).takes(&file).unwrap();
@@ -838,14 +1212,14 @@ mod tests {
         lending.hang_up(3, &file);
         let next = lending.kernel.hears_within(Duration::ZERO);
         assert_eq!(next, Some((2, 0, CLOSED)), "nobody answers the second one");
-        tap.is_filled(None);
+        tap.is_filled(file.id(), None);
         assert_eq!(lending.kernel.hears(), (3, 0, None));
     }
     /// The board lets only one into the line for each input. If there are two all the same, a `Close` answers both.
     #[test]
     fn a_close_cuts_all_that_wait() {
         let lending = Lending::new();
-        let (file, mut writer) = lent();
+        let (file, mut writer) = lending.lent();
         lending.recv(1, &file);
         lending.recv(2, &file);
         lending.hang_up(3, &file);
@@ -862,7 +1236,7 @@ mod tests {
     #[test]
     fn whoever_waits_hears_that_it_is_over() {
         let lending = Lending::new();
-        let (file, _writer) = lent();
+        let (file, _writer) = lending.lent();
         lending.recv(1, &file);
         let tap = lending.tap.clone();
         tap.leave();
@@ -876,8 +1250,8 @@ mod tests {
     #[test]
     fn a_lent_pipe_that_never_blocks() {
         let lending = Lending::new();
-        let (file, mut writer) = lent();
-        dont_block(&file.file).unwrap();
+        let (file, mut writer) = lending.lent();
+        dont_block(&*file.file).unwrap();
         lending.recv(1, &file);
         // Somebody else was faster.
         lending.tap.read(&file, &mut Vec::new());
@@ -890,7 +1264,10 @@ mod tests {
     #[test]
     fn a_file_that_gives_nothing() {
         let lending = Lending::new();
-        let folder = Loan::of(File::open(std::env::temp_dir()).unwrap());
+        let folder = lending
+            .tap
+            .lend(File::open(std::env::temp_dir()).unwrap())
+            .unwrap();
         lending.recv(1, &folder);
         let failed = Some(HostError::Failed);
         assert_eq!(lending.kernel.hears(), (1, 0, failed));
