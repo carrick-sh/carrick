@@ -318,7 +318,13 @@ mod tests {
             arch,
         );
         let on_linux: Vec<_> = on_linux.iter().map(|case| case.name).collect();
-        assert_eq!(on_linux, ["stop_threads", "stop_threads-waits"]);
+        let early = [
+            "fork_signals",
+            "fork_signals-queued",
+            "stop_threads",
+            "stop_threads-waits",
+        ];
+        assert_eq!(on_linux, early);
         let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
         let pass = pass.map(|case| (case, Some(MANUAL)));
         assert_eq!(have_to_pass(&["forks_like_glibc"], arch), pass)
