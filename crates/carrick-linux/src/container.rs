@@ -1,12 +1,12 @@
 //! What to run in an image.
-use crate::{Image, payload};
+use crate::Image;
 use carrick::LaunchSpec;
-use carrick_linux_abi::{Features, First, HOST_NAME, LINUX};
+use carrick_linux_abi::{Features, First, HOST_NAME, LINUX, Payload};
 use carrick_wire::wrong;
 use std::{
     collections::{HashMap, hash_map::Entry},
     error::Error,
-    ffi::CString,
+    ffi::{CStr, CString},
     fmt,
 };
 
@@ -39,9 +39,10 @@ pub struct Settings {
 /// # }
 /// ```
 ///
-/// **It doesn't start yet.** The kernel gets the image and the command, but it can't read a program from an image yet. So the
-/// launch fails with [`StartError::BadProgram`](carrick::StartError::BadProgram). [`Program`](crate::Program) starts one that
-/// comes with the launch.
+/// The program is an ELF file for this CPU, or a script whose first line names one. Whatever it needs to run, such as `ld.so`,
+/// is in the image too. If its name has no slash, it's looked for in each folder of `PATH`, as Docker does it. If it isn't
+/// there, or there is no such folder to begin in, the launch ends with
+/// [`StartError::NotFound`](carrick::StartError::NotFound).
 #[derive(Clone, Debug)]
 pub struct Container {
     /// All that the program can see of files.
@@ -136,7 +137,7 @@ impl Container {
             false => &args,
             true => args.get(..1).unwrap_or_default(),
         };
-        let payload = payload(&first, args, &env, &[]).ok_or(BadContainer::TooLong)?;
+        let payload = payload(&first, args, &env).ok_or(BadContainer::TooLong)?;
         Ok(LaunchSpec {
             image: (!wrong!(TheImageStaysAtHome)).then(|| self.image.shared()),
             ..LaunchSpec::new(LINUX, payload)
@@ -250,12 +251,21 @@ impl fmt::Display for BadContainer {
 }
 impl Error for BadContainer {}
 
+/// `None` if there are 2³² arguments or more, or as many strings in the environment.
+fn payload(first: &First<'_>, args: &[CString], env: &[CString]) -> Option<Vec<u8>> {
+    let args: Vec<&CStr> = args.iter().map(CString::as_c_str).collect();
+    let env: Vec<&CStr> = env.iter().map(CString::as_c_str).collect();
+    let mut payload = vec![0; Payload::len(first, &args, &env)?];
+    Payload::write(first, &args, &env, &mut payload)?;
+    Some(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Packer;
-    use carrick_linux_abi::{Feature, Payload};
-    use std::{ffi::CStr, sync::Arc};
+    use crate::{Packer, without};
+    use carrick_linux_abi::Feature;
+    use std::sync::Arc;
 
     fn empty() -> Image {
         Image::of(Packer::new()).expect("an image with nothing in it")
@@ -266,17 +276,16 @@ mod tests {
     fn words(all: &[&str]) -> Vec<Vec<u8>> {
         all.iter().map(|&one| one.into()).collect()
     }
-    /// The payload that says this. Nobody can start it until the kernel reads programs from an image, and neither can anybody
-    /// read it.
+    /// The payload that says this.
     fn says(folder: &CStr, args: &[&CStr], env: &[&CStr], features: Features) -> Vec<u8> {
         let first = First {
             path: args[0],
             folder,
             features,
         };
-        let mut wanted = vec![0; Payload::len(&first, args, env, &[]).expect("it's short")];
-        Payload::write(&first, args, env, &[], &mut wanted).expect("room");
-        assert!(Payload::read(&wanted).is_none());
+        let mut wanted = vec![0; Payload::len(&first, args, env).expect("it's short")];
+        Payload::write(&first, args, env, &mut wanted).expect("room");
+        assert!(Payload::read(&wanted).is_some());
         wanted
     }
     const DOCKERS: [&CStr; 3] = [
@@ -295,6 +304,21 @@ mod tests {
         // So a machine sees that two launches have the same one.
         assert!(Arc::ptr_eq(&file, &image.shared()));
         assert_eq!(launch.personality, LINUX);
+    }
+    /// What the kernel gets, it can read, and it's what the container asked for.
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_launch_takes_its_features_along() {
+        for off in [&[][..], &["rseq"], &["internet", "sockets"]] {
+            let one = Container {
+                features: without(off).expect("a good set"),
+                ..Container::new(empty()).command(["/it"])
+            };
+            let features = one.features;
+            let launch = one.launch().expect("a command");
+            let payload = Payload::read(&launch.payload).expect("a payload");
+            assert_eq!(payload.first().features, features, "without {off:?}");
+        }
     }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]

@@ -10,7 +10,7 @@
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
-use carrick_mem::{NoFork, Part, Ref, Sys, Vacant};
+use carrick_mem::{Goes, NoFork, Part, Ref, Sys, Vacant};
 use carrick_sync::{At, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
@@ -54,15 +54,15 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
     ///
-    /// `promises` says for each mapping whether there may be memory for all of it once more. If not, it's
+    /// `goes` says for each mapping whether the child has it too. If there may not be memory for all of it once more, it's
     /// [`NoFork::NoMemory`].
     pub fn fork(
         &mut self,
         child: Roles<S>,
-        promises: impl FnMut(&Part) -> bool,
+        goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, promises, change, Gets::ACopy)
+        self.child_with(child, goes, change, Gets::ACopy)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space. There is only one memory, so nothing in it is promised once more.
@@ -74,12 +74,12 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, |_| true, change, Gets::ItsParents)
+        self.child_with(child, |_| Goes::Too, change, Gets::ItsParents)
     }
     fn child_with(
         &mut self,
         child: Roles<S>,
-        promises: impl FnMut(&Part) -> bool,
+        goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
         gets: Gets,
     ) -> Result<ForkReady<'a, S>, NoFork> {
@@ -95,7 +95,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             self.space.share()
         } else {
-            self.space.duplicate(&mut self.at, &self.me, promises)?
+            self.space.duplicate(&mut self.at, &self.me, goes)?
         };
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {

@@ -124,16 +124,40 @@ pub enum BadElf {
     BadSegments,
 }
 
-#[derive(Clone, Copy)]
-pub struct Elf<'a> {
-    file: &'a [u8],
-    header: FileHeader,
-    /// Whole [`Segment`]s, as many as there are, and nothing else.
-    segments: Cursor<'a>,
+/// A stretch of a file. Whoever has one knows that the file is so long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRange {
+    from: FileOffset,
+    /// Bare: a count of bytes.
+    len: u64,
 }
-impl<'a> Elf<'a> {
-    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Elf<'a>, BadElf> {
-        let header: FileHeader = Cursor::new(file).take().ok_or(BadElf::TooShort)?;
+impl FileRange {
+    /// `None` if a file of `size` bytes hasn't got all of it.
+    ///
+    /// Bare: counts of bytes.
+    pub fn new(from: FileOffset, len: u64, size: u64) -> Option<FileRange> {
+        let end = from.0.checked_add(len)?;
+        (end <= size).then_some(FileRange { from, len })
+    }
+    /// Where it begins.
+    pub fn from(self) -> FileOffset {
+        self.from
+    }
+    /// Bare: a count of bytes.
+    pub fn len(self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+impl FileHeader {
+    /// `start` is the beginning of a file, and may be all of it.
+    ///
+    /// Bare: a file's bytes, and this makes the type of them.
+    pub fn read(start: &[u8], ours: Machine) -> Result<FileHeader, BadElf> {
+        let header: FileHeader = Cursor::new(start).take().ok_or(BadElf::TooShort)?;
         let (theirs, good) = (header.ident, Ident::ELF64);
         if (theirs.magic, theirs.class, theirs.order) != (good.magic, good.class, good.order) {
             return Err(BadElf::NotElf64);
@@ -141,7 +165,59 @@ impl<'a> Elf<'a> {
         if header.machine != ours {
             return Err(BadElf::AnotherMachine(header.machine));
         }
-        let segments = segments(file, &header).ok_or(BadElf::BadSegments)?;
+        Ok(header)
+    }
+    /// Where the segments' headers are in a file of `size` bytes, for [`Segments::read`].
+    ///
+    /// Bare: a count of bytes.
+    pub fn segments_in(&self, size: u64) -> Result<FileRange, BadElf> {
+        let (from, count) = match self.segment_count {
+            // Then the other fields say nothing either.
+            0 => (FileOffset(0), 0),
+            COUNT_IS_ELSEWHERE => return Err(BadElf::BadSegments),
+            _ if usize::from(self.segment_len) != size_of::<Segment>() => {
+                return Err(BadElf::BadSegments);
+            }
+            count => (self.segments, u64::from(count)),
+        };
+        let len = count.checked_mul(size_of::<Segment>() as u64);
+        let there = len.and_then(|len| FileRange::new(from, len, size));
+        there.ok_or(BadElf::BadSegments)
+    }
+}
+/// The segments, in the file's order.
+#[derive(Clone, Copy)]
+pub struct Segments<'a> {
+    /// Whole [`Segment`]s, and nothing else.
+    all: Cursor<'a>,
+}
+impl<'a> Segments<'a> {
+    /// `headers` are the bytes that [`FileHeader::segments_in`] names. Whatever is behind the last whole one, nobody sees.
+    ///
+    /// Bare: a file's bytes, and this makes the type of them.
+    pub fn read(headers: &'a [u8]) -> Segments<'a> {
+        let all = Cursor::new(headers);
+        Segments { all }
+    }
+    pub fn each(&self) -> impl Iterator<Item = Segment> + use<'a> {
+        let mut left = self.all;
+        core::iter::from_fn(move || left.take())
+    }
+}
+
+/// All of a file.
+#[derive(Clone, Copy)]
+pub struct Elf<'a> {
+    file: &'a [u8],
+    header: FileHeader,
+    segments: Segments<'a>,
+}
+impl<'a> Elf<'a> {
+    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Elf<'a>, BadElf> {
+        let header = FileHeader::read(file, ours)?;
+        let there = header.segments_in(file.len() as u64)?;
+        let headers = bytes_of_range(file, there).ok_or(BadElf::BadSegments)?;
+        let segments = Segments::read(headers);
         Ok(Elf {
             file,
             header,
@@ -153,8 +229,7 @@ impl<'a> Elf<'a> {
     }
     /// All of them, in the file's order.
     pub fn segments(&self) -> impl Iterator<Item = Segment> + use<'a> {
-        let mut left = self.segments;
-        core::iter::from_fn(move || left.take())
+        self.segments.each()
     }
     /// What the file has of it, or `None` if that's not all in the file. The rest of `memory_len` is
     /// zero.
@@ -164,7 +239,8 @@ impl<'a> Elf<'a> {
             // the offset of an empty segment behind it.
             return Some(&[]);
         }
-        Cursor::starting(self.file, index(of.offset.0))?.bytes(index(of.file_len))
+        let there = FileRange::new(of.offset, of.file_len, self.file.len() as u64)?;
+        bytes_of_range(self.file, there)
     }
     /// `None` if they aren't all in the file.
     ///
@@ -174,19 +250,9 @@ impl<'a> Elf<'a> {
         Some(Notes(Cursor::new(self.contents(of)?)))
     }
 }
-fn segments<'a>(file: &'a [u8], header: &FileHeader) -> Option<Cursor<'a>> {
-    let count = match header.segment_count {
-        // Then the other fields say nothing either.
-        0 => return Some(Cursor::new(&[])),
-        COUNT_IS_ELSEWHERE => return None,
-        count => usize::from(count),
-    };
-    if usize::from(header.segment_len) != size_of::<Segment>() {
-        return None;
-    }
-    let mut at = Cursor::starting(file, index(header.segments.0))?;
-    let len = count.checked_mul(size_of::<Segment>())?;
-    at.bytes(len).map(Cursor::new)
+/// Bare: a file, and a part of it.
+fn bytes_of_range(file: &[u8], there: FileRange) -> Option<&[u8]> {
+    Cursor::starting(file, index(there.from.0))?.bytes(index(there.len))
 }
 
 /// The notes in one segment. It ends before the first that isn't all there.
