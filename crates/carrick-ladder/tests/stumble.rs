@@ -48,7 +48,7 @@ use carrick_ladder::mistakes;
 use carrick_ladder::{
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
-    named::{CASE, has_time_for_all},
+    named::{ALONE, CASE, LEFT_OUT, has_time_for_all},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{last_words, launch, launch_case, status, until, watched, within},
@@ -61,11 +61,12 @@ use carrick_wire::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fmt,
+    io::{self, Write},
     num::NonZeroU32,
     ops::{ControlFlow, Range},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc::{RecvTimeoutError, channel},
     },
     thread,
@@ -740,6 +741,12 @@ fn call(number: u32) -> Call {
     numbers(number.into(), [(); 6]).0
 }
 
+/// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
+#[derive(Clone, Copy, Default)]
+struct Went {
+    tried: u32,
+    missed: u32,
+}
 /// What all programs of a test have in common.
 #[derive(Default)]
 struct Together {
@@ -747,9 +754,8 @@ struct Together {
     only: Option<String>,
     /// Some program has gone wrong.
     is_wrong: Arc<AtomicBool>,
-    /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
-    tried: AtomicU32,
-    missed: AtomicU32,
+    /// One for each number of CPUs. On one CPU hardly any run misses its place, and that would hide it if on two all of them did.
+    went: Mutex<BTreeMap<u32, Went>>,
     /// How deep any thread went on its stack, and in the machine of which program.
     ///
     /// Bare: a count of bytes.
@@ -782,10 +788,13 @@ impl Together {
             *most = (deepest, who())
         }
     }
-    fn has_tried(&self, came: Came) -> Result<(), String> {
-        let missed = u32::from(came == Came::Missed);
-        let missed = self.missed.fetch_add(missed, Relaxed) + missed;
-        let tried = self.tried.fetch_add(1, Relaxed) + 1;
+    fn has_tried(&self, cpus: u32, came: Came) -> Result<(), String> {
+        let mut went = self.went.lock().expect("nobody panics with it");
+        let cpus = if wrong!(AllCpusAreOneCount) { 0 } else { cpus };
+        let its = went.entry(cpus).or_default();
+        its.tried += 1;
+        its.missed += u32::from(came == Came::Missed);
+        let Went { tried, missed } = *its;
         if tried < Self::SOME || !self.is_too_much(missed, tried) {
             return Ok(());
         }
@@ -814,10 +823,35 @@ struct Trial<'a> {
     budget: Budget,
     chance: Chance,
     all: BTreeMap<Came, u32>,
+    /// The places that some run got to, and those that some run missed.
+    got_to: BTreeSet<Place>,
+    missed: BTreeSet<Place>,
     wrong: Vec<String>,
     together: &'a Together,
 }
-impl Trial<'_> {
+impl<'a> Trial<'a> {
+    fn new(
+        program: &'a Program,
+        what: Stumble,
+        cpus: u32,
+        budget: Budget,
+        chance: Chance,
+        together: &'a Together,
+    ) -> Trial<'a> {
+        Trial {
+            program,
+            what,
+            cpus,
+            test: None,
+            budget,
+            chance,
+            all: BTreeMap::new(),
+            got_to: BTreeSet::new(),
+            missed: BTreeSet::new(),
+            wrong: Vec::new(),
+            together,
+        }
+    }
     const TOO_MANY: usize = 10;
 
     /// At all of its places, or at as many as the budget has room for. Breaks if it would be of no use to go on.
@@ -860,6 +894,22 @@ impl Trial<'_> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
+    /// The places that nobody has tried.
+    fn leaves_out(&self, its: &Places) -> String {
+        let what = match self.what {
+            Stumble::NoMemory => "without memory",
+            Stumble::WaitOnce => "with a wait that takes a while",
+        };
+        let (name, cpus) = (self.program.name, self.cpus);
+        let left = match its.list {
+            Some(_) => self.missed.difference(&self.got_to).count() as u64,
+            None => its.all.saturating_sub(self.got_to.len() as u64),
+        };
+        format!(
+            "{left} of {} places of {name}, {what} on {cpus} CPUs",
+            its.all
+        )
+    }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
@@ -884,12 +934,19 @@ impl Trial<'_> {
         match came {
             Ok(came) => {
                 *self.all.entry(came).or_insert(0) += 1;
-                if let Spots::At(place) | Spots::From(place) = place
-                    && !place.is_of_a_launch()
-                    && let Err(why) = self.together.has_tried(came)
-                {
-                    self.goes_wrong(why);
-                    return ControlFlow::Break(());
+                if let Spots::At(place) | Spots::From(place) = place {
+                    let its = if came == Came::Missed {
+                        &mut self.missed
+                    } else {
+                        &mut self.got_to
+                    };
+                    its.insert(place);
+                    if !place.is_of_a_launch()
+                        && let Err(why) = self.together.has_tried(self.cpus, came)
+                    {
+                        self.goes_wrong(why);
+                        return ControlFlow::Break(());
+                    }
                 }
             }
             Err(why) => {
@@ -922,17 +979,7 @@ fn stumbles(
 ) -> Vec<String> {
     let begin = Instant::now();
     let name = program.name;
-    let mut trial = Trial {
-        program,
-        what,
-        cpus,
-        test: None,
-        budget,
-        chance,
-        all: BTreeMap::new(),
-        wrong: Vec::new(),
-        together,
-    };
+    let mut trial = Trial::new(program, what, cpus, budget, chance, together);
     if let ControlFlow::Continue(its) = trial.looks() {
         let nowhere = match what {
             Stumble::NoMemory => "has no place where memory may run out",
@@ -947,13 +994,20 @@ fn stumbles(
             its.kinds.len(),
             trial.all,
             begin.elapsed()
-        )
+        );
+        if has_time_for_all(together.only.as_deref()) {
+            let words = trial.leaves_out(&its);
+            // Past what keeps the words of a test that passes: whoever asked for this case wants to know.
+            writeln!(io::stderr(), "\n{LEFT_OUT}{words}").expect("our own stderr")
+        }
     }
     trial.wrong
 }
 /// Each program stumbles on one CPU and on two, or only on as many as it can run on.
 fn everywhere(what: Stumble) {
-    carrick_bare::alone(LIMIT * times(), move || {
+    // All places of one program take as long as they take. If one of its runs hangs, `HANGS` ends that long before.
+    let as_long_as = if env::var_os(ALONE).is_some() { 4 } else { 1 };
+    carrick_bare::alone(LIMIT * times() * as_long_as, move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
         let is_night = times() > 1;
@@ -991,8 +1045,10 @@ fn everywhere(what: Stumble) {
             let budget = Budget::of_one_in(all.len());
             stumbles(&Program::new(case), what, cpus, budget, chance, &together)
         });
-        let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
-        println!("{missed} of {tried} runs never got to their place");
+        for (cpus, Went { tried, missed }) in &*together.went.lock().expect("nobody panics with it")
+        {
+            println!("on {cpus} CPUs {missed} of {tried} runs never got to their place")
+        }
         let (deepest, who) = &*together.deepest.lock().expect("nobody panics with it");
         println!("the deepest stack: {deepest} bytes, in {who}");
         let wrong = wrong.concat();
@@ -1171,18 +1227,9 @@ fn a_program_alone_stumbles_at_every_place() {
                 only,
                 ..Together::default()
             };
-            let mut trial = Trial {
-                program: &hello,
-                what: Stumble::WaitOnce,
-                cpus: 1,
-                test: None,
-                // It has no time for more than what it must do.
-                budget: Budget(0),
-                chance: Chance(0),
-                all: BTreeMap::new(),
-                wrong: Vec::new(),
-                together: &together,
-            };
+            // It has no time for more than what it must do.
+            let (budget, chance) = (Budget(0), Chance(0));
+            let mut trial = Trial::new(&hello, Stumble::WaitOnce, 1, budget, chance, &together);
             let ControlFlow::Continue(its) = trial.looks() else {
                 panic!("nothing happens to it: {:?}", trial.wrong)
             };
@@ -1206,11 +1253,16 @@ fn a_program_alone_may_miss_many_places() {
             only: only.map(str::to_owned),
             ..Together::default()
         };
+        // On one CPU everybody gets there, before and after this.
+        let gets_there =
+            || (0..Together::SOME).try_for_each(|_| together.has_tried(1, Came::Queued));
+        gets_there()?;
         let mut runs = (0..Together::SOME).map(|run| match run < missed {
             true => Came::Missed,
             false => Came::Queued,
         });
-        runs.try_for_each(|came| together.has_tried(came))
+        runs.try_for_each(|came| together.has_tried(2, came))?;
+        gets_there()
     };
     const ALL: u32 = Together::SOME;
     let most = ALL / Together::ONE_IN;
@@ -1220,7 +1272,8 @@ fn a_program_alone_may_miss_many_places() {
         Ok(()),
         "its threads came in a rare order"
     );
-    says(alone, ALL).expect_err("none of its names is any good");
+    let none = says(alone, ALL);
+    none.expect_err("on two CPUs nobody gets to any place, and one CPU hides it");
     assert_eq!(says(None, most), Ok(()));
     says(None, most + 1).expect_err("the names are no good");
 }

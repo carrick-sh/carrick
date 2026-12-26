@@ -4,7 +4,7 @@
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
 use crate::{
-    named::CASE,
+    named::{ALONE, CASE},
     part::{Part, parts_of},
     under_miri,
 };
@@ -499,6 +499,10 @@ pub fn run_built(
         match case {
             Some(name) => cmd.env(CASE, name),
             None => cmd.env_remove(CASE),
+        };
+        match case.filter(|_| plant.is_none() && !wrong!(NobodyMeansACaseAlone)) {
+            Some(_) => cmd.env(ALONE, "yes"),
+            None => cmd.env_remove(ALONE),
         };
         watch(cmd, limit)
     };

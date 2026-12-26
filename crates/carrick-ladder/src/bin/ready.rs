@@ -26,13 +26,22 @@ fn is_ready() -> Result<bool, String> {
         named,
         plant::{build_tests, every_mistake, run_built},
         programs::TargetArch,
-        reach::{Change, git},
+        reach::{Change, Rule, Tree, Why, git},
         ready::{
-            Busy, Commit, OneTest, Report, Since, again_and_again, records, tests_of, tree, unnamed,
+            Busy, Commit, MANY, OneTest, Report, Since, again_and_again, elsewhere, left_out,
+            minutes, records, since_then, tests_of, tree, unnamed,
         },
         sources::tests_in,
     };
-    use std::{collections::BTreeSet, env, path::Path, process::Command, time::Duration};
+    use std::{
+        cell::RefCell,
+        collections::BTreeSet,
+        env,
+        io::{BufRead, BufReader},
+        path::Path,
+        process::{Command, Stdio},
+        time::Duration,
+    };
 
     /// AGENTS.md: a new or changed test passes so often beside so many busy processes.
     const OFTEN: u32 = 10;
@@ -45,17 +54,42 @@ fn is_ready() -> Result<bool, String> {
     let base = env::args()
         .nth(1)
         .unwrap_or_else(|| "origin/main".to_owned());
+    let ends = |mut command: Command| match command.status() {
+        Ok(status) if status.success() => Vec::new(),
+        Ok(status) => vec![format!("{status}. Its words are above")],
+        Err(why) => vec![format!("it can't start: {why}")],
+    };
     // What it says is what we say. The builds of others have their own flags.
-    let runs = |program: &str, args: &[&str]| -> Vec<String> {
+    let starts = |program: &str, args: &[&str]| -> Command {
         let mut command = Command::new(program);
         command.args(args).current_dir(&root);
         for ours in ["RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG"] {
             command.env_remove(ours);
         }
-        match command.status() {
+        command
+    };
+    let runs = |program: &str, args: &[&str]| ends(starts(program, args));
+    // The same, and we keep all lines of it.
+    let said = RefCell::new(Vec::new());
+    let hears = |program: &str, args: &[&str]| -> Vec<String> {
+        let mut command = starts(program, args);
+        let mut child = match command.stdout(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(why) => return vec![format!("it can't start: {why}")],
+        };
+        for line in child
+            .stdout
+            .take()
+            .into_iter()
+            .flat_map(|its| BufReader::new(its).lines())
+        {
+            let line = line.unwrap_or_else(|why| format!("no words: {why}"));
+            println!("{line}");
+            said.borrow_mut().push(line)
+        }
+        match child.wait() {
             Ok(status) if status.success() => Vec::new(),
-            Ok(status) => vec![format!("{status}. Its words are above")],
-            Err(why) => vec![format!("it can't start: {why}")],
+            other => vec![format!("{other:?}. Its words are above")],
         }
     };
 
@@ -71,8 +105,10 @@ fn is_ready() -> Result<bool, String> {
         "a test whose own lines are as before, though a helper of it has changed".to_owned(),
         "a program with more than 4,096 places: chance says at which of them it stumbles"
             .to_owned(),
-        "a place that a program didn't get to, because its threads came in another order this time"
+        "a new test that a macro makes: nobody asks for its mistake".to_owned(),
+        "a test that is seldom red: one that fails 1 time in 20 passes ten runs 6 times in 10"
             .to_owned(),
+        "what only GitHub runs: Miri, and the tests on arm64".to_owned(),
     ];
     if base.starts_with("origin/")
         && let Err(why) = git(&root, &["fetch", "--quiet", "origin"])
@@ -80,7 +116,8 @@ fn is_ready() -> Result<bool, String> {
         not_checked.push(format!("whether {base} is the newest one: {why}"))
     }
     let is = Commit::named(&root, &base)?;
-    let mut report = Report::new(Commit::named(&root, "HEAD")?, &base, is.clone());
+    let head = Commit::named(&root, "HEAD")?;
+    let mut report = Report::new(head.clone(), &base, is.clone());
     let or_why = |said: Result<Vec<String>, String>| said.unwrap_or_else(|why| vec![why]);
     report.asks("the head has its base in it, and all is committed", || {
         or_why(tree(&root, &base))
@@ -89,6 +126,7 @@ fn is_ready() -> Result<bool, String> {
 
     let all = every_mistake();
     let here = tests_in(&root).map_err(|why| why.to_string())?;
+    not_checked.extend(elsewhere(&here));
     let there = tests_of(&root, &is)?;
     let since = Since::of(&here, &there);
     report.asks("each new test has a planted mistake, or a reason", || {
@@ -105,10 +143,43 @@ fn is_ready() -> Result<bool, String> {
         runs("cargo", &[&["test", "--locked"], &facts[..]].concat())
     });
     report.asks_slowly("scripts/lint.sh", || runs("scripts/lint.sh", &[]));
+    // In this build, so that nothing is built once more, and those run too that only a build with mistakes has.
+    report.asks_slowly("all tests of the workspace, with nothing planted", || {
+        let cargo = |args: &[&str]| {
+            let mut command = Command::new("cargo");
+            command.args(args).current_dir(&root);
+            ends(command)
+        };
+        let Some(host) = TargetArch::host() else {
+            return vec!["our programs don't run on this CPU".into()];
+        };
+        // Some tests start this one, and nobody builds it for them. `mistakes.sh` builds the same.
+        let guest = ["--profile", "checked", "--target", host.triple()];
+        let built = cargo(&[&["build", "--locked", "-p", "carrick-bare"], &guest[..]].concat());
+        if !built.is_empty() {
+            return built;
+        }
+        cargo(&["test", "--locked", "--workspace", "--no-fail-fast"])
+    });
+    let files = Tree::read(&root).map_err(|why| why.to_string())?;
+    let reached = Rule::new(&here, &files).reach(&all, &change);
+    let reached: Vec<_> = reached.into_iter().flatten().collect();
+    let near = reached.iter().filter(|why| Why::is_near(why)).count();
+    let (count, how) = if reached.len() > MANY {
+        (near, &["--since", &base[..], "--near"][..])
+    } else {
+        (reached.len(), &["--since", &base[..]][..])
+    };
+    println!(
+        "The change may reach {} planted mistakes, and is about {near} of them. It tries {count}, in about {} minutes on 8 CPUs.",
+        reached.len(),
+        minutes(count)
+    );
     report.asks_slowly(
         "scripts/mistakes.sh --since, with each new case at all of its places",
-        || runs("scripts/mistakes.sh", &["--since", &base]),
+        || hears("scripts/mistakes.sh", how),
     );
+    not_checked.extend(left_out(&said.take()));
     report.asks_slowly(
         "new and changed tests, 10 times beside 16 busy processes",
         || {
@@ -168,6 +239,9 @@ fn is_ready() -> Result<bool, String> {
             wrong
         },
     );
+    report.asks("nothing has changed while this ran", || {
+        or_why(since_then(&root, &head))
+    });
     report.not_checked.append(&mut not_checked);
     println!("\n{report}");
     Ok(report.is_right())

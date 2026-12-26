@@ -15,6 +15,10 @@ use std::{env, ffi::OsStr};
 
 /// So the runner tells it to the test.
 pub const CASE: &str = "CARRICK_CASE";
+/// Our runner sets this beside it if it wants one case with nothing planted. It knows that the others don't run.
+pub const ALONE: &str = "CARRICK_ALONE";
+/// A line that begins like this says what a run hasn't tried. It goes to whoever asked for the run, also if all is well.
+pub const LEFT_OUT: &str = "left out: ";
 /// What stands behind the name of a case that differs.
 const DIFFERS: &str = ": not as on Linux";
 
@@ -132,12 +136,17 @@ pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Cas
     cases.retain(|case| new.contains(&case.program));
     if cases.len() > TOO_MANY {
         println!(
-            "{} new cases are too many to try each of them alone, so chance says where they stumble",
+            "{LEFT_OUT}most places of {} new cases, because each of them alone would take too long. Chance says where they stumble",
             cases.len()
         );
         cases.clear()
     }
     cases
+}
+/// The tests that try only some of each case, and all of one that is alone.
+pub fn who_tries_some() -> impl Iterator<Item = &'static str> {
+    let some = BY_CASE.iter().filter(|by| by.tries == Tries::Some);
+    some.map(|by| by.test)
 }
 /// Has a test that tries only some of each case the time for all of them? It has if this is the only one that runs.
 pub fn has_time_for_all(only: Option<&str>) -> bool {
@@ -156,6 +165,8 @@ pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
             case.name,
             ran.took.as_secs_f64()
         );
+        let left_out = ran.said.lines().filter(|line| line.starts_with(LEFT_OUT));
+        left_out.for_each(|line| println!("{line}"));
         all = Ran {
             how: if wrong!(NobodyHearsOfARunAlone) {
                 all.how
@@ -178,23 +189,24 @@ pub fn case_of(witness: &Witness) -> Option<&'static str> {
 /// What this run of a test goes through: all of its cases, or the one that the runner wants.
 ///
 /// # Panics
-/// If it has no such case, or if this run plants nothing. Either way a test would pass that has gone through less than it says.
+/// If it has no such case. Or if this run plants nothing, and our runner hasn't asked for one [`ALONE`]. Either way a test would pass
+/// that has gone through less than it says.
 pub fn asked(all: Vec<&'static Case>) -> Vec<&'static Case> {
     let case = env::var_os(CASE);
     let case = case.as_deref().map(OsStr::to_string_lossy);
     let mistake = env::var_os("CARRICK_PLANTED").filter(|name| !name.is_empty());
-    let plants_one = cfg!(carrick_planted) && mistake.is_some();
-    chosen(all, case.as_deref(), plants_one).unwrap_or_else(|why| panic!("{why}"))
+    let is_meant = cfg!(carrick_planted) && mistake.is_some() || env::var_os(ALONE).is_some();
+    chosen(all, case.as_deref(), is_meant).unwrap_or_else(|why| panic!("{why}"))
 }
 fn chosen(
     all: Vec<&'static Case>,
     case: Option<&str>,
-    plants_one: bool,
+    is_meant: bool,
 ) -> Result<Vec<&'static Case>, String> {
     match case {
         None => Ok(all),
         // Somebody has tried a mistake by hand, and the name is still there.
-        Some(name) if !plants_one && !wrong!(ALeftoverCaseCounts) => Err(format!(
+        Some(name) if !is_meant && !wrong!(ALeftoverCaseCounts) => Err(format!(
             "{CASE} is {name:?}, and this run plants no mistake. So this test would pass with one of its cases. Take {CASE} out of the \
              environment"
         )),

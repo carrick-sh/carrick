@@ -523,6 +523,15 @@ impl Why {
             Why::NoPlace | Why::NoTest(_) => None,
         }
     }
+    /// The change is about the mistake itself, where it's planted, or a test that has to notice it. All others can be reached through
+    /// something else.
+    pub fn is_near(&self) -> bool {
+        match self {
+            Why::Entry | Why::Place(_) | Why::Test(_) => true,
+            Why::Program(_) | Why::Package(..) | Why::Everything(_) => wrong!(EverythingIsNear),
+            Why::NoPlace | Why::NoTest(_) => wrong!(EverythingIsNear),
+        }
+    }
 }
 impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -901,6 +910,8 @@ pub struct Asked {
     pub since: Option<String>,
     /// All of them, but for those that aren't noticed it says whether they could be reached.
     pub all: bool,
+    /// Only those that the change is about: [`Why::is_near`]. Somebody else tries the others.
+    pub near: bool,
 }
 impl Asked {
     /// # Errors
@@ -915,12 +926,16 @@ impl Asked {
                     asked.since = Some(commit)
                 }
                 "--all" => asked.all = true,
+                "--near" => asked.near = true,
                 _ if asked.what.is_none() && !arg.starts_with('-') => asked.what = Some(arg),
                 _ => return Err(format!("what is {arg:?}?")),
             }
         }
         if asked.all && asked.since.is_none() {
             return Err("without --since it's always all of them".to_owned());
+        }
+        if asked.near && (asked.since.is_none() || asked.all) {
+            return Err("--near goes with --since, and without --all".to_owned());
         }
         if asked.what.as_deref() == Some("miri") && asked.since.is_some() {
             return Err("`miri` has only a few, and always tries them all".to_owned());
@@ -1160,6 +1175,24 @@ mod tests {
         );
         let nobody = who_left_it_out(None).unwrap_or_default();
         assert!(nobody.starts_with("NOBODY"), "{nobody}");
+    }
+
+    /// Whoever tries only what is near a change still sees the mistakes that it brings.
+    #[test]
+    fn a_change_is_about_some_of_what_it_reaches() {
+        let (_folder, tests, tree) = small();
+        let rule = Rule::new(&tests, &tree);
+        let near = |files: &[&str]| -> Vec<&str> {
+            let reached = rule.reach(&ALL, &change(files));
+            let its = ALL.iter().zip(reached);
+            let its = its.filter(|(_, why)| why.as_ref().is_some_and(Why::is_near));
+            its.map(|(mistake, _)| mistake.name).collect()
+        };
+        let one = ["crates/carrick-mem/src/near.rs", "Cargo.lock"];
+        assert_eq!(near(&one), ["carrick_mem::Near"], "it is about these");
+        let test = ["crates/carrick-ladder/tests/uses.rs"];
+        assert_eq!(near(&test), ["carrick_mem::Far"]);
+        assert_eq!(near(&["scripts/mistakes.sh"]), [""; 0]);
     }
 
     /// Our own files and tests.
@@ -1491,14 +1524,25 @@ carrick_wire::mistakes! {
         let part = Asked {
             what: some("1/2"),
             since: some("HEAD^1"),
-            all: false,
+            ..Asked::default()
         };
         assert_eq!(read("1/2 --since HEAD^1"), Ok(part.clone()));
-        assert_eq!(
-            read("--since HEAD^1 1/2 --all"),
-            Ok(Asked { all: true, ..part })
-        );
-        for wrong in ["--since", "--all", "1/2 2/2", "--sinc x", "miri --since x"] {
+        let all = Asked {
+            all: true,
+            ..part.clone()
+        };
+        assert_eq!(read("--since HEAD^1 1/2 --all"), Ok(all));
+        let near = Asked { near: true, ..part };
+        assert_eq!(read("1/2 --near --since HEAD^1"), Ok(near));
+        for wrong in [
+            "--since",
+            "--all",
+            "1/2 2/2",
+            "--sinc x",
+            "miri --since x",
+            "--near",
+            "--since x --near --all",
+        ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
         }
     }

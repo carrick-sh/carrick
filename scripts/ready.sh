@@ -4,8 +4,11 @@
 # review.
 #
 # It takes seconds until it says that the base is missing, a file isn't committed, a record isn't there, or a new test has no planted
-# mistake. Everything else takes minutes, and it tries that only once these are right: scripts/lint.sh, scripts/mistakes.sh --since,
-# each new program at every place where it can stumble, and new tests beside busy processes.
+# mistake. Everything else takes minutes, and it tries that only once these are right: scripts/lint.sh, all tests of the workspace,
+# scripts/mistakes.sh --since, each new program at every place where it can stumble, and new tests beside busy processes. Where a change
+# reaches very many mistakes, it tries those that the change is about, and says how many it leaves to GitHub.
+#
+# Commit nothing and change nothing while it runs, or it says "WRONG" at its end. Its last line names the commit that it speaks for.
 #
 # A new test that no planted mistake can show to be useful says why, in a line above it: `/// No mistake: ...`
 set -eu

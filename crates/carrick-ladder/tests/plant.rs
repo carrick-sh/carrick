@@ -852,10 +852,27 @@ fn a_case_that_somebody_left_behind_is_an_error() {
     let all = run(None, None);
     assert_eq!(all.how, How::Passed, "{}", all.said);
     assert!(all.said.contains("it has all of its cases"), "{}", all.said);
-    let left_behind = run(None, Some("heirs"));
+    let mut by_hand = Command::new(&binaries[0].exe);
+    by_hand.args([
+        "--include-ignored",
+        "--exact",
+        "stand_in::goes_through_cases",
+    ]);
+    by_hand
+        .env("CARRICK_CASE", "heirs")
+        .env_remove("CARRICK_ALONE");
+    let left_behind = watch(by_hand, LONG);
     assert_eq!(left_behind.how, How::Failed, "{}", left_behind.said);
     let why = "CARRICK_CASE is \"heirs\", and this run plants no mistake";
     assert!(left_behind.said.contains(why), "{}", left_behind.said);
+    // `scripts/ready.sh` runs a new program like this, and knows that the others don't run.
+    let alone = run(None, Some("heirs"));
+    assert_eq!(alone.how, How::Passed, "a case alone: {}", alone.said);
+    assert!(
+        alone.said.contains("it has only some of its cases"),
+        "{}",
+        alone.said
+    );
     // Only a build with mistakes can plant one.
     let planted = run(Some("m::Any"), Some("heirs"));
     let (how, says) = match cfg!(carrick_planted) {

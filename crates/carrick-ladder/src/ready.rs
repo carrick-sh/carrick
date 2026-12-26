@@ -6,12 +6,15 @@
 //! **The cheap points come first,** and take seconds. Once something is wrong, what takes minutes isn't tried any more: it would have to
 //! run once more anyway.
 //!
-//! **Nothing here is a second way to test something.** `scripts/lint.sh`, `scripts/mistakes.sh` and `scripts/ask-linux.sh` do what they
-//! always do. What this can't check stands at the end of its text.
+//! **Nothing here is a second way to test something.** `cargo test`, `scripts/lint.sh`, `scripts/mistakes.sh` and `scripts/ask-linux.sh` do
+//! what they always do. What this can't check stands near the end of its text.
+//!
+//! **It speaks for one commit.** Whoever goes on working meanwhile gives the tests other files than the review will see. So it looks once more
+//! at its end.
 use crate::{
     early::SLICES,
     folder::Folder,
-    named::CASE,
+    named::{CASE, LEFT_OUT},
     native::{Linux, RecordError, early_record_of, record_of},
     plant::{How, Ran},
     programs::{Case, TargetArch, recorded},
@@ -149,10 +152,11 @@ impl fmt::Display for Report {
         for point in points {
             writeln!(to, "{point}")?
         }
-        write!(to, "Not checked:")?;
-        not_checked
-            .iter()
-            .try_for_each(|one| write!(to, "\n- {one}"))
+        writeln!(to, "Not checked:")?;
+        for one in not_checked {
+            writeln!(to, "- {one}")?
+        }
+        write!(to, "All of this is about {head}.")
     }
 }
 
@@ -170,9 +174,26 @@ pub fn tree(root: &Path, base: &str) -> Result<Vec<String>, String> {
             "the head lacks {left} commits of {base}. Bring them in: git merge {base}"
         ))
     }
+    wrong.append(&mut uncommitted(root)?);
+    Ok(wrong)
+}
+fn uncommitted(root: &Path) -> Result<Vec<String>, String> {
     let changes = git(root, &["status", "--porcelain"])?;
     let changes = changes.lines().filter(|_| !wrong!(TheRestIsForgotten));
-    wrong.extend(changes.map(|line| format!("this isn't committed: {}", line.trim())));
+    let changes = changes.map(|line| format!("this isn't committed: {}", line.trim()));
+    Ok(changes.collect())
+}
+/// What is otherwise than when all of this began, with this head and nothing uncommitted.
+///
+/// # Errors
+/// If git can't say it.
+pub fn since_then(root: &Path, head: &Commit) -> Result<Vec<String>, String> {
+    let mut wrong = uncommitted(root)?;
+    let now = Commit::named(root, "HEAD")?;
+    if now != *head {
+        wrong.push(format!("the head is {now} now"))
+    }
+    wrong.retain(|_| !wrong!(OnlyTheBeginningCounts));
     Ok(wrong)
 }
 
@@ -264,6 +285,45 @@ pub fn unnamed(new: &[&Test], all: &[Planted]) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// How many tests need another machine than this one, and which ones.
+pub fn elsewhere(tests: &[Test]) -> Option<String> {
+    let its = tests
+        .iter()
+        .filter(|test| !test.runs_here() && test.runs_somewhere());
+    let its: BTreeSet<_> = its.map(|test| &test.name[..]).collect();
+    let its: Vec<_> = its
+        .into_iter()
+        .filter(|_| !wrong!(NobodyMissesATest))
+        .collect();
+    (!its.is_empty()).then(|| {
+        format!(
+            "{} tests that don't run here: {}",
+            its.len(),
+            its.join(", ")
+        )
+    })
+}
+/// What the runs have said that they left out: [`LEFT_OUT`]. Where that is nothing, one line is enough for all.
+pub fn left_out(said: &[String]) -> Vec<String> {
+    let its = said.iter().filter_map(|line| line.strip_prefix(LEFT_OUT));
+    let (nothing, mut some): (Vec<_>, Vec<_>) = its.partition(|its| its.starts_with("0 of "));
+    let nothing = nothing.join("; ");
+    if !nothing.is_empty() {
+        some.push(&nothing)
+    }
+    some.retain(|_| !wrong!(AllOfItWasTried));
+    some.into_iter().map(str::to_owned).collect()
+}
+/// More planted mistakes than this take longer than anybody waits for. Then only those are tried here that the change is about, and GitHub's
+/// machines share the others.
+///
+/// Bare: a count of mistakes.
+pub const MANY: usize = 300;
+/// So long they take, roughly. 1,734 took 49 minutes on 8 CPUs, and two took 4 with everything that is built before.
+pub fn minutes(mistakes: usize) -> usize {
+    4 + mistakes / 35
 }
 
 /// Processes that only compute, so that all others wait for a CPU. They end when this goes. On Linux they also end if whoever has
@@ -405,6 +465,58 @@ mod tests {
         ];
         assert_eq!(its.tree(), left, "what nobody has committed");
         assert!(tree(&its.0, "nobody").is_err());
+    }
+
+    /// The tests take minutes, and a builder doesn't wait for them.
+    #[test]
+    fn whoever_goes_on_working_hears_of_it() {
+        let its = Repository::new();
+        let head = Commit::named(&its.0, "HEAD").expect("it is there");
+        let since = || since_then(&its.0, &head).expect("git knows it");
+        assert_eq!(since(), [""; 0]);
+        its.write("more.txt", "words");
+        let left = "this isn't committed: M more.txt";
+        assert_eq!(since(), [left], "somebody has gone on");
+        its.commit("three");
+        let now = Commit::named(&its.0, "HEAD").expect("it is there");
+        assert_eq!(since(), [format!("the head is {now} now")]);
+    }
+
+    #[test]
+    fn what_nobody_has_run_is_named() {
+        let its = Repository::new();
+        let text = test("old", "1")
+            + "#[cfg(all(target_os = \"macos\", target_os = \"linux\"))]\n"
+            + &test("nowhere", "1")
+            + "#[cfg(target_arch = \"x86_64\")]\n"
+            + &test("on_x86", "1")
+            + "#[cfg(target_arch = \"aarch64\")]\n"
+            + &test("on_arm", "1");
+        its.write("crates/carrick-ladder/tests/uses.rs", &text);
+        let tests = tests_in(&its.0).expect("they can be read");
+        let other = match TargetArch::host() {
+            Some(TargetArch::X86_64) => "on_arm",
+            _ => "on_x86",
+        };
+        let named = format!("1 tests that don't run here: carrick-ladder {other}");
+        assert_eq!(elsewhere(&tests), Some(named), "a test for another machine");
+        assert_eq!(elsewhere(&[]), None);
+
+        let said = [
+            "healthy   carrick-ladder one",
+            "left out: 0 of 9 places of a, without memory on 1 CPUs",
+            "left out: 3 of 9 places of a, without memory on 2 CPUs",
+            "left out: 0 of 7 places of b, without memory on 1 CPUs",
+        ];
+        let left = [
+            "3 of 9 places of a, without memory on 2 CPUs",
+            "0 of 9 places of a, without memory on 1 CPUs; 0 of 7 places of b, without memory on 1 CPUs",
+        ];
+        assert_eq!(
+            left_out(&said.map(str::to_owned)),
+            left,
+            "a place that nobody got to"
+        );
     }
 
     #[test]
@@ -579,6 +691,7 @@ mod tests {
         let (a, b) = (commit("a"), commit("b"));
         let base = format!("Its base is main, {b}.");
         let ready = format!("{a} is ready for its review, says scripts/ready.sh.");
+        let about = format!("All of this is about {a}.");
         let right = [
             &ready,
             &base,
@@ -586,6 +699,7 @@ mod tests {
             "- right slow",
             "Not checked:",
             "- a Mac",
+            &about,
         ];
         assert_eq!(all(&report), right);
 
@@ -603,6 +717,7 @@ mod tests {
             "- not tried: much",
             "Not checked:",
             "- a Mac",
+            &about,
         ];
         assert_eq!(all(&report), wrong);
         assert!(!report.is_right());

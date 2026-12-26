@@ -12,6 +12,9 @@ carrick_wire::mistakes! {
     /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run goes through that case alone and passes.
     ALeftoverCaseCounts => ["carrick-ladder named::tests::only_a_run_with_a_mistake_has_one_case"
         says "an ordinary run leaves cases out"];
+    /// Our runner wants one case with nothing planted, and the test takes that for a name that somebody left behind. So no new program is
+    /// ever ready.
+    NobodyMeansACaseAlone => ["carrick-ladder a_case_that_somebody_left_behind_is_an_error" says "a case alone"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -195,12 +198,16 @@ carrick_wire::mistakes! {
         says "git has no such files"];
     /// A crate that only tests use changes, and only its own tests count.
     OnlyItsOwnTestsCount => ["carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// Somebody wants to try only the mistakes that a change is about, and waits for an hour.
+    EverythingIsNear => ["carrick-ladder reach::tests::a_change_is_about_some_of_what_it_reaches" says "it is about these"];
     /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
     /// The runner says a test which case is alone, and the test still tries only some of it.
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
+    /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.
+    AllCpusAreOneCount => ["carrick-ladder a_program_alone_may_miss_many_places" says "one CPU hides it"];
     /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
     OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
     /// A new program goes wrong alone, and all is well because the others did it right before.
@@ -209,6 +216,12 @@ carrick_wire::mistakes! {
     NobodyKnowsWhoIsNew => ["carrick-ladder reach::tests::a_change_of_facts_names_its_program" says "who has changed"];
     /// `ready.sh` calls a head ready that hasn't its base in it, so somebody reviews what never lands like that.
     AnOldBaseWillDo => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "an old base"];
+    /// Somebody goes on working while `ready.sh` runs. So its tests see other files than the review will, and it says "ready" all the same.
+    OnlyTheBeginningCounts => ["carrick-ladder ready::tests::whoever_goes_on_working_hears_of_it" says "somebody has gone on"];
+    /// It says nothing of the tests that this machine doesn't run.
+    NobodyMissesATest => ["carrick-ladder ready::tests::what_nobody_has_run_is_named" says "a test for another machine"];
+    /// It says that all is well with a new program, and not which of its places nobody has tried.
+    AllOfItWasTried => ["carrick-ladder ready::tests::what_nobody_has_run_is_named" says "a place that nobody got to"];
     /// It checks files that nobody has committed, and the pull request hasn't got them.
     TheRestIsForgotten => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "what nobody has committed"];
     /// A case without a record is ready for its review.

@@ -12,7 +12,7 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
-    use carrick_ladder::named::{alone_too, case_of, healthy, never_run};
+    use carrick_ladder::named::{LEFT_OUT, alone_too, case_of, healthy, never_run, who_tries_some};
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
@@ -75,6 +75,7 @@ fn main() -> ExitCode {
         what: asked,
         since,
         all: try_all,
+        near,
     } = match Asked::read(env::args().skip(1)) {
         Ok(asked) => asked,
         Err(why) => {
@@ -96,10 +97,36 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let alone = match &reached {
+    let far = |why: &Option<Why>| why.as_ref().is_some_and(|why| !why.is_near());
+    let left_to_others = reached
+        .iter()
+        .flatten()
+        .filter(|why| near && far(why))
+        .count();
+    let reached = reached.map(|mut reached| {
+        reached
+            .iter_mut()
+            .filter(|why| near && far(why))
+            .for_each(|why| *why = None);
+        reached
+    });
+    // Whatever a batch brings has had this in its own pull request.
+    let new = match &change {
+        Some(change) if !try_all => change.programs(),
+        _ => Vec::new(),
+    };
+    let mut alone = match &reached {
         Some(reached) if !try_all => left_alone(&all, reached, &tests),
         _ => Vec::new(),
     };
+    if near && !new.is_empty() {
+        // No mistake that is left may name these, and a new program needs them.
+        alone.extend(
+            who_tries_some()
+                .filter(|test| !alone.contains(test))
+                .collect::<Vec<_>>(),
+        )
+    }
     // Without a commit it's empty, and then each of them is tried.
     let reached = reached.into_iter().flatten();
     let reached: BTreeMap<&str, Option<Why>> = all
@@ -192,6 +219,12 @@ fn main() -> ExitCode {
             ),
         }
     }
+    if left_to_others > 0 {
+        println!(
+            "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. GitHub \
+             tries them"
+        )
+    }
     let ours = part.unwrap_or(Part::All);
     let all = share(all, ours, SLOW);
     // The parts share these too.
@@ -276,16 +309,17 @@ fn main() -> ExitCode {
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
-    // Whatever a batch brings has had this in its own pull request.
-    let new = match &change {
-        Some(change) if !try_all => change.programs(),
-        _ => Vec::new(),
-    };
     let arch = TargetArch::host().expect("our programs run on this CPU");
     let run = |test: &str, plant: Option<&str>| -> Ran {
         if plant.is_none() {
             return healthy(&alone_too(test, &new, arch), |case| {
-                run_built(&binaries, test, None, case, &cargo, &[], LIMIT.time())
+                // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
+                let limit = if case.is_some() {
+                    LIMIT.time() * 4
+                } else {
+                    LIMIT.time()
+                };
+                run_built(&binaries, test, None, case, &cargo, &[], limit)
             });
         }
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
