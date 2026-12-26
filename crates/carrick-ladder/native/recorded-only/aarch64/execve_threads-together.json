@@ -1,0 +1,42 @@
+{
+  "program": "execve_threads",
+  "arch": "aarch64",
+  "program_sha256": "4fa217fa3c86a1de762b7da21cf076c2aef1fda8ce59c6ac3160600fda29c584",
+  "args": [
+    "together"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 884,
+  "stdout_sha256": "adaee39acaeca1f824b47996763adad84d8c4bce52321a06fa48d8906c68f6e5",
+  "stdout": "two threads run another program at once\n  so often there was one new program 25\n  so often it has ended with the new program's 4 25\n  so often otherwise 0\none does, and another one ends\n  so often there was one new program 25\n  so often it has ended with the new program's 4 25\n  so often otherwise 0\none does, and another one makes threads\n  so often there was one new program 25\n  so often it has ended with the new program's 4 25\n  so often otherwise 0\none does, and another one ends the process with 7\n  so often a new program has ended with 4, or there was none and it has ended that way 25\n  so often otherwise 0\none does, and another one kills the process\n  so often a new program has ended with 4, or there was none and it has ended that way 25\n  so often otherwise 0\none does, and another one makes processes\n  so often the new program had them, and each has ended with 0 25\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9ab1761ed110ace84cc9b02fae5b48cf16ec7a16bab3f7fd4afb9a7187084684",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      129,
+      172,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
