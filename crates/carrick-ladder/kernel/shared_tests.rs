@@ -9,7 +9,7 @@ use crate::{
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
 use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{Allowed, MapError, NoFork, Ref, TouchError};
+use carrick_mem::{Allowed, Goes, MapError, NoFork, Ref, TouchError};
 use carrick_wire::Count;
 use core::{
     array,
@@ -97,7 +97,7 @@ fn place(page: usize) -> UserVa {
     va(HERE + (page * PAGE) as u64)
 }
 pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
-    match space.duplicate(&mut cx.at, &cx.me, |_| true) {
+    match space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),

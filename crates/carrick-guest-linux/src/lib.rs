@@ -53,6 +53,7 @@ pub mod mistakes;
 mod open;
 mod paths;
 mod pipe;
+mod prctl;
 mod process;
 mod read;
 mod regs;

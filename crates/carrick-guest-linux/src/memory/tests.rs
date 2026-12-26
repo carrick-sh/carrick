@@ -148,6 +148,46 @@ fn a_mistake_with_a_file_is_linuxs() {
     })
 }
 
+/// A process says that it gets no new code. A file can still be code, but nobody may write to that, and a page that wasn't code never
+/// becomes it. What a file has against any mapping comes first: the null device and a pipe have no pages. Linux 7.0 says EPERM about
+/// the pipe.
+#[test]
+fn a_file_brings_no_new_code() {
+    const RUN: u32 = 4;
+    const ALL: u32 = READ | WRITE | RUN;
+    alone("memory::tests::a_file_brings_no_new_code", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let its = |at, rights, flags, fd| maps(at, P, rights, flags | FIXED, fd, 0);
+        let there = |page: u32| i64::from(FREE + page * P);
+        let refused = no(Errno::EACCES);
+        let steps = [
+            (call(SYS_PRCTL, [65, 1]), 0),
+            (call(SYS_OPEN, [path, 0]), FILE.into()),
+            (call(SYS_PIPE2, [DATA + 1024, 0]), 0),
+            (its(FREE, READ, PRIVATE, FILE), there(0)),
+            (its(FREE + P, READ | RUN, PRIVATE, FILE), there(1)),
+            (its(FREE + 2 * P, READ | RUN, SHARED, FILE), there(2)),
+            (its(FREE + 3 * P, ALL, PRIVATE, FILE), refused),
+            (its(FREE + 3 * P, ALL, PRIVATE, NULL), no(Errno::ENODEV)),
+            (its(FREE + 3 * P, ALL, PRIVATE, 4), no(Errno::ENODEV)),
+            (its(FREE + 3 * P, ALL, 0, FILE), no(Errno::EINVAL)),
+            (call(SYS_MPROTECT, [FREE, P, READ | RUN]), refused),
+            (call(SYS_MPROTECT, [FREE + P, P, READ | RUN]), 0),
+            (call(SYS_MPROTECT, [FREE + P, P, ALL]), refused),
+        ];
+        let mut host = boot_on(1);
+        let image = numbers(1280);
+        let mapped = host.map_image(image.file());
+        let payload = program(&steps.map(|(step, _)| step), &texts.0);
+        let (_, answers) = runs_in(&mut host, Some(&mapped), 1, &payload);
+        for (n, ((step, want), was)) in steps.iter().zip(&answers).enumerate() {
+            assert_eq!(was, want, "step {n}: {step:?}")
+        }
+        stop(host)
+    })
+}
+
 /// The kernel copies to and from a file's pages for the program. It goes the same way as the program itself: a page is copied
 /// before anybody writes there, and nothing is behind the last one. The file stays as it is, and it stays when it's closed.
 #[test]
