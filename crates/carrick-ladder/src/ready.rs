@@ -575,6 +575,7 @@ mod tests {
             tests: TESTS,
             only_on: None,
             only_waits: None,
+            soft_misses: None,
             list: "",
         }];
         let open = unnamed(&since.new, &ALL);

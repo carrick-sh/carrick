@@ -238,6 +238,9 @@ carrick_wire::mistakes! {
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
     /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.
     AllCpusAreOneCount => ["carrick-ladder a_program_alone_may_miss_many_places" says "one CPU hides it"];
+    /// Our own arm64 CPU goes through all cases of a test that runs each of them many times. That takes longer than the test may, so
+    /// nobody tries its mistakes there.
+    OurOwnCpuTriesAll => ["carrick-ladder named::tests::our_own_cpu_has_no_time_for_all" says "it takes more than its 12 minutes"];
     /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
     OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
     /// A new program goes wrong alone, and all is well because the others did it right before.

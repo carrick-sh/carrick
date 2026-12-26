@@ -12,7 +12,9 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
-    use carrick_ladder::named::{LEFT_OUT, alone_too, case_of, healthy, never_run, who_tries_some};
+    use carrick_ladder::named::{
+        LEFT_OUT, alone_too, case_of, few_on_soft_arm64, healthy, never_run, who_tries_some,
+    };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
@@ -351,8 +353,12 @@ fn main() -> ExitCode {
     };
     let arch = TargetArch::host().expect("our programs run on this CPU");
     let run = |test: &str, plant: Option<&str>| -> Ran {
+        let few = match on_soft {
+            true => few_on_soft_arm64(test, &all),
+            false => Vec::new(),
+        };
         if plant.is_none() {
-            return healthy(&alone_too(test, &new, arch), |case| {
+            return healthy(&few, &alone_too(test, &new, arch), |case| {
                 // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
                 let limit = if case.is_some() {
                     LIMIT.time() * 4
@@ -365,6 +371,7 @@ fn main() -> ExitCode {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);
+        let case = case.or(few.first().map(|case| case.name));
         run_built(&binaries, test, plant, case, &cargo, &[], LIMIT.time())
     };
     let broken = check_healthy(&alone, &run);

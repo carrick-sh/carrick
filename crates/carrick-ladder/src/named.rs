@@ -197,10 +197,35 @@ pub fn who_tries_some() -> impl Iterator<Item = &'static str> {
 pub fn has_time_for_all(only: Option<&str>) -> bool {
     only.is_some() && !wrong!(ChanceDecidesAboutOneAlone)
 }
-/// Runs a test with nothing planted: all of its cases, and then each of these alone. The first run that doesn't pass is the last one.
-pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
-    let mut all = run(None);
-    for case in alone {
+/// `again` has children and pipes, runs another program, and says what has come of all that. So each mistake shows there whose list
+/// names no other case.
+const KNOWS_BEST: &str = "again";
+/// The only cases that this test has the time for on our own arm64 CPU. None if it goes through all of them there too.
+///
+/// A test that tries only some places of each case still runs each program many times, and there that takes more than its 12 minutes.
+/// So it goes through one that knows best, and through those that these lists name.
+pub fn few_on_soft_arm64(test: &str, lists: &[Planted]) -> Vec<&'static Case> {
+    let by = BY_CASE.iter().find(|by| by.test == test);
+    let by = by.filter(|by| by.tries == Tries::Some && !wrong!(OurOwnCpuTriesAll));
+    let mut cases = by.map_or(Vec::new(), |by| (by.cases)(TargetArch::Aarch64));
+    let its = lists.iter().flat_map(|mistake| mistake.tests);
+    let its = its.filter(|witness| witness.test == test);
+    let its = its.filter_map(|witness| Spot::of(case_of(witness)?));
+    let named: Vec<_> = its.map(|spot| spot.case).collect();
+    cases.retain(|case| case.name == KNOWS_BEST || named.iter().any(|name| name == case.name));
+    // The sort leaves the others where they are.
+    cases.sort_by_key(|case| case.name != KNOWS_BEST);
+    cases
+}
+/// Runs a test with nothing planted: all of its cases, or only the `few` that it has the time for, and then each of the others alone.
+/// The first run that doesn't pass is the last one.
+pub fn healthy(few: &[&Case], alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
+    let (first, few) = match few {
+        [] => (None, few),
+        [first, others @ ..] => (Some(first.name), others),
+    };
+    let mut all = run(first);
+    for case in few.iter().chain(alone) {
         if all.how != How::Passed {
             break;
         }
@@ -477,9 +502,9 @@ mod tests {
     fn the_last_run_alone_can_be_the_bad_one() {
         let alone = |name| slice_2(TargetArch::X86_64).find(|case| case.name == name);
         let alone = ["forks", "heirs"].map(|name| alone(name).expect("a case"));
-        let runs = |bad: Option<&str>| {
+        let runs = |few: &[&Case], bad: Option<&str>| {
             let cases = RefCell::new(Vec::new());
-            let ran = healthy(&alone, |case| {
+            let ran = healthy(few, &alone, |case| {
                 cases.borrow_mut().push(case.map(str::to_owned));
                 Ran {
                     how: match case == bad {
@@ -492,17 +517,59 @@ mod tests {
             });
             (ran, cases.into_inner().len())
         };
-        let (ran, count) = runs(Some("nobody"));
+        let (ran, count) = runs(&[], Some("nobody"));
         assert_eq!((ran.how, count), (How::Passed, 3));
         assert_eq!(ran.took.as_secs(), 3);
-        let (ran, count) = runs(Some("heirs"));
+        let (ran, count) = runs(&[], Some("heirs"));
         assert_eq!((ran.how, count), (How::Failed, 3), "nobody hears of it");
         assert_eq!(ran.said, "heirs alone:\nits words");
         // Nobody can make it good again.
-        let (ran, count) = runs(None);
+        let (ran, count) = runs(&[], None);
         assert_eq!((ran.how, count), (How::Failed, 1));
-        let (ran, count) = runs(Some("forks"));
-        assert_eq!((ran.how, count), (How::Failed, 2))
+        let (ran, count) = runs(&[], Some("forks"));
+        assert_eq!((ran.how, count), (How::Failed, 2));
+        // Where there is no time for all of them, nobody runs all of them.
+        let few = few_on_soft_arm64(STUMBLES, &[]);
+        let (ran, count) = runs(&few, None);
+        assert_eq!((ran.how, count), (How::Passed, 3));
+        let (ran, count) = runs(&few, Some(KNOWS_BEST));
+        assert_eq!((ran.how, count), (How::Failed, 1))
+    }
+
+    #[test]
+    fn our_own_cpu_has_no_time_for_all() {
+        let list = |says| Planted {
+            name: "a::Mistake",
+            list: "",
+            tests: vec![by(STUMBLES, says), by(MANUAL, "heirs: not as on Linux")].leak(),
+            only_on: None,
+            only_waits: None,
+            soft_misses: None,
+        };
+        let lists = [
+            "again at Clone: not as on Linux",
+            "becomes at Execve: nobody has said it",
+            OF_ALL,
+        ]
+        .map(list);
+        let few = |test, lists: &[Planted]| -> Vec<_> {
+            let cases = few_on_soft_arm64(test, lists);
+            cases.iter().map(|case| case.name).collect()
+        };
+        assert_eq!(
+            few(STUMBLES, &lists),
+            ["again", "becomes"],
+            "it takes more than its 12 minutes"
+        );
+        let waits = "carrick-ladder every_wait_may_take_a_while";
+        assert_eq!(
+            few(waits, &lists),
+            ["again"],
+            "it takes more than its 12 minutes"
+        );
+        // Those have the time, or no cases.
+        assert_eq!(few(MANUAL, &lists), [""; 0]);
+        assert_eq!(few("carrick-ladder thousand", &lists), [""; 0])
     }
 
     #[test]
