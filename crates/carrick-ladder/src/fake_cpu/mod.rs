@@ -409,8 +409,13 @@ impl Machine {
     }
     /// Every CPU rests, and only a host can change that. If the clock stands still, that goes for alarms too.
     fn waits_for_a_host(&self, power: &Power) -> bool {
-        // The alarms come first, as in `look_around`.
-        let alarm = self.stands().is_none() && self.cpus.iter().any(|one| one.alarm().is_some());
+        // The alarms come first, as in `look_around`, except on a CPU that the host is holding.
+        let alarm = self.stands().is_none()
+            && self
+                .cpus
+                .iter()
+                .enumerate()
+                .any(|(i, one)| power.held[i].is_none() && one.alarm().is_some());
         let all_rest = if cfg!(miri) {
             self.all_asleep(power)
         } else {
@@ -491,7 +496,9 @@ impl Machine {
         *alarm = None;
         one.head.pending.fetch_or(CpuHead::ALARM, Release);
         drop(alarm);
-        self.interrupt(one)
+        self.interrupt(one);
+        let _power = self.power();
+        self.over.notify_one();
     }
     /// A CPU's clock, on a thread of its own: an alarm also interrupts a CPU that is busy.
     fn tick(&self, one: &One) {

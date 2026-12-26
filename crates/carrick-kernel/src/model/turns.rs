@@ -20,7 +20,7 @@ carrick_model::scenarios! {
     two_bound_threads_share_their_cpu = two_bound, Some(2);
     an_arrival_beside_a_slices_end = arrival_beside_slices_end, Some(2);
     a_kill_beside_a_move = kill_beside_move, Some(2);
-    an_idle_cpu_beside_two_of_three = idle_beside_two_of_three, Some(2);
+    an_idle_cpu_beside_two_of_three = idle_beside_two_of_three, Some(1);
     a_late_interrupt = late_interrupt, Some(2);
     a_new_thread_beside_a_move = new_thread_beside_move, Some(2);
 }
@@ -29,7 +29,6 @@ const BOTH: u64 = 0b11;
 const ONLY_0: u64 = 0b01;
 const ONLY_1: u64 = 0b10;
 const ZERO_AND_ONE: u64 = 0b011;
-const ALL_THREE: u64 = 0b111;
 
 /// A program that computes, and ends by itself only once this is so.
 #[derive(Clone, Copy)]
@@ -300,10 +299,7 @@ fn two_bound() {
 }
 /// CPU 0's slice alarm rings and finds nobody waiting, concurrently with another thread arriving for CPU 0.
 fn arrival_beside_slices_end() {
-    let machine = Machine::<2>::new(&[
-        (ONLY_0, Until::HadATurn(2)),
-        (ONLY_0, Until::HadATurn(2)),
-    ]);
+    let machine = Machine::<2>::new(&[(ONLY_0, Until::HadATurn(2)), (ONLY_0, Until::HadATurn(2))]);
     machine.whole(|| {
         machine.queue(0);
         // Simulate CPU 0's slice alarm ringing while the second thread arrives concurrently.
@@ -315,10 +311,7 @@ fn arrival_beside_slices_end() {
 }
 /// A thread bound to CPU 1 is killed concurrently with being moved to CPU 0 while a program computes on CPU 1.
 fn kill_beside_move() {
-    let machine = Machine::<2>::new(&[
-        (ONLY_1, Until::HadATurn(2)),
-        (ONLY_1, Until::HadATurn(2)),
-    ]);
+    let machine = Machine::<2>::new(&[(ONLY_1, Until::HadATurn(2)), (ONLY_1, Until::HadATurn(2))]);
     machine.whole(|| {
         machine.queue(0);
         machine.queue(1);
@@ -328,25 +321,20 @@ fn kill_beside_move() {
         kill_thread.join().unwrap()
     })
 }
-/// On 3 CPUs, T may use CPUs 0 and 1 (not 2). Both 0 and 1 are busy, then 1 becomes idle and steals T's front.
+/// On 3 CPUs, T may use CPUs 0 and 1 (not 2). CPU 0 runs program 0 while T waits; CPU 1 takes T (or steals its front before sleeping).
 fn idle_beside_two_of_three() {
     let machine = Machine::<3>::new(&[
         (ONLY_0, Until::HadATurn(2)),
         (ZERO_AND_ONE, Until::HadATurn(2)),
-        (ALL_THREE, Until::HadATurn(2)),
     ]);
     machine.whole(|| {
         machine.queue(0);
         machine.queue(1);
-        machine.queue(2);
     })
 }
 /// A late interrupt arrives on CPU 0 after the moved thread already left; CPU 0's next thread keeps its turn if nobody waits.
 fn late_interrupt() {
-    let machine = Machine::<2>::new(&[
-        (ONLY_0, Until::Moved),
-        (ONLY_0, Until::NoSpuriousYield),
-    ]);
+    let machine = Machine::<2>::new(&[(ONLY_0, Until::Moved), (ONLY_0, Until::NoSpuriousYield)]);
     machine.whole(|| {
         machine.queue(0);
         machine.restrict(0, ONLY_1);

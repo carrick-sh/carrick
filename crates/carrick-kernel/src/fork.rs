@@ -120,6 +120,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         let begin = Begin::Copy(regs, copied);
         let child = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
+        // Copy the maker's affinity mask BEFORE the child can be found or started (review point 2).
+        let allowed = self.thread().allowed(&mut self.at);
+        child.restrict(&mut self.at, allowed);
         Ok(ForkReady {
             parent: self.thread(),
             child,
@@ -145,6 +148,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         let id = kernel.next_id(&mut self.at);
         let begin = Begin::Copy(regs, copied);
         let thread = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
+        // Copy the maker's affinity mask BEFORE the thread can be found or started (review point 2).
+        let allowed = self.thread().allowed(&mut self.at);
+        thread.restrict(&mut self.at, allowed);
         if !wrong!(ASiblingIsAChilds) {
             thread.errand.is_beside(&self.thread().errand)
         }
