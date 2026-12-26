@@ -4,6 +4,8 @@
 
 #[cfg(not(target_os = "none"))]
 pub mod alone;
+#[cfg(not(target_os = "none"))]
+pub mod ask;
 pub mod barrier;
 #[cfg(not(target_os = "none"))]
 pub mod cpus;
@@ -19,6 +21,8 @@ pub mod fake_cpu;
 pub mod folder;
 #[cfg(not(target_os = "none"))]
 pub mod forms;
+#[cfg(not(target_os = "none"))]
+pub mod gets_on;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;

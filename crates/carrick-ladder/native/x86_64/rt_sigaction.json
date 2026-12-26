@@ -1,7 +1,7 @@
 {
   "program": "rt_sigaction",
   "arch": "x86_64",
-  "program_sha256": "2bc3f6c13725e82a33cbb2759cc9541009ff39c99bc593302adda9c6263e87e8",
+  "program_sha256": "7a538abdb71a40b1e054711a683997be075f7020e436e9c48e8e3763d9104ede",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "aa6d49464561d518fec1d6326234ef3a66df0fb373664f0b52b5b46a8eeb5a32",
+    "by_sha256": "bba1519397560238f6950f15d25247ef329c9b594bb2b3384cf27c68a8f7ede0",
     "noticed": [
       1,
       13

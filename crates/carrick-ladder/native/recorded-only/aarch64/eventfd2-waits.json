@@ -1,0 +1,43 @@
+{
+  "program": "eventfd2",
+  "arch": "aarch64",
+  "program_sha256": "d99c944dd35e105ef844f95819133c9befde8633b32e3098776fc0b5c4d675ff",
+  "args": [
+    "waits"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 562,
+  "stdout_sha256": "bd35f697fdd8615c4260090bc341d46a9ea4d5cbb51c71cf5733c829a8d932d8",
+  "stdout": "nothing is in it, and a child writes\n  read 8\n      and gives 3\n  poll 1\n    read 8\n      and gives 4\nit's full, and a child reads\n  write 8\n    read 8\n      and gives 2\n  poll 4\ntwo children wait, and get one each: EFD_SEMAPHORE, and 2\n  one has read 1\n  one has read 1\n  poll 0\ntwo children wait: 5, and later 5 again\n  one has read 5\n  one has read 5\n  poll 0\na handler hears a signal again and again\n  read, without SA_RESTART -4\n  write -4\n  read, with SA_RESTART 8\n    it gives 7\nsomebody stops it again and again, and it goes on each time\n  it has read 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8ae467a4c9203bc731526f109d1d6e2a9077fd02f42a11d50895480af6ca3830",
+    "noticed": [
+      19,
+      57,
+      63,
+      64,
+      73,
+      101,
+      124,
+      129,
+      134,
+      135,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

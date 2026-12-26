@@ -1,0 +1,44 @@
+#!/bin/sh
+# Stands in for GitHub's own program in `tests/ask_linux.rs`. It answers as that does, and writes down what it was asked.
+echo "$*" >>"$ROOM/asked"
+commit=$(git rev-parse HEAD)
+case "$*" in
+"api repos/carrick-sh/carrick/commits/$commit --jq .sha")
+    [ "${SAYS-}" != "not pushed" ] || { echo "gh: No commit found for SHA: $commit (HTTP 422)" >&2; exit 1; }
+    echo "$commit"
+    ;;
+"workflow run "*)
+    case ${SAYS-} in
+    "no right") echo "HTTP 403: Resource not accessible by integration" >&2; exit 1 ;;
+    "an old gh") ;;
+    *) echo https://github.com/carrick-sh/carrick/actions/runs/777 ;;
+    esac
+    ;;
+*"/workflows/ask-linux.yml/runs?"*)
+    echo x >>"$ROOM/searched"
+    # Its run begins a moment later.
+    case "${SAYS-} $(wc -l <"$ROOM/searched" | tr -d ' ')" in
+    "nobody asked "* | *" 1") ;;
+    *) echo 777 ;;
+    esac
+    ;;
+*/runs/777/jobs*) printf '1 completed ask (ubuntu-24.04)\n2 completed ask (ubuntu-24.04-arm)\n' ;;
+*/jobs/1/logs) echo "the log of x86-64" ;;
+*/jobs/2/logs) echo "the log of arm64" ;;
+*"/runs/777 --jq "*)
+    # So that a second question can get another answer.
+    echo x >>"$ROOM/looked"
+    [ "${SAYS-}" != "another commit" ] || commit=0123456789012345678901234567890123456789
+    case "$*" in
+    *head_repository*) echo "carrick-sh/carrick carrick-sh/carrick main 0123456789 somebody .github/workflows/ask-linux.yml $commit" ;;
+    *)
+        case "${SAYS-} $(wc -l <"$ROOM/looked" | tr -d ' ')" in
+        "never answers "* | *" 1") echo "HTTP 502" >&2; exit 1 ;;
+        *" 2") echo "in_progress null https://page $commit" ;;
+        *) echo "completed ${CONCLUSION-success} https://page $commit" ;;
+        esac
+        ;;
+    esac
+    ;;
+*) echo "nobody expects: gh $*" >&2; exit 9 ;;
+esac

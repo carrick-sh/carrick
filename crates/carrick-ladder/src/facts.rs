@@ -241,7 +241,7 @@ pub const ABORTS: End = faults(11);
 pub struct Works {
     pub call: Call,
     /// What it may do if there is no memory for one thing that it wants. If a page of its program is missing, the program ends,
-    /// whichever call that is.
+    /// whichever call that is, unless it may have done [`Came::Fewer`].
     pub without_memory: &'static [Came],
     pub why: &'static str,
 }
@@ -265,10 +265,13 @@ pub enum Came {
     EndedBefore,
     /// A call has said ENOMEM.
     Refused,
-    /// The call answers what it always does. It had asked for memory in case it needs some.
+    /// The call answers what it always does. It had asked for memory in case it needs some, or somebody gave some back for it.
     Nothing,
     /// The call did a part of it and said how much that is.
     Part,
+    /// A page of the program was missing after some bytes had come. The call has said how many, and the next one gets the rest. So
+    /// a program that goes on until it has all of them does what it always does.
+    Fewer,
     /// A thread has queued, and gone on.
     Queued,
     /// The thread had to wait there anyway, for something that wasn't there yet.

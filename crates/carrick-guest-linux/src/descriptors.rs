@@ -13,7 +13,7 @@ use carrick_linux_abi::{
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
 use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
-use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
+use carrick_sync::{At, Drain, Law, Level, Locked, Mutex, ObjectL, PositionL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
 
@@ -28,8 +28,9 @@ pub(crate) struct OpenFile<S: Sys> {
     kept: Kept,
 }
 pub(crate) enum What<S: Sys> {
-    /// null(4)
-    Null,
+    /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
+    /// same one.
+    Null(Option<Node<S>>),
     /// The program's standard input, from the host.
     Input(Ref<Stream<S>>),
     /// Its standard output or its error output, to the host.
@@ -39,7 +40,9 @@ pub(crate) enum What<S: Sys> {
     Writing(Writing<S>),
     /// Something in an image, and where the next read of it begins.
     File(Node<S>, Locked<Next, ObjectL, S>),
-    Folder(Node<S>, Locked<Next, ObjectL, S>),
+    /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
+    /// on Linux: [`in_turn`](crate::folders::in_turn).
+    Folder(Node<S>, Mutex<Next, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
     Place(Node<S>),
 }
@@ -78,7 +81,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null | What::Input(_) | What::Output(_) => {}
+            What::Null(_) | What::Input(_) | What::Output(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -137,21 +140,25 @@ impl<S: Sys> OpenFile<S> {
 }
 
 impl<S: Sys> OpenFile<S> {
-    /// For fstat(2). `None` for what is in an image: nobody has written that yet (3.7).
-    pub(crate) fn info(&self) -> Option<FileInfo> {
-        Some(match &self.what {
-            What::Null => the_null_device(),
+    /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
+    pub(crate) fn info(&self) -> Result<FileInfo, &Node<S>> {
+        Ok(match &self.what {
+            What::Null(None) => the_null_device(),
+            What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
-            What::File(..) | What::Folder(..) | What::Place(_) => return None,
+            What::File(node, _)
+            | What::Folder(node, _)
+            | What::Place(node)
+            | What::Null(Some(node)) => return Err(node),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
             // Whoever reads or writes there never waits.
-            What::Null | What::File(..) | What::Folder(..) => PollEvent::IN
+            What::Null(_) | What::File(..) | What::Folder(..) => PollEvent::IN
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),

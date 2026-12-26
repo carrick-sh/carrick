@@ -3,7 +3,8 @@ carrick_wire::mistakes! {
     /// What a thread's role has dropped is still there when its process's role ends, and so is the program's memory.
     ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 13924"];
     /// A process is over, and its space isn't.
-    ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order"
+        says "LEAVE: a space goes, and a program still has it"];
     /// Somebody sees that a process is closed, and its role hasn't ended.
     ClosedBeforeItsRoleEnds => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// Somebody sees that a process is closed, and what its role has dropped is still there.
@@ -66,9 +67,37 @@ carrick_wire::mistakes! {
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children, on 1 CPUs (exec)",
         "carrick-ladder nothing_is_left_of_two_thousand_old_programs" says "often: not as on Linux"];
+    /// A child ends in its parent's memory, and doesn't give it back. The parent sleeps for ever.
+    AnExitKeepsTheLoan => [
+        "carrick-kernel model::lends::many::a_child_leaves" says "a thread sleeps for ever",
+        "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
+    /// The same when it becomes another program.
+    AnExecKeepsTheLoan => [
+        "carrick-kernel model::lends::one::a_child_becomes_another" says "a thread sleeps for ever",
+        "carrick-ladder vfork::an_execve_gives_the_memory_back"
+            says "the new program and its parent run beside each other"];
+    /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
+    /// is one too many.
+    ABorrowerIsntCounted => ["carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
+        says "a program lets go of a space twice"];
+    /// A program becomes another one, and still counts as one that has its old space.
+    AnOldSpaceStaysCounted => ["carrick-ladder vfork::an_execve_gives_the_memory_back"
+        says "LEAVE: a space goes, and a program still has it"];
+    /// A program was refused a page, and lets go of a space that another one still has. Whoever is next in line is refused at once, and a
+    /// pipe's pages come back a moment later.
+    TheNoteGoesWithTheSpace => [
+        "carrick-ladder vfork::a_refused_borrowers_pipe_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))",
+        "carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
+    /// The same, but with all that the program had, and only its stack comes back later.
+    TheNoteGoesBeforeTheStack => ["carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next"
+        says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
+    /// A program was refused a page, and ends as the last one in its space, but a CPU still has that. Whoever wants a page next is refused,
+    /// and all the program's pages come back a moment later.
+    TheSpaceGetsNoNote => ["carrick-ladder an_end_waits_for_a_cpu_that_has_the_space"
+        says "nobody waits for a CPU that has the space"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
-        says "failed: halt 0 (done="];
+        says "LEAVE: a space goes, and a program still has it"];
     /// A program has become another one, and its process could never have a second thread again.
     NobodyMissesAReopen => ["carrick-ladder a_process_has_to_be_reopened"
         says "failed: halt 0 (done="];

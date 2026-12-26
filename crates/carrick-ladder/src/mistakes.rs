@@ -1,5 +1,10 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A machine is stuck if a program takes long, whatever it does meanwhile. On a busy host some take very long.
+    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on"];
+    /// A program makes calls again and again, and a test waits for it for ever.
+    ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
+        says "it calls again and again"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -130,6 +135,10 @@ carrick_wire::mistakes! {
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
+    /// A test is ignored on arm64 Linux with no word about it, and the only job that has such a CPU is green.
+    NobodySaysWhy => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says why"];
+    /// That job is green whatever its tests ignore.
+    AnyoneMayBeIgnored => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says a word"];
     /// A case that is too slow for our own arm64 CPU is gone, and its name still stands there.
     ASlowOneIsNoCase => ["carrick-ladder whoever_is_too_slow_is_a_case" says "no case has these names"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
@@ -150,6 +159,24 @@ carrick_wire::mistakes! {
     /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
     ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
         says "renamed"];
+    /// Somebody mistypes the name of a program that they want a record of. Nobody is asked, and the answer is that all is well.
+    AnUnknownNameIsFine => ["carrick-ladder ask::tests::a_name_that_nobody_has_is_an_error"
+        says "assertion `left == right` failed"];
+    /// The record of a case in a child of process 1 has a name of its own, and no test knows who that is.
+    NobodyAsksAboutAChild => ["carrick-ladder ask::tests::somebody_asks_about_each_name"
+        says "nobody asks Linux about"];
+    /// A run asked about no case at all, and there is no new record. That looks as if Linux had said what the records say.
+    NobodyWasAsked => ["carrick-ladder take::tests::a_log_has_its_records" says "something is wrong"];
+    /// A pull request has a program without a record, and its checks are green: whoever comes for new records is glad about them, and
+    /// here everybody is.
+    NobodyMissesARecord => ["carrick-ladder ask::tests::a_new_record_is_fine_only_for_whoever_came_for_it"
+        says "These have no record in the tree yet"];
+    /// Linux says something else than a record, and the run is green.
+    AnotherAnswerIsFine => ["carrick-ladder ask::tests::another_answer_is_a_mistake_in_every_run"
+        says "it ended with 3"];
+    /// A record is damaged, and the test says that there is none yet and that somebody should ask Linux.
+    AWrongRecordIsMissing => ["carrick-ladder a_missing_record_isnt_a_wrong_one"
+        says "this record is wrong, and not missing"];
     /// A job on GitHub lets each crash start a program, and the machine runs out of memory.
     ACrashMayStartAProgram => ["carrick-ladder crash::tests::a_job_stops_it_first" says "nobody stops it"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.

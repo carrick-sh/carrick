@@ -81,6 +81,21 @@ carrick_wire::mistakes! {
         says "left: Some((2, Ended(End { how: OutOfMemory"];
     /// A program that was refused a page has gone, with all its memory, and nobody says so. Whoever comes after it waits for ever.
     NobodySaysThatItsGone => ["carrick-ladder one_ends_after_the_other" says "left: Some((2, Loaded))"];
+    /// A program was refused a page, and another one still has its space. Whoever is next in line waits until that has gone too.
+    TheNoteWaitsForASharedSpace => ["carrick-ladder vfork::nobody_waits_for_a_memory_that_lives_on"
+        says "left: Some((2, Loaded))"];
+    /// A program was refused a page, and nobody else has its space. But a CPU hasn't let go of that yet, and whoever is next in line
+    /// doesn't wait for it.
+    TheLastKeepsTheNote => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space"
+        says "no memory, and a space was on its way",
+        "carrick-kernel model::memory::one::a_cpu_still_has_the_space"
+            says "no memory, and a space was on its way"];
+    /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
+    /// the last.
+    TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
+        says "LEAVE: a space goes, and a program still has it",
+        "carrick-kernel model::memory::one::two_programs_let_go_of_a_space"
+            says "LEAVE: a space goes, and a program still has it"];
     /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
     WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
         says "PAGE: a program that ends for want of memory asks for more",
@@ -323,6 +338,9 @@ carrick_wire::mistakes! {
         says "pages with others, and alone"];
     /// Somebody looks for such pages in one space, and the others keep theirs.
     OnlyTheFirstSpaceGivesBack => ["carrick-ladder unused::every_program_gives_them_back" says "pages that came back"];
+    /// Whoever looks for unused pages waits for a space's list, and still has the space before it. Everybody in line for memory may wait for
+    /// that one, and one of them may have the list.
+    ALookKeepsTheSpaceBefore => ["carrick-ladder unused::a_look_has_one_space_at_a_time" says "a space that somebody has looked through keeps"];
     /// A page that a child has too can't go yet, and nobody looks at it ever again.
     AHeldPageIsForgotten => ["carrick-ladder unused::what_a_child_has_too_stays" says "pages that came back"];
     /// The same goes for one that a child has got with its list.
@@ -527,11 +545,13 @@ carrick_wire::mistakes! {
         "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
         "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
     /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
-    AForkKeepsItsCpu => ["carrick-ladder a_long_fork_gives_way"
-        says "a long fork gives way"];
+    AForkKeepsItsCpu => [
+        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way",
+        "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after"];
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
-    ATouchGoesOnBesideAFork => ["carrick-ladder rows::a_child_sees_one_moment"
-        says "a child sees a write without the one before it"];
+    ATouchGoesOnBesideAFork => [
+        "carrick-ladder rows::a_child_sees_one_moment" says "a child sees a write without the one before it",
+        "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
