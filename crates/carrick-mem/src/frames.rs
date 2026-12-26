@@ -1239,13 +1239,13 @@ impl<S: Sys> Frames<S> {
     }
     /// Marks a shared list frame as having left-behind pages. Returns [`Marked::Alone`] if the other owner dropped
     /// concurrently so the caller notifies [`Frames::more_unused`]; otherwise [`Word::MARKED`] is set while shared.
-    pub(crate) fn mark_list(&self, frame: Frame) -> Marked {
-        mark_list_word(self.count_of(frame))
+    pub(crate) fn mark_list(&self, list: &ListCount<S>) -> Marked {
+        mark_list_word(self.count_of(list.frame))
     }
     /// One less has a shared list. True if that was the last one; if a marked list dropped from 2 to 1, notes that this CPU
     /// made it unshared so waiters in line look again at drain time even when no frame comes free.
-    pub(crate) fn let_go_list(&self, frame: Frame) -> bool {
-        match let_go_list_word(self.count_of(frame)) {
+    pub(crate) fn let_go_list(&self, list: &ListCount<S>) -> bool {
+        match let_go_list_word(self.count_of(list.frame)) {
             ListDrop::Last => true,
             ListDrop::MarkedAlone => {
                 let cpu = 1 << S::A::cpu().id.0;
@@ -1264,9 +1264,24 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn share(&self, frame: Frame) {
         share_word(self.count_of(frame))
     }
-    /// One more has a list frame, only if another space still has it too (count >= 2).
-    pub(crate) fn share_if_shared(&self, frame: Frame) -> bool {
-        share_if_shared_word(self.count_of(frame))
+    /// One more space has this list, handing out the proof of its count.
+    pub(crate) fn share_list(&self, list: &ListCount<S>) -> ListCount<S> {
+        share_word(self.count_of(list.frame));
+        ListCount {
+            frame: list.frame,
+            from: PhantomData,
+        }
+    }
+    /// One more space has this list, only if another space still has it too (count >= 2).
+    pub(crate) fn share_list_if_shared(&self, list: &ListCount<S>) -> Option<ListCount<S>> {
+        if share_if_shared_word(self.count_of(list.frame)) {
+            Some(ListCount {
+                frame: list.frame,
+                from: PhantomData,
+            })
+        } else {
+            None
+        }
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
     /// there.
@@ -1735,6 +1750,13 @@ impl<S: Sys> Counted<S> {
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
     }
+    /// Turns the first count of a new frame into a list's own proof of ownership.
+    pub(crate) fn into_list(self) -> ListCount<S> {
+        ListCount {
+            frame: self.into_frame(),
+            from: PhantomData,
+        }
+    }
     /// # Safety
     /// `frame` came from `into_frame`, and this is that count's only use.
     pub(crate) unsafe fn from_frame(frame: Frame) -> Counted<S> {
@@ -1763,6 +1785,30 @@ impl<S: Sys> Drop for Counted<S> {
             }
             // SAFETY: that was the last count.
             unsafe { bury::<S>(self.frame, 0) }
+        }
+    }
+}
+
+/// Proof that one owner count has been taken on a [`List`](crate::list::List)'s frame.
+///
+/// Only the three constructors in this module ([`Counted::into_list`], [`Frames::share_list`], and
+/// [`Frames::share_list_if_shared`]) hand one out, so no [`List`](crate::list::List) can be built without
+/// first taking its count. Has no `Drop` of its own, and is neither `Copy` nor `Clone`.
+#[must_use = "holds one owner count on a list frame; pass it to List"]
+pub(crate) struct ListCount<S: Sys> {
+    frame: Frame,
+    from: PhantomData<fn() -> S>,
+}
+impl<S: Sys> ListCount<S> {
+    pub(crate) fn frame(&self) -> Frame {
+        self.frame
+    }
+    /// For planted mistakes only: fabricates a list handle without taking a count.
+    #[cfg(carrick_planted)]
+    pub(crate) fn uncounted(frame: Frame) -> ListCount<S> {
+        ListCount {
+            frame,
+            from: PhantomData,
         }
     }
 }

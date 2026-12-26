@@ -416,6 +416,14 @@ carrick_wire::mistakes! {
     /// Forking a shared marked block shares blindly without checking whether the other owner just dropped to one (#5045).
     AShareDoesntCheckIfStillShared => ["carrick-mem frames::model::holds::fork_beside_drop_to_one"
         says "a shared left-behind block lost its mark"];
+    /// `List::share_if_shared` builds and drops a `List` even when `share_if_shared` saw one owner left, freeing a live list (#5045).
+    AShareDropsOnMiss => [
+        "carrick-ladder unused::a_child_ends_as_its_parent_shares_what_was_left_behind"
+            says "PAGE: a frame's count is wrong",
+        "carrick-kernel model::memory::many::a_child_ends_beside_a_fork"
+            says "PAGE: a frame's count is wrong",
+        "carrick-kernel model::memory::one::a_child_ends_beside_a_fork"
+            says "PAGE: a frame's count is wrong"];
     /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
     AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
         says "fork settles unshared left-behind pages before sharing"];

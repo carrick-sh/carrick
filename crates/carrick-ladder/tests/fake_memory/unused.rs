@@ -2366,3 +2366,77 @@ fn a_move_with_only_unused_pages_leaves_no_empty_block() {
         },
     )
 }
+
+/// A program forks again, and its first child ends in the middle of that. Both have a list in which the parent has left pages behind.
+/// The child ends at each place where the fork takes memory for its own lists. One of those is after the parent has seen that the child
+/// still has the list, and before it counts one more. Then it's alone, and the list and all its pages are still the parent's (#5045).
+#[test]
+fn a_child_ends_as_its_parent_shares_what_was_left_behind() {
+    const PLACES: u32 = 4;
+    static ENDS: Meeting = Meeting::new("a child ends in the middle of a fork");
+    alone(
+        "unused::a_child_ends_as_its_parent_shares_what_was_left_behind",
+        || {
+            on(2, 8 << 20, 0, |cx| {
+                let mut stays = (cx.cpu.0 == 0).then(|| ENDS.stays(PLACES));
+                let mut comes = (cx.cpu.0 == 1).then(|| ENDS.comes(PLACES));
+                for place in 0..PLACES {
+                    let mut parent = None;
+                    let first = (cx.cpu.0 == 0).then(|| {
+                        let space = Active::own(cx);
+                        map(cx, &space, Some(pages(0, 1).start), 65, WRITE).expect("room");
+                        for page in (0..65u64).rev() {
+                            write(cx, &space, pages(page, 1).start, 7).expect("written");
+                        }
+                        let first = shared_tests::fork(cx, &space);
+                        let others = all_frames(cx);
+                        unmap(cx, &space, pages(1, 64)).expect("needs no memory");
+                        drop(others);
+                        cx.drain();
+                        parent = Some(space);
+                        first
+                    });
+                    let first = space_tests::from_the_first(cx, first);
+                    cx.meet();
+                    if let (Some(space), Some(stays)) = (parent, &mut stays) {
+                        drop(first);
+                        cx.meet();
+                        let mut pieces = 0;
+                        let ends = || {
+                            if pieces == place {
+                                stays.stay()
+                            }
+                            pieces += 1;
+                            false
+                        };
+                        let child = Fake::during_if(Place::Counts(Count::PieceOut), ends, || {
+                            space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too)
+                        });
+                        let child = child.expect("there is memory");
+                        if pieces <= place {
+                            stays.stay()
+                        }
+                        cx.drain();
+                        assert_eq!(byte(cx, &space, 0), Some(7), "the parent's page");
+                        Active::with(cx, &child, |cx, child| {
+                            assert_eq!(byte(cx, child, 0), Some(7), "the child's page")
+                        });
+                        drop((space.leave(), child));
+                        cx.drain();
+                    } else if let Some(comes) = &mut comes {
+                        cx.meet();
+                        comes.wait();
+                        drop(first);
+                        cx.drain();
+                        comes.come();
+                    }
+                    cx.meet();
+                    if cx.cpu.0 == 0 {
+                        nothing_is_out(cx, "all that")
+                    }
+                    cx.meet()
+                }
+            })
+        },
+    )
+}
