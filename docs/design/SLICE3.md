@@ -1257,7 +1257,7 @@ pub enum Way { In, Out }
 4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with the whole pages of them, and with EFAULT if that is none: `reads_input` asks real Linux *(asked)*.
 
 - **The `Recv` belongs to the stream, and not to the thread.** If a reader is killed, it stays out, and its bytes wait for the next one. So a late answer harms nobody.
-- **`O_NONBLOCK`:** `OpenFile::waits` is `None` then *(code)*, and it's `read_at_once`: EAGAIN if there is nothing. It says `want` all the same, or the program would never get anything. So does `poll`. It finds POLLIN if there are bytes, and at the end what `pipe.rs` says for a pipe without writers. A `poll` that waits is slice 5's. No program that I traced calls it.
+- **`O_NONBLOCK`:** `OpenFile::waits` is `None` then *(code)*, and it's `read_at_once`: EAGAIN if there is nothing. It says `want` all the same, or the program would never get anything. So does `poll`. It finds POLLIN if there are bytes, and at the end what `pipe.rs` says for a pipe without writers. A `poll` for this input alone, for its bytes and without a time limit, sleeps at the same gate until there are some, or the end, or a mistake (`Stream::wait_for_bytes`). It says `want`, and takes no turn. Any other `poll` that would have to wait gets ENOSYS until its slice.
 - **The end stays the end,** and each later `read` says 0 again. For a terminal that isn't so on Linux, but there are none until slice 7.
 - **A broken input is EIO,** each time, after the bytes that had come. It's never 0, because then half a file looks like a whole one. `write.rs`'s `early` makes EPIPE of `Closed`, so a read needs a line of its own.
 
@@ -1436,7 +1436,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 **Handlers: the demonstration is the same with them and without.** A thin version of them, a handler in a process with one thread, was built beside this slice as a piece of its own (#4825), and landed before this piece. So every program of the slice has 0 for `UnknownCall`, but for Debian's seven above, and 0 for `HandlerMissed`. `waits_behind`, `waits_for_it` and `traps` (3.0) say what their records say.
 
-- **`ppoll` that waits is called after all:** by `read` in Alpine's shell, if its input is open and says nothing yet. It gets ENOSYS until slice 5, and then that shell ends. *(traced)*
+- **`ppoll` that waits is called after all:** by `read` in Alpine's shell, before each byte *(traced)*. An ENOSYS is the end of its input for that shell, so a loop behind a pipeline lost what came later, without a word (#5169). So `poll` and `ppoll` wait for one descriptor without a time limit, if it's an end of a pipe or the program's input. **What still gets ENOSYS** if it would have to wait: several descriptors or none (slice 5), a time limit (slice 4, with its clocks), and what never says anything here, as [linux.md](../linux.md) has it. `read -t` has a time limit, so there Alpine's shell still finds the end where Linux waits.
 - **Why it isn't wrong without them:** with `rt_sigaction` swallowed on real Linux, pipelines, `$(...)`, loops, `(exit 3)` and `trap … EXIT` came out right in dash and in bash, and pipelines and `$(...)` in Alpine's shell *(asked)*. SIGCHLD does nothing if nobody catches it.
 - **What the thin version needs for a shell** *(traced)*: a frame on the program's stack, `rt_sigreturn`, and for dash's `wait` also `rt_sigsuspend`, which section 7 of the design has in no row. This slice builds none of it.
 
@@ -1449,6 +1449,8 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 | The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` | both |
 | Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT`, each byte that goes through a pipe, and standard error | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` | x86-64 only |
 | What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` | both |
+| `... \| while read x`, behind `seq \| tail`, `sort` and `find`, again and again | `a_loop_reads_all_of_a_pipeline` | x86-64 only |
+| The same loop, and an embedder that writes each line only once the shell has asked for it | `a_loop_waits_for_the_embedder` | x86-64 only |
 | A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` | both |
 | Two containers on one image | `a_neighbour_is_killed` | both |
 | Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` | both |
@@ -1498,7 +1500,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 | A stream has one gate, and `Recv` and `Close` say more than now | 3.10. Slice 8 needs the same, and a change of the requests later would touch both sides again |
 | **Where Docker contradicts the OCI specification about layers, we follow the specification** | The director has decided it. Docker doesn't even agree with itself: its answers depend on the machine's kernel. Where the specification is silent about a parent that is a link in an older layer, a real folder takes its place, as where Docker unpacks each layer alone, and nobody follows it. So no name in a layer leads anywhere but where it says. That is to be decided once more, with facts, before the second half of 3.8 relies on it |
 | Nothing reads ahead on standard input | A program that doesn't read mustn't take what the embedder's terminal has for somebody else |
-| `poll` that waits stays in slice 5 | Only one line that was traced needs it: `read` in Alpine's shell calls `ppoll` at a pipe that is still empty |
+| `poll` waits for one descriptor without a time limit, and for no more | `read` in Alpine's shell asks `ppoll` at a pipe that is still empty, and `... \| while read x` is in every other script. Several descriptors at once need the sets of slice 5 |
 | An image with another user isn't started | 3.8 |
 
 **What this changes in `DESIGN.md`** goes in there with a documentation pull request, once slice 2 has closed. Until then, where the two differ, this plan is the newer one. **There is no question for the owner.**

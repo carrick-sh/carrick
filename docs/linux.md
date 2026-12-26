@@ -63,6 +63,12 @@ x86-64:
   shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
   most of those go on without it.
 
+- **`read -t` in Alpine's shell** doesn't wait yet. Its small programs and its shell are Busybox,
+  and that asks `poll` with a time limit, which answers ENOSYS here. Busybox takes that for the
+  end of the input: `read -t 5 line` ends with 1 at once if nothing is there yet. `read` without
+  `-t` waits as on Linux. Debian's `sh` has no `-t`. `bash` asks `pselect6`, which isn't there
+  either, and says so.
+
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
 the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
@@ -155,9 +161,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
-- **`poll`, only on x86-64:** Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most.
+- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, or for an output, a file, a folder or the null device that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
 
-- **`ppoll`:** The same. The signal mask changes nothing yet.
+- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. If it doesn't have to wait, that mask changes nothing yet: with a time of 0, Linux answers EINTR if the mask lets a signal through that was waiting.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -311,10 +317,12 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
+| `poll`, `ppoll` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
 - What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
+- A `poll` that is ended writes its list back all the same, and it says that nothing was found.
 - If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
 - A signal without a handler that does nothing ends no wait.
 - `fork`, `vfork` and `clone` never answer EINTR. If a signal has come to a whole group meanwhile, its handler runs first, and then the call is made once more. A parent that sleeps in `vfork` hears only what ends it.
@@ -619,7 +627,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* No program can have a list there.
 
 - **`poll` at the last bytes of an input.**
-  It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more.
+  It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
 
 - **`FIONREAD` before the first `read` of an input.**
