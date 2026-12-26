@@ -1,0 +1,42 @@
+{
+  "program": "handler_helps",
+  "arch": "x86_64",
+  "program_sha256": "898045f70d261db9016ca6e7809a5c9dd5c0e26a696fd2e7df4aaaf60a838abe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2348,
+  "stdout_sha256": "6ec007e1c478b83596506f63831f19caef9479717d15e957129f55298f250509",
+  "stdout": "read, and the handler writes 11\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    what the handler did said 0\n    the call says 11\n  it reads itself what somebody has written\n   without SA_RESTART\n    what the handler did said 11\n    the call says -4\n   with SA_RESTART\n    it waits still, and somebody else helps\n    what the handler did said 11\n    the call says 33\n  it closes the descriptor\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    what the handler did said 0\n    the call says -9\n  it puts another pipe there, with 22 in it\n   without SA_RESTART\n    what the handler did said 1\n    the call says -4\n   with SA_RESTART\n    what the handler did said 1\n    the call says 22\nwrite, and the handler makes room\n   without SA_RESTART\n    what the handler did said 4096\n    the call says -4\n   with SA_RESTART\n    what the handler did said 4096\n    the call says 8\n  it closes the only other end, and ignores SIGPIPE\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    what the handler did said 0\n    the call says -32\nwait4, and the handler takes the only child\n   without SA_RESTART\n    what the handler did said 1\n    the call says -4\n   with SA_RESTART\n    what the handler did said 1\n    the call says -10\n  it lets the child end, and leaves it there\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    what the handler did said 0\n    the call says 1\nFUTEX_WAIT, and the handler changes the number\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    what the handler did said 0\n    the call says -11\n  it wakes everybody who sleeps there\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    it waits still, and somebody else helps\n    what the handler did said 0\n    the call says 0\nppoll, and the handler writes what it waits for\n   without SA_RESTART\n    what the handler did said 0\n    the call says -4\n   with SA_RESTART\n    what the handler did said 0\n    the call says -4\n  and then somebody calls it again\n   without SA_RESTART\n    what the handler did said 0\n    the call says 1\n   with SA_RESTART\n    what the handler did said 0\n    the call says 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c3c27e1d42b1292ef7866d60990306c9a3ce16d695c0dc332f1b15b8c7a09b8b",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      24,
+      56,
+      61,
+      62,
+      72,
+      202,
+      247,
+      257,
+      271,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}

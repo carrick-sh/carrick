@@ -93,6 +93,12 @@ carrick_wire::mistakes! {
     /// A program was refused a page, and is alone in its space. The space has the only note, and the program's stack comes back a moment
     /// after that.
     TheThreadPassesItsNoteOn => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
+    /// A refused program's thread and its space say in the same place that they have gone. If both do before a list is empty, only one
+    /// note is struck out, and whoever is next in line waits for ever.
+    OneNoteHidesTheOther => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
+        says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::two_programs_let_go_of_a_space"
+            says "a thread sleeps for ever"];
     /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
     /// the last.
     TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"

@@ -1,0 +1,42 @@
+{
+  "program": "epoll_edges",
+  "arch": "aarch64",
+  "program_sha256": "dede76884f5c139faa2b7b334c8e7ae34be65cd8934c39765073b6d08ac1083c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1267,
+  "stdout_sha256": "a33909b545098fbac080b97cee7fd720693b6f6493f2e34efe47cf8d3aa5527d",
+  "stdout": "a pipe's writing end, EPOLLOUT\n  it's empty 4\n  it's full 0\n  somebody has read a page 4\n  it's full again 0\n  somebody has read everything 1\n    now 4\n  it was full, and somebody has read everything 4\na stream's end, EPOLLOUT\n  it's empty 4\n  it's full 0\n  somebody has read everything 1\n    now 4\nan eventfd, EPOLLOUT\n  it's 0 4\n  it has the greatest number 0\n  somebody has read 4\na pipe's reading end, EPOLLIN, and nobody reads\n  it's empty 0\n  somebody writes 1\n  once more 1\n  a third time 1\n  twice before the set is asked 1\n  somebody has read everything 0\n  nobody can write any more 16\nan eventfd, EPOLLIN, and nobody reads\n  it's 0 0\n  somebody writes 1\n  once more 1\n  a third time 1\n  somebody has read 0\n  somebody writes 1\na timer that nobody reads\n  it isn't set 0\n  its time comes 1\n  it's set again, and its time comes 1\nsignals that nobody reads\n  none has come 0\n  SIGUSR1 comes 1\n  SIGUSR2 comes 1\ntwo sets watch the same pipe\n  somebody writes. The first set says 1\n  once more. The first set says 1\n    the second one 1\n  one set has the reading end twice, by two numbers\n  as soon as it has the second 1\n      for 2\n        events 1\n    once more 0\n  somebody writes 2\n      for 1\n        events 1\n      for 2\n        events 1\n    once more 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d2b662eeffd2dde58edeaf93901d5dd547f6efa4ab380dc2b00badb41e6b6487",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      23,
+      57,
+      59,
+      63,
+      64,
+      74,
+      85,
+      86,
+      129,
+      135,
+      172,
+      199
+    ],
+    "unnoticed": []
+  }
+}

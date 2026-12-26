@@ -1,0 +1,43 @@
+{
+  "program": "stop_threads",
+  "arch": "aarch64",
+  "program_sha256": "b6a9551fff2e03828cb9a107c2e538eb9c87a831a328002b45a27a75f8d26de1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 851,
+  "stdout_sha256": "75ad5b131ee25a69501e07ffb47e5fbd6aba2c58f43105e6bd82370d9cfb8fc8",
+  "stdout": "the process gets SIGSTOP, and later SIGCONT\n  its parent hears of a stop 1\n  a thread counts still 0\n  another one has read a number 0\n    the number is in the pipe still 1\n  one that sleeps is awake 0\n  its parent hears that it goes on 1\n  the reader has 33\n  the sleeper's call says 0\n    its time was over 1\n  a thread counts again 1\n  its end 1792\nonly one of its threads gets them\n  its parent hears of a stop 1\n  a thread counts still 0\n  another one has read a number 0\n    the number is in the pipe still 1\n  one that sleeps is awake 0\n  its parent hears that it goes on 1\n  the reader has 33\n  the sleeper's call says 0\n    its time was over 1\n  a thread counts again 1\n  its end 1792\na stopped process is killed\n  it has stopped 1\n  its end 9\na stopped process gets SIGTERM, and then goes on\n  it has stopped 1\n  it has ended 0\n  its end 15\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bdbccb59552ce210c40f737ff2ffa44969c13ca9a3a96855ef5a5e5019ec8933",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      73,
+      95,
+      98,
+      101,
+      113,
+      124,
+      128,
+      129,
+      131,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
