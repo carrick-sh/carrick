@@ -1,0 +1,36 @@
+{
+  "program": "futex_ends",
+  "arch": "aarch64",
+  "program_sha256": "843fa7a8180fcafc8d4dce7302f80b8f611f54b4be352b2de55157483882d6ad",
+  "args": [
+    "stopped"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 368,
+  "stdout_sha256": "eaaaaa1c8596052737c40da06fbcec6c1d21d5a17212b92a99555525a491a603",
+  "stdout": "a child sleeps, and is stopped\n  its parent hears 4991\n  so many sleep there 0\n  a wake reaches 0\n    its call has come back 0\n  it goes on\n  so many sleep there 1\n  a wake reaches 1\n  its call says 0\nthe same, and the number changes before it goes on\n  its parent hears 4991\n  so many sleep there 0\n  a wake reaches 0\n    its call has come back 0\n  its call says -11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "326b19ac1b2a2631120b0d2279b8f10da1f52fb3e27c4a59d0a616b54112710f",
+    "noticed": [
+      64,
+      98,
+      124,
+      129,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

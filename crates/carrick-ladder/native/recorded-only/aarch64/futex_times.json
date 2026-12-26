@@ -1,0 +1,32 @@
+{
+  "program": "futex_times",
+  "arch": "aarch64",
+  "program_sha256": "6c0009db58491345bc6c57115d0b643ab46876a7cc7f5e04d23c19d8ed6b17fe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1052,
+  "stdout_sha256": "bc95b2cc28831060bb11601904a0e6f080fe106d615da42ef79da71a74713919",
+  "stdout": "the time has passed already\nFUTEX_WAIT\n  0 -110\n    and the number is another one -11\n  a nanosecond -110\n    and the number is another one -11\nFUTEX_WAIT_BITSET, by CLOCK_MONOTONIC\n  0 -110\n    and the number is another one -11\n  a nanosecond -110\n    and the number is another one -11\nFUTEX_WAIT_BITSET, by CLOCK_REALTIME\n  0 -110\n    and the number is another one -11\n  a nanosecond -110\n    and the number is another one -11\na time that never comes\nFUTEX_WAIT\n  2^63 - 1 seconds, and 999,999,999 nanoseconds 0\n  2^63 nanoseconds and a second more 0\n  2^32 seconds 0\nFUTEX_WAIT_BITSET, by CLOCK_MONOTONIC\n  2^63 - 1 seconds, and 999,999,999 nanoseconds 0\n  2^63 nanoseconds and a second more 0\n  2^32 seconds 0\nFUTEX_WAIT_BITSET, by CLOCK_REALTIME\n  2^63 - 1 seconds, and 999,999,999 nanoseconds 0\n  2^63 nanoseconds and a second more 0\n  2^32 seconds 0\nthree sleep 6, 2 and 4 milliseconds\n  its call says -110\n    its time was over 1\n  its call says -110\n    its time was over 1\n  its call says -110\n    its time was over 1\n  so many sleep still 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7e5365f87e0366af0577ca9320b89ce32921967b20421add1e1bb23e2da34f88",
+    "noticed": [
+      64,
+      98,
+      113,
+      124,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}
