@@ -217,6 +217,10 @@ fn meet(at: u64, is_there: impl Fn(&dyn Fn() -> bool) -> bool) {
             (0 | 1, 0 | TIMED_OUT) => wrong += 1,
             _ => neither += 1,
         }
+        // Such a round counts for nobody, so without this it might never end.
+        if wrong + neither >= i64::from(ENOUGH) {
+            stop(b"  so many rounds went wrong ", wrong + neither)
+        }
         let was_woken = reached > 0;
         step = if was_woken == last_was_woken {
             step * 2
