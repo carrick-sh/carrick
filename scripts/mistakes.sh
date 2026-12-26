@@ -9,6 +9,10 @@
 # `mistakes.sh list` tries none, and prints a line for each test that has to notice one.
 # `mistakes.sh 1/8`, `2/8` and so on share a whole run between machines, as CI does. Any number of parts will do.
 # `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.
+# `--since COMMIT` behind any of these but `miri` leaves out what your change can't reach, committed or not: `src/reach.rs` in
+# carrick-ladder has the rule. So `mistakes.sh --since origin/main` is for you, and `mistakes.sh list --since origin/main` says
+# what that would try, and why. A pull request does the same. A batch and the night try them all.
+# `--all` behind that tries them all, and says of each one that nobody notices whether a pull request would have left it out.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"
