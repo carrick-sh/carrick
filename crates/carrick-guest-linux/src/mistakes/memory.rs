@@ -70,6 +70,12 @@ carrick_wire::mistakes! {
     NoPageIsAnywhere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
     /// `mincore` comes to a hole, and doesn't write what it has seen before that.
     AHoleHidesWhatIsBefore => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// `mincore` looks at so many pages at a time, and writes what it has seen each time to the same place.
+    EachLookWritesOverTheLast => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// `mincore` says of each page behind the first look that it isn't in memory.
+    OnlyTheFirstLookSees => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// The answer of `mincore` begins in the user half and ends in the kernel's. On Linux that is EFAULT before it looks at any page.
+    OnlyItsBeginningIsInTheHalf => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
     /// `mincore` looks at a large mapping, and nobody else has a turn on its CPU meanwhile.
     ALookAtPagesNeverBreathes => ["carrick-ladder a_long_change_gives_way" says "a long change gives way: Looks"];
     /// A child gets what `MADV_DONTFORK` keeps from it.

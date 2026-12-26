@@ -1534,4 +1534,70 @@ pub(crate) mod tests {
             "mac-branch: cloned unix socket must stay separate inputs"
         );
     }
+
+    /// A lent non-blocking named pipe whose reader leaves reports `Closed`, both when full and waiting and before a write.
+    #[test]
+    fn a_named_pipe_whose_reader_has_gone_ends_the_write() {
+        const WAIT: Duration = Duration::from_secs(3);
+        let make_fifo = |tag: &str| {
+            let path =
+                std::env::temp_dir().join(format!("carrick-stdio-{tag}-{}", std::process::id()));
+            drop(std::fs::remove_file(&path));
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is NUL-terminated and creates a temporary FIFO for this test.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) };
+            assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+            let reader = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            let writer = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (reader, Arc::new(writer))
+        };
+
+        // Reader leaves while a write to the full non-blocking FIFO is waiting in `until_ready`.
+        {
+            let lending = Lending::new();
+            let (reader, writer) = make_fifo("fifo-out-during");
+            lending.send(&writer, 0, &[b'x'; MUCH]);
+            let (0, there, None) = lending.kernel.hears() else {
+                panic!("a new named pipe takes something")
+            };
+            assert!(there < MUCH as u64, "a named pipe that holds {there} bytes");
+            lending.send(&writer, 1, b"waits");
+            assert_eq!(
+                lending.kernel.hears_within(Duration::from_millis(50)),
+                None,
+                "nobody has read or closed the named pipe"
+            );
+            drop(reader);
+            let got = lending.kernel.hears_within(WAIT);
+            assert_eq!(
+                got,
+                Some((1, 0, CLOSED)),
+                "a lent named pipe output didn't hear that its reader went"
+            );
+            assert!(lending.lender.end(), "it has nothing left to do");
+        }
+
+        // Reader is already gone before the write starts.
+        {
+            let lending = Lending::new();
+            let (reader, writer) = make_fifo("fifo-out-before");
+            drop(reader);
+            lending.send(&writer, 2, b"gone");
+            assert_eq!(
+                lending.kernel.hears_within(WAIT),
+                Some((2, 0, CLOSED)),
+                "a lent named pipe output didn't report a reader that left before the write"
+            );
+            assert!(lending.lender.end(), "it has nothing left to do");
+        }
+    }
 }
