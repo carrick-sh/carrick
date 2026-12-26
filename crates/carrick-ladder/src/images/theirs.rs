@@ -129,6 +129,9 @@ pub const ALL: &[Facts] = &[
     },
     Facts {
         after: EACH_BY_ITSELF,
+        may_ask_for_ever: Some(
+            "for `>` the shell moves its own output out of the way, and puts it back later. If that `dup2` is refused, it prints a mistake and tries again. `strace` has refused every `dup2` and `writev` from there on, and on real Linux the shell didn't end either",
+        ),
         ..as_on_linux(Alpine, shell("alpine-one_by_one", ONE_BY_ONE))
     },
     Facts {
