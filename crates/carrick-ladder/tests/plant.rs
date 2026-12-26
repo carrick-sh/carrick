@@ -11,7 +11,7 @@ use carrick_ladder::plant::{
     parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
     symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
-use carrick_ladder::sources::{Build, missing_somewhere, run_by_nobody, tests_in};
+use carrick_ladder::sources::{Build, missing_somewhere, only_with, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
     collections::BTreeSet,
@@ -434,12 +434,10 @@ fn what_no_step_of_ci_tries_is_reported() {
         only_on: Some("miri"),
         ..planted("a::B", &[])
     }];
-    let there = "steps:\n      - run: scripts/mistakes.sh\n      - run: scripts/mistakes.sh miri\n";
+    // They are a part of `scripts/miri.list`.
+    let there = "steps:\n      - run: scripts/mistakes.sh\n      - run: scripts/miri.sh ${{ matrix.part }}\n";
     assert!(left_to_nobody(&miri, there).is_empty());
-    let gone = there.replace(
-        "- run: scripts/mistakes.sh miri",
-        "# - run: scripts/mistakes.sh miri",
-    );
+    let gone = there.replace("- run: scripts/miri.sh", "# - run: scripts/miri.sh");
     let error = left_to_nobody(&miri, &gone).concat();
     assert!(error.contains("no step"), "{error}");
     assert!(left_to_nobody(&[planted("a::B", &[])], &gone).is_empty());
@@ -572,6 +570,25 @@ fn a_test_that_a_mac_lacks_is_named() {
     ] {
         let text = format!("#[test]\n{its_own}\nfn asks_linux() {{}}\n");
         assert_eq!(errors(&text, None).len(), missing, "{its_own}");
+    }
+}
+
+/// Under Miri each program of carrick-ladder takes most of a second to say that it doesn't have the test, and there are dozens.
+#[test]
+fn only_the_program_with_the_test_starts() {
+    let root = with_tests(&["#[test]", "fn is_there() {}"].join("\n"));
+    let package = root.join("crates/p");
+    fs::create_dir_all(package.join("src")).expect("another folder");
+    let within = ["mod within {", "    #[test]", "    fn is_there() {}", "}"];
+    fs::write(package.join("src/lib.rs"), within.join("\n")).expect("a crate");
+    fs::copy(package.join("tests/t.rs"), package.join("tests/u.rs")).expect("another file");
+    let tests = tests_in(&root).expect("three files");
+    for (name, programs) in [
+        ("p within::is_there", &["--lib"][..]),
+        ("p is_there", &["--test=t", "--test=u"]),
+        ("p isnt_there", &[]),
+    ] {
+        assert_eq!(only_with(&tests, name), programs, "they all start");
     }
 }
 
