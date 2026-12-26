@@ -660,6 +660,21 @@ fn times_says_what_a_program_did() {
             wall.saturating_sub(run.took) >= Duration::from_millis(95),
             "times rest=100 must sleep outside run.took: wall={wall:?} run={run:?}"
         );
+
+        // `rest-each=MS` sleeps before each start, outside `run.took`.
+        let before_each = Instant::now();
+        let rested_each = Command::new(committed_path(&TIMES, arch))
+            .args(["rest-each=50", "3"])
+            .arg(committed_path(programs::named("nothing"), arch))
+            .output()
+            .expect("Linux runs it");
+        let wall = before_each.elapsed();
+        let run = read(rested_each);
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        assert!(
+            wall.saturating_sub(run.took) >= Duration::from_millis(140),
+            "times rest-each=50 3 must sleep before each start outside run.took: wall={wall:?} run={run:?}"
+        );
     }
 }
 

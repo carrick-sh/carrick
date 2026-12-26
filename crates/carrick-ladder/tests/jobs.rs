@@ -21,7 +21,7 @@ use carrick_ladder::{
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
-use carrick_mem::{Bytes, Counted, Goes, Pool, Pooled, Ref, STOCK_FLOOR, Space, Sys, as_dyn};
+use carrick_mem::{Bytes, Counted, Goes, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL,
     Timers, Top,
@@ -501,7 +501,7 @@ fn shutdown_stops_stocking() {
                     },
                 );
                 let frames = &<Real<FakeCpu> as Sys>::memory().frames;
-                let drain = STOCK_FLOOR.0 / 2 + 128;
+                let drain = frames.stock_stats(&mut cx.at.lend()).target.0 / 2 + 128;
                 let mut held: Vec<Counted<Real<FakeCpu>>> = Vec::with_capacity(drain);
                 for _ in 0..drain {
                     held.push(frames.take(&mut cx.at).expect("frame"));

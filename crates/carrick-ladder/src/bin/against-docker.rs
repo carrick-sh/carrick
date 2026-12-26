@@ -10,7 +10,8 @@
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
 //! each start has a machine of its own. Once for each large memory size (64 and 512 MiB), `first-touch-later` runs the same touching
-//! after a rest of 50 ms (once per fresh carrick machine and once per Docker container), printing the pre-touched stock beside the time.
+//! after a rest of 50 ms (once per fresh carrick machine and once per Docker container), and `first-touch-later-each` runs it with
+//! the same 50 ms rest before each start on both sides, by turns; both print the pre-touched stock beside the time.
 //! Each start runs on its own rested machine; a second program right after the first on the same machine may find less stock.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
@@ -181,9 +182,13 @@ got some of them, the timed one had fewer, and nobody can tell."
         }
         if let Some(later) = timed.first_touch_later() {
             let turns = time(&later, When::AfterRest(LATER_REST));
-            let later = judge(&turns, None).beside_huge_pages(&later, &turns);
-            println!("{later}");
-            answers.push(later.answer)
+            let later_once = judge(&turns, None).beside_huge_pages(&later, &turns);
+            println!("{later_once}");
+            answers.push(later_once.answer);
+            let turns = time(&later, When::RestEach(LATER_REST));
+            let later_each = judge(&turns, None).beside_huge_pages(&later, &turns);
+            println!("{later_each}");
+            answers.push(later_each.answer);
         }
     }
     for (name, why) in asked.missing() {
@@ -245,12 +250,18 @@ enum When {
     AtOnce,
     /// Fixed rest once per fresh carrick machine and once per Docker container before touching begins.
     AfterRest(Duration),
+    /// Fixed rest before each start on both sides, by turns (#4821).
+    RestEach(Duration),
 }
 impl When {
-    fn rest(self) -> Duration {
+    fn docker_rest_arg(self) -> Option<String> {
         match self {
-            When::AtOnce => Duration::ZERO,
-            When::AfterRest(rest) => rest,
+            When::AtOnce => None,
+            When::AfterRest(rest) if !rest.is_zero() => Some(format!("rest={}", rest.as_millis())),
+            When::RestEach(rest) if !rest.is_zero() => {
+                Some(format!("rest-each={}", rest.as_millis()))
+            }
+            When::AfterRest(_) | When::RestEach(_) => None,
         }
     }
 }
@@ -261,6 +272,14 @@ fn said_as(timed: &Timed, when: When) -> String {
             let Starts(starts) = timed.starts;
             format!(
                 "first-touch-later of {} (after a rest of {} ms per fresh carrick machine and per Docker container; a second program right after the first on the same machine may find less), {starts} starts",
+                timed.name,
+                rest.as_millis()
+            )
+        }
+        (Some(Rounds(0)), When::RestEach(rest)) => {
+            let Starts(starts) = timed.starts;
+            format!(
+                "first-touch-later-each of {} (after a rest of {} ms before each start on both sides; a second program right after the first on the same machine may find less), {starts} starts",
                 timed.name,
                 rest.as_millis()
             )
@@ -337,7 +356,7 @@ fn on_carrick(
         };
         let stock = match when {
             When::AtOnce => None,
-            When::AfterRest(_) => {
+            When::AfterRest(_) | When::RestEach(_) => {
                 let pages: Vec<u64> = runs.iter().filter_map(|once| once.stock_pages).collect();
                 StockAtStart::of(&pages)
             }
@@ -379,7 +398,7 @@ fn once_on_carrick(
     }
     let stock_pages = match when {
         When::AtOnce => None,
-        When::AfterRest(rest) => {
+        When::AfterRest(rest) | When::RestEach(rest) => {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "fixed 50 ms idle rest before first-touch-later (#4821)"
@@ -477,7 +496,7 @@ impl Image {
         // Any program will do.
         let run = self.time(
             Starts(1),
-            Duration::ZERO,
+            When::AtOnce,
             programs::named("forks"),
             &["1".to_owned()],
         );
@@ -487,14 +506,14 @@ impl Image {
     fn time(
         &self,
         Starts(starts): Starts,
-        rest: Duration,
+        when: When,
         program: &Spec,
         args: &[String],
     ) -> InDocker {
         let (times, program) = (format!("/{}", file(&TIMES)), format!("/{}", file(program)));
         let args = args.iter().map(String::as_str);
         let starts = starts.to_string();
-        let rest_arg = (!rest.is_zero()).then(|| format!("rest={}", rest.as_millis()));
+        let rest_arg = when.docker_rest_arg();
         let words = [times.as_str()]
             .into_iter()
             .chain(rest_arg.as_deref())
@@ -506,7 +525,7 @@ impl Image {
     fn run(&self, timed: &Timed, right: &Right, when: When) -> InDocker {
         let run = self.time(
             timed.starts,
-            when.rest(),
+            when,
             programs::named(timed.program),
             &timed.args(),
         );

@@ -11,7 +11,7 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     one_each::Cpu,
 };
-use carrick_mem::{Array, Bytes, Counted, STOCK_FLOOR, Sys};
+use carrick_mem::{Array, Bytes, Counted, Sys};
 use carrick_sync::{Keep, Platform, SpinLock, Ticks, Until};
 use carrick_wire::{Count, End, Event, How, StartError, bytes_of};
 use core::{
@@ -413,7 +413,7 @@ impl Row<'_, '_, '_> {
         );
         let trace_before = trace_of(other).next.load(Acquire);
         let mut held: Array<Counted<Machine>, Machine> = Array::new();
-        held.reserve(self.at, STOCK_FLOOR.0)
+        held.reserve(self.at, before.target.0)
             .expect("room for held frames");
         for _ in 0..16 {
             held.push(frames.take(self.at).expect("frame"))

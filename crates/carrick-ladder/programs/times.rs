@@ -1,10 +1,11 @@
 #![no_std]
 #![no_main]
 
-//! `times [rest=MS] STARTS PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
+//! `times [rest=MS | rest-each=MS] STARTS PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
 //! it has ended. It is the other side of `against-docker`, and runs inside the container: Docker takes its own time
-//! to start one and to carry its output out. When `rest=MS` is given, it sleeps for that many milliseconds before reading
-//! `/proc/stat` and starting the program. It writes five numbers: the nanoseconds, how many of a CPU's time the
+//! to start one and to carry its output out. When `rest=MS` is given, it sleeps for that many milliseconds once before reading
+//! `/proc/stat` and starting the program; when `rest-each=MS` is given, it sleeps for that many milliseconds before each start
+//! outside the start's own wall and CPU timers. It writes five numbers: the nanoseconds, how many of a CPU's time the
 //! program and its reader took meanwhile, the status as `wait` gives it, how many bytes the program wrote to its
 //! standard output, and how many huge pages Linux handed out meanwhile, to anybody.
 //!
@@ -249,14 +250,18 @@ extern "C" fn main(stack: *const u64) -> ! {
     }
     // SAFETY: there are three at least.
     let first = unsafe { CStr::from_ptr(*stack.add(2) as *const _) }.to_bytes();
-    let (rest_ms, next) = match first.strip_prefix(b"rest=") {
-        Some(ms) => {
-            if count < 4 {
-                exit(2)
-            }
-            (parse_u64(ms), 3)
+    let (rest_once_ms, rest_each_ms, next) = if let Some(ms) = first.strip_prefix(b"rest=") {
+        if count < 4 {
+            exit(2)
         }
-        None => (0, 2),
+        (parse_u64(ms), 0, 3)
+    } else if let Some(ms) = first.strip_prefix(b"rest-each=") {
+        if count < 4 {
+            exit(2)
+        }
+        (0, parse_u64(ms), 3)
+    } else {
+        (0, 0, 2)
     };
     // SAFETY: `next + 1 <= count`, and from `next + 1` on are the program and its arguments, with the zero that ends them.
     let (starts, args) = unsafe {
@@ -268,7 +273,7 @@ extern "C" fn main(stack: *const u64) -> ! {
     // SAFETY: as above.
     let program = unsafe { *args };
     let starts = parse_u64(starts);
-    sleep_ms(rest_ms);
+    sleep_ms(rest_once_ms);
 
     // SAFETY: nobody else has them, because this program has one thread.
     let [before, after, other] = unsafe { &mut *(&raw mut COUNTED) };
@@ -276,6 +281,7 @@ extern "C" fn main(stack: *const u64) -> ! {
     let before = counted(before);
     let mut all = Took::default();
     for _ in 0..starts {
+        sleep_ms(rest_each_ms);
         let one = run(program, args);
         all = Took {
             nanos: all.nanos + one.nanos,

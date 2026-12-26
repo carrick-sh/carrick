@@ -5773,31 +5773,37 @@ fn stock_target_follows_use_and_returned_frames() {
     })
 }
 
-/// On a larger machine, target starts at `STOCK_FLOOR` (32 MiB) and scales up with `out / 2`.
+/// On a larger machine, target starts at `STOCK_FLOOR` and scales up with `out / 2` up to its
+/// configured limit.
 #[test]
 #[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
 fn stock_target_scales_with_memory_in_use() {
-    use carrick_mem::STOCK_FLOOR;
+    use carrick_mem::{STOCK_FLOOR, StockLimit};
 
     alone("stock_target_scales_with_memory_in_use", || {
-        once(256 << 20, |cx| {
+        let extra = Pages((16 << 20) / PAGE);
+        let limit = Pages(STOCK_FLOOR.0 + extra.0 * 2);
+        let ram = ((limit.0 as u64 * PAGE as u64) * 4 + (64 << 20)).max(256 << 20);
+        on_with_stock(1, ram, 0, StockLimit::Most(limit), |cx| {
             let frames = &memory().frames;
             assert_eq!(
                 frames.stock_stats(&mut cx.at.lend()).target,
                 STOCK_FLOOR,
-                "idle 256 MiB machine targets STOCK_FLOOR"
+                "idle machine targets STOCK_FLOOR"
             );
-            // Allocate 96 MiB in 2 MiB runs so `out / 2 = 48 MiB > STOCK_FLOOR (32 MiB)`.
-            let mut big = Vec::new();
-            for _ in 0..48 {
+            // Allocate `2 * (STOCK_FLOOR + 16 MiB)` in 2 MiB runs so `out / 2 = STOCK_FLOOR + 16 MiB`.
+            let want = Pages(STOCK_FLOOR.0 + extra.0);
+            let need = want.0 * 2;
+            let mut big = Vec::with_capacity(need / 512 + 1);
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < need {
                 let mut run = Array::<u64, Fake>::new();
                 run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB");
                 big.push(run);
             }
             let scaled = frames.stock_stats(&mut cx.at.lend()).target;
             assert!(
-                scaled >= Pages((48 << 20) / PAGE),
-                "target should scale with out / 2 (got {scaled:?})"
+                scaled >= want,
+                "target should scale with out / 2 (got {scaled:?}, want >= {want:?})"
             );
             drop(big);
             cx.drain();
@@ -6589,16 +6595,17 @@ fn stock_limit_grows_above_floor_up_to_cap() {
     use carrick_mem::{STOCK_FLOOR, StockLimit};
 
     alone("stock_limit_grows_above_floor_up_to_cap", || {
-        let mid = Pages(STOCK_FLOOR.0 + (16 << 20) / PAGE); // 48 MiB
-        on_with_stock(1, 256 << 20, 0, StockLimit::Most(mid), |cx| {
+        let mid = Pages(STOCK_FLOOR.0 + (16 << 20) / PAGE);
+        let ram = ((mid.0 as u64 * PAGE as u64) * 4 + (64 << 20)).max(256 << 20);
+        on_with_stock(1, ram, 0, StockLimit::Most(mid), |cx| {
             let frames = &memory().frames;
             let initial = frames.stock_stats(&mut cx.at.lend());
             assert_eq!(
                 initial.target, STOCK_FLOOR,
                 "floor must stay STOCK_FLOOR when limit > STOCK_FLOOR: {initial:?}"
             );
-            // Hold 128 MiB so `out / 2 = 64 MiB > mid (48 MiB)`: target must clamp at `mid`.
-            let need = (128 << 20) / PAGE;
+            // Hold enough memory that `out / 2 > mid`: target must clamp at `mid`.
+            let need = mid.0 * 2 + (16 << 20) / PAGE;
             let mut held = Vec::with_capacity(need / 512 + 1);
             while frames.all().0 - frames.free(&mut cx.at.lend()).0 < need {
                 let mut run = Array::<u64, Fake>::new();
