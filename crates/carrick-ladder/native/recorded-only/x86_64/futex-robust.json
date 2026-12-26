@@ -1,0 +1,36 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "c326e04ded1d8cf757d82d84d26a22e74f3b2b68eb9dc71509c67bfa8c2f03de",
+  "args": [
+    "robust"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 474,
+  "stdout_sha256": "331c0119da9998a0e1276b1b891f41c41ba2874f665fbff49b5a935d19715292",
+  "stdout": "a thread ends, and has locks\n  its lock\n    FUTEX_OWNER_DIED 1\n    FUTEX_WAITERS 0\n    there is an owner 0\n  its lock, and somebody waits for it\n    FUTEX_OWNER_DIED 1\n    FUTEX_WAITERS 1\n    there is an owner 0\n  somebody else's\n    FUTEX_OWNER_DIED 0\n    FUTEX_WAITERS 0\n    there is an owner 1\n  the one that it is about to take\n    FUTEX_OWNER_DIED 1\n    FUTEX_WAITERS 0\n    there is an owner 0\ntwo sleep, and the owner ends\n  so many sleep still 1\n  FUTEX_OWNER_DIED 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "31c98b8968bdb0d17c4268d9daf81499127162f740948c6204390cc36b343584",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      186,
+      202,
+      273
+    ],
+    "unnoticed": []
+  }
+}

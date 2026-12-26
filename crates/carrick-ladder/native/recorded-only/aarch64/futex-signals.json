@@ -1,0 +1,40 @@
+{
+  "program": "futex",
+  "arch": "aarch64",
+  "program_sha256": "692995ed6b21787533475e621a3c8d255aca4295b2fbb71dcdba4aff4bf55672",
+  "args": [
+    "signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 395,
+  "stdout_sha256": "b4af21277ae8fab9e872b43f7333ffa1279603cc2c2cca428fa8372770d8e7f6",
+  "stdout": "FUTEX_WAIT\n  a handler hears a signal, again and again -4\n  and there is a long time -4\n  with SA_RESTART, and there is a long time -4\n  with SA_RESTART, and somebody wakes it. It's 0 or -11: 1\nFUTEX_WAIT_BITSET\n  a handler hears a signal, again and again -4\n  and there is a long time -4\n  with SA_RESTART, and there is a long time -4\n  with SA_RESTART, and somebody wakes it. It's 0 or -11: 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "146d68e334d9e6b4872fc98b14c44ffa9b94fcce7f6d6b6f754b98cb2aee5c66",
+    "noticed": [
+      64,
+      98,
+      101,
+      124,
+      129,
+      134,
+      135,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
