@@ -77,4 +77,13 @@ carrick_wire::mistakes! {
     /// `clone` has no memory for `CLONE_PARENT_SETTID`, ends its caller, and still answers the call.
     ADyingCloneStillAnswers => ["carrick-ladder a_clone_may_end_its_caller"
         says "nobody has said that this may come of it"];
+    /// A new thread has the thread pointer of the one that has made it, though it asked for another.
+    ASiblingHasItsMakersThreadPointer => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "how the first thread ended"];
+    /// A new thread runs before its number is where its maker wants it. So it may not find itself there.
+    ANumberIsWrittenTooLate => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "a thread runs before its number is there"];
+    /// `gettid` says the process's number to each of its threads.
+    EveryThreadHasTheProcessesNumber => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "how the first thread ended"];
 }

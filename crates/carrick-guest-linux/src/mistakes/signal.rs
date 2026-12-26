@@ -94,6 +94,8 @@ carrick_wire::mistakes! {
     /// A child has ended, and a program sends itself SIGCHLD with `tkill`. That one comes first, and tells of the child.
     EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
         says "it sends SIGCHLD to the thread: how the parent ended"];
+    /// A second thread sleeps with another mask while the first one does, and both share one. The kernel stops.
+    TwoSleepWithOneMask => ["carrick-ladder threads::only_one_thread_sleeps_with_a_mask" says "one call sleeps in another"];
     /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
     ASleepOverWhatWaits => [
         "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",
@@ -207,4 +209,7 @@ carrick_wire::mistakes! {
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
         "carrick-ladder cases_that_run_already" says "moved_way_back: not as on Linux"] only_on "aarch64";
+    /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
+    ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
+        says "how the parent ended"];
 }

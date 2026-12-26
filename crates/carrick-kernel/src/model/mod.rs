@@ -17,6 +17,7 @@
 //! | 16, `exec` beside a kill | `execs.rs` |
 //! | an exit beside its parent's sleep, if that one has a handler for SIGCHLD (#4825) | `sleeps.rs` |
 //! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
+//! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;
@@ -79,6 +80,7 @@ mod heap;
 mod launches;
 mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
+#[expect(dead_code, reason = "no scenario asks about a process")]
 mod linux_family;
 mod machine;
 mod memory;
@@ -94,6 +96,7 @@ mod platform;
 #[expect(dead_code, reason = "no scenario writes a handler's frame")]
 mod signal;
 mod sleeps;
+mod threads;
 use linux_family::Remains;
 /// How long a program's first stack is. No order depends on it.
 const STACK: usize = 8 << 20;

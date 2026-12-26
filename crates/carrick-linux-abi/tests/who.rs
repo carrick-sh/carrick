@@ -50,62 +50,121 @@ fn how_much_room_there_is_for_groups() {
         assert_eq!(read, room, "room for {raw} groups");
     }
 }
+const VM: u64 = 0x100;
+const FS: u64 = 0x200;
+const FILES: u64 = 0x400;
+const SIGHAND: u64 = 0x800;
+const PIDFD: u64 = 0x1000;
+const VFORK: u64 = 0x4000;
+const PARENT: u64 = 0x8000;
+const THREAD: u64 = 0x1_0000;
+const NEWNS: u64 = 0x2_0000;
+const SETTLS: u64 = 0x8_0000;
+const PARENT_SETTID: u64 = 0x10_0000;
+const CHILD_CLEARTID: u64 = 0x20_0000;
+const DETACHED: u64 = 0x40_0000;
+const CHILD_SETTID: u64 = 0x100_0000;
+/// `CLONE_PTRACE`, `CLONE_SYSVSEM`, `CLONE_DETACHED`, `CLONE_UNTRACED` and `CLONE_IO`.
+const NOTHING: [u64; 5] = [0x2000, 0x4_0000, DETACHED, 0x80_0000, 0x8000_0000];
+const SIGCHLD: u64 = 17;
+
+/// What `raw` makes. Whom it tells is the same for all of them.
+fn makes(raw: u64) -> Result<Makes, NotAsked> {
+    let asked = CloneFlags::from_any_arg(raw).asked()?;
+    let has = |flag| raw & flag != 0;
+    let says = [
+        asked.tells_the_parent,
+        asked.tells_the_child,
+        asked.clears_the_number,
+        asked.sets_the_thread_pointer,
+    ];
+    let wants = [PARENT_SETTID, CHILD_SETTID, CHILD_CLEARTID, SETTLS].map(has);
+    assert_eq!(says, wants, "what else {raw:#x} asks for");
+    Ok(asked.makes)
+}
 #[test]
 fn what_a_fork_asks_of_clone() {
-    const SIGCHLD: u64 = 17;
-    const VM: u64 = 0x100;
-    for (raw, is_one, sends) in [
-        (SIGCHLD, true, Some(17)),
+    for (raw, sends) in [
+        (SIGCHLD, Some(17)),
         // What is above says nothing.
-        (1 << 32 | SIGCHLD, true, Some(17)),
-        (1 << 63 | SIGCHLD, true, Some(17)),
-        (0, true, None),
-        (1 << 32, true, None),
-        (SIGCHLD - 1, true, Some(16)),
-        (64, true, Some(64)),
+        (1 << 32 | SIGCHLD, Some(17)),
+        (1 << 63 | SIGCHLD, Some(17)),
+        (0, None),
+        (1 << 32, None),
+        (SIGCHLD - 1, Some(16)),
+        (64, Some(64)),
         // Real Linux makes these children too, and they send nothing.
-        (65, true, None),
-        (255, true, None),
-        (SIGCHLD | VM, false, Some(17)),
+        (65, None),
+        (255, None),
         // glibc's `fork`, and the same without a signal.
-        (0x120_0011, true, Some(17)),
-        (0x120_0000, true, None),
-        (0x10_0000, true, None),
-        (0x120_0011 | VM, false, Some(17)),
-        // `CLONE_SETTLS`, `CLONE_PIDFD`
-        (0x8_0000, false, None),
-        (0x1000, false, None),
+        (CHILD_SETTID | CHILD_CLEARTID | SIGCHLD, Some(17)),
+        (CHILD_SETTID | CHILD_CLEARTID, None),
+        (PARENT_SETTID, None),
+        (SETTLS, None),
     ] {
-        let flags = CloneFlags::from_any_arg(raw);
-        assert_eq!(flags.is_a_fork(), is_one, "{raw:#x}");
-        assert!(!flags.is_a_vfork(), "{raw:#x}");
-        let sends = sends.and_then(Signal::new);
-        assert_eq!(flags.at_its_end(), sends, "at the end of {raw:#x}");
-        // `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`
-        let tells = [raw & 0x10_0000, raw & 0x100_0000].map(|bit| bit != 0);
-        let says = [flags.tells_the_parent(), flags.tells_the_child()];
-        assert_eq!(says, tells, "who is told of {raw:#x}");
+        for (memory, shares_memory, waits) in [
+            (0, false, false),
+            (VM, true, false),
+            (VFORK, false, true),
+            // vfork(2) says that it's this.
+            (VM | VFORK, true, true),
+        ] {
+            let process = Makes::Process {
+                shares_memory,
+                waits,
+                at_its_end: sends.and_then(Signal::new),
+            };
+            let raw = raw | memory;
+            assert_eq!(makes(raw), Ok(process), "{raw:#x}");
+            for nothing in NOTHING {
+                let raw = raw | nothing;
+                assert_eq!(makes(raw), Ok(process), "{raw:#x}")
+            }
+        }
     }
 }
-/// vfork(2): `CLONE_VM`, `CLONE_VFORK` and SIGCHLD.
 #[test]
-fn what_a_vfork_asks_of_clone() {
-    for (raw, is_one) in [
-        (0x4111, true),
-        (0x4100, true),
-        (0x4100 | 10, true),
-        (1 << 32 | 0x4111, true),
-        // Without the one, the parent's memory is a copy, and without the other nobody waits.
-        (0x4011, false),
-        (0x111, false),
-        // A thread. `CLONE_FILES`. `CLONE_CHILD_SETTID`.
-        (0x4111 | 0x1_0000, false),
-        (0x4111 | 0x400, false),
-        (0x4111 | 0x100_0000, false),
+fn what_a_thread_asks_of_clone() {
+    const ALL: u64 = VM | FS | FILES | SIGHAND | THREAD;
+    /// What glibc's `pthread_create` asks for, and musl's. The sources of musl have it, and glibc 2.41 has been watched.
+    const GLIBC: u64 = 0x3d_0f00;
+    const MUSL: u64 = 0x7d_0f00;
+    // Whatever signal it names, it's a thread.
+    for raw in [ALL, ALL | SIGCHLD, ALL | CHILD_SETTID, GLIBC, MUSL] {
+        assert_eq!(makes(raw), Ok(Makes::Thread), "{raw:#x}")
+    }
+    // Linux makes something of these.
+    for raw in [
+        ALL & !FS,
+        ALL & !FILES,
+        ALL | VFORK,
+        ALL | PARENT,
+        ALL | PIDFD,
+        VM | FS,
+        VM | FILES,
+        FILES,
+        VM | SIGHAND,
+        PIDFD,
+        PARENT | SIGCHLD,
+        NEWNS,
     ] {
-        let flags = CloneFlags::from_any_arg(raw);
-        assert_eq!(flags.is_a_vfork(), is_one, "{raw:#x}");
-        assert!(!flags.is_a_fork(), "{raw:#x}")
+        assert_eq!(makes(raw), Err(NotAsked::Unwritten), "{raw:#x}")
+    }
+}
+/// The record `clone` has all of these, as EINVAL.
+#[test]
+fn flags_that_dont_go_together() {
+    for raw in [
+        SIGHAND,
+        THREAD,
+        THREAD | VM,
+        THREAD | SIGHAND,
+        PIDFD | DETACHED,
+        PIDFD | PARENT_SETTID,
+        // It's a mistake first, whatever else nobody has written.
+        THREAD | PARENT,
+    ] {
+        assert_eq!(makes(raw), Err(NotAsked::Refused), "{raw:#x}")
     }
 }
 #[test]

@@ -29,11 +29,41 @@ enum Back<S: Sys> {
         file: FileBytes,
     },
     Zeros {
+        number: ObjectNr,
         len: Pages,
         touched: Locked<Touched<S>, PagesL, S>,
     },
     /// One page, and nothing behind it: there is more of the kernel.
     Kernels(Frame),
+}
+/// Of memory that programs share. Nobody gets a number a second time as long as the machine lives. An address wouldn't do: somebody may
+/// still wait for a place in memory that has gone, and new memory may get that address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectNr(u64);
+/// The number that was given out last.
+pub(crate) struct LastObject(ObjectNr);
+impl LastObject {
+    pub(crate) const fn new() -> LastObject {
+        LastObject(ObjectNr(0))
+    }
+    fn next(&mut self) -> ObjectNr {
+        if !wrong!(AllObjectsHaveOneNumber) {
+            let next = self.0.0.checked_add(1);
+            self.0 = ObjectNr(must(next, "nobody makes 2^64 objects"))
+        }
+        self.0
+    }
+}
+impl Law for LastObject {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// Which page of which object it is, for all time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaceInIt {
+    /// Nobody else ever gets a page of an image, or of the kernel's own file. So two objects over one file have the same places.
+    Ever(Frame),
+    Of(ObjectNr, PageNr),
 }
 /// A page of the kernel's own file that programs may read and run. It's there for as long as the machine, nobody in the machine can write to
 /// it, and nobody counts it.
@@ -84,8 +114,14 @@ impl<S: Sys> MemObject<S> {
         at: &mut At<'_, H>,
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
+        let number = S::memory().last_object.with(at, |last, _| last.next());
         let touched = Locked::new(Touched(Map::new()));
-        MemObject::new(at, Back::Zeros { len, touched })
+        let back = Back::Zeros {
+            number,
+            len,
+            touched,
+        };
+        MemObject::new(at, back)
     }
     /// A page of the kernel's own file.
     ///
@@ -136,7 +172,16 @@ impl<S: Sys> MemObject<S> {
         let (image, file) = match &self.back {
             Back::Image { image, file } => (image, file),
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
-            Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
+            Back::Zeros {
+                number, touched, ..
+            } => {
+                let object = *number;
+                return Below::Everybodys(Everybodys {
+                    object,
+                    touched,
+                    nr,
+                });
+            }
             Back::Kernels(its) if nr == PageNr(0) => return Below::Image(*its),
             Back::Kernels(its) if wrong!(MoreOfTheKernelIsBehind) => {
                 return Below::Image(Frame(its.0.saturating_add(nr.0)));
@@ -154,6 +199,16 @@ impl<S: Sys> MemObject<S> {
 }
 
 impl<S: Sys> MemObject<S> {
+    /// `None` if it ends before that page.
+    fn place(&self, nr: PageNr) -> Option<PlaceInIt> {
+        match self.page(nr) {
+            Below::Image(frame) | Below::Damaged(Copied { from: frame, .. }) => {
+                Some(PlaceInIt::Ever(frame))
+            }
+            Below::Everybodys(its) => Some(PlaceInIt::Of(its.object, nr)),
+            Below::Zeros | Below::Nothing => None,
+        }
+    }
     /// An image lies in memory as a whole, and the kernel's own page too. Any other page is there once somebody has touched it.
     fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
         match &self.back {
@@ -199,6 +254,10 @@ impl<S: Sys> Source<S> {
     /// Whether the page behind so many of these is in memory.
     pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
         self.object.is_there(at, self.first.behind(before))
+    }
+    /// So many pages behind the first one: which that is, for all who have it.
+    pub(crate) fn place(&self, before: Pages) -> Option<PlaceInIt> {
+        self.object.place(self.first.behind(before))
     }
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first
@@ -251,6 +310,7 @@ pub(crate) enum Below<'a, S: Sys> {
 }
 /// A page of shared memory.
 pub(crate) struct Everybodys<'a, S: Sys> {
+    object: ObjectNr,
     touched: &'a Locked<Touched<S>, PagesL, S>,
     nr: PageNr,
 }

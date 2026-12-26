@@ -116,6 +116,11 @@ impl LinuxRegs for FakeRegs {
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
     }
+    /// All that it has beside its registers is one number, so that is a thread pointer too.
+    fn thread_pointer(extra: &mut FakeExtra, to: Arg) -> Result<(), Errno> {
+        extra.0 = to.address().ok_or(Errno::EPERM)?.get();
+        Ok(())
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }

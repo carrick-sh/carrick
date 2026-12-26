@@ -100,6 +100,7 @@ pub const RUN: [Part; 7] = [
             ladder("embedder"),
             ladder("kernel_family"),
             ladder("kernel_idle_check"),
+            ladder("kernel_members"),
             ladder("kernel_threads"),
             ladder("linux"),
             ladder("memory"),

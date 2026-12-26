@@ -10,7 +10,7 @@ use crate::{
     process, signal,
     write::split,
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Resource, Rlimit, RobustList, Tid,
@@ -60,18 +60,19 @@ where
     }
 }
 arguments! {
-    pub(crate) struct SetTidAddressArgs { at: Word }
+    pub(crate) struct SetTidAddressArgs { at: Option<UserVa> }
 }
 /// set_tid_address(2). It answers who the caller is, and it never fails.
 ///
-/// The word there becomes 0 when the thread ends, but only if somebody else has the same memory. Nobody has that before
-/// slice 4, so nobody keeps the place yet. A child has none, whatever its parent has said (asked on 7.0).
+/// The number there becomes 0 when the thread ends, but only if somebody else has the same memory: `farewell.rs`. A child has no such
+/// place, whatever its parent has said (asked on 7.0).
 pub(crate) fn set_tid_address<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: SetTidAddressArgs,
 ) -> Result<Tid, Early> {
-    let Word { .. } = args.at.read();
+    let place = args.at.read().filter(|at| at.get() != 0);
+    me.family.will_clear(&mut cx.at, place);
     process::gettid(cx, me)
 }
 arguments! {
@@ -111,7 +112,7 @@ pub(crate) fn get_robust_list<S: Sys>(
 ) -> Result<(), Early> {
     let who = args.who.read()?;
     let its = about(cx, me, who)?;
-    let head = if me.process.family.member.is(who) {
+    let head = if me.process.family.member.is(&mut cx.at, who) {
         its.robust_list(&mut cx.at)
     } else {
         let head = its.robust_list_for_another(&mut cx.at);

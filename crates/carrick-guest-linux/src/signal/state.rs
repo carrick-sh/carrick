@@ -604,8 +604,19 @@ impl<S: Sys> OfProcess<S> {
     }
     /// The thread is about to sleep until a handler runs, and holds back only `these` until then: rt_sigsuspend(2). If one waits
     /// already that it no longer holds back, it takes that before it sleeps. All of that is one hold, so no signal falls in between.
-    pub(crate) fn suspends(&self, at: &mut At<'_, Top>, these: SignalSet, thread: &Thread<S>) {
+    ///
+    /// Until each thread has a mask of its own (4.8), only one of a process's can sleep like that. The next one hears that nobody has
+    /// written it, and nothing has changed.
+    pub(crate) fn suspends(
+        &self,
+        at: &mut At<'_, Top>,
+        these: SignalSet,
+        thread: &Thread<S>,
+    ) -> Result<(), Unwritten> {
         self.all.with(at, |all, at| {
+            if all.before.is_some() && !wrong!(TwoSleepWithOneMask) {
+                return Err(Unwritten);
+            }
             let before = all.held_back;
             let now = all.changes_mask(MaskChange::Set, these);
             check(
@@ -615,6 +626,7 @@ impl<S: Sys> OfProcess<S> {
             if now == Now::TakeIt && !wrong!(ASleepOverWhatWaits) {
                 thread.post(at, SIGNAL)
             }
+            Ok(())
         })
     }
     /// The thread takes the next signal that waits for it and does something. The rest go on waiting.

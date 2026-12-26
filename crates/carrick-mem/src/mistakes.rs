@@ -246,6 +246,10 @@ carrick_wire::mistakes! {
     OnlyItsOwnPagesAreThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
     /// The same of a page of an image, which is always there.
     AnImagesPagesArentThere => ["carrick-ladder programs_from_the_manuals" says "mincore: not as on Linux"];
+    /// Two programs wait for a number in memory that both have, and each is found by its own address only.
+    SharedMemoryIsItsOwn => ["carrick-ladder whose::two_programs_mean_one_place" says "is everybody's, and not Some(Own)"];
+    /// Shared memory has gone, and somebody still waits for a place in it. New memory is taken for the old one.
+    AllObjectsHaveOneNumber => ["carrick-ladder whose::two_programs_mean_one_place" says "another object's page"];
     /// Whoever looks for a mapping goes over all of them in one hold of the list.
     ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
         says "how often it gives way: Searched"];
