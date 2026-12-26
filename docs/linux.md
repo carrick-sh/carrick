@@ -140,7 +140,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`faccessat2`:** The same.
 
-- **`getdents64`:** All of it.
+- **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
 
 - **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 
@@ -162,15 +162,19 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
 
-- **`getrandom`:** All of it.
+- **`getrandom`:** All of it. All the bytes always come at once. Linux may stop in the middle of a long one when a signal comes, and answers how many there are *(asked by hand, Linux 7.0 on x86-64: some 7.6 MB of 512 MiB after 20 ms, with `SA_RESTART` and without)*. Here the handler runs behind the whole call.
 
 - **`arch_prctl`, only on x86-64:** Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL.
 
 - **`prctl`:** What a process says about itself, and what it asks: the operations in the table below. EINVAL for every other one. Those that Linux knows are counted, and so is every number below 1000, because a later Linux may know it.
 
-- **`rt_sigaction`:** Remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. Sent signals with `SA_RESTORER` run their handlers (`SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND` work); see "Different for now" for what still isn't there. With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
+- **`rt_sigaction`:** Remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. Sent signals run their handlers (`SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND` and `SA_RESTART` work); see "Different for now" for what still isn't there. If an action has no `SA_RESTORER`, its handler goes back to a page of the kernel's on arm64, and on x86-64 the program gets SIGSEGV, as on Linux. With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
 
 - **`rt_sigprocmask`:** All of it.
+
+- **`rt_sigsuspend`:** All of it. Only a handler ends it, and then it answers EINTR, with `SA_RESTART` too. The mask from before is back behind the handler.
+
+- **`pause`, only on x86-64:** The same, without a mask.
 
 - **`rt_sigpending`:** All of it for a whole set of 8 bytes. ENOSYS for less.
 
@@ -280,6 +284,26 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 | `PR_SET_THP_DISABLE` `PR_GET_THP_DISABLE` | It remembers whether the process wants no huge pages, and nothing goes by it. EINVAL for the flag that Linux has since 6.18, and that is counted |
 | `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. With `PR_MDWE_NO_INHERIT` that is only for the memory that the process has: neither a child nor the next program has it. For `execve`, see "Different on purpose" |
 | `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any. A call that is refused changes nothing. On Linux 6.12 it does if the time isn't one of the three, such as 3 or 2^32: that is EINVAL, and a thread that has said neither "early" nor "late" hears "late" from then on |
+
+### What a handler does to a call that waits
+
+A handler that runs ends the wait, and its action says what the program hears:
+
+| Call | With `SA_RESTART` | Without |
+|---|---|---|
+| `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
+| `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
+| `wait4`, `waitid` | It's made once more | EINTR |
+| `rt_sigsuspend`, `pause` | EINTR | EINTR |
+
+- If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
+- What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
+- If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
+- A signal without a handler that does nothing ends no wait.
+- `fork`, `vfork` and `clone` never answer EINTR. If a signal has come to a whole group meanwhile, its handler runs first, and then the call is made once more. A parent that sleeps in `vfork` hears only what ends it.
+- Every other call goes on until it's done, however long it takes, and only a signal that ends the process cuts it short. The handler runs behind it.
+
+Real Linux has answered all of that: `cuts`, `cut_short` and `first_wait` in `crates/carrick-ladder/programs`.
 
 ## Container images
 
@@ -505,7 +529,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* The same.
 
 - **The stack goes past the limit for addresses.**
-  `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV. If a program moves pages out of the stack with `mremap`, to a place that it names right below the stack, all of the stack may count.
+  `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO. On x86-64 a program has none here, and on arm64 it has one page of them, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV. If a program moves pages out of the stack with `mremap`, to a place that it names right below the stack, all of the stack may count.
   *Why:* The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has. And we tell such pages from the stack only by where they are.
 
 - **The heap and the data in the program's file.**
@@ -700,10 +724,10 @@ Nobody has chosen these for good. Don't rely on them.
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
 - **No memory left.**
-  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
+  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
 
 - **A signal with a handler.**
-  Sent signals with `SA_RESTORER` run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). Still missing for now: `SA_RESTART` vs EINTR on interrupted waits (all waits restart for now), `rt_sigsuspend` and `pause`, `SIGCHLD` handlers when a child ends, handlers for faults, arm64 actions without `SA_RESTORER` (counted as unwritten until the trampoline page lands), real sender info in `siginfo_t`, and real-time signal queues.
+  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -826,9 +850,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Threads.** A program can fork, but it has only one thread.
 
-- **Signals.** A program can catch sent signals with a restorer, hold them back and ignore them;
-  `SA_RESTART`/EINTR, `rt_sigsuspend`, `SIGCHLD` handlers, fault handlers, stopping and real-time
-  queues are not there yet.
+- **Signals.** A program can catch the signals that others send, hold them back and ignore them.
+  Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
 
 - **Time.** A program can ask what time it is, but not how long it has worked, and it can't
   sleep.

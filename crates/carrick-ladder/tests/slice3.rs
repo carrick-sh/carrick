@@ -13,6 +13,7 @@ use carrick::{Counts, Machine, Output, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     early::{Image, RUN_ALREADY, SLICES},
+    named,
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
     programs::{Case, Input, TargetArch},
@@ -103,21 +104,23 @@ fn looks_at(
         (Err(_), _) => Ok(()),
     }
 }
-/// The cases in these images that somebody has to run: `Early::run`.
-fn all_in(which: impl Fn(Image) -> bool + Send + 'static) {
+/// Each of these in its image.
+fn all_of(cases: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let arch = TargetArch::host().expect("one of our two CPUs");
         let mut wrong = Vec::new();
-        for early in SLICES.iter().filter(|early| which(early.image)) {
-            let cases: Vec<_> = early.run(arch).collect();
-            if cases.is_empty() {
+        let ours = cases(arch);
+        for early in SLICES.iter() {
+            let is_ours = |case: &&Case| ours.iter().any(|one| one.name == case.name);
+            let its: Vec<_> = early.run(arch).filter(is_ours).collect();
+            if its.is_empty() {
                 continue;
             }
             let image = ForCarrick::new(early, arch).expect("its image");
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
-            for case in cases {
+            for case in its {
                 let linux = early_record_of(case, arch, &now).expect("its record");
                 // Whatever isn't written yet is missing on one CPU as on two.
                 let cpus = if RUN_ALREADY.contains(&case.name) {
@@ -138,10 +141,10 @@ fn all_in(which: impl Fn(Image) -> bool + Send + 'static) {
 
 #[test]
 fn cases_that_run_already() {
-    all_in(|image| !matches!(image, Image::Official(_)))
+    all_of(|arch| named::asked(named::run_already(arch)))
 }
 #[test]
 #[ignore = "it may ask a registry on the internet"]
 fn programs_of_an_official_image() {
-    all_in(|image| matches!(image, Image::Official(_)))
+    all_of(|arch| named::run_in(arch, |image| matches!(image, Image::Official(_))))
 }

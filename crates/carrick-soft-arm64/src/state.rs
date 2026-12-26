@@ -153,6 +153,8 @@ pub struct CpuState {
     /// How many `ISB`s translated code has run since the CPU last gave its core away.
     pub(crate) spins: u64,
     pub(crate) undefined_el0_deliveries: u64,
+    /// A panic ended this CPU while it was running. Its instruction may be done by half, so it never runs again.
+    pub(crate) broken: bool,
     pub sp_el0: StackPointer,
     pub sp_el1: StackPointer,
     pub pc: ProgramCounter,
@@ -169,6 +171,16 @@ pub struct CpuState {
     pub sgi_writes: alloc::vec::Vec<u64>,
     /// The provider's live virtual count.
     pub counter: CounterSource,
+}
+
+impl carrick_soft::GuardedCpu for CpuState {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        if !wrong!(PanicLeavesCpuWhole) {
+            self.broken = true;
+        }
+    }
 }
 
 /// D11.1.2 The provider's system counter, read live at every guest access

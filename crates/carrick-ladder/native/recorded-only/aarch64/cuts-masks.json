@@ -1,0 +1,40 @@
+{
+  "program": "cuts",
+  "arch": "aarch64",
+  "program_sha256": "7bdb0897338e011e80bf4a0add451768058cdf960f0bc489ea6a2ebaea3ef607",
+  "args": [
+    "masks"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1399,
+  "stdout_sha256": "e8c431396819a75e198db5a0229ac4120d87d7bc4ac1627cfaf0af910f1a2c95",
+  "stdout": "rt_sigsuspend, and SIGUSR1 has come\n  it says -4\n  a handler for 10\n    held back meanwhile 3\n      2\n      10\n      15\n    its frame has 3\n      1\n      10\n      12\n  held back behind it 3\n      1\n      10\n      12\n  these wait 0\nSIGUSR1 and SIGUSR2 have come\n  it says -4\n  a handler for 12\n    held back meanwhile 5\n      2\n      10\n      12\n      14\n      15\n    its frame has 3\n      2\n      10\n      15\n  a handler for 10\n    held back meanwhile 3\n      2\n      10\n      15\n    its frame has 3\n      1\n      10\n      12\n  held back behind it 3\n      1\n      10\n      12\n  these wait 0\nthe same, and each handler holds back both\n  it says -4\n  a handler for 10\n    held back meanwhile 4\n      2\n      10\n      12\n      15\n    its frame has 3\n      1\n      10\n      12\n  held back behind it 3\n      1\n      10\n      12\n  these wait 1\n      12\nSIGUSR2 has come, and the sleep holds that back too. A child sends SIGUSR1\n  it says -4\n  a handler for 10\n    held back meanwhile 4\n      2\n      10\n      12\n      15\n    its frame has 3\n      1\n      10\n      12\n  held back behind it 3\n      1\n      10\n      12\n  these wait 1\n      12\nSIGUSR1's handler has no room for a frame, and SIGSEGV has a handler\n  it says -4\n  a handler for 11\n    held back meanwhile 3\n      2\n      11\n      15\n    its frame has 3\n      1\n      10\n      12\n  held back behind it 3\n      1\n      10\n      12\n  these wait 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "63b7d567ce6e122486ca40996b273f343c083677cc219d88be5c05e77093f628",
+    "noticed": [
+      64,
+      129,
+      132,
+      133,
+      134,
+      135,
+      136,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

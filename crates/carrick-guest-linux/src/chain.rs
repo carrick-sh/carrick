@@ -11,6 +11,7 @@ use crate::{
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
     paths::{self, Last, Path, Place, There, WalkEnd, walk},
+    signal,
 };
 use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
@@ -246,7 +247,9 @@ where
     pub(crate) fn will_have(&self, stack: &FirstStack<'_>) -> Result<Counted, StartError> {
         let interpreter = self.interpreter.as_ref();
         let its = interpreter.map(Opened::program).transpose()?;
-        will_have(stack, its.as_ref())
+        let mut all = will_have(stack, its.as_ref())?;
+        signal::counts::<S>(&mut all);
+        Ok(all)
     }
     /// Puts it all into a new space. `rest` are the caller's strings, but for those that a script
     /// [takes away](Chain::takes_away).

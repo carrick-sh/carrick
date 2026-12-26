@@ -621,7 +621,8 @@ fn run_cpu(cpu: &mut Cpu, place: &[AtomicU64; 2]) -> Result<Said, String> {
             | Stop::Translate(_)
             | Stop::Execute(_)
             | Stop::NoRoom(_)
-            | Stop::BadExit(_)) => {
+            | Stop::BadExit(_)
+            | Stop::Broken) => {
                 let el1 = &cpu.state.el1;
                 return Err(format!(
                     "left with {other:?}, after {:?} at {:x?}",

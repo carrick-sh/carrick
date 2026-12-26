@@ -252,7 +252,7 @@ fn nobody_goes_before_a_child() {
 /// How many sizes a piece of the heap can have: 64 bytes, 128, and so on up to a page.
 const SIZES: usize = 7;
 /// More pieces of any size than a child needs of its family.
-const ENOUGH: usize = 4;
+const ENOUGH: usize = 5;
 /// No frame is free while `f` runs, and there are only so many pieces of one size. Of the others there are enough.
 fn with_few<R>(
     at: &mut At<'_, Top>,
@@ -429,6 +429,8 @@ fn each_number_is_the_next_that_is_free() {
                         }
                     }
                 }
+                // As a CPU does on its way back to a program. Until then nobody gets the memory of what is over.
+                own_errands(&mut at.lend());
             }
             all.into_values()
                 .for_each(|child| first.never_comes(at, child));
@@ -654,7 +656,7 @@ fn ignored_children_leave_nothing() {
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
             let remains = parent.family.known.with(at, |_, at| {
-                (parent.signals).hears_of_a_child(at, None, SignalSet::EMPTY, |_, remains| remains)
+                (parent.signals).hears_of_a_child(at, None, (SignalSet::EMPTY, None), |_, remains| remains)
             });
             assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
             wants_with_sigchld(at, &parent, ChildSignal::Default);

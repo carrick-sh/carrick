@@ -116,9 +116,9 @@ pub const ALL: &[Facts] = &[
         after: PIPELINE,
         ..as_on_linux(Debian, shell("debian-demonstration", DEMONSTRATION))
     },
-    needs_a_handler(Debian, shell("debian-waits_behind", WAITS_BEHIND)),
-    needs_a_handler(Debian, shell("debian-waits_for_it", WAITS_FOR_IT)),
-    needs_a_handler(Debian, shell("debian-traps", TRAPS)),
+    as_on_linux(Debian, shell("debian-waits_behind", WAITS_BEHIND)),
+    as_on_linux(Debian, shell("debian-waits_for_it", WAITS_FOR_IT)),
+    as_on_linux(Debian, shell("debian-traps", TRAPS)),
     lists_all(Debian, "debian-lists"),
     Facts {
         after: After::ends(&[exits(0), exits(127)], LOADER),
@@ -135,9 +135,9 @@ pub const ALL: &[Facts] = &[
         after: PIPELINE,
         ..as_on_linux(Alpine, shell("alpine-demonstration", DEMONSTRATION))
     },
-    needs_a_handler(Alpine, shell("alpine-waits_behind", WAITS_BEHIND)),
-    needs_a_handler(Alpine, shell("alpine-waits_for_it", WAITS_FOR_IT)),
-    needs_a_handler(Alpine, shell("alpine-traps", TRAPS)),
+    as_on_linux(Alpine, shell("alpine-waits_behind", WAITS_BEHIND)),
+    as_on_linux(Alpine, shell("alpine-waits_for_it", WAITS_FOR_IT)),
+    as_on_linux(Alpine, shell("alpine-traps", TRAPS)),
     lists_all(Alpine, "alpine-lists"),
 ];
 const _: () = assert!(
@@ -207,18 +207,6 @@ const fn as_on_linux(image: Official, case: Case) -> Facts {
             files: Files::Of(Image::Official(image)),
             ..case
         })
-    }
-}
-/// Slice 5 brings handlers. Their thin version may land before it: then these have to pass with it, and whoever builds it moves them.
-/// `rt_sigaction` is here already and runs no handler, so to wait for the calls alone would be too short.
-const fn needs_a_handler(image: Official, case: Case) -> Facts {
-    Facts {
-        due: Due::Later {
-            slice: Slice(3),
-            until: Until::Slice(5),
-            why: "needs a signal's handler",
-        },
-        ..as_on_linux(image, case)
     }
 }
 /// Our own program, which lists all that is in the image.
