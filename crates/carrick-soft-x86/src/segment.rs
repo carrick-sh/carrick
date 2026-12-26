@@ -58,9 +58,9 @@ impl Selector {
             _ if ctx.ldtr.is_unusable() => return None,
             _ => (ctx.ldtr.base, ctx.ldtr.limit),
         };
-        let (offset, last) = (u64::from(self.0 & !7), size as u64 - 1);
+        let (offset, last) = (u64::from(self.0 & !7), (size as u64).strict_sub(1));
         let at = base.wrapping_add(offset);
-        let inside = offset + last <= u64::from(limit);
+        let inside = offset.strict_add(last) <= u64::from(limit);
         let real = is_canonical_va(at) && is_canonical_va(at.wrapping_add(last));
         (inside && real).then_some(DescriptorAt(at))
     }
@@ -278,7 +278,7 @@ fn read_selector<M: SoftMmuMemory>(
     va: u64,
     raw: &Instruction,
 ) -> Result<Selector, X86Exception> {
-    let operand = raw.op_count() - 1;
+    let operand = raw.op_count().strict_sub(1);
     if raw.op_kind(operand) == OpKind::Register {
         let r = raw.op_register(operand);
         let idx = gpr_index(r).ok_or_else(|| X86Exception::invalid_opcode(va))?;

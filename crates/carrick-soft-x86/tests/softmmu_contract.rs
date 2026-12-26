@@ -532,6 +532,33 @@ fn segmented_placement_maps_each_slot_and_refuses_gaps_and_boundaries() -> Resul
     Ok(())
 }
 
+/// A page of 2 MiB or 1 GiB begins at a multiple of its size. The bits below that are reserved in its entry, all but bit 12,
+/// which is about the cache. (SDM volume 3A, 4.5.)
+#[test]
+fn a_large_page_begins_at_a_multiple_of_its_size() -> Result<(), PlacementError> {
+    let mut rig = Rig::new()?;
+    let mode = CpuAccessMode::ring3();
+    let f = PRESENT | WRITE | USER;
+    let va = GuestVa::new(0x0000_0020_0000);
+    rig.mem.set(PML4_A_GPA, idx(va, 0), PDPT_A_GPA | f);
+    let large = HUGE_2M_BASE_GPA | f | HUGE;
+    for bit in 13..30 {
+        rig.mem.set(PDPT_A_GPA, idx(va, 1), f | HUGE | 1 << bit);
+        let class = rig.walk_pf(va, Access::Read, mode).class;
+        assert_eq!(class, PageFaultClass::ReservedBit, "1 GiB, bit {bit}");
+    }
+    rig.mem.set(PDPT_A_GPA, idx(va, 1), PD_A_GPA | f);
+    for bit in 13..21 {
+        rig.mem.set(PD_A_GPA, idx(va, 2), large | 1 << bit);
+        let class = rig.walk_pf(va, Access::Read, mode).class;
+        assert_eq!(class, PageFaultClass::ReservedBit, "2 MiB, bit {bit}");
+    }
+    rig.mem.set(PD_A_GPA, idx(va, 2), large | 1 << 12);
+    let page = rig.walk_ram(va, Access::Read, mode);
+    assert_eq!(page.frame_gpa.raw(), HUGE_2M_BASE_GPA, "bit 12");
+    Ok(())
+}
+
 /// Review item 1: Huge-page (`2 MiB` and `1 GiB`) authentication at offsets `0`, `0x1000`, and `size - 8`.
 #[test]
 fn huge_page_authentication_2m_and_1g_at_zero_page_and_tail_offsets() -> Result<(), PlacementError>

@@ -1297,6 +1297,45 @@ fn issue1272_dr7_unsupported_conditions_fail_closed() {
     }
 }
 
+/// DR0 to DR3 have an address each, and two bits each in DR7 that switch them on. DR6 says which of them it was. (SDM volume
+/// 3B, 18.2.) This is every setting of the eight bits.
+#[test]
+fn each_breakpoint_has_its_own_two_bits() {
+    // Each at its number times 4: mov dr0, rax; mov dr1, rax; mov dr2, rax; mov dr3, rax; mov dr7, rax. Then four places to stop.
+    let code = b"\x0f\x23\xc0\xf4\x0f\x23\xc8\xf4\x0f\x23\xd0\xf4\x0f\x23\xd8\xf4\x0f\x23\xf8\xf4\x90\x90\x90\x90\xf4";
+    const DR7: u64 = CODE_VA + 16;
+    let places = [20, 21, 22, 23].map(|at| CODE_VA + at);
+    let (mut cpu, mut mem, _) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+    for (how, addresses) in [
+        ("each at a place of its own", places),
+        ("all at the first place", [places[0]; 4]),
+    ] {
+        step_ok_at(&mut cpu, &mut mem, DR7, 0, 3);
+        for (mov, address) in (CODE_VA..).step_by(4).zip(addresses) {
+            step_ok_at(&mut cpu, &mut mem, mov, address, 3);
+        }
+        for bits in 0..256u64 {
+            step_ok_at(&mut cpu, &mut mem, DR7, bits, 3);
+            for place in places {
+                let on = |n: usize| {
+                    addresses[n] == place && [1, 2].iter().any(|bit| bits & bit << (2 * n) != 0)
+                };
+                let wanted = (0..4).filter(|&n| on(n)).fold(0, |all, n| all | 1 << n);
+                cpu.context_mut().rip = place;
+                cpu.context_mut().dr[6] = 0;
+                let exit = cpu.step_block(&mut mem).unwrap();
+                let stopped = exit == SoftCpuExit::Exception(X86Exception::debug(place));
+                let which = cpu.context().dr[6] & 0xf;
+                assert_eq!(
+                    (stopped, which),
+                    (wanted != 0, wanted),
+                    "it stops for another breakpoint: DR7 is {bits:#04x}, {how}, at {place:#x}"
+                );
+            }
+        }
+    }
+}
+
 // Intel SDM Vol. 3B §18.3.1: INT1 has no DR6 status bit.
 #[test]
 fn issue1272_icebp_preserves_dr6_status() {

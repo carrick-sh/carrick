@@ -156,7 +156,7 @@ impl Code {
         let mut all = self.frames();
         for frame in frames.into_iter().flatten() {
             let it = all.entry(frame.raw()).or_default();
-            it.changing += 1;
+            it.changing = it.changing.strict_add(1);
             if !wrong!(StoreSeenFirst) {
                 it.version = next(it.version);
             }
@@ -180,7 +180,7 @@ impl Code {
         let mut all = self.frames();
         for frame in changing.frames.into_iter().flatten() {
             let it = all.entry(frame.raw()).or_default();
-            it.changing -= 1;
+            it.changing = it.changing.strict_sub(1);
             if wrong!(StoreSeenFirst) {
                 it.version = next(it.version);
                 self.count();

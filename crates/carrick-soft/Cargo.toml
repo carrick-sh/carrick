@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.carrick]
-linted = ["host"]
+linted = ["host", "embedder"]
 
 [lints]
 workspace = true

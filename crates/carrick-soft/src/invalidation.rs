@@ -798,7 +798,7 @@ impl<T> ReclaimQueue<T> {
             if self.entries[index].0.released_by(completion) {
                 ready.push(self.entries.swap_remove(index).1);
             } else {
-                index += 1;
+                index = index.strict_add(1);
             }
         }
         ready

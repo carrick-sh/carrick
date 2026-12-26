@@ -136,7 +136,7 @@ impl MmioHoles {
             return Err(PlacementError::TooManyHoles);
         }
         self.holes[self.len] = hole;
-        self.len += 1;
+        self.len = self.len.strict_add(1);
         Ok(self)
     }
     pub fn as_slice(&self) -> &[MmioHole] {
@@ -148,7 +148,7 @@ impl MmioHoles {
             if self.holes[i].contains(gpa) {
                 return true;
             }
-            i += 1;
+            i = i.strict_add(1);
         }
         false
     }
@@ -158,7 +158,7 @@ impl MmioHoles {
             if self.holes[i].overlaps(base_gpa, len) {
                 return true;
             }
-            i += 1;
+            i = i.strict_add(1);
         }
         false
     }
@@ -400,11 +400,10 @@ impl LinearPlacement {
             });
         }
         let segment = self.segment(raw)?;
-        let offset = usize::try_from(raw - segment.base_gpa)
-            .map_err(|_| PlacementError::AddressOverflow { gpa: raw })?;
-        let addr = segment
-            .host_addr
-            .checked_add(offset)
+        let addr = raw
+            .checked_sub(segment.base_gpa)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| segment.host_addr.checked_add(offset))
             .ok_or(PlacementError::AddressOverflow { gpa: raw })?;
         Ok(HostVa::new(addr))
     }

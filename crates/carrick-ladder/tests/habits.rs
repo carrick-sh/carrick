@@ -53,8 +53,8 @@ const WORDS: &str = "
 tests        T  T  T  -   -
 guest-tests  -  -  -  t*  t*
 host         H  -  -  -   -
-embedder     E  E  -  -   -
-library      B  B  -  -   -
+embedder     E  E  E  -   -
+library      B  B  B  -   -
 guest        -  -  -  G   G
 kernel       -  -  -  K   K
 leaf         -  -  -  L   L

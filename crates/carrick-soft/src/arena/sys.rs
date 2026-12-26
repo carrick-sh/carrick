@@ -18,15 +18,17 @@ pub struct MappingCalls {
 impl MappingCalls {
     /// All mapping calls.
     pub fn total(self) -> u64 {
-        self.mmap + self.mprotect + self.munmap
+        (self.mmap)
+            .strict_add(self.mprotect)
+            .strict_add(self.munmap)
     }
 
     /// Calls between two snapshots of the same owner.
     pub fn since(self, earlier: Self) -> Self {
         Self {
-            mmap: self.mmap - earlier.mmap,
-            mprotect: self.mprotect - earlier.mprotect,
-            munmap: self.munmap - earlier.munmap,
+            mmap: self.mmap.strict_sub(earlier.mmap),
+            mprotect: self.mprotect.strict_sub(earlier.mprotect),
+            munmap: self.munmap.strict_sub(earlier.munmap),
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Variable-length x86_64 basic-block planner for `carrick-soft-x86`.
 
 use carrick_soft::arena::Placed;
+use carrick_soft::count::Tally as _;
 use carrick_soft::{Checked, code::Open};
 use carrick_wire::wrong;
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
@@ -130,7 +131,7 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
     let page_va = crate::mmu::GuestVa::new(fetch_va & SOFT_TLB_PAGE_MASK);
     let page_off = (fetch_va & SOFT_TLB_OFFSET_MASK) as usize;
     let read = |ctx: &SoftCpuContext, page: &CodePage, dst: &mut [u8]| {
-        let at = (page.host_page.raw() + page_off) as *mut u8;
+        let at = page.host_page.raw().strict_add(page_off) as *mut u8;
         // SAFETY: the CPU has found the page to run it, and has been in since. `dst` ends with the page.
         unsafe { Checked::new(&ctx.tlb, at, dst.len()) }.load(dst);
         // This comes after the bytes. A store counts the version up before its bytes can be seen. On x86 the loads stay
@@ -147,7 +148,7 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
         if read(ctx, page, dst) {
             return Ok(());
         }
-        ctx.moved_under_a_block += 1;
+        ctx.moved_under_a_block.up(1);
         return if wrong!(BlockMixesVersions) {
             page.version = ctx.seat.code().version(page.frame);
             Ok(())
@@ -171,7 +172,7 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
                     va: page_va,
                     frame,
                     version,
-                    host_page: crate::mmu::HostVa::new(at as usize - page_off),
+                    host_page: crate::mmu::HostVa::new((at as usize).strict_sub(page_off)),
                     leaf_shift,
                 };
                 if read(ctx, &page, dst) {
@@ -181,7 +182,7 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
                 // Somebody has stored there just now, but it has kept nothing, so it can read again.
             }
             open @ (Open::Becoming(since) | Open::HalfWay(since)) => {
-                ctx.found_half_way += u64::from(open == Open::HalfWay(since));
+                ctx.found_half_way.up((open == Open::HalfWay(since)).into());
                 // SAFETY: the seat and the translations are this CPU's.
                 unsafe { ctx.seat.make_code(&mut ctx.tlb, frame, since) }.map_err(
                     |InventoryTerminal| {
@@ -220,7 +221,7 @@ fn prefixes(bytes: &[u8]) -> usize {
             )
     });
     let count = all.clone().count();
-    count - usize::from(all.last().is_some_and(is_rex))
+    count.strict_sub(all.last().is_some_and(is_rex).into())
 }
 /// Is this one of the opcodes that 64-bit mode did away with? The CPU knows these from one byte (seen on a Zen 4: at the end
 /// of a page, with nothing behind it, they are `#UD`). The decoder wants a byte more.
@@ -282,7 +283,8 @@ fn fetch_one_insn<M: SoftMmuMemory>(
     }
 
     let page_off = (va & SOFT_TLB_OFFSET_MASK) as usize;
-    let first_chunk = (SOFT_TLB_PAGE_SIZE as usize - page_off).min(MAX_INSN_BYTES);
+    let on_page = (SOFT_TLB_PAGE_SIZE as usize).strict_sub(page_off);
+    let first_chunk = on_page.min(MAX_INSN_BYTES);
     let mut buf = [0u8; MAX_INSN_BYTES];
     fetch_code_chunk(ctx, mem, va, va, &mut buf[..first_chunk], pages)?;
 

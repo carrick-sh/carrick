@@ -2560,6 +2560,61 @@ fn rep_copy_preserves_direction_overlap_and_fault_progress() {
     }
 }
 
+/// The engine copies as much at once as lies on one page. Backwards that ends where the page begins. Below it, in the machine's
+/// memory, lies a page that the program has nothing to do with.
+#[test]
+fn a_copy_backwards_stays_on_its_pages() {
+    const COUNT: usize = 24;
+    for (prefix, op, width) in [
+        (&[0xf3][..], 0xa4, 1),
+        (&[0xf3, 0x66], 0xa5, 2),
+        (&[0xf3], 0xa5, 4),
+        (&[0xf3, 0x48], 0xa5, 8),
+    ] {
+        // Once an element ends where a page begins, and once it lies across.
+        for skew in [0, width / 2] {
+            let code = [prefix, &[op]].concat();
+            let (mut cpu, mut mem, va) = setup_snippet(&code);
+            cpu.max_block_insns = 1;
+            let (from, to, other) = (0x2000_0000, 0x3000_0000, 0x4000_0000);
+            // In the machine's memory the other page is right below, and the program's next one isn't.
+            for (second, below) in [(from + 4096, other), (to + 4096, other + 4096)] {
+                mem.map_range(below, 4096, PagePerms::USER_RW);
+                mem.map_range(second, 4096, PagePerms::USER_RW);
+            }
+            for first in [from, to] {
+                mem.map_range(first, 4096, PagePerms::USER_RW);
+            }
+            let source: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+            mem.write_direct(from, &source);
+            mem.write_direct(to, &[0xee; 8192]);
+            mem.write_direct(other, &[0xdd; 8192]);
+            // Eight of them begin on the second page.
+            let last = 4096 + 7 * width + skew;
+            let ctx = cpu.context_mut();
+            ctx.gpr[reg::RSI] = from + last as u64;
+            ctx.gpr[reg::RDI] = to + last as u64;
+            ctx.gpr[reg::RCX] = COUNT as u64;
+            ctx.rflags |= 1 << 10;
+            let next_rip = va + code.len() as u64;
+            step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip });
+            let copied = last + width - COUNT * width..last + width;
+            let mut wanted = vec![0xee; 8192];
+            wanted[copied.clone()].copy_from_slice(&source[copied]);
+            let how = format!("{width} bytes at a time, {skew} of them across");
+            assert!(
+                mem.read_direct(other, 8192).unwrap() == [0xdd; 8192],
+                "it wrote to a page that isn't the program's: {how}"
+            );
+            assert!(
+                mem.read_direct(to, 8192).unwrap() == wanted,
+                "the copy isn't what it should be: {how}"
+            );
+            assert_eq!(cpu.context().gpr[reg::RCX], 0, "{how}");
+        }
+    }
+}
+
 #[test]
 fn rep_comparisons_terminate_and_restore_flags_on_fault() {
     for (prefix, value, count, zf) in [(0xf3, 1, 1, false), (0xf2, 0, 1, true)] {
@@ -7797,4 +7852,36 @@ fn the_census_sees_more_than_the_code() {
     assert_eq!(weight(NOP, 60), weight(NOP, 1));
     let each = size_of::<iced_x86::Instruction>();
     assert!(weight(POPCNT, 60) >= weight(POPCNT, 1) + 59 * each);
+}
+
+/// Translated code needs R14 and R15 for itself, and RSP is the host's own. So another register stands in for each of them, and
+/// here that is about its lowest byte.
+#[test]
+fn a_byte_of_a_register_that_the_engine_needs() {
+    for (name, code, to, from) in [
+        ("ADD SPL, AL", [0x40, 0x00, 0xc4], reg::RSP, reg::RAX),
+        ("ADD R14B, AL", [0x41, 0x00, 0xc6], 14, reg::RAX),
+        ("ADD R15B, AL", [0x41, 0x00, 0xc7], 15, reg::RAX),
+        ("ADD AL, SPL", [0x40, 0x00, 0xe0], reg::RAX, reg::RSP),
+        ("ADD AL, R14B", [0x44, 0x00, 0xf0], reg::RAX, 14),
+        ("ADD R15B, R14B", [0x45, 0x00, 0xf7], 15, 14),
+    ] {
+        let (mut cpu, mut mem, va) = setup_snippet(&code);
+        cpu.max_block_insns = 1;
+        let ctx = cpu.context_mut();
+        // Each has a byte of its own, eight times.
+        ctx.gpr = std::array::from_fn(|i| 0x0101_0101_0101_0101 * (0xf0 - 7 * i as u64));
+        let mut wanted = ctx.gpr;
+        let sum = (wanted[to] & 0xff) + (wanted[from] & 0xff);
+        wanted[to] = wanted[to] & !0xff | sum & 0xff;
+        let next_rip = va + code.len() as u64;
+        step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip });
+        let ctx = cpu.context();
+        assert_eq!(ctx.gpr, wanted, "it isn't what the CPU does: {name}");
+        assert_eq!(
+            ctx.rflags & 1,
+            sum >> 8,
+            "it isn't what the CPU does: {name}, carry"
+        );
+    }
 }

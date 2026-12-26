@@ -30,6 +30,7 @@
 //! bounded return from the chain.
 
 use crate::budget::HostBytes;
+use crate::count::Tally as _;
 use crate::domains::GuestVa;
 use crate::slow_path::LinkDropCause;
 use crate::tlb::VaMatch;
@@ -275,9 +276,11 @@ pub struct BlockCache<K, V> {
 impl<K, V> BlockCache<K, V> {
     pub fn new(budget: ResidencyBudget) -> Self {
         let blocks = budget.blocks.get();
+        let buckets = blocks.checked_next_power_of_two();
+        let buckets = buckets.expect("no host has room for so many blocks");
         Self {
             budget,
-            buckets: vec![NO_SLOT; blocks.next_power_of_two()].into_boxed_slice(),
+            buckets: vec![NO_SLOT; buckets].into_boxed_slice(),
             hasher: RandomState::new(),
             slots: Vec::with_capacity(blocks),
             vacant: Vec::with_capacity(blocks),
@@ -301,10 +304,12 @@ impl<K, V> BlockCache<K, V> {
     pub fn bytes(&self) -> HostBytes {
         HostBytes::piece(size_of_val(&*self.buckets))
             .plus(HostBytes::piece(
-                self.slots.capacity() * size_of::<Option<Slot<K, V>>>(),
+                self.slots
+                    .capacity()
+                    .strict_mul(size_of::<Option<Slot<K, V>>>()),
             ))
             .plus(HostBytes::piece(
-                self.vacant.capacity() * size_of::<usize>(),
+                self.vacant.capacity().strict_mul(size_of::<usize>()),
             ))
             .plus(HostBytes::piece(size_of_val(&*self.l1)))
     }
@@ -322,7 +327,7 @@ impl<K, V> BlockCache<K, V> {
 
 impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
     fn bucket(&self, key: &K) -> usize {
-        self.hasher.hash_one(key) as usize & (self.buckets.len() - 1)
+        self.hasher.hash_one(key) as usize & self.buckets.len().strict_sub(1)
     }
 
     /// All slots in the bucket of `key`.
@@ -456,8 +461,9 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
                 let Some(old) = self.slots[at].as_mut() else {
                     unreachable!("an indexed slot is occupied");
                 };
-                self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - old.kept.code.0);
-                self.census.beside -= old.kept.beside;
+                self.census.code_bytes =
+                    CodeBytes(self.census.code_bytes.0.strict_sub(old.kept.code.0));
+                self.census.beside = self.census.beside.strict_sub(old.kept.beside);
                 old.value = value;
                 old.kept = kept;
                 at
@@ -465,8 +471,9 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
             None => {
                 while self.evict_for(&key).is_some() {}
                 let at = self.vacant.pop().unwrap_or_else(|| {
+                    let at = self.slots.len();
                     self.slots.push(None);
-                    self.slots.len() - 1
+                    at
                 });
                 let bucket = self.bucket(&key);
                 let next = core::mem::replace(&mut self.buckets[bucket], at as u32);
@@ -477,14 +484,14 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
                     kept,
                     referenced: Cell::new(false),
                 });
-                self.census.blocks += 1;
+                self.census.blocks = self.census.blocks.strict_add(1);
                 at
             }
         };
         self.census.code_bytes = CodeBytes(self.census.code_bytes.0.saturating_add(kept.code.0));
         self.census.peak_blocks = self.census.peak_blocks.max(self.census.blocks);
         self.census.peak_code_bytes = self.census.peak_code_bytes.max(self.census.code_bytes);
-        self.census.beside += kept.beside;
+        self.census.beside = self.census.beside.strict_add(kept.beside);
         self.census.peak_beside = self.census.peak_beside.max(self.census.beside);
         slot
     }
@@ -500,7 +507,7 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
                 self.hand = 0;
             }
             let at = self.hand;
-            self.hand += 1;
+            self.hand = at.strict_add(1);
             let Some(slot) = self.slots[at].as_ref() else {
                 continue;
             };
@@ -523,10 +530,11 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
             }
             let victim = self.slots[at].take();
             if let Some(victim) = &victim {
-                self.census.blocks -= 1;
-                self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - victim.kept.code.0);
-                self.census.beside -= victim.kept.beside;
-                self.census.evictions += 1;
+                self.census.blocks = self.census.blocks.strict_sub(1);
+                self.census.code_bytes =
+                    CodeBytes(self.census.code_bytes.0.strict_sub(victim.kept.code.0));
+                self.census.beside = self.census.beside.strict_sub(victim.kept.beside);
+                self.census.evictions.up(1);
             }
             self.vacant.push(at);
             return victim.map(|victim| victim.value);
@@ -657,15 +665,18 @@ impl ChainSlots {
     /// Places for `blocks` blocks. An unlinked slot has the value `unlinked`.
     #[must_use]
     pub fn new(blocks: u32, regimes: u32, unlinked: u64) -> Self {
-        let blocks = blocks.min((NO_SLOT - regimes) / (Self::PER_PLACE + 1));
-        let slots = Self::PER_PLACE * blocks;
-        let next = |at| if at + 1 < blocks { at + 1 } else { NO_SLOT };
+        let blocks = blocks.min(NO_SLOT.strict_sub(regimes) / const { Self::PER_PLACE + 1 });
+        let slots = Self::PER_PLACE.strict_mul(blocks);
+        let next = |at: u32| match at.strict_add(1) {
+            next if next < blocks => next,
+            _ => NO_SLOT,
+        };
         Self {
             words: (0..slots).map(|_| AtomicU64::new(unlinked)).collect(),
             places: (0..blocks).map(|at| AtomicU32::new(next(at))).collect(),
             free: AtomicU32::new(if blocks == 0 { NO_SLOT } else { 0 }),
-            leads: Circles::new(slots + blocks),
-            under: Circles::new(slots + regimes),
+            leads: Circles::new(slots.strict_add(blocks)),
+            under: Circles::new(slots.strict_add(regimes)),
             unlinked,
         }
     }
@@ -699,13 +710,18 @@ impl ChainSlots {
     /// The slots of the block's exits.
     #[must_use]
     pub fn exits(&self, place: &ChainPlace) -> [ChainSlot; Self::EXITS] {
-        core::array::from_fn(|exit| ChainSlot(place.0 * Self::PER_PLACE + exit as u32))
+        let first = place.0.strict_mul(Self::PER_PLACE);
+        core::array::from_fn(|exit| ChainSlot(first.strict_add(exit as u32)))
+    }
+    /// Where a circle's head is: behind all slots.
+    fn head(&self, at: u32) -> u32 {
+        (self.words.len() as u32).strict_add(at)
     }
 
     /// The block's code is about to go. No slot leads there any more, and its own slots lead nowhere, so a stale jump through
     /// one exits.
     pub fn leave(&self, place: ChainPlace) {
-        self.unlink_circle(&self.leads, self.words.len() as u32 + place.0);
+        self.unlink_circle(&self.leads, self.head(place.0));
         for slot in self.exits(&place) {
             self.unlink(slot);
         }
@@ -730,11 +746,11 @@ impl ChainSlots {
     /// The slot whose word is at `address`, if it is one of this table's.
     #[must_use]
     pub fn slot_at(&self, address: usize) -> Option<ChainSlot> {
+        const WORD: usize = size_of::<AtomicU64>();
         let base = self.words.as_ptr() as usize;
         let offset = address.checked_sub(base)?;
-        let at = offset / core::mem::size_of::<AtomicU64>();
-        (offset.is_multiple_of(core::mem::size_of::<AtomicU64>()) && at < self.words.len())
-            .then_some(ChainSlot(at as u32))
+        let at = offset / WORD;
+        (offset.is_multiple_of(WORD) && at < self.words.len()).then_some(ChainSlot(at as u32))
     }
 
     /// Point a slot at the block in `to`, whose code is at `entry`, until `regime` goes. Returns whether the slot was
@@ -750,9 +766,8 @@ impl ChainSlots {
         if !self.in_use(slot) {
             return None;
         }
-        let behind = self.words.len() as u32;
-        self.leads.join(slot.0, behind + to.0);
-        self.under.join(slot.0, behind + regime as u32);
+        self.leads.join(slot.0, self.head(to.0));
+        self.under.join(slot.0, self.head(regime as u32));
         let previous = self.words[slot.0 as usize].swap(entry, Ordering::Relaxed);
         Some(previous == self.unlinked)
     }
@@ -777,7 +792,7 @@ impl ChainSlots {
 
     /// Unlinks everything that was linked under `regime`. Was there anything?
     pub fn unlink_under(&self, regime: usize) -> bool {
-        self.unlink_circle(&self.under, self.words.len() as u32 + regime as u32)
+        self.unlink_circle(&self.under, self.head(regime as u32))
     }
 
     /// What the slot holds now.
@@ -1094,9 +1109,9 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
     #[must_use]
     pub const fn bytes(bits: u32) -> HostBytes {
         let slots = 1 << if bits < BITS { bits } else { BITS };
-        HostBytes::piece(slots * size_of::<TargetRecord>())
-            .plus(HostBytes::piece(slots * size_of::<Option<O>>()))
-            .plus(HostBytes::piece(slots * size_of::<u32>()).times(2))
+        HostBytes::piece(size_of::<TargetRecord>().strict_mul(slots))
+            .plus(HostBytes::piece(size_of::<Option<O>>().strict_mul(slots)))
+            .plus(HostBytes::piece(size_of::<u32>().strict_mul(slots)).times(2))
     }
 
     /// Read-only base pointer to the contiguous `[TargetRecord]`
@@ -1146,7 +1161,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
             entry: entry.get(),
         };
         if self.occupied_pos[index] == NO_OCCUPIED_POS {
-            self.occupied_pos[index] = (self.occupied.len() + 1) as u32;
+            self.occupied_pos[index] = self.occupied.len().strict_add(1) as u32;
             self.occupied.push(index as u32);
         }
         true
@@ -1181,8 +1196,8 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         _seal: &B::Seal,
         mut predicate: impl FnMut(&O) -> bool,
     ) -> usize {
-        let mut cleared = 0;
-        let mut pos = 0;
+        let mut cleared = 0usize;
+        let mut pos = 0usize;
         while pos < self.occupied.len() {
             let index = self.occupied[pos] as usize;
             if self.owners[index].as_ref().is_some_and(&mut predicate) {
@@ -1191,11 +1206,11 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
                 self.occupied_pos[index] = NO_OCCUPIED_POS;
                 self.occupied.swap_remove(pos);
                 if let Some(&moved) = self.occupied.get(pos) {
-                    self.occupied_pos[moved as usize] = (pos + 1) as u32;
+                    self.occupied_pos[moved as usize] = pos.strict_add(1) as u32;
                 }
-                cleared += 1;
+                cleared.up(1);
             } else {
-                pos += 1;
+                pos = pos.strict_add(1);
             }
         }
         cleared
@@ -1205,13 +1220,12 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
     /// the links installed since the previous unlink-all). Returns the number
     /// of records cleared.
     pub fn unlink_all(&mut self, _seal: &B::Seal) -> usize {
-        let mut cleared = 0;
+        let cleared = self.occupied.len();
         for index in self.occupied.drain(..) {
             let index = index as usize;
             self.records[index] = TargetRecord::EMPTY;
             self.owners[index] = None;
             self.occupied_pos[index] = NO_OCCUPIED_POS;
-            cleared += 1;
         }
         cleared
     }
@@ -1221,11 +1235,11 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         self.owners[index] = None;
         let pos = self.occupied_pos[index];
         if pos != NO_OCCUPIED_POS {
-            let pos = (pos - 1) as usize;
+            let pos = pos.strict_sub(1) as usize;
             self.occupied_pos[index] = NO_OCCUPIED_POS;
             self.occupied.swap_remove(pos);
             if let Some(&moved) = self.occupied.get(pos) {
-                self.occupied_pos[moved as usize] = (pos + 1) as u32;
+                self.occupied_pos[moved as usize] = pos.strict_add(1) as u32;
             }
         }
     }
@@ -1490,7 +1504,7 @@ impl<const SLOTS: usize> SlotMask<SLOTS> {
     fn insert(&mut self, slot: usize) {
         if slot < SLOTS && !self.slots[slot] {
             self.slots[slot] = true;
-            self.count += 1;
+            self.count = self.count.strict_add(1);
         }
     }
 
@@ -1548,9 +1562,9 @@ impl ExecPageTracker {
     pub const fn most(max_4k: usize) -> HostBytes {
         // One node of the map may be nearly empty, and the vector of large pages may have twice as much room as it needs.
         HostBytes::in_a_map(size_of::<u64>())
-            .times(max_4k + 11)
+            .times(max_4k.strict_add(11))
             .plus(HostBytes::piece(
-                2 * MAX_TRACKED_EXEC_LARGE_PAGES * size_of::<(u64, u8)>(),
+                const { 2 * MAX_TRACKED_EXEC_LARGE_PAGES * size_of::<(u64, u8)>() },
             ))
     }
 
@@ -1566,7 +1580,7 @@ impl ExecPageTracker {
     }
 
     const fn normalize_base(&self, va: GuestVa, leaf_shift: u8) -> u64 {
-        let span_mask = !((1u64 << leaf_shift) - 1);
+        let span_mask = u64::MAX.strict_shl(leaf_shift as u32);
         let mask = match self.match_kind {
             VaMatch::Full64 => span_mask,
             VaMatch::Low56 => span_mask & 0x00ff_ffff_ffff_ffff,
@@ -1784,21 +1798,8 @@ impl<D: Copy + Eq, R: Copy + Eq, L: Copy + Eq, const SLOTS: usize>
             self.lru_clock = next;
             return next;
         }
-        let mut order = [0usize; SLOTS];
-        let mut count = 0usize;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if slot.is_some() {
-                order[count] = idx;
-                count += 1;
-            }
-        }
-        order[..count].sort_unstable_by_key(|&i| self.slots[i].as_ref().map_or(0, |s| s.last_used));
-        for (rank, &idx) in order[..count].iter().enumerate() {
-            if let Some(slot) = &mut self.slots[idx] {
-                slot.last_used = (rank as u64) + 1;
-            }
-        }
-        self.lru_clock = (count as u64) + 1;
+        let used = self.slots.iter_mut().flatten();
+        self.lru_clock = crate::count::renumber(used.map(|slot| &mut slot.last_used));
         self.lru_clock
     }
 
@@ -2236,7 +2237,7 @@ impl ChainFuel {
     /// store. The edges already taken stay counted.
     pub const fn cut(&mut self, left: u64) -> u64 {
         if left > 1 {
-            self.base = self.base.saturating_sub(left - 1);
+            self.base = self.base.saturating_sub(left.strict_sub(1));
             1
         } else {
             left

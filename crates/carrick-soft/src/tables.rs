@@ -46,7 +46,7 @@ impl LeafSpan {
     /// `None` unless `bytes` is a power of two of at least 4 KiB and `base`
     /// is aligned to it.
     pub const fn new(base: FrameGpa, bytes: u64) -> Option<Self> {
-        if bytes < PAGE || !bytes.is_power_of_two() || base.raw() & (bytes - 1) != 0 {
+        if bytes < PAGE || !bytes.is_power_of_two() || base.raw() & bytes.strict_sub(1) != 0 {
             return None;
         }
         Some(Self { base, bytes })
@@ -62,7 +62,7 @@ impl LeafSpan {
             PAGE
         };
         Self {
-            base: FrameGpa::new(output.raw() & !(bytes - 1)),
+            base: FrameGpa::new(output.raw() & !bytes.strict_sub(1)),
             bytes,
         }
     }

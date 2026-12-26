@@ -26,6 +26,15 @@ carrick_wire::mistakes! {
         says "the program's end after 1 rounds"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
+    /// Two bits in DR7 switch a breakpoint on. The engine moves on by one for the next, so two of them share a bit.
+    BreakpointsShareABit => ["carrick-soft-x86 each_breakpoint_has_its_own_two_bits"
+        says "it stops for another breakpoint"] only_on "x86_64";
+    /// `REP MOVS` backwards takes one element too many from a page, and that one lies in the frame below.
+    BackwardsLeavesThePage => ["carrick-soft-x86 a_copy_backwards_stays_on_its_pages"
+        says "it wrote to a page that isn't the program's"] only_on "x86_64";
+    /// Another register stands in for R14 in translated code. The engine takes the byte of a third one.
+    ByteOfAnotherRegister => ["carrick-soft-x86 a_byte_of_a_register_that_the_engine_needs"
+        says "it isn't what the CPU does"] only_on "x86_64";
     /// A panic in a helper goes on into translated code, which nobody can unwind.
     PanicsGoThrough => [
         "carrick-soft-x86 a_panic_while_it_looks_for_memory" says "the process ended with its CPU",
