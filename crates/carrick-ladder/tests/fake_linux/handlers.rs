@@ -6,12 +6,14 @@ use super::*;
 
 const SIGUSR1: u64 = 10;
 const SIGSEGV: u64 = 11;
+const SIGUSR2: u64 = 12;
 /// Page-aligned base for two-page alternate stacks (`2 * PAGE = 8192` bytes).
 const ALT_AT: u32 = 0x1000_0000;
 const ALT_LEN: u32 = 2 * PAGE as u32;
 /// Known x86-64 frame offsets inside an 8192-byte alternate stack starting at `ALT_AT`.
 /// `fpstate = align_down(8192 - 836, 64) = 7296`, `bottom = 6840`, `ucontext = 6848`.
 const UCONTEXT_AT: u64 = ALT_AT as u64 + 6848;
+const UCONTEXT_STACK: u64 = UCONTEXT_AT + 16;
 const UCONTEXT_RAX: u64 = UCONTEXT_AT + 144;
 const UCONTEXT_RSP: u64 = UCONTEXT_AT + 160;
 const UCONTEXT_RIP: u64 = UCONTEXT_AT + 168;
@@ -512,6 +514,143 @@ fn a_handler_cannot_block_sigkill_on_return() {
         );
         stop(host);
     })
+}
+
+/// The program does this, and ends well.
+fn ends_well(name: &'static str, all: &Family, begins: Begin) {
+    alone(name, || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "{name}: how the program ended");
+        stop(host);
+    })
+}
+const SS_AUTODISARM: u64 = 1 << 31;
+const SS_DISABLE: u64 = 2;
+impl Family {
+    /// What `sigaltstack` says: where the other stack is, and with which flags.
+    fn has_the_other_stack(&mut self, at: u32, flags: u64) {
+        self.asks([SIGALTSTACK, 0, GIVES.into()], ().into());
+        self.finds_at(GIVES.into(), at.into());
+        self.finds_at(u64::from(GIVES) + 8, flags);
+    }
+}
+
+/// With `SS_AUTODISARM` there is no other stack while a handler runs on it, or a second handler would write over its frame. The way back
+/// from the handler sets it again: sigaltstack(2). `sigaltstack-handler` has it from real Linux.
+#[test]
+fn the_other_stack_is_put_aside_and_comes_back() {
+    let mut all = Family::new();
+    let handler = all.here();
+    all.has_the_other_stack(0, SS_DISABLE);
+    all.0.push(Step::Store(HANDLED, 1));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    install_altstack(&mut all, PRIVATE, ALT_LEN.into());
+    all.puts(&[ALT_AT.into(), SS_AUTODISARM, ALT_LEN.into()]);
+    all.asks([SIGALTSTACK, TAKES.into(), 0], ().into());
+    all.catches(Signal::SIGUSR1, handler, SA_ONSTACK, 0);
+    all.asks([KILL, 1, SIGUSR1], ().into());
+    all.finds_at(HANDLED, 1);
+    all.has_the_other_stack(ALT_AT, SS_AUTODISARM);
+    all.ends();
+    ends_well(
+        "handlers::the_other_stack_is_put_aside_and_comes_back",
+        &all,
+        begins,
+    )
+}
+
+/// A handler on the other stack writes a third one into its frame's `uc_stack`. x86-64 looks where the handler was when it came back, and
+/// nobody changes the stack that a thread is on. `other_stack` has asked real Linux.
+#[test]
+fn a_handler_on_the_other_stack_cant_change_it() {
+    let mut all = Family::new();
+    let handler = all.here();
+    all.finds_at(UCONTEXT_STACK, ALT_AT.into());
+    let third = u64::from(ALT_AT) + PAGE as u64;
+    all.0.push(Step::Store(UCONTEXT_STACK, third));
+    all.0.push(Step::Store(HANDLED, 1));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    install_altstack(&mut all, PRIVATE, ALT_LEN.into());
+    all.catches(Signal::SIGUSR1, handler, SA_ONSTACK, 0);
+    all.asks([KILL, 1, SIGUSR1], ().into());
+    all.finds_at(HANDLED, 1);
+    all.has_the_other_stack(ALT_AT, 0);
+    all.ends();
+    ends_well(
+        "handlers::a_handler_on_the_other_stack_cant_change_it",
+        &all,
+        begins,
+    )
+}
+
+/// Two handlers run on the other stack, one over the other. To the second one `sigaltstack` says that it's there. The frames of both have
+/// only what the program has set. `other_stack` has asked real Linux.
+#[test]
+fn a_frame_says_how_the_other_stack_was_set() {
+    const SS_ONSTACK: u64 = 1;
+    /// The first handler begins with its stack pointer at `UCONTEXT_AT`. Below that are the red zone and the second frame:
+    /// `fpstate = align_down(6848 - 128 - 836, 64) = 5824`, `bottom = 5368`, `ucontext = 5376`.
+    const SECOND_STACK: u64 = ALT_AT as u64 + 5376 + 16;
+    let mut all = Family::new();
+    let second = all.here();
+    all.has_the_other_stack(ALT_AT, SS_ONSTACK);
+    all.finds_at(SECOND_STACK, ALT_AT.into());
+    all.finds_at(SECOND_STACK + 8, 0);
+    all.0.push(Step::Store(HANDLED, 2));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let first = all.here();
+    all.finds_at(UCONTEXT_STACK, ALT_AT.into());
+    all.finds_at(UCONTEXT_STACK + 8, 0);
+    all.asks([KILL, 1, SIGUSR2], ().into());
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    install_altstack(&mut all, PRIVATE, ALT_LEN.into());
+    all.catches(Signal::SIGUSR1, first, SA_ONSTACK, 0);
+    all.catches(Signal::SIGUSR2, second, SA_ONSTACK, 0);
+    all.asks([KILL, 1, SIGUSR1], ().into());
+    all.finds_at(HANDLED, 2);
+    all.ends();
+    ends_well(
+        "handlers::a_frame_says_how_the_other_stack_was_set",
+        &all,
+        begins,
+    )
+}
+
+/// A handler's `sa_mask` holds back a signal that comes while it runs. The way back lets that one through, and its handler runs at once,
+/// before the program has made another call: sigaction(2).
+#[test]
+fn a_signal_that_a_handler_holds_back_comes_after_it() {
+    let mut all = Family::new();
+    let second = all.here();
+    all.finds_at(HANDLED, 1);
+    all.0.push(Step::Store(HANDLED, 2));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let first = all.here();
+    all.asks([KILL, 1, SIGUSR2], ().into());
+    all.finds_at(HANDLED, 0);
+    all.0.push(Step::Store(HANDLED, 1));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGUSR2, second, 0, 0);
+    all.catches(Signal::SIGUSR1, first, 0, 1 << (SIGUSR2 - 1));
+    all.asks([KILL, 1, SIGUSR1], ().into());
+    all.finds_at(HANDLED, 2);
+    all.ends();
+    ends_well(
+        "handlers::a_signal_that_a_handler_holds_back_comes_after_it",
+        &all,
+        begins,
+    )
 }
 
 /// When a signal interrupts a sleeping system call that is to be made again, the syscall number

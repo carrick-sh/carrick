@@ -111,6 +111,8 @@ pub trait LinuxRegs: UserRegs + Clone {
     type Cpu: Cpu;
     /// What there is of a thread in the CPU beside these: [`Arch::Extra`].
     type Extra;
+    /// What `rt_sigreturn` has to know of this very CPU before it believes a frame.
+    type CanLoad: Copy;
     /// Whose programs run here.
     const MACHINE: Machine;
     /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
@@ -160,10 +162,13 @@ pub trait LinuxRegs: UserRegs + Clone {
     fn reset_handler_extra(extra: &mut Self::Extra);
     /// Where `rt_sigreturn` reads the primary `ucontext_t`. `None` if outside user space.
     fn sigreturn_context(&self) -> Option<SigreturnRead>;
+    /// `extra` is as the CPU has just saved it.
+    fn can_load(extra: &Self::Extra) -> Self::CanLoad;
     /// Validates one stage of the single-copied buffer in `room`.
     fn sigreturn_validate(
         stage: SigreturnStage,
         room: FrameView<'_>,
+        can_load: Self::CanLoad,
     ) -> Result<SigreturnStep, SigreturnFailed>;
     /// Infallibly applies validated general registers and flags from `room`.
     fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady;
@@ -195,7 +200,7 @@ pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
 mod x86_impl {
     use super::*;
     use carrick_linux_abi::{X86_64, frame::x86_64 as abi};
-    use carrick_wire::must;
+    use carrick_wire::{must, x86::MxcsrBits};
 
     fn save_regs(regs: &carrick_cpu_x86::Regs) -> abi::RegsImage {
         abi::RegsImage {
@@ -223,6 +228,7 @@ mod x86_impl {
     pub(super) fn validate_x86(
         stage: SigreturnStage,
         room: FrameView<'_>,
+        bits: MxcsrBits,
     ) -> Result<SigreturnStep, SigreturnFailed> {
         const FAIL: SigreturnFailed = SigreturnFailed { addr: Word::ZERO };
         let err = |_| FAIL;
@@ -246,7 +252,7 @@ mod x86_impl {
                     return Ok(SigreturnStep::Ready(RestoreVectors::Reset));
                 };
                 let legacy = room.slice(abi::UCONTEXT_LEN, abi::FXSAVE_LEN).ok_or(FAIL)?;
-                match abi::inspect_fpstate_legacy(legacy, fp_va).map_err(err)? {
+                match abi::inspect_fpstate_legacy(legacy, fp_va, bits).map_err(err)? {
                     abi::FpstateNeed::LegacyOnly => {
                         Ok(SigreturnStep::Ready(RestoreVectors::Legacy))
                     }
@@ -279,6 +285,7 @@ mod x86_impl {
     impl LinuxRegs for carrick_cpu_x86::Regs {
         type Cpu = X86_64;
         type Extra = carrick_cpu_x86::Extra;
+        type CanLoad = MxcsrBits;
         const MACHINE: Machine = Machine::X86_64;
         const PLATFORM: &'static CStr = c"x86_64";
         fn can() -> CpuCan {
@@ -372,11 +379,15 @@ mod x86_impl {
                 len: abi::UCONTEXT_LEN,
             })
         }
+        fn can_load(extra: &Self::Extra) -> MxcsrBits {
+            MxcsrBits::of(extra.vectors())
+        }
         fn sigreturn_validate(
             stage: SigreturnStage,
             room: FrameView<'_>,
+            bits: MxcsrBits,
         ) -> Result<SigreturnStep, SigreturnFailed> {
-            validate_x86(stage, room)
+            validate_x86(stage, room, bits)
         }
         fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady {
             let uc = must(abi::read_ucontext(room), "already validated");
@@ -433,6 +444,7 @@ mod arm64_impl {
     impl LinuxRegs for carrick_cpu_arm64::Regs {
         type Cpu = Aarch64;
         type Extra = carrick_cpu_arm64::Extra;
+        type CanLoad = ();
         const MACHINE: Machine = Machine::AARCH64;
         const PLATFORM: &'static CStr = c"aarch64";
         fn can() -> CpuCan {
@@ -542,9 +554,12 @@ mod arm64_impl {
                 len: abi::UCONTEXT_LEN,
             })
         }
+        /// Whatever a program writes into its vector registers, every CPU takes it.
+        fn can_load(_: &Self::Extra) {}
         fn sigreturn_validate(
             stage: SigreturnStage,
             room: FrameView<'_>,
+            (): (),
         ) -> Result<SigreturnStep, SigreturnFailed> {
             if stage != SigreturnStage::Context {
                 return Err(SigreturnFailed { addr: Word::ZERO });

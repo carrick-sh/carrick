@@ -693,7 +693,11 @@ impl<S: Sys> OfProcess<S> {
         action: &SigAction,
     ) {
         self.all.with(at, |all, _| {
-            let mut next = all.held_back.with(action.mask);
+            let mut next = if wrong!(AHandlersMaskIsForgotten) {
+                all.held_back
+            } else {
+                all.held_back.with(action.mask)
+            };
             if !action.flags.has(SigActionFlag::NODEFER) {
                 next = next.with(signal.into());
             }
@@ -711,7 +715,7 @@ impl<S: Sys> OfProcess<S> {
                 mask.without(SignalSet::unstoppable())
             };
             all.held_back = kept;
-            if all.taken.is_some() || all.has_any() {
+            if (all.taken.is_some() || all.has_any()) && !wrong!(NobodyLooksAfterAHandler) {
                 thread.post(at, SIGNAL);
             }
         })

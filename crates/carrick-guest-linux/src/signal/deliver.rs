@@ -224,7 +224,12 @@ where
         me,
         current,
         places,
-        alt.seen_from(current_sp),
+        // Not what `sigaltstack` would say here: a frame doesn't tell whether its thread is on that stack. `other_stack` has asked.
+        if wrong!(AFrameSaysWhereItIs) {
+            alt.seen_from(current_sp)
+        } else {
+            alt
+        },
         frame_mask,
         room,
     );
@@ -235,7 +240,7 @@ where
         me.signals()
             .apply_handler_mask(&mut cx.at, current.signal, &current.action);
     }
-    if alt.is_autodisarm() && !alt.is_disabled() {
+    if alt.is_autodisarm() && !alt.is_disabled() && !wrong!(TheOtherStackStaysSet) {
         me.signal.disarm_stack(&mut cx.at);
     }
     let how = Begins {
@@ -319,6 +324,10 @@ where
         return sigreturn_fault(cx, me, Word::ZERO);
     };
 
+    let mut can_load = None;
+    cx.extra(|extra| can_load = Some(<S::A as Arch>::Regs::can_load(extra)));
+    let can_load = must(can_load, "whoever asks for the state has it");
+
     // Single-copy + validate loop (1 stage on arm64; up to 3 non-overlapping stages on x86-64).
     let mut stage = SigreturnStage::Context;
     let mut read_at = primary.at;
@@ -344,7 +353,7 @@ where
                 return sigreturn_fault(cx, me, Word::ZERO);
             }
         }
-        match <S::A as Arch>::Regs::sigreturn_validate(stage, room.view()) {
+        match <S::A as Arch>::Regs::sigreturn_validate(stage, room.view(), can_load) {
             Ok(SigreturnStep::Ready(vectors)) => break vectors,
             Ok(SigreturnStep::ReadMore { at, into }) => {
                 let Some(next) = stage.next() else {
@@ -376,12 +385,19 @@ where
     });
     me.signal.put_room(&mut cx.at, room);
 
-    let check_sp = match CpuOf::<S>::ALTSTACK_ON_SIGRETURN {
-        AltstackRestoreCheck::BeforeRestore => old_sp,
-        AltstackRestoreCheck::AfterRestore => ready.restored_sp,
+    let check_sp = match (
+        CpuOf::<S>::ALTSTACK_ON_SIGRETURN,
+        wrong!(AnotherStackPointerDecides),
+    ) {
+        (AltstackRestoreCheck::BeforeRestore, false)
+        | (AltstackRestoreCheck::AfterRestore, true) => old_sp,
+        (AltstackRestoreCheck::AfterRestore, false)
+        | (AltstackRestoreCheck::BeforeRestore, true) => ready.restored_sp,
     };
-    me.signal
-        .restore_stack::<CpuOf<S>>(&mut cx.at, check_sp, ready.stack);
+    if !wrong!(TheOtherStackDoesntComeBack) {
+        me.signal
+            .restore_stack::<CpuOf<S>>(&mut cx.at, check_sp, ready.stack);
+    }
     let thread = cx.thread();
     me.signals().restore_mask(&mut cx.at, ready.mask, thread);
     Early::Moved

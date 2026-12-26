@@ -1,0 +1,47 @@
+{
+  "program": "epoll_numbers",
+  "arch": "aarch64",
+  "program_sha256": "642eebb0ea1a354f7c06ac29d4f133bfb61a061424a225b90989e3de412dcd8b",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 996,
+  "stdout_sha256": "25acc348edbd3fa2462ab71d4588e06674563abdbab80d6baa15f3dad3e91a69",
+  "stdout": "a thread waits in read, and another one closes the number\n  close 0\n  it waits still 1\n  somebody writes 8\n  read says 8\n      the number 33\n  once more. Now nobody can read it -32\nanother file gets the number meanwhile\n  somebody writes to the new one. It waits still 1\n  read says 8\n      the number 1\na thread waits in poll, and another one closes the number\n  close 0\n  it waits still 1\n  somebody writes 8\n  poll says 1\n      events 32\na thread waits in epoll_pwait, and another one closes a number of its set\n  close 0\n  it waits still 1\n  somebody writes -32\n  it waits still 1\n  to the other pipe 8\n  epoll_pwait says 1\n      for 2\n        events 1\n    somebody takes that 34\nanother one closes the set\n  close 0\n  it waits still 1\n  somebody writes 8\n  epoll_pwait says 1\n      for 2\n        events 1\na thread waits for a stream, and another one shuts it down\n  shutdown 0\n  read says 0\n      the number 0\n  poll says 1\n      events 17\n  epoll_pwait says 1\n      for 1\n        events 17\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ccd5cb67cb46ed15264c58a8fb8149390578cafe6b1a71851fdf56146cfe7d48",
+    "noticed": [
+      20,
+      21,
+      22,
+      24,
+      56,
+      57,
+      59,
+      63,
+      64,
+      73,
+      98,
+      124,
+      134,
+      172,
+      199,
+      210,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

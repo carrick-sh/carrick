@@ -164,6 +164,29 @@ carrick_wire::mistakes! {
     TheHandlerHasOldVectors => [
         "carrick-ladder cases_that_run_already" says "frames: not as on Linux",
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler extra"];
+    /// A handler runs on a stack with `SS_AUTODISARM`, and that stays set. So the next handler would write over the first one's frame.
+    TheOtherStackStaysSet => [
+        "carrick-ladder handlers::the_other_stack_is_put_aside_and_comes_back" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// The way back from a handler doesn't look at the frame's `uc_stack`. After the first handler, a program with `SS_AUTODISARM` has no
+    /// other stack any more.
+    TheOtherStackDoesntComeBack => [
+        "carrick-ladder handlers::the_other_stack_is_put_aside_and_comes_back" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// A handler on the other stack changes its frame's `uc_stack`. x86-64 asks where the handler was, and arm64 where the program goes on.
+    AnotherStackPointerDecides => [
+        "carrick-ladder handlers::a_handler_on_the_other_stack_cant_change_it" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// A second handler's frame says that its thread is on the other stack. `sigaltstack` says so there, and a frame doesn't.
+    AFrameSaysWhereItIs => [
+        "carrick-ladder handlers::a_frame_says_how_the_other_stack_was_set" says "how the program ended",
+        "carrick-ladder cases_that_run_already" says "other_stack: not as on Linux"];
+    /// A signal comes that a handler's `sa_mask` holds back, and its handler runs over the first one.
+    AHandlersMaskIsForgotten => [
+        "carrick-ladder handlers::a_signal_that_a_handler_holds_back_comes_after_it" says "how the program ended"];
+    /// The way back from a handler lets a signal through, and the thread doesn't look for one.
+    NobodyLooksAfterAHandler => [
+        "carrick-ladder handlers::a_signal_that_a_handler_holds_back_comes_after_it" says "how the program ended"];
     /// `signal::breathe` cuts a long non-waiting call short when a caught signal arrives instead of leaving it for the way out.
     ABreathTakesAHandlersSignal => [
         "carrick-ladder handlers::a_long_call_keeps_a_handlers_signal" says "answer"];

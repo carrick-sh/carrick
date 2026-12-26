@@ -10,7 +10,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Case::plain("sigaltstack")
         }),
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "sigaltstack-handler",
                 args: &["handler"],

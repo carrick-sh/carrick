@@ -5,7 +5,7 @@
 //! `carrick-wire` records (`Cursor` / `Writer`).
 use crate::{Cpu, SigInfo, SigStack, SignalSet, Word};
 use carrick_arch::UserVa;
-use carrick_wire::{Cursor, Writer, laid_out, low_half, record, wrong};
+use carrick_wire::{Cursor, Writer, laid_out, low_half, record, wrong, x86::MxcsrBits};
 use core::mem::offset_of;
 
 /// Whether a signal frame placed on an alternate stack must stay at or above `ss_sp`.
@@ -324,8 +324,6 @@ pub mod x86_64 {
     pub const XFEATURES: u64 = 7;
     /// Default x87 FPU control word after reset / `FINIT`.
     pub const DEFAULT_FCW: u16 = 0x037f;
-    /// Default SSE `MXCSR` mask (all 16 architectural bits).
-    pub const DEFAULT_MXCSR_MASK: u32 = 0xffff;
     /// `RFLAGS` bits that `rt_sigreturn` accepts from the program:
     /// CF(0), PF(2), AF(4), ZF(6), SF(7), TF(8), DF(10), OF(11), AC(18).
     /// Excludes IOPL, NT(14), RF, VM, VIF, VIP, ID(21), and upper bits.
@@ -448,9 +446,11 @@ pub mod x86_64 {
         let fpstate_raw = after_rz.checked_sub(FPSTATE_LEN as u64)?;
         let fpstate_u64 = fpstate_raw & !63u64;
         let bottom_u64 = fpstate_u64.checked_sub(FPSTATE_OFFSET as u64)?;
+        // Linux also refuses a frame that ends just where the stack does. Then `sp` would be there, and that is no longer on it.
+        // `other_stack` has asked.
         if X86_64::ALTSTACK_BOUNDS == AltstackBounds::Checked
             && let Some(base) = chosen.alt_base
-            && bottom_u64 < base.0
+            && (bottom_u64 < base.0 || bottom_u64 == base.0 && !wrong!(AFrameMayFillItsStack))
         {
             return None;
         }
@@ -535,7 +535,7 @@ pub mod x86_64 {
                 fip: vectors.fip,
                 fdp: vectors.fdp,
                 mxcsr: vectors.mxcsr,
-                mxcsr_mask: DEFAULT_MXCSR_MASK,
+                mxcsr_mask: MxcsrBits::of(vectors).get(),
             }
         } else {
             FxSaveHead {
@@ -547,7 +547,7 @@ pub mod x86_64 {
                 fip: 0,
                 fdp: 0,
                 mxcsr: vectors.mxcsr,
-                mxcsr_mask: DEFAULT_MXCSR_MASK,
+                mxcsr_mask: MxcsrBits::of(vectors).get(),
             }
         };
         if w.put(&fx_head).is_none() {
@@ -683,10 +683,11 @@ pub mod x86_64 {
     pub fn inspect_fpstate_legacy(
         legacy: FrameView<'_>,
         fpstate_va: UserVa,
+        bits: MxcsrBits,
     ) -> Result<FpstateNeed, BadFrame> {
         let mut cursor = Cursor::new(legacy.0);
         let head: FxSaveHead = cursor.take().ok_or(BadFrame::Unreadable)?;
-        if head.mxcsr & !DEFAULT_MXCSR_MASK != 0 {
+        if !bits.has_all_of(head.mxcsr) || wrong!(EveryCpuHas16Bits) && head.mxcsr >> 16 != 0 {
             return Err(BadFrame::BadFpstate);
         }
         let mut sw_cursor = Cursor::starting(legacy.0, 464).ok_or(BadFrame::Unreadable)?;
@@ -755,8 +756,7 @@ pub mod x86_64 {
         dst.fop = head.fop;
         dst.fip = head.fip;
         dst.fdp = head.fdp;
-        dst.mxcsr = head.mxcsr & DEFAULT_MXCSR_MASK;
-        dst.mxcsr_mask = head.mxcsr_mask;
+        dst.mxcsr = head.mxcsr;
         for slot in &mut dst.st {
             if let Some(st) = cursor.take::<StReg>() {
                 *slot = st;

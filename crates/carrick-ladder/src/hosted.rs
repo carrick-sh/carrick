@@ -26,6 +26,7 @@ use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
     PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index, wrong,
+    x86::{MxcsrBits, XSave},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -73,6 +74,7 @@ pub fn took(bytes: usize) -> Reply {
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
+    type CanLoad = MxcsrBits;
     const MACHINE: Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
     /// Nothing that Linux has a name for.
@@ -118,9 +120,9 @@ impl LinuxRegs for FakeRegs {
         frame::x86_64::frame_below(chosen)
     }
     fn write_frame(&self, extra: &FakeExtra, inputs: &FrameInputs<'_>, into: FrameBuf<'_>) -> bool {
-        let mut xsave = carrick_wire::x86::XSave {
+        let mut xsave = XSave {
             xstate_bv: 7,
-            ..carrick_wire::x86::XSave::default()
+            ..XSave::default()
         };
         xsave.xmm[0][0] = extra.0;
         let regs = frame::x86_64::RegsImage {
@@ -180,11 +182,19 @@ impl LinuxRegs for FakeRegs {
             len: frame::x86_64::UCONTEXT_LEN,
         })
     }
+    /// The bits that every CPU has.
+    fn can_load(_: &FakeExtra) -> MxcsrBits {
+        MxcsrBits::of(&XSave {
+            mxcsr_mask: 0xffff,
+            ..XSave::default()
+        })
+    }
     fn sigreturn_validate(
         stage: SigreturnStage,
         room: FrameView<'_>,
+        bits: MxcsrBits,
     ) -> Result<SigreturnStep, SigreturnFailed> {
-        <Regs as LinuxRegs>::sigreturn_validate(stage, room)
+        <Regs as LinuxRegs>::sigreturn_validate(stage, room, bits)
     }
     fn sigreturn_apply_regs(&mut self, room: FrameView<'_>) -> SigreturnReady {
         let uc = carrick_wire::must(frame::x86_64::read_ucontext(room), "validated ucontext");
@@ -211,7 +221,7 @@ impl LinuxRegs for FakeRegs {
             ),
             RestoreVectors::Arm64(_) => return,
         };
-        let mut xsave = carrick_wire::x86::XSave::default();
+        let mut xsave = XSave::default();
         let view = room
             .slice(frame::x86_64::UCONTEXT_LEN, slice_len)
             .unwrap_or(room);
