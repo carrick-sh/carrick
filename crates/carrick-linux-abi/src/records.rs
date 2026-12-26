@@ -271,6 +271,8 @@ impl FromAnyArg for Prctl {
 pub enum FutexOperation {
     /// `FUTEX_WAIT`: sleep until somebody wakes this one, but only if the number is still what the caller says.
     Wait(FutexOf),
+    /// `FUTEX_WAIT_BITSET`, with `FUTEX_CLOCK_REALTIME` or without: sleep as `FUTEX_WAIT` when there is no time and all bits are set.
+    WaitBitset(FutexOf),
     /// `FUTEX_WAKE`: wake so many of those who sleep there.
     Wake(FutexOf),
     /// Nobody has written it, or Linux doesn't know it either.
@@ -288,6 +290,9 @@ impl OnlyHere for FutexOperation {}
 impl FromAnyArg for FutexOperation {
     fn from_any_arg(raw: u64) -> FutexOperation {
         const PRIVATE: u32 = 128;
+        const CLOCK_REALTIME: u32 = 256;
+        const WAIT_BITSET: u32 = 9;
+        const WAIT_BITSET_REALTIME: u32 = WAIT_BITSET | CLOCK_REALTIME;
         let raw = low_half(raw);
         let of = if raw & PRIVATE == 0 {
             FutexOf::All
@@ -297,8 +302,24 @@ impl FromAnyArg for FutexOperation {
         match raw & !PRIVATE {
             0 => FutexOperation::Wait(of),
             1 => FutexOperation::Wake(of),
+            WAIT_BITSET => FutexOperation::WaitBitset(of),
+            WAIT_BITSET_REALTIME if !wrong!(RealtimeBitsetIsUnwritten) => {
+                FutexOperation::WaitBitset(of)
+            }
             _ => FutexOperation::Another,
         }
+    }
+}
+/// Which bits a wake has to match in `FUTEX_WAIT_BITSET`. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FutexBits(u32);
+impl FutexBits {
+    pub const ALL: FutexBits = FutexBits(u32::MAX);
+}
+impl OnlyHere for FutexBits {}
+impl FromAnyArg for FutexBits {
+    fn from_any_arg(raw: u64) -> FutexBits {
+        FutexBits(low_half(raw))
     }
 }
 record! {

@@ -535,3 +535,59 @@ fn an_exec_clears_a_siblings_temporary_mask() {
         stop(host)
     })
 }
+/// `FUTEX_WAIT_BITSET` without a time and with all bits set sleeps like `FUTEX_WAIT`, with `FUTEX_CLOCK_REALTIME` or without, and
+/// private or not. With a time, or without all bits set, it stays unwritten.
+#[test]
+fn a_wait_with_all_bits_sleeps_and_wakes() {
+    const WAIT_BITSET: u32 = 9;
+    const CLOCK_REALTIME: u32 = 256;
+    let wait_all = |number: u32, op: u32, expected: u32, time: u32| {
+        [
+            carrick_ladder::hosted::with_all_sixth(FUTEX),
+            with_a_third(number, expected),
+            with_a_fourth(op, time),
+        ]
+    };
+    let mut all = Family::new();
+    let cases = [
+        (WAIT_BITSET, WAKE),
+        (WAIT_BITSET | PRIVATELY, WAKE | PRIVATELY),
+        (WAIT_BITSET | CLOCK_REALTIME, WAKE),
+        (WAIT_BITSET | PRIVATELY | CLOCK_REALTIME, WAKE | PRIVATELY),
+    ];
+    let mut workers = Vec::new();
+    for (wait_op, _) in cases {
+        let start = all.here();
+        all.does(wait_all(WORD, wait_op, 0, 0));
+        all.leaves();
+        workers.push(start);
+    }
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    let mut id = 2u32;
+    for ((wait_op, wake_op), start) in cases.into_iter().zip(workers) {
+        all.adds(start, id, NUMBER);
+        all.does([SCHED_YIELD, 0, 0]);
+        all.asks(futex(WORD, wake_op, 1), so_many(1));
+        all.does(wait_all(NUMBER, WAIT_BITSET | CLOCK_REALTIME, id, 0));
+        all.finds_at(NUMBER.into(), 0);
+        // With a time or without all bits set, it stays unwritten.
+        all.asks(wait_all(WORD, wait_op, 0, TAKES), Errno::ENOSYS.into());
+        all.asks(futex(WORD, wait_op, 0), Errno::ENOSYS.into());
+        id += 1;
+    }
+    all.ends();
+    alone("threads::a_wait_with_all_bits_sleeps_and_wakes", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(
+            counted, 8,
+            "only the timed and partial-bit waits are unwritten"
+        );
+        stop(host)
+    })
+}

@@ -202,7 +202,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 
-- **`futex`:** `FUTEX_WAIT` without a time, and `FUTEX_WAKE`, both with `FUTEX_PRIVATE_FLAG` or without. Without it a number in shared memory is one for everybody who has that, at whatever address. Any other operation is ENOSYS, and so is a wait with a time. Both are counted as unknown.
+- **`futex`:** `FUTEX_WAIT` without a time, `FUTEX_WAIT_BITSET` without a time and with all bits set (with `FUTEX_CLOCK_REALTIME` or without), and `FUTEX_WAKE`, all with `FUTEX_PRIVATE_FLAG` or without. Without it a number in shared memory is one for everybody who has that, at whatever address. Any other operation is ENOSYS, and so is a wait with a time or a subset of bits. Both are counted as unknown.
 
 - **`set_robust_list`:** It remembers the list, and nobody looks at it yet, also when a thread ends.
 

@@ -17,7 +17,9 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, UserOp, UserVa};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, FutexCount, FutexNumber, FutexOf, FutexOperation, Woken, Word};
+use carrick_linux_abi::{
+    Errno, FutexBits, FutexCount, FutexNumber, FutexOf, FutexOperation, Woken, Word,
+};
 use carrick_mem::{AccessError, SharedPlace, SpaceNr, Sys, TouchError, Whose};
 use carrick_sync::{At, Ended, Gate, Level, ObjectL, State};
 use carrick_wire::wrong;
@@ -104,6 +106,10 @@ arguments! {
         value: Arg,
         /// How long to sleep. Whoever wakes passes anything.
         time: Word,
+        /// A second number for operations that move sleepers. Unused here.
+        _second: Word,
+        /// Which bits a wake has to match (`FUTEX_WAIT_BITSET`).
+        bits: FutexBits,
     }
 }
 /// Mistakes in this order: an operation that nobody has written (ENOSYS), a number that isn't at a multiple of 4 (EINVAL), and one that
@@ -116,6 +122,16 @@ pub(crate) fn futex<S: Sys>(
     match args.operation.read() {
         FutexOperation::Wait(of) => {
             if args.time.read() != Word::ZERO {
+                return Err(Early::Unwritten);
+            }
+            let number = args.number.read().futex_number()?;
+            sleep(cx, me, number, of, args.value.read().any())
+        }
+        FutexOperation::WaitBitset(of) => {
+            if args.time.read() != Word::ZERO
+                || args.bits.read() != FutexBits::ALL
+                || wrong!(WaitBitsetIsUnwritten)
+            {
                 return Err(Early::Unwritten);
             }
             let number = args.number.read().futex_number()?;

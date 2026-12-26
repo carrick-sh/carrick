@@ -341,4 +341,7 @@ carrick_wire::mistakes! {
     /// Somebody asks futex(2) to wake 0, and nobody wakes. Linux wakes one.
     NobodyIsWokenByZero => ["carrick-ladder threads::a_wake_finds_whom_it_means"
         says "whom a wake finds"];
+    /// `FUTEX_WAIT_BITSET` with `FUTEX_CLOCK_REALTIME` is taken for an unwritten operation even without a time and with all bits set.
+    RealtimeBitsetIsUnwritten => ["carrick-ladder threads::a_wait_with_all_bits_sleeps_and_wakes"
+        says "how the first thread ended"];
 }
