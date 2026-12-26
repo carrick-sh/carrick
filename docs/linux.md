@@ -58,6 +58,11 @@ x86-64:
 - **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
   real Linux.
 
+- **Programs of Debian 13 and Alpine 3.25,** from their official images: `sh`, `bash`, perl, and
+  small ones such as `seq`, `sort`, `head` and `grep` say the same as under Docker. So does a
+  shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
+  most of those go on without it.
+
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
 the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
@@ -321,9 +326,10 @@ Real Linux has answered all of that: `cuts`, `cut_short` and `first_wait` in `cr
 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
 can map. It also takes along what the image says about how to start its program, and that is
-["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
-tried so far, and most others still ask for something that is missing. On arm64 nobody has run a
-program of Debian's or Alpine's image on carrick yet.
+["How an image's program is started"](#how-an-images-program-is-started). The shells of
+Debian and Alpine and their small programs were tried so far, and many others still ask for something
+that is missing: ["Which programs start"](#which-programs-start) says more. On arm64
+nobody has run a program of Debian's or Alpine's image on carrick yet.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).

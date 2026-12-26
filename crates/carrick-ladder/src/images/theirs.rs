@@ -116,6 +116,10 @@ pub const ALL: &[Facts] = &[
         after: PIPELINE,
         ..as_on_linux(Debian, shell("debian-demonstration", DEMONSTRATION))
     },
+    Facts {
+        after: EACH_BY_ITSELF,
+        ..as_on_linux(Debian, shell("debian-lines", LINES))
+    },
     as_on_linux(Debian, shell("debian-waits_behind", WAITS_BEHIND)),
     as_on_linux(Debian, shell("debian-waits_for_it", WAITS_FOR_IT)),
     as_on_linux(Debian, shell("debian-traps", TRAPS)),
@@ -134,6 +138,10 @@ pub const ALL: &[Facts] = &[
     Facts {
         after: PIPELINE,
         ..as_on_linux(Alpine, shell("alpine-demonstration", DEMONSTRATION))
+    },
+    Facts {
+        after: EACH_BY_ITSELF,
+        ..as_on_linux(Alpine, shell("alpine-lines", LINES))
     },
     as_on_linux(Alpine, shell("alpine-waits_behind", WAITS_BEHIND)),
     as_on_linux(Alpine, shell("alpine-waits_for_it", WAITS_FOR_IT)),
@@ -168,6 +176,24 @@ const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
 /// One program after another, and the shell goes on when each has ended. Both shells ask for `vfork` for that, and for `fork` in a
 /// pipeline.
 const ONE_BY_ONE: &[&str; 2] = &["-c", "expr 6 \\* 7; expr 1 - 1 > /dev/null; echo $?"];
+/// What a script does all the time, and no line of it needs a handler: what a program prints becomes words, a loop with a pipeline in
+/// it, how a pipeline and a shell in a shell end, `read`, another folder, a file as input, and something to do at the end.
+const LINES: &[&str; 2] = &[
+    "-c",
+    "echo $(seq 3)
+for i in 1 2 3; do seq $i | tail -1; done
+(exit 3); echo $?
+false | true; echo $?
+true | false; echo $?
+while read word; do echo \"<$word>\"; done <<END
+one
+two
+END
+cd /etc && head -1 passwd
+head -1 < /etc/passwd
+trap 'echo the end' EXIT
+(exit 3)",
+];
 /// These need a handler for a signal.
 const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
 const WAITS_FOR_IT: &[&str; 2] = &["-c", "false & wait $!; echo $?"];
