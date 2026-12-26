@@ -1,0 +1,46 @@
+{
+  "program": "cut_short",
+  "arch": "aarch64",
+  "program_sha256": "670f1105b726fbedfb478edfecebaaffe0b9f995647832d233e007c3c63487f8",
+  "args": [
+    "part"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2050,
+  "stdout_sha256": "e0333710a2c6d465a7c6730bc95217b9dcc4ce30059e52898a60fcb24195c058",
+  "stdout": "write\n  pages that somebody has taken before 0\n  a handler 4096\n      bytes that have come 4096\n  a handler with SA_RESTART 4096\n      bytes that have come 4096\n  a signal that is ignored 12288\n      bytes that have come 12288\n  one that does nothing by default 12288\n      bytes that have come 12288\n  one that is blocked 12288\n      bytes that have come 12288\n  SIGSTOP and SIGCONT 4096\n      bytes that have come 4096\n  the same, and SIGCONT has a handler with SA_RESTART 4096\n      bytes that have come 4096\nwrite\n  pages that somebody has taken before 1\n  a handler 8192\n      bytes that have come 8192\n  a handler with SA_RESTART 8192\n      bytes that have come 8192\n  a signal that is ignored 12288\n      bytes that have come 12288\n  one that does nothing by default 12288\n      bytes that have come 12288\n  one that is blocked 12288\n      bytes that have come 12288\n  SIGSTOP and SIGCONT 8192\n      bytes that have come 8192\n  the same, and SIGCONT has a handler with SA_RESTART 8192\n      bytes that have come 8192\nwritev\n  pages that somebody has taken before 0\n  a handler 4096\n      bytes that have come 4096\n  a handler with SA_RESTART 4096\n      bytes that have come 4096\n  a signal that is ignored 12288\n      bytes that have come 12288\n  one that does nothing by default 12288\n      bytes that have come 12288\n  one that is blocked 12288\n      bytes that have come 12288\n  SIGSTOP and SIGCONT 4096\n      bytes that have come 4096\n  the same, and SIGCONT has a handler with SA_RESTART 4096\n      bytes that have come 4096\nwritev\n  pages that somebody has taken before 1\n  a handler 8192\n      bytes that have come 8192\n  a handler with SA_RESTART 8192\n      bytes that have come 8192\n  a signal that is ignored 12288\n      bytes that have come 12288\n  one that does nothing by default 12288\n      bytes that have come 12288\n  one that is blocked 12288\n      bytes that have come 12288\n  SIGSTOP and SIGCONT 8192\n      bytes that have come 8192\n  the same, and SIGCONT has a handler with SA_RESTART 8192\n      bytes that have come 8192\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a486238de5441d71e5031f890dc3b0b615289890730ebcd0e27eb0e22d9cc41f",
+    "noticed": [
+      25,
+      56,
+      59,
+      63,
+      64,
+      66,
+      73,
+      95,
+      124,
+      129,
+      134,
+      135,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [
+      57
+    ]
+  }
+}
