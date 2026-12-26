@@ -82,6 +82,8 @@ impl FromAnyArg for FutexNumber {
 pub struct FutexCount(i32);
 impl FutexCount {
     /// For whoever only wakes: at least one, whatever the number says.
+    ///
+    /// Bare: a count of sleepers.
     pub fn at_least_one(self) -> u32 {
         let count = u32::try_from(self.0).unwrap_or(0);
         if wrong!(ZeroWakesNobody) {
@@ -90,6 +92,8 @@ impl FutexCount {
         count.max(1)
     }
     /// For whoever also moves some. `None` if it's negative, and that is EINVAL.
+    ///
+    /// Bare: a count of sleepers.
     pub fn exactly(self) -> Option<u32> {
         u32::try_from(self.0).ok()
     }

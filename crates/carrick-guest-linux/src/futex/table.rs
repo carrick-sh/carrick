@@ -29,6 +29,7 @@ struct Wake<K> {
 }
 impl<K> Bucket<K> {
     pub(crate) const NOTHING: Bucket<K> = Bucket(None);
+    /// Bare: `most` is a count of sleepers.
     fn begins(&mut self, whom: Sleeps<K>, most: u32) {
         let left = if wrong!(WakesOneTooMany) {
             most.saturating_add(1)
@@ -38,6 +39,7 @@ impl<K> Bucket<K> {
         let woken = 0;
         self.0 = Some(Wake { whom, left, woken })
     }
+    /// Bare: a count of sleepers.
     fn ends(&mut self) -> u32 {
         let woken = self.0.as_ref().map_or(0, |wake| wake.woken);
         if !wrong!(AWakeLeavesItsMark) {

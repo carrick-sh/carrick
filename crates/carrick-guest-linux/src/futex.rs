@@ -12,7 +12,7 @@ use crate::{
     linux::{Early, LinuxThread},
     signal::{self, Cut, NotYet, waits},
 };
-use carrick_arch::{Access, Arch, UserOp, UserVa};
+use carrick_arch::{Access, Arch, Refused, UserOp, UserVa};
 use carrick_kernel::{Cx, Kinds, Moment};
 use carrick_linux_abi::{
     Errno, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
@@ -309,18 +309,25 @@ fn changes<S: Sys>(
     change: FutexChange,
 ) -> Result<FutexNumber, Early> {
     loop {
-        let changed = S::A::user_u32(at, UserOp::Load).and_then(|old| {
-            let FutexNumber(new) = change.of(FutexNumber(old));
-            let there = S::A::user_u32(at, UserOp::CompareAndSwap { old, new })?;
-            Ok((there == old || wrong!(ALostChangeCounts)).then_some(FutexNumber(old)))
-        });
-        match changed {
+        match in_one_step(change, |op| S::A::user_u32(at, op)) {
             Ok(Some(old)) => return Ok(old),
             // Somebody else has changed it just now.
             Ok(None) => cx.me.word().alive()?,
             Err(_) => repair(cx, at, Access::Write)?,
         }
     }
+}
+/// `None` if somebody else has changed the number between the look and the change. Then it's as if this had never been tried.
+///
+/// Bare: what `cpu` answers is what the CPU read there.
+fn in_one_step(
+    change: FutexChange,
+    mut cpu: impl FnMut(UserOp) -> Result<u32, Refused>,
+) -> Result<Option<FutexNumber>, Refused> {
+    let old = cpu(UserOp::Load)?;
+    let FutexNumber(new) = change.of(FutexNumber(old));
+    let there = cpu(UserOp::CompareAndSwap { old, new })?;
+    Ok((there == old || wrong!(ALostChangeCounts)).then_some(FutexNumber(old)))
 }
 /// The CPU has refused the number. This makes it possible, or says why it can't be. Then somebody has to look once more, because another
 /// thread may take the page away again.
