@@ -377,6 +377,10 @@ carrick_wire::mistakes! {
     AForkSharesUnusedPages => [
         "carrick-ladder unused::a_fork_leaves_no_unused_page" says "PAGE: maybe nobody has used this page, and two spaces have it",
         "carrick-ladder unused::a_fork_never_meets_its_own_half" says "PAGE: maybe nobody has used this page, and two spaces have it"];
+    /// A fork settles all of its space, lets go of the list, and doesn't ask again when it shares. Pages have come along in between.
+    AForkSettlesTooEarly => [
+        "carrick-kernel model::memory::many::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it",
+        "carrick-kernel model::memory::one::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// They come along, and nobody notes in which part of the 2 MiB. So a fork takes that for settled.
     ABlockForgetsWhatCameAlong => ["carrick-ladder unused::a_fork_leaves_no_unused_page"
         says "PAGE: maybe nobody has used this page, and two spaces have it"];

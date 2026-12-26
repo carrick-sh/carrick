@@ -2109,6 +2109,10 @@ impl<S: Sys> Space<S> {
     ) -> Result<Ref<Space<S>>, NoFork> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes)?;
+        #[cfg(carrick_planted)]
+        if wrong!(AForkSettlesTooEarly) {
+            self.gives_back_unused(at, me, &mut Pages(0))?
+        }
         let theirs = self.share_all(at, me, goes)?;
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)

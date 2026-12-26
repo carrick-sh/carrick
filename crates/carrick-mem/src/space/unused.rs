@@ -50,7 +50,9 @@ pub(crate) enum Looked {
 }
 /// The list of a block in which nobody has to look at a page any more. So a second space may have it, or its pages.
 ///
-/// Only [`Block::settled`] makes one.
+/// Only [`Block::settled`] makes one, and it borrows the block. So it can't outlive the hold of the space's list in which somebody asked, and
+/// nothing comes to the block between that and the use. Whoever lets go of the list has to ask again. The scenario `a_touch_beside_a_fork`
+/// in `carrick-kernel` has a fork and another thread's touch in every order.
 pub(crate) struct Settled<'a, S: Sys>(&'a List<S>);
 impl<'a, S: Sys> Settled<'a, S> {
     pub(crate) fn list(&self) -> &'a List<S> {
@@ -149,7 +151,7 @@ impl<S: Sys> Memory<S> {
 impl<S: Sys> Space<S> {
     /// One turn in each hold of the list, or a few blocks without such a page. After as many holds as 2 MiB have turns, it's the others'
     /// turn.
-    fn gives_back_unused(
+    pub(super) fn gives_back_unused(
         &self,
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
@@ -298,7 +300,9 @@ impl<S: Sys> Block<S> {
     }
     /// Its list, if nobody has to look at a page there any more.
     pub(super) fn settled(&self) -> Option<Settled<'_, S>> {
-        let is_settled = !self.has_any_unused() || wrong!(AForkSharesUnusedPages);
+        let is_settled = !self.has_any_unused()
+            || wrong!(AForkSharesUnusedPages)
+            || wrong!(AForkSettlesTooEarly);
         is_settled.then_some(Settled(&self.list))
     }
     /// Pages have moved here, and some of them may be such pages. The notes where they were go with the next look.
