@@ -27,6 +27,8 @@ pub struct Tree {
     packages: Packages,
     /// Where each word is that could be the name of a mistake, but for the lists.
     places: BTreeMap<String, BTreeSet<File>>,
+    /// Those that are in a library or a program also when nobody tests it.
+    product: BTreeSet<File>,
 }
 /// What a file names, in its code and not in its comments.
 struct Source {
@@ -67,6 +69,50 @@ impl Source {
         }
         false
     }
+}
+
+/// The files that `mod` lines lead to, from `lib.rs` or `main.rs` on. No such line is there only for tests.
+fn product(files: &BTreeMap<File, Source>) -> BTreeSet<File> {
+    let mut all = BTreeSet::new();
+    let is_root = |file: &&File| file.ends_with("/src/lib.rs") || file.ends_with("/src/main.rs");
+    let mut next: Vec<File> = files.keys().filter(is_root).cloned().collect();
+    while let Some(file) = next.pop() {
+        if let Some(its) = files.get(&file)
+            && all.insert(file.clone())
+        {
+            next.extend(modules(&file, &its.code))
+        }
+    }
+    all
+}
+/// Where the modules of this file may be. One that a macro makes isn't among them, nor one with a condition that names tests or a
+/// path of its own. So nobody knows these.
+fn modules(file: &str, code: &str) -> Vec<File> {
+    let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+    let folder = match name {
+        "lib.rs" | "main.rs" | "mod.rs" => folder.to_owned(),
+        _ => format!("{folder}/{}", stem(file)),
+    };
+    let mut all = Vec::new();
+    // All that stands before an item and is about it.
+    let mut about = String::new();
+    for line in code.lines() {
+        let is_open = about.matches('[').count() > about.matches(']').count();
+        if line.starts_with("#[") || is_open {
+            about.push_str(line);
+            continue;
+        }
+        let is_apart = words(&about).any(|word| ["test", "path"].contains(&word));
+        about.clear();
+        let item = line.strip_suffix(';').map(|item| item.rsplit_once("mod "));
+        if let Some(Some((before, name))) = item
+            && (before.is_empty() || before.starts_with("pub"))
+            && !is_apart
+        {
+            all.extend(["", "/mod"].map(|end| format!("{folder}/{name}{end}.rs")))
+        }
+    }
+    all
 }
 
 /// Our packages, and which of them run through which.
@@ -240,6 +286,7 @@ impl Tree {
         let files = files.collect();
         packages.hear(&files);
         Tree {
+            product: product(&files),
             files,
             packages,
             places,
@@ -630,8 +677,9 @@ impl<'a> Rule<'a> {
             return What::Tests(programs);
         }
         let ships = self.ship.contains(name) && within.starts_with("src/");
+        let is_product = tree.product.contains(file) || wrong!(AnyModuleShips);
         match tree.files.get(file).filter(|_| ships) {
-            Some(its) if its.code.contains("wrong!(") => What::Ships {
+            Some(its) if its.code.contains("wrong!(") && is_product => What::Ships {
                 helps: its.helps_tests(),
             },
             Some(_) if self.have_tests.contains(file) => What::Ships { helps: true },
@@ -885,7 +933,7 @@ mod tests {
         planted("carrick_mem::Nobodys", &[by("carrick-mem nobody_has_it")]),
     ];
     /// What ships is carrick-linux with carrick-mem. Its tests use carrick-model, and nobody says what that is.
-    const FILES: [(&str, &str); 26] = [
+    const FILES: [(&str, &str); 31] = [
         (
             "Cargo.toml",
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]",
@@ -916,7 +964,24 @@ mod tests {
             "crates/carrick-mem/src/made.rs",
             "if wrong!(Made) {}\n// as docs/new.md says\nif wrong!(Nobodys) {}",
         ),
-        ("crates/carrick-mem/src/lib.rs", "mod near;\nmod far;"),
+        (
+            "crates/carrick-mem/src/lib.rs",
+            "mod near;\nmod far;\npub(crate) mod helps;\nmod many;\nmod made;\n#[cfg(all(\n    test,\n    unix\n))]\nmod model;\nmod deeper;",
+        ),
+        ("crates/carrick-mem/src/model/mod.rs", "mod threads;"),
+        (
+            "crates/carrick-mem/src/model/threads.rs",
+            "if wrong!(Order) {}",
+        ),
+        ("crates/carrick-mem/src/deeper.rs", "mod down;"),
+        (
+            "crates/carrick-mem/src/deeper/down/mod.rs",
+            "if wrong!(Order) {}",
+        ),
+        (
+            "crates/carrick-mem/src/deeper/by_a_macro.rs",
+            "if wrong!(Order) {}",
+        ),
         (
             "crates/carrick-mem/src/mistakes.rs",
             "Near Far Many Order Real Lost Made Nobodys",
@@ -1028,6 +1093,10 @@ mod tests {
             ("crates/carrick-ladder/tests/new.txt", OF_THE_LADDER),
             ("crates/carrick-ladder/Cargo.toml", OF_THE_LADDER),
             ("crates/carrick-linux/build.rs", OF_THE_LADDER),
+            ("crates/carrick-mem/src/deeper/down/mod.rs", &["Order"]),
+            // There is a mistake in these too, and one is only there for tests. No `mod` line says what the other one is for.
+            ("crates/carrick-mem/src/model/threads.rs", EACH),
+            ("crates/carrick-mem/src/deeper/by_a_macro.rs", EACH),
             // What ships, but without a mistake or a test in it.
             ("crates/carrick-mem/src/lib.rs", EACH),
             ("crates/carrick-mem/src/something.S", EACH),
@@ -1071,6 +1140,21 @@ mod tests {
         let tree = Tree::read(root).expect("our own files");
         (tests_in(root).expect("our own tests"), tree)
     }
+    /// Tests that no `fn` stands for, and the file that each of them is in. Whoever goes through all tests doesn't meet these.
+    const MADE_BY_A_MACRO: [(&str, &str); 3] = [
+        (
+            "crates/carrick-kernel/src/model/forks.rs",
+            "carrick-kernel model::forks::one::the_first_one_leaves",
+        ),
+        (
+            "crates/carrick-sync/src/model/locks.rs",
+            "carrick-sync model::locks::many::spinlock",
+        ),
+        (
+            "crates/carrick-sync/src/model/objects.rs",
+            "carrick-sync model::objects::many::object_granted_once",
+        ),
+    ];
     /// One test of each file for each package that has it: the others there are no different.
     fn one_in_each_file<'a>(rule: &Rule<'a>, tests: &'a [Test]) -> Vec<(&'a str, Notices<'a>)> {
         let mut each = BTreeMap::new();
@@ -1078,8 +1162,17 @@ mod tests {
             let package = test.name.split(' ').next();
             each.entry((file_of(test), package)).or_insert(test);
         }
+        let made = MADE_BY_A_MACRO.map(|(file, test)| {
+            let its = rule.notices(test);
+            assert!(
+                its.files.iter().any(|at| at == file),
+                "{test} isn't in {file} any more"
+            );
+            (file, its)
+        });
         (each.into_iter())
             .map(|((file, _), test)| (file, rule.notices(&test.name)))
+            .chain(made)
             .collect()
     }
     /// The files whose tests are left out if this one changes.
@@ -1114,14 +1207,11 @@ mod tests {
             "crates/carrick-ladder/tests/code.rs",
             "crates/carrick-ladder/tests/space.rs",
         ];
-        let models = [
+        let models = MADE_BY_A_MACRO.map(|(file, _)| file);
+        let beside = [
             "crates/carrick-sync/src/model/locks.rs",
-            "crates/carrick-kernel/src/model/exits.rs",
+            "crates/carrick-sync/src/model/objects.rs",
         ];
-        let models: Vec<_> = (tests.iter().map(file_of))
-            .filter(|file| file.contains("/src/model") || models.contains(file))
-            .collect();
-        assert!(!models.is_empty(), "nobody has tests with a model any more");
         let calls = ["crates/carrick-ladder/tests/features.rs"];
         for (file, users) in [
             ("crates/carrick-model/src/lib.rs", &models[..]),
@@ -1138,6 +1228,8 @@ mod tests {
             ("crates/carrick-ladder/src/lib.rs", &kernels),
             ("crates/carrick-ladder/tests/machine/mod.rs", &kernels),
             ("crates/carrick-ladder/calls/kill.rs", &calls),
+            // A mistake is planted in it, and only a line in `lib.rs` says that it's there for tests alone.
+            ("crates/carrick-sync/src/model/threads.rs", &beside),
         ] {
             assert!(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1148,6 +1240,10 @@ mod tests {
             );
             let left = left_out(&rule, &each, file);
             for user in users {
+                assert!(
+                    each.iter().any(|(at, _)| at == user),
+                    "nobody knows a test in {user}"
+                );
                 assert!(
                     !left.contains(user),
                     "{file} changes, and {user} is left out"

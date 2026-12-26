@@ -165,6 +165,10 @@ carrick_wire::mistakes! {
     /// A helper that nobody knows changes, and with it what many tests notice. All their mistakes are left out.
     WhatNobodyKnowsIsNothing => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A helper of tests has a mistake planted in it, and only a `mod` line in another file says that it's for tests. So it counts as
+    /// a part of the product, and what those tests notice is left out.
+    AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
     /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
     /// mistake out.
     ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
