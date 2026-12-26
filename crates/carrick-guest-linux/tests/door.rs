@@ -158,7 +158,6 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (88, 75));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

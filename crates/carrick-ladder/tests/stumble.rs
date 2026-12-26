@@ -171,12 +171,12 @@ impl Program {
             let image = ForCarrick::new(early, host()).expect("its image");
             let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
             all.extend(its.into_iter().map(|case| {
-                Who::InAnImage(Program {
+                Who::InAnImage(Box::new(Program {
                     name: case.name,
                     has_a_library: false,
                     launch: image.launch(case),
                     linux: early_record_of(case, host(), &now).expect("its record"),
-                })
+                }))
             }))
         }
         assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
@@ -994,7 +994,7 @@ fn everywhere(what: Stumble) {
 enum Who {
     /// One of our own programs. It's read when its turn comes, and never if something has gone wrong before.
     Ours(Case),
-    InAnImage(Program),
+    InAnImage(Box<Program>),
 }
 impl Who {
     fn name(&self) -> &'static str {
