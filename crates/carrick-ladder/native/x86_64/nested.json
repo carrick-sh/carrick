@@ -1,0 +1,31 @@
+{
+  "program": "nested",
+  "arch": "x86_64",
+  "program_sha256": "fc7cc230fbcf17dd187282b26299a4d6db3f67e117dbd99d8f34e9d0f1ecd849",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 204,
+  "stdout_sha256": "fd63cbe61c461535493c2b7c860bc21954c0ac3f0543928e08bc928dffb83d37",
+  "stdout": "whose child an orphan is, 0 for the one above them all\n  nobody wants it 0\n  number 1 does 1\n  number 1 does, and one half the way up 20\n  number 1 says so once all are there 1\n  and takes it back then 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9fd1d1ecc916739ca88c42d842be2d0029edadafbea3efa581d036a3b0f1d686",
+    "noticed": [
+      0,
+      1,
+      3,
+      39,
+      56,
+      61,
+      110,
+      157,
+      293
+    ],
+    "unnoticed": []
+  }
+}

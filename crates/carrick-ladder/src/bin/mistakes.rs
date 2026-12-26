@@ -14,11 +14,12 @@ fn main() -> ExitCode {
     use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        Ran, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_scheduled, forgotten, left_to_nobody, listed, parts_missing, run_built, share,
-        slow_no_more, test_uses_vm, watch,
+        Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
+        check_healthy, check_scheduled, forgotten, left_to_nobody, listed, parts_missing,
+        run_built, share, slow_no_more, test_uses_vm, watch,
     };
-    use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
+    use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
+    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -31,7 +32,7 @@ fn main() -> ExitCode {
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: HangLimit = HangLimit::secs(300);
-    /// The compiler that has Miri. `checks.yml` installs it.
+    /// The compiler that has Miri. `scripts/miri.sh install` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
     /// The soft arm64 CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
     const ARM_LINUX: &str = "aarch64-linux";
@@ -79,13 +80,52 @@ fn main() -> ExitCode {
     let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
     let steps = steps.expect("what CI does");
     wrong.append(&mut left_to_nobody(&all, &steps));
-    wrong.append(&mut parts_missing(&steps));
+    let night = fs::read_to_string(root.join(".github/workflows/night.yml"));
+    wrong.append(&mut parts_missing(
+        &steps,
+        &night.expect("what the night does"),
+    ));
     wrong.append(&mut slow_no_more(&all, SLOW));
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
 
-    let asked = env::args().nth(1);
+    let Asked {
+        what: asked,
+        since,
+        all: try_all,
+    } = match Asked::read(env::args().skip(1)) {
+        Ok(asked) => asked,
+        Err(why) => {
+            eprintln!("mistakes.sh: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Why each of them is tried, if somebody wants to know what a change can reach.
+    let reached = since.as_deref().map(|commit| -> Result<_, String> {
+        let tree = Tree::read(&root).map_err(|why| why.to_string())?;
+        let change = Change::since(commit, &root, &all)?;
+        Ok(Rule::new(&tests, &tree).reach(&all, &change))
+    });
+    let reached: Option<Vec<Option<Why>>> = match reached.transpose() {
+        Ok(reached) => reached,
+        Err(why) => {
+            eprintln!("mistakes.sh --since: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let alone = match &reached {
+        Some(reached) if !try_all => left_alone(&all, reached, &tests),
+        _ => Vec::new(),
+    };
+    // Without a commit it's empty, and then each of them is tried.
+    let reached = reached.into_iter().flatten();
+    let reached: BTreeMap<&str, Option<Why>> = all
+        .iter()
+        .map(|mistake| mistake.name)
+        .zip(reached)
+        .collect();
+    let is_left_out = |name: &str| reached.get(name).is_some_and(Option::is_none);
     let lane = LANES
         .iter()
         .find(|lane| asked.as_deref() == Some(lane.name));
@@ -95,6 +135,16 @@ fn main() -> ExitCode {
         None => {}
         Some(_) if lane.is_some() || part.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
+        Some("list") if since.is_some() => {
+            for (name, why) in &reached {
+                match why {
+                    Some(why) => println!("try     {name}: {why}"),
+                    None => println!("leave   {name}"),
+                }
+            }
+            alone.iter().for_each(|test| println!("healthy {test}"));
+            return ExitCode::from(u8::from(!wrong.is_empty()));
+        }
         Some("list") => {
             print!("{}", listed(&all));
             wrong.iter().for_each(|error| eprintln!("{error}"));
@@ -110,8 +160,9 @@ fn main() -> ExitCode {
                 let mut cargo = Command::new("cargo");
                 let flags = "-Zmiri-ignore-leaks -Zmiri-env-forward=CARRICK_PLANTED";
                 cargo.env("MIRIFLAGS", flags).args([NIGHTLY, "miri"]);
-                cargo.args(["test", "--locked", "--no-fail-fast", "--tests", "-p"]);
-                cargo.args([package, "--", "--exact", path]);
+                cargo.args(["test", "--locked", "--no-fail-fast", "-p", package]);
+                cargo.args(only_with(&tests, test));
+                cargo.args(["--", "--exact", path]);
                 match plant {
                     Some(name) => cargo.env("CARRICK_PLANTED", name),
                     None => cargo.env_remove("CARRICK_PLANTED"),
@@ -135,13 +186,48 @@ fn main() -> ExitCode {
     all.retain(|mistake| !on_arm_linux || mistake.only_on == Some(ARM_LINUX));
     let whole = all.len();
     all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
-    let all = share(all, part.unwrap_or(Part::All), SLOW);
-    if all.is_empty() {
+    let could = all.len();
+    all.retain(|mistake| try_all || !is_left_out(mistake.name));
+    let mut only = Vec::new();
+    if let Some(commit) = &since {
+        let left = could - all.len();
+        if left > 0 {
+            only.push(format!("change since {commit}"))
+        }
+        let of_all = |why: &&Why| matches!(why, Why::Everything(_));
+        match reached.values().flatten().find(of_all) {
+            Some(why) if left == 0 && !try_all => {
+                println!("All {could} mistakes are tried: {why}.")
+            }
+            _ if try_all => println!(
+                "All {could} mistakes are tried. A pull request would leave {} out.",
+                reached.values().filter(|why| why.is_none()).count()
+            ),
+            Some(_) | None => println!(
+                "{left} of {could} mistakes are left out, because we know each file that has changed, and none of them reaches these. \
+                 `scripts/mistakes.sh list --since {commit}` names them, and says why the others are tried. A batch and the night try \
+                 them all."
+            ),
+        }
+    }
+    let ours = part.unwrap_or(Part::All);
+    let all = share(all, ours, SLOW);
+    // The parts share these too.
+    let alone = ours.of(alone);
+    if all.is_empty() && since.is_none() {
         eprintln!("There is no mistake to try in {asked:?}");
         return ExitCode::FAILURE;
     }
-    let only = lane.map(|lane| format!("lane {}", lane.name));
-    let only = only.or_else(|| Some(format!("part {}", part.and(asked.as_deref())?)));
+    if all.is_empty() && alone.is_empty() {
+        println!("\nNOT A WHOLE RUN: this change can reach none of the mistakes in this part.");
+        return ExitCode::from(u8::from(!wrong.is_empty()));
+    }
+    only.extend(lane.map(|lane| format!("lane {}", lane.name)));
+    only.extend(
+        part.and(asked.as_deref())
+            .map(|part| format!("part {part}")),
+    );
+    let only = (!only.is_empty()).then(|| only.join(", "));
 
     let cpu = if on_arm_linux {
         ARM_LINUX
@@ -153,7 +239,9 @@ fn main() -> ExitCode {
         .iter()
         .filter(|m| m.only_on.is_none_or(|only| only == cpu))
         .flat_map(|m| m.tests)
-        .map(|w| w.test.split_once(' ').expect("`package test::path`").0)
+        .map(|w| w.test)
+        .chain(alone.iter().copied())
+        .map(|test| test.split_once(' ').expect("`package test::path`").0)
         .collect();
 
     let started = Instant::now();
@@ -209,17 +297,33 @@ fn main() -> ExitCode {
     let run = |test: &str, plant: Option<&str>| -> Ran {
         run_built(&binaries, test, plant, &cargo, &[], LIMIT.time())
     };
-    let mut report = check_scheduled(
-        &all,
-        &Schedule {
+    let broken = check_healthy(&alone, &run);
+    let mut report = if !broken.is_empty() || all.is_empty() {
+        Report {
+            not_tried: all.len(),
+            errors: broken,
+            ..Report::default()
+        }
+    } else {
+        let schedule = Schedule {
             cpu,
             workers,
             is_vm: &is_vm,
-        },
-        &run,
-    );
+        };
+        check_scheduled(&all, &schedule, &run)
+    };
     let wall = started.elapsed();
-
+    // So that everybody sees if the rule gets worse: this one has come through the pull request's own checks.
+    if try_all {
+        for error in &mut report.errors {
+            let its = error
+                .split_once(": ")
+                .and_then(|(name, _)| reached.get(name));
+            if let Some(more) = its.and_then(|why| who_left_it_out(why.as_ref())) {
+                *error += &format!("\n{more}")
+            }
+        }
+    }
     report.errors.append(&mut wrong);
     let part = only.as_deref().map(|only| (only, all.len()));
     if report.not_tried > 0 {

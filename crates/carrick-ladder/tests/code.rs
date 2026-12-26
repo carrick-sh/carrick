@@ -56,6 +56,10 @@ fn code_runs_whichever_way_it_comes() {
 fn code_runs_once_it_may() {
     passes("code_runs_once_it_may", 5_000);
 }
+#[test]
+fn moved_code_runs() {
+    passes("moved_code_runs", 500);
+}
 /// A fork holds the list of mappings for as long as it says for each page, and every touch waits for that. The kernel's own
 /// checks would be measured too, so whoever wants the times turns them off:
 ///

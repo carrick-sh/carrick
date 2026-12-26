@@ -1,0 +1,39 @@
+{
+  "program": "futex_pages",
+  "arch": "aarch64",
+  "program_sha256": "e0193f16b1205787f1e3f7515fee3893a138bf568149ffb623f372a32a5f0379",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3161,
+  "stdout_sha256": "0f7d151e25bd93db581e4d687059342caacd08486d64e9286258fd4e114257bf",
+  "stdout": "nothing happens\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\nmunmap\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\nmunmap, and a new page is there\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\na new page takes its place, for processes to share\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\nMADV_DONTNEED\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\nnobody may use it any more: mprotect\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n  and then one may again\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\none may only read it\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\nmremap moves it\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there -14\n    a wake says -14\n    the sleeper's call has come back 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\nmremap moves it, and a new page is there\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n    from the other address\n    so many sleep there 0\n    a wake says 0\n    the sleeper's call has come back 0\nmremap moves it away and back\n  with FUTEX_PRIVATE_FLAG\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\na child is made, and then this process writes to the page\n  with FUTEX_PRIVATE_FLAG\n    in the child, with the flag 0\n    and without 0\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n  without\n    in the child, with the flag 0\n    and without 0\n    so many sleep there 1\n    a wake says 1\n    the sleeper's call says 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d3000609fa6d452be3d81221010a99a0389e1b3aaf248bcbc2fe18092ac6aab8",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      215,
+      216,
+      220,
+      222,
+      226,
+      233,
+      260
+    ],
+    "unnoticed": []
+  }
+}

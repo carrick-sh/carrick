@@ -1,0 +1,45 @@
+{
+  "program": "thread_own",
+  "arch": "x86_64",
+  "program_sha256": "443dab57e9d328306ec1a20d7e3abf8266d3526b9f4f0b1774cc0f6c0e247cf3",
+  "args": [
+    "family"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 415,
+  "stdout_sha256": "081c353ca4a786d9a1c0819909740323599b82ef0f8f03351f6e8ac91276835e",
+  "stdout": "two threads have a child each\n  the first thread's child has heard 0\n    its parent is as before 1\n  the other thread's child has heard 0\n    its parent is as before 1\nthe other thread ends\n  the first thread's child has heard 0\n    its parent is as before 1\n  the other thread's child has heard 1\n      10\n    its parent is as before 1\n  its process still hears of the end 9\n  its process still hears of the end 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "342701079f7ab45bd75e5a37060bda92cb22d96eba5fb2cf1c2cbb107821916b",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      14,
+      24,
+      39,
+      56,
+      61,
+      62,
+      110,
+      127,
+      157,
+      202,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}
