@@ -82,6 +82,8 @@ fn what_is_forgotten_goes_back() {
             for (first, len, stays) in [
                 (0, 1536, &[][..]),
                 (0, 1510, &[]),
+                // The last five pages stay mapped, and nobody has touched them.
+                (0, 1505, &[]),
                 // It ends in the middle of a turn, and a page stays in the third block.
                 (0, 1200, &[1500]),
                 (3, 600, &[0, 1500]),
