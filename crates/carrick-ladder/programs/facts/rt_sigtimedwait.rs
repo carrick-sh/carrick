@@ -13,6 +13,7 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            may_never_end: Some("it waits for a signal that a lost child would have sent"),
             ..Facts::of(Case {
                 name: "rt_sigtimedwait-sleeps",
                 args: &["sleeps"],

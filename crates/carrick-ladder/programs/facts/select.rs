@@ -9,6 +9,7 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            may_never_end: Some("it waits for a descriptor that a lost child would have used"),
             ..Facts::of(Case::plain("select"))
         },
         Facts {
@@ -18,6 +19,7 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            may_never_end: Some("it waits for a descriptor that a lost child would have used"),
             ..Facts::of(Case {
                 name: "select-old",
                 args: &["old"],
@@ -26,6 +28,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "select-signals",
                 args: &["signals"],
