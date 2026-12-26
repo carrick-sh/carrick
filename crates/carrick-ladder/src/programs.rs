@@ -465,6 +465,8 @@ pub struct Timed {
     pub takes: u32,
     /// Its pages in each round, and only `touches_beside` hears of them.
     pub touches: Option<Touches>,
+    /// So many pairs of threads wake each other in turn, and only `pairs` hears of them.
+    pub pairs: Option<u32>,
     pub starts: Starts,
 }
 /// New memory that several sides write to at the same time.
@@ -585,6 +587,7 @@ impl Timed {
             memory: None,
             takes: 0,
             touches: None,
+            pairs: None,
             starts: Starts(1),
         }
     }
@@ -601,6 +604,7 @@ impl Timed {
             memory: None,
             takes: 0,
             touches: None,
+            pairs: None,
             starts: Starts(1),
         }
     }
@@ -629,6 +633,13 @@ impl Timed {
                 way,
             }),
             ..Timed::plain("touches_beside", Some(rounds))
+        }
+    }
+    const fn pairs(name: &'static str, pairs: u32) -> Timed {
+        Timed {
+            name,
+            pairs: Some(pairs),
+            ..Timed::plain("pairs", Some(Rounds(200_000)))
         }
     }
     /// How many MiB it has in use, whoever has said so.
@@ -680,7 +691,10 @@ impl Timed {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
         let rounds = rounds.map(|rounds| match self.touches {
             Some(touches) => touches.word(&rounds),
-            None => rounds,
+            None => match self.pairs {
+                Some(pairs) => format!("{rounds} {pairs}"),
+                None => rounds,
+            },
         });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
@@ -801,6 +815,8 @@ pub const MEASURED: &[Timed] = &[
     Timed::touches("touches-2-processes-apart", 2, Who::Processes, Way::Apart),
     Timed::touches("touches-4-processes-apart", 4, Who::Processes, Way::Apart),
     Timed::touches("touches-8-processes-apart", 8, Who::Processes, Way::Apart),
+    Timed::pairs("pairs-1", 1),
+    Timed::pairs("pairs-4", 4),
 ];
 /// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.

@@ -550,6 +550,7 @@ fn compare(
 pub struct Measured {
     judged: Judged,
     pages: u64,
+    what: &'static str,
     /// Why Docker's side was slower than it could be, if so.
     small: Option<String>,
 }
@@ -558,7 +559,16 @@ impl Measured {
     pub fn new(timed: &Timed, turns: &[Turn; TURNS]) -> Option<Measured> {
         Some(Measured {
             judged: judge(turns, timed.rounds),
-            pages: timed.touches?.pages(timed.rounds?),
+            pages: match (timed.touches, timed.pairs) {
+                (Some(touches), _) => touches.pages(timed.rounds?),
+                (None, Some(_)) => 2 * u64::from(timed.rounds?.0),
+                (None, None) => return None,
+            },
+            what: if timed.pairs.is_some() {
+                "wake in a pair"
+            } else {
+                "new page"
+            },
             small: had_small_pages(timed, &turns.map(|turn| turn.docker.huge)),
         })
     }
@@ -579,7 +589,8 @@ impl fmt::Display for Measured {
         let more = carrick - docker;
         write!(
             f,
-            "  A new page took {docker:.3} µs in Docker and {carrick:.3} µs on carrick, by the medians. That is {more:+.3} µs"
+            "  A {} took {docker:.3} µs in Docker and {carrick:.3} µs on carrick, by the medians. That is {more:+.3} µs",
+            self.what
         )?;
         if let Some(why) = &self.small {
             write!(f, "\n  Docker could be faster: {why}")?
@@ -915,6 +926,7 @@ mod tests {
                 memory: None,
                 takes: mib,
                 touches: None,
+                pairs: None,
                 starts: Starts(1),
             };
             let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
