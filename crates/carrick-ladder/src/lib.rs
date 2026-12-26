@@ -39,6 +39,8 @@ pub mod lanes;
 pub mod layers;
 #[cfg(target_os = "linux")]
 pub mod listen;
+#[cfg(target_os = "linux")]
+pub mod loses;
 #[cfg(not(target_os = "none"))]
 pub mod meetings;
 #[cfg(carrick_planted)]

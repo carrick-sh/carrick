@@ -1160,6 +1160,7 @@ fn who_listens_can_refuse_a_call() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
+            listen::Does,
             native::Linux,
             programs::{Case, SENDS, TargetArch},
         };
@@ -1172,13 +1173,58 @@ fn who_listens_can_refuse_a_call() {
         let without = |call| {
             let most = std::time::Duration::from_secs(60);
             let case = Case::plain(SENDS.name);
-            let (run, heard) = linux.run_but(&case, Some(call), most).expect("it ends");
-            (run.stdout.expect("it's short"), heard.refused)
+            let (run, heard) = linux
+                .run_but(&case, Does::Without(call), most)
+                .expect("it ends");
+            (run.stdout.expect("it's short"), heard.hit.is_some())
         };
         let refused = ("sendmsg answers -38\n".to_owned(), true);
         assert_eq!(without(sendmsg), refused, "it was refused");
         let never_came = ("sendmsg answers -88\n".to_owned(), false);
         assert_eq!(without(wait4), never_came);
+    }
+}
+
+/// Whoever listens can say to one call that there is no memory, or kill a child before one of its calls. `kill` ends with 1 if it can't
+/// make a child, and says how each one has ended.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn who_listens_can_take_something_away() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            listen::Does,
+            native::{Linux, RecordStatus::Exited},
+            programs::{Case, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::that_kills(arch).expect("a container with our programs");
+        let runs = |does| {
+            let most = std::time::Duration::from_secs(60);
+            let ran = linux.run_but(&Case::plain("kill"), does, most);
+            ran.expect("it ends")
+        };
+        let clone = match arch {
+            TargetArch::X86_64 => 56,
+            TargetArch::Aarch64 => 220,
+        };
+        let (plain, whole) = runs(Does::Kills { time: 0 });
+        assert_eq!((plain.status, whole.hit), (Exited(0), None));
+        assert!(whole.of_others > 0, "{whole:?}");
+        let often = whole.calls[&clone];
+        for time in [1, often] {
+            let (run, heard) = runs(Does::NoMemory { call: clone, time });
+            assert_eq!(heard.hit, Some(clone), "it had no memory");
+            assert_eq!(run.status, Exited(1));
+            assert!(heard.calls[&clone] <= often, "{heard:?}");
+        }
+        let (run, heard) = runs(Does::Kills { time: 1 });
+        assert!(heard.hit.is_some(), "it was killed: {heard:?}");
+        assert_ne!(run, plain, "it says how that child has ended");
+        // Nobody makes so many calls, so nothing happens.
+        let time = whole.of_others + 1000;
+        let (run, heard) = runs(Does::Kills { time });
+        assert_eq!((run, heard.hit), (plain, None));
     }
 }
 
@@ -1201,6 +1247,6 @@ fn numbers_without_a_call_arent_heard() {
             TargetArch::X86_64 => 1,
             TargetArch::Aarch64 => 64,
         };
-        assert_eq!(heard.calls, [write]);
+        assert!(heard.calls.keys().eq([&write]), "{heard:?}");
     }
 }

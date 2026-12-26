@@ -13,6 +13,8 @@
 //! 4. The test `native_linux_agrees_with_the_record` prints a missing record. On x86-64 it runs here, and for arm64 CI's log has
 //!    it. For a later slice that is `early::the_records_are_what_linux_says`.
 //! 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
+//! 6. For a later slice, `CARRICK_CASE=CASE cargo test -p carrick-ladder --test native a_case_ends_as_its_facts_say` takes its memory and
+//!    its children away on real Linux. It says which ends its [`Facts::after`] and [`Facts::may_never_end`] don't have: `src/loses.rs`.
 //!
 //! **A program that finds files** says in [`Case::files`] which ones. Those of Debian and Alpine themselves have no source here, so
 //! they have no file either. They are in [`images::theirs`].
@@ -151,6 +153,14 @@ impl Facts {
     pub fn is_due(&self) -> bool {
         self.due == Due::Now
     }
+    /// How it may end once it has lost a child or a call has said ENOMEM.
+    pub fn ends_after(&self) -> &'static [End] {
+        let others = match self.case.spec().kind {
+            ProgramKind::Std(_) => WITH_A_LIBRARY,
+            ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => OTHERS,
+        };
+        self.after.map_or(others, |after| after.ends)
+    }
 }
 /// When a case has to do on carrick what it does on real Linux. Before that we have only its record: [`crate::early`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +251,12 @@ pub const fn faults(signal: u32) -> End {
 /// on to what comes next in musl's `abort`, and no program may do that. Real Linux ends it with SIGSEGV too, and with SIGABRT only
 /// if it isn't process 1.
 pub const ABORTS: End = faults(11);
+
+/// So a program ends that has lost a child, or had no memory for a call.
+pub const OTHERS: &[End] = &[exits(1)];
+/// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
+/// there is no child. Otherwise they say what a call has answered, and go on.
+pub const WITH_A_LIBRARY: &[End] = &[exits(0), ABORTS];
 
 /// A call that does something.
 #[derive(Clone, Copy, Debug)]

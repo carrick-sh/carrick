@@ -181,6 +181,8 @@ pub const START: Spec = linux("start");
 pub const REFUSES: Spec = linux("refuses");
 /// Makes the one call that `refuses` needs too. A test looks whether it's still refused and heard, and carrick never runs it.
 pub const SENDS: Spec = linux("sends");
+/// Kills one process of the container that `docker exec` starts it in, and carrick never runs it.
+pub const KILLS_ONE: Spec = linux("kills_one");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
@@ -240,6 +242,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &START,
         &REFUSES,
         &SENDS,
+        &KILLS_ONE,
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
