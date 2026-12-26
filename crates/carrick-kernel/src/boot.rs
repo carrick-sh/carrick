@@ -314,6 +314,9 @@ impl<S: Sys> Kernel<S> {
         if !wrong!(StartsBesideTheStop) {
             self.last.with(at, |last, _| last.closed = true)
         }
+        if !wrong!(StopLeavesStockFilling) {
+            S::memory().frames.stop_stocking(&mut at.lend());
+        }
         NoMoreStarts(())
     }
 }

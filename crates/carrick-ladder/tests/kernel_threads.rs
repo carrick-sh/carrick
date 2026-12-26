@@ -86,3 +86,24 @@ fn a_time_on_another_cpus_clock() {
         "{crash:?}"
     );
 }
+#[test]
+fn an_idle_machine_fills_stock_and_rests() {
+    let end = passes("an_idle_machine_fills_stock_and_rests", 1);
+    println!(
+        "filled {} stocked pages in {} steps, then stayed at rest",
+        end.out[4], end.out[1]
+    );
+}
+#[test]
+fn allocations_wake_a_sleeping_cpu_to_refill() {
+    let end = passes("allocations_wake_a_sleeping_cpu_to_refill", 1);
+    println!(
+        "refilled in {} steps ({} stocked pages)",
+        end.out[1], end.out[4]
+    );
+}
+#[test]
+fn stock_changes_no_refusal_limit() {
+    let end = passes("stock_changes_no_refusal_limit", 1);
+    println!("refusal parity exact at {} frames (0 lost)", end.out[1]);
+}

@@ -222,6 +222,15 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn wake_helpers(at: &mut At<'_, Drain>) {
+        if wrong!(WakeHelpersDoesNothing) {
+            return;
+        }
+        let cpus = Desk::<A>::here()
+            .queue
+            .with(at, |queue, _| queue.wake_for_stock());
+        cpus.each().for_each(A::wake);
+    }
 }
 /// The running thread's. `None` if this CPU is on its own stack.
 fn errand<'a, A: Arch>() -> Option<&'a Errand> {
@@ -563,6 +572,9 @@ impl RunQueue {
         Some(cpu)
     }
     fn take(&mut self, cpu: CpuId) -> Option<NonNull<Seat>> {
+        if ![wrong!(StaysOnItsWay), wrong!(StockKeepsCpuComing)].contains(&true) {
+            self.coming &= !bit(cpu)
+        }
         let seat = self.first?;
         if wrong!(OneArrivalIsAll) {
             self.coming = 0
@@ -662,6 +674,19 @@ impl RunQueue {
         self.asleep &= !bit(cpu);
         self.expecting &= !bit(cpu);
         self.coming |= bit(cpu);
+    }
+    /// Wakes every sleeping CPU to fill pre-touched zero-frame stock. Does nothing once shutdown
+    /// has begun (`Life::Quiet` or `Life::Over`). Marks woken CPUs as `coming` until their next
+    /// `take` check, which clears `coming` even when the run queue is empty.
+    fn wake_for_stock(&mut self) -> CpuSet {
+        if self.life != Life::Goes {
+            return CpuSet(0);
+        }
+        let cpus = self.asleep;
+        self.asleep = 0;
+        self.expecting &= !cpus;
+        self.coming |= cpus;
+        CpuSet(cpus)
     }
 }
 
@@ -1115,6 +1140,34 @@ impl<A: Arch> Desk<A> {
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
+            // Touch at most one batch of free frames into stock, then re-check errands and the
+            // run queue so a newly ready thread never waits for more than one stock step.
+            if kernel.threads.live() != 0 {
+                let frames = &self.cpu.ground.memory.frames;
+                if let Some(batch) = frames.claim_stock(at) {
+                    let touched = batch.touch();
+                    frames.commit_stock(at, touched);
+                    if wrong!(StockFillsToTheEnd) {
+                        while let Some(batch) = frames.claim_stock(at) {
+                            let touched = batch.touch();
+                            frames.commit_stock(at, touched);
+                        }
+                    }
+                    continue;
+                }
+                if wrong!(SleepSkipsStockCheck) {
+                    // Widen the nanosecond gap between `claim_stock() == None` and `queue.sleep`
+                    // so a concurrent `Rest -> Fill` transition and its `wake_helpers` call land
+                    // in between.
+                    let saw = (0..10_000).any(|_| {
+                        (0..100).for_each(|_| spin_loop());
+                        frames.wants_stock(at)
+                    });
+                    if saw {
+                        (0..10_000).for_each(|_| spin_loop());
+                    }
+                }
+            }
             // Nobody could name that later: whoever waits for a time waits rightly, until it comes.
             let rings_at = self.cpu.alarm.get();
             check(
@@ -1129,7 +1182,17 @@ impl<A: Arch> Desk<A> {
                 Wakes::IfAnotherWants
             };
             let enrolled = self.cpu.drain_list.enrolled();
-            let rest = self.queue.with(at, |queue, _| {
+            let rest = self.queue.with(at, |queue, at| {
+                // Re-check `wants_stock` under `CpuL < HeapL` so no `Rest -> Fill` wake is lost
+                // in the gap between `claim_stock() == None` and marking this CPU asleep.
+                let wants_stock = !wrong!(SleepSkipsStockCheck)
+                    && queue.first.is_none()
+                    && queue.life == Life::Goes
+                    && kernel.threads.live() != 0
+                    && self.cpu.ground.memory.frames.wants_stock(at);
+                if wants_stock {
+                    return Rest::No;
+                }
                 let rest = queue.sleep(id, wakes, enrolled - self.told.get());
                 if rest != Rest::No {
                     self.told.set(enrolled)
@@ -1449,5 +1512,36 @@ mod tests {
         let thread = seat(CpuId(0));
         put(&mut queue, &thread);
         put(&mut queue, &thread);
+    }
+    #[test]
+    fn take_clears_coming_even_when_queue_is_empty() {
+        let mut queue = RunQueue::new(2);
+        assert_eq!(queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0), Rest::Sleep);
+        queue.awake(CpuId(1));
+        assert!(!queue.nobody_comes(), "CPU 1 was woken");
+        assert_eq!(queue.take(CpuId(1)), None);
+        assert!(
+            queue.nobody_comes(),
+            "CPU stays marked as coming after checking an empty queue"
+        );
+    }
+    #[test]
+    fn wake_for_stock_wakes_sleeping_cpus_and_respects_life() {
+        let mut queue = RunQueue::new(3);
+        assert_eq!(queue.wake_for_stock(), CpuSet(0));
+        assert_eq!(queue.sleep(CpuId(1), Wakes::ByItself, 0), Rest::Sleep);
+        assert_eq!(queue.sleep(CpuId(2), Wakes::IfAnotherWants, 0), Rest::Sleep);
+        let woken = queue.wake_for_stock();
+        assert_eq!(woken, CpuSet(bit(CpuId(1)) | bit(CpuId(2))));
+        assert_eq!(queue.wake_for_stock(), CpuSet(0), "nobody sleeps now");
+        assert_eq!(queue.take(CpuId(1)), None);
+        assert!(!queue.nobody_comes(), "CPU 2 still comes");
+        assert_eq!(queue.take(CpuId(2)), None);
+        assert!(queue.nobody_comes(), "both checked the queue");
+        assert_eq!(queue.sleep(CpuId(1), Wakes::IfAnotherWants, 0), Rest::Sleep);
+        queue.life = Life::Quiet;
+        assert_eq!(queue.wake_for_stock(), CpuSet(0), "quiet wakes nobody");
+        queue.life = Life::Over;
+        assert_eq!(queue.wake_for_stock(), CpuSet(0), "over wakes nobody");
     }
 }

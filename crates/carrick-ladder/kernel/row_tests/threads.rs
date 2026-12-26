@@ -2,15 +2,15 @@
 use super::{
     AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, IS_KEPT, MOST_TURNS, Machine,
     NOBODY, OURS, ROW, Row, last_event, late, left, record, ring_at, round_done, rounds, shared,
-    spin_until, takes_a_busy_lock, total, trace_of, turn,
+    spin_until, spin_until_or, takes_a_busy_lock, total, trace_of, turn,
 };
-use carrick_arch::{Arch, CpuId, KernelStack};
-use carrick_kernel::Launch;
+use carrick_arch::{Arch, CpuId, KernelStack, PAGE, Pages};
+use carrick_kernel::{Launch, drain_here};
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     one_each::Cpu,
 };
-use carrick_mem::{Bytes, Sys};
+use carrick_mem::{Array, Bytes, Counted, STOCK_FLOOR, Sys};
 use carrick_sync::{Platform, SpinLock, Ticks, Until};
 use carrick_wire::{Count, End, Event, How, StartError, bytes_of};
 use core::{
@@ -34,6 +34,11 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
         "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
         "a_time_on_another_cpus_clock" => row.together([0, 1].map(Does::SharesAClock)),
+        "an_idle_machine_fills_stock_and_rests" => row.an_idle_machine_fills_stock_and_rests(),
+        "allocations_wake_a_sleeping_cpu_to_refill" => {
+            row.allocations_wake_a_sleeping_cpu_to_refill()
+        }
+        "stock_changes_no_refusal_limit" => row.stock_changes_no_refusal_limit(),
         _ => return false,
     }
     true
@@ -299,5 +304,189 @@ impl Row<'_, '_, '_> {
             fair,
             "a CPU waits for a lock, and others have had it again {most:?} times"
         );
+    }
+    /// An idle CPU fills the initial stock of pre-touched zero frames, comes to rest once it is
+    /// full, and neither CPU runs again while the whole machine sleeps.
+    fn an_idle_machine_fills_stock_and_rests(&mut self) {
+        self.wait_for_stacks(OURS);
+        let frames = &Machine::memory().frames;
+        let other = 1 - Cpu::cpu().id.0;
+        let is_asleep = || last_event(other) == Event::Idle as u32;
+        spin_until_or("idle CPU never finished filling initial stock", || {
+            let stats = frames.stock_stats(&mut self.at.lend());
+            !stats.filling && is_asleep()
+        });
+        // Run one short thread on `other` while we stay awake so any wake left over from the
+        // initial `each_cpu_runs_one` barrier is consumed before we check that `other` stays quiet.
+        let before_sync = trace_of(other).next.load(Acquire);
+        let sync = self.launch(Does::End(StartError::BadProgram));
+        spin_until_or("sync thread never ran on other CPU", || {
+            trace_of(other).next.load(Acquire) > before_sync
+                && left(Count::StackOut, Count::StackBack) == OURS
+                && !frames.stock_stats(&mut self.at.lend()).filling
+                && is_asleep()
+        });
+        self.end_of(&sync);
+        let settled = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            settled.steps.0 > 0,
+            "idle CPU never claimed a stock batch: {settled:?}"
+        );
+        // `sync` may take a few frames out of stock after the initial `Fill -> Rest` transition,
+        // leaving `ready` slightly below `target - STOCK_STEP` while staying above `target / 2`.
+        assert!(
+            settled.stocked.0 > 0 && settled.ready.0 >= settled.target.0 / 2,
+            "idle CPU stopped below half target: {settled:?}"
+        );
+        assert_eq!(settled.in_flight, Pages(0), "batch left in flight");
+        let trace_before = trace_of(other).next.load(Acquire);
+        let five_ms = record().counter_hz / 200;
+        // First stay awake on this CPU so the other CPU has no reason to wake: its trace and
+        // stock steps must not move at all.
+        let busy_until = Cpu::now().0 + five_ms;
+        while Cpu::now().0 < busy_until {
+            spin_loop();
+        }
+        assert_eq!(
+            trace_of(other).next.load(Acquire),
+            trace_before,
+            "the other CPU woke up while the machine should be at rest"
+        );
+        // Now sleep on a timer so both CPUs enter `Event::Idle` and the entire machine rests.
+        self.sleep_until(Ticks(Cpu::now().0 + five_ms));
+        let after = frames.stock_stats(&mut self.at.lend());
+        assert_eq!(
+            after.steps, settled.steps,
+            "idle CPU kept filling stock once it was full"
+        );
+        assert!(!after.filling, "stock resumed filling while machine rested");
+        shared().out[1].store(after.steps.0, Relaxed);
+        shared().out[4].store(after.stocked.0 as u64, Relaxed);
+        round_done();
+    }
+    /// Small allocations while stock stays above half target wake nobody. Draining past half
+    /// target wakes the sleeping CPU once to refill, and it returns to rest once full.
+    fn allocations_wake_a_sleeping_cpu_to_refill(&mut self) {
+        self.wait_for_stacks(OURS);
+        let frames = &Machine::memory().frames;
+        let other = 1 - Cpu::cpu().id.0;
+        let is_asleep = || last_event(other) == Event::Idle as u32;
+        spin_until_or("idle CPU never finished filling initial stock", || {
+            let stats = frames.stock_stats(&mut self.at.lend());
+            !stats.filling && is_asleep()
+        });
+        let before_sync = trace_of(other).next.load(Acquire);
+        let sync = self.launch(Does::End(StartError::BadProgram));
+        spin_until_or("sync thread never ran on other CPU", || {
+            trace_of(other).next.load(Acquire) > before_sync
+                && left(Count::StackOut, Count::StackBack) == OURS
+                && !frames.stock_stats(&mut self.at.lend()).filling
+                && is_asleep()
+        });
+        self.end_of(&sync);
+        let before = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            before.steps.0 > 0 && before.stocked.0 > 0 && before.ready.0 >= before.target.0 / 2,
+            "initial stock did not fill: {before:?}"
+        );
+        let trace_before = trace_of(other).next.load(Acquire);
+        let mut held: Array<Counted<Machine>, Machine> = Array::new();
+        held.reserve(self.at, STOCK_FLOOR.0)
+            .expect("room for held frames");
+        for _ in 0..16 {
+            held.push(frames.take(self.at).expect("frame"))
+                .ok()
+                .expect("fits");
+        }
+        let small = frames.stock_stats(&mut self.at.lend());
+        assert_eq!(
+            small.wakes, before.wakes,
+            "woke helpers while stock stayed above half target"
+        );
+        assert!(!small.filling, "started filling above half target");
+        // Stop draining on the exact allocation that crosses `target / 2` and wakes helpers, so
+        // no further allocations race against the refill.
+        while frames.stock_stats(&mut self.at.lend()).wakes == before.wakes {
+            held.push(frames.take(self.at).expect("frame"))
+                .ok()
+                .expect("fits");
+        }
+        let drained = frames.stock_stats(&mut self.at.lend());
+        assert_eq!(
+            drained.wakes.0,
+            before.wakes.0 + 1,
+            "helpers should be woken once per refill cycle: {drained:?}"
+        );
+        // Keep CPU 0 busy so only CPU 1 can wake, refill stock, and record a new `Event::Idle`.
+        spin_until_or("sleeping CPU never woke to refill stock", || {
+            let stats = frames.stock_stats(&mut self.at.lend());
+            !stats.filling && trace_of(other).next.load(Acquire) > trace_before && is_asleep()
+        });
+        let after = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            after.steps.0 > before.steps.0,
+            "sleeping CPU never woke to refill stock: before={before:?} after={after:?}"
+        );
+        assert!(
+            after.ready.0 + Cpu::STOCK_STEP.0 > after.target.0,
+            "refill stopped below target: {after:?}"
+        );
+        assert_ne!(
+            trace_of(other).next.load(Acquire),
+            trace_before,
+            "the other CPU never woke to refill stock"
+        );
+        assert_eq!(
+            after.wakes.0,
+            before.wakes.0 + 1,
+            "helpers woke more than once during one refill cycle"
+        );
+        while held.pop().is_some() {}
+        drain_here::<Machine>(&mut self.at.lend());
+        shared().out[1].store(after.steps.0 - before.steps.0, Relaxed);
+        shared().out[4].store(after.stocked.0 as u64, Relaxed);
+        round_done();
+    }
+    /// Refusals happen at the exact same number of frames with stocked memory (and an idle CPU
+    /// racing to refill) as without any untouched memory left (0 frames lost to stock).
+    fn stock_changes_no_refusal_limit(&mut self) {
+        self.wait_for_stacks(OURS);
+        let frames = &Machine::memory().frames;
+        let other = 1 - Cpu::cpu().id.0;
+        let is_asleep = || last_event(other) == Event::Idle as u32;
+        spin_until_or("idle CPU never finished filling initial stock", || {
+            let stats = frames.stock_stats(&mut self.at.lend());
+            !stats.filling && is_asleep()
+        });
+        let before = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            before.stocked.0 > 0 && before.ready.0 >= before.target.0 / 2,
+            "stock did not fill before drain: {before:?}"
+        );
+        let mut held: Array<Counted<Machine>, Machine> = Array::new();
+        held.reserve(self.at, (record().ram_len / PAGE as u64) as usize)
+            .expect("room for all frames");
+        drain_here::<Machine>(&mut self.at.lend());
+        while let Ok(frame) = frames.take(self.at) {
+            held.push(frame).ok().expect("fits");
+        }
+        let with_stock = held.len();
+        while held.pop().is_some() {}
+        drain_here::<Machine>(&mut self.at.lend());
+        // `frames.take` may have waited in `Line` and resumed on the other CPU, so recompute `other`.
+        let other = 1 - Cpu::cpu().id.0;
+        spin_until(|| last_event(other) == Event::Idle as u32);
+        while let Ok(frame) = frames.take(self.at) {
+            held.push(frame).ok().expect("fits");
+        }
+        let without_stock = held.len();
+        while held.pop().is_some() {}
+        drain_here::<Machine>(&mut self.at.lend());
+        assert_eq!(
+            with_stock, without_stock,
+            "stock changed the refusal limit: {with_stock} with stock vs {without_stock} without"
+        );
+        shared().out[1].store(with_stock as u64, Relaxed);
+        round_done();
     }
 }
