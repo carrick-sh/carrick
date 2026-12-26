@@ -1,5 +1,5 @@
-//! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass, and nothing runs the others on
-//! carrick.** All that we have of those is what real Linux says to each, so that a slice finds its yardstick ready.
+//! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass.** Of the others we have what real Linux says to
+//! each, so that a slice finds its yardstick ready. `tests/slice3.rs` runs those of slice 3 on carrick, and wants that they still differ.
 //!
 //! Each program says in its [file](crate::facts) for which slice a case is: [`Due`]. When that slice begins, they become `Due::Now`,
 //! and must pass. Their records then move from `native/recorded-only` to the others. What is `Due::Later` stays only recorded, and gets
@@ -11,15 +11,28 @@
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
 use crate::facts::{self, Due, Facts, Program};
+use crate::images::Official;
 use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
 use std::sync::LazyLock;
 
-/// What we have for one slice.
+/// What programs find beside themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Image {
+    /// Next to nothing: [`FOLDERS`], [`TEXTS`] and [`PROGRAMS`]. Docker adds `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`.
+    Small,
+    /// All that a path can meet: [`yardstick`](crate::yardstick).
+    Yardstick,
+    /// Somebody else's: [`images`](crate::images). Our programs are in its folder `carrick`.
+    Official(Official),
+}
+
+/// What we have for one slice, in one image. A slice may have more than one of these.
 #[derive(Debug)]
 pub struct Early {
     /// Its number, as `docs/design/linux-tests.md` has it.
     pub slice: u8,
+    pub image: Image,
     pub programs: &'static [Spec],
     pub cases: &'static [Case],
     /// The page gives them to this slice, and they aren't here. Each with the reason.
@@ -46,26 +59,33 @@ pub enum Until {
     AProgramNeedsIt,
 }
 
-/// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
+/// Each slice that has records and isn't done, once for each image. Of slice 3, whatever runs in [`Image::Small`] has to pass by now, and
+/// is no longer here. Once nothing is left, this file and its tests go too.
 ///
 /// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
 /// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
-pub static SLICES: LazyLock<[Early; 2]> = LazyLock::new(|| [4, 5].map(Early::from_the_facts));
+pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
+    let all = [
+        (3, Image::Yardstick),
+        (3, Image::Official(Official::Debian)),
+        (3, Image::Official(Official::Alpine)),
+        (4, Image::Small),
+        (5, Image::Small),
+    ];
+    all.map(|(slice, image)| Early::from_the_facts(slice, image))
+});
 
-/// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
-/// `tests/children.rs` holds it to that. **None now:** slice 3's all have to pass, and none of slice 4's does yet.
+/// The slices whose cases all run on carrick, whatever comes of it: `tests/slice3.rs`. It says itself when one does what Linux does. For
+/// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
+pub const TRIED: &[u8] = &[3];
+/// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
+/// of them in its image, and holds it to that. Of all others it wants that they still miss a call.
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.due, facts::Due::AlreadyIn(_))));
 
 /// The cases to which Linux says something else on arm64 than on x86-64. The file of each says why.
-pub static CPUS_DIFFER: LazyLock<Vec<&str>> = LazyLock::new(|| {
-    let of = |slice: &Early| {
-        facts::names(|its| {
-            its.otherwise_on_arm64.is_some() && its.due.slice() == Some(facts::Slice(slice.slice))
-        })
-    };
-    SLICES.iter().flat_map(of).collect()
-});
+pub static CPUS_DIFFER: LazyLock<Vec<&str>> =
+    LazyLock::new(|| SLICES.iter().flat_map(Early::differ).collect());
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
@@ -79,10 +99,24 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
     })
 }
 impl Early {
-    /// What the [facts] say of this slice.
-    pub fn from_the_facts(slice: u8) -> Early {
+    /// Is this case one of its own?
+    fn has(&self, facts: &Facts) -> bool {
+        facts.due.slice() == Some(facts::Slice(self.slice))
+            && facts.case.files.image() == self.image
+    }
+    fn differ(&self) -> impl Iterator<Item = &'static str> {
+        let its = facts::cases().filter(|its| self.has(its));
+        its.filter(|its| its.otherwise_on_arm64.is_some())
+            .map(|its| its.case.name)
+    }
+    /// What the [facts] say of this slice, in this image.
+    pub fn from_the_facts(slice: u8, image: Image) -> Early {
         let forgotten = slice == 5 && wrong!(ASliceHasNoList);
-        let is_its = |facts: &&Facts| facts.due.slice() == Some(facts::Slice(slice)) && !forgotten;
+        let is_its = |facts: &&Facts| {
+            facts.due.slice() == Some(facts::Slice(slice))
+                && facts.case.files.image() == image
+                && !forgotten
+        };
         let has_one = |program: &&Program| program.cases.iter().any(|facts| is_its(&facts));
         let programs = facts::programs().filter(has_one);
         let later = |facts: &Facts| match facts.due {
@@ -96,6 +130,7 @@ impl Early {
         let its: Vec<_> = facts::cases().filter(is_its).collect();
         Early {
             slice,
+            image,
             programs: programs.map(|its| its.spec).collect::<Vec<_>>().leak(),
             cases: its.iter().map(|its| its.case).collect::<Vec<_>>().leak(),
             not_ready: &[],
@@ -112,7 +147,7 @@ impl Early {
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
         let must_pass = slice_2(arch).take(usize::from(wrong!(ACaseIsOnBothLists)));
         cases
-            .filter(move |case| case.spec().is_for(arch))
+            .filter(move |case| case.ours().is_none_or(|spec| spec.is_for(arch)))
             .chain(must_pass)
     }
     /// Its cases that wait, for whom.
@@ -144,9 +179,9 @@ impl Early {
 pub const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
 
-/// The files of the image that these programs run in, beside the programs themselves. A case that must pass gets the same if it says
-/// so: `programs::Files`. Docker adds `/etc/hostname`,
-/// `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and `/sys`. Nobody can change any of it.
+/// The files of [`Image::Small`], beside the programs themselves. A case that must pass gets them if it says so:
+/// [`Files`](crate::programs::Files). Docker adds `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and
+/// `/sys`, in every image. Nobody can change any of it.
 pub const FOLDERS: &[&str] = &[
     "bin",
     "etc",

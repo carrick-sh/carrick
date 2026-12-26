@@ -1,5 +1,14 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A layer that takes a name away has none of the marks for it.
+    AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
+        says "nobody has taken these away"];
+    /// Two names of one file become two files.
+    AHardLinkIsACopy => ["carrick-ladder yardstick::tests::two_names_are_one_file"
+        says "two is another file"];
+    /// A record from the other CPU is as good as one from this one.
+    ARecordFromTheWrongCpu => ["carrick-ladder a_record_for_another_program_is_refused"
+        says "RecordError::ArchMismatch"];
     /// A machine is stuck if a program takes long, whatever it does meanwhile. On a busy host some take very long.
     ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on"];
     /// A program makes calls again and again, and a test waits for it for ever.
@@ -279,6 +288,9 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// Whoever takes records out of a log believes that all of them were made in one image.
+    ARecordFitsAnyImage => ["carrick-ladder take::tests::a_record_belongs_to_its_image"
+        says "it is of this image"];
     /// A program does fewer rounds on carrick than in Docker, writes as many bytes and ends well. Its time counts, and carrick looks
     /// faster than it is.
     TheLengthIsEnough => ["carrick-ladder times::tests::fewer_rounds_with_as_many_bytes_arent_the_same"

@@ -1,0 +1,61 @@
+{
+  "program": "usr/bin/which.debianutils",
+  "arch": "aarch64",
+  "args": [
+    "ls"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 12,
+  "stdout_sha256": "3018150477b7a2e952205c61f6d31bfe9e0f30b607e1522d3e88dad960d447f6",
+  "stdout": "/usr/bin/ls\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4cd03c1a4ec074d97123fea902ce74f30ec28a2e2f4b752a79c3462cc097fb59",
+    "noticed": [
+      17,
+      25,
+      56,
+      57,
+      63,
+      64,
+      79,
+      80,
+      222,
+      226
+    ],
+    "unnoticed": [
+      48,
+      96,
+      99,
+      134,
+      160,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      214,
+      215,
+      261,
+      278,
+      293,
+      439
+    ]
+  }
+}

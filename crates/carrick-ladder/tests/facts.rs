@@ -1,12 +1,13 @@
 //! What we know of each program and each call is in a file of its own: `src/facts.rs`. The compiler looks at each of them. Here is
 //! what it can't see.
 use carrick_ladder::{
-    early::SLICES,
+    early::{Image, SLICES},
     facts::{
         self, Call, Case, Due, Facts, NotYetHeard, Program, Slice, Until, Works, check,
         gather::{self, Kind},
     },
     folder::Folder,
+    images::theirs,
     programs,
 };
 use std::{
@@ -107,6 +108,24 @@ fn every_case_is_on_a_list() {
         on_no_list([&no_such_slice, &known, &second_of_slice_1].into_iter()),
         ["epoll-new", "hello-new"]
     );
+}
+
+/// The compiler holds each file to that. The programs of an official image have none, and are all in one list. Records and lists know a case
+/// only by its name.
+#[test]
+fn a_case_of_an_official_image_is_named_after_it() {
+    let mut names = BTreeSet::new();
+    for facts in theirs::ALL {
+        let Image::Official(image) = facts.case.files.image() else {
+            panic!("{} is in no official image", facts.case.name)
+        };
+        let its = format!("{image:?}-").to_lowercase();
+        let name = facts.case.name;
+        assert!(name.starts_with(&its), "{name} runs in {image:?}");
+        assert!(names.insert(name), "{name} is there twice")
+    }
+    let ours = facts::programs().find(|program| ["debian", "alpine"].contains(&program.spec.name));
+    assert!(ours.is_none(), "its cases would have the same names")
 }
 
 /// It's fine to have none if somebody else runs it.
@@ -323,6 +342,10 @@ fn a_file_says_why_and_is_about_its_program() {
         },
         Facts {
             needs_nothing: nothing,
+            ..PLAIN
+        },
+        Facts {
+            needs_nothing_on_arm64: nothing,
             ..PLAIN
         },
         Facts {

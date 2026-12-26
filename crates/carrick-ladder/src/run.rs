@@ -1,7 +1,7 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
-    early,
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
+    packed::tree,
     programs::{Case, Files, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
@@ -230,7 +230,12 @@ pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString])
     }
 }
 /// The first argument says which file it is too.
-fn by_its_name(features: Features, image: Image, args: &[CString], env: &[CString]) -> LaunchSpec {
+pub(crate) fn by_its_name(
+    features: Features,
+    image: Image,
+    args: &[CString],
+    env: &[CString],
+) -> LaunchSpec {
     let first = First {
         path: args.first().expect("a name"),
         folder: c"/",
@@ -266,38 +271,13 @@ fn started(case: &Case) -> (Image, Vec<CString>) {
     }
     let image = kept(case.name, runs.form, || match runs.files {
         Files::NotAsked => image_of(files(&runs)),
-        Files::Image => packed(what_linux_has(), [files(&runs), shells()].concat()),
+        Files::Of(image) => {
+            let (all, _) = tree(image, host()).expect("its files are committed");
+            packed(all, files(&runs))
+        }
     });
     let args = runs.started();
     (image, args.iter().map(|arg| text(arg)).collect())
-}
-/// What `Linux::in_an_image` puts there for real Linux. Docker adds the names of the machine and the null device to that, and carrick
-/// does it by itself: [`Packer`].
-fn what_linux_has() -> Packer<'static> {
-    let about = About {
-        user: Uid(0),
-        group: Gid(0),
-        mode: Mode(0o755),
-        modified: WallTime(0),
-    };
-    let at = |path: &str| TreePath::new(format!("/{path}")).expect("a name");
-    let mut all = Packer::new();
-    for folder in early::FOLDERS {
-        let there = all.folder(&at(folder), about);
-        there.expect("no file has its name")
-    }
-    for (path, text) in early::TEXTS {
-        let text = Contents::Here(text.as_bytes().to_vec());
-        let there = all.file(&at(path), about, text);
-        there.expect("nothing else is there")
-    }
-    all
-}
-/// And the programs that old ones look for.
-fn shells() -> Vec<InRoot> {
-    let all = early::PROGRAMS.iter();
-    all.map(|(path, name)| runs(path, file(named(name))))
-        .collect()
 }
 /// What lies at `/` then. Its own file comes first.
 fn files(case: &Case) -> Vec<InRoot> {
@@ -320,7 +300,7 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
     let ended = status(output.end);
     let ended = match case.form {
         Form::First => ended,
-        Form::Child | Form::Execed => native::status(ended)?,
+        Form::Child | Form::Execed => native::status(ended, true)?,
     };
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     Ok(RunDigest::of(ended, out, err))
@@ -334,7 +314,7 @@ fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchS
     let args = iter::once(text(&format!("/{name}"))).chain(args.iter().map(|arg| text(arg)));
     with_output(by_its_name(features, image, &args.collect::<Vec<_>>(), &[]))
 }
-fn with_output(launch: LaunchSpec) -> LaunchSpec {
+pub(crate) fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
         stdout: ALL,
         stderr: ALL,

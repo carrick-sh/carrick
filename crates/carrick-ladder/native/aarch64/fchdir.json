@@ -1,0 +1,35 @@
+{
+  "program": "fchdir",
+  "arch": "aarch64",
+  "program_sha256": "dbcf96721414b340c5f2f5e782f675642cd349b8e65d326f949ccca6e93e55f1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 473,
+  "stdout_sha256": "f4dbd34f5826567b4bfa1206ebe8fdf1284dfde984f1b29dcac8fe50ec9a6db8",
+  "stdout": "no folder\n  not open -9\n  the largest number -9\n  where the process is -9\n  a pipe -20\n  a device -20\n  its place -20\n  a program -20\n  its place -20\n  still at the root 1\na folder\n  open 0\n  there 1\n  a file inside 0\n  a mistake -9\n  still there 1\n  back by its place 0\n  at the root 1\n  no such file -2\n  with an upper half 0\n  there 1\n  up from there 1\nits place, and closed after that\n  go 0\n  there 1\n  a file inside 0\na child goes its own way\n  its parent is there 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7213cb8d473a8bb16325b97e5459ee4a379e5bb8dd0ca1dedb1d0d575e863398",
+    "noticed": [
+      17,
+      49,
+      50,
+      56,
+      57,
+      59,
+      64,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -4,10 +4,15 @@
 //! contain programs whose licences ask for more than a copy. Each machine that tests keeps them in a store of its own, so somebody
 //! else's server is asked once and not in each run. If an image can't be had, nobody can say whether carrick is right.
 
-use crate::programs::TargetArch;
+pub mod theirs;
+
+use crate::{
+    native::{Linux, sha256_hex},
+    programs::TargetArch,
+};
 use carrick_oci::{Image, Limits, Platform, Reference, Step, Store, TreeLimits};
 use serde::Deserialize;
-use std::{env, fs, io, ops::ControlFlow, path::PathBuf};
+use std::{env, fs, io, ops::ControlFlow, path::PathBuf, process};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Official {
@@ -55,6 +60,21 @@ impl Official {
         let name = format!("{}@{digest}", one.name);
         name.parse().map_err(io::Error::other)
     }
+    /// The whole image as one archive, beside the store. Docker makes it, if nobody has done so yet. **It goes when carrick can put layers
+    /// together by itself.** Until then a program of this image can already run.
+    pub fn archive(self, arch: TargetArch) -> io::Result<PathBuf> {
+        let folder = folder().join("archives");
+        let name = sha256_hex(self.name(arch)?.to_string().as_bytes());
+        let archive = folder.join(format!("{name}.tar"));
+        if !archive.exists() {
+            fs::create_dir_all(&folder)?;
+            // Somebody else may be making it too. Each writes one of its own, and it only gets its name when it's whole.
+            let ours = folder.join(format!("{name}.{}", process::id()));
+            Linux::of_official(arch, self)?.export(&ours)?;
+            fs::rename(ours, &archive)?
+        }
+        Ok(archive)
+    }
     /// The image for this CPU. The registry is asked only if the store doesn't have it yet. An error says that nobody has asked anything, so
     /// it says nothing about carrick.
     pub fn get(self, store: &Store, arch: TargetArch) -> io::Result<Image<'_>> {
@@ -74,7 +94,8 @@ impl Official {
             io::Error::other(why)
         })
     }
-    /// All of its files, as a machine maps them. The store keeps what somebody has packed once.
+    /// The image alone, as an embedder gets it: carrick puts its layers together, and Docker has no part in that. The store keeps what
+    /// somebody has packed once.
     pub fn packed(self, arch: TargetArch) -> io::Result<carrick_linux::Image> {
         let store = store()?;
         let mut go_on = |_: Step<'_>| ControlFlow::Continue(());

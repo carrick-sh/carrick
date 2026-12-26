@@ -100,6 +100,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`chdir`:** All of it.
 
+- **`fchdir`:** All of it.
+
 - **`getcwd`:** All of it.
 
 - **`readlink`, only on x86-64:** All of it.
@@ -642,6 +644,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The pipe of an output can be smaller than on Linux.**
   If the machine's free memory is in small pieces, a program waits for its reader sooner.
   *Why:* A program shouldn't fail to start because of that.
+
+- **A path with 21 to 40 links.**
+  It always opens. Linux opens it too, but now and then it says ELOOP, also if nobody changes anything there: 22 to 51 times in 400,000 with 21 and with 30 links, on Linux 6.12. With 20 links it never did. More than 40 are ELOOP on both.
+  *Why:* A program shouldn't fail by chance.
 
 ## Different for now
 

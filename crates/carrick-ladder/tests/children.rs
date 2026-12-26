@@ -7,11 +7,8 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{RUN_ALREADY, SLICES},
     meetings::{Meetings, Met, Place},
-    native::{
-        Linux, NativeRecord, RecordStatus, RunDigest, compare_run, early_record_of, record_of,
-    },
+    native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, launch_case, status, watched},
     times::MEMORY,
@@ -133,13 +130,7 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
 
 /// What Linux says to it.
 fn record(case: &Case) -> NativeRecord {
-    let record = if RUN_ALREADY.contains(&case.name) {
-        let now = Linux::taken(host()).expect("the runner's files are committed");
-        early_record_of(case, host(), &now)
-    } else {
-        record_of(case, host())
-    };
-    record.expect("its record")
+    record_of(case, host()).expect("its record")
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -749,24 +740,6 @@ fn old_programs_find_what_they_look_for() {
         ] {
             for cpus in [1, 2, 4] {
                 as_on_linux_with(cpus, ENOUGH, case(name));
-            }
-        }
-    })
-}
-
-/// Of a slice that isn't done, some cases have all that they need.
-#[test]
-fn cases_that_run_already() {
-    /// `rlimitasdata` forks with 48 MiB that it may write to, and a fork wants that much memory to be there. Of 64 MiB a kernel with
-    /// all the planted mistakes in it leaves less.
-    const ENOUGH: u64 = 72 << 20;
-    alone(|| {
-        for name in RUN_ALREADY.iter() {
-            let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
-            let case = cases.find(|case| case.name == *name);
-            let case = case.expect("it's on an early list");
-            for cpus in [1, 2] {
-                as_on_linux_with(cpus, ENOUGH, case);
             }
         }
     })
