@@ -32,4 +32,7 @@ carrick_wire::mistakes! {
         says "together"];
     /// `writev`'s list runs into a hole, and a wrong length before that goes unnoticed.
     AHoleHidesALength => ["carrick-guest-linux calls::a_list_that_runs_into_a_hole" says "of a list with a hole"];
+    /// A `Place` refuses a record as a whole if its end goes past the user half, even when Linux writes it number by number (#5040).
+    ARecordAtTheEndWantsAllItsRoom => ["carrick-ladder records_at_the_end_write_what_fits"
+        says "records at the end of the user half didn't match x86-64 Linux"];
 }

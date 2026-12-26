@@ -1,7 +1,7 @@
 {
   "program": "futex",
   "arch": "aarch64",
-  "program_sha256": "e8e2095c1c1913ade92c32ab5fc41fef865682016ee7ae35fbb57332900043f6",
+  "program_sha256": "692995ed6b21787533475e621a3c8d255aca4295b2fbb71dcdba4aff4bf55672",
   "args": [
     "pi-signals"
   ],
