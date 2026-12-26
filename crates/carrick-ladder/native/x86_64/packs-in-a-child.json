@@ -1,8 +1,8 @@
 {
   "program": "packs",
   "arch": "x86_64",
-  "program_sha256": "4889f3d2127e8d373b513482e8e473b83d1b39ffcefc680f35d962f2ea793224",
-  "kernel": "7.0.0-1020-azure",
+  "program_sha256": "2728e16765e7934bcb635ce054707b284f74fe2850aea7c223f300cb4093778a",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 2

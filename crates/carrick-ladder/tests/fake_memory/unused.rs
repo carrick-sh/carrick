@@ -1413,3 +1413,257 @@ fn a_look_beside_a_change_of_rights_flushes() {
         })
     })
 }
+
+/// When reclaiming `#4821` unused pages empties a block's list (after `MADV_DONTNEED`, `MAP_FIXED`, or
+/// before/after a fork), its empty list frame and page tables go back immediately instead of staying until
+/// the space ends.
+#[test]
+fn empty_blocks_go_after_unused_reclaim() {
+    alone("unused::empty_blocks_go_after_unused_reclaim", || {
+        once(SMALL, |cx| {
+            const BLOCKS: u64 = 16;
+            let space = Active::own(cx);
+            // Warm the block-map slab page on a whole block so frame counts below measure only lists and tables.
+            map(cx, &space, Some(pages(100 * 512, 1).start), 1, WRITE).expect("room");
+            write(cx, &space, pages(100 * 512, 1).start, 1).expect("written");
+            unmap(cx, &space, pages(100 * 512, 1)).expect("unmap warmup");
+            for block in 0..BLOCKS {
+                map(cx, &space, Some(pages(block * 512, 1).start), 64, WRITE).expect("room");
+            }
+            cx.drain();
+            let before = memory().frames.free(&mut cx.at.lend());
+
+            // Part 1: touch `0..BEGUN` in 16 blocks (bringing unused zero pages), forget `0..BEGUN` with
+            // `MADV_DONTNEED`, then reclaim the remaining unused pages.
+            for block in 0..BLOCKS {
+                for page in 0..BEGUN {
+                    write(cx, &space, pages(block * 512 + page, 1).start, 1).expect("written");
+                }
+                space_tests::forget(cx, &space, pages(block * 512, BEGUN as usize))
+                    .expect("forget written prefix");
+            }
+            cx.drain();
+            let others = all_frames(cx);
+            let came = as_many_as_there_are(cx);
+            // 16 * (CAME_ALONG unused pages + 1 empty list + 1 leaf table) + 1 PD + 1 PDPT.
+            assert_eq!(
+                came.len(),
+                (BLOCKS as usize) * (CAME_ALONG + 2) + 2,
+                "reclaiming empty blocks gives back unused pages, lists, and page tables"
+            );
+            drop((others, came));
+            cx.drain();
+            let after = memory().frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after, before,
+                "empty blocks keep neither list frames nor page tables after unused reclaim"
+            );
+            // Forking after reclaim must not hand any empty list to the child.
+            let child = shared_tests::fork(cx, &space);
+            drop(child);
+            cx.drain();
+            assert_eq!(
+                memory().frames.free(&mut cx.at.lend()),
+                before,
+                "fork after reclaim leaves no empty block"
+            );
+
+            // Part 2: forget `0..BEGUN` in 16 blocks and fork immediately (before any OOM look):
+            // `fork` settles each block and removes empty blocks instead of sharing empty lists with the child.
+            for block in 0..BLOCKS {
+                for page in 0..BEGUN {
+                    write(cx, &space, pages(block * 512 + page, 1).start, 1).expect("written");
+                }
+                space_tests::forget(cx, &space, pages(block * 512, BEGUN as usize))
+                    .expect("forget written prefix");
+            }
+            cx.drain();
+            let child = shared_tests::fork(cx, &space);
+            cx.drain();
+            // Only the child's root table (1 frame) plus heap space should be out, not 16 empty lists/tables.
+            let with_child = memory().frames.free(&mut cx.at.lend());
+            assert!(
+                before.0.saturating_sub(with_child.0) <= 4,
+                "fork settles and frees empty blocks instead of sharing empty lists (before={before:?}, with_child={with_child:?})"
+            );
+            drop(child);
+            cx.drain();
+            assert_eq!(
+                memory().frames.free(&mut cx.at.lend()),
+                before,
+                "parent has no empty block left after fork settles"
+            );
+
+            // Part 3: `MAP_FIXED` over the written prefix leaves only unused pages; settling empties the block.
+            for page in 0..BEGUN {
+                write(cx, &space, pages(page, 1).start, 1).expect("written");
+            }
+            map(cx, &space, Some(pages(0, 1).start), BEGUN as usize, WRITE)
+                .expect("MAP_FIXED over written prefix");
+            cx.drain();
+            let others = all_frames(cx);
+            let came = as_many_as_there_are(cx);
+            assert_eq!(
+                came.len(),
+                CAME_ALONG + 4,
+                "MAP_FIXED followed by unused reclaim frees empty list and page tables"
+            );
+            drop((others, came));
+            cx.drain();
+            assert_eq!(
+                memory().frames.free(&mut cx.at.lend()),
+                before,
+                "no empty block left after MAP_FIXED and unused reclaim"
+            );
+
+            drop(space);
+            cx.drain();
+            nothing_is_out(cx, "empty blocks after unused reclaim")
+        })
+    })
+}
+
+/// An ordinary `munmap` that empties a block while an untouched mapping stays in the block gives back the
+/// empty list frame and page tables immediately.
+#[test]
+fn an_unmap_gives_back_an_empty_block() {
+    alone("unused::an_unmap_gives_back_an_empty_block", || {
+        once(SMALL, |cx| {
+            const BLOCKS: u64 = 16;
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(100 * 512, 1).start), 1, WRITE).expect("room");
+            write(cx, &space, pages(100 * 512, 1).start, 1).expect("written");
+            unmap(cx, &space, pages(100 * 512, 1)).expect("unmap warmup");
+            for block in 0..BLOCKS {
+                map(cx, &space, Some(pages(block * 512, 1).start), 2, WRITE).expect("room");
+            }
+            cx.drain();
+            let before = memory().frames.free(&mut cx.at.lend());
+
+            for block in 0..BLOCKS {
+                write(cx, &space, pages(block * 512 + 1, 1).start, 1).expect("written");
+            }
+            for block in 0..BLOCKS {
+                unmap(cx, &space, pages(block * 512 + 1, 1)).expect("unmap succeeds");
+            }
+            cx.drain();
+            let after = memory().frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after, before,
+                "ordinary unmap gives back empty blocks when an untouched mapping stays"
+            );
+            write(cx, &space, pages(0, 1).start, 9).expect("untouched mapping still writable");
+            assert_eq!(glances(0), Some(9));
+            drop(space);
+            cx.drain();
+            nothing_is_out(cx, "ordinary unmap empty blocks")
+        })
+    })
+}
+
+/// An `mremap` whose first source slice holds only `#4821` unused zero pages prepares a destination block in
+/// `make_ready`, then a concurrent look reclaims those unused pages during `make_ready`'s pause. `move_step`
+/// must not allocate page tables for the now-empty slice, and `arrive` must free the empty destination block.
+#[test]
+fn a_move_with_only_unused_pages_leaves_no_empty_block() {
+    static BOTH: Meeting = Meeting::new("a look reclaims unused pages during make_ready pause");
+    alone(
+        "unused::a_move_with_only_unused_pages_leaves_no_empty_block",
+        || {
+            on(2, 8 << 20, 0, |cx| {
+                let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(1));
+                let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(1));
+                if let Some(both) = &mut stays {
+                    let space = Active::own(cx);
+                    // Warm slab pages for blocks and mappings so frame deltas count only lists and page tables.
+                    for b in 100..108u64 {
+                        map(cx, &space, Some(pages(b * 512, 1).start), 1, WRITE).expect("room");
+                        write(cx, &space, pages(b * 512, 1).start, 1).expect("written");
+                    }
+                    for b in 100..108u64 {
+                        unmap(cx, &space, pages(b * 512, 1)).expect("unmap warmup");
+                    }
+                    // One mapping spanning blocks 0..4 (1537 pages):
+                    // - block 0: `0..BEGUN` written -> `BEGUN..BEGUN + CAME_ALONG` are unused zero pages.
+                    // - block 1: untouched.
+                    // - block 2 (`1024`) and block 3 (`1536`): one written page each so `make_ready` pauses after
+                    //   preparing block 4 (for `BEGUN..511`) and block 6 (for `1024`), before preparing block 7.
+                    map(cx, &space, Some(pages(0, 1).start), 1537, WRITE).expect("room");
+                    for page in 0..BEGUN {
+                        write(cx, &space, pages(page, 1).start, 1).expect("written");
+                    }
+                    write(cx, &space, pages(1024, 1).start, 2).expect("written");
+                    write(cx, &space, pages(1536, 1).start, 3).expect("written");
+                    cx.drain();
+                    let free_before = memory().frames.free(&mut cx.at.lend());
+                    cx.meet();
+
+                    let len = 1537 - BEGUN as usize;
+                    let from = pages(BEGUN, len);
+                    // Shift by +1 page within the block so `is_even` is false and `make_ready` prepares empty block 4.
+                    let to = pages(2048 + BEGUN + 1, len);
+                    let mut frames_at_pause = 0u64;
+                    let mut paused = false;
+                    let on_pause = || {
+                        if !paused {
+                            paused = true;
+                            both.stay();
+                            frames_at_pause = Fake::counts()[Count::FrameOut as usize];
+                        }
+                    };
+                    at_each_pause(on_pause, || relocate(cx, &space, from, to, Leaves::Nothing))
+                        .expect("relocate succeeds");
+                    assert!(paused, "make_ready paused as expected");
+                    let frames_after_pause =
+                        Fake::counts()[Count::FrameOut as usize] - frames_at_pause;
+                    // After Pause 1: 1 list for block 7 (in `make_ready`) + 2 leaf page tables for blocks 6 and 7
+                    // (in `move_pages`). Empty block 4 must allocate 0 page tables.
+                    assert_eq!(
+                        frames_after_pause, 3,
+                        "move_step allocates no page table for an empty slice"
+                    );
+                    cx.drain();
+                    let free_after = memory().frames.free(&mut cx.at.lend());
+                    assert_eq!(
+                        free_after.0,
+                        free_before.0 + CAME_ALONG,
+                        "move whose unused pages were reclaimed leaves no empty destination block"
+                    );
+                    // Moved pages and untouched prefix keep their exact bytes.
+                    assert_eq!(glances(0), Some(1), "prefix page 0 kept");
+                    assert_eq!(
+                        glances(2048 + 1024 + 1),
+                        Some(2),
+                        "moved page from block 2 kept"
+                    );
+                    assert_eq!(
+                        glances(2048 + 1536 + 1),
+                        Some(3),
+                        "moved page from block 3 kept"
+                    );
+                    cx.meet();
+                    drop(space);
+                    cx.drain();
+                    cx.meet()
+                } else if let Some(both) = &mut comes {
+                    cx.meet();
+                    both.wait();
+                    let others = all_frames(cx);
+                    let came = as_many_as_there_are(cx);
+                    assert_eq!(
+                        came.len(),
+                        CAME_ALONG,
+                        "all unused pages reclaimed during pause"
+                    );
+                    drop((others, came));
+                    cx.drain();
+                    both.come();
+                    cx.meet();
+                    cx.meet();
+                    nothing_is_out(cx, "a move with only unused pages")
+                }
+                cx.meet()
+            })
+        },
+    )
+}
