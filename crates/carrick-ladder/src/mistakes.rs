@@ -21,6 +21,9 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// A program of a slice prints what it does on Linux, and makes a call that nobody has written. Nobody hears of that.
+    AnUnknownCallIsFine => ["carrick-ladder early::tests::whatever_runs_makes_no_unknown_call"
+        says "one that runs, with an unknown call"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
     /// The runner names a case that the test doesn't have, and the test runs nothing and passes.

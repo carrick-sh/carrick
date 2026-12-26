@@ -2,7 +2,8 @@
 #![no_main]
 
 //! socket(2) and getpeername(2) for whoever has no socket. Which families a Linux has depends on how it was built. So this asks only
-//! for families that nobody has, and what else may be wrong about such a call.
+//! for families that nobody has, and what else may be wrong about such a call. A family that Linux knows has a part in one thing: there
+//! the type comes first.
 
 mod shared;
 use shared::*;
@@ -23,6 +24,10 @@ const NONBLOCKING: u64 = 0o4_000;
 /// Far more than there are.
 const NO_FAMILY: u64 = 1_000;
 const NO_TYPE: u64 = 15;
+/// The first number behind the types. Linux has a few that socket(2) doesn't name.
+const FIRST_NO_TYPE: u64 = 11;
+/// `AF_UNIX`, and an old one that hardly any Linux still has, `AF_AX25`: address_families(7).
+const KNOWN: [u64; 2] = [1, 3];
 /// The lowest bit behind the types. It isn't one of the two flags that go with them.
 const NO_FLAG: u64 = 0x10;
 
@@ -55,6 +60,19 @@ fn no_family() {
         b"  no such protocol ",
         call(SOCKET, [NO_FAMILY, STREAM, u64::MAX]),
     );
+    for family in KNOWN {
+        say(b"  a family that Linux knows ", family as i64);
+        for (words, kind) in [
+            (&b"    no such type "[..], NO_TYPE),
+            (b"    the first that isn't one ", FIRST_NO_TYPE),
+            (
+                b"    the same, and both flags ",
+                FIRST_NO_TYPE | CLOSES | NONBLOCKING,
+            ),
+        ] {
+            say(words, call(SOCKET, [family, kind]));
+        }
+    }
 }
 fn no_socket(own: *const u8) {
     let mut ends = [0u32; 2];

@@ -10,7 +10,9 @@ use crate::{
 };
 use carrick_files::Node;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, Fd, FileKind, FileSystem, FileSystemKind, RelativeTo, Statfs};
+use carrick_linux_abi::{
+    Device, Errno, Fd, FileKind, FileSystem, FileSystemKind, RelativeTo, Statfs,
+};
 use carrick_mem::Sys;
 use carrick_sync::Until;
 use carrick_wire::wrong;
@@ -66,8 +68,19 @@ fn of_a_tree<S: Sys>(
     let tree = tree.map_err(|why| early(cx, me, why, Errno::EIO))?;
     Ok(FileSystem {
         kind: FileSystemKind::Image,
-        device: device_of(node.id()),
+        device: if wrong!(AnImageIsOnAnotherDevice) {
+            Device::NONE
+        } else {
+            device_of(node.id())
+        },
         bytes: tree.bytes,
-        files: tree.files,
+        files: if wrong!(AnImageHasNoFiles) {
+            0
+        } else {
+            tree.files
+        },
     })
 }
+
+#[cfg(test)]
+mod tests;

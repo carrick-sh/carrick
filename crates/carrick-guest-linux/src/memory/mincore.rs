@@ -3,7 +3,7 @@ use crate::{
     CpuOf, LinuxRegs, RoomForPages, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Pages};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Cpu, Errno, InMemory, Length, MarkedVa, Stretch};
 use carrick_mem::{AreThere, Behind, Sys};
@@ -21,8 +21,8 @@ arguments! {
 const LOOKS: usize = 8;
 /// mincore(2). Nothing comes into memory by it.
 ///
-/// Linux's order *(record of `mincore`)*: an address inside a page (EINVAL), and one outside of the user half (ENOMEM). After that no page
-/// at all is right. A range that isn't all in the user half is ENOMEM too, and a place for the answer that begins outside is EFAULT.
+/// Linux's order *(record of `mincore`)*: an address inside a page (EINVAL), one outside of the user half (ENOMEM), and then a range that
+/// isn't all in there (ENOMEM too). A place for the answer that isn't all in the user half is EFAULT, also for no page at all.
 /// Then it goes from page to page, and writes as it goes. So a hole is ENOMEM, and what is before it has its answer.
 pub(crate) fn mincore<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -39,13 +39,18 @@ where
     if at.start().is_none() && !wrong!(NoPageIsAnywhere) {
         return Err(Errno::ENOMEM.into());
     }
-    if len.is_none() {
-        return Ok(());
-    }
-    let Stretch::Whole(range) = at.stretch(len) else {
-        return Err(Errno::ENOMEM.into());
+    let range = match at.stretch(len) {
+        _ if len.is_none() => None,
+        Stretch::Whole(range) => Some(range),
+        Stretch::CutOff(_) | Stretch::Outside | Stretch::Wraps => {
+            return Err(Errno::ENOMEM.into());
+        }
     };
-    let mut to = args.to.read().begins()?;
+    let pages = range.map_or(Pages(0), |range| range.pages);
+    let mut to = args.to.read().for_all(pages)?;
+    let Some(range) = range else {
+        return Ok(());
+    };
     let (mut next, mut looks) = (range, 0_usize);
     loop {
         let me = &cx.me;
@@ -54,7 +59,7 @@ where
         })?;
         let mut all = [InMemory::NO; AreThere::MOST];
         for (says, is_there) in all.iter_mut().zip(there.each()) {
-            if *is_there {
+            if *is_there && (next == range || !wrong!(OnlyTheFirstLookSees)) {
                 *says = InMemory::YES
             }
         }
