@@ -374,8 +374,10 @@ carrick_wire::mistakes! {
     LeftBehindPagesStay => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back"];
     /// A fork forgets the left-behind bits of a shared block, so the child never reclaims them when the parent ends.
     AChildForgetsLeftBehind => ["carrick-ladder unused::pages_unmapped_without_memory_come_back" says "left-behind pages that came back: via_child=true"];
-    /// A left-behind scan does not skip while an `mremap` move is halfway, and drops pages already at their new place.
-    ALeftBehindScanIgnoresMoves => ["carrick-ladder unused::a_left_behind_search_beside_a_move" says "left-behind scan skips while a move is halfway"];
+    /// A left-behind scan does not treat `moves.to` as mapped while `move_pages` is halfway, and drops moved pages.
+    ALeftBehindScanIgnoresMoves => ["carrick-ladder unused::a_left_behind_search_beside_a_move" says "only left-behind page 1025 goes back while move is halfway"];
+    /// A reclaim scan skips a space while `layout.moves` is set, so `mremap` fails with `NoMemory` even when its own space has left-behind pages (#5045).
+    AMoveSkipsItsOwnLeftBehind => ["carrick-ladder unused::a_move_reclaims_its_own_left_behind_pages" says "mremap reclaims its own left-behind pages"];
     /// A left-behind scan ignores current mappings and drops pages at a place that was mapped again or is still mapped.
     ALeftBehindScanIgnoresMappings => [
         "carrick-ladder unused::a_stale_left_behind_bit_keeps_new_pages" says "only still-unmapped pages go back",

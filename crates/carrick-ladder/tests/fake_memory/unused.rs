@@ -1701,13 +1701,13 @@ fn a_left_behind_search_beside_a_move() {
                         1538 + page
                     );
                 }
-                // Now that `layout.moves` is `None`, the genuine left-behind page 1025 must come back.
+                // Page 1025 was already reclaimed while `move_pages` was halfway; moved pages stay intact.
                 let others = all_frames(cx);
                 let came = as_many_as_there_are(cx);
                 assert_eq!(
                     came.len(),
-                    1,
-                    "left-behind page 1025 comes back after move finishes"
+                    0,
+                    "left-behind page 1025 was already reclaimed during the move"
                 );
                 assert_eq!(glances(1026), Some(1), "moved page 1026 still intact");
                 drop((others, came, space));
@@ -1720,8 +1720,8 @@ fn a_left_behind_search_beside_a_move() {
                 let came = as_many_as_there_are(cx);
                 assert_eq!(
                     came.len(),
-                    0,
-                    "left-behind scan skips while a move is halfway"
+                    1,
+                    "only left-behind page 1025 goes back while move is halfway"
                 );
                 drop((others, came));
                 cx.drain();
@@ -1948,6 +1948,81 @@ fn a_fork_settles_unshared_left_behind() {
             drop((second_child, parent));
             cx.drain();
             nothing_is_out(cx, "a fork settles unshared left-behind")
+        })
+    })
+}
+
+/// An `mremap` (`relocate`) sets `layout.moves` before `make_ready`; if `make_ready` runs out of memory,
+/// reclaiming this space's own `left_behind` pages must not be skipped (#5045).
+#[test]
+fn a_move_reclaims_its_own_left_behind_pages() {
+    alone("unused::a_move_reclaims_its_own_left_behind_pages", || {
+        once(SMALL, |cx| {
+            for in_destination in [false, true] {
+                let name = format!("in_destination={in_destination}");
+                let parent = Active::own(cx);
+                // Block 0: page 0 to move.
+                map(cx, &parent, Some(pages(0, 1).start), 1, WRITE).expect("room");
+                write(cx, &parent, pages(0, 1).start, 0x5A).expect("written");
+                // Block 2 (pages 1024..1089): 65 pages so unmapping 1025..1089 leaves 64 pages behind.
+                map(cx, &parent, Some(pages(1024, 1).start), 65, WRITE).expect("room");
+                for page in (1024..1089u64).rev() {
+                    write(cx, &parent, pages(page, 1).start, (page % 200 + 1) as u8)
+                        .expect("written");
+                }
+                let child = shared_tests::fork(cx, &parent);
+                let others = all_frames(cx);
+                unmap(cx, &parent, pages(1025, 64)).expect("unmap needs no memory");
+                cx.drain();
+                // Drop `child` so block 2 becomes unshared with 64 left-behind pages.
+                drop(child);
+                cx.drain();
+                let mut kept_sharer = None;
+                let dest = if in_destination {
+                    // Keep block 0 shared with a living child while block 2 has left-behind pages in the
+                    // destination block itself: first give block 2 its own unshared pages (already unshared),
+                    // then keep block 0 shared by forking a child that only gets block 0 (`Goes::StaysHere`
+                    // for block 2, so block 2 stays unshared with its 64 left-behind pages!).
+                    drop(others);
+                    cx.drain();
+                    let block2_start = pages(1024, 1).start;
+                    let sharer = parent
+                        .duplicate(&mut cx.at, &cx.me, |part| {
+                            if part.range.start == block2_start {
+                                Goes::StaysHere
+                            } else {
+                                Goes::Too
+                            }
+                        })
+                        .expect("sharer fork");
+                    kept_sharer = Some(sharer);
+                    pages(1090, 1)
+                } else {
+                    drop(others);
+                    cx.drain();
+                    pages(512, 1)
+                };
+                // Exhaust all free frames: `make_ready` needs a frame for the new destination list (or `own_list`
+                // for shared block 0) and must reclaim `parent`'s own 64 left-behind pages in block 2.
+                let others = all_frames(cx);
+                relocate(cx, &parent, pages(0, 1), dest, Leaves::Nothing).unwrap_or_else(|why| {
+                    panic!("mremap reclaims its own left-behind pages ({name}): {why:?}")
+                });
+                let dest_page = (dest.start.get() - pages(0, 1).start.get()) / PAGE as u64;
+                assert_eq!(
+                    glances(dest_page),
+                    Some(0x5A),
+                    "moved page kept its byte: {name}"
+                );
+                assert_eq!(
+                    glances(1024),
+                    Some((1024 % 200 + 1) as u8),
+                    "page 1024 kept its byte: {name}"
+                );
+                drop((others, kept_sharer, parent));
+                cx.drain();
+                nothing_is_out(cx, &name)
+            }
         })
     })
 }

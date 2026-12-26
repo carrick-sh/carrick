@@ -87,14 +87,6 @@ enum Next {
     /// Nothing yet, and it goes on there.
     GoesOn(Turn),
 }
-/// Whether a reclaim look may check `left_behind` turns right now.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LeftBehind {
-    /// No `mremap` move is halfway, so unmapped slots may be reclaimed.
-    Check,
-    /// A move is halfway, so `left_behind` turns wait until `arrive` finishes.
-    Skip,
-}
 /// So many blocks are looked at in one hold at most. Most have no such page.
 const IN_ONE_HOLD: usize = 16;
 
@@ -172,20 +164,13 @@ impl<S: Sys> Space<S> {
                 goes_on(me)?
             }
             next = self.layout.write(at, me, |layout, at| {
-                let left_behind = if layout.moves.is_some() && !wrong!(ALeftBehindScanIgnoresMoves)
-                {
-                    LeftBehind::Skip
-                } else {
-                    LeftBehind::Check
-                };
-                let mut skipped = false;
-                let found = layout.front.next_unused(from, left_behind, &mut skipped);
-                if skipped && let Some(moves) = &mut layout.moves {
-                    moves.skipped_left_behind = true;
+                if layout.moves.is_some() && wrong!(AMoveSkipsItsOwnLeftBehind) {
+                    return None;
                 }
-                Some(match found? {
+                let found = layout.front.next_unused(from)?;
+                Some(match found {
                     Next::HasSome(found) => {
-                        gone.0 += self.settles(at, layout, found, left_behind).gone.0;
+                        gone.0 += self.settles(at, layout, found).gone.0;
                         let Turn(nr, turn) = found;
                         Turn(nr, turn + 1)
                     }
@@ -212,12 +197,8 @@ impl<S: Sys> Space<S> {
         layout: &mut Layout<S>,
         nr: BlockNr,
     ) -> usize {
-        let turn =
-            must(layout.front.blocks.get(&nr), NO_SLOT).first_candidate(0, LeftBehind::Check);
-        let steps = turn.map_or(0, |turn| {
-            self.settles(at, layout, Turn(nr, turn), LeftBehind::Check)
-                .steps()
-        });
+        let turn = must(layout.front.blocks.get(&nr), NO_SLOT).first_candidate(0);
+        let steps = turn.map_or(0, |turn| self.settles(at, layout, Turn(nr, turn)).steps());
         if wrong!(AForkSettlesInOneHold) {
             0
         } else {
@@ -230,11 +211,10 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         Turn(nr, turn): Turn,
-        left_behind: LeftBehind,
     ) -> Settles {
         let mut had = Pages(0);
         let mut gone = Pages(0);
-        if left_behind == LeftBehind::Check && layout.front.has_left_behind_at(nr, turn) {
+        if layout.front.has_left_behind_at(nr, turn) {
             let reclaimed = Self::reclaim_left_behind(layout, Turn(nr, turn));
             had.0 += reclaimed.had.0;
             gone.0 += reclaimed.gone.0;
@@ -283,6 +263,21 @@ impl<S: Sys> Space<S> {
                 *slot = true;
             }
             next = UserVa::new(part.range.end()).filter(|at| at.get() < end);
+        }
+        // Once `move_pages` starts moving slots into `moves.to`, `go_over(Becomes::Empty)` has already cleared
+        // all old slots in `moves.to`, so anything present there is a moved page waiting for `arrive`.
+        if let Some(moves) = layout.moves.filter(|moves| moves.is_moving())
+            && !wrong!(ALeftBehindScanIgnoresMoves)
+        {
+            let start = pages.start.get().max(moves.to.start.get());
+            let stop = end.min(moves.to.end());
+            if start < stop {
+                let from = index((start - pages.start.get()) / PAGE as u64);
+                let count = index((stop - start) / PAGE as u64);
+                for slot in mapped.iter_mut().skip(from).take(count) {
+                    *slot = true;
+                }
+            }
         }
         let frames = &S::memory().frames;
         let mut gone = Pages(0);
@@ -412,14 +407,11 @@ impl<S: Sys> Block<S> {
             }
         }
     }
-    /// The first turn with a candidate page (`unused`, or `left_behind` when included), from this one on.
+    /// The first turn with a candidate page (`unused` or `left_behind`), from this one on.
     ///
     /// Bare: which of the turns of a block.
-    fn first_candidate(&self, from: usize, left_behind: LeftBehind) -> Option<usize> {
-        let mask = match left_behind {
-            LeftBehind::Check => self.unused | self.left_behind,
-            LeftBehind::Skip => self.unused,
-        };
+    fn first_candidate(&self, from: usize) -> Option<usize> {
+        let mask = self.unused | self.left_behind;
         (from..SLOTS / AT_ONCE).find(|turn| mask & 1 << turn != 0)
     }
 }
@@ -446,12 +438,7 @@ impl<S: Sys> Front<S> {
     }
     /// The next turn with such a page, from there on. It looks at so many blocks in one hold, and says where it goes on if there is
     /// nothing yet.
-    fn next_unused(
-        &self,
-        Turn(nr, turn): Turn,
-        left_behind: LeftBehind,
-        skipped_left_behind: &mut bool,
-    ) -> Option<Next> {
+    fn next_unused(&self, Turn(nr, turn): Turn) -> Option<Next> {
         let (mut next, mut from) = (self.block_from(nr)?, turn);
         if next != nr {
             from = 0
@@ -463,13 +450,7 @@ impl<S: Sys> Front<S> {
         };
         for _ in 0..most {
             let block = must(self.blocks.get(&next), NO_SLOT);
-            if left_behind == LeftBehind::Skip
-                && block.has_any_left_behind()
-                && !block.list.is_shared()
-            {
-                *skipped_left_behind = true;
-            }
-            if let Some(turn) = block.first_candidate(from, left_behind)
+            if let Some(turn) = block.first_candidate(from)
                 && !block.list.is_shared()
             {
                 return Some(Next::HasSome(Turn(next, turn)));

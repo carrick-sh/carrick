@@ -117,6 +117,14 @@ struct Layout<S: Sys> {
     /// still write, and nothing here may change. So whoever needs a change waits in the same way.
     is_forking: bool,
 }
+/// Which phase of [`Space::relocate`] is active while `layout.moves` is `Some`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveStage {
+    /// Clearing `moves.to` and preparing blocks (`make_ready`); no page has moved yet.
+    Preparing,
+    /// Pages are moving into `moves.to` (`move_pages`) before `arrive` records the new mapping.
+    Moving,
+}
 /// A mapping goes from one place to another, which may be longer. The two don't overlap.
 ///
 /// Its pages go a block at a time, and only then do the list of mappings and everybody else hear of it. In between a touch at
@@ -125,8 +133,7 @@ struct Layout<S: Sys> {
 struct Moves {
     from: VaRange,
     to: VaRange,
-    /// A reclaim look skipped an unshared `left_behind` block while this move was halfway.
-    skipped_left_behind: bool,
+    stage: MoveStage,
 }
 /// The pages that go in one hold of the list. They are in one block, and come into one.
 struct Step {
@@ -144,8 +151,12 @@ impl Moves {
         (apart && from.pages <= to.pages).then_some(Moves {
             from,
             to,
-            skipped_left_behind: false,
+            stage: MoveStage::Preparing,
         })
+    }
+    /// Whether pages may already sit in `self.to` before `arrive` records the new mapping.
+    fn is_moving(&self) -> bool {
+        self.stage == MoveStage::Moving
     }
     fn has(&self, va: UserVa) -> bool {
         let is_in = |range: &VaRange| range.start <= va && va.get() < range.end();
@@ -2076,6 +2087,9 @@ impl<S: Sys> Space<S> {
         if layout.front.has_unused(step.from) && !wrong!(NobodyHearsOfAMove) {
             S::memory().frames.more_unused(at)
         }
+        if let Some(now) = &mut layout.moves {
+            now.stage = MoveStage::Moving;
+        }
         let nr = BlockNr::of(step.from.start);
         if layout.front.moves(&step, |nr| moves.comes_to(nr)) {
             let tables = layout.front.tables_without(nr);
@@ -2118,13 +2132,7 @@ impl<S: Sys> Space<S> {
             if !wrong!(AMoveLeavesItsBlocks) {
                 self.give_back(at, layout, from, &mut old)
             }
-            let skipped = layout
-                .moves
-                .take()
-                .is_some_and(|moves| moves.skipped_left_behind);
-            if skipped {
-                S::memory().frames.more_unused(at)
-            }
+            layout.moves = None;
             old.release(at)
         })
     }
@@ -2135,13 +2143,7 @@ impl<S: Sys> Space<S> {
         let mut since = Since(Pages(0));
         while self.layout.write(at, me, |layout, at| {
             let Some(part) = left.next(&layout.front) else {
-                let skipped = layout
-                    .moves
-                    .take()
-                    .is_some_and(|moves| moves.skipped_left_behind);
-                if skipped {
-                    S::memory().frames.more_unused(at)
-                }
+                layout.moves = None;
                 return false;
             };
             let nr = BlockNr::of(part.start);
