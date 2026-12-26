@@ -528,11 +528,6 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
-        // `clone` writes the child's number into its caller's memory once there is a child: `CLONE_PARENT_SETTID`. If that page is missing,
-        // the caller is ended, and the call has still answered.
-        let is_a_clone = matches!(doing, Doing::Call(number) if call(number) == Call::Clone);
-        let ended = [Noted::NoPage, Noted::Ended, Noted::Answered].map(same);
-        let is_ended = is_ended || (is_a_clone && came == ended);
         // Without the last word, a program goes on without its page.
         let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
@@ -1370,7 +1365,7 @@ fn a_signal_may_come_before_the_end() {
     })
 }
 /// `clone` writes the child's number into its caller's memory once it has a child (`CLONE_PARENT_SETTID`), and there may be no memory for
-/// that page. Then the caller is ended, and its call has answered all the same, to nobody (#5105).
+/// that page. Then the caller is ended without answering the call (#5105).
 ///
 /// Chance seldom finds such a place. It comes last in its `clone`, so this goes to the last place of each `clone` of glibc's.
 #[test]
