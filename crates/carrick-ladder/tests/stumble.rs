@@ -174,12 +174,12 @@ impl Program {
             let image = ForCarrick::new(early, host()).expect("its image");
             let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
             all.extend(its.into_iter().map(|case| {
-                One::InAnImage(Program {
+                One::InAnImage(Box::new(Program {
                     name: case.name,
                     has_a_library: false,
                     launch: image.launch(case),
                     linux: early_record_of(case, host(), &now).expect("its record"),
-                })
+                }))
             }))
         }
         assert_eq!(all.len(), names.len(), "each of {names:?} is on a list");
@@ -1005,7 +1005,7 @@ enum One {
     /// Its files are unpacked when it's its turn.
     Plain(Case),
     /// Its image is there already.
-    InAnImage(Program),
+    InAnImage(Box<Program>),
 }
 impl One {
     fn name(&self) -> &'static str {
