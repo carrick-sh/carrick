@@ -1,0 +1,713 @@
+//! What has to hold before slice 3 closes: `docs/design/SLICE3.md`, 3.13. Ordinary programs of Debian's and Alpine's official images run
+//! on a real CPU, with the kernel that checks its own laws.
+//!
+//! What a line prints, and how it ends, is what its record says: `src/images/theirs.rs` has the cases, and Docker ran them in the same
+//! image. `tests/slice3.rs` runs each of them once, in a machine of its own, `debian-lines` and `alpine-lines` too.
+use carrick::{Counts, LaunchSpec, Machine, Output, Running, Stdin, Stdio, System};
+use carrick_bare::{HangLimit, build_kernel, step};
+use carrick_ladder::{
+    early::{self, SLICES},
+    gets_on::{GetsOn, Limits, Work},
+    images::Official,
+    native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
+    programs::{self, Case, HANDLERS_RUN, Rounds, Runs, TargetArch, Timed},
+    run::{last_words, launch, launch_case, launch_timed, status, watched},
+    toy::InUse,
+};
+use carrick_linux::{Container, Image};
+use carrick_wire::{Count, Cursor, How, Out};
+use std::{
+    io::{self, PipeWriter, Read, Write},
+    os::fd::AsRawFd,
+    panic::resume_unwind,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// It checks its own laws.
+static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+/// Nobody waits so long: [`ends`] hears much earlier of a machine that is stuck.
+const LIMIT: HangLimit = HangLimit::secs(3_600);
+/// Of one launch.
+const STUCK: HangLimit = HangLimit::secs(30);
+const FOR_EVER: HangLimit = HangLimit::secs(120);
+/// More than any line here prints.
+const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
+
+fn alone(test: impl FnOnce() + Send + 'static) {
+    carrick_bare::alone(LIMIT, test)
+}
+fn machine(cpus: u32) -> Machine {
+    let kernel = System::from_kernel_file(KERNEL.clone());
+    let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+    watched(machine.start(FOR_EVER.time()).expect("a machine"))
+}
+/// Nothing is left of its programs, and none of them has asked for anything that nobody has written.
+#[track_caller]
+fn stop(machine: Machine) -> Counts {
+    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let counts = stopped.expect("every CPU halts");
+    let count = |what: Count| counts.kernel[what as usize];
+    assert_eq!(
+        count(Count::UnknownCall),
+        0,
+        "calls that nobody has written"
+    );
+    if HANDLERS_RUN {
+        assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran")
+    }
+    assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
+    counts
+}
+fn host() -> TargetArch {
+    TargetArch::host().expect("one of our two CPUs")
+}
+fn packed(image: Official) -> Image {
+    image.packed(host()).unwrap_or_else(|why| panic!("{why}"))
+}
+/// This line in the image's own shell.
+fn sh(image: &Image, line: &str) -> LaunchSpec {
+    run(image, &["sh", "-c", line])
+}
+fn run(image: &Image, words: &[&str]) -> LaunchSpec {
+    run_with(image, words, &[])
+}
+/// And with these variables.
+fn run_with(image: &Image, words: &[&str], env: &[&str]) -> LaunchSpec {
+    let mut container = Container::new(image.clone()).command(words.iter().copied());
+    let env = env.iter().map(|one| one.as_bytes().to_vec());
+    container.env.extend(env);
+    LaunchSpec {
+        stdout: ALL,
+        stderr: ALL,
+        ..container.launch().expect("a command")
+    }
+}
+/// How a program ended, and what it wrote.
+#[derive(Debug, PartialEq, Eq)]
+struct Said {
+    end: RecordStatus,
+    out: String,
+    err: String,
+}
+impl Said {
+    fn of(record: NativeRecord) -> Said {
+        Said {
+            end: record.status,
+            out: record.stdout.expect("a short one is in its record"),
+            err: record.stderr.expect("a short one is in its record"),
+        }
+    }
+}
+/// A case of an official image, and what real Linux says to it.
+fn on_linux(image: Official, name: &str) -> (&'static Case, Said) {
+    let image = early::Image::Official(image);
+    let its = SLICES.iter().filter(|early| early.image == image);
+    let mut its = its.flat_map(|early| early.cases(host()));
+    let case = its.find(|case| case.name == name).expect("it is a case");
+    let now = Linux::taken(host(), image).expect("the runner's files are committed");
+    let record = early_record_of(case, host(), &now).expect("its record");
+    (case, Said::of(record))
+}
+/// Each shell has its own case of a line.
+fn case_of(image: Official, line: &str) -> String {
+    let its = match image {
+        Official::Debian => "debian",
+        Official::Alpine => "alpine",
+    };
+    format!("{its}-{line}")
+}
+/// The goal of the slice in this image: the line, and what it says.
+fn demonstration(image: Official) -> (&'static str, Said) {
+    let (case, said) = on_linux(image, &case_of(image, "demonstration"));
+    let [_, line] = case.args else {
+        panic!("a shell has a line: {case:?}")
+    };
+    (line, said)
+}
+#[track_caller]
+fn says(output: &Output, want: &Said, what: &str) {
+    let [out, err] = [&output.stdout, &output.stderr].map(|its| {
+        assert!(!its.cut, "{what}: it wrote more than {ALL:?}");
+        String::from_utf8_lossy(&its.bytes).into_owned()
+    });
+    let end = status(output.end);
+    assert_eq!(Said { end, out, err }, *want, "{what}")
+}
+/// Waits for its end, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program that
+/// asks for something that nobody has written may ask for it again and again, so that one is over at once.
+#[track_caller]
+fn ends(machine: &Machine, running: Running) -> Output {
+    let work = || {
+        let all = [Count::Call, Count::Fault].map(|what| machine.count_so_far(what));
+        Work(all.iter().sum())
+    };
+    let limits = Limits {
+        silent: STUCK.time(),
+        at_all: FOR_EVER.time(),
+    };
+    let mut gets_on = GetsOn::new(limits, Instant::now(), work());
+    let (tell, over) = channel::<()>();
+    let waits = thread::spawn(move || {
+        let _tell = tell;
+        running.wait_with_output()
+    });
+    while over.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout) {
+        if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
+            let why = last_words(machine.give_up());
+            panic!("the machine still ran {stuck}. {why}")
+        }
+        if machine.count_so_far(Count::UnknownCall) != 0 {
+            let why = last_words(machine.give_up());
+            panic!("a program makes a call that nobody has written. {why}")
+        }
+    }
+    let output = waits.join().unwrap_or_else(|panic| resume_unwind(panic));
+    step();
+    output.expect("it runs")
+}
+#[track_caller]
+fn does(machine: &Machine, launch: LaunchSpec) -> Output {
+    ends(machine, machine.run(launch).expect("a launch"))
+}
+
+/// Threads of this process that do nothing but take the host's CPUs away, twice as many as GitHub's machines have, and more.
+struct Busy {
+    over: Arc<AtomicBool>,
+    all: Vec<JoinHandle<()>>,
+}
+impl Busy {
+    fn new() -> Busy {
+        let over = Arc::new(AtomicBool::new(false));
+        let one = |_| {
+            let over = over.clone();
+            thread::spawn(move || {
+                while !over.load(Relaxed) {
+                    std::hint::spin_loop()
+                }
+            })
+        };
+        let all = (0..16).map(one).collect();
+        Busy { over, all }
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.over.store(true, Relaxed);
+        for one in self.all.drain(..) {
+            one.join().expect("it only computes")
+        }
+    }
+}
+
+/// The goal of the slice. Each time in a container of its own, and in one machine with two CPUs.
+fn a_thousand_times(image: Official, beside: fn() -> Option<Busy>) {
+    alone(move || {
+        let (line, right) = demonstration(image);
+        let image = packed(image);
+        let machine = machine(2);
+        let busy = beside();
+        for n in 1..=1_000 {
+            let output = does(&machine, sh(&image, line));
+            says(&output, &right, &format!("number {n}"))
+        }
+        drop(busy);
+        stop(machine);
+    })
+}
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn debians_line_a_thousand_times() {
+    a_thousand_times(Official::Debian, || None)
+}
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn alpines_line_a_thousand_times() {
+    a_thousand_times(Official::Alpine, || None)
+}
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn debians_line_on_a_busy_host() {
+    a_thousand_times(Official::Debian, || Some(Busy::new()))
+}
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn alpines_line_on_a_busy_host() {
+    a_thousand_times(Official::Alpine, || Some(Busy::new()))
+}
+
+/// `command & wait`, `command & wait $!`, and `trap '…' INT` with a signal. The shell sleeps in `rt_sigsuspend` until its child has ended, and
+/// its handler says so. `tests/slice3.rs` runs each of them in a machine of its own. Here they come one after the other in the same one, and
+/// none may miss its handler.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn lines_that_need_a_handler() {
+    alone(|| {
+        for image in Official::ALL {
+            let packed = packed(image);
+            for cpus in [1, 2] {
+                let machine = machine(cpus);
+                for line in ["waits_behind", "waits_for_it", "traps"] {
+                    let (case, right) = on_linux(image, &case_of(image, line));
+                    let what = format!("{} on {cpus} CPUs", case.name);
+                    // A test that fails shows how far it came.
+                    eprintln!("{what}");
+                    let words = [&["sh"], case.args].concat();
+                    says(&does(&machine, run(&packed, &words)), &right, &what)
+                }
+                stop(machine);
+            }
+        }
+    })
+}
+
+/// What `against-docker` times of a shell does its work here too, in fewer rounds: it says what the line says, once for each.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn each_timed_line_runs() {
+    alone(|| {
+        let mut all = Vec::new();
+        for timed in programs::TIMED {
+            let Runs::Line(image, line) = timed.runs else {
+                continue;
+            };
+            let few = Timed {
+                rounds: Some(Rounds(3)),
+                ..*timed
+            };
+            let (demonstration, says_once) = demonstration(image);
+            let once = match line {
+                "/bin/true" => String::new(),
+                _ => {
+                    assert_eq!(line, demonstration, "the slice's own line");
+                    says_once.out
+                }
+            };
+            let right = Said {
+                out: format!("{}3 rounds\n", once.repeat(3)),
+                ..says_once
+            };
+            let machine = machine(2);
+            let output = does(&machine, launch_timed(&few).expect("its image"));
+            says(&output, &right, few.name);
+            stop(machine);
+            all.push(few.name)
+        }
+        let lines = ["debian-true", "debian-pipeline", "alpine-pipeline"];
+        assert_eq!(all, lines)
+    })
+}
+
+/// A bit more than a megabyte: numbers in no order, a line each. The same ones every time.
+fn a_megabyte() -> Vec<u8> {
+    let mut number = 1u32;
+    let mut all = Vec::new();
+    while all.len() < 1 << 20 {
+        // Any generator will do. This one is Lehmer's, with the numbers of Park and Miller.
+        number = (u64::from(number) * 48_271 % 0x7fff_ffff) as u32;
+        writeln!(all, "{number}").expect("memory")
+    }
+    all
+}
+/// As `sort` orders it where nobody has set a language: by its bytes.
+fn sorted(all: &[u8]) -> Vec<u8> {
+    let mut lines: Vec<&[u8]> = all.split_inclusive(|&byte| byte == b'\n').collect();
+    lines.sort_unstable();
+    lines.concat()
+}
+/// How the embedder hands it in.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Bytes,
+    Piped,
+    Inherit,
+}
+/// From now on, this is our own standard input. No other test here uses that, and there is only one at a time.
+fn is_our_input(file: &impl AsRawFd) {
+    // SAFETY: both are open, and nobody here has the old one.
+    let done = unsafe { libc::dup2(file.as_raw_fd(), 0) };
+    assert_eq!(done, 0, "{}", io::Error::last_os_error());
+}
+fn writes(all: Arc<Vec<u8>>, mut into: PipeWriter) -> JoinHandle<io::Result<()>> {
+    thread::spawn(move || into.write_all(&all))
+}
+/// In each of the three ways that `Stdin` has.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_megabyte_is_sorted() {
+    alone(|| {
+        let all = Arc::new(a_megabyte());
+        let want = sorted(&all);
+        for official in Official::ALL {
+            let image = packed(official);
+            let machine = machine(2);
+            for way in [Way::Bytes, Way::Piped, Way::Inherit] {
+                let launch = |stdin| {
+                    let sort = LaunchSpec {
+                        stdin,
+                        ..run(&image, &["sort"])
+                    };
+                    machine.run(sort).expect("a launch")
+                };
+                let (running, writer) = match way {
+                    Way::Bytes => (launch(Stdin::Bytes(all.to_vec())), None),
+                    Way::Piped => {
+                        let mut running = launch(Stdin::Piped);
+                        let into = running.take_stdin().expect("nobody has it yet");
+                        (running, Some(writes(all.clone(), into)))
+                    }
+                    Way::Inherit => {
+                        let (ours, into) = io::pipe().expect("a pipe");
+                        is_our_input(&ours);
+                        (launch(Stdin::Inherit), Some(writes(all.clone(), into)))
+                    }
+                };
+                let output = ends(&machine, running);
+                if let Some(writer) = writer {
+                    let done = writer.join().expect("it only writes");
+                    done.expect("`sort` reads all of it")
+                }
+                let what = format!("{way:?} in {official:?}");
+                assert_eq!(status(output.end), RecordStatus::Exited(0), "{what}");
+                assert_eq!(output.stderr.bytes, b"", "{what}");
+                // Nobody wants to see a megabyte.
+                let got = &output.stdout.bytes;
+                let differs = got.iter().zip(&want).position(|(got, want)| got != want);
+                let is = (got.len(), differs);
+                assert_eq!(
+                    is,
+                    (want.len(), None),
+                    "{what}: its length, and where it's wrong"
+                )
+            }
+            stop(machine);
+        }
+    })
+}
+
+/// What the ones do that are killed: they wait, they compute, and their children come and go.
+const KILLED: [&str; 3] = [
+    "echo here; sort",
+    "echo here; while :; do :; done",
+    "echo here; while :; do seq 1000 | sort -rn | head -3; done",
+];
+/// Two containers have the same image. One is killed, wherever it is, and the other one says what it would have said anyway. So does
+/// one that comes later, and the image is still the same.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_neighbour_is_killed() {
+    alone(|| {
+        for official in Official::ALL {
+            let (line, right) = demonstration(official);
+            let (_, fed) = line.split_once(" | ").expect("a pipeline");
+            let image = packed(official);
+            let bytes = || {
+                let mut all = Vec::new();
+                let mut file = image.file().try_clone().expect("another number");
+                io::Seek::rewind(&mut file).expect("a file");
+                file.read_to_end(&mut all).expect("a file");
+                all
+            };
+            let before = bytes();
+            let machine = machine(2);
+            for (n, killed) in KILLED.into_iter().cycle().take(30).enumerate() {
+                let what = format!("number {n}, beside `{killed}` in {official:?}");
+                let open = |line| LaunchSpec {
+                    stdin: Stdin::Piped,
+                    ..sh(&image, line)
+                };
+                let mut stays = machine.run(open(fed)).expect("a launch");
+                let mut into = stays.take_stdin().expect("nobody has it yet");
+                (1..=500).for_each(|n| writeln!(into, "{n}").expect("it reads"));
+                let mut goes = machine
+                    .run(LaunchSpec {
+                        stdout: Stdio::Piped,
+                        ..open(killed)
+                    })
+                    .expect("a launch");
+                let mut said = [0; 5];
+                let mut out = goes.take_stdout().expect("nobody has it yet");
+                out.read_exact(&mut said).expect("it runs");
+                assert_eq!(&said, b"here\n", "{what}");
+                goes.kill().expect("the kernel answers");
+                assert_eq!(goes.wait().expect("it ran").how, How::Killed, "{what}");
+                (501..=1_000).for_each(|n| writeln!(into, "{n}").expect("it still reads"));
+                drop(into);
+                says(&ends(&machine, stays), &right, &what)
+            }
+            says(&does(&machine, sh(&image, line)), &right, "later");
+            stop(machine);
+            assert!(before == bytes(), "{official:?} is another image now")
+        }
+    })
+}
+
+/// What the whole kernel has in use, once nobody does anything any more but the one that asks. Its own is in it too.
+fn in_use(machine: &Machine) -> Out {
+    let output = does(machine, launch(programs::named("toy_counts"), &[]));
+    assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
+    let mut said = Cursor::new(&output.stdout.bytes);
+    said.take::<InUse>().expect("four numbers").out
+}
+/// 2,000 containers have started a program of the image, and ended. The kernel has as much in use as before them, and as after 1,000.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn nothing_is_left_of_two_thousand_starts() {
+    alone(|| {
+        for official in Official::ALL {
+            let image = packed(official);
+            let machine = machine(2);
+            let starts = |times: u32| {
+                for n in 1..=times {
+                    let output = does(&machine, run(&image, &["true"]));
+                    let end = status(output.end);
+                    assert_eq!(end, RecordStatus::Exited(0), "number {n} of {times}")
+                }
+                in_use(&machine)
+            };
+            let [some, more, twice] = [1, 999, 1_000].map(starts);
+            assert_eq!(
+                some, more,
+                "after the first, and after 1,000, in {official:?}"
+            );
+            assert_eq!(more, twice, "after 1,000, and after 2,000, in {official:?}");
+            stop(machine);
+        }
+    })
+}
+
+/// Two programs have different code at the same address, from other pages of one image. They take turns 100,000 times, and each runs
+/// its own. On one CPU they follow each other there, and on two they change CPUs too.
+#[test]
+fn two_programs_with_other_code_take_turns() {
+    const TURNS: &str = "100000";
+    alone(|| {
+        let mut listed = programs::slice_2(host());
+        let listed = listed.find(|case| case.name == "by_turns");
+        let listed = listed.expect("it is on the list");
+        // Real Linux was asked about fewer turns. Each of them has two right answers.
+        let [fewer] = listed.args else {
+            panic!("how many turns? {listed:?}")
+        };
+        let record = record_of(listed, host()).expect("its record");
+        let fewer_right = Said::of(record);
+        let right = Said {
+            out: fewer_right.out.replace(fewer, TURNS),
+            ..fewer_right
+        };
+        assert_eq!(right.out.matches(TURNS).count(), 2, "{right:?}");
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            let case = Case {
+                args: &[TURNS],
+                ..*listed
+            };
+            let output = does(&machine, launch_case(&case));
+            says(&output, &right, &format!("on {cpus} CPUs"));
+            stop(machine);
+        }
+    })
+}
+/// What one round of a shell's loop costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    calls: u64,
+    faults: u64,
+    flushes: u64,
+    copied: u64,
+    frames: u64,
+}
+/// A line of Debian's shell, and what it costs on each of our CPUs. `None` if nobody has asked that CPU yet.
+struct Line {
+    does: &'static str,
+    x86_64: Option<Cost>,
+    aarch64: Option<Cost>,
+}
+/// glibc has its `memcpy` and the like several times, for older and newer CPUs, each in another page. So how many pages a program
+/// touches would depend on the CPU that it runs on: with AVX hidden, perl had 559 faults and not 554. With this each CPU takes the
+/// plainest. The manual of glibc has it under "Hardware Capability Tunables".
+fn the_plainest() -> &'static str {
+    match host() {
+        TargetArch::X86_64 => {
+            "GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX2,-AVX,-ERMS,-FSRM,-BMI2,-SSSE3,-SSE4_1,-SSE4_2"
+        }
+        TargetArch::Aarch64 => "GLIBC_TUNABLES=glibc.cpu.name=generic",
+    }
+}
+/// The image has a digest, there is one CPU, and the C library takes [`the_plainest`]. So each number is the same each time. They are
+/// what `DESIGN.md`, section 7, "Speed", and `SLICE3.md`, 3.6, ask for:
+///
+/// - Whoever opens a file of the image and reads it pays for the calls, and for nothing else. A megabyte takes no page fault and no
+///   frame more than 10 bytes.
+/// - An `execve` has the same flushes whatever the program's size. Each `mprotect` of what the program has written is one more, and so
+///   is each page that it reads first and writes later. perl has two more of each than the others here.
+/// - A program's own arguments cost nothing here.
+/// - Frames are for what a program writes, and for its tables, its lists and its stack. perl writes more, and it has more libraries.
+/// - One of the calls is `rt_sigreturn`: dash has a handler for SIGCHLD, and each child's end runs it.
+///
+/// A `fork` is in all of them but the first, and `(:)` has nothing else.
+const COSTS: [Line; 8] = [
+    Line {
+        does: "read x < /etc/passwd",
+        x86_64: Some(Cost {
+            calls: 40,
+            faults: 0,
+            flushes: 0,
+            copied: 0,
+            frames: 0,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "(:)",
+        x86_64: Some(Cost {
+            calls: 9,
+            faults: 27,
+            flushes: 11,
+            copied: 10,
+            frames: 23,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "/bin/true",
+        x86_64: Some(Cost {
+            calls: 37,
+            faults: 135,
+            flushes: 6,
+            copied: 11,
+            frames: 35,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "/bin/true 1 2 3",
+        x86_64: Some(Cost {
+            calls: 37,
+            faults: 135,
+            flushes: 6,
+            copied: 11,
+            frames: 35,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "seq 1000 > /dev/null",
+        x86_64: Some(Cost {
+            calls: 51,
+            faults: 168,
+            flushes: 6,
+            copied: 11,
+            frames: 37,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "head -c 10 /usr/bin/perl > /dev/null",
+        x86_64: Some(Cost {
+            calls: 56,
+            faults: 181,
+            flushes: 6,
+            copied: 11,
+            frames: 38,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "head -c 1000000 /usr/bin/perl > /dev/null",
+        x86_64: Some(Cost {
+            calls: 421,
+            faults: 181,
+            flushes: 6,
+            copied: 11,
+            frames: 38,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "PERL_HASH_SEED=0 perl -e 1",
+        x86_64: Some(Cost {
+            calls: 173,
+            faults: 559,
+            flushes: 10,
+            copied: 32,
+            frames: 120,
+        }),
+        aarch64: None,
+    },
+];
+/// So many rounds, in the shell, on one CPU, where nothing depends on who is faster. What twice as many cost more is what so many
+/// cost.
+fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> u64 {
+    const ROUNDS: u64 = 100;
+    let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
+        let machine = machine(1);
+        // Both numbers have as many digits, and so have all that the shell counts with.
+        let (from, to) = (1_000, 1_000 + rounds);
+        let line = format!("i={from}; while [ $i -lt {to} ]; do {does_it}; i=$((i+1)); done");
+        let shell = run_with(image, &["sh", "-c", &line], &[the_plainest()]);
+        let output = does(&machine, shell);
+        let end = status(output.end);
+        assert_eq!(end, RecordStatus::Exited(0), "{line}: {output:?}");
+        stop(machine)
+    });
+    let does_it = does_it.to_owned();
+    move |what| {
+        let [some, twice] = [&some, &twice].map(|all| all.kernel[what as usize]);
+        let more = twice - some;
+        assert_eq!(
+            more % ROUNDS,
+            0,
+            "{does_it}: not each round costs the same {what:?}"
+        );
+        more / ROUNDS
+    }
+}
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn what_a_start_costs() {
+    alone(|| {
+        let debian = packed(Official::Debian);
+        let mut wrong = Vec::new();
+        for line in COSTS {
+            let each = each_round(&debian, line.does);
+            for nothing in [
+                Count::Request,
+                Count::Doorbell,
+                Count::Reply,
+                Count::FrameUnused,
+            ] {
+                assert_eq!(each(nothing), 0, "{nothing:?} for {}", line.does)
+            }
+            assert_eq!(
+                each(Count::FrameBack),
+                each(Count::FrameOut),
+                "{}",
+                line.does
+            );
+            let costs = Cost {
+                calls: each(Count::Call),
+                faults: each(Count::Fault),
+                flushes: each(Count::Flush),
+                copied: each(Count::PageCopied),
+                frames: each(Count::FrameOut),
+            };
+            let listed = match host() {
+                TargetArch::X86_64 => line.x86_64,
+                TargetArch::Aarch64 => line.aarch64,
+            };
+            if listed != Some(costs) {
+                wrong.push(format!(
+                    "`{}` costs {costs:?}, and the list says {listed:?}",
+                    line.does
+                ))
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"))
+    })
+}

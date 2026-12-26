@@ -9,4 +9,8 @@ carrick_wire::mistakes! {
     ANumberComesFirst => [
         "carrick-guest-linux open::tests::the_first_mistake_wins" says "text, number",
         "carrick-ladder programs_from_the_manuals" says "openat: not as on Linux"];
+    /// A process goes into a file, and no name leads anywhere from there.
+    AProcessCanBeInAFile => ["carrick-guest-linux open::tests::an_open_folder_is_a_place_to_go" says "a file"];
+    /// `find` opens the folder where it begins with `O_PATH`, and wants to go back there. `fchdir` says that nothing is open there.
+    APlaceIsNoFolderToGoTo => ["carrick-guest-linux open::tests::an_open_folder_is_a_place_to_go" says "a file's place"];
 }

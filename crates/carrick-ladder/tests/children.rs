@@ -7,13 +7,10 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{RUN_ALREADY, SLICES},
     meetings::{Meetings, Met, Place},
-    native::{
-        Linux, NativeRecord, RecordStatus, RunDigest, compare_run, early_record_of, record_of,
-    },
+    native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
-    run::{launch, launch_case, status, watched},
+    run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::InUse,
 };
@@ -133,13 +130,7 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
 
 /// What Linux says to it.
 fn record(case: &Case) -> NativeRecord {
-    let record = if RUN_ALREADY.contains(&case.name) {
-        let now = Linux::taken(host()).expect("the runner's files are committed");
-        early_record_of(case, host(), &now)
-    } else {
-        record_of(case, host())
-    };
-    record.expect("its record")
+    record_of(case, host()).expect("its record")
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -317,28 +308,36 @@ fn programs_that_only_need_children() {
     })
 }
 /// What `against-docker` times with memory in use fits into the machine that it has there, 512 MiB too. All of that is written to
-/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Here it forks only a few times.
+/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Whatever else of ours it can tell how often
+/// runs here too, and ends well. Here each has only a few rounds. `tests/images/closing.rs` has the lines of a shell.
 #[test]
-fn each_timed_fork_fits() {
+fn each_timed_program_runs() {
     alone(|| {
+        let mut others = Vec::new();
         for timed in programs::TIMED {
-            let Some(memory) = timed.memory else {
+            if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
-            };
+            }
             let few = programs::Timed {
                 rounds: Some(programs::Rounds(5)),
                 ..*timed
             };
-            let args = few.args();
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let machine = machine(2, MEMORY);
-            let running = machine.run(launch(programs::named(few.program), &args));
+            let running = machine.run(launch_timed(&few).expect("its image"));
             let output = running.expect("a launch").wait_with_output();
             let output = output.expect("it runs");
+            let end = status(output.end);
+            assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
-            assert_eq!(says, programs::forks_says(5, memory), "{}", few.name);
+            match timed.memory {
+                Some(memory) => {
+                    assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
+                }
+                None => others.push(few.name),
+            }
             stop(machine);
         }
+        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
@@ -749,24 +748,6 @@ fn old_programs_find_what_they_look_for() {
         ] {
             for cpus in [1, 2, 4] {
                 as_on_linux_with(cpus, ENOUGH, case(name));
-            }
-        }
-    })
-}
-
-/// Of a slice that isn't done, some cases have all that they need.
-#[test]
-fn cases_that_run_already() {
-    /// `rlimitasdata` forks with 48 MiB that it may write to, and a fork wants that much memory to be there. Of 64 MiB a kernel with
-    /// all the planted mistakes in it leaves less.
-    const ENOUGH: u64 = 72 << 20;
-    alone(|| {
-        for name in RUN_ALREADY.iter() {
-            let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
-            let case = cases.find(|case| case.name == *name);
-            let case = case.expect("it's on an early list");
-            for cpus in [1, 2] {
-                as_on_linux_with(cpus, ENOUGH, case);
             }
         }
     })

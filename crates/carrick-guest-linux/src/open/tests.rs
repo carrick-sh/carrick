@@ -18,7 +18,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Aarch64, Features, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
 use carrick_wire::bytes_of;
-use std::string::ToString;
+use std::{string::ToString, vec::Vec};
 
 /// What Linux 7.0.14 (x86-64) said to each of the 1,024 ways to open each of these, on a root that can only be read.
 ///
@@ -411,6 +411,61 @@ fn a_program_goes_into_a_folder_and_reads_a_link() {
             stop(host)
         },
     )
+}
+/// fchdir(2). Linux 6.12.115 (x86-64) said the same to each of these.
+#[test]
+fn an_open_folder_is_a_place_to_go() {
+    const PLACE: u32 = 0o10_000_000;
+    const THE_LINK: u32 = PLACE | 0o400_000;
+    alone("open::tests::an_open_folder_is_a_place_to_go", || {
+        let mut texts = Texts::default();
+        let to = DATA + 1024;
+        let [file, folder, link, up] =
+            ["/numbers", "/folder", "/to_folder", ".."].map(|path| texts.at(path));
+        let fchdir = |fd| call(SYS_FCHDIR, [fd]);
+        let getcwd = call(SYS_GETCWD, [to, 100]);
+        let opens = [
+            (file, 0),
+            (file, PLACE),
+            (link, THE_LINK),
+            (folder, 0),
+            (folder, PLACE),
+        ];
+        let opens = opens.map(|(path, flags)| call(SYS_OPEN, [path, flags]));
+        let up = call(SYS_CHDIR, [up]);
+        let all = [
+            ("nobody", fchdir(NOBODY), Err(Errno::EBADF)),
+            ("a stream", fchdir(1), Err(Errno::ENOTDIR)),
+            ("a file", fchdir(FILE), Err(Errno::ENOTDIR)),
+            ("a file's place", fchdir(FILE + 1), Err(Errno::ENOTDIR)),
+            ("a link's place", fchdir(FILE + 2), Err(Errno::ENOTDIR)),
+            ("still at the root", getcwd, Ok(2)),
+            ("a folder", fchdir(FILE + 3), Ok(0)),
+            ("in the folder", getcwd, Ok(8)),
+            ("nobody again", fchdir(NOBODY), Err(Errno::EBADF)),
+            ("still in the folder", getcwd, Ok(8)),
+            ("up", up, Ok(0)),
+            ("at the root", getcwd, Ok(2)),
+            ("only its place", fchdir(FILE + 4), Ok(0)),
+            ("closed", call(SYS_CLOSE, [FILE + 4]), Ok(0)),
+            ("in the folder that was closed", getcwd, Ok(8)),
+        ];
+        let steps: Vec<_> = opens
+            .into_iter()
+            .chain(all.map(|(_, step, _)| step))
+            .collect();
+        let mut host = boot_on(1);
+        let image = numbers(512);
+        let (_, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
+        let (opened, answers) = answers.split_at(opens.len());
+        let fds: Vec<_> = (FILE..).take(opens.len()).map(i64::from).collect();
+        assert_eq!(opened, fds);
+        assert_eq!(answers.len(), all.len());
+        for ((what, _, want), answer) in all.into_iter().zip(answers) {
+            assert_eq!(*answer, want.map_or_else(no, i64::from), "{what}")
+        }
+        stop(host)
+    })
 }
 /// A child goes its own way, and a new program is where the old one was: chdir(2), "NOTES".
 #[test]

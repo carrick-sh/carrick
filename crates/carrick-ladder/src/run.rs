@@ -1,8 +1,11 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
-    early,
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, Files, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
+    packed::tree,
+    programs::{
+        Case, Files, Form, ProgramKind, Runs, Spec, TargetArch, Timed, brought, committed_bytes,
+        named,
+    },
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
@@ -19,7 +22,7 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     fmt::Display,
-    iter,
+    io, iter,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -230,13 +233,39 @@ pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString])
     }
 }
 /// The first argument says which file it is too.
-fn by_its_name(features: Features, image: Image, args: &[CString], env: &[CString]) -> LaunchSpec {
+pub(crate) fn by_its_name(
+    features: Features,
+    image: Image,
+    args: &[CString],
+    env: &[CString],
+) -> LaunchSpec {
     let first = First {
         path: args.first().expect("a name"),
         folder: c"/",
         features,
     };
     start(image, &first, args, env)
+}
+
+/// What `against-docker` times. It finds the same in Docker, and is told the same there.
+pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
+    let words = timed.words();
+    if let Runs::Line(image, _) = timed.runs {
+        let container = Container::new(image.packed(host())?).command(words);
+        return container
+            .launch()
+            .map(with_output)
+            .map_err(io::Error::other);
+    }
+    let files = timed.files().into_iter();
+    let image = image_of(files.map(|spec| runs(spec.name, file(spec))).collect());
+    let words: Vec<_> = words.iter().map(|word| text(word)).collect();
+    Ok(with_output(by_its_name(
+        Features::default(),
+        image,
+        &words,
+        &[],
+    )))
 }
 
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name. Its image is kept for the next time.
@@ -278,36 +307,11 @@ fn runs_as(case: &Case) -> Case {
 fn image_for(runs: &Case) -> Image {
     match runs.files {
         Files::NotAsked => image_of(files(runs)),
-        Files::Image => packed(what_linux_has(), [files(runs), shells()].concat()),
+        Files::Of(image) => {
+            let (all, _) = tree(image, host()).expect("its files are committed");
+            packed(all, files(runs))
+        }
     }
-}
-/// What `Linux::in_an_image` puts there for real Linux. Docker adds the names of the machine and the null device to that, and carrick
-/// does it by itself: [`Packer`].
-fn what_linux_has() -> Packer<'static> {
-    let about = About {
-        user: Uid(0),
-        group: Gid(0),
-        mode: Mode(0o755),
-        modified: WallTime(0),
-    };
-    let at = |path: &str| TreePath::new(format!("/{path}")).expect("a name");
-    let mut all = Packer::new();
-    for folder in early::FOLDERS {
-        let there = all.folder(&at(folder), about);
-        there.expect("no file has its name")
-    }
-    for (path, text) in early::TEXTS {
-        let text = Contents::Here(text.as_bytes().to_vec());
-        let there = all.file(&at(path), about, text);
-        there.expect("nothing else is there")
-    }
-    all
-}
-/// And the programs that old ones look for.
-fn shells() -> Vec<InRoot> {
-    let all = early::PROGRAMS.iter();
-    all.map(|(path, name)| runs(path, file(named(name))))
-        .collect()
 }
 /// What lies at `/` then. Its own file comes first.
 fn files(case: &Case) -> Vec<InRoot> {
@@ -330,7 +334,7 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
     let ended = status(output.end);
     let ended = match case.form {
         Form::First => ended,
-        Form::Child | Form::Execed => native::status(ended)?,
+        Form::Child | Form::Execed => native::status(ended, true)?,
     };
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     Ok(RunDigest::of(ended, out, err))
@@ -344,7 +348,7 @@ fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchS
     let args = iter::once(text(&format!("/{name}"))).chain(args.iter().map(|arg| text(arg)));
     with_output(by_its_name(features, image, &args.collect::<Vec<_>>(), &[]))
 }
-fn with_output(launch: LaunchSpec) -> LaunchSpec {
+pub(crate) fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
         stdout: ALL,
         stderr: ALL,

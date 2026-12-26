@@ -4,7 +4,12 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::{early, facts, forms, toy::MAX_CODE};
+use crate::{
+    early::{self, Image},
+    facts, forms,
+    images::Official,
+    toy::MAX_CODE,
+};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -15,6 +20,9 @@ use std::{
     process::Command,
     sync::LazyLock,
 };
+
+/// Does a signal's handler run? Whoever writes handlers turns this over, in the same pull request: `SLICE3.md`, 3.13.
+pub const HANDLERS_RUN: bool = true;
 
 /// Linux's calls that do something: each has a file in `calls`. `tests/linux.rs` and `tests/features.rs` ask a running kernel for
 /// all the others, the second one without a real machine, and `docs/linux.md` has a line for each of these.
@@ -190,6 +198,10 @@ const IN_A_CHILD: Spec = Spec {
 };
 /// Ends with 0. It is `/bin/true` for the programs that are only recorded.
 pub const NOTHING: Spec = linux("nothing");
+/// Says how it was started. The scripts of our own image want it: [`yardstick`](crate::yardstick).
+pub const INTERPRETS: Spec = linux("interprets");
+/// Keeps the standard input for a program that reads it, because [`START`] and [`REFUSES`] open `/dev/null` in its place.
+pub const KEEPS_INPUT: Spec = linux("keeps_input");
 
 /// Slice 2, children: the programs of our own.
 pub static CHILDREN: LazyLock<Vec<Spec>> = LazyLock::new(|| facts::due(facts::Origin::Ours));
@@ -235,6 +247,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
+        &INTERPRETS,
+        &KEEPS_INPUT,
         &RUNS_IT,
         &IN_A_CHILD,
     ];
@@ -265,7 +279,9 @@ impl Form {
 pub struct Case {
     /// The record's file has this name.
     pub name: &'static str,
+    /// One of ours, by its name. Or [`Case::is_ours`] says no, and this is a path in the image: somebody else's program.
     pub program: &'static str,
+    pub is_ours: bool,
     /// Behind its name.
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
@@ -282,8 +298,17 @@ pub enum Files {
     /// It doesn't ask. On carrick it has no image, so it can't open anything. On Linux all our programs are there, and what Docker adds.
     #[default]
     NotAsked,
-    /// Those of [`early`]: itself, a few folders and files, a shell, and what Docker adds. The machine has a name too.
-    Image,
+    /// Itself, all of this image, and what Docker adds. The machine has a name too.
+    Of(Image),
+}
+impl Files {
+    /// The image that a case runs in as long as its slice is early. On real Linux each of them has one.
+    pub fn image(self) -> Image {
+        match self {
+            Files::NotAsked => Image::Small,
+            Files::Of(image) => image,
+        }
+    }
 }
 /// What a program finds on its descriptor 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,11 +319,13 @@ pub enum Input {
     /// So many bytes through a pipe, and then the end. Each byte is its place modulo 251, which is a prime. So one that is lost,
     /// doubled or moved shows, also if a whole page or a whole ring is.
     Counted(u32),
+    /// Whoever runs it answers each of its lines `more N` with so many letters, and closes it after the line `the end`.
+    Letters,
 }
 impl Input {
     pub fn bytes(self) -> Option<Vec<u8>> {
         match self {
-            Input::Nothing => None,
+            Input::Nothing | Input::Letters => None,
             Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
         }
     }
@@ -312,6 +339,7 @@ impl Case {
         Case {
             name: program,
             program,
+            is_ours: true,
             args: &[],
             env: &[],
             brings: &[],
@@ -350,13 +378,21 @@ impl Case {
     }
     /// That one's arguments. The first is its path.
     pub fn started(&self) -> Vec<String> {
+        self.started_in("/")
+    }
+    /// The same where our own programs are in this folder. Its name ends with a slash.
+    pub fn started_in(&self, ours: &str) -> Vec<String> {
+        let folder = if self.is_ours { ours } else { "/" };
         let runs_it = match self.form {
             Form::First | Form::Child => None,
             Form::Execed => Some(RUNS_IT.name),
         };
         let paths = runs_it.into_iter().chain([self.program]);
         let args = self.args.iter().map(|&arg| arg.to_owned());
-        paths.map(|name| format!("/{name}")).chain(args).collect()
+        paths
+            .map(|name| format!("{folder}{name}"))
+            .chain(args)
+            .collect()
     }
     /// What else has to be there.
     pub fn beside_it(&self) -> impl Iterator<Item = &'static str> {
@@ -366,6 +402,10 @@ impl Case {
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+    /// The same, or nothing for somebody else's program.
+    pub fn ours(&self) -> Option<&'static Spec> {
+        self.is_ours.then(|| self.spec())
     }
 }
 /// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
@@ -412,13 +452,24 @@ pub struct Rounds(pub u32);
 pub struct Timed {
     /// Whoever wants only this one names it so. No two have the same.
     pub name: &'static str,
-    pub program: &'static str,
-    /// Its first argument. A program without one always does the same.
+    pub runs: Runs,
+    /// How often. A program without that always does the same.
     pub rounds: Option<Rounds>,
     /// What it has in use before its first round: its other arguments, and only `forks` takes them.
     pub memory: Option<Memory>,
     /// How many MiB it writes to without being told, by its own source. 0 if they are few.
     pub takes: u32,
+}
+/// What it runs, in Docker and on carrick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// One of ours. Its image has nothing else but the programs that it brings, and it hears where those are.
+    Ours {
+        program: &'static str,
+        brings: &'static [&'static str],
+    },
+    /// This line in the shell of somebody's image, once in each round. If it ends badly even once, so does the shell.
+    Line(Official, &'static str),
 }
 /// Memory that a program writes to before its first round, once to each page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,8 +508,25 @@ impl Timed {
     const fn plain(program: &'static str, rounds: Option<Rounds>) -> Timed {
         Timed {
             name: program,
-            program,
+            runs: Runs::Ours {
+                program,
+                brings: &[],
+            },
             rounds,
+            memory: None,
+            takes: 0,
+        }
+    }
+    const fn line(
+        name: &'static str,
+        image: Official,
+        line: &'static str,
+        rounds: Rounds,
+    ) -> Timed {
+        Timed {
+            name,
+            runs: Runs::Line(image, line),
+            rounds: Some(rounds),
             memory: None,
             takes: 0,
         }
@@ -479,14 +547,55 @@ impl Timed {
         };
         self.memory.map_or(takes, |memory| memory.mib)
     }
-    /// What stands behind its name, in Docker and on carrick.
+    /// Its program, if that is one of ours.
+    pub fn ours(&self) -> Option<&'static Spec> {
+        match self.runs {
+            Runs::Ours { program, .. } => Some(named(program)),
+            Runs::Line(..) => None,
+        }
+    }
+    /// All that lies in its image of ours.
+    pub fn files(&self) -> Vec<&'static Spec> {
+        let brings = match self.runs {
+            Runs::Ours { brings, .. } => brings,
+            Runs::Line(..) => &[],
+        };
+        let brings = brings.iter().map(|&name| named(name));
+        self.ours().into_iter().chain(brings).collect()
+    }
+    /// The path of its program, and what stands behind that, in Docker and on carrick.
+    pub fn words(&self) -> Vec<String> {
+        let (path, line) = match self.runs {
+            Runs::Ours { program, .. } => (format!("/{program}"), None),
+            Runs::Line(_, line) => ("/bin/sh".to_owned(), Some(line)),
+        };
+        let line = line.map(|line| {
+            let or_ends = if wrong!(ABadRoundIsTimed) {
+                ""
+            } else {
+                " || exit 1"
+            };
+            let round = format!("{line}{or_ends}; i=$((i + 1))");
+            let all = format!("i=0; while [ $i -lt $1 ]; do {round}; done; echo $i rounds");
+            ["-c".to_owned(), all, "sh".to_owned()]
+        });
+        let args = line.into_iter().flatten().chain(self.args());
+        [path].into_iter().chain(args).collect()
+    }
+    /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
+        let brings = match self.runs {
+            Runs::Ours { brings, .. } => brings,
+            Runs::Line(..) => &[],
+        };
+        let brings = brings.iter().map(|name| format!("/{name}"));
         let memory = self.memory.filter(|_| !wrong!(NobodyAsksForTheMemory));
         let mib = memory.map(|memory| memory.mib.to_string());
         let then = memory.and_then(|memory| memory.then.word());
         let then = then.map(str::to_owned);
-        rounds.into_iter().chain(mib).chain(then).collect()
+        let rounds = rounds.into_iter().chain(brings);
+        rounds.chain(mib).chain(then).collect()
     }
     /// The same without a round, if it has memory: it starts, writes to all of that for the first time, and ends.
     pub fn first_touch(&self) -> Option<Timed> {
@@ -512,7 +621,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
         read.unwrap_or_default()
     )
 }
-/// Two of slice 1, and the others of slice 2. In Docker each of them has to take a second at least, on every machine that we time.
+/// Two of slice 1, those of slice 2, and the last four of slice 3. In Docker each of them has to take a second at least, on every machine that we time.
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
@@ -538,6 +647,30 @@ pub const TIMED: &[Timed] = &[
         ..Timed::plain("rewrite", Some(Rounds(100)))
     },
     Timed::forks_with("forks-64-mib-read", 64, Then::Read, Rounds(8_000)),
+    // Our smallest program: its whole start, and next to nothing else.
+    Timed {
+        name: "starts",
+        runs: Runs::Ours {
+            program: "starts",
+            brings: &["nothing"],
+        },
+        ..Timed::plain("starts", Some(Rounds(8_000)))
+    },
+    // An ordinary program, with somebody else's loader and library.
+    Timed::line("debian-true", Official::Debian, "/bin/true", Rounds(3_000)),
+    // What slice 3 is about.
+    Timed::line(
+        "debian-pipeline",
+        Official::Debian,
+        "seq 1000 | sort -rn | head -3",
+        Rounds(1_000),
+    ),
+    Timed::line(
+        "alpine-pipeline",
+        Official::Alpine,
+        "seq 1000 | sort -rn | head -3",
+        Rounds(1_000),
+    ),
 ];
 /// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
 /// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.

@@ -15,7 +15,8 @@
 //! it doesn't, these programs have no measure and don't run. With `--without-huge-pages` they run all the same, for whoever wants to
 //! look. That is never good.
 //!
-//! It needs Docker, and nothing from the internet. Nothing else may run beside it.
+//! It needs Docker. The lines of a shell run in Debian's and Alpine's official images: `src/images.rs`. Those come from the internet the
+//! first time, and nothing else does. Nothing else may run beside it.
 //!
 //! | It ends with | which means |
 //! |---|---|
@@ -28,15 +29,16 @@ use carrick::{Builder, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     cpus::{self, Counted, Known, TwoCpus},
-    programs::{self, Rounds, Spec, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir},
-    run::{launch, status},
+    images::Official,
+    native::Linux,
+    programs::{self, Rounds, Runs, Spec, TIMED, TIMES, TargetArch, Timed},
+    run::{launch_timed, status},
     times::{
         Alone, Answer, Asked, InDocker, MEMORY, OnCarrick, Right, Run, Setting, TURNS, by_turns,
         commit_of, has_small_pages, judge,
     },
 };
 use std::{
-    collections::BTreeSet,
     env,
     num::NonZeroU32,
     path::Path,
@@ -126,17 +128,17 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     let halted = first.shutdown(Duration::ZERO);
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
-    let image = Image::new(two);
-    let setting = image.setting();
+    let images = Images::new(two, &asked.programs());
+    let setting = images.setting();
     println!(
         "Docker's Linux gives huge pages: {setting:?}. Each turn says how many it handed out meanwhile, to anybody. If another program
 got some of them, the timed one had fewer, and nobody can tell."
     );
     let time = |timed: &Timed| {
-        let right = image.right(timed);
+        let right = images.right(timed);
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
         by_turns(
-            || image.run(timed, &right),
+            || images.run(timed, &right),
             || on_carrick(&kernel, timed, &right, two),
             |turn| println!("  {turn}"),
         )
@@ -240,12 +242,10 @@ fn on_carrick(kernel: &System, timed: &Timed, right: &Right, two: TwoCpus) -> On
             );
         }
         let look = || on_our_cpus.then(counted);
-        let args = timed.args();
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let launch = LaunchSpec {
             // As in Docker, where `times` reads a pipe.
             stdout: Stdio::Piped,
-            ..launch(programs::named(timed.program), &args)
+            ..launch_timed(timed).expect("its image")
         };
         let before = look();
         let (start, busy) = (Instant::now(), cpu_time());
@@ -291,83 +291,88 @@ fn cpu_time() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-/// The timed programs and `times`, as they are committed and with nothing around them. It goes when this does.
-struct Image {
-    id: String,
-    /// All that a container of it may use.
+/// What Docker runs: our timed programs and `times`, and those of others with `times` beside them. All of it goes when this does.
+struct Images {
+    ours: Linux,
+    others: Vec<(Official, Linux)>,
+    /// All that a container of them may use.
     cpus: TwoCpus,
 }
-impl Image {
-    fn new(cpus: TwoCpus) -> Image {
-        let timed = TIMED.iter().map(|timed| programs::named(timed.program));
-        // Each file once: `tar` makes the second one a link to itself.
-        let files: BTreeSet<_> = [&TIMES].into_iter().chain(timed).map(file).collect();
-        let mut tar = Command::new("tar")
-            // Or a Mac puts files of its own beside ours.
-            .env("COPYFILE_DISABLE", "1")
-            .current_dir(programs_dir())
-            .arg("-c")
-            .args(files)
-            .stdout(Pipe::piped())
-            .spawn()
-            .expect("tar");
-        let files = tar.stdout.take().expect("its output");
-        let id = said(Command::new("docker").args(["import", "-"]).stdin(files));
-        assert!(tar.wait().expect("tar").success(), "tar failed");
-        let id = id.trim().to_owned();
-        Image { id, cpus }
+impl Images {
+    /// `asked` needs no more than these. So whoever asks for one of our own programs needs nothing from the internet.
+    fn new(cpus: TwoCpus, asked: &[Timed]) -> Images {
+        let arch = TargetArch::host().expect("one of our two CPUs");
+        let image = |which, files: &[&'static Spec]| {
+            let image = Linux::to_time(arch, which, files);
+            image.unwrap_or_else(|why| panic!("an image for Docker: {why}"))
+        };
+        // `setting` runs it.
+        let mut ours = vec![&TIMES, programs::named(SMALLEST)];
+        ours.extend(asked.iter().flat_map(Timed::files));
+        ours.sort_unstable_by_key(|spec| spec.name);
+        ours.dedup_by_key(|spec| spec.name);
+        let mut others = Vec::new();
+        for timed in asked {
+            if let Runs::Line(which, _) = timed.runs
+                && others.iter().all(|&(have, _)| have != which)
+            {
+                others.push((which, image(Some(which), &[&TIMES])))
+            }
+        }
+        Images {
+            ours: image(None, &ours),
+            others,
+            cpus,
+        }
+    }
+    fn of(&self, runs: Runs) -> &Linux {
+        let Runs::Line(which, _) = runs else {
+            return &self.ours;
+        };
+        let mut others = self.others.iter();
+        let its = others.find(|&&(other, _)| other == which);
+        &its.expect("all that are asked for are here").1
     }
     /// A container that runs this, and what it writes.
-    fn says(&self, words: &[&str]) -> String {
+    fn says(&self, image: &Linux, words: &[String]) -> String {
         let cpus = self.cpus.to_string();
         // Docker would also keep what it writes, in a file on this host.
         let options = ["run", "--rm", "--network", "none", "--log-driver", "none"];
         let options = options
             .into_iter()
-            .chain(["--cpuset-cpus", &cpus, &self.id]);
-        docker(&options.chain(words.iter().copied()).collect::<Vec<_>>())
+            .chain(["--cpuset-cpus", &cpus, image.image()]);
+        docker(
+            &options
+                .chain(words.iter().map(String::as_str))
+                .collect::<Vec<_>>(),
+        )
     }
     /// The program alone, without `times`. Nobody times it, so all that it writes can come out here.
     fn right(&self, timed: &Timed) -> Right {
-        let program = format!("/{}", file(programs::named(timed.program)));
-        let args = timed.args();
-        let args = args.iter().map(String::as_str);
-        let words: Vec<_> = [program.as_str()].into_iter().chain(args).collect();
-        Right::new(self.says(&words).into_bytes())
+        let said = self.says(self.of(timed.runs), &timed.words());
+        Right::new(said.into_bytes())
     }
     /// What the Linux says that runs our containers. On a Mac that is another one than anybody can ask from outside.
     fn setting(&self) -> Setting {
         // Any program will do.
-        let run = self.time(programs::named("forks"), &["1".to_owned()]);
-        run.huge.setting
+        let words = [format!("/{SMALLEST}"), "1".to_owned()];
+        self.time(&self.ours, &words).huge.setting
     }
     /// `times` starts this program and reads what it writes, all inside the container.
-    fn time(&self, program: &Spec, args: &[String]) -> InDocker {
-        let (times, program) = (format!("/{}", file(&TIMES)), format!("/{}", file(program)));
-        let args = args.iter().map(String::as_str);
-        let words = [times.as_str(), &program].into_iter().chain(args);
-        let words = self.says(&words.collect::<Vec<_>>());
-        InDocker::read(&words, &self.cpus).unwrap_or_else(|| panic!("`times` said {words:?}"))
+    fn time(&self, image: &Linux, words: &[String]) -> InDocker {
+        let all = [&[format!("/{}", TIMES.name)], words].concat();
+        let said = self.says(image, &all);
+        InDocker::read(&said, &self.cpus).unwrap_or_else(|| panic!("`times` said {said:?}"))
     }
     fn run(&self, timed: &Timed, right: &Right) -> InDocker {
-        let run = self.time(programs::named(timed.program), &timed.args());
+        let run = self.time(self.of(timed.runs), &timed.words());
         if let Err(why) = right.is_as_long(&run) {
             panic!("{} in Docker: {why}", said_as(timed))
         }
         run
     }
 }
-impl Drop for Image {
-    fn drop(&mut self) {
-        docker(&["rmi", &self.id]);
-    }
-}
-/// Its name in the folder and in the image.
-fn file(spec: &Spec) -> String {
-    let path = committed_path(spec, TargetArch::host().expect("one of our two CPUs"));
-    let name = path.file_name().expect("a file");
-    name.to_str().expect("we named it").to_owned()
-}
+const SMALLEST: &str = "forks";
 
 fn bytes(number: &str) -> u64 {
     let number = number.trim();

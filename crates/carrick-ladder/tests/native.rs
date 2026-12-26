@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod c_library_clocks;
 #[path = "native/early.rs"]
 mod early;
+#[path = "native/first.rs"]
+mod first;
+#[path = "native/layers.rs"]
+mod layers;
 
 /// Calls `what` with each of them, on four threads. A panic ends only the thread that it is in.
 #[cfg(target_os = "linux")]
@@ -665,7 +669,8 @@ fn each_timed_fork_has_its_memory() {
             };
             let first = format!("the first touch of {name}");
             for (what, timed, rounds) in [(name, few, 5), (&first, touch, 0)] {
-                let program = committed_path(programs::named(timed.program), arch);
+                let ours = timed.ours().expect("only ours have memory");
+                let program = committed_path(ours, arch);
                 let output = Command::new(program).args(timed.args()).output();
                 let output = output.expect("Linux runs it");
                 let said = String::from_utf8_lossy(&output.stdout);
@@ -676,6 +681,55 @@ fn each_timed_fork_has_its_memory() {
         }
         assert_eq!(ran, 6, "the timed programs with memory in use");
     }
+}
+
+/// How `against-docker` runs this line, with three rounds: what it ends with, and what it writes. The shell and its programs are this
+/// host's.
+fn three_rounds(line: &'static str) -> (Option<i32>, String) {
+    use carrick_ladder::{
+        images::Official,
+        programs::{Rounds, Runs, Timed},
+    };
+    let words = Timed {
+        name: "three-rounds",
+        runs: Runs::Line(Official::Debian, line),
+        rounds: Some(Rounds(3)),
+        memory: None,
+        takes: 0,
+    }
+    .words();
+    let (path, args) = words.split_first().expect("a program");
+    let output = std::process::Command::new(path).args(args).output();
+    let output = output.expect("this host has a shell");
+    let said = String::from_utf8(output.stdout).expect("text");
+    (output.status.code(), said)
+}
+/// A line that fails ends the shell with it. Else one that no side can run would be as fast on carrick as in Docker.
+#[test]
+fn a_timed_line_that_fails_ends_the_shell() {
+    let said = three_rounds("echo once; false");
+    assert_eq!(said, (Some(1), "once\n".to_owned()), "a line that fails");
+}
+/// The lines that `against-docker` times run as often as they are told.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_timed_line_does_all_its_rounds() {
+    use carrick_ladder::programs::{Runs, TIMED};
+    let mut lines = 0;
+    for timed in TIMED {
+        let Runs::Line(_, line) = timed.runs else {
+            continue;
+        };
+        let once = if timed.name.ends_with("-pipeline") {
+            "1000\n999\n998\n"
+        } else {
+            ""
+        };
+        let right = format!("{}3 rounds\n", once.repeat(3));
+        assert_eq!(three_rounds(line), (Some(0), right), "{}", timed.name);
+        lines += 1;
+    }
+    assert_eq!(lines, 3, "the timed lines");
 }
 
 #[test]
