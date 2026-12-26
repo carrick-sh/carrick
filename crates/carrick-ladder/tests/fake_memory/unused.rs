@@ -2026,3 +2026,127 @@ fn a_move_reclaims_its_own_left_behind_pages() {
         })
     })
 }
+
+/// When reclaiming `left_behind` (or `unused`) pages empties a block's list, its empty list frame and page
+/// tables go back immediately instead of staying until the space ends (#5045).
+#[test]
+fn empty_blocks_go_after_left_behind_reclaim() {
+    alone("unused::empty_blocks_go_after_left_behind_reclaim", || {
+        once(SMALL, |cx| {
+            const BLOCKS: u64 = 16;
+            let parent = Active::own(cx);
+            // Warm the block-map slab page on a whole block so the frame delta below measures only lists and tables.
+            map(cx, &parent, Some(pages(100 * 512, 1).start), 1, WRITE).expect("room");
+            write(cx, &parent, pages(100 * 512, 1).start, 1).expect("written");
+            unmap(cx, &parent, pages(100 * 512, 1)).expect("unmap warmup");
+            for block in 0..BLOCKS {
+                map(cx, &parent, Some(pages(block * 512, 1).start), 2, WRITE).expect("room");
+            }
+            cx.drain();
+            let before = memory().frames.free(&mut cx.at.lend());
+
+            // Touch page 1 of each of 16 blocks (leaving page 0 mapped and untouched in each block).
+            for block in 0..BLOCKS {
+                write(cx, &parent, pages(block * 512 + 1, 1).start, 1).expect("written");
+            }
+            let child = shared_tests::fork(cx, &parent);
+            let others = all_frames(cx);
+            for block in 0..BLOCKS {
+                unmap(cx, &parent, pages(block * 512 + 1, 1)).expect("unmap needs no memory");
+            }
+            cx.drain();
+            drop(child);
+            cx.drain();
+            let its_own = all_frames(cx);
+            let came = as_many_as_there_are(cx);
+            // 16 data pages + 16 empty list frames + 16 leaf tables + 1 PD + 1 PDPT = 50 frames.
+            assert_eq!(
+                came.len(),
+                (BLOCKS as usize) * 3 + 2,
+                "reclaiming empty blocks gives back data, lists, and page tables"
+            );
+            drop((others, its_own, came));
+            cx.drain();
+            let after = memory().frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after, before,
+                "empty blocks keep neither list frames nor page tables after left-behind reclaim"
+            );
+            // Untouched page 0 in each block is still mapped and usable.
+            write(cx, &parent, pages(0, 1).start, 7).expect("untouched mapping still writable");
+            assert_eq!(glances(0), Some(7));
+            drop(parent);
+            cx.drain();
+            nothing_is_out(cx, "empty blocks after left-behind reclaim");
+
+            // Also check when reclaiming `#4821` unused zero pages empties a block: write `0..BEGUN` to bring
+            // unused zero pages behind them, unmap `0..BEGUN`, then reclaim the remaining unused pages.
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 64, WRITE).expect("room");
+            cx.drain();
+            let before = memory().frames.free(&mut cx.at.lend());
+            for page in 0..BEGUN {
+                write(cx, &space, pages(page, 1).start, 1).expect("written");
+            }
+            unmap(cx, &space, pages(0, BEGUN as usize)).expect("unmap written prefix");
+            cx.drain();
+            let others = all_frames(cx);
+            let came = as_many_as_there_are(cx);
+            // `CAME_ALONG` unused zero pages + 1 empty list frame + 3 page tables (leaf, PD, PDPT).
+            assert_eq!(
+                came.len(),
+                CAME_ALONG + 4,
+                "reclaiming unused zero pages also frees empty list and page tables"
+            );
+            drop((others, came));
+            cx.drain();
+            let after = memory().frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after, before,
+                "empty block keeps neither list nor page tables after unused reclaim"
+            );
+            drop(space);
+            cx.drain();
+            nothing_is_out(cx, "empty block after unused reclaim")
+        })
+    })
+}
+
+/// An ordinary `munmap` that empties a block while an untouched mapping stays in the block gives back the
+/// empty list frame and page tables immediately (also affected `main` before #5045).
+#[test]
+fn an_unmap_gives_back_an_empty_block() {
+    alone("unused::an_unmap_gives_back_an_empty_block", || {
+        once(SMALL, |cx| {
+            const BLOCKS: u64 = 16;
+            let space = Active::own(cx);
+            // Warm the block-map slab page on a whole block so the frame delta below measures only lists and tables.
+            map(cx, &space, Some(pages(100 * 512, 1).start), 1, WRITE).expect("room");
+            write(cx, &space, pages(100 * 512, 1).start, 1).expect("written");
+            unmap(cx, &space, pages(100 * 512, 1)).expect("unmap warmup");
+            for block in 0..BLOCKS {
+                map(cx, &space, Some(pages(block * 512, 1).start), 2, WRITE).expect("room");
+            }
+            cx.drain();
+            let before = memory().frames.free(&mut cx.at.lend());
+
+            for block in 0..BLOCKS {
+                write(cx, &space, pages(block * 512 + 1, 1).start, 1).expect("written");
+            }
+            for block in 0..BLOCKS {
+                unmap(cx, &space, pages(block * 512 + 1, 1)).expect("unmap succeeds");
+            }
+            cx.drain();
+            let after = memory().frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after, before,
+                "ordinary unmap gives back empty blocks when an untouched mapping stays"
+            );
+            write(cx, &space, pages(0, 1).start, 9).expect("untouched mapping still writable");
+            assert_eq!(glances(0), Some(9));
+            drop(space);
+            cx.drain();
+            nothing_is_out(cx, "ordinary unmap empty blocks")
+        })
+    })
+}

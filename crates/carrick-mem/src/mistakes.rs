@@ -412,6 +412,12 @@ carrick_wire::mistakes! {
     /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
     AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
         says "fork settles unshared left-behind pages before sharing"];
+    /// A block whose list has become empty keeps its empty list frame and page tables until the space ends (#5045).
+    EmptyBlocksStay => [
+        "carrick-ladder unused::empty_blocks_go_after_left_behind_reclaim"
+            says "reclaiming empty blocks gives back data, lists, and page tables",
+        "carrick-ladder unused::an_unmap_gives_back_an_empty_block"
+            says "ordinary unmap gives back empty blocks when an untouched mapping stays"];
     /// They move away with their mapping, and nobody knows that they are at the new place.
     AMoveForgetsWhatCameAlong => ["carrick-ladder unused::what_came_along_may_have_moved" says "pages that moved to 100 first",
         "carrick-ladder unused::a_look_beside_a_move" says "pages that came back"];
