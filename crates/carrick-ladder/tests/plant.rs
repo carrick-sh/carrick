@@ -11,9 +11,7 @@ use carrick_ladder::plant::{
     parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
     symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
-use carrick_ladder::sources::{
-    Build, missing_somewhere, only_with, run_by_nobody, tests_in, waits_without_a_machine,
-};
+use carrick_ladder::sources::{Build, missing_somewhere, only_with, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
     collections::BTreeSet,
@@ -596,7 +594,7 @@ fn whoever_only_waits_has_a_machine() {
             only_waits,
             ..planted("a::B", vec![Witness { test, says: SAYS }].leak())
         };
-        waits_without_a_machine(&tests, &[mistake])
+        carrick_ladder::sources::waits_without_a_machine(&tests, &[mistake])
     };
     let without = [
         "carrick-ladder a_unit",

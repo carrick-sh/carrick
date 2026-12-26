@@ -19,9 +19,7 @@ fn main() -> ExitCode {
         run_built, share, slow_no_more, test_uses_vm, watch,
     };
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
-    use carrick_ladder::sources::{
-        missing_somewhere, only_with, run_by_nobody, tests_in, waits_without_a_machine,
-    };
+    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -91,7 +89,9 @@ fn main() -> ExitCode {
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
-    wrong.append(&mut waits_without_a_machine(&tests, &all));
+    wrong.append(&mut carrick_ladder::sources::waits_without_a_machine(
+        &tests, &all,
+    ));
 
     let Asked {
         what: asked,

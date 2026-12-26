@@ -5,6 +5,9 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
+    OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
+        says "that isn't what it did"];
     /// A test has found what is wrong, and goes on waiting for a program that never ends.
     OneMistakeIsntEnough => ["carrick-ladder gets_on::tests::nobody_waits_in_vain" says "it is wrong anyway"];
     /// One of the machines beside each other has found it, and doesn't tell the others.
@@ -12,9 +15,6 @@ carrick_wire::mistakes! {
         says "it still ran for 30s without a call or a fault"] only_waits 1;
     /// A list says `only_waits` of a test without a machine, and nobody hears of it before a whole run ends red.
     AnyoneMayOnlyWait => ["carrick-ladder whoever_only_waits_has_a_machine" says "nobody hears of it"];
-    /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
-    OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
-        says "that isn't what it did"];
     /// A drain list that belongs to the host thread. Whoever has the CPU next finds nothing on it.
     TheListIsTheThreads => ["carrick-ladder the_drain_list_follows_the_cpu"
         says "the list stayed with the thread"];
