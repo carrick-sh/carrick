@@ -293,10 +293,10 @@ impl Births {
         must(call(WRITE, [self.0[1].into(), b".".as_ptr() as u64, 1]));
     }
     fn waits_for(&self, mut so_many: u64) {
-        let mut bytes = [0u8; 64];
+        let mut to = [0u8; 64];
         while so_many > 0 {
             let most = so_many.min(64);
-            so_many -= must(call(READ, [self.0[0].into(), bytes.as_mut_ptr() as u64, most]))
+            so_many -= must(call(READ, [self.0[0].into(), to.as_mut_ptr() as u64, most]))
         }
     }
     fn close(self) {
