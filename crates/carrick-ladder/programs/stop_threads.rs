@@ -244,6 +244,7 @@ fn child() -> u64 {
         quiet.take();
         exit(97)
     }
+    quiet.close();
     id
 }
 fn waits() {
