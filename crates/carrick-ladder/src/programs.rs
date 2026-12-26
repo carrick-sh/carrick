@@ -77,6 +77,13 @@ pub enum ProgramKind {
 /// The first part of its file's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Archive(pub &'static str);
+impl Archive {
+    /// Does this machine build them with the same bytes as the x86-64 machine that built the archive? Cargo's hashes depend on the kind
+    /// of machine. On arm64 only slice 2's all come out alike: `programs/std/README.md`. An x86-64 machine compares every one, for both CPUs.
+    pub fn comes_out_alike_here(self) -> bool {
+        cfg!(target_arch = "x86_64") || self.0 == "std"
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -707,10 +714,21 @@ pub fn programs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("programs")
 }
 
-/// What the programs from the manual pages have in common.
-const SHARED: &str = "shared.rs";
-/// What those about signals, threads and limits have in common beside it.
-const SHARED_SIGNALS: &str = "shared_signals.rs";
+/// The files that programs from the manual pages have in common: `shared.rs` for all of them, and one more for each group that needs it,
+/// such as `shared_signals.rs`. A program's bytes say in which line something stands. So a line that comes in above it changes them, and
+/// then their records count no longer. Two branches that both add to the end of a file do that to each other. So a new group begins a file
+/// of its own.
+fn shared_files() -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(programs_dir())? {
+        let name = PathBuf::from(entry?.file_name());
+        let is_shared = name.to_str().is_some_and(|name| name.starts_with("shared"));
+        if is_shared && name.extension().is_some_and(|kind| kind == "rs") {
+            files.push(name)
+        }
+    }
+    Ok(files)
+}
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => {
@@ -754,7 +772,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` and `SHARED_SIGNALS` beside it. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with every `shared*.rs` beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
@@ -764,8 +782,8 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
             fs::create_dir_all(&folder)?;
             let source = format!("{}.rs", spec.name);
-            for file in [SHARED, SHARED_SIGNALS, &source] {
-                fs::copy(programs_dir().join(file), folder.join(file))?;
+            for file in shared_files()?.into_iter().chain([PathBuf::from(&source)]) {
+                fs::copy(programs_dir().join(&file), folder.join(&file))?;
             }
             compile(spec, arch, &folder, &source, "0x400000", false)
         }

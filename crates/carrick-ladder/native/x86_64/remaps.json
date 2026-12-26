@@ -1,8 +1,8 @@
 {
   "program": "remaps",
   "arch": "x86_64",
-  "program_sha256": "6bfc3c7dcb99a42b9b5556314e4d85e55fe7ed191918404aa68b5fe62a0bf39c",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "b51b1b6c8bd750bc41e867188c0614397648892f240cb1f8cd5a46e67eda8551",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f8f4a5ea6b2f4bd0e54c0454cc59b18712fa271dd4fcd40069a935db8777ec4c",
+    "by_sha256": "a5db269dca496203e4355d4af34fc76296b8023a14ec6c544bf924773578f575",
     "noticed": [
       0,
       1,

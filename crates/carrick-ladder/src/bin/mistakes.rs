@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         Asked, Change, Rule, SOFT, Tree, Why, left_alone, who_left_it_out,
     };
     use carrick_ladder::soft_arm64;
-    use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
+    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: HangLimit = HangLimit::secs(300);
-    /// The compiler that has Miri. `checks.yml` installs it.
+    /// The compiler that has Miri. `scripts/miri.sh install` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
     /// The soft arm64 CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
     const ARM_LINUX: &str = "aarch64-linux";
@@ -174,8 +174,9 @@ fn main() -> ExitCode {
                 let mut cargo = Command::new("cargo");
                 let flags = "-Zmiri-ignore-leaks -Zmiri-env-forward=CARRICK_PLANTED";
                 cargo.env("MIRIFLAGS", flags).args([NIGHTLY, "miri"]);
-                cargo.args(["test", "--locked", "--no-fail-fast", "--tests", "-p"]);
-                cargo.args([package, "--", "--exact", path]);
+                cargo.args(["test", "--locked", "--no-fail-fast", "-p", package]);
+                cargo.args(only_with(&tests, test));
+                cargo.args(["--", "--exact", path]);
                 match plant {
                     Some(name) => cargo.env("CARRICK_PLANTED", name),
                     None => cargo.env_remove("CARRICK_PLANTED"),

@@ -61,6 +61,8 @@ pub mod take;
 #[cfg(not(target_os = "none"))]
 pub mod times;
 pub mod toy;
+#[cfg(not(target_os = "none"))]
+pub mod under_miri;
 
 /// The least that a pool can hold, for tests.
 pub struct Thing;
