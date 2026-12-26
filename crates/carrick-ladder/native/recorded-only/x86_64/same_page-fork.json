@@ -1,0 +1,40 @@
+{
+  "program": "same_page",
+  "arch": "x86_64",
+  "program_sha256": "a14bb1aac151d22552f3c915abb355dd2f6872dfccd212f8c0bf7265a1b5b34f",
+  "args": [
+    "fork"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 284,
+  "stdout_sha256": "0025c238bc876f5d64421b78ef0bec906ad2bf763d7b8c990d7f64917926ebc6",
+  "stdout": "the child only waits, and looks at the end\n  so many writes are lost 0\n  so many other numbers have changed 0\n  the child sees only its own\nthe child writes to them too, at the same time\n  so many writes are lost 0\n  so many other numbers have changed 0\n  the child sees only its own\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d0d56d5efd495902e556fb6128fbb9b5b018757c414cad66ed56e068947544fa",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      11,
+      24,
+      56,
+      61,
+      202,
+      204,
+      293
+    ],
+    "unnoticed": []
+  }
+}
