@@ -2123,13 +2123,16 @@ fn a_page_comes_as_a_fork_has_no_memory() {
                 );
                 assert!(matches!(new, Err(NoFork::NoMemory)), "request {n}")
             };
-            a_page_comes_as_a_fork_fails(
+            let slept = a_page_comes_as_a_fork_fails(
                 cx,
                 [&MOMENT, &NEXT],
                 &REFUSED.map(|(_, block)| block),
                 fails,
                 |_| (),
             );
+            // The fork lets go of the space's list, and looks for pages that nobody has used. Until it's over, nobody may touch what the
+            // child has a part of.
+            assert!(slept.iter().all(|slept| *slept == 2), "{slept:?}")
         })
     })
 }
@@ -4812,10 +4815,11 @@ impl Needs {
             answer: AtomicU32::new(0),
         }
     }
-    /// All that CPU 1 does: so many tries, each with a page of its own. It has the tables for them already, so it needs one frame.
+    /// All that CPU 1 does: so many tries, each with a page of its own. It has the tables for them already, so it needs one frame. No two
+    /// of the pages are neighbours, or one would bring the next.
     fn touches(&self, cx: &mut Cx, tries: u32) {
         let space = Active::own(cx);
-        let (first, all) = (va(SOMEWHERE), 1 + tries as usize);
+        let (first, all) = (va(SOMEWHERE), 1 + 2 * tries as usize);
         map(cx, &space, Some(first), all, WRITE).expect("room");
         touch(cx, &space, pages(0, 1));
         cx.drain();
@@ -4824,7 +4828,8 @@ impl Needs {
             while self.begins.swap(0, Acquire) == 0 {
                 thread::yield_now()
             }
-            let done = space.resolve(&mut cx.at, &cx.me, pages(page, 1).start, Access::Write);
+            let page = pages(2 * page, 1).start;
+            let done = space.resolve(&mut cx.at, &cx.me, page, Access::Write);
             let answer = match done {
                 Ok(()) => 1,
                 Err(TouchError::NoMemory) => 2,
@@ -4873,10 +4878,12 @@ fn all_frames(cx: &mut Cx) -> Vec<Counted<Fake>> {
 /// A space with so many pages, on no CPU.
 fn large(cx: &mut Cx, n: usize) -> Ref<Space> {
     let space = Active::own(cx);
-    map(cx, &space, Some(va(SOMEWHERE)), n, WRITE).expect("room");
-    // Not only touched: what nobody has used goes back by itself.
+    // Page by page, so that none comes along with another one. For such pages, whoever finds no memory waits for this space's list, and
+    // not for what the CPUs give back.
     for page in 0..n as u64 {
-        write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+        let page = pages(page, 1);
+        map(cx, &space, Some(page.start), 1, WRITE).expect("room");
+        touch(cx, &space, page)
     }
     space.leave()
 }
@@ -5027,13 +5034,13 @@ fn a_piece_waits_for_its_own_cpu() {
     })
 }
 /// CPU 0 has all memory and CPU 2 nothing, and CPU 1 finds none. Whoever is there brings about the steps of a test in their order.
-/// The space of CPU 0 has so many pages that an unmap of them gives way twice.
+/// The space of CPU 0 has so many pages that an unmap of all but the last one gives way twice, and then goes on.
 struct Three {
     needs: Needs,
     step: Steps,
 }
 impl Three {
-    const PAGES: usize = 2 * 512 + 1;
+    const PAGES: usize = 2 * 512 + 2;
     /// `first` is what CPU 0 does, and `third` what CPU 2 does. Each gets a small object, whose end brings no frame.
     fn run(
         &'static self,
@@ -5147,6 +5154,9 @@ fn a_touch_waits_for_who_came_after_the_last_one() {
 /// An unmap gives way in the middle, and somebody stands in line for memory. That one has a page at the next pause, and doesn't wait for
 /// the end of the unmap. It comes when pages have just been taken out, and none of them is on the CPU's list yet: once before the first
 /// pause and once before the second. In between CPU 2 takes all that has come back, and the CPU of the unmap has nothing on its way.
+///
+/// Two blocks go whole, and the place of each in the heap says already that memory is coming. Behind the second pause a single page
+/// goes, of a block that stays. For that one only the unmap itself can say so, and it has to say so again.
 #[test]
 fn whoever_is_in_line_has_a_page_at_the_next_pause() {
     static THREE: Three = Three {
@@ -5154,10 +5164,11 @@ fn whoever_is_in_line_has_a_page_at_the_next_pause() {
         step: Steps::new(),
     };
     const PAUSES: u32 = 2;
+    const WISHES: u32 = PAUSES + 1;
     let first = |cx: &mut Cx, space: Ref<Space>, _small| {
         let (pauses, begun) = (Cell::new(0), Cell::new(0));
         let middle = || {
-            if begun.get() == pauses.get() && begun.get() < PAUSES {
+            if begun.get() == pauses.get() && begun.get() < WISHES {
                 begun.set(begun.get() + 1);
                 THREE.needs.begin()
             }
@@ -5175,19 +5186,28 @@ fn whoever_is_in_line_has_a_page_at_the_next_pause() {
             THREE.step.after(2 * nth + 1)
         };
         let done = at_each_pause(pause, || {
-            let unmaps = || unmap(cx, &space, pages(0, Three::PAGES));
+            let unmaps = || unmap(cx, &space, pages(0, Three::PAGES - 1));
             Fake::during_if(Place::Counts(Count::Flush), middle, unmaps)
         });
-        assert_eq!((done, pauses.get()), (Ok(()), PAUSES))
+        assert_eq!((done, pauses.get(), begun.get()), (Ok(()), PAUSES, WISHES));
+        cx.drain();
+        assert_eq!(
+            THREE.needs.answer(),
+            1,
+            "no memory behind the last pause, and a page was on its way back"
+        );
+        THREE.step.does(2 * PAUSES + 1, || ())
     };
     let third = |cx: &mut Cx, _small| {
         let mut has = vec![];
         for nth in 1..=PAUSES {
             THREE.step.does(2 * nth, || has.extend(all_frames(cx)));
         }
+        // Or the last wish would get one of these.
+        THREE.step.after(2 * PAUSES + 2)
     };
     let name = "whoever_is_in_line_has_a_page_at_the_next_pause";
-    THREE.run(name, PAUSES, first, third)
+    THREE.run(name, WISHES, first, third)
 }
 /// The steps of a test that several CPUs do, in their order.
 struct Steps(AtomicU32);

@@ -65,7 +65,7 @@ carrick_wire::mistakes! {
     /// The same in a long unmap, but only after it has given way for the first time. Its CPU has given all back there, and what it takes
     /// out from then on is on its way again.
     OnlyTheFirstPieceTells => ["carrick-ladder whoever_is_in_line_has_a_page_at_the_next_pause"
-        says "no memory at pause 2"];
+        says "no memory behind the last pause"];
     /// A CPU has given all back, and still says that it has some.
     ACpuGivesForEver => ["carrick-ladder a_pipeline_waits_for_the_memory_of_an_old_program"
         says "PAGE: a CPU goes on, and memory is still on its way there"];
@@ -582,9 +582,12 @@ carrick_wire::mistakes! {
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
         "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody else changes or forks this space"];
     /// Its unfinished child still has some of the lists when somebody else may have the space's list again.
-    AFailedForkKeepsTheLists => [
-        "carrick-ladder a_page_comes_as_a_fork_is_killed" says "PAGE: a shared list has a page that may be written",
-        "carrick-ladder a_page_comes_as_a_fork_has_no_memory" says "PAGE: a shared list has a page that may be written"];
+    AFailedForkKeepsTheLists => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
+        says "PAGE: a shared list has a page that may be written"];
+    /// A fork has no memory, and lets go of the space's list to look for pages that nobody has used. It says that it's over, though its
+    /// unfinished child has some of the lists.
+    AForkThatLooksSaysNothing => ["carrick-ladder a_page_comes_as_a_fork_has_no_memory"
+        says "PAGE: a shared list has a page that may be written"];
     /// All of them go in one hold, however many there are.
     AFailedForkGoesInOneHold => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
         says "waits for a killed fork's"];
@@ -751,9 +754,8 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::a_fork_leaves_shared_memory_open" says "the parent goes on writing",
         "carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a fault afterwards",
         "carrick-ladder objects::pauses::shared_memory_goes_on" says "a fault of the parent, after the fork"];
-    /// A file takes a long place in pieces, and each piece begins with the file's first page again. No piece is the one before it going
-    /// on then, so there's no room for another one.
-    TheRestBeginsAnew => ["carrick-ladder objects::pauses::a_file_goes_in_pieces" says "a place for each end was taken"];
+    /// A file takes a long place in pieces, and each piece begins with the file's first page again.
+    TheRestBeginsAnew => ["carrick-ladder objects::pauses::a_file_goes_in_pieces" says "after all of it"];
     /// The last mapping of shared memory goes in the first piece of a long unmap, and the memory itself only with the last one.
     AnObjectWaitsForTheOthers => ["carrick-ladder objects::pauses::shared_memory_goes_before_a_pause"
         says "shared memory, before anybody else has a turn"];
