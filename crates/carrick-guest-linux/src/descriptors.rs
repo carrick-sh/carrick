@@ -26,6 +26,9 @@ pub(crate) struct OpenFile<S: Sys> {
     flags: Locked<FileFlags, ObjectL, S>,
     /// What else it was opened with. That never changes either.
     kept: Kept,
+    /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
+    #[cfg(carrick_planted)]
+    kept_attr: Option<carrick_files::Attr>,
 }
 pub(crate) enum What<S: Sys> {
     /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
@@ -105,7 +108,18 @@ impl<S: Sys> OpenFile<S> {
             access,
             flags,
             kept,
+            #[cfg(carrick_planted)]
+            kept_attr: None,
         }
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn with_kept_attr(mut self, attr: carrick_files::Attr) -> Self {
+        self.kept_attr = Some(attr);
+        self
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn kept_attr(&self) -> Option<carrick_files::Attr> {
+        self.kept_attr
     }
     pub(crate) fn what(&self) -> &What<S> {
         &self.what

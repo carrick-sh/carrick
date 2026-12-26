@@ -176,7 +176,7 @@ fn take<S: Sys>(
             let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
             got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
-        What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
+        What::File(node, next) => read::on(cx, me, &file, node, next, asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => {
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
@@ -478,7 +478,7 @@ pub(crate) fn ioctl<S: Sys>(
         }
         Control::Ready => {
             let ready = match file.what() {
-                What::File(file, next) => read::left(cx, me, file, next)?,
+                What::File(node, next) => read::left(cx, me, &file, node, next)?,
                 What::Reading(_) | What::Writing(_) => pipe::ready(cx, me, &file)?,
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());

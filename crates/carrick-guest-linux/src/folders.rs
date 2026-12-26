@@ -336,6 +336,12 @@ fn entries<S: Sys, W: AtWait<S>>(
         }
     }
     let after = Mark(from.get().saturating_sub(OWN));
+    #[cfg(carrick_planted)]
+    if wrong!(AWaitUnderThePosition) {
+        at.with_wait(|tok, current, _, _| {
+            carrick_files::later::wait_ignoring_kill(tok, current, carrick_files::later::Op::List)
+        });
+    }
     let end = folder.list(at, me, after, |tok, current, one| {
         let Listed {
             name,

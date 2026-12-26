@@ -99,7 +99,7 @@ where
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
     let mut number = None;
-    open.open_new(
+    let got = open.open_new(
         cx,
         |cx| &mut cx.at,
         numbers,
@@ -110,7 +110,11 @@ where
             let file = Ref::new(&mut cx.at, &linux.files, file).or(Err(Errno::ENOMEM))?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
-    )?;
+    );
+    if got.is_err() && number.is_some() && wrong!(AnOpenKeepsItsNumber) {
+        let _kept = open.dup(&mut cx.at, Fd::STDIN, numbers, CloseOnExec(false));
+    }
+    got?;
     Ok(must(number, "it has a number, or it isn't open"))
 }
 /// What becomes of the last name.
@@ -133,6 +137,8 @@ fn opened<S: Sys, C: Cpu>(
     let kind = found.there.as_ref().map(|there| there.attr.kind);
     let kind = at_the_end(how, flags, kind, found.wants)?;
     let there = found.there()?;
+    #[cfg(carrick_planted)]
+    let kept_attr = there.attr;
     let begin = Next(Position::START);
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.node), Access::Neither),
@@ -155,7 +161,10 @@ fn opened<S: Sys, C: Cpu>(
         How::Nameless { .. } => return Err(Errno::EROFS.into()),
     };
     let (now, kept) = remembered(flags);
-    Ok(OpenFile::opened(what, access, now, kept))
+    let open = OpenFile::opened(what, access, now, kept);
+    #[cfg(carrick_planted)]
+    let open = open.with_kept_attr(kept_attr);
+    Ok(open)
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.

@@ -7,7 +7,7 @@ use crate::{
     ReadOrWriteBuffer,
     args::not_copied,
     arguments,
-    descriptors::{Next, What},
+    descriptors::{Next, OpenFile, What},
     folders::in_turn,
     linux::{Early, LinuxThread},
     node::{Node, NodeReadEnd},
@@ -51,9 +51,29 @@ impl Stretch {
         self.from.behind(done as u64).unwrap_or(self.from)
     }
 }
-fn attr<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<Attr, Early> {
-    let attr = file.attr(cx, me);
-    attr.map_err(|why| why.into_early(Errno::EINVAL))
+/// Asks an open file for its attributes anew each time; nothing from `open` is kept.
+pub(crate) fn attr_of<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    #[cfg_attr(not(carrick_planted), expect(unused_variables))] open: &OpenFile<S>,
+    file: &Node<S>,
+    other_kind: Errno,
+) -> Result<Attr, Early> {
+    #[cfg(carrick_planted)]
+    if wrong!(AStatusIsKept)
+        && let Some(kept) = open.kept_attr()
+    {
+        return Ok(kept);
+    }
+    file.attr(cx, me).map_err(|why| why.into_early(other_kind))
+}
+fn attr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    open: &OpenFile<S>,
+    file: &Node<S>,
+) -> Result<Attr, Early> {
+    attr_of(cx, me, open, file, Errno::EINVAL)
 }
 
 /// Goes on where the last read has ended.
@@ -65,13 +85,14 @@ fn attr<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Resu
 pub(crate) fn on<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
+    open: &OpenFile<S>,
     file: &Node<S>,
     next: &Locked<Next, ObjectL, S>,
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
-    let attr = attr(cx, me, file)?;
+    let attr = attr(cx, me, open, file)?;
     let stretch = next.with(&mut cx.at, |next, _| {
         let stretch = Stretch::of(&attr, next.0, asked, len)?;
         let claimed = !wrong!(AReaderCopiesFirst);
@@ -173,10 +194,11 @@ fn copy<S: Sys>(
 pub(crate) fn left<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
+    open: &OpenFile<S>,
     file: &Node<S>,
     next: &Locked<Next, ObjectL, S>,
 ) -> Result<ControlNumber, Early> {
-    let size = attr(cx, me, file)?.size;
+    let size = attr(cx, me, open, file)?.size;
     let here = next.with(&mut cx.at, |next, _| next.0);
     let left = size.cast_signed().saturating_sub(here.get().cast_signed());
     Ok(ControlNumber::new(left))
@@ -218,7 +240,7 @@ pub(crate) fn pread64<S: Sys>(
         }
     };
     let (all, _) = split(whole, ByteCount::MAX);
-    let attr = attr(cx, me, file)?;
+    let attr = attr(cx, me, &open, file)?;
     let stretch = Stretch::of(&attr, from, whole.len(), all.len())?;
     let (done, end) = copy(cx, me, file, stretch, iter::once(all));
     if wrong!(PreadMovesThePosition) {
@@ -253,7 +275,7 @@ pub(crate) fn lseek<S: Sys>(
             Err(Errno::ESPIPE.into())
         }
         What::File(file, next) => {
-            let end = Position::new(attr(cx, me, file)?.size);
+            let end = Position::new(attr(cx, me, &open, file)?.size);
             Ok(next.with(&mut cx.at, |next, _| next.moves(whence, by, end))?)
         }
         What::Folder(_, next) => Ok(in_turn(cx, me, next, |next, _| {

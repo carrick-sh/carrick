@@ -505,3 +505,195 @@ fn an_open_file_knows_its_flags() {
         stop(host)
     })
 }
+
+/// A failed `open` — whether for a path/flag error or for want of memory after reserving its
+/// descriptor number — always returns the number to the table.
+#[test]
+fn a_failed_open_leaves_no_number_behind() {
+    use crate::Linux;
+    use carrick_kernel::{
+        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+    };
+    use carrick_ladder::{
+        fake_cpu::FakeCpu,
+        hoard::{Free, Hoard},
+        hosted::boot_with,
+    };
+    use carrick_linux::{About, Contents, TreePath};
+    use carrick_linux_abi::{Gid, LINUX, Mode, Uid};
+    use carrick_mem::Pool;
+    use carrick_sync::{Alerts, At, Drain, Top};
+    use carrick_wire::{PersonalityName, StartError, WallTime};
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    const O_WRONLY: u32 = 1;
+    const O_NOFOLLOW: u32 = 0o400_000;
+    const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
+
+    static DRAIN_NEXT_OPEN: AtomicBool = AtomicBool::new(false);
+    struct ShortOpen {
+        linux: Linux<Real<FakeCpu>>,
+        threads: Pool<ShortThread>,
+    }
+    struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
+    impl carrick_mem::Pooled for ShortThread {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Personality<Real<FakeCpu>> for ShortOpen {
+        fn name(&self) -> PersonalityName {
+            LINUX
+        }
+        fn admit(
+            &'static self,
+            at: &mut At<'_, Top>,
+            what: &Launch<Real<FakeCpu>>,
+        ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+            let Roles { process, thread } = self.linux.admit(at, what)?;
+            let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
+            let thread = carrick_mem::as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
+            Ok(Roles { process, thread })
+        }
+        fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+            self.linux.audit(idle)
+        }
+    }
+    impl ThreadRole<Real<FakeCpu>> for ShortThread {
+        fn load(
+            &self,
+            cx: &mut Cx<'_, Real<FakeCpu>>,
+            what: &Launch<Real<FakeCpu>>,
+        ) -> Result<(), StartError> {
+            self.0.load(cx, what)
+        }
+        fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+            let is_open = cx.regs().number() == SYS_OPEN;
+            let hoard = if is_open && DRAIN_NEXT_OPEN.swap(false, Relaxed) {
+                let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+                all.leave(&mut cx.at, Free::Apart(0), None, None);
+                Some(all)
+            } else {
+                None
+            };
+            self.0.syscall(cx, imm);
+            if let Some(all) = hoard {
+                all.give_back(&mut cx.at);
+            }
+        }
+        fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
+            self.0.trouble(cx, trouble)
+        }
+        fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
+            self.0.attention(cx, alerts)
+        }
+        fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
+            self.0.ending(cx)
+        }
+    }
+
+    // Part 1: path and open-flag errors with only Fd(3) free under RLIMIT_NOFILE = 4.
+    alone("open::tests::a_failed_open_leaves_no_number_behind", || {
+        let mut texts = Texts::default();
+        let limit = Rlimit {
+            soft: Limit(u64::from(FILE) + 1),
+            hard: Limit(u64::from(FILE) + 1),
+        };
+        let limit_at = DATA + texts.0.len() as u32;
+        texts.0.extend(bytes_of(&limit));
+        let [missing, file_path, file_slash, link, folder] =
+            ["/missing", "/numbers", "/numbers/", "/to_folder", "/folder"].map(|p| texts.at(p));
+        let set_limit = call(SYS_PRLIMIT64, [0, 7, limit_at, 0]);
+        let rows = [
+            ("limit to 4", set_limit, Ok(0)),
+            ("missing", call(SYS_OPEN, [missing, 0]), Err(Errno::ENOENT)),
+            (
+                "read-only file",
+                call(SYS_OPEN, [file_path, O_WRONLY]),
+                Err(Errno::EROFS),
+            ),
+            (
+                "file with slash",
+                call(SYS_OPEN, [file_slash, 0]),
+                Err(Errno::ENOTDIR),
+            ),
+            (
+                "link with O_NOFOLLOW",
+                call(SYS_OPEN, [link, O_NOFOLLOW]),
+                Err(Errno::ELOOP),
+            ),
+            (
+                "folder for writing",
+                call(SYS_OPEN, [folder, O_WRONLY]),
+                Err(Errno::EISDIR),
+            ),
+            (
+                "a failed open leaves its number free",
+                call(SYS_OPEN, [file_path, 0]),
+                Ok(FILE),
+            ),
+            ("close it", call(SYS_CLOSE, [FILE]), Ok(0)),
+        ];
+        let steps = rows.map(|(_, step, _)| step);
+        let mut host = boot_with(1, RAM, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
+                kinds.add(at, ShortOpen { linux, threads })
+            })
+        });
+        let (_, answers) = runs_in(&mut host, numbers(64), 1, &program(&steps, &texts.0));
+        assert_eq!(answers.len(), rows.len());
+        for ((what, _, want), answer) in rows.into_iter().zip(answers) {
+            assert_eq!(
+                answer,
+                want.map_or_else(no, i64::from),
+                "{what}: a failed open leaves its number free"
+            );
+        }
+
+        // Part 2: ENOMEM while walking a long symlink after `open_new` has already reserved Fd(3).
+        let mut packer = carrick_linux::Packer::new();
+        let about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o644),
+            modified: WallTime(0),
+        };
+        let path = |p| TreePath::new(p).expect("a path");
+        packer
+            .file(&path("/numbers"), about, Contents::Here(std::vec![0; 64]))
+            .expect("file");
+        let long_target = std::format!("{}numbers", "/".repeat(3000));
+        packer
+            .link(&path("/long_link"), about, long_target.as_bytes())
+            .expect("long link");
+
+        let mut texts = Texts::default();
+        let limit_at = DATA + texts.0.len() as u32;
+        texts.0.extend(bytes_of(&limit));
+        let [long_link, file_path] = ["/long_link", "/numbers"].map(|p| texts.at(p));
+        let rows2 = [
+            (
+                "limit to 4",
+                call(SYS_PRLIMIT64, [0, 7, limit_at, 0]),
+                Ok(0),
+            ),
+            (
+                "open without memory says ENOMEM",
+                call(SYS_OPEN, [long_link, 0]),
+                Err(Errno::ENOMEM),
+            ),
+            (
+                "open without memory leaves its number free",
+                call(SYS_OPEN, [file_path, 0]),
+                Ok(FILE),
+            ),
+        ];
+        let steps2 = rows2.map(|(_, step, _)| step);
+        DRAIN_NEXT_OPEN.store(true, Relaxed);
+        let (_, answers2) = runs_in(&mut host, packer, 2, &program(&steps2, &texts.0));
+        assert_eq!(answers2.len(), rows2.len());
+        for ((what, _, want), answer) in rows2.into_iter().zip(answers2) {
+            assert_eq!(answer, want.map_or_else(no, i64::from), "{what}");
+        }
+        stop(host)
+    })
+}

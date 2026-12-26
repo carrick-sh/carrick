@@ -9,4 +9,7 @@ carrick_wire::mistakes! {
     ANumberComesFirst => [
         "carrick-guest-linux open::tests::the_first_mistake_wins" says "text, number",
         "carrick-ladder programs_from_the_manuals" says "openat: not as on Linux"];
+    /// A failed `open` keeps the descriptor number that it reserved instead of giving it back.
+    AnOpenKeepsItsNumber => ["carrick-guest-linux open::tests::a_failed_open_leaves_no_number_behind"
+        says "leaves its number free"];
 }

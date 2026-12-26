@@ -2373,7 +2373,8 @@ impl<S: Sys> Space<S> {
             their_block: false,
             tables: there.err().unwrap_or(Missing(0)),
             #[cfg(carrick_planted)]
-            object_page: matches!(found, Found::NoBlock | Found::Nothing)
+            object_page: !wrong!(AnObjectPageNeverWaits)
+                && matches!(found, Found::NoBlock | Found::Nothing)
                 && mapping.what.has_object(),
         };
         let does = match &found {
@@ -2753,10 +2754,6 @@ impl<S: Sys> Supplies<S> {
         needs: Needs,
     ) -> Result<(), TouchError> {
         if needs.object_page && !self.object_page {
-            if wrong!(AnObjectPageNeverWaits) {
-                self.object_page = true;
-                return Ok(());
-            }
             let done = S::memory()
                 .page_later
                 .wait(at, me, crate::later::PAGE, Until::default());

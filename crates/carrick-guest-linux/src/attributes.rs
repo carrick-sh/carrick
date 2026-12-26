@@ -128,7 +128,10 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.info() {
         Ok(info) => Ok(info),
-        Err(node) => now(cx, me, node),
+        Err(node) => {
+            let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
+            info_of(&attr).map_err(Early::from)
+        }
     }
 }
 fn now<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<FileInfo, Early> {
