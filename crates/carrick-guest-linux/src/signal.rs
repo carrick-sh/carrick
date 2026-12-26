@@ -215,8 +215,8 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
     Ok(())
 }
 /// The program has made a mistake, and the CPU says so. The signal ends it: signal(7). It doesn't help to ignore one that comes
-/// from a fault, to hold it back, or to be process 1 (#4698, fact 19). If the program has a handler, Linux runs that, and nobody
-/// has written it before slice 5. So the program ends all the same, and it's counted.
+/// from a fault, to hold it back, or to be process 1 (#4698, fact 19). If the program has a handler, Linux runs that. Here nobody has
+/// written it yet for a program's own mistakes (#4825, step d). So the program ends all the same, and it's counted.
 pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
     if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
         misses_a_handler::<S>()
