@@ -248,18 +248,25 @@ fn together() {
             maps_one()
         }
     }
-    for (words, other) in [
+    // Only the first one says an end of its own for the process.
+    for (words, other, says_too) in [
         (
             &b"one says 7, and another one 8"[..],
             says_8 as extern "C" fn(u64),
+            true,
         ),
-        (b"one says 7, and another one leaves with 9", leaves),
-        (b"one says 7, and another one makes threads", makes_threads),
+        (b"one says 7, and another one leaves with 9", leaves, false),
+        (
+            b"one says 7, and another one makes threads",
+            makes_threads,
+            false,
+        ),
         (
             b"one says 7, and another one makes processes",
             makes_processes,
+            false,
         ),
-        (b"one says 7, and another one maps memory", maps),
+        (b"one says 7, and another one maps memory", maps, false),
     ] {
         title(words);
         let [mut seven, mut eight, mut others] = [0; 3];
@@ -276,7 +283,7 @@ fn together() {
                 _ => others += 1,
             }
         }
-        if other as usize == says_8 as *const () as usize {
+        if says_too {
             say(b"  so often one of the two counts ", seven + eight);
         } else {
             say(b"  so often 7 counts ", seven);

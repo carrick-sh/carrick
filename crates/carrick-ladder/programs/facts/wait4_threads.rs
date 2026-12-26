@@ -1,5 +1,7 @@
 use crate::facts::*;
 
+// Its waiters get two milliseconds to fall asleep in `wait4`. Nothing here shows whether they were asleep when a child ended: if they come
+// later, the case says the same. `/proc/<pid>/task/<tid>/syscall` shows it, and carrick has that with slice 5.
 pub const PROGRAM: Program = Program::manual(
     "wait4_threads",
     &[

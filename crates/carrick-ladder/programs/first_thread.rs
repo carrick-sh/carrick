@@ -166,6 +166,9 @@ fn is_left() {
         }
         Thread::new(sets, 0).join();
         block_only(only(SIGUSR1) | only(SIGUSR2) | only(SIGTERM));
+        let (reader, writer) = Pipe::ends();
+        writer.give(must(call(GETPPID, [])) as i64);
+        must(call(DUP3, [reader.descriptor(), PARENT, 0]));
         again(path(), c"after")
     }
     let (child, its) = before_it_leaves(has_a_child, asks);
@@ -179,6 +182,9 @@ fn path() -> &'static CStr {
     // SAFETY: `main` has put it there, and it stays.
     unsafe { *(PATH.load(Ordering::SeqCst) as *const &CStr) }
 }
+const DUP3: u64 = number(292, 24);
+/// The new program finds its parent's number in the pipe that ends here.
+const PARENT: u64 = 100;
 /// The thread that was left has run another program.
 fn after() {
     title(b"  it runs another program");
@@ -186,7 +192,10 @@ fn after() {
         b"    this has the process's number ",
         is(call(GETTID, []), must(call(GETPID, []))),
     );
-    say(b"    its parent is process 1 ", is(call(GETPPID, []), 1));
+    say(
+        b"    its parent is the same as before ",
+        is(call(GETPPID, []), Reader(PARENT).take() as u64),
+    );
     say_set(b"    waiting are ", waiting());
     exit(4)
 }
@@ -227,7 +236,7 @@ fn its_ends() {
     }
 }
 
-/// The thread that is left has a handler, and hears the process's signals. Before, both blocked it.
+/// The thread that is left has a handler, and hears the process's signals.
 fn signals() {
     title(b"a handler, and the parent sends signals");
     let (child, its) = without_first(|parent| {

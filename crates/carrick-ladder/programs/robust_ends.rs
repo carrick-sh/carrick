@@ -445,16 +445,22 @@ fn lists() {
         both.has(0..1);
         both.list.offset.store(WORD_BEHIND + 1, Ordering::SeqCst);
         let me = both.word(0);
-        let at = both.at(0) + size_of::<u64>() as u64 + 1;
-        both.locks[0].word.store(0, Ordering::SeqCst);
-        // SAFETY: the lock has room for it: there are four bytes more behind the number.
-        unsafe { (at as *mut u32).write_unaligned(me) };
         set(&both.list.pending, both.at(1));
-        both.locks[1].word.store(me, Ordering::SeqCst);
+        for lock in 0..2 {
+            both.locks[lock].word.store(0, Ordering::SeqCst);
+            let at = both.at(lock) + size_of::<u64>() as u64 + 1;
+            // SAFETY: the lock has room for it: there are four bytes more behind the number.
+            unsafe { (at as *mut u32).write_unaligned(me) };
+        }
     });
-    let at = both.at(0) + size_of::<u64>() as u64 + 1;
-    // SAFETY: as above.
-    say_word(b"  one ", unsafe { (at as *const u32).read_unaligned() });
+    for (words, lock) in [
+        (&b"  one "[..], 0),
+        (b"  one that it was about to take ", 1),
+    ] {
+        let at = both.at(lock) + size_of::<u64>() as u64 + 1;
+        // SAFETY: as above.
+        say_word(words, unsafe { (at as *const u32).read_unaligned() });
+    }
 
     title(b"a list that isn't there");
     for (words, list) in [
