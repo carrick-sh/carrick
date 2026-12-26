@@ -300,7 +300,7 @@ carrick_wire::mistakes! {
         "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A handler has taken a kind of registers out of its frame, in the word that is the kernel's own. It comes back all the same.
     NobodyAsksWhichKinds => [
-        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x1",
+        "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
         "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame has no SSE, and its `MXCSR` comes back all the same.
     TheFramesMxcsrAlwaysCounts => [
