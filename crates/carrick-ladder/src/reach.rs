@@ -453,8 +453,7 @@ impl Change {
 pub enum What {
     /// A list of mistakes. Its entries count, and not the file.
     List,
-    /// A document, or a program of its own that is no test. Nobody has it in them, but these files name it. Whoever names a program has
-    /// changed with it.
+    /// A program of its own that is no test. Nobody has it in them, but these files name it. They have changed with it.
     Named(Vec<File>),
     /// These programs of tests have it in them: a package, and a file in its `tests`.
     Tests(BTreeSet<(String, String)>),
@@ -643,8 +642,12 @@ impl<'a> Rule<'a> {
         if DECIDES.iter().any(|begin| file.starts_with(begin)) && !is_a_list(file) {
             return What::Anything;
         }
+        // Three rules asked who reads a document, and each forgot somebody (#5070). So nobody asks.
         if is_a_document(file) {
-            return What::Named(self.who_names(file));
+            return match wrong!(NobodyReadsADocument) {
+                true => What::Named(Vec::new()),
+                false => What::Anything,
+            };
         }
         let Some((name, package)) = tree.packages.of_file(file) else {
             return What::Anything;
@@ -691,49 +694,9 @@ impl<'a> Rule<'a> {
             },
         }
     }
-    fn who_names(&self, file: &str) -> Vec<File> {
-        let its = (self.tree).that(|at, its| at != file && its.names.contains(base(file)));
-        its.collect()
-    }
-    /// Whoever reads this document, and what counts now that it has changed. They haven't changed themselves. So of a test only that one
-    /// counts, and of a program whoever runs it. Of any other source nobody knows for whom it reads, so it counts as if it had changed.
-    fn readers(&self, document: &str) -> BTreeMap<File, What> {
-        let mut all = BTreeMap::new();
-        let mut next = self.who_names(document);
-        while let Some(file) = next.pop() {
-            let Entry::Vacant(place) = all.entry(file) else {
-                continue;
-            };
-            let file = place.key();
-            // A program outside of all packages.
-            let is_apart = self.tree.packages.of_file(file).is_none();
-            let mut what = self.what(file);
-            let users = match &what {
-                What::Named(users) => Some(users.clone()),
-                What::Anything if is_apart && !wrong!(NobodyAsksWhoRunsIt) => {
-                    Some(self.who_names(file)).filter(|users| !users.is_empty())
-                }
-                What::Anything if is_apart => Some(Vec::new()),
-                _ if wrong!(ItsOwnTestsAreAll) && self.have_tests.contains(&file[..]) => {
-                    Some(Vec::new())
-                }
-                What::Tests(_)
-                | What::List
-                | What::ForPrograms { .. }
-                | What::Ships { .. }
-                | What::In { .. }
-                | What::Anything => None,
-            };
-            if let Some(users) = users {
-                next.extend(users);
-                what = What::Tests(BTreeSet::new())
-            }
-            place.insert(what);
-        }
-        all
-    }
     /// Why each of these mistakes is tried, or `None` if the change can't reach it.
     pub fn reach(&self, all: &[Planted], change: &Change) -> Vec<Option<Why>> {
+        // Whoever names a program has changed with it.
         let mut known: BTreeMap<File, What> = BTreeMap::new();
         let mut next: Vec<File> = change.files.iter().cloned().collect();
         while let Some(file) = next.pop() {
@@ -741,16 +704,10 @@ impl<'a> Rule<'a> {
                 continue;
             };
             let what = self.what(place.key());
-            if let What::Named(users) = &what
-                && (!is_a_document(place.key()) || wrong!(WhoeverReadsHasChanged))
-            {
-                next.extend(users.iter().cloned())
+            if let What::Named(readers) = &what {
+                next.extend(readers.iter().cloned())
             }
             place.insert(what);
-        }
-        let documents = change.files.iter().filter(|file| is_a_document(file));
-        for (file, what) in documents.flat_map(|file| self.readers(file)) {
-            known.entry(file).or_insert(what);
         }
         let mut witnesses: BTreeMap<&str, Notices> = BTreeMap::new();
         let of = |mistake: &Planted| -> Option<Why> {
@@ -798,7 +755,6 @@ fn stem(file: &str) -> &str {
 fn base(file: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
 }
-/// A document counts only for whoever reads it.
 fn is_a_document(file: &str) -> bool {
     file.starts_with("docs/") || file.ends_with(".md")
 }
@@ -980,7 +936,7 @@ mod tests {
         planted("carrick_mem::Nobodys", &[by("carrick-mem nobody_has_it")]),
     ];
     /// What ships is carrick-linux with carrick-mem. Its tests use carrick-model, and nobody says what that is.
-    const FILES: [(&str, &str); 34] = [
+    const FILES: [(&str, &str); 31] = [
         (
             "Cargo.toml",
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]",
@@ -1046,24 +1002,14 @@ mod tests {
             "crates/carrick-ladder/Cargo.toml",
             "[package]\nname = \"carrick-ladder\"\n[dependencies]\ncarrick-linux = { path = \"../carrick-linux\" }",
         ),
-        ("crates/carrick-ladder/src/lib.rs", "mod pages;"),
-        (
-            "crates/carrick-ladder/src/folder.rs",
-            "const PAGE: &str = \"docs/folders.md\";",
-        ),
-        (
-            "crates/carrick-ladder/src/pages.rs",
-            "const PAGE: &str = \"docs/helped.md\";\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {}\n}",
-        ),
+        ("crates/carrick-ladder/src/lib.rs", ""),
+        ("crates/carrick-ladder/src/folder.rs", ""),
         ("crates/carrick-ladder/src/bin/sorts.rs", "fn main() {}"),
         ("crates/carrick-ladder/kernel/rows.rs", ""),
-        (
-            "crates/carrick-ladder/tests/machine/mod.rs",
-            "const PAGE: &str = \"docs/machines.md\";",
-        ),
+        ("crates/carrick-ladder/tests/machine/mod.rs", ""),
         (
             "crates/carrick-ladder/tests/uses.rs",
-            "use carrick_ladder::folder;\n#[test]\nfn helped() {\n    folder::go(\"hello\", include_str!(\"some.txt\"), \"tells.rs\")\n}",
+            "use carrick_ladder::folder;\n#[test]\nfn helped() {\n    folder::go(\"hello\", include_str!(\"some.txt\"))\n}",
         ),
         (
             "crates/carrick-ladder/tests/real.rs",
@@ -1079,12 +1025,6 @@ mod tests {
         ),
         ("third_party/empty.txt", ""),
         ("scripts/empty.txt", ""),
-        // Two programs of their own. A test runs the second one.
-        ("scripts/keeps.rs", "const PAGE: &str = \"docs/kept.md\";"),
-        (
-            "scripts/tells/tells.rs",
-            "const PAGE: &str = \"docs/told.md\";",
-        ),
     ];
     fn small() -> (Folder, Vec<Test>, Tree) {
         let folder = Folder::new("reach").expect("a folder");
@@ -1143,18 +1083,10 @@ mod tests {
                 &["Many", "Made"],
             ),
             ("crates/carrick-ladder/calls/new.rs", &["Many", "Made"]),
-            // Nobody reads the first one.
-            ("docs/new.md", &[]),
-            ("crates/carrick-mem/NEW.md", &[]),
-            // Whoever names a document hasn't changed with it. A test does so, a part of one, and a program that a test runs.
-            ("docs/the-design.md", &["Real"]),
-            ("docs/machines.md", &["Real"]),
-            ("docs/told.md", &["Far"]),
-            // Of these nobody knows for whom they read it, also if they have tests of their own. The last one is a program that no
-            // test names.
-            ("docs/folders.md", OF_THE_LADDER),
-            ("docs/helped.md", OF_THE_LADDER),
-            ("docs/kept.md", EACH),
+            // A test reads the first document, and nobody the others. No rule may ask who does.
+            ("docs/the-design.md", EACH),
+            ("docs/new.md", EACH),
+            ("crates/carrick-mem/NEW.md", EACH),
             ("crates/carrick-ladder/src/bin/sorts.rs", &["Real"]),
             // From here on nobody knows what the file is for. In a package only tests that can run through it count.
             ("crates/carrick-model/src/lib.rs", &["Near", "Order"]),
@@ -1351,9 +1283,7 @@ mod tests {
             let package = tree.packages.of_file(file).map(|(name, _)| name);
             match rule.what(file) {
                 What::Anything => {}
-                What::Named(_) => {
-                    assert!(is_a_document(file) || file.contains("/src/bin/"), "{file}")
-                }
+                What::Named(_) => assert!(file.contains("/src/bin/"), "{file}"),
                 What::List => assert!(file.contains("/src/mistakes"), "{file}"),
                 What::Tests(programs) => {
                     assert!(file.contains("/tests/"), "{file}");

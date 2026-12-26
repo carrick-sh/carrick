@@ -858,11 +858,11 @@ pub fn plant(id: u32) -> bool;                // for the CPU layers' first lines
 - **`mistakes.sh LANE`** tries what a change in that lane can lose: the mistakes in its lists, and those that the tests in its crates have to notice. `carrick-ladder/src/lanes.rs` says which lane has which list, and a list in no lane or in two is an error. The last line says that it wasn't a whole run.
 - **`mistakes.sh --since COMMIT`** leaves out what your change can't reach (#5011). **A file that nobody knows tries whatever it could reach,** and only a file that we know tries less. For each file that has changed, a mistake is tried if one of these holds:
   - Its hook is in this file, or a test that must notice it. Or its own entry in a list has changed.
-  - The file is a part of the program of such a test, as the modules in `tests/` are. Or it's a document or a binary that such a test names.
+  - The file is a part of the program of such a test, as the modules in `tests/` are. Or it's a binary that such a test names.
   - The file is a program that we run, a fact or a record, and such a test may run programs.
   - The file ships and has something in it for tests, and such a test is in the same crate.
   - The file is anything else in a crate, such as a helper, a guest kernel or a manifest, and such a test can run through that crate. Cargo says who uses whom. A crate that is only named, because somebody builds it when a test runs, counts too.
-  - The file is in no crate, as a script, a workflow or the lock file. Or it's part of the runner, or of `carrick-wire`. Then all are tried.
+  - The file is in no crate, as a script, a workflow or the lock file. Or it's a document, because nobody knows for sure who reads one. Or it's part of the runner, or of `carrick-wire`. Then all are tried.
 
   The rule is in `carrick-ladder/src/reach.rs`, and `list --since COMMIT` says why each one is tried. **It has a gap that we know of:** a change of what ships can make a test of another file notice less. So a pull request tries only these, and a batch, the night and a Mac try them all. If a batch then finds one that a pull request had left out, or may have, the run says so, and that goes into #5011.
 - **Every test has somebody who runs it.** The runner runs only what a mistake names, and `checks` has no mistakes in its build. So a test that only a planted build runs, and that no mistake and no step of `checks.yml` names, is an error. So is a mistake that a Mac tries with a test that only Linux has. `carrick-ladder/src/sources.rs` reads the sources for both, and any machine says it for all of them, `mistakes.sh list` too. It doesn't see a test that a macro makes.

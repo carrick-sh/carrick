@@ -174,16 +174,9 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
-    /// Somebody mends a word in a document. A program that names it counts as changed too, and because nobody knows what that one
-    /// decides, each mistake is tried.
-    WhoeverReadsHasChanged => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
-        says "after a change of docs/told.md"];
-    /// A test runs a program, and that reads a document. The document changes, and what the test notices is left out.
-    NobodyAsksWhoRunsIt => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
-        says "after a change of docs/told.md"];
-    /// A source reads a document, and has a test of its own. That one counts, and nobody knows that others use this source too.
-    ItsOwnTestsAreAll => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
-        says "after a change of docs/helped.md"];
+    /// A document changes, and the rule takes it for one that nobody reads. What its readers notice is left out.
+    NobodyReadsADocument => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of docs/the-design.md"];
     /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
     /// mistake out.
     ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
