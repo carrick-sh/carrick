@@ -95,9 +95,22 @@ where
     if !wrong!(AnExecNeverReopens) {
         cx.reopen(sole)
     }
-    old.release(&mut cx.at);
+    let mut lent = old.leaves(&mut cx.at);
+    if wrong!(AnExecGivesBackTooEarly)
+        && let Some(lent) = lent.take()
+    {
+        lent.release(&mut cx.at)
+    }
     // The process is whole again. So this may take its time, and whoever is killed here ends as in any other call.
-    close_for_exec(cx, me)
+    let closed = close_for_exec(cx, me);
+    if let Some(lent) = lent {
+        // A parent that has lent its memory goes on after this. By then the descriptors are closed for everybody.
+        if !wrong!(AnExecDoesntDrainBeforeItsParent) {
+            carrick_kernel::drain_here::<S>(&mut cx.at.lend())
+        }
+        lent.release(&mut cx.at)
+    }
+    closed
 }
 /// What Linux keeps with a memory, and here a personality does. It can fail too, and nothing after it can.
 fn new_memory<S: Sys>(

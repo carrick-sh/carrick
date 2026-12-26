@@ -848,3 +848,141 @@ fn a_refused_borrower_ends_alone() {
     let before = Some((KILLS, &[FILLS][..]));
     beside_a_refused_borrower("vfork::a_refused_borrower_ends_alone", &all, begins, before)
 }
+/// After `vfork` and `execve`, the parent finds every close-on-exec descriptor already closed. With more than one stretch
+/// of descriptors (`IN_ONE_STRETCH == 128`), `close_for_exec` gives way in the middle on one CPU, and the parent must not
+/// have been woken yet.
+#[test]
+fn an_execve_closes_its_descriptors_before_its_parent_goes_on() {
+    const OTHER: &[u8] = b"/other\0";
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const DUP_AND_MARK: u64 = 1030; // F_DUPFD_CLOEXEC
+    let mut other = Family::new();
+    let other_begins = other.here();
+    other.ends();
+    let other = file(&[], &other.0, other_begins.0);
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([EXECVE, FAR, 0], ().into());
+    let begins = all.here();
+    all.0
+        .push(Step::Call([FCNTL, with_a_third(1, 3), DUP_AND_MARK]));
+    all.0.push(Step::Until { back: 1, n: 132 });
+    all.pipes(OWN, (CLOSES_ON_EXEC | NONBLOCK).into(), [133, 134]);
+    all.lends(VFORK, child, 2);
+    all.asks([CLOSE, 134, 0], ().into());
+    all.moves(READ, [133, 1], WORD, bytes(0));
+    all.waits_for_a_good_one(2);
+    all.waits_for_nobody();
+    all.ends();
+
+    let first = file(OTHER, &all.0, begins.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let payload = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone(
+        "vfork::an_execve_closes_its_descriptors_before_its_parent_goes_on",
+        || {
+            let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+            launch_linux(&mut host, 1, [0; 3], &payload);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "the parent finds its close-on-exec pipe still open: {:?}",
+                slow.news
+            );
+            stop(host)
+        },
+    )
+}
+/// Even a single close-on-exec pipe whose last write end is the child's must be drained before `execve` wakes its `vfork`
+/// parent. The child's CPU stops as it wakes the parent; a brother ends so the parent runs on that CPU and signals a reader
+/// that checks the pipe without waiting.
+#[test]
+fn an_execve_drains_its_closed_pipes_before_its_parent_goes_on() {
+    const OTHER: &[u8] = b"/other\0";
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    let mut other = Family::new();
+    let other_begins = other.here();
+    other.waits_for_a_good_one(4);
+    other.ends();
+    let other = file(&[], &other.0, other_begins.0);
+
+    let mut all = Family::new();
+    let brother = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let reader = all.here();
+    all.asks([CLOSE, 4, 0], ().into());
+    all.asks([CLOSE, 6, 0], ().into());
+    all.moves(READ, [3, 1], WORD, bytes(1));
+    all.moves(READ, [5, 1], WORD, bytes(0));
+    all.ends();
+    let child = all.here();
+    all.pipes(OWN, (CLOSES_ON_EXEC | NONBLOCK).into(), [5, 6]);
+    all.forks(reader, 4);
+    all.asks([CLOSE, 3, 0], ().into());
+    all.asks([CLOSE, 4, 0], ().into());
+    all.asks([CLOSE, 5, 0], ().into());
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let begins = all.here();
+    all.forks(brother, 2);
+    all.pipes(OWN, 0, [3, 4]);
+    all.lends(VFORK, child, 3);
+    all.moves(WRITE, [4, 1], WORD, bytes(1));
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.waits_for_nobody();
+    all.ends();
+
+    let first = file(OTHER, &all.0, begins.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let payload = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone(
+        "vfork::an_execve_drains_its_closed_pipes_before_its_parent_goes_on",
+        || {
+            let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+            [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+            launch_linux(&mut host, 1, [0; 3], &payload);
+            slow.serve(&mut host, |_, _| ());
+            let held = host.held();
+            let at = |place| {
+                held.iter()
+                    .find(|(_, at)| *at == place)
+                    .map(|(cpu, _)| *cpu)
+            };
+            let childs = at(FIRST).expect("the child");
+            let _ = at(SECOND).expect("its brother");
+            host.hold_waker(childs);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let wakes = host
+                .held()
+                .iter()
+                .any(|(cpu, at)| *cpu == childs && *at != SECOND);
+            assert!(
+                wakes,
+                "the child is about to wake its parent: {:?}",
+                host.held()
+            );
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            host.let_go_waker(childs);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "the closed pipe wasn't drained before the parent went on: {:?}",
+                slow.news
+            );
+            stop(host)
+        },
+    )
+}
