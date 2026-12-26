@@ -16,7 +16,8 @@ use carrick_ladder::{
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{
-    Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, FutexOperation, Makes, aarch64,
+    Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, FutexCommand, FutexOperation,
+    Makes, aarch64,
     x86_64,
 };
 use carrick_wire::{Count, How, Out};
@@ -634,8 +635,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Socket | Call::Getpeername => false,
         // There is nobody else in this memory who could wake it.
         Call::Futex => matches!(
-            FutexOperation::from_any_arg(args[1]),
-            FutexOperation::Wait(_)
+            FutexOperation::from_any_arg(args[1]).what,
+            FutexCommand::Wait | FutexCommand::WaitBits
         ),
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
         // to. It passes three.
