@@ -1,9 +1,17 @@
 use crate::facts::*;
 
+/// Their children count for them, send them signals, or end in front of them.
+const ENDS: Option<After> = After::ends(
+    &[exits(0), exits(1)],
+    "it says what each child has seen, and goes on without one",
+);
+const WAITS: Option<&str> = Some("it waits for the signals that its child sends");
 const FIRST: &str = "it says that it has to be process 1, and does nothing else";
 const fn part(name: &'static str, args: &'static [&'static str]) -> Facts {
     Facts {
         due: Due::AlreadyIn(Slice(5)),
+        after: ENDS,
+        may_never_end: WAITS,
         ..Facts::of(Case {
             name,
             args,
