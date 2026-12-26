@@ -201,6 +201,12 @@ carrick_wire::mistakes! {
     ACloseCutsOne => ["carrick tap::tests::a_close_cuts_all_that_wait" says "left: (3, 0, None)"];
     /// Two programs wait on the same lent input, `poll` reports only the second ready, and the second gets the bytes first.
     TheSecondGetsItFirst => ["carrick tap::tests::the_second_descriptor_serves_the_first" says "the second in line got it first"];
+    /// Two descriptors that only share a device and inode number, such as two `/dev/ptmx` masters or `eventfd`s, are taken for one input.
+    SharedInodesAreOne => [
+        "carrick stdio::tests::files_that_share_an_inode_are_not_one" says "different files with the same inode look like one",
+        "carrick tap::tests::leftover_bytes_dont_cross_shared_inodes" says "another input with the same inode got its leftover bytes"];
+    /// `Tap::read` takes an earlier waiter's descriptor without asking `poll` with timeout 0 whether it is ready too.
+    TakesAnUnreadyFirst => ["carrick tap::tests::an_unready_first_waiter_is_skipped" says "took an unready first waiter"];
     /// A second `Recv` of an input comes beside the first, and the host takes it.
     TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
         "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];

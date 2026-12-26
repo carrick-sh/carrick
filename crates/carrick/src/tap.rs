@@ -12,7 +12,7 @@
 use crate::{
     link::{ReplyTo, Room},
     lock,
-    reactor::{Wake, Woken, refused, until_ready, went},
+    reactor::{Wake, Woken, is_ready, refused, until_ready, went},
     stdio::are_one,
 };
 use carrick_wire::{HostError, wrong};
@@ -70,12 +70,20 @@ struct Filling {
     closed: Option<ReplyTo>,
 }
 impl Now {
-    /// The first in line that wants the same input as `ready`.
+    /// The first in line that wants the same input as `ready` and is ready too, or `ready` itself.
     fn first_for(&self, ready: &Arc<Loan>) -> Option<&Wish> {
         let same = |one: &&Wish| {
-            Arc::ptr_eq(&one.of, ready)
-                || (!wrong!(TheSecondGetsItFirst)
-                    && are_one(&one.of.file, &ready.file).unwrap_or(false))
+            if Arc::ptr_eq(&one.of, ready) {
+                return true;
+            }
+            if wrong!(TheSecondGetsItFirst) || !are_one(&one.of.file, &ready.file).unwrap_or(false)
+            {
+                return false;
+            }
+            if wrong!(TakesAnUnreadyFirst) {
+                return true;
+            }
+            is_ready(one.of.file.as_raw_fd())
         };
         self.line.iter().find(same)
     }
@@ -261,13 +269,8 @@ mod tests {
     use super::*;
     use crate::{link::fake::Kernel, reactor::dont_block};
     use std::{
-        ffi::{CStr, OsStr},
         io::{PipeWriter, Write, pipe},
-        os::{
-            fd::{FromRawFd, OwnedFd, RawFd},
-            unix::ffi::OsStrExt,
-        },
-        path::PathBuf,
+        os::fd::OwnedFd,
         thread::{self, JoinHandle},
         time::{Duration, Instant},
     };
@@ -278,50 +281,9 @@ mod tests {
         let (reader, writer) = pipe().unwrap();
         (Loan::of(File::from(OwnedFd::from(reader))), writer)
     }
-    #[cfg(target_os = "linux")]
-    fn pty_slave_path(master: RawFd) -> PathBuf {
-        let mut buf = [0 as libc::c_char; 128];
-        // SAFETY: `master` is an open pseudoterminal master and `buf` has `buf.len()` bytes.
-        let rc = unsafe { libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()) };
-        assert_eq!(rc, 0, "ptsname_r: {}", io::Error::last_os_error());
-        // SAFETY: `ptsname_r` succeeded and NUL-terminated `buf`.
-        let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
-        PathBuf::from(OsStr::from_bytes(name.to_bytes()))
-    }
-    #[cfg(target_os = "macos")]
-    fn pty_slave_path(master: RawFd) -> PathBuf {
-        let mut buf = [0u8; 128];
-        // SAFETY: `master` is an open pseudoterminal master and `TIOCPTYGNAME` writes a NUL-terminated path into 128 bytes.
-        let rc = unsafe {
-            libc::ioctl(
-                master,
-                libc::c_ulong::from(libc::TIOCPTYGNAME),
-                buf.as_mut_ptr(),
-            )
-        };
-        assert_eq!(rc, 0, "TIOCPTYGNAME: {}", io::Error::last_os_error());
-        let name = CStr::from_bytes_until_nul(&buf).unwrap();
-        PathBuf::from(OsStr::from_bytes(name.to_bytes()))
-    }
     /// A pseudoterminal master from `posix_openpt` and its open slave.
     fn lent_pty() -> (Arc<Loan>, File) {
-        // SAFETY: `posix_openpt` opens a fresh pseudoterminal master and returns a new fd or -1.
-        let raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-        assert!(raw >= 0, "posix_openpt: {}", io::Error::last_os_error());
-        // SAFETY: `raw` is a valid, newly opened file descriptor owned by us.
-        let master = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
-        let fd = master.as_raw_fd();
-        // SAFETY: `fd` is an open pseudoterminal master owned by `master`.
-        let granted = unsafe { libc::grantpt(fd) };
-        assert_eq!(granted, 0, "grantpt: {}", io::Error::last_os_error());
-        // SAFETY: `fd` is an open pseudoterminal master owned by `master`.
-        let unlocked = unsafe { libc::unlockpt(fd) };
-        assert_eq!(unlocked, 0, "unlockpt: {}", io::Error::last_os_error());
-        let slave = File::options()
-            .read(true)
-            .write(true)
-            .open(pty_slave_path(fd))
-            .unwrap();
+        let (master, slave, _path) = crate::stdio::tests::pty_pair();
         (Loan::of(master), slave)
     }
     /// As another program has it.
@@ -611,6 +573,64 @@ mod tests {
         first_slave.write_all(b"first").unwrap();
         lending.has(1, b"first");
         lending.ends()
+    }
+    /// Leftover bytes read for a gone waiter stay away from another descriptor that only shares an inode, such as another
+    /// `/dev/ptmx` master or another open of `/dev/null`.
+    #[test]
+    fn leftover_bytes_dont_cross_shared_inodes() {
+        let (tap, _) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let ((first, _first_slave), (second, _second_slave)) = (lent_pty(), lent_pty());
+        lock(&tap.now).rest = Some(Rest {
+            of: first.clone(),
+            bytes: b"from first".to_vec(),
+        });
+        lending.recv(1, &second);
+        assert!(
+            !tap.gives_the_rest(&second),
+            "another input with the same inode got its leftover bytes"
+        );
+        let first_again = again(&first);
+        lending.recv(2, &first_again);
+        assert!(tap.gives_the_rest(&first_again));
+        lending.has(2, b"from first");
+
+        let (null_one, null_two) = (
+            Loan::of(File::open("/dev/null").unwrap()),
+            Loan::of(File::open("/dev/null").unwrap()),
+        );
+        lock(&tap.now).rest = Some(Rest {
+            of: null_one,
+            bytes: b"from null".to_vec(),
+        });
+        lending.recv(3, &null_two);
+        assert!(
+            !tap.gives_the_rest(&null_two),
+            "another input with the same inode got its leftover bytes"
+        );
+    }
+    /// Even when `are_one` says two waiters share an input, `read` switches to the first only if `poll` with timeout 0 says it
+    /// is ready too; otherwise it reads the descriptor that `poll` named.
+    #[test]
+    fn an_unready_first_waiter_is_skipped() {
+        let (tap, _) = Tap::new().unwrap();
+        let lending = Lending::without_a_thread(tap.clone());
+        let (one, mut writer) = lent();
+        let same = again(&one);
+        lending.recv(1, &one);
+        lending.recv(2, &same);
+        let reader = hangs(&tap, &same);
+        writer.write_all(b"second").unwrap();
+        reader.join().unwrap();
+        assert_eq!(
+            lending.kernel.hears(),
+            (2, 6, None),
+            "took an unready first waiter"
+        );
+        assert_eq!(lending.kernel.stream(2, 16).holds(0, 6), b"second");
+        writer.write_all(b"first").unwrap();
+        tap.read(&one, &mut Vec::new());
+        lending.has(1, b"first");
     }
     /// A program has gone while it waited. Whatever comes after that isn't ours to take.
     #[test]

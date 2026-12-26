@@ -23,7 +23,7 @@ use std::{
     mem::take,
     os::{
         fd::{AsFd, AsRawFd},
-        unix::fs::MetadataExt,
+        unix::fs::{FileTypeExt, MetadataExt},
     },
     sync::{Arc, Condvar, Mutex, PoisonError},
     thread::JoinHandle,
@@ -59,11 +59,99 @@ impl OwnOutput {
 pub(crate) fn own_input() -> io::Result<File> {
     stdin().as_fd().try_clone_to_owned().map(File::from)
 }
-/// Both lead to the same terminal, pipe or file. On a Mac each TCP socket has the number 0, so nobody can say it of
-/// two of those.
+/// Both lead to the same terminal, pipe or file. Says `false` for cloning devices such as `/dev/ptmx`, anonymous
+/// descriptors such as `eventfd`, and anything else whose identity can't be told apart safely.
 pub(crate) fn are_one(one: &File, other: &File) -> io::Result<bool> {
-    let (one, other) = (one.metadata()?, other.metadata()?);
-    Ok((one.dev(), one.ino()) == (other.dev(), other.ino()) && one.ino() != 0)
+    let (a, b) = (one.metadata()?, other.metadata()?);
+    if wrong!(SharedInodesAreOne) {
+        return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()) && a.ino() != 0);
+    }
+    if (a.dev(), a.ino()) != (b.dev(), b.ino())
+        || a.file_type() != b.file_type()
+        || a.rdev() != b.rdev()
+    {
+        return Ok(false);
+    }
+    if same_open_file(one, other) {
+        return Ok(true);
+    }
+    let kind = a.file_type();
+    if kind.is_char_device() {
+        return Ok(same_terminal(one, other, a.ino()));
+    }
+    if a.ino() == 0 {
+        return Ok(false);
+    }
+    Ok(kind.is_file() || kind.is_fifo() || kind.is_socket())
+}
+/// Whether two open descriptors refer to the exact same open file description.
+#[cfg(target_os = "linux")]
+fn same_open_file(one: &File, other: &File) -> bool {
+    const F_DUPFD_QUERY: libc::c_int = 1027;
+    const KCMP_FILE: libc::c_long = 0;
+    let (a, b) = (one.as_raw_fd(), other.as_raw_fd());
+    if a == b {
+        return true;
+    }
+    // SAFETY: `F_DUPFD_QUERY` only inspects whether two open descriptors share one open file description.
+    let same = unsafe { libc::fcntl(a, F_DUPFD_QUERY, b) };
+    if same >= 0 {
+        return same == 1;
+    }
+    let (Ok(fa), Ok(fb)) = (libc::c_ulong::try_from(a), libc::c_ulong::try_from(b)) else {
+        return false;
+    };
+    // SAFETY: `getpid` returns this process's ID and has no preconditions.
+    let pid = libc::c_long::from(unsafe { libc::getpid() });
+    // SAFETY: `SYS_kcmp` with `KCMP_FILE` only compares two open descriptors of this process.
+    unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, KCMP_FILE, fa, fb) == 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn same_open_file(one: &File, other: &File) -> bool {
+    one.as_raw_fd() == other.as_raw_fd()
+}
+/// Character devices can clone per-open state (like `/dev/ptmx` or `/dev/net/tun`), so only known terminals match.
+fn same_terminal(one: &File, other: &File, ino: u64) -> bool {
+    match (pty_master(one), pty_master(other)) {
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => ino != 0 && is_tty(one) && is_tty(other),
+    }
+}
+fn is_tty(file: &File) -> bool {
+    // SAFETY: `isatty` only inspects whether an open descriptor refers to a terminal.
+    unsafe { libc::isatty(file.as_raw_fd()) == 1 }
+}
+#[cfg(target_os = "linux")]
+fn pty_master(file: &File) -> Option<libc::c_uint> {
+    let mut number: libc::c_uint = 0;
+    // SAFETY: `file` is open and `TIOCGPTN` writes a `c_uint` pseudoterminal number.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCGPTN, &mut number) };
+    (ok == 0).then_some(number)
+}
+#[cfg(target_os = "macos")]
+fn pty_master(file: &File) -> Option<[u8; 128]> {
+    let mut name = [0u8; 128];
+    // SAFETY: `file` is open and `TIOCPTYGNAME` writes a NUL-terminated slave path into 128 bytes.
+    let ok = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::c_ulong::from(libc::TIOCPTYGNAME),
+            name.as_mut_ptr(),
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    let len = name.iter().position(|&b| b == 0)?;
+    if let Some(tail) = name.get_mut(len..) {
+        tail.fill(0);
+    }
+    Some(name)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pty_master(_file: &File) -> Option<()> {
+    None
 }
 
 /// One for each, from the first program on that borrows it.
@@ -274,13 +362,18 @@ impl Lender {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::link::fake::Kernel;
     use std::{
+        ffi::{CStr, CString, OsStr},
         io::{PipeReader, Read, pipe},
         net::{TcpListener, TcpStream},
-        os::fd::OwnedFd,
+        os::{
+            fd::{FromRawFd, OwnedFd, RawFd},
+            unix::{ffi::OsStrExt, fs::OpenOptionsExt, net::UnixStream},
+        },
+        path::PathBuf,
         time::Duration,
     };
 
@@ -291,6 +384,54 @@ mod tests {
     fn lent() -> (Arc<File>, PipeReader) {
         let (reader, writer) = pipe().unwrap();
         (Arc::new(File::from(OwnedFd::from(writer))), reader)
+    }
+    #[cfg(target_os = "linux")]
+    fn pty_slave_path(master: RawFd) -> PathBuf {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: `master` is an open pseudoterminal master and `buf` has `buf.len()` bytes.
+        let rc = unsafe { libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(rc, 0, "ptsname_r: {}", io::Error::last_os_error());
+        // SAFETY: `ptsname_r` succeeded and NUL-terminated `buf`.
+        let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        PathBuf::from(OsStr::from_bytes(name.to_bytes()))
+    }
+    #[cfg(target_os = "macos")]
+    fn pty_slave_path(master: RawFd) -> PathBuf {
+        let mut buf = [0u8; 128];
+        // SAFETY: `master` is an open pseudoterminal master and `TIOCPTYGNAME` writes a NUL-terminated path into 128 bytes.
+        let rc = unsafe {
+            libc::ioctl(
+                master,
+                libc::c_ulong::from(libc::TIOCPTYGNAME),
+                buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "TIOCPTYGNAME: {}", io::Error::last_os_error());
+        let name = CStr::from_bytes_until_nul(&buf).unwrap();
+        PathBuf::from(OsStr::from_bytes(name.to_bytes()))
+    }
+    /// A pseudoterminal master from `posix_openpt`, its open slave, and the slave's path.
+    pub(crate) fn pty_pair() -> (File, File, PathBuf) {
+        // SAFETY: `posix_openpt` opens a fresh pseudoterminal master and returns a new fd or -1.
+        let raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(raw >= 0, "posix_openpt: {}", io::Error::last_os_error());
+        // SAFETY: `raw` is a valid, newly opened file descriptor owned by us.
+        let master = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        let fd = master.as_raw_fd();
+        // SAFETY: `fd` is an open pseudoterminal master owned by `master`.
+        let granted = unsafe { libc::grantpt(fd) };
+        assert_eq!(granted, 0, "grantpt: {}", io::Error::last_os_error());
+        // SAFETY: `fd` is an open pseudoterminal master owned by `master`.
+        let unlocked = unsafe { libc::unlockpt(fd) };
+        assert_eq!(unlocked, 0, "unlockpt: {}", io::Error::last_os_error());
+        let path = pty_slave_path(fd);
+        let slave = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(&path)
+            .unwrap();
+        (master, slave, path)
     }
     struct Lending {
         kernel: Kernel,
@@ -472,14 +613,212 @@ mod tests {
     }
     #[test]
     fn one_place_or_two() {
+        let pid = std::process::id();
+
+        // Pipes: clones match, distinct pipes don't.
         let ((one, _), (other, _)) = (lent(), lent());
         assert!(are_one(&one, &one.try_clone().unwrap()).unwrap());
         assert!(!are_one(&one, &other).unwrap());
 
+        // Named pipes (FIFOs): same FIFO opened twice or cloned matches, two FIFOs don't.
+        let fifo_a = std::env::temp_dir().join(format!("carrick-stdio-fifo-a-{pid}"));
+        let fifo_b = std::env::temp_dir().join(format!("carrick-stdio-fifo-b-{pid}"));
+        for path in [&fifo_a, &fifo_b] {
+            drop(std::fs::remove_file(path));
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is NUL-terminated and creates a temporary FIFO for this test.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) };
+            assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+        }
+        let open_fifo = |path: &PathBuf| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        let (fifo_a1, fifo_a2, fifo_b1) =
+            (open_fifo(&fifo_a), open_fifo(&fifo_a), open_fifo(&fifo_b));
+        std::fs::remove_file(&fifo_a).unwrap();
+        std::fs::remove_file(&fifo_b).unwrap();
+        assert!(are_one(&fifo_a1, &fifo_a1.try_clone().unwrap()).unwrap());
+        assert!(
+            are_one(&fifo_a1, &fifo_a2).unwrap(),
+            "same fifo opened twice"
+        );
+        assert!(!are_one(&fifo_a1, &fifo_b1).unwrap(), "two fifos");
+
+        // Regular files: cloned or opened twice by name matches, two files don't.
+        let path_a = std::env::temp_dir().join(format!("carrick-stdio-file-a-{pid}"));
+        let path_b = std::env::temp_dir().join(format!("carrick-stdio-file-b-{pid}"));
+        drop(std::fs::remove_file(&path_a));
+        drop(std::fs::remove_file(&path_b));
+        let file_a1 = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path_a)
+            .unwrap();
+        let file_a2 = File::open(&path_a).unwrap();
+        let file_b1 = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path_b)
+            .unwrap();
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
+        assert!(are_one(&file_a1, &file_a1.try_clone().unwrap()).unwrap());
+        assert!(
+            are_one(&file_a1, &file_a2).unwrap(),
+            "same file opened twice"
+        );
+        assert!(!are_one(&file_a1, &file_b1).unwrap(), "two regular files");
+
+        // Terminals: one slave opened twice by name or cloned matches; two slaves or master vs slave don't.
+        let (master_a, slave_a1, slave_a_path) = pty_pair();
+        let slave_a2 = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(&slave_a_path)
+            .unwrap();
+        let (_master_b, slave_b, _slave_b_path) = pty_pair();
+        assert!(
+            are_one(&slave_a1, &slave_a1.try_clone().unwrap()).unwrap(),
+            "cloned terminal slave"
+        );
+        assert!(
+            are_one(&slave_a1, &slave_a2).unwrap(),
+            "one terminal opened twice by its name"
+        );
+        assert!(
+            !are_one(&slave_a1, &slave_b).unwrap(),
+            "two terminal slaves"
+        );
+        assert!(
+            are_one(&master_a, &master_a.try_clone().unwrap()).unwrap(),
+            "cloned ptmx master"
+        );
+        assert!(
+            !are_one(&master_a, &slave_a1).unwrap(),
+            "ptmx master and its slave"
+        );
+
+        // Sockets: distinct connections or socketpair ends don't match; clones match on Linux.
         let listens = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = listens.local_addr().unwrap();
         let [one, other] = [(); 2].map(|()| TcpStream::connect(to).unwrap());
         let [one, other] = [one, other].map(|it| File::from(OwnedFd::from(it)));
         assert!(!are_one(&one, &other).unwrap(), "two connections");
+        let (unix_a, unix_b) = UnixStream::pair().unwrap();
+        let [unix_a, unix_b] = [unix_a, unix_b].map(|it| File::from(OwnedFd::from(it)));
+        assert!(
+            !are_one(&unix_a, &unix_b).unwrap(),
+            "two ends of a unix pair"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                are_one(&one, &one.try_clone().unwrap()).unwrap(),
+                "cloned tcp socket"
+            );
+            assert!(
+                are_one(&unix_a, &unix_a.try_clone().unwrap()).unwrap(),
+                "cloned unix socket"
+            );
+        }
+
+        // Directories opened twice are not treated as one input.
+        let dir_a = File::open(std::env::temp_dir()).unwrap();
+        let dir_b = File::open(std::env::temp_dir()).unwrap();
+        assert!(
+            !are_one(&dir_a, &dir_b).unwrap(),
+            "two opens of a directory"
+        );
+    }
+    /// Two descriptors that share a device and inode number without referring to one input (cloning devices like `/dev/ptmx`,
+    /// non-terminal character devices like `/dev/null`, and anonymous descriptors like `eventfd`) must not count as one.
+    #[test]
+    fn files_that_share_an_inode_are_not_one() {
+        let ((first_master, _first_slave, _), (second_master, _second_slave, _)) =
+            (pty_pair(), pty_pair());
+        assert!(
+            !are_one(&first_master, &second_master).unwrap(),
+            "different files with the same inode look like one"
+        );
+        assert!(
+            are_one(&first_master, &first_master.try_clone().unwrap()).unwrap(),
+            "cloned ptmx master"
+        );
+
+        let (null_one, null_two) = (
+            File::open("/dev/null").unwrap(),
+            File::open("/dev/null").unwrap(),
+        );
+        assert!(
+            !are_one(&null_one, &null_two).unwrap(),
+            "different files with the same inode look like one"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let new_eventfd = || {
+                // SAFETY: `eventfd` opens a fresh eventfd and returns a new fd or -1.
+                let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+                assert!(raw >= 0, "eventfd: {}", io::Error::last_os_error());
+                // SAFETY: `raw` is a newly opened fd owned by us.
+                File::from(unsafe { OwnedFd::from_raw_fd(raw) })
+            };
+            let new_timerfd = || {
+                // SAFETY: `timerfd_create` opens a fresh timerfd and returns a new fd or -1.
+                let raw = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC) };
+                assert!(raw >= 0, "timerfd_create: {}", io::Error::last_os_error());
+                // SAFETY: `raw` is a newly opened fd owned by us.
+                File::from(unsafe { OwnedFd::from_raw_fd(raw) })
+            };
+            let new_epoll = || {
+                // SAFETY: `epoll_create1` opens a fresh epoll fd and returns a new fd or -1.
+                let raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+                assert!(raw >= 0, "epoll_create1: {}", io::Error::last_os_error());
+                // SAFETY: `raw` is a newly opened fd owned by us.
+                File::from(unsafe { OwnedFd::from_raw_fd(raw) })
+            };
+
+            let (ev_one, ev_two) = (new_eventfd(), new_eventfd());
+            assert!(
+                !are_one(&ev_one, &ev_two).unwrap(),
+                "different files with the same inode look like one"
+            );
+            let ev_clone = ev_one.try_clone().unwrap();
+            assert_eq!(
+                are_one(&ev_one, &ev_clone).unwrap(),
+                same_open_file(&ev_one, &ev_clone),
+                "cloned eventfd"
+            );
+
+            let (timer_one, timer_two) = (new_timerfd(), new_timerfd());
+            assert!(
+                !are_one(&timer_one, &timer_two).unwrap(),
+                "different files with the same inode look like one"
+            );
+            assert!(
+                !are_one(&ev_one, &timer_one).unwrap(),
+                "different files with the same inode look like one"
+            );
+
+            let (ep_one, ep_two) = (new_epoll(), new_epoll());
+            assert!(
+                !are_one(&ep_one, &ep_two).unwrap(),
+                "different files with the same inode look like one"
+            );
+
+            let null_clone = null_one.try_clone().unwrap();
+            assert_eq!(
+                are_one(&null_one, &null_clone).unwrap(),
+                same_open_file(&null_one, &null_clone),
+                "cloned /dev/null"
+            );
+        }
     }
 }
