@@ -86,4 +86,10 @@ carrick_wire::mistakes! {
     /// Legacy `LDMXCSR` and `STMXCSR` ignore `CR4.OSFXSR == 0` (#5052).
     MxcsrIgnoresOsfxsr => ["carrick-soft-x86 old_sse_instructions_raise_ud_without_osfxsr"
         says "LDMXCSR/STMXCSR ran while CR4.OSFXSR was 0"] only_on "x86_64";
+    /// The hardware page-table walk gives up after 64 CAS retries instead of continuing (#5103).
+    WalkCapsCasRetries => ["carrick-soft-x86 hardware_accessed_and_dirty_bits_updated_via_cas"
+        says "walk gave up after repeated CAS races"] only_on "x86_64";
+    /// Each AVX instruction form leaks host memory instead of releasing it with its block (#5103).
+    AvxFormsKeepMemory => ["carrick-soft-x86 many_forms_of_an_instruction_keep_no_memory"
+        says "MiB more than before"] only_on "x86_64";
 }
