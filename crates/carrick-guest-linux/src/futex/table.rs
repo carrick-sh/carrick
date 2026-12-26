@@ -4,7 +4,7 @@
 //! lock that puts it into the queue. So if it still finds the old one, the wake comes after this hold, and finds the sleeper.
 //!
 //! The model in `carrick-kernel` compiles this file, and tries it in every order: `futexes.rs`.
-use crate::wrong;
+use super::wrong;
 use carrick_arch::Refused;
 use carrick_linux_abi::{FutexBits, FutexNumber};
 use carrick_sync::{

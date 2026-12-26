@@ -92,3 +92,31 @@ impl<S: Sys> Kernel<S> {
         self.times.tick_at(S::A::now(), when)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three ways to say when a wait is over, on a machine whose counter was 0 at some moment before 1970 or after it.
+    #[test]
+    fn a_moment_is_one_tick() {
+        const HZ: NonZeroU64 = NonZeroU64::new(1_000).unwrap();
+        let secs = Duration::from_secs;
+        for (zero, wall) in [(0, 10), (4, 6), (-5, 15), (10, 0), (11, 0)] {
+            let times = Times {
+                hz: HZ,
+                wall_at_zero: WallTime(zero * 1_000_000_000),
+            };
+            let tick = |when| times.tick_at(Ticks(7_000), when);
+            let begins = "a sleep begins now";
+            assert_eq!(tick(Moment::FromNow(secs(10))), Ticks(17_000), "{begins}");
+            assert_eq!(tick(Moment::SinceZero(secs(10))), Ticks(10_000));
+            let on_the_wall = tick(Moment::OnTheWall(secs(10)));
+            assert_eq!(
+                on_the_wall,
+                Ticks(wall * 1_000),
+                "the counter was 0 at {zero} s"
+            );
+        }
+    }
+}

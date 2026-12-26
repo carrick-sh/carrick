@@ -10,4 +10,8 @@ carrick_wire::mistakes! {
     EveryClockIsSlow => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",
         "carrick-ladder the_wall_clock_is_the_hosts" says "carrick's clock went on by"];
+    /// Whoever sleeps for a time wakes when the machine is so old. So most of them don't sleep at all.
+    ASleepBeginsWithTheMachine => ["carrick-kernel time::tests::a_moment_is_one_tick" says "a sleep begins now"];
+    /// A time on the wall clock counts from the start of the machine. So whoever sleeps until then sleeps for more than fifty years.
+    TheWallBeginsWithTheMachine => ["carrick-kernel time::tests::a_moment_is_one_tick" says "the counter was 0 at"];
 }
