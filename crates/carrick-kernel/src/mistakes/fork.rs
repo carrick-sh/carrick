@@ -48,4 +48,7 @@ carrick_wire::mistakes! {
     /// had a child.
     FirstChildLeavesAPiece => ["carrick-ladder nothing_is_left_after_two_thousand_children"
         says "what a process has after 1000 children, on 1 CPUs"];
+    /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
+    ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere"
+        says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];
 }

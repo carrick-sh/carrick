@@ -1,6 +1,6 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
-use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId};
-use carrick_mem::{Map, Pooled, Ref, Sys, Vacant};
+use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
+use carrick_mem::{Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
@@ -12,9 +12,24 @@ use carrick_wire::{End, StartError, check, must, stop, wrong};
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
 }
-/// So many processes are killed in one hold of the lock. Every other CPU may be waiting for that: for 16 µs if they
+/// So many threads are killed in one hold of the lock, or a few more: the last process may bring as many as an end
+/// [tells at once](crate::process::AT_ONCE). Every other CPU may be waiting for that: for 16 µs if they
 /// all sleep, and for 0.6 ms if 2,000 of them go in one hold (KVM, a Ryzen 9 7950X3D). Fewer at once gain little.
 const AT_ONCE: usize = 16;
+
+/// All that a new process needs so that others find it: a place in the container, and one in the process for its first thread.
+pub(crate) struct Places<S: Sys> {
+    process: Vacant<ProcessId, Ref<Process<S>>, S>,
+    thread: Vacant<ThreadId, Ref<Thread<S>>, S>,
+}
+impl<S: Sys> Places<S> {
+    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        Ok(Places {
+            process: Vacant::new(at)?,
+            thread: Vacant::new(at)?,
+        })
+    }
+}
 
 impl<S: Sys> Container<S> {
     /// Nobody is in it yet.
@@ -32,14 +47,14 @@ impl<S: Sys> Container<S> {
     pub(crate) fn begin(
         &self,
         at: &mut At<'_, Top>,
-        place: Vacant<ThreadId, Ref<Process<S>>, S>,
+        places: Places<S>,
         thread: &Ref<Thread<S>>,
     ) -> Result<(), StartError> {
         self.census.with(at, |census, at| {
             if census.ended.is_some() && !wrong!(StartsInWhatHasEnded) {
                 return Err(StartError::Killed);
             }
-            census.add(at, place, thread);
+            census.add(at, places, thread);
             Ok(())
         })
     }
@@ -54,9 +69,9 @@ impl<S: Sys> Container<S> {
     ///
     /// Not under any lock: there is one under all of them, and the portions would be one long hold.
     pub fn end(&self, at: &mut At<'_, Top>, why: Kill) {
-        let mut next = Some(ThreadId(0));
+        let mut next = Some(ProcessId::NONE);
         while let Some(from) = next {
-            if wrong!(EndsOnePortion) && from != ThreadId(0) {
+            if wrong!(EndsOnePortion) && from != ProcessId::NONE {
                 return;
             }
             next = self.census.with(at, |census, at| {
@@ -66,11 +81,23 @@ impl<S: Sys> Container<S> {
                 } else {
                     first
                 };
-                let mut from = from;
-                for _ in 0..AT_ONCE {
+                let (mut from, mut told, mut all) = (from, 0, 0);
+                while told < AT_ONCE {
                     let (number, process) = census.all.starting_at(&from)?;
-                    process.end(at, why);
-                    from = ThreadId(number.0 + 1)
+                    // One that has nobody to tell takes its time too.
+                    let threads = process.ends_with_all(at, why).max(1);
+                    told += if wrong!(AContainerCountsProcesses) {
+                        1
+                    } else {
+                        threads
+                    };
+                    all += threads;
+                    // Here, because the last portion ends in the middle of the loop.
+                    check(
+                        all <= 3 * AT_ONCE,
+                        "LEAVE: the end of a container tells too many threads in one hold",
+                    );
+                    from = number.next()
                 }
                 Some(from)
             })
@@ -88,7 +115,7 @@ impl<S: Sys> Container<S> {
     }
     /// This process's last thread goes. If it was the first process, the rest is over too, and nothing starts in
     /// here any more.
-    pub(crate) fn ends_with(&self, at: &mut At<'_, Top>, number: ThreadId) {
+    pub(crate) fn ends_with(&self, at: &mut At<'_, Top>, number: ProcessId) {
         let first = self
             .census
             .with(at, |census, _| census.first == First::Is(number));
@@ -97,7 +124,7 @@ impl<S: Sys> Container<S> {
         }
     }
     /// The very last act of a process, which has closed with this `end`.
-    pub(crate) fn leave(&self, at: &mut At<'_, Top>, number: ThreadId, end: End) {
+    pub(crate) fn leave(&self, at: &mut At<'_, Top>, number: ProcessId, end: End) {
         let gone = self.census.with(at, |census, _| {
             if census.first == First::Is(number) {
                 census.first = First::Left(end)
@@ -116,26 +143,27 @@ impl<S: Sys> Container<S> {
     pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         let forgotten = self.census.with(&mut idle.at(), |census, at| {
             census.ended?;
-            let mut next = census.all.starting_at(&ThreadId(0));
+            let mut next = census.all.starting_at(&ProcessId::NONE);
             while let Some((number, process)) = next {
                 if process.is_open(at) {
                     return Some(*number);
                 }
-                next = census.all.starting_at(&ThreadId(number.0 + 1))
+                next = census.all.starting_at(&number.next())
             }
             None
         });
         let Some(number) = forgotten else {
             return Ok(());
         };
+        let first = number.first_thread().0;
         idle.report
-            .about(format_args!("the process of thread {}", number.0));
+            .about(format_args!("the process of thread {first}"));
         Err(Finding(
             "a container has ended, and a process in it hasn't heard of it",
         ))
     }
     /// For the idle check.
-    pub(crate) fn has(&self, at: &mut At<'_, Drain>, number: ThreadId) -> bool {
+    pub(crate) fn has(&self, at: &mut At<'_, Drain>, number: ProcessId) -> bool {
         self.census
             .with(at, |census, _| census.all.get(&number).is_some())
     }
@@ -149,8 +177,7 @@ impl<S: Sys> Pooled for Container<S> {
 
 /// Who is in a container.
 pub(crate) struct Census<S: Sys> {
-    /// By the number of each one's first thread, which nobody gets twice.
-    all: Map<ThreadId, Ref<Process<S>>, S>,
+    all: Map<ProcessId, Ref<Process<S>>, S>,
     first: First,
     /// Somebody has ended it. A launch looks here before it adds its first process, because the machine may have
     /// stopped by then. A fork looks here too.
@@ -160,7 +187,7 @@ pub(crate) struct Census<S: Sys> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum First {
     Comes,
-    Is(ThreadId),
+    Is(ProcessId),
     Left(End),
 }
 impl<S: Sys> Census<S> {
@@ -169,7 +196,7 @@ impl<S: Sys> Census<S> {
     pub(crate) fn add(
         &mut self,
         at: &mut At<'_, ContainerL>,
-        place: Vacant<ThreadId, Ref<Process<S>>, S>,
+        places: Places<S>,
         thread: &Ref<Thread<S>>,
     ) {
         check(
@@ -177,14 +204,18 @@ impl<S: Sys> Census<S> {
             "a process joins a container that has ended",
         );
         let program = must(thread.program.as_ref(), "a process begins with its thread");
-        let number = thread.id();
+        let number = program.process.id();
         let is_a_child = self.first != First::Comes;
         if !is_a_child {
             self.first = First::Is(number)
         }
+        let Places {
+            process: place,
+            thread: its_place,
+        } = places;
         let twice = self.all.insert(place, number, program.process.clone());
         check(twice.is_none(), "two processes have the same number");
-        program.process.gets(at, thread);
+        program.process.gets(at, its_place, thread);
         if !(is_a_child && wrong!(ChildNeverStarts)) {
             Thread::start(thread, at)
         }
@@ -205,10 +236,11 @@ impl<S: Sys> Census<S> {
     /// Under a mistake: the launch has made this one.
     #[cfg(carrick_planted)]
     pub(crate) fn is_the_first(&self, member: &Thread<S>) -> bool {
-        self.first == First::Is(member.id())
+        let program = member.program.as_ref();
+        program.is_some_and(|program| self.first == First::Is(program.process.id()))
     }
     fn is_empty(&self) -> bool {
-        self.all.starting_at(&ThreadId(0)).is_none()
+        self.all.starting_at(&ProcessId::NONE).is_none()
     }
 }
 impl<S: Sys> State for Census<S> {

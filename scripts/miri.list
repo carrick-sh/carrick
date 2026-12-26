@@ -17,11 +17,15 @@ carrick-sync errand *
 carrick-sync park *
 carrick-sync spin *
 carrick-sync storm *
+carrick-sync lib gate::looks::clocks_do_as_a_list_does
+carrick-sync lib gate::looks::futexes_do_as_a_list_does
 [threads] -Zmiri-env-forward=STORM_SECS -Zmiri-tree-borrows
 carrick-sync errand *
 carrick-sync park *
 carrick-sync spin *
 carrick-sync storm *
+carrick-sync lib gate::looks::clocks_do_as_a_list_does
+carrick-sync lib gate::looks::futexes_do_as_a_list_does
 
 # A helper that ordered memory would hide a missing barrier from the tests that use it.
 [threads]

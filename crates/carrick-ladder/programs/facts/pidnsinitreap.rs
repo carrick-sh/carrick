@@ -7,7 +7,7 @@ pub const PROGRAM: Program = Program::old(
         due: Due::AlreadyIn(Slice(4)),
         after: After::ends(
             &[exits(0), exits(101), ABORTS],
-            "it panics if `fork` or `write` fails",
+            "without its child it panics, and else it says what it has heard",
         ),
         ..Facts::of(Case::plain("pidnsinitreap"))
     }],

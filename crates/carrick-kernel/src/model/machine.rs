@@ -7,8 +7,8 @@ use super::{
     platform::{Loom, Seat, cpu, join, top},
 };
 use crate::{
-    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, time::Times,
-    trace::count,
+    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, ThreadId, drain_here,
+    time::Times, trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Ref, Sys};
@@ -88,10 +88,14 @@ std::thread_local! {
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
+    /// The thread that this CPU runs.
+    static RUNS: Cell<Option<ThreadId>> = Cell::new(None);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
     /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
     static NOTE: Cell<*const ()> = Cell::new(null());
+    static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
+    static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
 }
 
 /// All that one order's machine has.
@@ -176,6 +180,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
+            runs_here: || RUNS.with(Cell::get),
             // The idle check doesn't run here. If it did, it would stop for want of these.
             checks: None,
         }
@@ -217,6 +222,14 @@ pub fn runs<const ONE: bool>(me: Current<'static, Loom<ONE>>) {
 /// It sees to a page fault from now on, and this is its note.
 pub fn faults<const ONE: bool>(note: &'static Note<Loom<ONE>>) {
     NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
+}
+/// Called on this CPU whenever `Sys::count` runs.
+pub fn on_count(f: Option<fn(Count)>) {
+    ON_COUNT.with(|slot| slot.set(f))
+}
+/// Called on this CPU right after `Sys::pauses` drains.
+pub fn on_pause(f: Option<fn()>) {
+    ON_PAUSE.with(|slot| slot.set(f))
 }
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
@@ -275,7 +288,9 @@ fn run<const ONE: bool>(thread: NonNull<()>) {
     let thread: Ref<Thread<Loom<ONE>>> = unsafe { Ref::from_raw(thread.cast()) };
     let queued = thread.seat().queued.swap(false, SeqCst);
     assert!(queued, "a thread could run, and nobody has queued it");
+    let before = RUNS.with(|runs| runs.replace(Some(thread.id())));
     Thread::live(&thread);
+    RUNS.with(|runs| runs.set(before));
     let stack = unused_stack(thread.seat()).expect("it had one");
     let stacks = &home::<Loom<ONE>>().memory.stacks;
     stacks.give(&mut top().lend(), stack);
@@ -374,10 +389,18 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         &home().memory
     }
     fn count(what: Count) {
-        count::<Self>(what)
+        count::<Self>(what);
+        if let Some(f) = ON_COUNT.with(Cell::get) {
+            f(what);
+        }
     }
-    /// Whoever is ready runs whenever Loom wants that, so nobody has to give it a turn.
-    fn pauses(_: &mut At<'_, ChangeL>) {}
+    /// Drains this CPU's list, as `Real::pauses` does. Whoever is ready runs whenever Loom wants that.
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        drain_here::<Self>(&mut at.lend());
+        if let Some(f) = ON_PAUSE.with(Cell::get) {
+            f();
+        }
+    }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.

@@ -63,7 +63,7 @@ use carrick_ladder::{
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
     Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
-    wrong,
+    Whose, wrong,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -564,7 +564,9 @@ impl Ran {
         let Some((first, came)) = self.notes.split_first() else {
             return Err("nothing has happened".into());
         };
-        let Note { who, doing, .. } = *first;
+        let Note {
+            who, whose, doing, ..
+        } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
         // Without the last word, a program goes on without its page.
@@ -620,20 +622,20 @@ impl Ran {
                 "{step} things had come for a page, and {unused} frames went back unused: {self}"
             ));
         }
-        self.ends_after(program, who, came)
+        self.ends_after(program, whose, came)
             .map_err(|why| format!("{why}: {self}"))?;
         Ok(came)
     }
     /// Is this how the program ends after that?
-    fn ends_after(&self, program: &Program, who: u32, came: Came) -> Result<(), String> {
+    fn ends_after(&self, program: &Program, whose: Whose, came: Came) -> Result<(), String> {
         let end = match &self.end {
             Err(StartError::NoMemory) if came == Came::NotStarted => return Ok(()),
             Err(why) => return Err(format!("it never ran: {why:?}")),
             Ok(output) => output.end,
         };
         let is_right = match came {
-            Came::Ended if who == 1 => end.how == How::OutOfMemory,
-            Came::NoFrame if who == 1 => end == facts::faults(SIGSEGV),
+            Came::Ended if whose == Whose::TheProgram => end.how == How::OutOfMemory,
+            Came::NoFrame if whose == Whose::TheProgram => end == facts::faults(SIGSEGV),
             Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::NoFrame | Came::Refused | Came::Part => {

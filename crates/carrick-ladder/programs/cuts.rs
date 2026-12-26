@@ -5,7 +5,7 @@
 //! sigsuspend(2).
 //!
 //! - `cuts` asks what each call answers, with `SA_RESTART` and without, and what the handler finds in its frame meanwhile.
-//! - `cuts pause` asks the same of `pause`, which only x86-64 has.
+//! - `cuts pause` asks the same of `pause` and `poll`, which only x86-64 has.
 //! - `cuts never` asks which calls no signal cuts short, however many come.
 //! - `cuts masks` asks what is held back before a sleep, in its handlers and behind it.
 //! - `cuts news` asks what a handler for SIGCHLD hears about the child, and which one if there are two.
@@ -331,8 +331,10 @@ fn each_call() {
     let news = &raw mut info as u64;
     let none = NONE_AT_ALL;
     let set = &raw const none as u64;
+    let mut list = [0u64; 1];
+    let list = &raw mut list as u64;
     type Arguments<'a> = &'a dyn Fn(&Things) -> [u64; 6];
-    let calls: [(&[u8], u64, Arguments); 7] = [
+    let calls: [(&[u8], u64, Arguments); 8] = [
         (b"read", READ, &|its| [its.empty.out, into, 8, 0, 0, 0]),
         (b"readv", READV, &|its| [its.empty.out, to_read, 1, 0, 0, 0]),
         (b"write", WRITE, &|its| [its.full.into, from, 8, 0, 0, 0]),
@@ -344,6 +346,10 @@ fn each_call() {
         }),
         (b"rt_sigsuspend", RT_SIGSUSPEND, &|_| {
             [set, SET_LEN, 0, 0, 0, 0]
+        }),
+        (b"ppoll", PPOLL, &|its| {
+            its.empty.asks_whether_there_is_something(list);
+            [list, 1, 0, 0, 0, 0]
         }),
         // The last one, because its answer is a number that nobody knows before.
         (b"wait4", WAIT4, &|its| [its.child, 0, 0, 0, 0, 0]),
@@ -368,6 +374,9 @@ fn each_call() {
                 let others = changed(gap) + changed(rest);
                 say(b"      other bytes that it has written ", others);
             }
+            if nr == PPOLL {
+                say_found(list)
+            }
             if answer == EINTR {
                 // The sender has done it, or nobody has.
                 things.come_if_nobody_has();
@@ -387,12 +396,43 @@ impl Things {
     }
 }
 
-/// `pause` has no arguments and no set.
-fn asks_pause() {
+/// `struct pollfd` is a word: the descriptor, what one asks, and in the upper quarter what the kernel has found.
+const LISTS_FOUND: u32 = 48;
+impl Pipe2 {
+    /// Before the call, there is something at the answer's place that no call would find.
+    fn asks_whether_there_is_something(self, list: u64) {
+        const IN: u64 = 1;
+        const UNKNOWN: u64 = 0xa5a5;
+        let one = self.out | IN << 32 | UNKNOWN << LISTS_FOUND;
+        // SAFETY: the caller has the word, and looks at it only through this address.
+        unsafe { (list as *mut u64).write_volatile(one) }
+    }
+}
+fn say_found(list: u64) {
+    // SAFETY: as above.
+    let one = unsafe { (list as *const u64).read_volatile() };
+    say(b"      it has found ", (one >> LISTS_FOUND) as i64)
+}
+
+/// `pause` has no arguments and no set, and `poll` takes no set.
+fn asks_the_old_ones() {
     const PAUSE: u64 = 34;
+    const POLL: u64 = 7;
+    const FOR_EVER: u64 = -1i64 as u64;
     title(b"pause");
     for (sort, flags) in SORTS {
         says(sort, asks(PAUSE, [0; 6], flags, || ()));
+    }
+    title(b"poll");
+    let mut list = [0u64; 1];
+    let list = &raw mut list as u64;
+    for (sort, flags) in SORTS {
+        let pipe = Pipe2::new();
+        pipe.asks_whether_there_is_something(list);
+        let arguments = [list, 1, FOR_EVER, 0, 0, 0];
+        says(sort, asks(POLL, arguments, flags, || pipe.gives()));
+        say_found(list);
+        pipe.close()
     }
 }
 
@@ -555,9 +595,56 @@ fn say_rows(answer: i64) {
 fn suspends(set: u64) -> i64 {
     call(RT_SIGSUSPEND, [&raw const set as u64, SET_LEN])
 }
+const SIGHUP: u64 = 1;
+const SIGINT: u64 = 2;
+/// `ppoll` has its set only for as long as it sleeps: poll(2). What is there wins over a signal, and that goes on waiting.
+fn masks_of_ppoll() {
+    let before = only(SIGHUP) | only(SIGUSR1) | only(SIGUSR2);
+    let pipe = Pipe2::new();
+    let polls = |set: u64| {
+        let mut list = [0u64; 1];
+        let list = &raw mut list as u64;
+        pipe.asks_whether_there_is_something(list);
+        let answer = call(PPOLL, [list, 1, 0, &raw const set as u64, SET_LEN]);
+        say_rows(answer);
+        say_found(list)
+    };
+    title(b"ppoll, and SIGUSR1 has come");
+    send(SIGUSR1);
+    polls(only(SIGINT));
+    title(b"SIGUSR1 has come, and there is something to read");
+    send(SIGUSR1);
+    pipe.gives();
+    polls(only(SIGINT));
+    pipe.takes(8);
+    title(b"SIGUSR1 is still there");
+    polls(only(SIGINT));
+    let me = must(call(GETPID, []));
+    let sends = || {
+        let child = fork();
+        if child == 0 {
+            must(call(KILL, [me, SIGUSR1]));
+            pipe.gives();
+            exit(0)
+        }
+        child
+    };
+    title(b"ppoll holds SIGUSR1 back too. A child sends that, and then something to read");
+    let child = sends();
+    polls(only(SIGINT) | only(SIGUSR1));
+    ended(child, 0);
+    pipe.takes(8);
+    title(b"SIGUSR1 is still there");
+    polls(only(SIGINT));
+    title(b"the same child, but the program itself doesn't hold SIGUSR1 back");
+    block_only(only(SIGHUP));
+    let child = sends();
+    polls(only(SIGINT) | only(SIGUSR1));
+    ended(child, 0);
+    pipe.close();
+    block_only(before)
+}
 fn masks() {
-    const SIGHUP: u64 = 1;
-    const SIGINT: u64 = 2;
     const SIGALRM: u64 = 14;
     const SA_ONSTACK: u64 = 0x0800_0000;
     let before = only(SIGHUP) | only(SIGUSR1) | only(SIGUSR2);
@@ -589,6 +676,7 @@ fn masks() {
     ended(child, 0);
     suspends(!only(SIGUSR2));
     COUNT.store(0, SeqCst);
+    masks_of_ppoll();
     title(b"SIGUSR1's handler has no room for a frame, and SIGSEGV has a handler");
     // `stack_t` for a stack where nobody may write.
     const ONLY_READ: u64 = 1;
@@ -724,7 +812,7 @@ fn main(start: Start) {
         }
         b"pause" => {
             only_on_x86();
-            asks_pause()
+            asks_the_old_ones()
         }
         b"never" => never(),
         b"masks" => masks(),

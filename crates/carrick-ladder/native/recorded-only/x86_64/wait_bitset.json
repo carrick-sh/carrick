@@ -1,0 +1,30 @@
+{
+  "program": "wait_bitset",
+  "arch": "x86_64",
+  "program_sha256": "fc3fe7a82769482215b44f8a3b4b5ee28880dea3f4340c3eb0e7301c52ee1892",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 280,
+  "stdout_sha256": "f2adeda80d5e2f73df4e468891a8f7bf7fbddff8ff19089c523c1d0027ee2d31",
+  "stdout": "WAIT_BITSET\n  another value -11\n  joined 0\nWAIT_BITSET | PRIVATE\n  another value -11\n  joined 0\nWAIT_BITSET | CLOCK_REALTIME\n  another value -11\n  joined 0\nWAIT_BITSET | PRIVATE | CLOCK_REALTIME\n  another value -11\n  joined 0\nbad addresses\n  unaligned -22\n  null -14\n  kernel -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "93dc90cd7f7f78d4b1a7e219c214ae6dd59d1c952a63019a43a50b9b4b16965f",
+    "noticed": [
+      1,
+      9,
+      56,
+      202
+    ],
+    "unnoticed": []
+  }
+}

@@ -67,6 +67,13 @@ impl<T: Record, S: Sys> LongList<T, S> {
         }
         Ok(LongList { range, pages })
     }
+    /// The record of a list that has only one.
+    pub(crate) fn only_one(&mut self) -> Option<&mut T> {
+        if self.range.len() != size_of::<T>() {
+            return None;
+        }
+        self.pages.get_mut(&Nth(0))?.first_mut()
+    }
     /// One page after the other, and where in the program it came from.
     pub(crate) fn each_page(
         &mut self,

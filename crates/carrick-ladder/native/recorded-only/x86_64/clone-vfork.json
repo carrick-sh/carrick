@@ -1,11 +1,11 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "eedad8b7ae9825a58b1e7542aa77bea1af12d9c32e80aa1ca17dc192678e2186",
+  "program_sha256": "be77810c89a08a128d57dfdf71da741f1ef86bade7bd1bd10276eaf8f5dee605",
   "args": [
     "vfork"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 284,
-  "stdout_sha256": "21a3d17afe51fd6a474edb12352b6930f94f00f738b5de1bb2d20ae3f3b78bd2",
-  "stdout": "CLONE_VFORK. Its child takes a while\n  its child is through with it 1\n  the same with CLONE_VM 1\n  its child runs another program after a while\n    it's through with this one 1\n    it hasn't ended 0\n  another thread goes on meanwhile. The child waits for it\n    the thread has said 3\n",
+  "stdout_bytes": 652,
+  "stdout_sha256": "186fab7fd67ff6b42b375478ac7ca7474ff1ae046be3a9a4c9b63b6da4fad9b6",
+  "stdout": "CLONE_VFORK. Its child takes a while\n  its child is through with it 1\n  the same with CLONE_VM 1\n  its child runs another program after a while\n    it's through with this one 1\n    it hasn't ended 0\n  another thread goes on meanwhile. The child waits for it\n    the thread has said 3\n  its child has a thread, and leaves alone\n    its thread is through before this one goes on 0\n    the child has ended 0\n  its child has a thread, and that leaves alone\n    the child is through before this one goes on 1\n  a process waits for its child, and another thread of it says 7 with `exit_group`\n    its end 1792\n    its child goes on, and has another parent 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "91552382a8b3f7fd6100e2e23874333bea50b523f2d82c989db920ba2fa19cb9",
+    "by_sha256": "47177752819afba74b6cf5739c54ba94f759194b6a4c6d1c76ffaf569da08574",
     "noticed": [
       0,
       1,
@@ -31,6 +31,7 @@
       56,
       59,
       61,
+      110,
       202,
       292,
       293

@@ -55,7 +55,7 @@ carrick_wire::mistakes! {
         says "one of these has another answer"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
-        "carrick-ladder storm" says "not how this one ended: 1",
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "not how this one ended: 1",
         "carrick-ladder thousand" says "children that ended with their own code: 0"];
     /// A child asks for its parent's number, and hears that this is outside its container.
     NobodyHasAParent => [
@@ -77,4 +77,19 @@ carrick_wire::mistakes! {
     /// `clone` has no memory for `CLONE_PARENT_SETTID`, ends its caller, and still answers the call.
     ADyingCloneStillAnswers => ["carrick-ladder a_clone_may_end_its_caller"
         says "nobody has said that this may come of it"];
+    /// A new thread has the thread pointer of the one that has made it, though it asked for another.
+    ASiblingHasItsMakersThreadPointer => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "how the first thread ended"];
+    /// A new thread runs before its number is where its maker wants it. So it may not find itself there.
+    ANumberIsWrittenTooLate => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "a thread runs before its number is there"];
+    /// `gettid` says the process's number to each of its threads.
+    EveryThreadHasTheProcessesNumber => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "how the first thread ended"];
+    /// A new thread has its number, and then the kernel has no memory for it. Nobody else gets that number again.
+    FailedThreadKeepsTheNumber => ["carrick-ladder threads::a_clone_without_memory_is_refused"
+        says "are out after a fork has failed"];
+    /// `clone` for a thread always answers EAGAIN, so a program that can fall back to one thread still succeeds without making any.
+    AThreadCloneSaysAgain => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
+        says "a thread runs before its number is there"];
 }

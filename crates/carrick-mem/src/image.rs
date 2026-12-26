@@ -57,9 +57,9 @@ impl ImageBytes {
         let all = unsafe { slice::from_raw_parts(all, index(len)) };
         Some(ImageBytes { first, all })
     }
-    /// The same one, and not only one with the same bytes.
-    pub(crate) fn is(&self, other: &ImageBytes) -> bool {
-        self.first == other.first
+    /// Its first page. No other image of this machine has that, and one with the same bytes is another one.
+    pub(crate) fn first(&self) -> Frame {
+        self.first
     }
     /// Another one for each image of this machine: the number of its first block of 2 MiB in the area for images, from 1 on.
     /// So it's at most 8,192, and says nothing about where the area is.

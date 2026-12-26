@@ -342,6 +342,7 @@ pub trait State: Send + 'static {
     type Want: Copy + Debug + Send;  type Got: Send;  const NAME: &'static str;  const FIFO: bool = false;
     fn ready(&self, want: &Self::Want) -> bool;  // may look only at `self` and `want`
     fn take(&mut self, want: &Self::Want) -> Self::Got;
+    fn is_over(&self) -> bool { false }  // nobody who still waits can be `ready` any more, so nobody looks at the rest
 }
 impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `Drain`
     pub fn with<H: Level, R>(&self, at: &mut At<H>, f: impl FnOnce(&mut T, &mut At<L>) -> R) -> R;  // then grants
@@ -387,7 +388,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 - *A thread tries briefly for a busy sleeping lock before it joins the queue.* Without that, contended locks were 3 to 93 times slower than `std`. It tries only while nothing else is ready on its CPU, and takes the lock only if nobody is queued, so first come, first served still holds.
 - *Parking must release, and claiming and posting must acquire.* A thread's saved registers reach the next CPU through its word, not through the run queue's lock.
 
-**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2). **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once,** because the host may have stopped them. `core.md` 5.2 says what follows from that, and what doesn't.
+**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2). It will come, so nothing new may rest on there being only one. [SLICE4.md](SLICE4.md), 3.5, has the three places that do. **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once,** because the host may have stopped them. `core.md` 5.2 says what follows from that, and what doesn't.
 
 `At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one. Nor can it be lent from "no spinlock" to a spinlock's level: under one lock, that level says the lock is held already.
 
@@ -742,7 +743,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **One kernel lock: yes, from slice 1, behind the same gates.** Programs still run on every CPU. While everything else is new, there are no two locks to take in the wrong order, and moves and waits across several gates have fewer interleavings to prove. Splitting is cheap only because the ranks are in the signatures from the first day. #4403 already checks the gates with separate locks.
 
-*Split when,* on 8 CPUs, the stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. Run queues first, then gates, then memory. I expect that in slice 4 or 5.
+*Split when,* on 8 CPUs, the stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. I expect that in slice 4 or 5. What goes first is measured: the free frames, and then what the counts by level say ([SLICE4.md](SLICE4.md), 3.5).
 
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 
@@ -808,7 +809,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 `/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
 
-Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, a handler for a signal that somebody sends runs from slice 3 on and one for a fault from slice 5 on, `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
+Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, a handler for a signal that somebody sends runs from slice 3 on and one for a fault from slice 5 on, `poll` waits for one descriptor from slice 3 on and for several from slice 5 on, and `fcntl` locks records from slice 7 on.
 
 **The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first. **Everything but `rseq` is on** unless somebody says otherwise: slice 4 writes that, and until then each C library would ask for it in vain at the start of each program, and be counted.
 
