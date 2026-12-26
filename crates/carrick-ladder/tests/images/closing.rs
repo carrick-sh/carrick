@@ -529,7 +529,7 @@ struct Line {
     aarch64: Option<Cost>,
 }
 /// glibc has its `memcpy` and the like several times, for older and newer CPUs, each in another page. So how many pages a program
-/// touches would depend on the CPU that it runs on: with AVX hidden, perl had 559 faults and not 554. With this each CPU takes the
+/// touches would depend on the CPU that it runs on: with AVX hidden, perl had 5 faults more. With this each CPU takes the
 /// plainest. The manual of glibc has it under "Hardware Capability Tunables".
 fn the_plainest() -> &'static str {
     match host() {
@@ -548,6 +548,7 @@ fn the_plainest() -> &'static str {
 ///   is each page that it reads first and writes later. perl has two more of each than the others here.
 /// - A program's own arguments cost nothing here.
 /// - Frames are for what a program writes, and for its tables, its lists and its stack. perl writes more, and it has more libraries.
+///   It also goes through new memory in order. So a touch brings several pages there, and four of them it never uses.
 ///
 /// A `fork` is in all of them but the first, and `(:)` has nothing else.
 const COSTS: [Line; 8] = [
@@ -632,10 +633,10 @@ const COSTS: [Line; 8] = [
         does: "PERL_HASH_SEED=0 perl -e 1",
         x86_64: Some(Cost {
             calls: 172,
-            faults: 559,
+            faults: 513,
             flushes: 10,
             copied: 32,
-            frames: 120,
+            frames: 124,
         }),
         aarch64: None,
     },
