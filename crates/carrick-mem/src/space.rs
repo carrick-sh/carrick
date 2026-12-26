@@ -2423,7 +2423,7 @@ impl<S: Sys> Space<S> {
         has: &mut Supplies<S>,
     ) -> Result<Frame, NotYet> {
         const NO: NotYet = NotYet::Never(TouchError::Fault);
-        if layout.moves.is_some_and(|moves| moves.has(va)) && !wrong!(ATouchMeetsAMove) {
+        if layout.moves.as_ref().is_some_and(|moves| moves.has(va)) && !wrong!(ATouchMeetsAMove) {
             return Err(NotYet::AChangeIsOver);
         }
         let (start, mapping) = layout.at(va).ok_or(NO)?;
