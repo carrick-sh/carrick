@@ -860,7 +860,8 @@ fn a_case_that_somebody_left_behind_is_an_error() {
     ]);
     by_hand
         .env("CARRICK_CASE", "heirs")
-        .env_remove("CARRICK_ALONE");
+        .env_remove("CARRICK_ALONE")
+        .env_remove("CARRICK_PLANTED");
     let left_behind = watch(by_hand, LONG);
     assert_eq!(left_behind.how, How::Failed, "{}", left_behind.said);
     let why = "CARRICK_CASE is \"heirs\", and this run plants no mistake";
