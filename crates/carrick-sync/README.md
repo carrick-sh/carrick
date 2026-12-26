@@ -88,8 +88,8 @@ call `granted` while the first call is still finishing. So it enrols last.
   cause trouble. Only the idle check opens the lock without that: it reports what is wrong and goes on. The
   check touches no atomic, so it gives the model no more orders to try.
 - **Many at one gate** (`src/gate/looks.rs`): a thousand wait, and the tests count whom somebody looks at. A
-  wake of one looks at one, and a clock's time finds its place in a balanced tree (`src/tree.rs`). The
-  same file lets threads come, go and be told in random orders, and compares each queue with a simple list.
+  wake of one looks at one. The same file lets threads come, go and be told in random orders, and compares
+  each queue with a simple list.
 - **Planted mistakes** (`src/mistakes.rs`) show that the scenarios can fail. Each names the scenarios that
   must notice it, and what they say then. `scripts/mistakes.sh` plants them all, one at a time.
 - **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs

@@ -34,7 +34,6 @@ pub mod mistakes;
 mod node;
 mod on_cpu;
 mod platform;
-mod tree;
 mod word;
 
 pub use drain::*;

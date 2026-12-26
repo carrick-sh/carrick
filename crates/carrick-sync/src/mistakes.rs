@@ -105,7 +105,9 @@ carrick_wire::mistakes! {
     LifoQueue => [
         "carrick-sync model::threads::many::served_in_order" says "a thread sleeps for ever",
         "carrick-ladder a_second_change_waits_for_one_that_gives_way"
-            says "the third one comes last"];
+            says "the third one comes last",
+        "carrick-sync gate::looks::futexes_do_as_a_list_does"
+            says "and should be"];
     /// A FIFO gate skips a first waiter that isn't ready yet.
     FifoSkipsFirst => ["carrick-sync model::threads::many::first_in_line_is_served_first"
         says "I10: the second in line overtook the first"];
@@ -150,7 +152,9 @@ carrick_wire::mistakes! {
         says "a thread sleeps for ever"];
     /// A requeue comes to the waiters that it has just put at the end of the same queue.
     RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
-        says "I9: a waiter was moved more than once"];
+        says "I9: a waiter was moved more than once",
+        "carrick-sync gate::looks::futexes_do_as_a_list_does"
+            says "how many have moved"];
     /// A requeue ends at the waiter that was the last one, but only if that one moves too.
     TheLastWaiterMustMove => ["carrick-sync model::threads::many::requeue_to_the_same_word"
         says "I9: a waiter was moved more than once"];
@@ -227,20 +231,6 @@ carrick_wire::mistakes! {
             says "[5, 5, 5, 5]",
         "carrick-sync gate::looks::clocks_do_as_a_list_does"
             says "and should be"];
-    /// A time that comes later than somebody's looks for its place among those that come before that one, and the other way round.
-    ATimeTakesTheWrongSide => [
-        "carrick-sync model::objects::many::timers_in_any_order"
-            says "I2: a clock's queue is out of order",
-        "carrick-sync gate::looks::clocks_do_as_a_list_does"
-            says "and should be"];
-    /// The tree of a clock's times grows on one side only, and then it's no better than the list.
-    NobodyTurnsTheTree => ["carrick-sync gate::looks::a_time_finds_its_place" says "looks for a new time"];
-    /// Two places in the tree change their spots, and whoever was between them is in it no more.
-    ATurnLosesWhoeverIsBetween => ["carrick-sync gate::looks::clocks_do_as_a_list_does"
-        says "the tree has others than the queue"];
-    /// A thread has left the clock's queue, and is still in its tree.
-    WhoeverLeavesStaysInTheTree => ["carrick-sync gate::looks::clocks_do_as_a_list_does"
-        says "the tree has others than the queue"];
     /// Not in this crate: a personality that looks at its signals, and then clears the alert.
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];
