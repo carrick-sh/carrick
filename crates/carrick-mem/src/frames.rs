@@ -2193,6 +2193,7 @@ struct Gone<S: Sys> {
 impl<S: Sys> Gone<S> {
     fn of(&self, whose: Whose) -> &S::U64 {
         match whose {
+            _ if wrong!(OneNoteHidesTheOther) => &self.thread,
             Whose::AThreads => &self.thread,
             Whose::ASpaces => &self.space,
         }

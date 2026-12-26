@@ -2062,6 +2062,9 @@ impl<S: Sys> Space<S> {
                 if failed.is_none() {
                     failed = self.copies_on(at, me, layout, &mut half, &mut old).err();
                     if half.lacks_place || failed.is_none() && half.next.is_some() {
+                        if half.lacks_place && wrong!(AForkThatLooksSaysNothing) {
+                            layout.is_forking = false
+                        }
                         return false;
                     }
                     // It ends here, also after a kill. Not before every CPU knows of the entries that did change. A second fork
