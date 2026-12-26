@@ -320,12 +320,18 @@ fn a_loop_reads_all_of_a_pipeline() {
         }
     })
 }
-/// An embedder hands in one line after another, and each only once the shell has asked for it. The host hears of that: then a second
-/// request is out for each line, behind the one with what the shell has said.
+/// An embedder hands in one line after another, and each only once the shell has asked for it. Nobody tells the host what a request is
+/// for, but their number is exact. [`BEFORE_IT_RUNS`] of them have nothing to do with the shell. Then there are two for each line: what the
+/// shell has said last, and that it wants more. While it waits for that, there is no other.
 #[test]
 #[ignore = "it may ask a registry on the internet"]
 fn a_loop_waits_for_the_embedder() {
     const LOOP: &str = "echo ready; while read x; do echo \"<$x>\"; done; echo over";
+    /// Two ask what there is to do, three open the shell's streams, and one says that it's loaded. `hello_makes_exactly_these_requests`
+    /// has them too.
+    const BEFORE_IT_RUNS: u64 = 6;
+    /// The last word, the shell's end, and its three streams close.
+    const AT_THE_END: u64 = 5;
     alone(|| {
         for image in Official::ALL {
             let packed = packed(image);
@@ -341,12 +347,13 @@ fn a_loop_waits_for_the_embedder() {
                 let has_asked = |times: u64| {
                     waits(&machine, || {
                         thread::yield_now();
-                        machine.count_so_far(Count::Request) >= 2 * times
+                        machine.count_so_far(Count::Request) >= BEFORE_IT_RUNS + 2 * times
                     })
                 };
-                for (n, line) in (1..).zip(["one", "two", "three"]) {
+                // Each with one write. If its end came later, the shell would ask once more for that.
+                for (n, line) in (1..).zip([b"one\n".as_slice(), b"two\n", b"three\n"]) {
                     has_asked(n);
-                    writeln!(into, "{line}").expect("the shell still reads")
+                    into.write_all(line).expect("the shell still reads")
                 }
                 has_asked(4);
                 drop(into);
@@ -357,7 +364,9 @@ fn a_loop_waits_for_the_embedder() {
                 };
                 let what = format!("{image:?} on {cpus} CPUs");
                 says(&ends(&machine, running), &want, &what);
-                stop(machine);
+                // One more somewhere, and a line could go in before the shell has asked.
+                let requests = stop(machine).kernel[Count::Request as usize];
+                assert_eq!(requests, BEFORE_IT_RUNS + 2 * 4 + AT_THE_END, "{what}");
             }
         }
     })
