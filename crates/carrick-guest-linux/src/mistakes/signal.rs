@@ -88,6 +88,12 @@ carrick_wire::mistakes! {
     ChildrenEndUnheard => ["carrick-ladder a_handler_hears_of_a_childs_end" says "a handler for SIGCHLD"];
     /// Two children end while their parent holds SIGCHLD back. There is one signal, and it says that the second one has ended.
     TheLastChildCounts => ["carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended"];
+    /// A program has ignored the signal of a child that ended, and sends itself another SIGCHLD later. That one tells of the child.
+    AnIgnoredChildIsStillNews => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
+        says "it has ignored SIGCHLD in between: how the parent ended"];
+    /// A child has ended, and a program sends itself SIGCHLD with `tkill`. That one comes first, and tells of the child.
+    EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
+        says "it sends SIGCHLD to the thread: how the parent ended"];
     /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
     ASleepOverWhatWaits => [
         "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",
