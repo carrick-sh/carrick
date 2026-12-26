@@ -8,7 +8,7 @@
 //! - A call that may say ENOMEM says so once, at one of the times when it comes.
 //! - A child is killed before one of the calls that it makes.
 //!
-//! A small program loses each of its calls like this, and any other as many as there is [time](TIME) for.
+//! A small program loses each of its calls like this, and any other as many as there is time for: a minute for each case.
 //!
 //! **What this can't see:** a child that dies while it computes, or that makes no call but its last one. And memory that is missing for
 //! good.
@@ -295,7 +295,9 @@ mod tests {
                     Does::NoMemory { call: 1, time } => of_write.push(time),
                     Does::NoMemory { call: 57, time } => of_fork.push(time),
                     Does::Kills { time } => kills.push(time),
-                    other => panic!("nobody asked for that: {other:?}"),
+                    Does::Nothing | Does::Without(_) | Does::NoMemory { .. } => {
+                        panic!("nobody asked for that: {does:?}")
+                    }
                 }
             }
             (of_write, of_fork, kills)
