@@ -261,8 +261,13 @@ mod tests {
     use super::*;
     use crate::{link::fake::Kernel, reactor::dont_block};
     use std::{
+        ffi::{CStr, OsStr},
         io::{PipeWriter, Write, pipe},
-        os::fd::OwnedFd,
+        os::{
+            fd::{FromRawFd, OwnedFd, RawFd},
+            unix::ffi::OsStrExt,
+        },
+        path::PathBuf,
         thread::{self, JoinHandle},
         time::{Duration, Instant},
     };
@@ -272,6 +277,52 @@ mod tests {
     fn lent() -> (Arc<Loan>, PipeWriter) {
         let (reader, writer) = pipe().unwrap();
         (Loan::of(File::from(OwnedFd::from(reader))), writer)
+    }
+    #[cfg(target_os = "linux")]
+    fn pty_slave_path(master: RawFd) -> PathBuf {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: `master` is an open pseudoterminal master and `buf` has `buf.len()` bytes.
+        let rc = unsafe { libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(rc, 0, "ptsname_r: {}", io::Error::last_os_error());
+        // SAFETY: `ptsname_r` succeeded and NUL-terminated `buf`.
+        let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        PathBuf::from(OsStr::from_bytes(name.to_bytes()))
+    }
+    #[cfg(target_os = "macos")]
+    fn pty_slave_path(master: RawFd) -> PathBuf {
+        let mut buf = [0u8; 128];
+        // SAFETY: `master` is an open pseudoterminal master and `TIOCPTYGNAME` writes a NUL-terminated path into 128 bytes.
+        let rc = unsafe {
+            libc::ioctl(
+                master,
+                libc::c_ulong::from(libc::TIOCPTYGNAME),
+                buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "TIOCPTYGNAME: {}", io::Error::last_os_error());
+        let name = CStr::from_bytes_until_nul(&buf).unwrap();
+        PathBuf::from(OsStr::from_bytes(name.to_bytes()))
+    }
+    /// A pseudoterminal master from `posix_openpt` and its open slave.
+    fn lent_pty() -> (Arc<Loan>, File) {
+        // SAFETY: `posix_openpt` opens a fresh pseudoterminal master and returns a new fd or -1.
+        let raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(raw >= 0, "posix_openpt: {}", io::Error::last_os_error());
+        // SAFETY: `raw` is a valid, newly opened file descriptor owned by us.
+        let master = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        let fd = master.as_raw_fd();
+        // SAFETY: `fd` is an open pseudoterminal master owned by `master`.
+        let granted = unsafe { libc::grantpt(fd) };
+        assert_eq!(granted, 0, "grantpt: {}", io::Error::last_os_error());
+        // SAFETY: `fd` is an open pseudoterminal master owned by `master`.
+        let unlocked = unsafe { libc::unlockpt(fd) };
+        assert_eq!(unlocked, 0, "unlockpt: {}", io::Error::last_os_error());
+        let slave = File::options()
+            .read(true)
+            .write(true)
+            .open(pty_slave_path(fd))
+            .unwrap();
+        (Loan::of(master), slave)
     }
     /// As another program has it.
     fn again(one: &Loan) -> Arc<Loan> {
@@ -528,6 +579,38 @@ mod tests {
         lending.has(3, b"");
         tap.read(&same, &mut Vec::new());
         lending.has(4, b"");
+    }
+    /// Two terminals opened through `/dev/ptmx` share a device and inode number on Linux, yet are separate inputs. Bytes for the
+    /// second must go to the second while the first goes on waiting.
+    #[test]
+    fn two_terminals_from_ptmx_are_not_one() {
+        let mut lending = Lending::new();
+        let ((first, mut first_slave), (second, mut second_slave)) = (lent_pty(), lent_pty());
+        lending.recv(1, &first);
+        lending.recv(2, &second);
+        second_slave.write_all(b"second").unwrap();
+        let Some(heard) = lending.kernel.hears_within(Duration::from_secs(2)) else {
+            // Unblock the tap thread if it hung reading from the first terminal, so the test ends cleanly.
+            let hung = !lending.tap.end();
+            drop(first_slave.write_all(b"x"));
+            drop(second_slave.write_all(b"x"));
+            drop((first_slave, second_slave));
+            if let Some(thread) = lending.thread.take() {
+                drop(thread.join());
+            }
+            panic!("the second terminal hung behind the first (reading={hung})");
+        };
+        assert_eq!(
+            heard,
+            (2, 6, None),
+            "the second terminal didn't get its bytes"
+        );
+        assert_eq!(lending.kernel.stream(2, 16).holds(0, 6), b"second");
+        lending.has_looked();
+        assert_eq!(lending.kernel.hears_within(Duration::ZERO), None);
+        first_slave.write_all(b"first").unwrap();
+        lending.has(1, b"first");
+        lending.ends()
     }
     /// A program has gone while it waited. Whatever comes after that isn't ours to take.
     #[test]
