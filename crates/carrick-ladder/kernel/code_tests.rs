@@ -104,14 +104,38 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
         let space = Active::own(cx);
         let at = map(cx, &space, None, PAGES, WRITE).expect("room");
         let last = page(at, PAGES - 1);
+        // A PROBE, NOT A TEST: the same code at the start of each of the page's 64 lines. It counts what is old and never fails.
+        const LINES: usize = PAGE / 64;
         let mut code = [0; 8];
         code.copy_from_slice(bytes_of(&says(n)));
-        put(cx, &space, last.get(), &mut code).expect("it may be written");
+        for line in 0..LINES {
+            put(cx, &space, last.get() + 64 * line as u64, &mut code).expect("it may be written");
+        }
         for rights in [None, Some(RUN)] {
             protect(cx, &space, range(at, PAGES), rights).expect("it's mapped");
         }
         let says = (Trap::Syscall { imm: 0 }, u64::from(n));
-        assert_eq!(run(last), says, "a CPU ran old code");
+        // Has this CPU run code in this frame before?
+        static RAN: [AtomicU32; 1 << 15] = [const { AtomicU32::new(0) }; 1 << 15];
+        let frame = space
+            .frame_of(&mut cx.at, &cx.me, last)
+            .expect("it's there");
+        let mine = 1 << cx.cpu.0;
+        let had = RAN[(frame.0 - cx.free.start.0) as usize].fetch_or(mine, SeqCst) & mine != 0;
+        let out = &cx.shared.out;
+        out[0].fetch_add(u64::from(had), Relaxed);
+        let (mut old, mut is_first) = (0u64, 0);
+        for line in 0..LINES {
+            if run(va(last.get() + 64 * line as u64)) != says {
+                old |= 1 << line;
+                is_first |= u64::from(line == 0)
+            }
+        }
+        out[1].fetch_add(u64::from(old != 0), Relaxed);
+        out[2].fetch_add(is_first, Relaxed);
+        out[3].fetch_add(u64::from(old.count_ones()), Relaxed);
+        out[4].fetch_or(old, Relaxed);
+        out[5].fetch_add(u64::from(old == u64::MAX), Relaxed);
         drop(space);
         cx.drain();
 

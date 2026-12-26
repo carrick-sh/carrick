@@ -56,7 +56,11 @@ fn passes(test: &str, rounds: u32) -> End {
 
 #[test]
 fn code_runs_whichever_way_it_comes() {
-    passes("code_runs_whichever_way_it_comes", 5_000);
+    let end = passes("code_runs_whichever_way_it_comes", 5_000);
+    let [had, some, first, lines, which, all, ..] = end.out;
+    println!(
+        "of 10000 rounds: in {had} this CPU had run code in the page's frame before; in {some} some line was old, in {first} the first line, in {all} all 64; {lines} old lines in all; lines that were ever old: {which:#018x}"
+    );
 }
 #[test]
 fn code_runs_once_it_may() {

@@ -1371,6 +1371,13 @@ impl<S: Sys> Space<S> {
     pub fn is_active(&self) -> bool {
         S::A::cpu().space() == (&raw const *self).cast()
     }
+    /// TRACE ONLY.
+    pub fn frame_of(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, va: UserVa) -> Option<Frame> {
+        let done: Result<_, Killed> = self
+            .layout
+            .read(at, me, |layout, _| Ok(layout.front.slot(va).frame()));
+        done.ok().flatten()
+    }
     pub(crate) fn root(&self) -> &<S::A as Arch>::Root {
         &self.root
     }
