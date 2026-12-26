@@ -17,8 +17,11 @@ use carrick_wire::{Writer, wrong};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString},
+    fmt::Display,
     iter,
     sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// More than any program of the list writes, but for the timed ones.
@@ -31,6 +34,51 @@ pub fn watched(machine: Machine) -> Machine {
     carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
     carrick_bare::step();
     machine
+}
+/// Until something is so that the kernel tells nobody, such as that every CPU sleeps. A test looks into the machine's memory for that.
+///
+/// If the machine stops meanwhile, this hears of it at once. It never says that something hasn't come, if there's nobody left whom
+/// it could come from: the error is what the kernel has said (#5006). `is_late` says for how long or since when the machine has gone on
+/// for nothing, once that is too much: [`within`], or a [`GetsOn`](crate::gets_on::GetsOn). Then it is ended here, and the error
+/// says how it stood.
+pub fn until<Late: Display>(
+    machine: &Machine,
+    mut is_late: impl FnMut() -> Option<Late>,
+    mut ready: impl FnMut() -> bool,
+) -> Result<(), String> {
+    while !ready() {
+        let late = is_late();
+        if (late.is_some() || !wrong!(NobodyLooksWhetherItRuns))
+            && let Some(why) = machine.over_by_now()
+        {
+            return Err(last_words(why));
+        }
+        if let Some(late) = late {
+            let why = last_words(machine.give_up());
+            return Err(format!("the machine still ran {late}. {why}"));
+        }
+        thread::yield_now()
+    }
+    Ok(())
+}
+/// For [`until`]: from now on it may take so long.
+pub fn within(limit: Duration) -> impl FnMut() -> Option<String> {
+    let since = Instant::now();
+    move || (since.elapsed() > limit).then(|| format!("after {limit:?}"))
+}
+/// What a machine says that is no good any more: the kernel's own words, if there are any.
+pub fn last_words(why: Error) -> String {
+    let Error::Kernel(wreck) = why else {
+        return format!("the machine is no good any more: {why:?}");
+    };
+    if wreck.crashes.is_empty() {
+        return format!("no CPU has stopped: {wreck}");
+    }
+    let why = wreck.crashes.iter().map(|crash| crash.why.as_str());
+    format!(
+        "the kernel gives up: {}",
+        why.collect::<Vec<_>>().join("; ")
+    )
 }
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")

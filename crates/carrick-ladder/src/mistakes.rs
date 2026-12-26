@@ -343,6 +343,13 @@ carrick_wire::mistakes! {
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
+    /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
+    NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
+        says "it heard that the machine has stopped only after"];
+    /// The lint for large frames lets every one pass. The tree looks clean, until some thread is deep in the kernel.
+    AnyFrameWillDo => ["carrick-ladder a_large_frame_is_named" says "a large frame passes on x86-64"];
+    /// The compiler no longer writes how large the frames are. So the lint has none to look at, and that looks clean too.
+    ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
