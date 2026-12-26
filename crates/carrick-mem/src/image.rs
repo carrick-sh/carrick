@@ -98,18 +98,12 @@ const BITS: usize = u64::BITS as usize;
 #[derive(Clone, Copy)]
 pub struct ImagePage {
     frame: Frame,
-    /// The word with its bit, and a mask with only that one. A page of the kernel's own file has none, and is published for each
-    /// program: that is one page for each.
-    ///
-    /// Bare: the mask of a word of bits.
-    published: Option<(&'static AtomicU64, u64)>,
+    /// A page of the kernel's own file has none, and so no bit. It's published for each program: that is one page for each.
+    image: Option<&'static Known>,
 }
 impl ImagePage {
     pub(crate) fn of_the_kernel(frame: Frame) -> ImagePage {
-        ImagePage {
-            frame,
-            published: None,
-        }
+        ImagePage { frame, image: None }
     }
     pub fn frame(self) -> Frame {
         self.frame
@@ -119,7 +113,7 @@ impl ImagePage {
     /// The bit comes behind the step. So whoever finds it knows that every CPU has heard of this code, and whoever comes at the same
     /// moment and doesn't find it does the step once more.
     pub(crate) fn publish<S: Sys>(self) {
-        let Some((word, own)) = self.published else {
+        let Some((word, own)) = self.its_bit() else {
             return S::A::publish_code(self.frame);
         };
         let is_done = word.load(Acquire) & own != 0;
@@ -130,6 +124,13 @@ impl ImagePage {
             S::A::publish_code(self.frame);
             word.fetch_or(own, Release);
         }
+    }
+    /// Bare: a word of bits, and a mask with only this page's.
+    fn its_bit(self) -> Option<(&'static AtomicU64, u64)> {
+        let image = self.image?;
+        let nr = self.frame.0.checked_sub(image.first.0)?;
+        let word = image.published.get(index(nr) / BITS)?;
+        Some((word, 1 << (nr % BITS as u64)))
     }
 }
 
@@ -219,11 +220,9 @@ impl ImageBytes {
         if !inside {
             return None;
         }
-        let nr = at / PAGE as u64;
-        let (word, bit) = (index(nr) / BITS, nr % BITS as u64);
         Some(ImagePage {
-            frame: Frame(self.0.first.0 + nr),
-            published: Some((self.0.published.get(word)?, 1 << bit)),
+            frame: Frame(self.0.first.0 + at / PAGE as u64),
+            image: Some(self.0),
         })
     }
     /// Behind the file's end, its last page has zeros. In a damaged image there may be something else, such as another file, and
