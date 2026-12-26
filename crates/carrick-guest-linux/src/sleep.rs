@@ -1,0 +1,148 @@
+//! Sleeping until a time comes: nanosleep(2) and clock_nanosleep(2). What sleeps until something happens is with that, and `pause` with the
+//! signals.
+//!
+//! Each declaration has its call's arguments in the order of its man page.
+use crate::{
+    Place, PlaceOrNull, arguments,
+    linux::{Early, LinuxThread},
+    signal::{Cut, until_a_signal, waits},
+};
+use carrick_kernel::{Cx, Moment};
+use carrick_linux_abi::{ClockId, Errno, SleepTime, TimeSpec};
+use carrick_mem::Sys;
+use carrick_sync::{Ended, Until, wait_any};
+use carrick_wire::{WallTime, stop, wrong};
+use core::time::Duration;
+
+arguments! {
+    pub(crate) struct NanosleepArgs {
+        time: Place<TimeSpec>,
+        left: PlaceOrNull<TimeSpec>,
+    }
+    pub(crate) struct ClockNanosleepArgs {
+        clock: ClockId | EINVAL,
+        means: SleepTime,
+        time: Place<TimeSpec>,
+        left: PlaceOrNull<TimeSpec>,
+    }
+}
+/// nanosleep(2). A bad place for the time (EFAULT) comes before a bad time (EINVAL).
+pub(crate) fn nanosleep<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: NanosleepArgs,
+) -> Result<(), Early> {
+    let time = asked(cx, args.time.read())?;
+    let until = cx.kernel().moment_after(time);
+    sleeps(cx, me, until, args.left.read(), time)
+}
+/// What a sleep goes by. The two clocks go equally fast, so that makes a difference only for a time until when.
+enum By {
+    SinceZero,
+    TheWall,
+}
+/// clock_nanosleep(2). Linux's order: whether there is such a clock (EINVAL), whether anybody can sleep by it (EOPNOTSUPP), and then the
+/// time as in `nanosleep`. After a time until when, nobody hears what is left.
+///
+/// If the wall clock is set while somebody sleeps by it, Linux wakes them by the new time. Nobody can set it here.
+pub(crate) fn clock_nanosleep<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ClockNanosleepArgs,
+) -> Result<(), Early> {
+    let (by, wakes_the_machine) = match args.clock.read()? {
+        ClockId::Realtime | ClockId::Tai => (By::TheWall, false),
+        ClockId::Monotonic | ClockId::Boottime => (By::SinceZero, false),
+        ClockId::RealtimeAlarm => (By::TheWall, true),
+        ClockId::BoottimeAlarm => (By::SinceZero, true),
+        ClockId::ThreadCpuTime
+        | ClockId::MonotonicRaw
+        | ClockId::RealtimeCoarse
+        | ClockId::MonotonicCoarse
+            if !wrong!(AnyClockWakesSomebody) =>
+        {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        ClockId::MonotonicRaw
+        | ClockId::RealtimeCoarse
+        | ClockId::MonotonicCoarse
+        | ClockId::ThreadCpuTime => (By::SinceZero, false),
+        // Something has to ring when a process has worked for so long. The timers of slice 5 need that too.
+        ClockId::ProcessCpuTime | ClockId::CpuTimeOfOne => return Err(Early::Unwritten),
+    };
+    let time = asked(cx, args.time.read())?;
+    // Whoever wants to wake a machine that sleeps needs CAP_WAKE_ALARM, and a container's root hasn't got that: capabilities(7).
+    if wakes_the_machine {
+        return Err(Errno::EPERM.into());
+    }
+    match args.means.read() {
+        SleepTime::HowLong => {
+            let until = cx.kernel().moment_after(time);
+            sleeps(cx, me, until, args.left.read(), time)
+        }
+        SleepTime::UntilWhen => {
+            let until = match by {
+                By::SinceZero => Moment::since_zero(time),
+                By::TheWall => {
+                    let wall = WallTime(0).saturating_add(time);
+                    cx.kernel().moment_on_the_wall(wall)
+                }
+            };
+            let nobody_hears = wrong!(AnAbsoluteSleepSaysWhatIsLeft);
+            let left = args.left.read().filter(|_| nobody_hears);
+            sleeps(cx, me, until, left, time)
+        }
+    }
+}
+/// restart_syscall(2). When a thread is stopped in a sleep and goes on, Linux makes it call this, and then it sleeps for what was left. Here
+/// it stays in its call all the time, so nothing is ever left to go on with. Linux answers the same to a program that calls it by itself.
+pub(crate) fn restart_syscall() -> Result<(), Early> {
+    Err(Errno::EINTR.into())
+}
+
+/// The time that the program has passed.
+fn asked<S: Sys>(cx: &mut Cx<'_, S>, from: Place<TimeSpec>) -> Result<Duration, Early> {
+    let time = from.get(cx)?.duration();
+    if wrong!(ABadTimeSleeps) {
+        return Ok(time.unwrap_or_default());
+    }
+    Ok(time.ok_or(Errno::EINVAL)?)
+}
+/// A sleep is a wait for nothing, with an end. A handler ends it before that, whatever its flags say: EINTR, and what is left goes there.
+/// A signal that does nothing doesn't end it, nor does it begin anew then.
+fn sleeps<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    until: Moment,
+    left: Option<Place<TimeSpec>>,
+    asked: Duration,
+) -> Result<(), Early> {
+    let slept = waits(cx, me, Cut::Interrupted, |cx| {
+        // A look at the clock comes first, so a time that has come wins over a signal that came with it.
+        if cx.kernel().left_until(until).is_none() {
+            return Ok(());
+        }
+        let deadline = cx.kernel().deadline(until);
+        let limit = Until {
+            deadline,
+            ..until_a_signal()
+        };
+        match wait_any(&mut cx.at, &cx.me, &[], limit) {
+            Ok(_) => stop("it waits for nothing, and that has come"),
+            Err(Ended::TimedOut) => Ok(()),
+            Err(why) => Err(why.into()),
+        }
+    });
+    if let Err(Early::Refused(_)) = slept
+        && let Some(left) = left
+    {
+        let rest = cx.kernel().left_until(until).unwrap_or_default();
+        let rest = if wrong!(WhatIsLeftIsWhatWasAsked) {
+            asked
+        } else {
+            rest
+        };
+        left.put(cx, rest.into())?
+    }
+    slept
+}

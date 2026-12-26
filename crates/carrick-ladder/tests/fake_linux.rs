@@ -32,6 +32,8 @@ use carrick_wire::{
 mod cuts;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/sleeping.rs"]
+mod sleeping;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 
@@ -937,23 +939,36 @@ impl OneByOne {
     /// Lets go of these places one after the other, each time after all that can happen has happened. Says the last that the host
     /// has heard of the first process, and what was counted.
     fn goes_through(&mut self, all: &Family, begins: Begin, places: &[u64]) -> (News, Gaps) {
+        let places: Vec<_> = places.iter().map(|&at| (at, Ticks(0))).collect();
+        self.goes_through_in_time(all, begins, &places)
+    }
+    /// The same, and so much time passes before it lets go of each place. The clock stands still then.
+    fn goes_through_in_time(
+        &mut self,
+        all: &Family,
+        begins: Begin,
+        places: &[(u64, Ticks)],
+    ) -> (News, Gaps) {
         let counted = |host: &Host| {
             let counts = host.counts();
             [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
         };
         let before = counted(&self.host);
-        places.iter().for_each(|&at| self.host.hold(at));
+        places.iter().for_each(|&(at, _)| self.host.hold(at));
         self.ran += 1;
         let program = program(&all.0, begins.0);
         launch_linux(&mut self.host, self.ran, [0; 3], &program);
         self.slow.serve(&mut self.host, |_, _| ());
-        for (n, &at) in places.iter().enumerate() {
+        for (n, &(at, passes)) in places.iter().enumerate() {
             let mut held: Vec<_> = self.host.held().into_iter().map(|(_, at)| at).collect();
             held.sort();
             assert!(
                 held.contains(&at),
                 "nobody has come to place {n}: {held:x?}"
             );
+            if passes != Ticks(0) {
+                self.host.time_passes(passes)
+            }
             self.host.let_go(at);
             self.slow.serve(&mut self.host, |_, _| ())
         }

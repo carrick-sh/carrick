@@ -16,6 +16,17 @@ pub struct Now {
     /// here notices.
     pub wall: WallTime,
 }
+/// A moment that somebody waits for, by how long the counter has run then. No clock here shows a later one than 292 years after zero,
+/// as far as a [`WallTime`] reaches. Whoever waits for longer waits until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Moment(Duration);
+impl Moment {
+    const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
+    /// When the counter has run for so long.
+    pub fn since_zero(time: Duration) -> Moment {
+        Moment(time.min(Moment::LAST))
+    }
+}
 /// How the counter becomes a time, as the host has said it.
 #[derive(Clone, Copy)]
 pub(crate) struct Times {
@@ -58,5 +69,22 @@ impl<S: Sys> Kernel<S> {
             now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
         }
         self.times.at(now)
+    }
+    /// So much later than now.
+    pub fn moment_after(&self, time: Duration) -> Moment {
+        Moment::since_zero(self.now().since_zero.saturating_add(time))
+    }
+    /// When the wall clock shows this. Whatever it showed before the machine began has passed.
+    pub fn moment_on_the_wall(&self, wall: WallTime) -> Moment {
+        Moment::since_zero(wall.since(self.times.wall_at_zero))
+    }
+    /// How long it is until then. `None` if it has come.
+    pub fn left_until(&self, then: Moment) -> Option<Duration> {
+        let left = then.0.checked_sub(self.now().since_zero)?;
+        (!left.is_zero()).then_some(left)
+    }
+    /// The tick at which it comes, for [`Until`](carrick_sync::Until). `None` if the counter never gets there.
+    pub fn deadline(&self, then: Moment) -> Option<Ticks> {
+        Ticks::after(then.0, self.times.hz)
     }
 }

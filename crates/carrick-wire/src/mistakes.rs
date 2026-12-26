@@ -95,6 +95,14 @@ crate::mistakes! {
     /// Somebody works out how long a tick is, rounds that, and multiplies by it. At 24 MHz the clock loses 23 minutes in a day, and on
     /// a counter that is faster than 1 GHz it stands still.
     ATickIsWholeNanoseconds => ["carrick-wire a_year_is_right_to_the_nanosecond" says "ticks at"];
+    /// A moment lies between two ticks, and whoever waits for it goes on at the first of them. So it sleeps for less than it asked.
+    AMomentIsRoundedDown => [
+        "carrick-wire no_moment_comes_too_early" says "too early",
+        "carrick-ladder a_sleep_ends_with_its_tick_and_not_before" says "an hour: a tick too early"];
+    /// A program waits until a time that has long passed, and sleeps for as long as that is ago.
+    BeforeIsAsFarAsAfter => [
+        "carrick-wire a_wall_clock_says_how_long_ago_that_was" says "it's later",
+        "carrick-ladder a_time_that_has_come_is_no_sleep" says "how the parent ended"];
     /// Behind the last time that a number can say comes the first.
     AWallClockGoesRound => ["carrick-wire a_wall_clock_ends_and_doesnt_begin_again" says "it has gone round"];
 

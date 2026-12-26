@@ -26,6 +26,7 @@ mod process;
 mod read;
 mod regs;
 mod signal;
+mod sleep;
 mod sockets;
 mod start;
 mod users;
@@ -58,6 +59,7 @@ carrick_wire::mistakes_of!(
     read,
     regs,
     signal,
+    sleep,
     sockets,
     start,
     users,

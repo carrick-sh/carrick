@@ -536,6 +536,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
         // `prctl` writes a name, and `mincore` a byte for each page up to the first hole, which is fewer than `poll`'s.
+        // A sleep writes nothing without a handler, but it could find a time there that is years away.
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -552,6 +553,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::ClockGetres
         | Call::Gettimeofday
         | Call::Time
+        | Call::Nanosleep
+        | Call::ClockNanosleep
         | Call::SchedGetaffinity
         | Call::Fstatfs
         | Call::Getgroups
@@ -600,7 +603,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
-        Call::SchedYield => false,
+        Call::SchedYield | Call::RestartSyscall => false,
         // Nobody becomes somebody else.
         Call::Getuid
         | Call::Geteuid
