@@ -247,6 +247,20 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             level: PhantomData,
         }
     }
+    /// Takes a shared turn only if it is available at once (no writer holds or waits ahead of it).
+    pub fn try_read<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&T, &mut At<'_, LayoutL>) -> R,
+    ) -> Option<R> {
+        self.turn.try_now(at, &Share::Read)?;
+        let r = self.value.read(|v| {
+            // SAFETY: the turn is ours, and whoever else has one only reads.
+            f(unsafe { &*v }, &mut at.take::<LayoutL>())
+        });
+        self.turn.with(at, |t, _| t.give_back(Share::Read));
+        Some(r)
+    }
     pub fn read<H: MaySleep, R>(
         &self,
         at: &mut At<'_, H>,

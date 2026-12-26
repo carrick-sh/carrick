@@ -66,6 +66,22 @@ carrick_wire::mistakes! {
             says "holds of a spinlock for the new page",
         "carrick-ladder a_new_page_takes_few_holds"
             says "holds of a spinlock for the new page"];
+    /// On the shared-list touch path, the page-table entry is written before the empty slot is claimed.
+    ASharedTouchClaimsAfterEntry => [
+        "carrick-kernel model::memory::many::a_third_cpu_reads_between_claim_and_entry"
+            says "PAGE: an entry for a page that isn't there"];
+    /// On the shared-list touch path, a thread that loses the CAS on an empty slot leaks its frame instead of giving it back.
+    ALostClaimKeepsItsPage => [
+        "carrick-kernel model::memory::many::two_shared_touches_same_page"
+            says "what is out"];
+    /// On the shared-list touch path, the new page-table entry is written without publishing it.
+    ASharedTouchForgetsPublish => [
+        "carrick-kernel model::memory::many::two_shared_touches_same_page"
+            says "PAGE: new entries weren't published"];
+    /// A touch never uses the shared-list fast path and always takes `LayoutLock::write`.
+    ATouchNeverUsesShared => [
+        "carrick-kernel model::memory::many::two_shared_touches_different_pages"
+            says "a thread sleeps for ever"];
     /// A list goes, and says so only once all its pages have been counted down.
     AListTellsNobody => ["carrick-ladder a_touch_waits_for_a_list_that_goes_at_a_copy"
         says "no memory, and a list was on its way back"];

@@ -73,6 +73,12 @@ pub trait Sys: Platform {
     /// goes over while it holds the lock on the tables. A checked kernel counts them, and so does a test's machine, to see how long a
     /// lock is held.
     fn step() {}
+    /// Called on the shared-list touch path right before claiming an empty slot, so a model can
+    /// explore two threads racing on the slot's CAS.
+    fn before_claim() {}
+    /// Called on the shared-list touch path between claiming an empty slot and writing its page-table entry,
+    /// so a model can explore interleavings at that boundary.
+    fn between_claim_and_entry() {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

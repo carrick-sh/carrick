@@ -243,6 +243,34 @@ impl<S: Sys> Tables<S> {
         }
         self.unpublished = true
     }
+    /// Absent to present for one newly-claimed page under `LayoutLock::read`, into a leaf table that is already present.
+    /// Publishes immediately on this CPU so no unpublished entry can outlive the shared hold.
+    pub(crate) fn fill_one_shared(&self, page: UserVa, frame: Frame, rights: Rights) {
+        let table = must(
+            self.table_at(page, Above::PAGES),
+            "PAGE: shared touch requires an existing leaf table",
+        );
+        let entry = entry_in::<S>(table, page, Above::PAGES);
+        S::step();
+        check(
+            Pte::<S>::decode(entry.load(Relaxed)) == Entry::Absent,
+            "PAGE: an entry goes from one page to another",
+        );
+        entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
+        let mut published = false;
+        if ![
+            wrong!(ASharedTouchForgetsPublish),
+            wrong!(EntriesNotPublished),
+        ]
+        .contains(&true)
+        {
+            S::A::publish_entries();
+            published = true;
+        }
+        if cfg!(debug_assertions) {
+            check(published, "PAGE: new entries weren't published")
+        }
+    }
     /// Whoever has the list lets go of it, and then somebody may use what was filled. A test build looks.
     pub(crate) fn are_published(&self) {
         if cfg!(debug_assertions) {
