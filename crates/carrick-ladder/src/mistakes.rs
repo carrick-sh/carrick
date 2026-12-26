@@ -187,6 +187,14 @@ carrick_wire::mistakes! {
     OnlyItsOwnTestsCount => ["carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
     /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
+    ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
+    /// The runner says a test which case is alone, and the test still tries only some of it.
+    ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
+    /// A new program goes wrong alone, and all is well because the others did it right before.
+    NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
+    /// Its facts have changed, and the runner has heard of no new program.
+    NobodyKnowsWhoIsNew => ["carrick-ladder reach::tests::a_change_of_facts_names_its_program" says "who has changed"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];

@@ -1,7 +1,15 @@
 //! Which case has to notice a planted mistake. A test that goes through many cases stops at the first one that differs. So each new case
 //! could notice a mistake before the one that its list names, and the words were wrong. Now the runner says which case that is, and the
 //! test runs this one alone. Without a mistake it runs them all.
-use crate::programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished};
+//!
+//! **A test that has no time for all of a case** tries some of it, by chance, and all of a case that is alone. A pull request that brings
+//! a program, or changes its facts, runs each of its cases alone too: [`alone_too`]. Else chance would say whether that one is red, or
+//! somebody else's a week later.
+use crate::{
+    facts::{self, Stumbles},
+    plant::{How, Ran},
+    programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
+};
 use carrick_wire::{Planted, Witness, wrong};
 use std::{env, ffi::OsStr};
 
@@ -14,15 +22,35 @@ const DIFFERS: &str = ": not as on Linux";
 struct ByCase {
     test: &'static str,
     cases: fn(TargetArch) -> Vec<&'static Case>,
+    tries: Tries,
 }
-const BY_CASE: [ByCase; 2] = [
+/// What a test does with each of its cases when it has them all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tries {
+    All,
+    /// Another part each time. Of a case that is alone it tries all.
+    Some,
+}
+const BY_CASE: [ByCase; 4] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
+        tries: Tries::All,
     },
     ByCase {
         test: "carrick-ladder programs_that_only_need_children",
         cases: only_need_children,
+        tries: Tries::All,
+    },
+    ByCase {
+        test: "carrick-ladder memory_may_run_out_anywhere",
+        cases: stumble,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder every_wait_may_take_a_while",
+        cases: stumble,
+        tries: Tries::Some,
     },
 ];
 /// Each case of a program from the manual pages that has to pass.
@@ -53,6 +81,66 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
     let case = |name| slice_2(arch).find(|case| case.name == name);
     let its = NAMES.map(|name| case(name).expect("it is on the list"));
     its.to_vec()
+}
+/// They stumble in a pull request: `tests/stumble.rs`.
+pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
+    let not_here = facts::names(|its| match its.stumbles {
+        Stumbles::Nowhere(_) | Stumbles::AtNight(_) => true,
+        Stumbles::AsTimeAllows | Stumbles::Everywhere(_) => false,
+    });
+    let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
+    let its = |case: &&Case| !not_here.contains(&case.name);
+    slice_2(arch).filter(its).collect()
+}
+
+/// A change of so many cases is more than somebody's new programs, and their runs alone would take too long. Then chance decides, as it
+/// does for a batch. Each of these runs takes 5 to 30 seconds.
+///
+/// Bare: a count of cases.
+const TOO_MANY: usize = 30;
+/// The cases of these new programs that this test tries alone too, because it tries only some of each otherwise.
+pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
+    let by = BY_CASE.iter().find(|by| by.test == test);
+    let by = by.filter(|by| by.tries == Tries::Some && !wrong!(ChanceDecidesAboutNewOnes));
+    let mut cases = by.map_or(Vec::new(), |by| (by.cases)(arch));
+    cases.retain(|case| new.contains(&case.program));
+    if cases.len() > TOO_MANY {
+        println!(
+            "{} new cases are too many to try each of them alone, so chance says where they stumble",
+            cases.len()
+        );
+        cases.clear()
+    }
+    cases
+}
+/// Has a test that tries only some of each case the time for all of them? It has if this is the only one that runs.
+pub fn has_time_for_all(only: Option<&str>) -> bool {
+    only.is_some() && !wrong!(ChanceDecidesAboutOneAlone)
+}
+/// Runs a test with nothing planted: all of its cases, and then each of these alone. The first run that doesn't pass is the last one.
+pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
+    let mut all = run(None);
+    for case in alone {
+        if all.how != How::Passed {
+            break;
+        }
+        let ran = run(Some(case.name));
+        println!(
+            "          {} alone  ({:.2}s)",
+            case.name,
+            ran.took.as_secs_f64()
+        );
+        all = Ran {
+            how: if wrong!(NobodyHearsOfARunAlone) {
+                all.how
+            } else {
+                ran.how
+            },
+            said: format!("{} alone:\n{}", case.name, ran.said),
+            took: all.took + ran.took,
+        }
+    }
+    all
 }
 
 /// The case that has to notice this. `None` if the whole test does, or if the kernel itself says these words.
@@ -128,6 +216,7 @@ pub fn never_run(all: &[Planted]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, time::Duration};
 
     const fn by(test: &'static str, says: &'static str) -> Witness {
         Witness { test, says }
@@ -147,6 +236,60 @@ mod tests {
         assert_eq!(named(MANUAL, "two children have one turn"), None);
         // This one doesn't go through cases by itself.
         assert_eq!(named("carrick-ladder thousand", heirs), None);
+    }
+
+    #[test]
+    fn a_new_program_runs_alone_too() {
+        let names = |test, new: &[&str]| -> Vec<_> {
+            let cases = alone_too(test, new, TargetArch::X86_64);
+            cases.iter().map(|case| case.name).collect()
+        };
+        const STUMBLES: &str = "carrick-ladder memory_may_run_out_anywhere";
+        // Carrick can't run `stop_threads` yet, so it stumbles nowhere.
+        let new = ["forks_like_glibc", "stop_threads", "no_program"];
+        let both = ["forks_like_glibc", "forks_like_glibc-shared"];
+        assert_eq!(
+            names(STUMBLES, &new),
+            both,
+            "chance decides about a new one"
+        );
+        // This one does all of it at once, and another test has no cases.
+        assert_eq!(names(MANUAL, &new), [""; 0]);
+        assert_eq!(names("carrick-ladder thousand", &new), [""; 0]);
+        let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
+        assert_eq!(names(STUMBLES, &every), [""; 0], "that would take an hour");
+    }
+
+    #[test]
+    fn the_last_run_alone_can_be_the_bad_one() {
+        let alone = |name| slice_2(TargetArch::X86_64).find(|case| case.name == name);
+        let alone = ["forks", "heirs"].map(|name| alone(name).expect("a case"));
+        let runs = |bad: Option<&str>| {
+            let cases = RefCell::new(Vec::new());
+            let ran = healthy(&alone, |case| {
+                cases.borrow_mut().push(case.map(str::to_owned));
+                Ran {
+                    how: match case == bad {
+                        true => How::Failed,
+                        false => How::Passed,
+                    },
+                    said: "its words".into(),
+                    took: Duration::from_secs(1),
+                }
+            });
+            (ran, cases.into_inner().len())
+        };
+        let (ran, count) = runs(Some("nobody"));
+        assert_eq!((ran.how, count), (How::Passed, 3));
+        assert_eq!(ran.took.as_secs(), 3);
+        let (ran, count) = runs(Some("heirs"));
+        assert_eq!((ran.how, count), (How::Failed, 3), "nobody hears of it");
+        assert_eq!(ran.said, "heirs alone:\nits words");
+        // Nobody can make it good again.
+        let (ran, count) = runs(None);
+        assert_eq!((ran.how, count), (How::Failed, 1));
+        let (ran, count) = runs(Some("forks"));
+        assert_eq!((ran.how, count), (How::Failed, 2))
     }
 
     #[test]

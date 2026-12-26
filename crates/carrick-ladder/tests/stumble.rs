@@ -10,6 +10,9 @@
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
+//! **A program that runs alone stumbles at every place too.** So does each case of a new one in the pull request that brings it, or that
+//! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is, for you as well.
+//!
 //! The threads may come in another order each time, because one CPU is faster than the other, or the host than the last time. So
 //! it may be that a run never gets to its place. The kernel says whether it did. If it did, it has to stumble there. If not, it
 //! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
@@ -42,6 +45,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
+    named::{CASE, has_time_for_all},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{last_words, launch, launch_case, status, until, watched, within},
@@ -595,8 +599,7 @@ impl Budget {
         self.0 = self.0.saturating_sub(work + Self::RUN)
     }
 }
-/// Another one each time. To try the same places again, set `CARRICK_SEED` to what the test has printed. `CARRICK_ONLY` is the
-/// name of a program, and then the others don't run.
+/// Another one each time. To try the same places again, set `CARRICK_SEED` to what the test has printed.
 fn seed() -> u64 {
     match env::var("CARRICK_SEED") {
         Ok(seed) => seed.parse().expect("a number"),
@@ -721,6 +724,8 @@ fn call(number: u32) -> Call {
 /// What all programs of a test have in common.
 #[derive(Default)]
 struct Together {
+    /// Only this case runs, and the test has time for all of its places.
+    only: Option<String>,
     /// Some program has gone wrong.
     enough: AtomicBool,
     /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
@@ -741,6 +746,9 @@ impl Together {
     /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
     /// most. And if all names are out of date, it's every one (#4759).
     const ONE_IN: u32 = 4;
+    fn runs(&self, program: &Program) -> bool {
+        self.only.as_ref().is_none_or(|only| only == program.name)
+    }
     fn went(&self, deepest: u64, who: impl FnOnce() -> String) {
         let mut most = self.deepest.lock().expect("nobody panics with it");
         if deepest > most.0 {
@@ -790,7 +798,8 @@ impl Trial<'_> {
             Stumble::WaitOnce => &[Spots::At],
         };
         let has_all = its.list.is_some();
-        let must = has_all && EVERYWHERE.contains(&self.program.name);
+        let alone = has_time_for_all(self.together.only.as_deref());
+        let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
         loop {
@@ -924,10 +933,20 @@ fn everywhere(what: Stumble) {
                 !not_on.contains(&program.name)
             })
             .collect();
-        let together = Together::default();
-        let only = env::var("CARRICK_ONLY").ok();
+        let together = Together {
+            only: env::var(CASE).ok(),
+            ..Together::default()
+        };
+        if let Some(only) = &together.only {
+            println!("{CASE} is {only:?}, so no other case runs")
+        }
+        assert!(
+            all.iter().any(|(program, _)| together.runs(program)),
+            "{CASE} is {:?}, and this test has no such case",
+            together.only
+        );
         let wrong = side_by_side(&all, |i, &(program, cpus)| {
-            if only.as_ref().is_some_and(|only| only != program.name) {
+            if !together.runs(program) {
                 return Vec::new();
             }
             // So the seed says it all, whoever comes first.
@@ -1072,6 +1091,46 @@ fn whatever_is_taken_has_a_place() {
                 "{what}: something was taken, and nobody had asked"
             );
         }
+    })
+}
+/// Chance may choose the places of a program among all the others. Of one that runs alone, all of them count.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_program_alone_stumbles_at_every_place() {
+    carrick_bare::alone(LIMIT, || {
+        let hello = Program::new(&Case::plain("hello"));
+        let [all, some] = [Some("hello".to_owned()), None].map(|only| {
+            let together = Together {
+                only,
+                ..Together::default()
+            };
+            let mut trial = Trial {
+                program: &hello,
+                what: Stumble::WaitOnce,
+                cpus: 1,
+                test: None,
+                // It has no time for more than what it must do.
+                budget: Budget(0),
+                chance: Chance(0),
+                all: BTreeMap::new(),
+                wrong: Vec::new(),
+                together: &together,
+            };
+            let ControlFlow::Continue(its) = trial.looks() else {
+                panic!("nothing happens to it: {:?}", trial.wrong)
+            };
+            let its_end = trial.goes_through(&its);
+            assert!(its_end.is_continue(), "{:?}", trial.wrong);
+            let often = trial.all.get(&Came::Often).copied().unwrap_or(0);
+            let runs = trial.all.values().sum::<u32>() - often;
+            println!("{runs} runs for {} places, {:?}", its.all, trial.all);
+            u64::from(runs) == its.all
+        });
+        assert!(all, "it has left some out");
+        assert!(!some, "without time, it should have");
     })
 }
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.

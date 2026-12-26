@@ -1094,6 +1094,36 @@ pub fn check_healthy(
     wrong
 }
 
+/// What all our crates list.
+#[cfg(carrick_planted)]
+pub fn every_mistake() -> Vec<Planted> {
+    [
+        carrick::mistakes::MISTAKES,
+        carrick_bare::mistakes::MISTAKES,
+        carrick_cpu_arm64::mistakes::MISTAKES,
+        carrick_cpu_model::mistakes::MISTAKES,
+        carrick_cpu_x86::mistakes::MISTAKES,
+        carrick_files::mistakes::MISTAKES,
+        carrick_guest_linux::mistakes::MISTAKES,
+        carrick_hvf::mistakes::MISTAKES,
+        carrick_kernel::mistakes::MISTAKES,
+        carrick_kvm::mistakes::MISTAKES,
+        crate::mistakes::MISTAKES,
+        carrick_linux::mistakes::MISTAKES,
+        carrick_linux_abi::mistakes::MISTAKES,
+        carrick_machine::mistakes::MISTAKES,
+        carrick_mem::mistakes::MISTAKES,
+        carrick_oci::mistakes::MISTAKES,
+        carrick_soft::mistakes::MISTAKES,
+        carrick_soft_arm64::mistakes::MISTAKES,
+        carrick_soft_x86::mistakes::MISTAKES,
+        carrick_sync::mistakes::MISTAKES,
+        carrick_wire::mistakes::MISTAKES,
+        loom::mistakes::MISTAKES,
+    ]
+    .concat()
+    .concat()
+}
 /// The crates that have a list which isn't among `all`, so that nobody would try their mistakes.
 pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String> {
     let known: BTreeSet<_> = all.iter().filter_map(|m| m.name.split_once("::")).collect();

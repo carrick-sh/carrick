@@ -12,13 +12,14 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
-    use carrick_ladder::named::{case_of, never_run};
+    use carrick_ladder::named::{alone_too, case_of, healthy, never_run};
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_healthy, check_scheduled, forgotten, left_to_nobody, listed, parts_missing,
-        run_built, share, slow_no_more, test_uses_vm, watch,
+        check_healthy, check_scheduled, every_mistake, forgotten, left_to_nobody, listed,
+        parts_missing, run_built, share, slow_no_more, test_uses_vm, watch,
     };
+    use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
     use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
     use carrick_wire::Planted;
@@ -39,32 +40,7 @@ fn main() -> ExitCode {
     const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
-    let all = [
-        carrick::mistakes::MISTAKES,
-        carrick_bare::mistakes::MISTAKES,
-        carrick_cpu_arm64::mistakes::MISTAKES,
-        carrick_cpu_model::mistakes::MISTAKES,
-        carrick_cpu_x86::mistakes::MISTAKES,
-        carrick_files::mistakes::MISTAKES,
-        carrick_guest_linux::mistakes::MISTAKES,
-        carrick_hvf::mistakes::MISTAKES,
-        carrick_kernel::mistakes::MISTAKES,
-        carrick_kvm::mistakes::MISTAKES,
-        carrick_ladder::mistakes::MISTAKES,
-        carrick_linux::mistakes::MISTAKES,
-        carrick_linux_abi::mistakes::MISTAKES,
-        carrick_machine::mistakes::MISTAKES,
-        carrick_mem::mistakes::MISTAKES,
-        carrick_oci::mistakes::MISTAKES,
-        carrick_soft::mistakes::MISTAKES,
-        carrick_soft_arm64::mistakes::MISTAKES,
-        carrick_soft_x86::mistakes::MISTAKES,
-        carrick_sync::mistakes::MISTAKES,
-        carrick_wire::mistakes::MISTAKES,
-        loom::mistakes::MISTAKES,
-    ]
-    .concat()
-    .concat();
+    let all = every_mistake();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let has_a_list =
@@ -107,10 +83,11 @@ fn main() -> ExitCode {
     let reached = since.as_deref().map(|commit| -> Result<_, String> {
         let tree = Tree::read(&root).map_err(|why| why.to_string())?;
         let change = Change::since(commit, &root, &all)?;
-        Ok(Rule::new(&tests, &tree).reach(&all, &change))
+        let reached = Rule::new(&tests, &tree).reach(&all, &change);
+        Ok((reached, change))
     });
-    let reached: Option<Vec<Option<Why>>> = match reached.transpose() {
-        Ok(reached) => reached,
+    let (reached, change): (Option<Vec<Option<Why>>>, _) = match reached.transpose() {
+        Ok(both) => both.unzip(),
         Err(why) => {
             eprintln!("mistakes.sh --since: {why}");
             return ExitCode::FAILURE;
@@ -296,7 +273,18 @@ fn main() -> ExitCode {
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
+    // Whatever a batch brings has had this in its own pull request.
+    let new = match &change {
+        Some(change) if !try_all => change.programs(),
+        _ => Vec::new(),
+    };
+    let arch = TargetArch::host().expect("our programs run on this CPU");
     let run = |test: &str, plant: Option<&str>| -> Ran {
+        if plant.is_none() {
+            return healthy(&alone_too(test, &new, arch), |case| {
+                run_built(&binaries, test, None, case, &cargo, &[], LIMIT.time())
+            });
+        }
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);

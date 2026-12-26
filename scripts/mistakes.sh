@@ -13,6 +13,7 @@
 # `--since COMMIT` behind any of these but `miri` leaves out what your change can't reach, committed or not: `src/reach.rs` in
 # carrick-ladder has the rule. So `mistakes.sh --since origin/main` is for you, and `mistakes.sh list --since origin/main` says
 # what that would try, and why. A pull request does the same. A batch and the night try them all.
+# A program that is new then, or whose facts have changed, also stumbles at all of its places: `src/named.rs` in carrick-ladder.
 # `--all` behind that tries them all, and says of each one that nobody notices whether a pull request would have left it out.
 set -eu
 cd "$(dirname "$0")/.."
