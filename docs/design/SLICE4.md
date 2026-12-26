@@ -14,7 +14,7 @@
 | *(inferred)* | I concluded it, and nobody has tried it |
 | *(record)* | Nobody has asked yet, or only 7.0 was asked where it may matter. 4.0 asks |
 
-Everything traced or asked comes from **Linux 7.0.14 on x86-64**, with glibc 2.41, on a busy virtual machine with 8 CPUs. Carrick answers like 6.12, and I couldn't ask 6.12, nor any arm64 machine. What a C library does was seen from outside for glibc, and read in the source for musl 1.2.5 (MIT). **I built nothing, so no signature here has been compiled.** That is what 4.1 is for.
+Everything traced or asked in the initial draft comes from **Linux 7.0.14 on x86-64**, with glibc 2.41, on a busy virtual machine with 8 CPUs. Since then (2026-12-26), 6.12.115 on x86-64 and 7.0 on arm64 have been asked (see 4.0 and section 4, item 7). What a C library does was seen from outside for glibc, and read in the source for musl 1.2.5 (MIT). **The initial draft built nothing;** 4.1 compiles the shared signatures, and several items below (`vfork`, `Loan`, `OldSpace`, `narrow`, `commit_space`, and 4.11's first remedy) have since landed on `main`.
 
 ## 1. What will work
 
@@ -335,25 +335,32 @@ One lock more took away four fifths of what all of them together do. It is the l
 
 *Files:* `carrick-ladder/programs/`, `native/`, `src/{programs,native}.rs`.
 
-**The list for slice 4 has 36 programs** (`linux-tests.md`). 29 are ready with records (#4735). Seven are to be written anew from the manual pages: `clone3args`, `clonebasic`, `clocknanosleepcpu`, `futexextra`, `futexprivatewakeexact`, `futexrequeue`, `futexwakeexact`. #4778 shows how that is done, and its `robust_list` and `wait4` belong to what this slice must pass.
+**The list for slice 4 has 36 programs** (`linux-tests.md`), and all of them are here with their records. 29 came over as they were. The other seven are written anew from the manual pages, and have other names: `clone3args` is `clone3`, `clonebasic` is `clone`, `clocknanosleepcpu` is `clock_nanosleep`, and `futexextra`, `futexprivatewakeexact`, `futexrequeue` and `futexwakeexact` are `futex`.
 
-**What the 36 miss** gets a program of our own, each one Rust file without a library:
+**What the 36 miss.** Most of it was there under another name when I looked, so nobody writes it twice:
+
+| In this plan | Is | For |
+|---|---|---|
+| `ends` | `exit_group`, `wait4_threads`, `first_thread`, and the old programs `exitgroup…` | 4.3 |
+| `words` | `futex`, `futex_pages`, `futex_requeue`, `futex_times`, `futex_ends` | 4.5 |
+| `robust` | `robust_ends`, `robust_list`, `set_tid_address` | 4.6 |
+| `replaced` | `execve_threads` | 4.9 |
+| `lent` | `vforks`, `clone vfork`, `threads_fork vfork`, `vforkexecthread`, `vforkvmshare` | 4.10 |
+| `spins` | `too_few_cpus` | 4.7 |
+| `sleeps` | `nanosleep`, `clock_nanosleep`, `clocks` | 4.12 |
+| `touches` | `touches_beside`, because slice 1 has a `touches` of its own | 4.11 |
+
+`first_thread` was taken too: it asks what becomes of a process whose first thread has ended. The program of section 2 has the name that its author gives it (#5146).
+
+**Still to write,** each one Rust file, and without a library unless the table says so:
 
 | Program | What it does | For |
 |---|---|---|
-| `first_thread` | section 2 | 4.4 |
 | `first_mutex` | section 2, with musl | 4.5 |
-| `ends` | each way for a thread and its process to end, beside siblings that compute, sleep, read a pipe, wait for a child, and have just begun | 4.3 |
-| `words` | everything in the futex table below, and two processes at one word | 4.5 |
-| `robust` | robust lists: right ones, one in a circle, one with 3,000 entries, one that leads nowhere; at `exit`, at a kill, at an `execve` | 4.6 |
-| `replaced` | `execve` from the first thread, from another, after the first has left, two at once, and one that fails | 4.9 |
-| `lent` | `vfork` and what a C library makes of it, with siblings, from two threads at once, and with each kind of end | 4.10 |
-| `spins` | more threads than CPUs, each waiting for the next one with a loop and no call | 4.7 |
-| `sleeps` | how long, cut short, absolute times, every clock, and which mistake comes first | 4.12 |
-| `touches`, `contended`, `trees` | timed: new pages from 1, 2, 4 and 8 threads; a mutex that four threads want; four threads that allocate and free trees with musl's allocator, which has one lock | 4.11, 4.14, 4.16 |
+| `contended`, `trees` | timed: a mutex that four threads want; four threads that allocate and free trees with musl's allocator, which has one lock | 4.14, 4.16 |
 | `crowd` | 1,000 threads that wait at one word, are woken by one call, and end at once | 4.3, 4.5 |
 
-**What Linux said.** All of it was *(asked)* on 7.0.14, and **4.0 asks 6.12 and an arm64 machine again before anybody builds on it.** A star means that I expect or suspect another answer there, or that the manual page says something else.
+**What Linux said.** All of it was *(asked)* on 7.0.14 first. By now the records of both CPUs say it, from 7.0. On 2026-12-26, Linux 6.12.115 on x86-64 said the same as each of them (`cargo test -p carrick-ladder --test native`). Nobody has asked a 6.12 on arm64 yet. A star means that the manual page says something else.
 
 *Futexes:*
 
@@ -369,39 +376,41 @@ One lock more took away four fifths of what all of them together do. It is the l
 | Bitsets | 0 is EINVAL. A plain wake finds everybody. A thread that was moved keeps its bits |
 | `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` | both say how many were woken *and* moved (* futex(2) says "woken" for the first). A negative count is EINVAL. The value differs: EAGAIN. From a word to itself is allowed. A moved thread's time still counts |
 | `FUTEX_WAKE_OP` | as in futex(2). An unknown operation or comparison is ENOSYS, and an unknown comparison has already changed the word |
-| `FUTEX_WAIT` with `FUTEX_CLOCK_REALTIME` | ENOSYS (* futex(2) says that it's allowed since 4.5) |
+| `FUTEX_WAIT` with `FUTEX_CLOCK_REALTIME` | ENOSYS, but a bad time is EINVAL first, and a bad place for it EFAULT (* futex(2) says that it's allowed since 4.5) |
+| Waiting in a page that may only be read | works in a file's page and in one that processes share. In private memory it works only with "private", and without it's EFAULT |
 
 *Ends:*
 
 | Question | Answer |
 |---|---|
 | The first thread ends by itself | the process stays, and no `wait4` sees an end until the last thread has gone |
-| The process's status, if all ended by themselves | the *last* one's (* ask again) |
+| The process's status, if all ended by themselves | the *last* one's |
 | `exit_group` beside them | its status, whatever the others say |
-| The word of `CLONE_CHILD_CLEARTID` | becomes 0, with a wake that isn't private. Only if somebody else has the same memory: not for the process's last thread, not at SIGKILL, not at `execve`. In memory that may only be read: nothing happens |
-| Robust list | walked before the word is cleared, at each kind of end and at `execve`. Each word that has this thread's number becomes `FUTEX_OWNER_DIED`, and keeps `FUTEX_WAITERS`. One is woken if that was set, and that wake isn't private. A list in a circle ends, because the walk stops after 2,048 (*) |
+| The word of `CLONE_CHILD_CLEARTID` | becomes 0, with a wake that isn't private, at each kind of end, SIGKILL and `exit_group` too. Only if somebody else has the same memory still: so not for the last one who has it. At `execve` the words of the threads that it ends become 0, and that of the thread which runs the new program stays. In memory that may only be read: nothing happens |
+| Robust list | walked before the word is cleared, at each kind of end and at `execve`. Each word that has this thread's number becomes `FUTEX_OWNER_DIED`, and keeps `FUTEX_WAITERS`. One is woken if that was set, and that wake isn't private. A list in a circle ends, because the walk stops after 2,048 |
 
 *`clone`, `clone3`, `vfork`:*
 
 | Question | Answer |
 |---|---|
 | `CLONE_THREAD` without `CLONE_SIGHAND`, that without `CLONE_VM`, `CLONE_FS` with `CLONE_NEWNS` | EINVAL |
-| `CLONE_SETTLS` with an address that no program can have, x86-64 | EPERM |
+| `CLONE_SETTLS` with an address that no program can have | x86-64: EPERM. arm64: ARM64SETTLS |
 | Bad places for the numbers | no error |
 | `clone3`: a size below 64; no stack but its size, or the other way round; a signal for a thread's end, or in the flags; unknown flags; `CLONE_DETACHED`; `CLONE_CLEAR_SIGHAND` with `CLONE_SIGHAND` | EINVAL |
 | `clone3`: larger than 88 with zeros behind | works. With something else there, or above 4,096: E2BIG |
+| The child of a `vfork` has a thread | its parent goes on when the child's *first* thread has left, even if the other one still has the memory. If only the other one leaves, the parent goes on waiting |
 | The parent of a `vfork` is killed while it waits | it ends at once, and the child goes on in the same memory |
 | Its siblings meanwhile | run. If one calls `exit_group`, the process ends, and the child goes on |
 
-*Numbers:* a thread's number is as good as its process's for `kill`, `getpgid`, `getsid`, `tkill`, `prlimit64`, `get_robust_list` and `sched_getaffinity`. For `waitpid` it's ECHILD, for `setpgid` EINVAL. `tgkill` wants the right pair, or it's ESRCH. After an `execve` from another thread that one has the process's number.
+*Numbers:* a thread's number is as good as its process's for `kill`, `getpgid`, `getsid`, `tkill`, `prlimit64`, `get_robust_list` and `sched_getaffinity`. For `waitpid` it's ECHILD, for `setpgid` EINVAL. `tgkill` wants the right pair, or it's ESRCH. Both take the number of a first thread that has ended by itself, and say 0. After an `execve` from another thread that one has the process's number.
 
 *Sleeping:* section 4.12 has it.
 
-**Still to ask** *(record)*: everything with a star; `ld.so`'s calls on arm64, with a library whose parts begin at 64 KiB; the steps of the coarse clocks; what a program finds in the auxiliary vector about `rseq`; whether a thread of a `vfork` child gives the memory back, or only its last one; a `FUTEX_WAIT` in a mapped file that may only be read; `tkill` to a first thread that has ended.
+**Still to ask** *(record)*: `ld.so`'s calls on arm64, with a library whose parts begin at 64 KiB; the steps of the coarse clocks; what a program finds in the auxiliary vector about `rseq` (4.13).
 
 *Tests:* those of slice 2's 2.0, for more programs. `schedaffinitysibling` and `schedaffinitythreads` need two CPUs and say so.
 
-*Done when* every program has a record from both CPUs, on 6.12 where we have it, and no star is left.
+*Done when* every program has a record from both CPUs, on 6.12 where we have it, and nothing is left to ask.
 
 ---
 
@@ -409,7 +418,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 
 *Files:* `carrick-kernel/src/{thread,process,fork,sched}.rs`; `carrick-mem/src/space.rs`; `carrick-wire/src/{record,cpus}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `regs.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,clone}.rs`; the ladder's `tests/interface/`.
 
-**Threads,** which 4.3 and 4.9 fill in:
+**Threads,** which 4.3 and 4.9 fill in *(note: `vfork`, `Loan`, `OldSpace`, `narrow` and `commit_space` have since landed on `main` with `Loan` naming the thread, so `Memory::Lent`, `Lent` and `waited_for` below are no longer needed)*:
 
 ```rust
 // carrick-kernel
@@ -924,7 +933,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 **Then, only as far as section 4's item 1 asks for it,** in this order:
 
-1. **Bring neighbours with a new page.** Slice 3 has the mechanism for pages of an image. For zeros each neighbour costs a frame, so it's right only for a program that then touches them, such as `sort`. *If built:* only if the page before was touched last, so a program that jumps around pays nothing.
+1. **Bring neighbours with a new page.** *This is there since slice 3:* one fault brings as many new pages as already lie right before it, up to 64 (`Space::new_pages`). So a program that goes through new memory in order takes few faults, and one that jumps around pays nothing.
 2. **Look with the list shared first.** A new page needs no flush, because the place was empty. Two threads could bring two different pages at once if each page's place says "somebody is at it". That's `Busy` in `core.md` 6.3, which slice 2 left out for lack of a need. It changes `carrick-mem` alone, and needs a model.
 3. **A few frames kept ready for each CPU,** already zeroed. That takes one hold and the zeroing out of the way of a touch.
 
@@ -953,7 +962,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 - **Why `restart_syscall` isn't needed.** On Linux a stop and a continue send a sleeping thread out of its call and back in, and that call remembers what is left (restart_syscall(2)). Here a thread that is told something looks at it *inside* the wait and sleeps on until the same tick. A program can only see the difference with `strace`.
 - **An absolute time on the wall clock** becomes a tick when the call begins. If somebody sets the clock while it sleeps, Linux wakes it by the new time (clock_nanosleep(2)). We don't, and `docs/linux.md` says so.
-- **Coarse clocks** answer like the fine ones, but rounded down to their step. Here the step was 1 ms and they were up to 2 ms behind. The step depends on how a Linux was built, so 4.0 records 6.12's. *Slice 3 lets them be exact.* I'd round, because `clock_getres` names a step, and a program can compare.
+- **Coarse clocks** answer like the fine ones, but rounded down to their step. Here the step was 1 ms and they were up to 2 ms behind. The step depends on how a Linux was built: Debian's 6.12 says 4 ms *(asked)*. So a record says only that it's between 2 ns and 10 ms. *Slice 3 lets them be exact.* I'd round, because `clock_getres` names a step, and a program can compare.
 - **The wall clock is corrected.** Slice 3 reads it once, at the start. A thread on the host compares it once a second, and writes a new pair, "at this tick it was that time", if it's off by more than 1 ms. The two numbers are my choice, and nothing depends on them. The kernel reads the pair without a lock: a number before and after, odd while it's being written. That needs a small loom model. *What a Mac's counter does while the Mac sleeps I don't know* *(record)*.
 
 **When is a vDSO worth it?** `DESIGN.md:809`: when clock calls *alone* put a timed program over twice Docker's time.
@@ -1021,7 +1030,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 | Run | What it shows |
 |---|---|
-| `touches` with 1, 2, 4, 8 threads, on 4 and on 8 CPUs | rate of new pages, and the share of time at each level |
+| `touches-1`, `-2`, `-4`, `-8`, and each with `-apart`, on 4 and on 8 CPUs | rate of new pages, and the share of time at each level |
 | `contended`: a mutex that four threads want, with short and long work inside | futex and run queue |
 | `pairs`: threads that wake each other in turn, one pair and four | what a wake costs, and whether pairs that have nothing to do with each other wait for each other |
 | eight processes that pass a byte through pipes, and one | the design's own second rule |
@@ -1094,14 +1103,40 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 | | Question | How it's decided | Until then |
 |---|---|---|---|
-| **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. If one thread is too slow, 4.11's first remedy; if only four are, its second and third | none is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
+| **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. 4.11's first remedy is already on `main` (#4821); these numbers decide *whether* another remedy is built, and a trace of the same row decides *what* (see below) | none of the remaining remedies is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
 | **2** | Must a lock be split, and which? | 4.14 | one lock |
 | **3** | Is 3 ms the right slice? | `spins` and `sort` with 4 threads on 2 CPUs, with 1, 3 and 10 ms | 3 ms |
 | **4** | Does a wake go to the CPU that is best for it? A CPU that sleeps takes 6 to 10 µs to come on a Mac, and one that runs 2 µs (`machine.md`) | the way from one thread to another and back, on one CPU and on two, beside Docker's. On real Linux both took 8 to 9 µs *(asked)* | as today: a sleeping one, the last one first |
 | **5** | How long is the hold that wakes 1,000 threads at one word? | `crowd` | one hold. *If it's too long,* portions need a mark for who had come before the wake. Otherwise a thread that is woken and comes back would be woken again, and the call might never end |
-| **6** | What does a fork cost the other threads of a large program? | `touches` with a sibling that forks: the longest time that one touch took | `SLICE2.md`'s way, with the list held for all of it |
-| **7** | What does 6.12 say where only 7.0 was asked, and what does arm64 say? | 4.0 | what 7.0 said |
+| **6** | What does a fork cost the other threads of a large program? | `touches` with a sibling that forks: the longest time that one touch took *(program not written yet; `touches_beside` does not do it)* | `SLICE2.md`'s way, with the list held for all of it |
+| **7** | What does 6.12 say where only 7.0 was asked, and what does arm64 say? | 4.0. **Answered on 2026-12-26:** 6.12 on x86-64 says the same as every record, and arm64's 7.0 differs only where a program's facts say so | a 6.12 on arm64 hasn't been asked |
 | **8** | How deep is the stack of a farewell, whose word is in a page that has to be copied? | the idle check's marks | the limit of 12 KiB holds |
+
+**Item 1: which numbers are good enough.** Written down on 2026-12-26, before anybody had measured. These numbers decide *whether* 4.11 builds something; a trace of the same row decides *what* (`AGENTS.md`, 2026-12-26).
+
+`against-docker` has a row for each: `touches-1`, `-2`, `-4` and `-8` go through their memory in order, as most programs do. With `-apart` behind the name every write is a fault of its own, on both sides. With `-processes`, processes do it instead of threads, and carrick runs those today. Each row has 256 MiB in a round, all of it new, however many share it. The tool says how long one page took (to take, touch and give back): the time that went by, divided by all pages.
+
+```sh
+cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 touches-1 touches-4 touches-4-processes touches-1-apart touches-4-apart touches-4-processes-apart
+```
+
+| Rows | Good enough, and nothing is built | Not good enough | What to trace and compare |
+|---|---|---|---|
+| `touches-1` | a page takes at most 4 µs longer than in Docker | more than 10 µs longer | trace `touches-1`: the way of one fault is too long, whoever else is there (candidate: third remedy) |
+| `touches-1-apart` | at most 3 times as long as in Docker | more than 5 times | the same |
+| `touches-4`, with 4 CPUs | what `touches-1` says, *and* no longer than one thread's page | longer than one thread's page | compare with `touches-4-processes` and trace both: if `touches-4-processes` is fast, threads stand in line at the list (candidate: second remedy); if both are slow, the kernel's lock or the frames are contended (candidate: third remedy) |
+| `touches-4-apart`, with 4 CPUs | what `touches-1-apart` says, *and* no longer than one thread's page | longer than one thread's page | compare with `touches-4-processes-apart` and trace both, for the same reason |
+| `touches-2`, `touches-8` | | | nothing by themselves. They show how it goes on, and 4.14 wants them |
+
+**How each row is traced** (always bounded with a timeout, never inside a run compared with Docker):
+- **On Linux (KVM):** `sudo bpftrace` with `profile:hz:99` (CPU time), `tracepoint:sched:sched_switch` (time waiting), and `tracepoint:kvm:kvm_exit` (guest exits by `guest_rip`, resolved against the kernel symbols), plus the kernel's own lock-hold and wait counts for waits inside the guest (see #5146).
+- **On a Mac (HVF):** `sudo dtrace` with `profile-97` (`ustack()`) and `syscall:::`, plus the kernel's own lock-hold and wait counts inside the guest.
+
+*If it's between the two,* `sort` itself decides, and nothing is built before that.
+
+**Where the limits come from:** `sort` has 461 MB in use at most, so about 112,000 pages, and 1.1 s to spend (4.16). With 4 µs more for each page, 0.45 s of that are gone, and more than half is left for everything else. With 10 µs, all of it is gone. Its kernel time on Linux is about a quarter of the whole. If that quarter took five times as long and nothing else cost anything, `sort` would take twice as long, which is the limit. With three times, half of the room is left.
+
+**With one thread's time as the limit for four,** because Linux gets faster with more threads, and carrick can't as long as one of them has the list alone. That's allowed, since only `sort`'s sum counts. But it must not get slower than one thread that does it all.
 
 **Item 1, measured on 26 December** on x86-64: KVM in a virtual machine, 4 CPUs on each side, Docker beside it by turns, medians of 10. In µs for a page, or for a wake. "A1 and A2" are the two changes to `carrick-mem` that take five of ten holds away from a new page (#5146).
 
@@ -1225,7 +1260,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 4. **The number of a process in the container.** Today it's the first thread's `ThreadId`. I think that nothing else uses it as "the first thread is still there", but the check in `audit.rs` does, and slice 2's drafts may have more.
 5. **Who may change what on a lent stack.** A `vfork` child runs on its parent's stack. The parent's registers are safe in the kernel, but the child overwrites what is on the stack below. C libraries know that. I haven't tried a program that doesn't.
 6. **`sort` in a small machine.** I ran it with 24 GiB. How it chooses its buffer without `-S` I know only from outside.
-7. **The status of a process whose threads all ended by themselves.** On 7.0 it's the last one's. I'm not sure that 6.12 says the same, and one line depends on it.
+7. **The status of a process whose threads all ended by themselves.** It's the last one's. I wasn't sure that 6.12 says the same, and it does.
 8. **How `gate.rs` takes a tree.** The list's code is small and well tested, and `queue_up` has two users with different wishes. If the tree makes the gate harder to read than it's worth, a list for each power of two of the distance does nearly as well, and moves a time at most a few times.
 9. **Slice 3's plan is a draft too.** If shared memory of zeros or the first stack of 8 MiB come later, `sharedanonfutexfork` and `stackgrowmain` wait, and nothing else does.
 

@@ -1,11 +1,11 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "eedad8b7ae9825a58b1e7542aa77bea1af12d9c32e80aa1ca17dc192678e2186",
+  "program_sha256": "be77810c89a08a128d57dfdf71da741f1ef86bade7bd1bd10276eaf8f5dee605",
   "args": [
     "parent"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "dac96c52235128b0693015b4ded34f862ffc3bdc2c4c4641afb53998fa9a7022",
+    "by_sha256": "ab26be4017d246c8d24127d05e891702ccab5bc13a056c1ad8fe0d552289ea00",
     "noticed": [
       0,
       1,

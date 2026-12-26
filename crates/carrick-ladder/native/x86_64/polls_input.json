@@ -1,15 +1,11 @@
 {
   "program": "polls_input",
-  "arch": "aarch64",
-  "program_sha256": "8a0410950010515986854052eddea9939ef7aaaf7c0d2ea8a07b7b9fb3cb689d",
+  "arch": "x86_64",
+  "program_sha256": "848ca8d29a8d64ce01d3cc7f8e543503837ed8b3eed592f1362a3fdbab738ddf",
   "input": {
     "Counted": 200000
   },
   "kernel": "7.0.0-1020-azure",
-  "taken": {
-    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
-    "runs": 20
-  },
   "status": {
     "kind": "exited",
     "code": 0
@@ -21,11 +17,11 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b6aff8c71ec331bff517220b1485d9b3639bcdebf1629cb6bd042a361c55029c",
+    "by_sha256": "3409215649c89810c37414bc6c0f1addf6a70134ed452aef96034ab07b7b1e49",
     "noticed": [
-      63,
-      64,
-      73
+      0,
+      1,
+      271
     ],
     "unnoticed": []
   }

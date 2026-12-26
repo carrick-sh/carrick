@@ -188,6 +188,9 @@ fn new_thread<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(AThreadCloneSaysAgain) {
+        return Err(Errno::EAGAIN.into());
+    }
     let Told {
         to_its_parent,
         to_itself,
@@ -218,7 +221,9 @@ where
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
-            member.never_comes_a_thread(&mut cx.at, new);
+            if !wrong!(FailedThreadKeepsTheNumber) {
+                member.never_comes_a_thread(&mut cx.at, new);
+            }
             return Err(why);
         }
     };
@@ -244,7 +249,10 @@ fn tells<S: Sys>(
     let Some(place) = place else {
         return Ok(());
     };
-    match place.put(cx, who.into()) {
+    told_result(place.put(cx, who.into()))
+}
+fn told_result(put: Result<(), crate::args::NotCopied>) -> Result<(), Early> {
+    match put {
         Ok(()) => Ok(()),
         Err(crate::args::NotCopied::Fault) if !wrong!(ABadPlaceRefusesTheFork) => Ok(()),
         Err(crate::args::NotCopied::Dying) if wrong!(ADyingCloneStillAnswers) => Ok(()),
@@ -405,12 +413,12 @@ fn tell_parent<S: Sys>(
     child: Pid,
     its_member: &Member<S>,
 ) -> Result<(), Early> {
-    let told = tells(cx, Some(place), Tid::first_of(child));
+    let put = place.put(cx, Tid::first_of(child).into());
     // Also if this one has been killed there.
-    if told.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
+    if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
         its_member.may_begin(&mut cx.at)
     }
-    told
+    told_result(put)
 }
 arguments! {
     pub(crate) struct Wait4Args {

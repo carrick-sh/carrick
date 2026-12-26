@@ -3038,7 +3038,7 @@ mod linux {
         let bits = UserVa::END.next_power_of_two().ilog2();
         for (what, much) in [
             (
-                "All files of a launch, its arguments and its environment together, less a few bytes",
+                "The arguments of a launch, its environment and the folder that it begins in, together, less a few bytes",
                 kib(COMMAND_ROOM as u64),
             ),
             ("Stack, with what is on it at the start", kib(STACK as u64)),

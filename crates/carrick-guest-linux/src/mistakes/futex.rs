@@ -25,4 +25,7 @@ carrick_wire::mistakes! {
     /// Whoever falls asleep looks at the number before it has the lock. Somebody changes it and wakes in between, and finds nobody.
     LooksBeforeTheLock => ["carrick-ladder threads::nobody_comes_between_the_look_and_the_sleep"
         says "a wake has missed the sleeper"];
+    /// `FUTEX_WAIT_BITSET` without a time and with all bits set still answers ENOSYS, so glibc's join and condition variables abort.
+    WaitBitsetIsUnwritten => ["carrick-ladder threads::a_wait_with_all_bits_sleeps_and_wakes"
+        says "how the first thread ended"];
 }

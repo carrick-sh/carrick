@@ -189,4 +189,6 @@ carrick_wire::mistakes! {
     ALookAsksForNothing => [
         "carrick-ladder a_program_reads_its_input" says "how often it asks for bytes",
         "carrick-ladder a_program_counts_its_input" says "how often it asks for bytes"];
+    /// Somebody waits for an input's bytes and takes it that the host has been asked already. If somebody else has read those, nobody has.
+    WhoeverWaitsHasAsked => ["carrick-ladder a_wait_for_bytes_asks_the_host" says "how often it asks for bytes"];
 }

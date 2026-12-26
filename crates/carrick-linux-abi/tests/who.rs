@@ -123,6 +123,7 @@ fn what_a_fork_asks_of_clone() {
         }
     }
 }
+/// No mistake: checks the table of thread clone flag combinations in CloneFlags::makes; invalid combinations are covered by NoTwoFlagsAreRefused.
 #[test]
 fn what_a_thread_asks_of_clone() {
     const ALL: u64 = VM | FS | FILES | SIGHAND | THREAD;

@@ -105,6 +105,10 @@ carrick_wire::mistakes! {
     TheOldMaskIsLost => [
         "carrick-kernel model::sleeps::one::a_child_ends_beside_a_sleep" says "what it held back before",
         "carrick-ladder cuts::a_sleeps_mask_is_gone_behind_it" says "how the parent ended"];
+    /// A `ppoll` has found something, and the program goes on with the set that was for the sleep alone. So a shell that reads a line takes a
+    /// signal in the middle of its own work.
+    ASleepKeepsItsMask => ["carrick-ladder polls::a_byte_wins_over_what_a_poll_lets_through"
+        says "ppoll lets the signal through: true"];
     /// A handler with `SA_RESTART` runs in the middle of a `read`, and that answers EINTR. Most programs don't expect it.
     RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART"];
     /// A handler without `SA_RESTART` runs in the middle of a `read`, and that sleeps on. So Ctrl-C ends no prompt.
@@ -161,6 +165,14 @@ carrick_wire::mistakes! {
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
     NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    /// The buffer for a signal's frame is one piece of more than a page, as arm64's frame needs it. So a program's first handler ends it
+    /// where no two free frames are side by side.
+    AFrameLiesInOnePiece => [
+        "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "room for a frame, and no two free frames",
+        "carrick-ladder a_handler_needs_no_neighbours" says "first_handler: not as on Linux"];
+    /// Only the first page of a frame is copied, and arm64's is longer.
+    TheEndOfAFrameStaysBehind => [
+        "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "the program has another frame"];
     /// `rt_sigreturn` reads the frame from user memory a second time after validating it.
     TheFrameIsReadTwice => [
         "carrick-ladder handlers::a_shared_frame_changes_while_it_is_read" says "second read"];
@@ -212,4 +224,7 @@ carrick_wire::mistakes! {
     /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
     ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
         says "how the parent ended"];
+    /// A second thread sleeps in `rt_sigsuspend` while the first calls `execve`, and the new program keeps that temporary mask.
+    AnExecKeepsATemporaryMask => ["carrick-ladder threads::an_exec_clears_a_siblings_temporary_mask"
+        says "how the new program ended"];
 }

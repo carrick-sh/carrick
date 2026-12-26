@@ -16,7 +16,10 @@
 //! **Whoever has found nothing sleeps without the turn,** and in a line: one line for readers, and one for writers.
 //! Only the first in line is woken, and it owns nothing by that. It takes a turn and looks, like anybody else, and
 //! somebody may have been faster. Whoever comes to the front looks before it sleeps. So nobody has to pass a wake on,
-//! however it leaves the line, and each lock hold wakes one.
+//! however it leaves the line, and each lock hold wakes one reader or writer.
+//!
+//! **Whoever only polls is in no line,** because it takes nothing away from those behind it. It sleeps where the first in line does.
+//! The same lock hold wakes all who poll, and tells each what is there at that moment.
 //!
 //! `model.rs` tries this in every order. `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
@@ -99,7 +102,7 @@ impl<S: Sys> Pooled for Pipe<S> {
 }
 /// Those who read, or those who write.
 struct Side<S: Sys> {
-    /// Whoever has it is the first in line, and the only one who sleeps at `seen`.
+    /// Whoever has it is the first in line, and the only one of its side who sleeps at `seen` to read or write.
     line: Mutex<(), PositionL, S>,
     seen: Gate<Seen, ObjectL, S>,
 }
@@ -110,23 +113,55 @@ enum There {
     Something,
 }
 /// What this side can see without a turn.
+#[derive(Clone, Copy)]
 struct Seen {
     /// As the last turn left it.
     there: There,
     /// The other side's last end is closed.
     others_gone: bool,
 }
-/// Until something is there, or nothing can come any more. It may be gone again by the time of the turn.
+/// Until when somebody sleeps.
 #[derive(Clone, Copy, Debug)]
-struct Something;
+enum Awaits {
+    /// Something is there, or nothing can come any more. It may be gone again by the time of the turn.
+    Something,
+    /// Nothing can come any more. Whoever polls hears that, whatever it has asked for.
+    TheEnd,
+}
 impl State for Seen {
-    type Want = Something;
-    type Got = ();
+    type Want = Awaits;
+    /// As it was when the sleep was over.
+    type Got = Seen;
     const NAME: &'static str = "a pipe's other side";
-    fn ready(&self, _: &Something) -> bool {
-        self.there == There::Something || self.others_gone
+    fn ready(&self, awaits: &Awaits) -> bool {
+        match awaits {
+            Awaits::Something => self.there == There::Something || self.others_gone,
+            Awaits::TheEnd => self.others_gone,
+        }
     }
-    fn take(&mut self, _: &Something) {}
+    fn take(&mut self, _: &Awaits) -> Seen {
+        *self
+    }
+}
+/// How poll(2) says what one side sees.
+struct Polled {
+    /// There are bytes, or there is room.
+    there: PollEvents,
+    /// The other side's last end is closed.
+    gone: PollEvent,
+}
+impl Seen {
+    fn polled(self, Polled { there, gone }: Polled) -> PollEvents {
+        let found = match self.there {
+            There::Something => there,
+            There::Nothing => PollEvents::NONE,
+        };
+        if self.others_gone {
+            found.with(gone)
+        } else {
+            found
+        }
+    }
 }
 impl<S: Sys> Side<S> {
     fn new(there: There) -> Side<S> {
@@ -142,29 +177,43 @@ impl<S: Sys> Side<S> {
     fn others_go(&self, at: &mut At<'_, Drain>) {
         self.seen.with(at, |seen, _| seen.others_gone = true)
     }
-    /// Sleeps until [`Something`], which may be for ever. Only this waits at `seen`, and only the first in line has a token of
-    /// this level. Whoever has the pipe's turn hasn't, so a wait through this with that turn doesn't build.
+    /// Sleeps until [`Something`](Awaits::Something), which may be for ever. Only the first in line has a token of this level. Whoever
+    /// has the pipe's turn hasn't, so a wait through this with that turn doesn't build.
     fn sleeps(
         &self,
         at: &mut At<'_, PositionL>,
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<(), Ended> {
-        self.seen.wait(at, me, Something, until)
+        self.seen.wait(at, me, Awaits::Something, until).map(|_| ())
     }
     /// What poll(2) finds.
-    fn look<H: Level>(&self, at: &mut At<'_, H>, there: PollEvents, gone: PollEvent) -> PollEvents {
-        self.seen.with(at, |seen, _| {
-            let found = match seen.there {
-                There::Something => there,
-                There::Nothing => PollEvents::NONE,
-            };
-            if seen.others_gone {
-                found.with(gone)
-            } else {
-                found
-            }
-        })
+    fn look<H: Level>(&self, at: &mut At<'_, H>, says: Polled) -> PollEvents {
+        self.seen.with(at, |seen, _| *seen).polled(says)
+    }
+    /// Sleeps until poll(2) finds something of `wanted`, and says all that it finds then. It has no lock meanwhile, and no place in the
+    /// line.
+    fn polls(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        says: Polled,
+        wanted: PollEvents,
+        until: Until,
+    ) -> Result<PollEvents, Ended> {
+        let asks = says.there.only(wanted) != PollEvents::NONE;
+        let awaits = if asks || wrong!(APollForTheEndHearsOfBytes) {
+            Awaits::Something
+        } else {
+            Awaits::TheEnd
+        };
+        let seen = if wrong!(APollStandsInLine) {
+            let waits = |(): &mut (), at: &mut At<'_, _>| self.seen.wait(at, me, awaits, until);
+            self.line.with(at, me, until, waits)??
+        } else {
+            self.seen.wait(at, me, awaits, until)?
+        };
+        Ok(seen.polled(says))
     }
 }
 
@@ -524,10 +573,23 @@ impl<S: Sys> Reading<S> {
         });
         so_far(done, all.map(|_| ()))
     }
+    const POLLED: Polled = Polled {
+        there: PollEvent::IN.with(PollEvent::RDNORM),
+        gone: PollEvent::HUP,
+    };
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        let there = PollEvent::IN.with(PollEvent::RDNORM);
-        self.0.readers.look(at, there, PollEvent::HUP)
+        self.0.readers.look(at, Self::POLLED)
+    }
+    /// Sleeps until poll(2) finds something of `wanted` or the end, and says all that it finds then.
+    pub(crate) fn polls(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        wanted: PollEvents,
+        until: Until,
+    ) -> Result<PollEvents, Ended> {
+        self.0.readers.polls(at, me, Self::POLLED, wanted, until)
     }
     /// Nobody reads any more. What is there stays until the writing end closes too, and so does what poll(2) says of
     /// it.
@@ -600,10 +662,23 @@ impl<S: Sys> Writing<S> {
             Ok(Rest::Nothing) | Err(_) => so_far(*done, all.map(|_| ())).map(Some),
         }
     }
+    const POLLED: Polled = Polled {
+        there: PollEvent::OUT.with(PollEvent::WRNORM),
+        gone: PollEvent::ERR,
+    };
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        let there = PollEvent::OUT.with(PollEvent::WRNORM);
-        self.0.writers.look(at, there, PollEvent::ERR)
+        self.0.writers.look(at, Self::POLLED)
+    }
+    /// As for a [reading end](Reading::polls).
+    pub(crate) fn polls(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        wanted: PollEvents,
+        until: Until,
+    ) -> Result<PollEvents, Ended> {
+        self.0.writers.polls(at, me, Self::POLLED, wanted, until)
     }
     /// Nobody writes any more. What is there can still be read.
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {

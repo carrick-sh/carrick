@@ -21,7 +21,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::wrong;
+use carrick_wire::{must, wrong};
 use core::{iter, mem::replace};
 
 const STAYS: CloseOnExec = CloseOnExec(false);
@@ -550,7 +550,7 @@ pub(crate) fn poll<S: Sys>(
     me: &LinuxThread<S>,
     args: PollArgs,
 ) -> Result<ReadyCount, Early> {
-    look(cx, me, args.list.read(), args.time.read())
+    look(cx, me, args.list.read(), args.time.read(), None)
 }
 arguments! {
     pub(crate) struct PpollArgs {
@@ -580,12 +580,12 @@ pub(crate) fn ppoll<S: Sys>(
             rest = Some((time, back))
         }
     }
+    let mut meanwhile = None;
     if let Some(mask) = args.mask.read() {
         args.mask_len.read()?;
-        // Slice 5: which signals may end the wait. A look doesn't wait.
-        let _: SignalSet = mask.get(cx)?;
+        meanwhile = Some(mask.get(cx)?)
     }
-    let found = look(cx, me, args.list.read(), patience);
+    let found = look(cx, me, args.list.read(), patience, meanwhile);
     let writes = match &found {
         Ok(_) => true,
         Err(Early::Refused(_) | Early::NoMemory(_)) => !wrong!(AnErrorKeepsTheTime),
@@ -599,16 +599,22 @@ pub(crate) fn ppoll<S: Sys>(
     }
     found
 }
-/// Whether each of them is ready now. If none is, somebody would have to wait, and that is unwritten.
+/// Whether each of them is ready now. If none is, the thread sleeps until the only one is, without a time limit: [`sleeps`]. Nobody has
+/// written yet how to wait for several, or for a time.
+///
+/// `meanwhile` is what the thread holds back for as long as it sleeps.
 fn look<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     asked: PollList,
     patience: Patience,
+    meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
     let range = asked.within(me.about().open_files(&mut cx.at))?;
     let mut all = LongList::<PollFd, S>::copy(cx, range)?;
-    let mut ready = 0u32;
+    let for_ever = patience == Patience::Forever || wrong!(ATimeLimitIsForEver);
+    let may_sleep = for_ever && all.only_one().is_some();
+    let (mut ready, mut only) = (0u32, None);
     all.each_page(cx, |cx, page, _| {
         for one in page.iter_mut() {
             one.revents = PollEvents::NONE;
@@ -619,7 +625,11 @@ fn look<S: Sys>(
                         // These come whether or not anybody has asked.
                         let wanted = one.events.with(PollEvent::ERR).with(PollEvent::HUP);
                         let wanted = wanted.with(PollEvent::NVAL);
-                        file.found(&mut cx.at).only(wanted)
+                        let found = file.found(&mut cx.at).only(wanted);
+                        if may_sleep {
+                            only = Some((file, wanted))
+                        }
+                        found
                     }
                     Err(_) => PollEvent::NVAL.into(),
                 }
@@ -630,12 +640,59 @@ fn look<S: Sys>(
         }
         Ok(())
     })?;
-    let waits = ready == 0 && patience != Patience::None;
-    if waits && !wrong!(PollNeverWaits) {
-        return Err(Early::Unwritten);
+    let mut cut = None;
+    if ready == 0 && patience != Patience::None && !wrong!(PollNeverWaits) {
+        let (file, wanted) = only.ok_or(Early::Unwritten)?;
+        match sleeps(cx, me, &file, wanted, meanwhile) {
+            Ok(found) => {
+                must(all.only_one(), "it was the only one").revents = found;
+                ready = 1
+            }
+            // A handler has ended the sleep. The list says all the same that nothing was found.
+            Err(Early::Refused(why)) if !wrong!(ACutPollTellsNothing) => cut = Some(why),
+            Err(why) => return Err(why),
+        }
     }
     all.each_page(cx, |cx, page, part| tell_what_poll_found(cx, part, page))?;
-    Ok(ReadyCount(ready))
+    match cut {
+        Some(why) => Err(why.into()),
+        None => Ok(ReadyCount(ready)),
+    }
+}
+/// Until poll(2) finds something of `wanted` in this file. `file` stays open meanwhile, whoever closes its descriptor. A handler ends the
+/// sleep with EINTR, whatever its flags say.
+///
+/// The thread holds back `meanwhile` for as long as it sleeps, if there is such a set. So a shell that holds back every signal hears them
+/// here, and nowhere else.
+fn sleeps<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    wanted: PollEvents,
+    meanwhile: Option<SignalSet>,
+) -> Result<PollEvents, Early> {
+    if wrong!(APollMindsItsFlag) && file.waits(&mut cx.at).is_none() {
+        return Ok(PollEvents::NONE);
+    }
+    if let Some(these) = meanwhile
+        && !wrong!(APollForgetsItsMask)
+    {
+        let thread = cx.thread();
+        me.signals().suspends(&mut cx.at, these, thread)?;
+    }
+    let cut = if wrong!(APollIsMadeAgain) {
+        Cut::Restarts
+    } else {
+        Cut::Interrupted
+    };
+    let found = signal::waits(cx, me, cut, |cx| {
+        file.polls(cx, wanted, signal::until_a_signal())
+    });
+    if meanwhile.is_some() {
+        let thread = cx.thread();
+        me.signals().wakes(&mut cx.at, thread)
+    }
+    Ok(found?.only(wanted))
 }
 arguments! {
     pub(crate) struct UmaskArgs { mask: Umask }

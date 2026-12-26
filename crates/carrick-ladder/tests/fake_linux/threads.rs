@@ -418,6 +418,7 @@ fn a_clone_without_memory_is_refused() {
 }
 /// Each is counted, and nobody dies of it: a sleep with a time, the other operations of futex(2), its two newer calls, a thread with folders
 /// of its own, and a program that wants to be another one, from a thread that isn't its first.
+/// No mistake: checks that each unwritten thread call and flag answers ENOSYS and is counted.
 #[test]
 fn what_isnt_written_is_counted() {
     const FOLDERS: u32 = 0x200;
@@ -488,6 +489,111 @@ fn only_one_thread_sleeps_with_a_mask() {
         assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, 1, "what is counted");
+        stop(host)
+    })
+}
+/// A second thread sleeps in `rt_sigsuspend`, and the first one calls `execve`. The new program keeps the mask from before that sleep,
+/// and its own `rt_sigsuspend` works.
+#[test]
+fn an_exec_clears_a_siblings_temporary_mask() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let hup = Signal::SIGHUP;
+    let int = Signal::SIGINT;
+    let a_sleep = [cuts::RT_SIGSUSPEND, TAKES.into(), SET.into()];
+    let mut old = Family::new();
+    let second = old.here();
+    old.puts(&[bit(int)]);
+    old.does(a_sleep);
+    let begins = old.here();
+    old.puts(&[bit(hup)]);
+    old.does(hold_back(TAKES, 0));
+    old.adds(second, 2, NUMBER);
+    old.does([SCHED_YIELD, 0, 0]);
+    old.does([EXECVE, FAR, 0]);
+
+    let mut next = Family::new();
+    let handler = next.here();
+    next.does([RT_SIGRETURN, 0, 0]);
+    let starts = next.here();
+    next.does(hold_back(0, GIVES));
+    next.finds_at(GIVES.into(), bit(hup));
+    next.catches(hup, handler, 0, 0);
+    next.does([KILL, 1, u64::from(hup.get())]);
+    next.puts(&[0]);
+    next.asks(a_sleep, Errno::EINTR.into());
+    next.does(hold_back(0, GIVES));
+    next.finds_at(GIVES.into(), bit(hup));
+    next.ends();
+
+    let first = file(b"/other\0", &old.0, begins.0);
+    let other = file(b"", &next.0, starts.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone("threads::an_exec_clears_a_siblings_temporary_mask", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &image);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, 0, "nothing here is unwritten");
+        stop(host)
+    })
+}
+/// `FUTEX_WAIT_BITSET` without a time and with all bits set sleeps like `FUTEX_WAIT`, with `FUTEX_CLOCK_REALTIME` or without, and
+/// private or not. With a time, or without all bits set, it stays unwritten.
+#[test]
+fn a_wait_with_all_bits_sleeps_and_wakes() {
+    const WAIT_BITSET: u32 = 9;
+    const CLOCK_REALTIME: u32 = 256;
+    let wait_all = |number: u32, op: u32, expected: u32, time: u32| {
+        [
+            carrick_ladder::hosted::with_all_sixth(FUTEX),
+            with_a_third(number, expected),
+            with_a_fourth(op, time),
+        ]
+    };
+    let mut all = Family::new();
+    let cases = [
+        (WAIT_BITSET, WAKE),
+        (WAIT_BITSET | PRIVATELY, WAKE | PRIVATELY),
+        (WAIT_BITSET | CLOCK_REALTIME, WAKE),
+        (WAIT_BITSET | PRIVATELY | CLOCK_REALTIME, WAKE | PRIVATELY),
+    ];
+    let mut workers = Vec::new();
+    for (wait_op, _) in cases {
+        let start = all.here();
+        all.does(wait_all(WORD, wait_op, 0, 0));
+        all.leaves();
+        workers.push(start);
+    }
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    for (id, ((wait_op, wake_op), start)) in (2u32..).zip(cases.into_iter().zip(workers)) {
+        all.adds(start, id, NUMBER);
+        all.does([SCHED_YIELD, 0, 0]);
+        all.asks(futex(WORD, wake_op, 1), so_many(1));
+        all.does(wait_all(NUMBER, WAIT_BITSET | CLOCK_REALTIME, id, 0));
+        all.finds_at(NUMBER.into(), 0);
+        // With a time or without all bits set, it stays unwritten.
+        all.asks(wait_all(WORD, wait_op, 0, TAKES), Errno::ENOSYS.into());
+        all.asks(futex(WORD, wait_op, 0), Errno::ENOSYS.into());
+    }
+    all.ends();
+    alone("threads::a_wait_with_all_bits_sleeps_and_wakes", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(
+            counted, 8,
+            "only the timed and partial-bit waits are unwritten"
+        );
         stop(host)
     })
 }

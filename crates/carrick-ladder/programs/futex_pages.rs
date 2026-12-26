@@ -214,6 +214,9 @@ fn of_several() {
         may(at, NOTHING);
         other
     });
+    let at = page(MAP_SHARED);
+    may(at, READ_ONLY);
+    read_only(b"one may only read a shared page", at);
 
     title(b"a child sleeps on a shared page, which it has at another address");
     let at = page(MAP_SHARED);
@@ -238,6 +241,20 @@ fn of_several() {
     };
     child_sleeps(|at| at, b"  it gives the page back meanwhile");
     child_sleeps(moves, b"  it has moved it before, and gives it back");
+}
+/// One may only read this page, also whoever sleeps there. No time goes by, so nobody has to wake anybody.
+fn read_only(words: &[u8], at: u64) {
+    title(words);
+    let no_time = [0u64; 2];
+    for (words, private) in [
+        (&b"  with FUTEX_PRIVATE_FLAG"[..], PRIVATE),
+        (b"  without", 0),
+    ] {
+        title(words);
+        let wait = [at, private, number_at(at), no_time.as_ptr() as u64];
+        say(b"    a wait for no time ", call(FUTEX, wait));
+        say(b"    a wake ", wake(at, private, 1));
+    }
 }
 /// Nobody else has this file: it has no name. A sleeper belongs to the file, so two runs of this program would find each other's in a file
 /// that both can open, such as the program itself.
@@ -293,6 +310,16 @@ fn of_files() {
         is_written(at);
         map(MAP_PRIVATE, 0)
     });
+    for (words, kind) in [
+        (
+            &b"one may only read the page of a file, with MAP_SHARED"[..],
+            MAP_SHARED,
+        ),
+        (b"with MAP_PRIVATE", MAP_PRIVATE),
+    ] {
+        let at = must(call(MMAP, [0, LEN, READ_ONLY, kind, file, 0]));
+        read_only(words, at)
+    }
     fn is_so_long(len: u64) {
         must(call(FTRUNCATE, [FILE.load(Ordering::SeqCst), len]));
     }

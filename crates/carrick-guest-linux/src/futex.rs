@@ -17,8 +17,10 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, UserOp, UserVa};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, FutexCount, FutexNumber, FutexOf, FutexOperation, Woken, Word};
-use carrick_mem::{AccessError, SharedPlace, SpaceNr, Sys, TouchError, Whose};
+use carrick_linux_abi::{
+    Errno, FutexBits, FutexCount, FutexNumber, FutexOf, FutexOperation, Woken, Word,
+};
+use carrick_mem::{AccessError, ObjectPlace, SpaceNr, Sys, TouchError, Whose};
 use carrick_sync::{At, Ended, Gate, Level, ObjectL, State};
 use carrick_wire::wrong;
 use core::mem;
@@ -32,13 +34,13 @@ pub(crate) enum Key {
     Private(SpaceNr, UserVa),
     /// Without it, though nobody else has that memory.
     Own(SpaceNr, UserVa),
-    Shared(SharedPlace),
+    Shared(ObjectPlace),
 }
 impl Key {
     /// Without `FUTEX_PRIVATE_FLAG`, for whoever knows whose that place is.
     pub(crate) fn of_all(space: SpaceNr, at: UserVa, whose: Whose) -> Key {
         match whose {
-            Whose::Own => Key::Own(space, at),
+            Whose::Own | Whose::CopyOf(_) => Key::Own(space, at),
             Whose::Shared(place) => Key::Shared(place),
         }
     }
@@ -104,6 +106,10 @@ arguments! {
         value: Arg,
         /// How long to sleep. Whoever wakes passes anything.
         time: Word,
+        /// A second number for operations that move sleepers. Unused here.
+        _second: Word,
+        /// Which bits a wake has to match (`FUTEX_WAIT_BITSET`).
+        bits: FutexBits,
     }
 }
 /// Mistakes in this order: an operation that nobody has written (ENOSYS), a number that isn't at a multiple of 4 (EINVAL), and one that
@@ -116,6 +122,16 @@ pub(crate) fn futex<S: Sys>(
     match args.operation.read() {
         FutexOperation::Wait(of) => {
             if args.time.read() != Word::ZERO {
+                return Err(Early::Unwritten);
+            }
+            let number = args.number.read().futex_number()?;
+            sleep(cx, me, number, of, args.value.read().any())
+        }
+        FutexOperation::WaitBitset(of) => {
+            if args.time.read() != Word::ZERO
+                || args.bits.read() != FutexBits::ALL
+                || wrong!(WaitBitsetIsUnwritten)
+            {
                 return Err(Early::Unwritten);
             }
             let number = args.number.read().futex_number()?;
@@ -137,11 +153,7 @@ fn wake<S: Sys>(
     of: FutexOf,
     most: FutexCount,
 ) -> Result<Woken, Early> {
-    let looks = match of {
-        FutexOf::All => !wrong!(NobodyLooksForTheNumber),
-        FutexOf::ThisProcess => wrong!(ItsOwnNumberIsRead),
-    };
-    if looks {
+    if matches!(of, FutexOf::ThisProcess) && wrong!(ItsOwnNumberIsRead) {
         let FutexNumber(_) = number.place().get(cx)?;
     }
     let key = key(cx, number, of)?;
@@ -151,9 +163,13 @@ fn key<S: Sys>(cx: &mut Cx<'_, S>, number: FutexPlace, of: FutexOf) -> Result<Ke
     let (space, at) = (cx.space.number(), number.address());
     match of {
         FutexOf::ThisProcess if !wrong!(PrivateFindsAll) => Ok(Key::Private(space, at)),
+        FutexOf::All if wrong!(NobodyLooksForTheNumber) => Ok(Key::Private(space, at)),
         FutexOf::ThisProcess | FutexOf::All => {
-            let whose = cx.space.whose(&mut cx.at, &cx.me, at, Access::Read);
-            Ok(Key::of_all(space, at, whose.ok_or(Errno::EFAULT)?))
+            let (whose, _) = cx
+                .space
+                .whose(&mut cx.at, &cx.me, at)
+                .ok_or(Errno::EFAULT)?;
+            Ok(Key::of_all(space, at, whose))
         }
     }
 }

@@ -1,0 +1,31 @@
+{
+  "program": "crowd",
+  "arch": "x86_64",
+  "program_sha256": "5695c3d37b967416589b8228fb1521308ea566f36c5336c2138749f232f025a7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 283,
+  "stdout_sha256": "53763534db0599fd88820cf6b3488e98e534ed3a545e57cc7ae354472b48cf80",
+  "stdout": "a thousand threads sleep at one number\n  one call wakes 1000\neach of them goes back to sleep there\n  so many were woken once 1000\n  and twice 0\n  one call wakes 1000\nall of them end\n  so many were woken twice 1000\n  so many calls said something else than 0 0\n  so many sleep there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5234caa504a68fdbfdf3b3ccbd14db57d21768e03d54e1992de6cf5ae911104d",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      202
+    ],
+    "unnoticed": []
+  }
+}

@@ -34,7 +34,7 @@ pub const PROGRAM: Program = Program::manual(
     &[
         under_signals("cuts", &[]),
         Facts {
-            otherwise_on_arm64: Some("only x86-64 has `pause`"),
+            otherwise_on_arm64: Some("only x86-64 has `pause` and `poll`"),
             ..under_signals("cuts-pause", &["pause"])
         },
         under_signals("cuts-never", &["never"]),

@@ -1,6 +1,7 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
     ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
+    frames::Nr,
     list::List,
     space::{BlockNr, Shows},
 };
@@ -29,41 +30,12 @@ enum Back<S: Sys> {
         file: FileBytes,
     },
     Zeros {
-        number: ObjectNr,
+        nr: Nr,
         len: Pages,
         touched: Locked<Touched<S>, PagesL, S>,
     },
     /// One page, and nothing behind it: there is more of the kernel.
     Kernels(Frame),
-}
-/// Of memory that programs share. Nobody gets a number a second time as long as the machine lives. An address wouldn't do: somebody may
-/// still wait for a place in memory that has gone, and new memory may get that address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ObjectNr(u64);
-/// The number that was given out last.
-pub(crate) struct LastObject(ObjectNr);
-impl LastObject {
-    pub(crate) const fn new() -> LastObject {
-        LastObject(ObjectNr(0))
-    }
-    fn next(&mut self) -> ObjectNr {
-        if !wrong!(AllObjectsHaveOneNumber) {
-            let next = self.0.0.checked_add(1);
-            self.0 = ObjectNr(must(next, "nobody makes 2^64 objects"))
-        }
-        self.0
-    }
-}
-impl Law for LastObject {
-    /// Nobody waits for it.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
-}
-/// Which page of which object it is, for all time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlaceInIt {
-    /// Nobody else ever gets a page of an image, or of the kernel's own file. So two objects over one file have the same places.
-    Ever(Frame),
-    Of(ObjectNr, PageNr),
 }
 /// A page of the kernel's own file that programs may read and run. It's there for as long as the machine, nobody in the machine can write to
 /// it, and nobody counts it.
@@ -114,14 +86,8 @@ impl<S: Sys> MemObject<S> {
         at: &mut At<'_, H>,
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
-        let number = S::memory().last_object.with(at, |last, _| last.next());
-        let touched = Locked::new(Touched(Map::new()));
-        let back = Back::Zeros {
-            number,
-            len,
-            touched,
-        };
-        MemObject::new(at, back)
+        let (nr, touched) = (Nr::new::<S>(), Locked::new(Touched(Map::new())));
+        MemObject::new(at, Back::Zeros { nr, len, touched })
     }
     /// A page of the kernel's own file.
     ///
@@ -140,21 +106,23 @@ impl<S: Sys> MemObject<S> {
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
         Ref::new(at, &S::memory().objects, MemObject { back })
     }
-    fn has_the_pages_of(&self, other: &MemObject<S>) -> bool {
-        match (&self.back, &other.back) {
-            (
-                Back::Image { image, file },
-                Back::Image {
-                    image: its,
-                    file: of,
+    fn name(&self) -> ObjectName {
+        ObjectName(match &self.back {
+            Back::Image { image, file } => Name::File {
+                image: if wrong!(TwoImagesAreOne) {
+                    Frame(0)
+                } else {
+                    image.first()
                 },
-            ) => (image.is(its) || wrong!(TwoImagesAreOne)) && file == of,
-            (Back::Zeros { .. }, Back::Zeros { .. }) => {
-                ptr::eq(self, other) || wrong!(AllNewMemoryIsOne)
+                file: *file,
+            },
+            Back::Zeros { .. } if wrong!(AllNewMemoryIsOne) => Name::Zeros(Nr(0)),
+            Back::Zeros { .. } if wrong!(AnObjectsAddressIsItsName) => {
+                Name::Zeros(Nr(ptr::from_ref(self).addr() as u64))
             }
-            (Back::Kernels(one), Back::Kernels(other)) => one == other,
-            (Back::Image { .. } | Back::Zeros { .. } | Back::Kernels(_), _) => false,
-        }
+            Back::Zeros { nr, .. } => Name::Zeros(*nr),
+            Back::Kernels(its) => Name::Kernels(*its),
+        })
     }
     /// Of these rights, those that all who share it may have. Nobody writes to an image, and a copy of its page wouldn't be
     /// shared.
@@ -172,16 +140,7 @@ impl<S: Sys> MemObject<S> {
         let (image, file) = match &self.back {
             Back::Image { image, file } => (image, file),
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
-            Back::Zeros {
-                number, touched, ..
-            } => {
-                let object = *number;
-                return Below::Everybodys(Everybodys {
-                    object,
-                    touched,
-                    nr,
-                });
-            }
+            Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
             Back::Kernels(its) if nr == PageNr(0) => return Below::Image(*its),
             Back::Kernels(its) if wrong!(MoreOfTheKernelIsBehind) => {
                 return Below::Image(Frame(its.0.saturating_add(nr.0)));
@@ -199,16 +158,6 @@ impl<S: Sys> MemObject<S> {
 }
 
 impl<S: Sys> MemObject<S> {
-    /// `None` if it ends before that page.
-    fn place(&self, nr: PageNr) -> Option<PlaceInIt> {
-        match self.page(nr) {
-            Below::Image(frame) | Below::Damaged(Copied { from: frame, .. }) => {
-                Some(PlaceInIt::Ever(frame))
-            }
-            Below::Everybodys(its) => Some(PlaceInIt::Of(its.object, nr)),
-            Below::Zeros | Below::Nothing => None,
-        }
-    }
     /// An image lies in memory as a whole, and the kernel's own page too. Any other page is there once somebody has touched it.
     fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
         match &self.back {
@@ -222,6 +171,41 @@ impl<S: Sys> MemObject<S> {
             }
         }
     }
+}
+
+/// What tells an object from all others, as long as the machine lives. Two objects that are as good as one have the same name, such as two
+/// of one file.
+///
+/// It keeps nothing: the object may have ended. An address would do as long as it's there, and then the next object gets that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectName(Name);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Name {
+    /// The first page of its image, which stays there as long as the machine.
+    File {
+        image: Frame,
+        file: FileBytes,
+    },
+    Zeros(Nr),
+    Kernels(Frame),
+}
+/// One byte of an object. It's the same one for all who can get there, whatever its address is for each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectPlace {
+    object: ObjectName,
+    page: PageNr,
+    /// Bare: so many bytes into the page.
+    within: u16,
+}
+/// Who can get to a byte in a program's memory: [`Space::whose`](crate::Space::whose).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// Only whoever has this space.
+    Own,
+    /// The same, once somebody has written to the page. Until then it's the one that the object has.
+    CopyOf(ObjectPlace),
+    /// Everybody who has mapped the object.
+    Shared(ObjectPlace),
 }
 
 /// Pages of an object, one after the other.
@@ -255,16 +239,32 @@ impl<S: Sys> Source<S> {
     pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
         self.object.is_there(at, self.first.behind(before))
     }
-    /// So many pages behind the first one: which that is, for all who have it.
-    pub(crate) fn place(&self, before: Pages) -> Option<PlaceInIt> {
-        self.object.place(self.first.behind(before))
+    fn place(&self, at: Within) -> ObjectPlace {
+        let before = if wrong!(APlaceCountsFromTheMapping) {
+            PageNr(0)
+        } else {
+            self.first
+        };
+        ObjectPlace {
+            object: self.object.name(),
+            page: before.behind(at.pages),
+            within: if wrong!(APageIsOnePlace) { 0 } else { at.bytes },
+        }
     }
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first
-            && self.object.has_the_pages_of(&next.object)
+            && self.object.name() == next.object.name()
             && (self.most == next.most || wrong!(LimitsArentCompared));
         is_next || wrong!(StrangersAreJoined)
     }
+}
+
+/// How far a byte is behind the first one of a mapping.
+#[derive(Clone, Copy)]
+pub(crate) struct Within {
+    pub pages: Pages,
+    /// Bare: so many bytes into the page behind those.
+    pub bytes: u16,
 }
 
 /// What is in a mapping.
@@ -310,7 +310,6 @@ pub(crate) enum Below<'a, S: Sys> {
 }
 /// A page of shared memory.
 pub(crate) struct Everybodys<'a, S: Sys> {
-    object: ObjectNr,
     touched: &'a Locked<Touched<S>, PagesL, S>,
     nr: PageNr,
 }
@@ -428,6 +427,21 @@ impl<S: Sys> Mapped<S> {
             Mapped::Private(Some(source)) => Some(source.most),
             Mapped::Shared(source) => Some(source.object.for_all(source.most)),
         }
+    }
+    /// Whose the byte there is. `None` if there is no such page.
+    pub(crate) fn whose(&self, at: Within) -> Option<Whose> {
+        if matches!(self.below(at.pages), Below::Nothing) && !wrong!(ThereIsNoEnd) {
+            return None;
+        }
+        Some(match self {
+            Mapped::Reserved => return None,
+            Mapped::Private(None) => Whose::Own,
+            Mapped::Private(Some(source)) => Whose::CopyOf(source.place(at)),
+            Mapped::Shared(source) if wrong!(ASharedPlaceIsACopy) => {
+                Whose::CopyOf(source.place(at))
+            }
+            Mapped::Shared(source) => Whose::Shared(source.place(at)),
+        })
     }
     /// So many of its pages come before that one.
     pub(crate) fn below(&self, before: Pages) -> Below<'_, S> {
