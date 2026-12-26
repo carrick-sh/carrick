@@ -362,7 +362,7 @@ impl<S: Sys> Signals<S> {
             };
             *waits = waits.without(next.into());
             // One that waited for the thread alone was sent by a program.
-            let is_shared = own.is_empty() || last;
+            let is_shared = own.is_empty() || last || wrong!(EverySigchldIsAboutAChild);
             let child = (self.child).take_if(|_| next == Signal::SIGCHLD && is_shared);
             if self.is_caught(next) {
                 let action = self.take_action(next);
@@ -440,7 +440,8 @@ impl<S: Sys> Signals<S> {
         if nothing && !wrong!(AnIgnoredOneStillWaits) {
             self.for_thread = self.for_thread.without(signal.into());
             self.for_process = self.for_process.without(signal.into());
-            self.child.take_if(|_| signal == Signal::SIGCHLD);
+            let is_news = signal == Signal::SIGCHLD && !wrong!(AnIgnoredChildIsStillNews);
+            self.child.take_if(|_| is_news);
         }
         old
     }

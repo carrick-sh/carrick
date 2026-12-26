@@ -565,25 +565,54 @@ fn a_childs_own_signal_doesnt_cut_its_wait() {
         stop(one.host)
     })
 }
+/// How a child has ended, as `si_code` says it. Or somebody has sent the signal.
+const EXITS: u64 = 1;
+const IS_KILLED: u64 = 2;
+const IS_SENT: u64 = 0;
+impl Family {
+    /// A handler for SIGCHLD that brings its siginfo out through a pipe.
+    fn brings_news(&mut self) -> Begin {
+        self.handler(|all| {
+            for n in 0..4 {
+                all.0.push(Step::Load(FRAMES_INFO + 8 * n));
+                all.0.push(Step::Call([
+                    WRITE,
+                    with_a_third(INTO, 8),
+                    FRAMES_INFO + 8 * n,
+                ]))
+            }
+        })
+    }
+    /// It has that handler, and holds SIGCHLD back.
+    fn wants_news(&mut self, handler: Begin) {
+        self.has_a_pipe_for_handlers();
+        self.pipes(OWN, 0, [OUT_OF, INTO]);
+        self.has_another_stack();
+        self.catches(CHLD, handler, SA_ONSTACK | SA_SIGINFO, 0);
+        self.holds_back(&[CHLD])
+    }
+    /// It lets one SIGCHLD through, and that says this.
+    fn hears(&mut self, code: u64, child: u64, status: u64) {
+        let word = |low: u64, high: u64| low | high << 32;
+        self.suspends(&[]);
+        self.heard_of(1);
+        self.moves(READ, [OUT_OF, 64], NEWS, bytes(32));
+        self.finds_at(NEWS, word(number(CHLD), 0));
+        self.finds_at(NEWS + 8, word(code, 0));
+        self.finds_at(NEWS + 16, word(child, 0));
+        self.finds_at(NEWS + 24, word(status, 0))
+    }
+    /// #4825, step d: who has sent it. Until then it says process 1.
+    fn hears_of_no_child(&mut self) {
+        self.hears(IS_SENT, 1, 0)
+    }
+}
 /// What a handler for SIGCHLD hears: which child has ended, and how. If two end while the program holds the signal back, there is one signal, and
 /// it's about the first. A SIGCHLD that a program sends is about nobody. wait(2) and sigaction(2); `news` in `cuts` asks real Linux.
 #[test]
 fn a_handler_hears_which_child_has_ended() {
-    const EXITS: u64 = 1;
-    const IS_KILLED: u64 = 2;
-    const IS_SENT: u64 = 0;
-    let word = |low: u64, high: u64| low | high << 32;
     let mut all = Family::new();
-    let handler = all.handler(|all| {
-        for n in 0..4 {
-            all.0.push(Step::Load(FRAMES_INFO + 8 * n));
-            all.0.push(Step::Call([
-                WRITE,
-                with_a_third(INTO, 8),
-                FRAMES_INFO + 8 * n,
-            ]))
-        }
-    });
+    let handler = all.brings_news();
     let exits = all.here();
     all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
     let is_killed = all.here();
@@ -593,38 +622,66 @@ fn a_handler_hears_which_child_has_ended() {
     all.0.push(Step::Load(OWN));
     all.0.push(Step::Call([EXIT_GROUP, 6, 0]));
     let begins = all.here();
-    all.has_a_pipe_for_handlers();
-    all.pipes(OWN, 0, [OUT_OF, INTO]);
-    all.has_another_stack();
-    all.catches(CHLD, handler, SA_ONSTACK | SA_SIGINFO, 0);
-    all.holds_back(&[CHLD]);
-    let hears = |all: &mut Family, code, child, status| {
-        all.suspends(&[]);
-        all.heard_of(1);
-        all.moves(READ, [OUT_OF, 64], NEWS, bytes(32));
-        all.finds_at(NEWS, word(number(CHLD), 0));
-        all.finds_at(NEWS + 8, word(code, 0));
-        all.finds_at(NEWS + 16, word(child, 0));
-        all.finds_at(NEWS + 24, word(status, 0))
-    };
+    all.wants_news(handler);
     all.forks(exits, 2);
-    hears(&mut all, EXITS, 2, 5);
+    all.hears(EXITS, 2, 5);
     all.forks(is_killed, 3);
     all.does(looks_at(3));
-    hears(&mut all, IS_KILLED, 3, SIGTERM);
+    all.hears(IS_KILLED, 3, SIGTERM);
     // Two end before anybody hears of the first.
     for number in [4, 5] {
         all.forks(exits, number);
         all.does(looks_at(number))
     }
-    hears(&mut all, EXITS, 4, 5);
+    all.hears(EXITS, 4, 5);
     // One is sent, and then its sender ends.
     all.forks(sends, 6);
     all.does(looks_at(6));
-    // #4825, step d: who has sent it. Until then it says process 1.
-    hears(&mut all, IS_SENT, 1, 0);
+    all.hears_of_no_child();
     all.ends();
     alone("cuts::a_handler_hears_which_child_has_ended", || {
         assert_eq!(gaps_of(&all, begins), Gaps::NONE)
+    })
+}
+/// A child has ended, and its signal waits. Then a program sends SIGCHLD by hand, and that one tells of no child, in two cases: if the program has
+/// ignored SIGCHLD in between, because then nothing waits any more, and if it sends it to the thread, because those come first. *(Asked by hand,
+/// Linux 6.12 on x86-64.)*
+#[test]
+fn a_signal_by_hand_tells_of_no_child() {
+    const TKILL: u64 = 200;
+    const IGNORE: u64 = 1;
+    let mut all = Family::new();
+    let handler = all.brings_news();
+    let exits = all.here();
+    all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
+    let ignores = all.here();
+    all.wants_news(handler);
+    all.forks(exits, 2);
+    all.does(looks_at(2));
+    all.puts(&[IGNORE, 0, 0, 0]);
+    all.does(action(CHLD, TAKES, 0));
+    all.catches(CHLD, handler, SA_ONSTACK | SA_SIGINFO, 0);
+    all.does([KILL, 1, number(CHLD)]);
+    all.hears_of_no_child();
+    all.ends();
+    let to_the_thread = all.here();
+    all.wants_news(handler);
+    all.forks(exits, 2);
+    all.does(looks_at(2));
+    all.does([TKILL, 1, number(CHLD)]);
+    all.hears_of_no_child();
+    all.hears(EXITS, 2, 5);
+    all.ends();
+    alone("cuts::a_signal_by_hand_tells_of_no_child", || {
+        let mut one = OneByOne::on(linux_with(1));
+        for (what, begins) in [
+            ("it has ignored SIGCHLD in between", ignores),
+            ("it sends SIGCHLD to the thread", to_the_thread),
+        ] {
+            let (end, gaps) = one.goes_through(&all, begins, &[]);
+            assert_eq!(end, EXITED, "{what}: how the parent ended");
+            assert_eq!(gaps, Gaps::NONE, "{what}")
+        }
+        stop(one.host)
     })
 }
