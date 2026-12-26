@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("futex_locks"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             may_never_end: Some(
                 "20 seconds pass before anybody says that a lost child still has the lock",
             ),

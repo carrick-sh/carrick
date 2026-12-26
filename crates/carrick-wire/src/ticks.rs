@@ -28,6 +28,18 @@ impl Ticks {
         let part = part as u32;
         Duration::new(self.0 / hz, part)
     }
+    /// The first tick by which so much time has passed, so whoever waits for it never comes too early. If the counter can't come that far,
+    /// it's the last one there is. No machine lives that long.
+    pub fn after(since_zero: Duration, hz: NonZeroU64) -> Ticks {
+        const SECOND: NonZeroU128 = NonZeroU128::new(1_000_000_000).unwrap();
+        let ticks = since_zero.as_nanos().saturating_mul(u128::from(hz.get()));
+        let whole = if wrong!(ATimeComesTooEarly) {
+            ticks / SECOND
+        } else {
+            ticks.div_ceil(SECOND.get())
+        };
+        Ticks(u64::try_from(whole).unwrap_or(if wrong!(AFarTimeIsNow) { 0 } else { u64::MAX }))
+    }
 }
 
 record! {

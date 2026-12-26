@@ -89,7 +89,7 @@ pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
 
 /// Another one for each space and each new piece of shared memory. Nobody ever gets one that somebody had before, however long ago that
 /// was: at a billion in a second it would take 584 years.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Nr(
     /// Bare: it only tells them apart.
     pub(crate) u64,

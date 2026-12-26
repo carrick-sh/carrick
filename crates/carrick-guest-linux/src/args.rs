@@ -937,16 +937,14 @@ impl Arg {
     }
     /// Where the number of futex(2) is. Not at a multiple of its size is EINVAL, and that comes before EFAULT, for one that isn't in the
     /// user half. Whether anything is there, nobody has asked then.
-    pub(crate) fn futex_number(self) -> Result<Place<FutexNumber>, Errno> {
+    pub(crate) fn futex_number(self) -> Result<UserVa, Errno> {
         const LEN: u64 = size_of::<FutexNumber>() as u64;
         if !self.0.is_multiple_of(LEN) && !wrong!(AFutexIsAnywhere) {
             return Err(Errno::EINVAL);
         }
         let raw = self.0;
         self.range(LEN)?;
-        let at = UserVa::new(raw);
-        let what = PhantomData;
-        Ok(Place { at, what })
+        UserVa::new(raw).ok_or(Errno::EFAULT)
     }
     /// The same if null is how a program leaves the record out.
     pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {

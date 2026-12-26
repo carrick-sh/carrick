@@ -43,7 +43,7 @@ pub struct Space<S: Sys> {
 /// Tells a space from all others, as long as the machine lives. A copy of a space is another one.
 ///
 /// It keeps nothing: the space may have ended. An address would do as long as it's there, and then the next space gets that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpaceNr(Nr);
 /// The lock on a [`Layout`], and the only way to one.
 ///

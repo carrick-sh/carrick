@@ -138,7 +138,7 @@ pub struct Kernel<S: Sys> {
     pub(crate) copies: &'static Pool<Copied<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
-    random: Random<S>,
+    random: &'static Random<S>,
     pub(crate) times: Times,
     pub(crate) sched: &'static Scheduler<S>,
 }
@@ -213,19 +213,21 @@ impl<S: Sys> Kernel<S> {
         seed: &Seed,
         times: Times,
     ) -> Result<&'static Self, NoMemory> {
-        let kernel = Self::parts(at, kinds, sched, times)?;
-        let kernel = S::memory().keep(at, kernel)?;
-        kernel.random.begin(at, seed);
-        Ok(kernel)
+        // Before the personalities, because they may want some of it.
+        let random = S::memory().keep(at, Random::new())?;
+        random.begin(at, seed);
+        let kernel = Self::parts(at, kinds, sched, random, times)?;
+        S::memory().keep(at, kernel)
     }
     /// A function of its own, because both need much of the stack.
     fn parts(
         at: &mut At<'_, Top>,
         kinds: Add<S>,
         sched: &'static Scheduler<S>,
+        random: &'static Random<S>,
         times: Times,
     ) -> Result<Self, NoMemory> {
-        let mut all = Kinds::new();
+        let mut all = Kinds::new(random);
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
@@ -240,7 +242,7 @@ impl<S: Sys> Kernel<S> {
                 id: ThreadId(0),
                 closed: false,
             }),
-            random: Random::new(),
+            random,
             times,
             sched,
         })

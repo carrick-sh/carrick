@@ -95,6 +95,10 @@ crate::mistakes! {
     /// Somebody works out how long a tick is, rounds that, and multiplies by it. At 24 MHz the clock loses 23 minutes in a day, and on
     /// a counter that is faster than 1 GHz it stands still.
     ATickIsWholeNanoseconds => ["carrick-wire a_year_is_right_to_the_nanosecond" says "ticks at"];
+    /// Whoever sleeps for a time wakes up to one tick before it's over.
+    ATimeComesTooEarly => ["carrick-wire the_tick_of_a_time_is_never_early" says "too early"];
+    /// A time that is too far away for the counter has passed already.
+    AFarTimeIsNow => ["carrick-wire the_tick_of_a_time_is_never_early" says "further than the counter can count"];
     /// Behind the last time that a number can say comes the first.
     AWallClockGoesRound => ["carrick-wire a_wall_clock_ends_and_doesnt_begin_again" says "it has gone round"];
 

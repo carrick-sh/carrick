@@ -490,7 +490,7 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
 /// With Linux as its only personality.
 pub fn boot_linux(cpus: u32) -> Host {
     boot_with(cpus, 64 << 20, |record, cpu| {
-        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
+        run::<FakeCpu>(record, cpu, |kinds, at| Linux::add(kinds, at))
     })
 }
 /// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,

@@ -177,9 +177,9 @@ impl<S: Sys> MemObject<S> {
 /// of one file.
 ///
 /// It keeps nothing: the object may have ended. An address would do as long as it's there, and then the next object gets that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectName(Name);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Name {
     /// The first page of its image, which stays there as long as the machine.
     File {
@@ -190,7 +190,7 @@ enum Name {
     Kernels(Frame),
 }
 /// One byte of an object. It's the same one for all who can get there, whatever its address is for each of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectPlace {
     object: ObjectName,
     page: PageNr,

@@ -1,6 +1,6 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
-use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream};
+use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
 use carrick_arch::{Access, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
@@ -77,11 +77,23 @@ pub trait Personality<S: Sys>: Send + Sync {
 /// The personalities in one kernel file.
 pub struct Kinds<S: Sys> {
     kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
+    random: &'static Random<S>,
 }
 impl<S: Sys> Kinds<S> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(random: &'static Random<S>) -> Self {
         Kinds {
             kinds: [None; MAX_PERSONALITIES],
+            random,
+        }
+    }
+    /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
+    ///
+    /// Bare: random bits.
+    pub fn random<const N: usize>(&self, at: &mut At<'_, Top>, into: &mut [u64; N]) {
+        for one in into {
+            let mut bytes = [0; 8];
+            self.random.fill(at, &mut bytes);
+            *one = u64::from_ne_bytes(bytes)
         }
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {

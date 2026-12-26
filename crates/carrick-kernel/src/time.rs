@@ -16,6 +16,16 @@ pub struct Now {
     /// here notices.
     pub wall: WallTime,
 }
+/// When a wait is over, as a program says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// So long after now.
+    FromNow(Duration),
+    /// So long after the counter was 0.
+    SinceZero(Duration),
+    /// So long after 1970. Nobody here can set that clock, so it's one tick for as long as the machine lives.
+    OnTheWall(Duration),
+}
 /// How the counter becomes a time, as the host has said it.
 #[derive(Clone, Copy)]
 pub(crate) struct Times {
@@ -49,6 +59,24 @@ impl Times {
             wall: zero.saturating_add(since_zero),
         }
     }
+    fn tick_at(&self, now: Ticks, when: Moment) -> Ticks {
+        let since_zero = match when {
+            Moment::FromNow(time) if wrong!(ASleepBeginsWithTheMachine) => time,
+            Moment::FromNow(time) => now.since_zero(self.hz).saturating_add(time),
+            Moment::SinceZero(time) => time,
+            Moment::OnTheWall(time) if wrong!(TheWallBeginsWithTheMachine) => time,
+            Moment::OnTheWall(time) => {
+                let WallTime(zero) = self.wall_at_zero;
+                let zero_is = Duration::from_nanos(zero.unsigned_abs());
+                if zero < 0 {
+                    time.saturating_add(zero_is)
+                } else {
+                    time.saturating_sub(zero_is)
+                }
+            }
+        };
+        Ticks::after(since_zero, self.hz)
+    }
 }
 impl<S: Sys> Kernel<S> {
     pub fn now(&self) -> Now {
@@ -58,5 +86,9 @@ impl<S: Sys> Kernel<S> {
             now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
         }
         self.times.at(now)
+    }
+    /// The first tick at which it's as late as that. One that has passed already is as good as now.
+    pub fn tick_at(&self, when: Moment) -> Ticks {
+        self.times.tick_at(S::A::now(), when)
     }
 }
