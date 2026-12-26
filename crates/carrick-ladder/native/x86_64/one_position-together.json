@@ -1,0 +1,33 @@
+{
+  "program": "one_position",
+  "arch": "x86_64",
+  "program_sha256": "102fda24f30d960af28c95e69c6be55f34320385d7b4d63b221a124f6c8d3d0f",
+  "args": [
+    "together"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 118,
+  "stdout_sha256": "a7268996e3da4bc583dcd898ad8a0583db23e9b3b4272ba29ca67f6740d0d448",
+  "stdout": "two processes read small pieces from one position\n  so often each byte was read once 5\n  the position is at the end 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d83ffeba5ddd8b769f604d5afb6b15b9cb111ec366bc7369fb512b451b9a76c3",
+    "noticed": [
+      0,
+      1,
+      8,
+      9,
+      24,
+      56,
+      61,
+      257
+    ],
+    "unnoticed": []
+  }
+}
