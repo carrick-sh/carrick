@@ -275,10 +275,12 @@ fn tell_parent<S: Sys>(
     if put.is_ok() || !wrong!(ABadPlaceKeepsTheChild) {
         its_member.may_begin(&mut cx.at)
     }
-    if put == Err(crate::args::NotCopied::Dying) || wrong!(ABadPlaceRefusesTheFork) {
-        put?
+    match put {
+        Ok(()) => Ok(()),
+        Err(crate::args::NotCopied::Fault) if !wrong!(ABadPlaceRefusesTheFork) => Ok(()),
+        Err(crate::args::NotCopied::Dying) if wrong!(ADyingCloneStillAnswers) => Ok(()),
+        Err(why) => Err(why.into()),
     }
-    Ok(())
 }
 arguments! {
     pub(crate) struct Wait4Args {

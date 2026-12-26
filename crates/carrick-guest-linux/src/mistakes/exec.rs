@@ -41,10 +41,10 @@ carrick_wire::mistakes! {
     MeasuringIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "measuring: it goes on and on"];
     /// `execve` wakes its `vfork` parent before it closes its close-on-exec descriptors.
     AnExecGivesBackTooEarly => [
-        "carrick-ladder an_execve_closes_its_descriptors_before_its_parent_goes_on"
+        "carrick-ladder vfork::an_execve_closes_its_descriptors_before_its_parent_goes_on"
             says "the parent finds its close-on-exec pipe still open"];
     /// `execve` closes its close-on-exec descriptors, and wakes its `vfork` parent before this CPU drains them.
     AnExecDoesntDrainBeforeItsParent => [
-        "carrick-ladder an_execve_drains_its_closed_pipes_before_its_parent_goes_on"
+        "carrick-ladder vfork::an_execve_drains_its_closed_pipes_before_its_parent_goes_on"
             says "the closed pipe wasn't drained before the parent went on"];
 }
