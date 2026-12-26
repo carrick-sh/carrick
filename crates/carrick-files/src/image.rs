@@ -42,7 +42,10 @@ impl Reader {
     pub fn size(&self) -> TreeSize {
         TreeSize {
             bytes: self.image.file_len(),
-            files: self.tables.nodes(),
+            files: self
+                .tables
+                .nodes()
+                .saturating_sub(wrong!(NobodyCountsTheRoot).into()),
         }
     }
     /// Bare: a file's, or a name's that nobody has looked at yet.
