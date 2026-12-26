@@ -41,6 +41,10 @@ carrick_wire::mistakes! {
         says "0 s, 1000000000 ns"];
     /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
     AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
+    /// A program sleeps until the clock shows a time. It sleeps for that long instead.
+    AnAbsoluteTimeCountsFromNow => [
+        "carrick-linux-abi only_one_flag_says_until_when" says "flags 0x1",
+        "carrick-ladder sleeping::a_sleep_ends_with_its_tick_and_not_before" says "until: a tick too late"];
     /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
     MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
     /// Something above the low half of a count says that there are too many records.
