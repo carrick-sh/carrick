@@ -32,6 +32,8 @@ use carrick_wire::{
 mod cuts;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/threads.rs"]
+mod threads;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 
@@ -5383,6 +5385,8 @@ impl ShortThread {
         all.give_back(&mut cx.at);
         let (want, own) = if cx.regs().call[1] == SIGCHLD {
             (PLACES, HAS_ITS_OWN)
+        } else if threads::number_of(&cx.regs().call).is_some() {
+            (threads::PLACES, threads::HAS_ITS_OWN)
         } else {
             (PLACES_OF_A_VFORK, HAS_ITS_OWN_IN_A_VFORK)
         };
@@ -5410,9 +5414,13 @@ impl ShortThread {
             );
             Some(place)
         } else {
-            cx.regs().call = [WAIT4, answer, 0];
+            let (call, says) = match threads::number_of(&asked.call) {
+                Some(number) => (threads::sleeps_until_its_gone(number, answer), 0),
+                None => ([WAIT4, answer, 0], answer),
+            };
+            cx.regs().call = call;
             self.0.syscall(cx, imm);
-            assert_eq!(cx.regs().call[0], answer, "the child, once it has ended");
+            assert_eq!(cx.regs().call[0], says, "the child, once it has ended");
             None
         };
         *cx.regs() = asked;

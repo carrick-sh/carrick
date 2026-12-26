@@ -3,7 +3,7 @@
 //! No allocation, no unsafe code, and no large locals on the kernel stack: callers supply a
 //! heap-backed [`FrameBuf`] or [`FrameView`], and every field is written or read through
 //! `carrick-wire` records (`Cursor` / `Writer`).
-use crate::{Cpu, SigInfo, SigStack, SignalSet, Word};
+use crate::{Cpu, FromAnyArg, SigInfo, SigStack, SignalSet, Word, call::only_here::OnlyHere};
 use carrick_arch::UserVa;
 use carrick_wire::{Cursor, Writer, laid_out, low_half, record, wrong, x86::MxcsrBits};
 use core::mem::offset_of;
@@ -100,6 +100,13 @@ impl RegVal {
     /// Interprets this register value as an opaque program [`Word`] (e.g. stack pointer or restorer).
     pub const fn word(self) -> Word {
         Word(self.0)
+    }
+}
+impl OnlyHere for RegVal {}
+/// A register that nobody here looks into, such as arm64's thread pointer.
+impl FromAnyArg for RegVal {
+    fn from_any_arg(raw: u64) -> Self {
+        Self(raw)
     }
 }
 impl From<UserVa> for RegVal {

@@ -269,19 +269,34 @@ impl FromAnyArg for Prctl {
 /// What futex(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FutexOperation {
-    /// `FUTEX_WAKE`, for whoever has the memory.
-    Wake,
-    /// The same with `FUTEX_PRIVATE_FLAG`: only threads of this process.
-    WakeOwn,
+    /// `FUTEX_WAIT`: sleep until somebody wakes this one, but only if the number is still what the caller says.
+    Wait(FutexOf),
+    /// `FUTEX_WAKE`: wake so many of those who sleep there.
+    Wake(FutexOf),
     /// Nobody has written it, or Linux doesn't know it either.
     Another,
+}
+/// Who else can mean the same number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FutexOf {
+    /// Whoever has the memory.
+    All,
+    /// `FUTEX_PRIVATE_FLAG`: only the threads of this process. The two never find each other *(record: `futex`)*.
+    ThisProcess,
 }
 impl OnlyHere for FutexOperation {}
 impl FromAnyArg for FutexOperation {
     fn from_any_arg(raw: u64) -> FutexOperation {
-        match low_half(raw) {
-            1 => FutexOperation::Wake,
-            129 => FutexOperation::WakeOwn,
+        const PRIVATE: u32 = 128;
+        let raw = low_half(raw);
+        let of = if raw & PRIVATE == 0 {
+            FutexOf::All
+        } else {
+            FutexOf::ThisProcess
+        };
+        match raw & !PRIVATE {
+            0 => FutexOperation::Wait(of),
+            1 => FutexOperation::Wake(of),
             _ => FutexOperation::Another,
         }
     }
@@ -289,6 +304,41 @@ impl FromAnyArg for FutexOperation {
 record! {
     /// What futex(2) is about: a number in a program's memory, at a multiple of its own size.
     pub struct FutexNumber(pub u32);
+}
+impl OnlyHere for FutexNumber {}
+/// What FUTEX_WAIT expects there. Linux looks only at the low half.
+impl FromAnyArg for FutexNumber {
+    fn from_any_arg(raw: u64) -> FutexNumber {
+        FutexNumber(low_half(raw))
+    }
+}
+/// How many FUTEX_WAKE wakes at most: a C `int`. 0 and any negative number wake one too *(record: `futex`)*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FutexCount(u32);
+impl FutexCount {
+    pub const ONE: FutexCount = FutexCount(1);
+    /// Bare: a count of sleepers, at least 1.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+impl OnlyHere for FutexCount {}
+impl FromAnyArg for FutexCount {
+    fn from_any_arg(raw: u64) -> FutexCount {
+        let asked = low_half(raw).cast_signed().max(1);
+        if wrong!(NobodyIsWokenByZero) {
+            return FutexCount(low_half(raw));
+        }
+        FutexCount(asked.cast_unsigned())
+    }
+}
+/// So many sleepers have been woken: the answer of FUTEX_WAKE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Woken(pub u32);
+impl From<Woken> for Answer {
+    fn from(Woken(all): Woken) -> Answer {
+        Answer::number(all)
+    }
 }
 /// Whether a process may leave a core file: PR_SET_DUMPABLE(2const). Anything but 0 and 1 is EINVAL, and here the upper half counts.
 /// 2 is for Linux itself.

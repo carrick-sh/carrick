@@ -16,7 +16,8 @@ use carrick_ladder::{
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{
-    Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, aarch64, x86_64,
+    Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, FutexOperation, Makes, aarch64,
+    x86_64,
 };
 use carrick_wire::{Count, How, Out};
 use std::{
@@ -611,8 +612,15 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         // But a child of `vfork` is in this memory and on this stack. It makes all calls that are left, and then its parent finds none.
+        // So does another thread.
         Call::Vfork => true,
-        Call::Clone => CloneFlags::from_any_arg(args[0]).is_a_vfork(),
+        Call::Clone => match CloneFlags::from_any_arg(args[0]).asked() {
+            Ok(asked) => match asked.makes {
+                Makes::Thread => true,
+                Makes::Process { shares_memory, .. } => shares_memory,
+            },
+            Err(_) => false,
+        },
         Call::Fork => false,
         // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
         Call::Kill | Call::Tkill | Call::Tgkill => false,
@@ -624,8 +632,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::RtSigsuspend => args[1] == 8,
         // There are no sockets.
         Call::Socket | Call::Getpeername => false,
-        // It can only wake somebody so far, and nobody waits.
-        Call::Futex => false,
+        // There is nobody else in this memory who could wake it.
+        Call::Futex => matches!(
+            FutexOperation::from_any_arg(args[1]),
+            FutexOperation::Wait(_)
+        ),
         // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
         // to. It passes three.
         Call::Umask | Call::SetRobustList | Call::Prlimit64 => false,

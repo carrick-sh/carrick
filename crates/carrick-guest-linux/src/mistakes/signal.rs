@@ -207,4 +207,7 @@ carrick_wire::mistakes! {
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
         "carrick-ladder cases_that_run_already" says "moved_way_back: not as on Linux"] only_on "aarch64";
+    /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
+    ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
+        says "how the parent ended"];
 }

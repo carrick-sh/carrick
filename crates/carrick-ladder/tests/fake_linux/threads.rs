@@ -1,0 +1,460 @@
+//! Several threads in one process: how they come and go, and what a wait finds at a number in their memory. `programs/two_threads.rs` asks
+//! real Linux. Here a test holds a thread wherever it wants, so each order happens each time.
+use super::*;
+
+const EXIT: u64 = 60;
+const GETTID: u64 = 186;
+const FUTEX: u64 = 202;
+const SET_TID_ADDRESS: u64 = 218;
+const TGKILL: u64 = 234;
+/// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
+const A_THREAD: u32 = 0x1_0f00;
+const ITS_OWN_POINTER: u32 = 0x8_0000;
+/// Operations of futex(2), and the flag for a number that only this process means.
+const WAIT: u32 = 0;
+const WAKE: u32 = 1;
+const PRIVATELY: u32 = 128;
+const THIRD: u64 = SECOND + 8;
+/// Where a second thread's number goes, and later the 0.
+const NUMBER: u32 = GIVES;
+/// A number that threads sleep at, and one beside it.
+const WORD: u32 = GIVES + 0x40;
+const BESIDE: u32 = WORD + 8;
+
+fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
+    let time = 0;
+    [
+        FUTEX,
+        with_a_third(number, value),
+        with_a_fourth(operation, time),
+    ]
+}
+/// The maker hears the new one's number, and the kernel puts it there. Once the thread has gone there is a 0.
+fn thread(flags: u32, number: u32, pointer: u32) -> [u64; 3] {
+    let flags = A_THREAD | TELLS_PARENT | CLEARS | flags;
+    // On the fake CPU nobody uses the stack.
+    let stack = 0;
+    [
+        with_a_fifth(CLONE, pointer),
+        with_a_third(flags, number),
+        with_a_fourth(stack, number),
+    ]
+}
+/// If a `clone` makes a thread: where its number goes.
+pub(super) fn number_of([_, flags, _]: &[u64; 3]) -> Option<u32> {
+    let is_a_thread = *flags & u64::from(A_THREAD) == u64::from(A_THREAD);
+    is_a_thread.then_some((*flags >> 32) as u32)
+}
+/// It had this one.
+pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
+    futex(number, WAIT, had as u32)
+}
+/// So often a `clone` that makes a thread needs memory: for its number, for what Linux knows of it, its vector state, its place in the
+/// process, and its record. Its stack comes last.
+pub(super) const PLACES: u32 = 5;
+/// As for a [fork](super::HAS_ITS_OWN).
+pub(super) const HAS_ITS_OWN: u64 = 0;
+fn so_many(woken: u32) -> Answer {
+    ByteCount::capped(woken as usize).into()
+}
+impl Family {
+    /// Another thread, which gets this number.
+    fn adds(&mut self, does: Begin, id: u32, number: u32) {
+        self.0.push(Step::Call(thread(0, number, 0)));
+        self.back(does, id)
+    }
+    /// It sleeps until that thread has gone. It hasn't yet.
+    fn joins(&mut self, id: u32, number: u32) {
+        self.does(futex(number, WAIT, id))
+    }
+    /// Only this thread goes.
+    fn leaves(&mut self) {
+        self.0.push(Step::Call([EXIT, 0, 0]))
+    }
+}
+/// The maker is held on its way to the word where the new thread's number goes, and nobody comes to the thread's first place, though a CPU
+/// is free. So the thread finds its number at its first look. It has a thread pointer of its own, and the maker's stays as it was. Once it has
+/// left, its maker wakes.
+#[test]
+fn a_thread_has_what_its_maker_gives_it() {
+    const OURS: u64 = 0x1234_5000;
+    const ITS: u32 = 0x1678_9000;
+    let mut all = Family::new();
+    let keeps = |all: &mut Family, pointer| {
+        all.0.push(Step::Kept);
+        let back = all.here().0 - WRONG.0;
+        all.0.push(Step::Until { back, n: pointer })
+    };
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(NUMBER.into(), 2);
+    keeps(&mut all, ITS.into());
+    all.is_told(GETTID, 2);
+    all.is_told(GETPID, 1);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Keep(OURS));
+    all.0.push(Step::Call(thread(ITS_OWN_POINTER, NUMBER, ITS)));
+    all.back(second, 2);
+    keeps(&mut all, OURS);
+    all.is_told(GETTID, 1);
+    all.joins(2, NUMBER);
+    all.finds_at(NUMBER.into(), 0);
+    all.ends();
+    alone("threads::a_thread_has_what_its_maker_gives_it", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        for at in [NUMBER.into(), FIRST] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        let want = [u64::from(NUMBER)];
+        assert_eq!(held, want, "a thread runs before its number is there");
+        host.let_go(NUMBER.into());
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        stop(host)
+    })
+}
+/// While a thread is there, its number stands for its process, and only a call that wants a process or a leader says no: credentials(7). It is
+/// still there while the thread clears the word, and has gone after that.
+#[test]
+fn a_threads_number_goes_last() {
+    let there: [([u64; 3], Answer); 4] = [
+        ([KILL, 2, 0], ().into()),
+        ([TGKILL, with_a_third(1, 0), 2], ().into()),
+        ([SETPGID, 2, 0], Errno::EINVAL.into()),
+        ([WAIT4, 2, 0], Errno::ECHILD.into()),
+    ];
+    let mut all = Family::new();
+    let second = all.here();
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.comes_to(FIRST);
+    for (call, answer) in there {
+        all.asks(call, answer)
+    }
+    all.comes_to(SECOND);
+    all.comes_to(THIRD);
+    all.finds_at(NUMBER.into(), 0);
+    all.asks([KILL, 2, 0], Errno::ESRCH.into());
+    all.asks([TGKILL, with_a_third(1, 0), 2], Errno::ESRCH.into());
+    all.ends();
+    alone("threads::a_threads_number_goes_last", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND, THIRD] {
+            host.hold(at)
+        }
+        // The maker comes there first, with the number.
+        let word = NUMBER.into();
+        host.hold(word);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, word);
+        host.let_go(word);
+        host.hold(word);
+        slow.serve(&mut host, |_, _| ());
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(held, [word, FIRST], "the second thread clears its word");
+        for place in [FIRST, SECOND, word, THIRD] {
+            host.let_go(place);
+            slow.serve(&mut host, |_, _| ())
+        }
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "who has the thread's number");
+        stop(host)
+    })
+}
+/// sigaltstack(2): a new thread has none, and its maker keeps its own.
+#[test]
+fn a_new_thread_has_no_other_stack() {
+    const DISABLED: u64 = 2;
+    const LEN: u64 = 8192;
+    let mut all = Family::new();
+    let looks = |all: &mut Family, flags| {
+        all.does([SIGALTSTACK, 0, TAKES.into()]);
+        all.finds_at(u64::from(TAKES) + 8, flags)
+    };
+    let second = all.here();
+    all.0.push(Step::Store(u64::from(TAKES) + 8, 7));
+    looks(&mut all, DISABLED);
+    all.leaves();
+    let begins = all.here();
+    all.puts(&[FAR, 0, LEN]);
+    all.does([SIGALTSTACK, TAKES.into(), 0]);
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    all.0.push(Step::Store(u64::from(TAKES) + 8, 7));
+    looks(&mut all, 0);
+    all.ends();
+    alone("threads::a_new_thread_has_no_other_stack", || {
+        assert_eq!(
+            // The new one waits for the only CPU until its maker sleeps.
+            OneByOne::on(linux_with(1)).gaps_and_stops(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+impl OneByOne {
+    fn gaps_and_stops(mut self, all: &Family, begins: Begin) -> Gaps {
+        let gaps = self.gaps_of(all, begins);
+        stop(self.host);
+        gaps
+    }
+}
+
+/// Two threads sleep at one number. A wake finds nobody at another one, and nobody if only one of the two sides says that the number is this
+/// process's own. Asked for 0, it wakes one: futex(2) leaves that open, and Linux does so *(record: `futex`)*. In the end it says how many there
+/// were, and not how many it might have woken.
+#[test]
+fn a_wake_finds_whom_it_means() {
+    alone("threads::a_wake_finds_whom_it_means", || {
+        let mut one = OneByOne::new();
+        for ours in [0, PRIVATELY] {
+            let other = ours ^ PRIVATELY;
+            let mut all = Family::new();
+            let sleeper = all.here();
+            all.does(futex(WORD, WAIT | ours, 0));
+            all.leaves();
+            let begins = all.here();
+            all.0.push(Step::Store(WORD.into(), 0));
+            for id in [2, 3] {
+                all.adds(sleeper, id, NUMBER + 8 * id)
+            }
+            all.comes_to(FIRST);
+            for (number, how, most, woken) in [
+                (BESIDE, ours, 1, 0),
+                (WORD, other, 1, 0),
+                (WORD, ours, 0, 1),
+                (WORD, ours, 5, 1),
+                (WORD, ours, 5, 0),
+            ] {
+                all.asks(futex(number, WAKE | how, most), so_many(woken))
+            }
+            all.ends();
+            let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+            assert_eq!(end, EXITED, "whom a wake finds, with {ours}");
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        }
+        stop(one.host)
+    })
+}
+/// On one CPU a thread looks at a number and falls asleep, and only then its maker runs. That changes the number and finds a sleeper. If the
+/// thread had looked before it takes the lock, somebody could come in between.
+#[test]
+fn nobody_comes_between_the_look_and_the_sleep() {
+    let mut all = Family::new();
+    let sleeper = all.here();
+    all.does(futex(WORD, WAIT, 0));
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    all.adds(sleeper, 2, NUMBER);
+    all.does([SCHED_YIELD, 0, 0]);
+    all.0.push(Step::Store(WORD.into(), 1));
+    all.asks(futex(WORD, WAKE, 1), so_many(1));
+    all.joins(2, NUMBER);
+    all.ends();
+    let name = "threads::nobody_comes_between_the_look_and_the_sleep";
+    alone(name, || {
+        let mut one = OneByOne::on(linux_with(1));
+        let (end, _) = one.goes_through(&all, begins, &[]);
+        assert_eq!(end, EXITED, "a wake has missed the sleeper");
+        stop(one.host)
+    })
+}
+/// If the number isn't the one that the caller expects, it hears EAGAIN and doesn't sleep. In a child nobody has touched the page yet, so the
+/// CPU can't read it, and the kernel gets it first. EFAULT is only for a place where nothing is.
+#[test]
+fn a_sleeper_looks_at_the_number() {
+    const NOWHERE: u32 = 8;
+    let far = FAR as u32;
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(futex(far, WAIT, 7), Errno::EAGAIN.into());
+    all.asks(futex(NOWHERE, WAIT, 7), Errno::EFAULT.into());
+    let ours = futex(NOWHERE, WAIT | PRIVATELY, 7);
+    all.asks(ours, Errno::EFAULT.into());
+    all.asks(futex(far + 2, WAIT, 7), Errno::EINVAL.into());
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 8));
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::a_sleeper_looks_at_the_number", || {
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// The number changes and nobody wakes the sleeper, but a signal does. The call says EINTR, as the handler has no `SA_RESTART`: signal(7). It
+/// has nothing to say about the number.
+#[test]
+fn a_signal_ends_a_sleep() {
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.0.push(Step::Store(WORD.into(), 1));
+    all.does([KILL, 1, usr1.get().into()]);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.adds(second, 2, NUMBER);
+    all.asks(futex(WORD, WAIT, 0), Errno::EINTR.into());
+    all.finds_at(HANDLED, 1);
+    all.ends();
+    alone("threads::a_signal_ends_a_sleep", || {
+        let mut one = OneByOne::new();
+        let (end, _) = one.goes_through(&all, begins, &[FIRST]);
+        assert_eq!(end, EXITED, "what a sleeper hears of a signal");
+        stop(one.host)
+    })
+}
+/// `set_tid_address(2)` says "if the thread is sharing memory with other threads". So a process with one thread leaves the word alone,
+/// though others have the page. A child of `vfork` has its parent's memory, and clears it.
+#[test]
+fn only_a_shared_memory_hears_a_farewell() {
+    const SHARED_PAGE: u32 = 0x3000_0000;
+    let place = u64::from(SHARED_PAGE);
+    let mut all = Family::new();
+    let says_where = |all: &mut Family, id| {
+        all.0.push(Step::Call([SET_TID_ADDRESS, place, 0]));
+        all.back(WRONG, id);
+        all.0.push(Step::Call([EXIT, 0, 0]))
+    };
+    let own = all.here();
+    says_where(&mut all, 2);
+    let lent = all.here();
+    says_where(&mut all, 3);
+    let begins = all.here();
+    let there = UserVa::new(place).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(SHARED_PAGE, 3), len], there.into());
+    all.0.push(Step::Store(place, 5));
+    all.forks(own, 2);
+    all.waits_for_a_good_one(2);
+    all.finds_at(place, 5);
+    all.lends(VFORK, lent, 3);
+    all.finds_at(place, 0);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    alone("threads::only_a_shared_memory_hears_a_farewell", || {
+        let mut one = OneByOne::new();
+        let (end, _) = one.goes_through(&all, begins, &[]);
+        assert_eq!(end, EXITED, "whose word a farewell clears");
+        stop(one.host)
+    })
+}
+/// A thread leaves, and there is no memory for the page where it says so. Its sibling would sleep for ever, so the process is killed, as if
+/// a program had written there.
+#[test]
+fn a_farewell_without_memory_ends_the_process() {
+    // The child only ever reads there, so it has the page with its parent. A farewell is the first to write.
+    let (word, is_there) = (FAR as u32, 0x0707_0707);
+    let flags = (A_THREAD | CLEARS).into();
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.leaves();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.0
+        .push(Step::Call([CLONE, flags, with_a_fourth(0, word)]));
+    all.back(second, 3);
+    all.joins(is_there, word);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.ends();
+    let name = "threads::a_farewell_without_memory_ends_the_process";
+    alone(name, || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}
+/// There is no memory for a thread, at each place where `clone` needs some. It says ENOMEM each time, and the program goes on. Nothing is left
+/// of the thread that never was, its number included.
+#[test]
+fn a_clone_without_memory_is_refused() {
+    let mut all = Family::new();
+    let second = all.here();
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    // Whoever tries all the places has waited for each thread that came of it.
+    all.finds_at(NUMBER.into(), 0);
+    all.ends();
+    alone("threads::a_clone_without_memory_is_refused", || {
+        let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        stop(host)
+    })
+}
+/// Each is counted, and nobody dies of it: a sleep with a time, the other operations of futex(2), its two newer calls, a thread with folders
+/// of its own, and a program that wants to be another one, from a thread that isn't its first.
+#[test]
+fn what_isnt_written_is_counted() {
+    const FOLDERS: u32 = 0x200;
+    const FD: u32 = 2;
+    /// FUTEX_LOCK_PI2.
+    const LAST: u32 = 13;
+    /// How long a sleep may last goes by the clock on the wall.
+    const REALTIME: u32 = 256;
+    const FUTEX_WAITV: u64 = 449;
+    const FUTEX_WAIT: u64 = 455;
+    let own_folders = [CLONE, u64::from(A_THREAD & !FOLDERS), with_a_fourth(0, 0)];
+    let time = [FUTEX, with_a_third(WORD, 0), with_a_fourth(WAIT, TAKES)];
+    let mut all = Family::new();
+    let second = all.here();
+    all.asks([EXECVE, FAR, 0], Errno::ENOSYS.into());
+    all.leaves();
+    let begins = all.here();
+    let mut unwritten = 1;
+    let others = (FD..=LAST + 1).chain([WAIT | REALTIME, WAKE | REALTIME, u32::MAX]);
+    let newer = [FUTEX_WAITV, FUTEX_WAIT].map(|call| [call, WORD.into(), 1]);
+    for call in [time, own_folders]
+        .into_iter()
+        .chain(newer)
+        .chain(others.map(|other| futex(WORD, other, 0)))
+    {
+        all.asks(call, Errno::ENOSYS.into());
+        unwritten += 1
+    }
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    all.ends();
+    let first = file(b"/other\0", &all.0, begins.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&first)
+    };
+    let file = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone("threads::what_isnt_written_is_counted", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &file);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, unwritten, "what is counted");
+        stop(host)
+    })
+}
