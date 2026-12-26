@@ -77,4 +77,13 @@ carrick_wire::mistakes! {
     /// `PUSHFQ` strips `VIF` and `VIP` along with `RF` and `VM` (#5052).
     PushfDropsVifVip => ["carrick-soft-x86 pushfq_keeps_vif_and_vip_and_clears_rf_and_vm"
         says "dropped VIF or VIP"] only_on "x86_64";
+    /// Old SSE instructions run when `CR4.OSFXSR` is 0 instead of raising `#UD` (#5052).
+    OldSseRunsWithoutOsfxsr => ["carrick-soft-x86 old_sse_instructions_raise_ud_without_osfxsr"
+        says "old SSE instruction ran while CR4.OSFXSR was 0"] only_on "x86_64";
+    /// Multi-instruction blocks are not split when `CR4.OSFXSR` is 0, so mid-block SSE runs (#5052).
+    MidBlockSseRunsWithoutOsfxsr => ["carrick-soft-x86 mid_block_sse_faults_without_osfxsr_and_chains_when_enabled"
+        says "mid-block old SSE ran after CR4.OSFXSR was cleared"] only_on "x86_64";
+    /// Legacy `LDMXCSR` and `STMXCSR` ignore `CR4.OSFXSR == 0` (#5052).
+    MxcsrIgnoresOsfxsr => ["carrick-soft-x86 old_sse_instructions_raise_ud_without_osfxsr"
+        says "LDMXCSR/STMXCSR ran while CR4.OSFXSR was 0"] only_on "x86_64";
 }

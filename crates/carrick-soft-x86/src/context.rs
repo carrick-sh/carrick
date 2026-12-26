@@ -1329,6 +1329,17 @@ impl SoftCpuContext {
         Ring::new(self.cpl)
     }
 
+    /// Whether the engine must plan and run one instruction at a time (no multi-instruction
+    /// blocks or in-JIT chaining) because TF/RF, an STI shadow, DR7 breakpoints, CR0.EM/TS,
+    /// or `CR4.OSFXSR == 0` requires per-instruction checks.
+    pub(crate) fn steps_single_instruction(&self) -> bool {
+        (self.rflags & ((1 << 8) | (1 << 16))) != 0
+            || self.interrupt_shadow
+            || (self.dr[7] & 0xff) != 0
+            || (self.cr0 & 0xc) != 0
+            || (!wrong!(MidBlockSseRunsWithoutOsfxsr) && (self.cr4 & (1 << 9)) == 0)
+    }
+
     #[inline]
     pub fn set_cpl(&mut self, cpl: u8) {
         self.cpl = cpl;
@@ -2169,12 +2180,27 @@ pub(crate) fn after_exceptions(mxcsr: u32, status: u32) -> (u32, bool) {
     (mxcsr | seen, wanted != 0)
 }
 
+/// Intel SDM Vol. 3A §13.1.4 / Table 13-1: legacy SSE instructions accessing XMM/MXCSR raise
+/// `#UD` when `CR0.EM == 1` or `CR4.OSFXSR == 0`, taking priority over `CR0.TS == 1` (`#NM`).
+#[inline]
+pub(crate) fn check_legacy_sse_controls(ctx: &SoftCpuContext, ip: u64) -> Result<(), X86Exception> {
+    let osfxsr_clear = (ctx.cr4 & (1 << 9)) == 0 && !wrong!(OldSseRunsWithoutOsfxsr);
+    if (ctx.cr0 & (1 << 2)) != 0 || osfxsr_clear {
+        return Err(X86Exception::invalid_opcode(ip));
+    }
+    if (ctx.cr0 & (1 << 3)) != 0 {
+        return Err(X86Exception::device_not_available(ip));
+    }
+    Ok(())
+}
+
 fn step_fp(
     ctx: &mut SoftCpuContext,
     insn: &Instruction,
     ip: u64,
     execute: FpLeafFn,
 ) -> Result<(), X86Exception> {
+    check_legacy_sse_controls(ctx, ip)?;
     let mut run = FpRun {
         working: ctx.fxsave.clone(),
         host: FxsaveArea::default(),
@@ -2263,6 +2289,7 @@ pub(crate) fn step_maskmov(
     insn: &Instruction,
     ip: u64,
 ) -> Result<(), X86Exception> {
+    check_legacy_sse_controls(ctx, ip)?;
     let regs: Vec<_> = (0..insn.op_count())
         .filter(|&i| insn.op_kind(i) == OpKind::Register)
         .map(|i| insn.op_register(i))

@@ -1011,14 +1011,7 @@ impl SoftCpu {
             }
         }
 
-        let limits = (
-            max_i,
-            max_s,
-            (self.ctx.rflags & ((1 << 8) | (1 << 16))) != 0
-                || self.ctx.interrupt_shadow
-                || (self.ctx.dr[7] & 0xff) != 0
-                || (self.ctx.cr0 & 0xc) != 0,
-        );
+        let limits = (max_i, max_s, self.ctx.steps_single_instruction());
         if limits.2 {
             self.stepping_launches += 1;
         }
@@ -1454,17 +1447,10 @@ impl Engine<'_> {
         exec_addr: crate::mmu::HostVa,
         gateway: GatewayTrampolines,
     ) -> Result<Launched, EmitError> {
-        if (self.ctx.cr0 & 0xc) != 0 && prepared.first_is_legacy_xmm {
-            if (self.ctx.cr0 & (1 << 2)) != 0 {
-                return self
-                    .raise(X86Exception::invalid_opcode(planned.start))
-                    .map(Launched::Refused);
-            }
-            if (self.ctx.cr0 & (1 << 3)) != 0 {
-                return self
-                    .raise(X86Exception::device_not_available(planned.start))
-                    .map(Launched::Refused);
-            }
+        if prepared.first_is_legacy_xmm
+            && let Err(exc) = crate::context::check_legacy_sse_controls(self.ctx, planned.start)
+        {
+            return self.raise(exc).map(Launched::Refused);
         }
         // SAFETY: entry belongs to an RX buffer owned by this CPU for this call,
         // the leaves in `prepared` too, `gateway` to its `HostCode`, and
@@ -1621,7 +1607,8 @@ impl Engine<'_> {
                             return self.raise(X86Exception::invalid_opcode(va));
                         }
                         if raw.encoding() != iced_x86::EncodingKind::VEX
-                            && (self.ctx.cr0 & (1 << 2)) != 0
+                            && ((self.ctx.cr0 & (1 << 2)) != 0
+                                || (!wrong!(MxcsrIgnoresOsfxsr) && (self.ctx.cr4 & (1 << 9)) == 0))
                         {
                             return self.raise(X86Exception::invalid_opcode(va));
                         }
