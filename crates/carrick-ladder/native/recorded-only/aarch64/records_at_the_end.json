@@ -1,0 +1,32 @@
+{
+  "program": "records_at_the_end",
+  "arch": "aarch64",
+  "program_sha256": "a410616202f6fbcfed00cfc0f1fb43292281ebf685fd724f01d96f39ea7d2c0a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 559,
+  "stdout_sha256": "67f3ec74be954b17d1ed5d17fcf38f7455242a493fc5d300de414779bfa66655",
+  "stdout": "gettimeofday, 1 to 15 bytes in the last page\n  1 to 7 ....... -14\n  8 to 15 *+++++++ -14\n    only the first 8 written 8\n    nothing written 0\nwaitid, 1 to 27 bytes in the last page\n  1 to 3 ... -14\n  4 to 27 ........................ -14\n    whole numbers 000000000000000000000000 -14\nwaitid, 28 to 127 bytes in the last page\n  answered 0, and the child is gone 0\n  answered EFAULT, and the child is gone 100\n  other answer, or child still there 0\n  what the child did is there 0\n  only the 6 numbers written 0\n  nothing written 100\n  written behind byte 28 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "67414db38de97c177d97a24637ebfe673180bd7caae58c38c48ef5bee8d9366e",
+    "noticed": [
+      64,
+      95,
+      169,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
