@@ -1,12 +1,13 @@
 //! What we know of each program and each call is in a file of its own: `src/facts.rs`. The compiler looks at each of them. Here is
 //! what it can't see.
 use carrick_ladder::{
-    early::SLICES,
+    early::{Image, SLICES, is_run},
     facts::{
         self, Call, Case, Due, Facts, NotYetHeard, Program, Slice, Until, Works, check,
         gather::{self, Kind},
     },
     folder::Folder,
+    images::theirs,
     programs,
 };
 use std::{
@@ -81,7 +82,9 @@ fn on_no_list<'a>(all: impl Iterator<Item = &'a Facts>) -> Vec<&'a str> {
         listed.extend(programs::asked_of_linux(arch));
         listed.extend(SLICES.iter().flat_map(|early| early.cases(arch)));
     }
-    let lonely = all.filter(|facts| !listed.contains(&facts.case));
+    // To be listed there isn't enough for one that has to stay as it is.
+    let nobody_holds_it = |facts: &Facts| matches!(facts.due, Due::AlreadyIn(_)) && !is_run(facts);
+    let lonely = all.filter(|facts| !listed.contains(&facts.case) || nobody_holds_it(facts));
     lonely.map(|facts| facts.case.name).collect()
 }
 /// Each list takes some of the cases, by what their facts say. One that no list takes would look done, and never run.
@@ -107,6 +110,35 @@ fn every_case_is_on_a_list() {
         on_no_list([&no_such_slice, &known, &second_of_slice_1].into_iter()),
         ["epoll-new", "hello-new"]
     );
+    // Slice 4 has a list, but only slice 3 is tried as a whole.
+    let of_slice_4 = facts::cases().find(|facts| facts.due == Due::With(Slice(4)));
+    let runs_already = Facts {
+        due: Due::AlreadyIn(Slice(4)),
+        ..*of_slice_4.expect("slice 4 has cases")
+    };
+    assert_eq!(
+        on_no_list([&runs_already].into_iter()),
+        [""; 0],
+        "nobody runs a case that runs already, of a slice that isn't done"
+    );
+}
+
+/// The compiler holds each file to that. The programs of an official image have none, and are all in one list. Records and lists know a case
+/// only by its name.
+#[test]
+fn a_case_of_an_official_image_is_named_after_it() {
+    let mut names = BTreeSet::new();
+    for facts in theirs::ALL {
+        let Image::Official(image) = facts.case.files.image() else {
+            panic!("{} is in no official image", facts.case.name)
+        };
+        let its = format!("{image:?}-").to_lowercase();
+        let name = facts.case.name;
+        assert!(name.starts_with(&its), "{name} runs in {image:?}");
+        assert!(names.insert(name), "{name} is there twice")
+    }
+    let ours = facts::programs().find(|program| ["debian", "alpine"].contains(&program.spec.name));
+    assert!(ours.is_none(), "its cases would have the same names")
 }
 
 /// It's fine to have none if somebody else runs it.
@@ -323,6 +355,10 @@ fn a_file_says_why_and_is_about_its_program() {
         },
         Facts {
             needs_nothing: nothing,
+            ..PLAIN
+        },
+        Facts {
+            needs_nothing_on_arm64: nothing,
             ..PLAIN
         },
         Facts {
