@@ -249,6 +249,27 @@ mod study {
             )
         }
     }
+    /// So many starts in a row, as in the measurement, and how each went.
+    fn series(many: usize, mib: u32, stock: u64) {
+        let file = carrick_bare::build_kernel_as("release", "carrick-kernel-linux", "carrick-kernel-linux");
+        for before in [Before::Nothing, Before::Sleep] {
+            let row = Row { floor: stock, ceiling: 128, together: 64, mib, before, quality: 0, cpus: 2, used: false };
+            let kernel = kernel_with(&file, &row);
+            for turn in 0..2 {
+                // As after Docker's turn: nothing of ours has run for a while.
+                thread::sleep(Duration::from_millis(500));
+                let all: Vec<One> = (0..many).map(|_| once(&kernel, &row, 24e6)).collect();
+                let sum: f64 = all.iter().map(|one| one.all).sum();
+                println!("series {many} of {mib} MiB, stock {stock}, before {before:?}, turn {turn}: {sum:.1} ms in all");
+                for some in all.chunks(many.div_ceil(10)) {
+                    let m = |of: fn(&One) -> f64| median(some.iter().map(of));
+                    println!("  {:.2} ms, in program {:.2}, in kernel {:.2}, steps {:.0} taking {:.2} ms, host faults {}, on fast cores {:.2} at {:.2} GHz, slow ones {:.2} GHz, in line {:.2} ms",
+                        m(|o| o.all), m(|o| o.user), m(|o| o.kernel), m(|o| o.steps), m(|o| o.step), m(|o| o.host_faults),
+                        m(|o| o.cores[0]), m(|o| o.cores[1]), m(|o| o.cores[2]), m(|o| o.cores[3]))
+                }
+            }
+        }
+    }
     /// The same work of a plain program again and again, in short pieces.
     fn host(turns: usize) {
         const PIECES: usize = 200;
@@ -315,6 +336,7 @@ mod study {
             "split" => split(turns, args.get(2).map_or("small", String::as_str)),
             "bare" => bares(turns),
             "host" => host(turns),
+            "series" => series(turns, args[2].parse().unwrap(), args[3].parse().unwrap()),
             other => panic!("{other}"),
         }
     }
