@@ -73,7 +73,13 @@ fn a_call_that_is_off_is_no_gap() {
             missing(&mut host, job, features, steps)
         };
         assert_eq!(count(Features::EVERYTHING, &open), every, "all of them on");
-        assert_eq!(count(without(Feature::ALL), &all), 0, "all of them off");
+        assert_eq!(count(without(Feature::ALL), &open), 0, "all of them off");
+        // If a written one weren't gone, its program would never end. So this comes second.
+        assert_eq!(
+            count(without(Feature::ALL), &all),
+            0,
+            "the written ones off"
+        );
         let rseq = calls_of(Feature::Rseq).count() as u64;
         let at_first = count(Features::default(), &open);
         assert_eq!(at_first, every - rseq, "`rseq` is off at first");
@@ -184,12 +190,15 @@ fn a_child_has_its_parents_features() {
             ]
             .concat()
         };
-        let all = both_ask(asks_for(all_calls()));
-        let none = missing(&mut host, 1, without(Feature::ALL), &all);
-        assert_eq!(none, 0, "a child's gaps, with all of them off");
-        let every = 2 * gaps().count() as u64;
         let open = both_ask(asks_for(gaps()));
-        let both = missing(&mut host, 2, Features::EVERYTHING, &open);
+        let none = missing(&mut host, 1, without(Feature::ALL), &open);
+        assert_eq!(none, 0, "a child's gaps, with all of them off");
+        // If its child had a written one, it would never end. So this comes second.
+        let all = both_ask(asks_for(all_calls()));
+        let none = missing(&mut host, 2, without(Feature::ALL), &all);
+        assert_eq!(none, 0, "a child's gaps, with the written ones off");
+        let every = 2 * gaps().count() as u64;
+        let both = missing(&mut host, 3, Features::EVERYTHING, &open);
         assert_eq!(both, every, "two processes' gaps, with all of them on");
         stop(host)
     })
