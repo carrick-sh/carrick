@@ -27,8 +27,21 @@ pub(crate) struct Clock {
     ends: Sender<()>,
     thread: JoinHandle<()>,
 }
+#[cfg(test)]
+thread_local! {
+    static REFUSE_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn refuse_next_start() {
+    REFUSE_START.with(|flag| flag.set(true));
+}
+
 impl Clock {
     pub fn start(link: Arc<Link>, wall: Wall, alarm: &Alarm) -> io::Result<Clock> {
+        #[cfg(test)]
+        if REFUSE_START.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other("refused by test"));
+        }
         let (ends, ended) = channel::<()>();
         let life = move |(link, wall): &mut (Arc<Link>, Wall)| {
             while ended.recv_timeout(EVERY) == Err(RecvTimeoutError::Timeout)

@@ -356,6 +356,7 @@ impl Builder {
         };
         match Clock::start(up.link.clone(), self.wall, up.board.alarm()) {
             Ok(clock) => *lock(&up.clock) = Some(clock),
+            Err(_) if wrong!(NoClockThreadIsFine) => {}
             // If there is no thread for a CPU either, the error says that.
             Err(why) => return Err(up.end_now(format!("its clock has no thread: {why}"))),
         }
@@ -1004,6 +1005,25 @@ mod tests {
             };
             assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
             assert_eq!(wreck.registers.len(), 2, "{wreck}");
+            // And it's gone, so the next one can start.
+            machine().shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+
+    /// If the clock's thread can't start, the machine refuses and stops its CPUs so the next one can start.
+    #[test]
+    fn a_machine_without_a_clock_thread_stops() {
+        alone(|| {
+            crate::clock::refuse_next_start();
+            let why = builder().start(LIMIT.time() / 2).err();
+            let Some(Error::Kernel(wreck)) = why else {
+                panic!("a machine started without its clock thread: {why:?}")
+            };
+            assert!(
+                wreck.why.starts_with("its clock has no thread:"),
+                "{}",
+                wreck.why
+            );
             // And it's gone, so the next one can start.
             machine().shutdown(Duration::ZERO).expect("it stops");
         });
