@@ -164,7 +164,9 @@ impl Moves {
     }
     /// Whether an empty block at `nr` must stay because `make_ready` or `move_pages` needs it for `self.to`.
     fn keeps_empty(&self, nr: BlockNr) -> bool {
-        self.stage != MoveStage::Clearing && self.comes_to(nr)
+        self.stage != MoveStage::Clearing
+            && self.comes_to(nr)
+            && !wrong!(ALookDropsAMovesTargetBlock)
     }
     fn has(&self, va: UserVa) -> bool {
         let is_in = |range: &VaRange| range.start <= va && va.get() < range.end();

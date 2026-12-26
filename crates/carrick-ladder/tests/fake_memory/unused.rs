@@ -2440,3 +2440,72 @@ fn a_child_ends_as_its_parent_shares_what_was_left_behind() {
         },
     )
 }
+
+/// The block that a move is about to come into has only unused pages, beside the new place. A look takes them while the move pauses.
+#[test]
+fn a_look_beside_a_move_keeps_its_block() {
+    static BOTH: Meeting = Meeting::new("a look takes the unused pages beside the new place");
+    alone("unused::a_look_beside_a_move_keeps_its_block", || {
+        on(2, 8 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(1));
+            let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(1));
+            if let Some(both) = &mut stays {
+                let space = Active::own(cx);
+                map(cx, &space, Some(pages(0, 1).start), 1537, WRITE).expect("room");
+                for (page, value) in [(0, 1), (1024, 2), (1536, 3)] {
+                    write(cx, &space, pages(page, 1).start, value).expect("written");
+                }
+                map(cx, &space, Some(pages(2048, 1).start), 100, WRITE).expect("room");
+                for page in 0..BEGUN {
+                    write(cx, &space, pages(2048 + page, 1).start, 7).expect("written");
+                }
+                space_tests::forget(cx, &space, pages(2048, BEGUN as usize)).expect("forgotten");
+                cx.drain();
+                cx.meet();
+                let mut paused = false;
+                let on_pause = || {
+                    if !paused {
+                        paused = true;
+                        both.stay();
+                    }
+                };
+                at_each_pause(on_pause, || {
+                    relocate(
+                        cx,
+                        &space,
+                        pages(0, 1537),
+                        pages(2048 + 200, 1537),
+                        Leaves::Nothing,
+                    )
+                })
+                .expect("it moves");
+                assert!(paused, "it paused");
+                for (page, value) in [(0, 1), (1024, 2), (1536, 3), (1, 0)] {
+                    assert_eq!(
+                        byte(cx, &space, 2048 + 200 + page),
+                        Some(value),
+                        "page {page}"
+                    );
+                }
+                assert_eq!(byte(cx, &space, 2048), Some(0));
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet();
+                nothing_is_out(cx, "a look beside a move")
+            } else if let Some(both) = &mut comes {
+                cx.meet();
+                both.wait();
+                let others = all_frames(cx);
+                let came = as_many_as_there_are(cx);
+                assert!(came.len() >= CAME_ALONG, "only {} came back", came.len());
+                drop((others, came));
+                cx.drain();
+                both.come();
+                cx.meet();
+                cx.meet()
+            }
+            cx.meet()
+        })
+    })
+}
