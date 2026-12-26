@@ -199,6 +199,8 @@ carrick_wire::mistakes! {
     ACloseSeesOnlyTheFirst => ["carrick tap::tests::a_close_cuts_whoever_asked_again" says "nobody answers the second one"];
     /// Two requests wait for bytes of one input when it is closed, and only the first one is answered.
     ACloseCutsOne => ["carrick tap::tests::a_close_cuts_all_that_wait" says "left: (3, 0, None)"];
+    /// Two programs wait on the same lent input, `poll` reports only the second ready, and the second gets the bytes first.
+    TheSecondGetsItFirst => ["carrick tap::tests::the_second_descriptor_serves_the_first" says "the second in line got it first"];
     /// A second `Recv` of an input comes beside the first, and the host takes it.
     TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
         "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];
