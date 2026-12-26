@@ -3,7 +3,7 @@
 //! test runs this one alone. Without a mistake it runs them all.
 use crate::programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished};
 use carrick_wire::{Planted, Witness, wrong};
-use std::env;
+use std::{env, ffi::OsStr};
 
 /// So the runner tells it to the test.
 pub const CASE: &str = "CARRICK_CASE";
@@ -64,11 +64,27 @@ pub fn case_of(witness: &Witness) -> Option<&'static str> {
 /// What this run of a test goes through: all of its cases, or the one that the runner wants.
 ///
 /// # Panics
-/// If it has no such case. A test without a case would pass.
+/// If it has no such case, or if this run plants nothing. Either way a test would pass that has gone through less than it says.
 pub fn asked(all: Vec<&'static Case>) -> Vec<&'static Case> {
-    match env::var(CASE) {
-        Ok(name) => only(all, &name).unwrap_or_else(|why| panic!("{why}")),
-        Err(_) => all,
+    let case = env::var_os(CASE);
+    let case = case.as_deref().map(OsStr::to_string_lossy);
+    let mistake = env::var_os("CARRICK_PLANTED").filter(|name| !name.is_empty());
+    let plants_one = cfg!(carrick_planted) && mistake.is_some();
+    chosen(all, case.as_deref(), plants_one).unwrap_or_else(|why| panic!("{why}"))
+}
+fn chosen(
+    all: Vec<&'static Case>,
+    case: Option<&str>,
+    plants_one: bool,
+) -> Result<Vec<&'static Case>, String> {
+    match case {
+        None => Ok(all),
+        // Somebody has tried a mistake by hand, and the name is still there.
+        Some(name) if !plants_one && !wrong!(ALeftoverCaseCounts) => Err(format!(
+            "{CASE} is {name:?}, and this run plants no mistake. So this test would pass with one of its cases. Take {CASE} out of the \
+             environment"
+        )),
+        Some(name) => only(all, name),
     }
 }
 fn only(all: Vec<&'static Case>, name: &str) -> Result<Vec<&'static Case>, String> {
@@ -144,6 +160,24 @@ mod tests {
             "CARRICK_CASE is \"nobody\", and this test has no such case"
         );
         assert!(all().len() > 1)
+    }
+
+    /// Whatever stands in the environment, an ordinary run has all cases or fails.
+    #[test]
+    fn only_a_run_with_a_mistake_has_one_case() {
+        let all = || only_need_children(TargetArch::X86_64);
+        let run = |case, plants_one| chosen(all(), case, plants_one).map(|its| its.len());
+        assert_eq!(run(None, false), Ok(all().len()));
+        assert_eq!(run(None, true), Ok(all().len()));
+        assert_eq!(run(Some("forks"), true), Ok(1));
+        for name in ["forks", "nobody", ""] {
+            let why = run(Some(name), false).expect_err("an ordinary run leaves cases out");
+            assert!(why.contains("this run plants no mistake"), "{why}")
+        }
+        assert!(
+            run(Some(""), true).is_err(),
+            "it would run nothing and pass"
+        )
     }
 
     #[test]
