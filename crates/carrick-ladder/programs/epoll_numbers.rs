@@ -213,7 +213,7 @@ fn shut_down() {
     title(b"a thread waits for a stream, and another one shuts it down");
     let [end, _other] = stream();
     let thread = reads(end);
-    say(b"  shutdown ", call(SHUTDOWN, [end, BOTH]));
+    say_must(b"  shutdown ", call(SHUTDOWN, [end, BOTH]));
     say_read(thread);
     let [end, _other] = stream();
     let thread = polls(end);
