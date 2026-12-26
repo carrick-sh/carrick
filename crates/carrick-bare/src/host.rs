@@ -8,6 +8,7 @@ use carrick_machine::{
 use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
     any::Any,
+    ffi::OsStr,
     fmt,
     fs::File,
     ops::Mul,
@@ -105,13 +106,31 @@ pub fn target_dir(program: &Path) -> &Path {
     let mut dirs = dirs.skip_while(|dir| dir.ends_with("deps"));
     dirs.nth(1).expect("a target directory")
 }
-/// Builds a kernel file as fast as the product, with every check on, and reads it. `program` is one of
-/// `package`'s.
+/// Which kernel the tests on real CPUs boot. With `ships` in this variable it's built as the one that ships, and nothing else is
+/// different. The program `ships` of carrick-ladder sets it, and knows which tests can't pass then.
+pub const KERNEL: &str = "CARRICK_KERNEL";
+/// The profile of that kernel.
+fn asked_profile(asked: Option<&OsStr>) -> &'static str {
+    match asked {
+        None => "checked",
+        Some(ships) if ships == "ships" => {
+            if wrong!(NobodyBootsWhatShips) {
+                "checked"
+            } else {
+                "release"
+            }
+        }
+        Some(other) => panic!("{KERNEL} is {other:?}, and we know only `ships`"),
+    }
+}
+/// Builds a kernel file and reads it. `program` is one of `package`'s. It's as fast as the product and has every check on, or it's
+/// built as the product: [`KERNEL`].
 ///
 /// It goes where Cargo puts everything else that belongs to the program that asks, so none ever takes the file
 /// of another build.
 pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
-    build_kernel_as("checked", package, program)
+    let asked = std::env::var_os(KERNEL);
+    build_kernel_as(asked_profile(asked.as_deref()), package, program)
 }
 /// The profile of the kernel that ships is `release`.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
@@ -975,6 +994,16 @@ mod tests {
         let mut kernels = kernels.iter().flatten();
         let first = kernels.next().expect("some");
         assert!(kernels.all(|kernel| kernel == first), "not the whole file");
+    }
+
+    /// An unknown word would mean the checked kernel, and nobody would hear of it.
+    #[test]
+    fn one_switch_says_which_kernel_a_test_boots() {
+        assert_eq!(asked_profile(None), "checked");
+        let ships = asked_profile(Some(OsStr::new("ships")));
+        assert_eq!(ships, "release", "it isn't the one that ships");
+        let other = std::panic::catch_unwind(|| asked_profile(Some(OsStr::new("release"))));
+        assert!(other.is_err(), "nobody knows this word");
     }
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {

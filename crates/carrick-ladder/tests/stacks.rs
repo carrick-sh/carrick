@@ -7,7 +7,7 @@
 ))]
 use carrick::{Crash, Error, LaunchSpec, Machine, System};
 use carrick_arch::{KernelStack, PAGE};
-use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel, build_kernel_as};
+use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_as};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     run::{until, watched, within},
@@ -23,7 +23,8 @@ use std::{
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(30);
 /// It looks at every stack whenever nobody has anything to do.
-static CHECKED: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+static CHECKED: LazyLock<Vec<u8>> =
+    LazyLock::new(|| build_kernel_as("checked", "carrick-ladder", "kernel-test"));
 /// As the kernel that ships, which never looks: only the page below a stack is left to notice anything.
 static ORDINARY: LazyLock<Vec<u8>> =
     LazyLock::new(|| build_kernel_as(GUEST_PROFILE, "carrick-ladder", "kernel-test"));

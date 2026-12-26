@@ -257,7 +257,7 @@ mod carrick {
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
 
-    /// It has the toy beside Linux.
+    /// It has the toy beside Linux. As every kernel here it checks itself, unless somebody asks for tests of the one that ships.
     pub static BOTH: LazyLock<Vec<u8>> =
         LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
     /// As it ships.
@@ -273,6 +273,8 @@ mod carrick {
     /// both files for the names of its functions, and for what the idle check says.
     #[test]
     fn the_kernel_that_ships_has_nothing_for_tests() {
+        // Whatever the other tests boot.
+        let checked = build_kernel_as("checked", "carrick-ladder", "kernel-test");
         let has = |kernel: &[u8], name: &str| {
             let mut all = kernel.windows(name.len());
             all.any(|bytes| bytes == name.as_bytes())
@@ -284,7 +286,7 @@ mod carrick {
             "a thread could run, and nobody has queued it",
             "lets_go_of_it",
         ] {
-            assert!(has(&BOTH, name), "{name:?} has another name now");
+            assert!(has(&checked, name), "{name:?} has another name now");
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");
         }
         #[cfg(not(carrick_planted))]

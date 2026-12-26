@@ -67,6 +67,8 @@ pub mod refused;
 #[cfg(not(target_os = "none"))]
 pub mod run;
 #[cfg(not(target_os = "none"))]
+pub mod ships;
+#[cfg(not(target_os = "none"))]
 pub mod soft_arm64;
 #[cfg(not(target_os = "none"))]
 pub mod sources;
