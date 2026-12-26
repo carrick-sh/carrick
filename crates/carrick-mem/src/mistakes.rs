@@ -892,6 +892,17 @@ carrick_wire::mistakes! {
             says "ready_memory(0) kept stock pages",
         "carrick-ladder ready_memory_zero_does_no_stock_work"
             says "ready_memory(0) did stock work"];
+    /// `Frames::take_or` reclaims unused pages before waiting in `Line` for an in-flight stock batch.
+    UnusedLookBeforeStockWait => [
+        "carrick-ladder unused::waits_for_in_flight_stock_before_taking_unused_pages"
+            says "looked for unused pages before waiting for in-flight stock",
+        "carrick-ladder unused::reclaims_unused_pages_when_in_flight_stock_is_too_small"
+            says "looked for unused pages before waiting for in-flight stock"];
+    /// `FreeFrames::take` refuses a waiter that waited for stock before looking for unused pages,
+    /// instead of letting it look for unused pages when the committed stock batch is too small.
+    StockWaitSkipsUnusedFallback => [
+        "carrick-ladder unused::reclaims_unused_pages_when_in_flight_stock_is_too_small"
+            says "must fall back to reclaiming unused pages when in-flight stock is too small"];
     /// A mapping goes to another place, a block at a time, and a thread that touches a page meanwhile doesn't wait for it.
     ATouchMeetsAMove => [
         "carrick-ladder rows::a_touch_beside_a_move" says "it met a move",

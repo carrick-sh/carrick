@@ -815,3 +815,141 @@ fn a_look_beside_a_change_of_rights_flushes() {
         })
     })
 }
+/// When memory runs out while an idle CPU has a stock batch in flight, the requester waits in
+/// `Line` for the batch before looking for unused pages, so speculative unused pages stay mapped.
+#[test]
+fn waits_for_in_flight_stock_before_taking_unused_pages() {
+    static STEP: Steps = Steps::new();
+    alone(
+        "unused::waits_for_in_flight_stock_before_taking_unused_pages",
+        || {
+            on(2, SMALL, 0, |cx| {
+                let frames = &memory().frames;
+                if cx.cpu.0 == 1 {
+                    let batch = frames
+                        .claim_stock(&mut cx.at.lend())
+                        .expect("in-flight stock batch");
+                    cx.shared.out[0].store(batch.pages().0 as u64, Relaxed);
+                    STEP.does(0, || ());
+                    STEP.after(2);
+                    let touched = batch.touch();
+                    frames.commit_stock(&mut cx.at.lend(), touched);
+                } else {
+                    STEP.after(1);
+                    let step = cx.shared.out[0].load(Relaxed) as usize;
+                    let space = begun(cx, BEGUN);
+                    assert!(
+                        (BEGUN..16).all(|p| glances(p) == Some(0)),
+                        "speculative unused pages should be mapped before OOM"
+                    );
+                    let mut others = Vec::new();
+                    while frames.free(&mut cx.at.lend()).0 > step {
+                        others.push(frames.take(&mut cx.at).expect("drain remaining"));
+                    }
+                    let mut released = false;
+                    let release = || {
+                        if !released {
+                            released = true;
+                            STEP.does(1, || ());
+                        }
+                    };
+                    let got = OneEach::during(Place::Sleeps, release, || frames.take(&mut cx.at));
+                    if !released {
+                        STEP.does(1, || ());
+                    }
+                    assert!(
+                        released,
+                        "looked for unused pages before waiting for in-flight stock"
+                    );
+                    assert!(got.is_ok(), "no memory, and a stock batch was in flight");
+                    assert!(
+                        (BEGUN..16).all(|p| glances(p) == Some(0)),
+                        "looked for unused pages before waiting for in-flight stock: speculative pages were reclaimed"
+                    );
+                    drop((got, others, space));
+                    cx.drain();
+                }
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, "stock wait before unused reclaim")
+                }
+                cx.meet()
+            })
+        },
+    )
+}
+/// When the in-flight stock batch is smaller than the requested run, waiting for the batch first
+/// still falls back to reclaiming speculative unused pages instead of refusing with `NoMemory`.
+#[test]
+fn reclaims_unused_pages_when_in_flight_stock_is_too_small() {
+    static STEP: Steps = Steps::new();
+    alone(
+        "unused::reclaims_unused_pages_when_in_flight_stock_is_too_small",
+        || {
+            on(2, SMALL, 0, |cx| {
+                let frames = &memory().frames;
+                if cx.cpu.0 == 1 {
+                    let batch = frames
+                        .claim_stock(&mut cx.at.lend())
+                        .expect("in-flight stock batch");
+                    assert!(
+                        batch.pages().0 < 8,
+                        "in-flight stock batch must be smaller than the 8-page request"
+                    );
+                    cx.shared.out[0].store(batch.pages().0 as u64, Relaxed);
+                    STEP.does(0, || ());
+                    STEP.after(2);
+                    let touched = batch.touch();
+                    frames.commit_stock(&mut cx.at.lend(), touched);
+                } else {
+                    STEP.after(1);
+                    let step = cx.shared.out[0].load(Relaxed) as usize;
+                    let space = Active::own(cx);
+                    map(cx, &space, Some(pages(0, 1).start), 64, WRITE).expect("map 64 pages");
+                    for page in [0, 1, 2, 4, 8, 16, 32] {
+                        write(cx, &space, pages(page, 1).start, 1).expect("fault");
+                    }
+                    // Pages 33..64 came along with page 32 from one aligned 32-frame run, so
+                    // reclaiming them yields at least one aligned 16-frame run (> 8 pages).
+                    assert!(
+                        (33..64).all(|p| glances(p) == Some(0)),
+                        "31 speculative unused pages should be present"
+                    );
+                    let mut others = Vec::new();
+                    while frames.free(&mut cx.at.lend()).0 > step {
+                        others.push(frames.take(&mut cx.at).expect("drain remaining"));
+                    }
+                    let mut released = false;
+                    let release = || {
+                        if !released {
+                            released = true;
+                            STEP.does(1, || ());
+                        }
+                    };
+                    let mut run = Array::<u64, Fake>::new();
+                    let got = OneEach::during(Place::Sleeps, release, || {
+                        run.reserve(&mut cx.at, 8 * PAGE / 8)
+                    });
+                    if !released {
+                        STEP.does(1, || ());
+                    }
+                    assert!(
+                        released,
+                        "looked for unused pages before waiting for in-flight stock"
+                    );
+                    assert!(
+                        got.is_ok(),
+                        "must fall back to reclaiming unused pages when in-flight stock is too small"
+                    );
+                    drop((run, others, space));
+                    cx.drain();
+                }
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, "unused reclaim fallback after small stock batch")
+                }
+                cx.meet()
+            })
+        },
+    )
+}

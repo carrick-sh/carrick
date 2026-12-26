@@ -660,6 +660,16 @@ pub(crate) enum Got<S: Sys, T> {
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
 struct Lengths([u8; 2]);
+/// Whether a waiter in [`Line`] has already looked for unused pages that came along with others.
+#[derive(Clone, Copy, Debug)]
+enum UnusedLook {
+    /// Cannot look (holds a space's list, as in a fork, or was killed while looking).
+    Cannot,
+    /// Skipped looking once to wait for an in-flight stock batch first (#4821).
+    NotYet,
+    /// Looked through all spaces and saw this `CameAlong` count.
+    Looked(CameAlong),
+}
 /// What somebody in line wants.
 #[derive(Clone, Copy, Debug)]
 struct Wish {
@@ -668,7 +678,7 @@ struct Wish {
     /// It's for a program's page, and without it the program ends.
     or_ends: bool,
     /// What it knows of pages that came along, if it can look for them.
-    has_looked: Option<CameAlong>,
+    unused_look: UnusedLook,
 }
 /// It's out from now on, along with whether it was previously used, stocked, or virgin.
 type Found<S> = (Run<S>, StateOf);
@@ -771,9 +781,16 @@ impl<S: Sys> State for FreeFrames<S> {
             Refill::Quiet
         };
         let has_seen_all = |seen: CameAlong| seen.own == self.unused.own || wrong!(OneLookIsEnough);
+        let can_refuse = match wish.unused_look {
+            UnusedLook::Cannot => true,
+            UnusedLook::Looked(seen) => has_seen_all(seen),
+            UnusedLook::NotYet => {
+                self.unused == self.all_used || wrong!(StockWaitSkipsUnusedFallback)
+            }
+        };
         match found {
             Some(found) => Answer::Has(found, refill),
-            None if wish.has_looked.is_none_or(has_seen_all) => {
+            None if can_refuse => {
                 if wish.or_ends && !wrong!(NobodyWaitsForItsEnd) {
                     self.line.ends = 1
                 }
@@ -1218,6 +1235,7 @@ impl<S: Sys> Frames<S> {
         let may_allocate = S::may_allocate();
         may_wait &= may_allocate;
         let wake = Cell::new(false);
+        let saw_stocking = Cell::new(false);
         let tries = |at: &mut At<'_, H>| {
             self.free.with(at, |free, _| {
                 if !may_allocate {
@@ -1232,24 +1250,36 @@ impl<S: Sys> Frames<S> {
                 if found.is_some() && free.maybe_start_filling(self.all()) {
                     wake.set(true);
                 }
+                if found.is_none() {
+                    saw_stocking.set(free.stocking > Pages(0));
+                }
                 found
             })
         };
         let (mut instead, mut other) = (Some(instead), None);
         let mut looks = |at: &mut At<'_, H>| instead.take().and_then(|instead| instead(at));
+        let mut waited_for_stock = false;
         let mut found = tries(at);
         while found.is_none() && may_wait {
             // Nobody is refused as long as somebody has pages that nobody has used. Whoever has a space's list can't look for them, and
-            // does so later: a fork.
+            // does so later: a fork. If a stock batch is already on its way, wait for it in line once before reclaiming unused pages (#4821).
             let can_look = at.no_later::<ChangeL>();
-            let has_looked = can_look.map(|mut at| S::memory().gives_back_unused(&mut at));
-            if let Some(Looked::GaveBack) = has_looked {
-                found = tries(at);
-                continue;
-            }
-            let has_looked = match has_looked {
-                Some(Looked::AllAreUsed(seen)) => Some(seen),
-                _ => None,
+            let wait_for_stock_first = can_look.is_some()
+                && saw_stocking.get()
+                && !waited_for_stock
+                && !wrong!(UnusedLookBeforeStockWait);
+            let unused_look = if wait_for_stock_first {
+                waited_for_stock = true;
+                UnusedLook::NotYet
+            } else {
+                match can_look.map(|mut at| S::memory().gives_back_unused(&mut at)) {
+                    Some(Looked::GaveBack) => {
+                        found = tries(at);
+                        continue;
+                    }
+                    Some(Looked::AllAreUsed(seen)) => UnusedLook::Looked(seen),
+                    Some(Looked::IsKilled) | None => UnusedLook::Cannot,
+                }
             };
             // From here on it's one hold in which it looks again, notes who gives, and stands in line.
             let joins = |free: &mut FreeFrames<S>| {
@@ -1269,7 +1299,7 @@ impl<S: Sys> Frames<S> {
                         owners
                     },
                     or_ends,
-                    has_looked,
+                    unused_look,
                 };
                 let answer = self.free.wait_prompt_after(at, me, wish, joins);
                 if matches!(answer, Answer::Refused) {
