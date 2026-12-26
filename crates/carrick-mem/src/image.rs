@@ -39,6 +39,8 @@ impl Law for Newest {
 }
 struct Known {
     first: Frame,
+    /// Bare: the packed file's bytes.
+    all: &'static [u8],
     /// A bit for each page, once it has been published as code.
     published: &'static [AtomicU64],
     before: Option<&'static Known>,
@@ -50,39 +52,38 @@ impl<S: Sys> Images<S> {
             newest: Locked::new(Newest(None)),
         }
     }
-    /// The bits of the image that begins with `first`. They are made for its first launch, and all others of the machine have the same.
-    fn published<H: MaySleep>(
+    /// The image that begins with `first`. What is kept of it is made for its first launch, and all others find that.
+    fn known<H: MaySleep>(
         &'static self,
         at: &mut At<'_, H>,
         first: Frame,
-        pages: Pages,
-    ) -> Result<&'static [AtomicU64], NoMemory> {
-        let known = |newest: &Newest| {
-            let mut next = newest.0;
-            while let Some(it) = next {
-                if it.first == first && !wrong!(EachLaunchForgetsWhatIsPublished) {
-                    return Some(it.published);
-                }
-                next = it.before
-            }
-            None
+        all: &'static [u8],
+    ) -> Result<&'static Known, NoMemory> {
+        let is_it = |it: &Known| {
+            let is_same = it.first == first && it.all.len() == all.len();
+            is_same && !wrong!(EachLaunchForgetsWhatIsPublished)
         };
-        if let Some(its) = self.newest.with(at, |newest, _| known(newest)) {
-            return Ok(its);
-        }
-        let memory = S::memory();
-        let published = memory.keep_zeroed(at, pages.0.div_ceil(BITS))?;
+        let mut next = self.newest.with(at, |newest, _| newest.0);
         // One control thread launches, one after the other. If there were two, the second would only make bits of its own, and publish
         // each page once more.
-        let before = self.newest.with(at, |newest, _| newest.0);
+        let before = next;
+        while let Some(it) = next {
+            if is_it(it) {
+                return Ok(it);
+            }
+            next = it.before
+        }
+        let memory = S::memory();
+        let published = memory.keep_zeroed(at, all.len().div_ceil(PAGE).div_ceil(BITS))?;
         let new = Known {
             first,
+            all,
             published,
             before,
         };
         let new = memory.keep(at, new)?;
         self.newest.with(at, |newest, _| newest.0 = Some(new));
-        Ok(published)
+        Ok(new)
     }
 }
 /// Pages whose bits are in one word.
@@ -123,14 +124,8 @@ impl ImagePage {
 ///
 /// The file may be damaged. So whoever reads a number in it checks that before it's used:
 /// [`Tables`](carrick_wire::image::Tables) does.
-///
-/// Bare: `all` is the packed file's bytes.
 #[derive(Clone, Copy)]
-pub struct ImageBytes {
-    first: Frame,
-    all: &'static [u8],
-    published: &'static [AtomicU64],
-}
+pub struct ImageBytes(&'static Known);
 impl ImageBytes {
     /// `None` unless it is whole blocks of 2 MiB in the area that the boot record keeps for images.
     ///
@@ -152,7 +147,6 @@ impl ImageBytes {
             return Ok(None);
         }
         let first = Frame(at.0 / PAGE as u64);
-        let published = images.published(holds, first, Pages(index(len / PAGE as u64)))?;
         let all = S::A::window(first).as_ptr();
         #[expect(
             clippy::disallowed_methods,
@@ -162,15 +156,11 @@ impl ImageBytes {
         // the machine can't, and on the host nobody may (`ImageFile` in `carrick-machine`). It stays for as long as the
         // machine.
         let all = unsafe { slice::from_raw_parts(all, index(len)) };
-        Ok(Some(ImageBytes {
-            first,
-            all,
-            published,
-        }))
+        Ok(Some(ImageBytes(images.known(holds, first, all)?)))
     }
     /// The same one, and not only one with the same bytes.
     pub(crate) fn is(&self, other: &ImageBytes) -> bool {
-        self.first == other.first
+        self.0.first == other.0.first
     }
     /// Another one for each image of this machine: the number of its first block of 2 MiB in the area for images, from 1 on.
     /// So it's at most 8,192, and says nothing about where the area is.
@@ -178,7 +168,7 @@ impl ImageBytes {
     /// Bare: it only tells images apart.
     pub fn number<S: Sys>(&self) -> u64 {
         let first = S::memory().images.room.start.0 / BLOCK;
-        let own = self.first.0 / (BLOCK / PAGE as u64);
+        let own = self.0.first.0 / (BLOCK / PAGE as u64);
         if wrong!(AllImagesAreOne) {
             return 1;
         }
@@ -188,7 +178,7 @@ impl ImageBytes {
     ///
     /// Bare: a count of bytes, as the packed file has it.
     pub fn file_len(&self) -> u64 {
-        self.all.len() as u64
+        self.0.all.len() as u64
     }
     /// `None` if any of it is behind the end of this image, because a [`Piece`] doesn't say which image it's from.
     ///
@@ -198,9 +188,9 @@ impl ImageBytes {
     pub fn piece(&self, what: Piece) -> Option<&'static [u8]> {
         let end = what.at().checked_add(what.len())?;
         if wrong!(APieceEndsAnywhere) {
-            return self.all.get(index(what.at())..);
+            return self.0.all.get(index(what.at())..);
         }
-        self.all.get(index(what.at())..index(end))
+        self.0.all.get(index(what.at())..index(end))
     }
     /// A page of a file in the image, for a mapping. `None` behind the file's last page, and if the file isn't in this
     /// image. It takes no other [`Piece`], or a program could get the tables.
@@ -218,8 +208,8 @@ impl ImageBytes {
         let nr = at / PAGE as u64;
         let (word, bit) = (index(nr) / BITS, nr % BITS as u64);
         Some(ImagePage {
-            frame: Frame(self.first.0 + nr),
-            published: self.published.get(word)?,
+            frame: Frame(self.0.first.0 + nr),
+            published: self.0.published.get(word)?,
             own: 1 << bit,
         })
     }
@@ -232,7 +222,7 @@ impl ImageBytes {
         let its = file.len().checked_sub(page.0.checked_mul(PAGE as u64)?)?;
         let rest = (PAGE as u64).checked_sub(its)?;
         let end = file.at().checked_add(file.len())?;
-        let rest = self.all.get(index(end)..index(end.checked_add(rest)?))?;
+        let rest = self.0.all.get(index(end)..index(end.checked_add(rest)?))?;
         let (words, bytes) = rest.as_chunks::<8>();
         let zeros = words.iter().all(|word| *word == [0; 8]) && bytes.iter().all(|byte| *byte == 0);
         (!zeros && !wrong!(ARestIsntLookedAt)).then_some(index(its))
