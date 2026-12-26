@@ -1,7 +1,10 @@
 //! Which case has to notice a planted mistake. A test that goes through many cases stops at the first one that differs. So each new case
 //! could notice a mistake before the one that its list names, and the words were wrong. Now the runner says which case that is, and the
 //! test runs this one alone. Without a mistake it runs them all.
-use crate::programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished};
+use crate::{
+    early::{RUN_ALREADY, SLICES},
+    programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
+};
 use carrick_wire::{Planted, Witness, wrong};
 use std::{env, ffi::OsStr};
 
@@ -15,7 +18,7 @@ struct ByCase {
     test: &'static str,
     cases: fn(TargetArch) -> Vec<&'static Case>,
 }
-const BY_CASE: [ByCase; 2] = [
+const BY_CASE: [ByCase; 3] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -23,6 +26,10 @@ const BY_CASE: [ByCase; 2] = [
     ByCase {
         test: "carrick-ladder programs_that_only_need_children",
         cases: only_need_children,
+    },
+    ByCase {
+        test: "carrick-ladder cases_that_run_already",
+        cases: run_already,
     },
 ];
 /// Each case of a program from the manual pages that has to pass.
@@ -53,6 +60,14 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
     let case = |name| slice_2(arch).find(|case| case.name == name);
     let its = NAMES.map(|name| case(name).expect("it is on the list"));
     its.to_vec()
+}
+/// They are of a slice that isn't done, and have all that they need.
+pub fn run_already(arch: TargetArch) -> Vec<&'static Case> {
+    let early = || SLICES.iter().flat_map(|early| early.cases(arch));
+    let case = |name: &&str| early().find(|case| case.name == *name);
+    let its = RUN_ALREADY.iter().map(case);
+    its.map(|case| case.expect("it is on an early list"))
+        .collect()
 }
 
 /// The case that has to notice this. `None` if the whole test does, or if the kernel itself says these words.
@@ -145,6 +160,9 @@ mod tests {
         );
         // The kernel says so, in whichever case.
         assert_eq!(named(MANUAL, "two children have one turn"), None);
+        let already = "carrick-ladder cases_that_run_already";
+        let stack = "other_stack: not as on Linux";
+        assert_eq!(named(already, stack), Some("other_stack"));
         // This one doesn't go through cases by itself.
         assert_eq!(named("carrick-ladder thousand", heirs), None);
     }
