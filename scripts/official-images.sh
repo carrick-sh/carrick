@@ -26,7 +26,7 @@ else
     its native early::the_official_images_say_what_their_records_say early::an_archive_of_an_official_image_is_the_whole_image
 fi
 its slice3 programs_of_an_official_image
-# What has to hold before slice 3 closes. `lines_that_need_a_handler` is red until carrick has `rt_sigsuspend` (#4825).
+# What has to hold before slice 3 closes.
 its images closing::debians_line_a_thousand_times closing::alpines_line_a_thousand_times
 its images closing::debians_line_on_a_busy_host closing::alpines_line_on_a_busy_host closing::lines_that_need_a_handler
 its images closing::a_megabyte_is_sorted closing::a_neighbour_is_killed closing::nothing_is_left_of_two_thousand_starts

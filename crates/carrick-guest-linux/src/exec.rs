@@ -43,6 +43,7 @@ use crate::{
     load::{Loader, Steps, first_stack},
     memory::{self, Most},
     paths::{Path, Place, path_of, walk_end},
+    signal,
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_files::Node;
@@ -74,7 +75,7 @@ where
     if !memory::has_only_old_code(&space, cx, me)? {
         return Err(Errno::EACCES.into());
     }
-    let memory = new_memory(cx, me)?;
+    let memory = new_memory(cx, me, &space)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -99,12 +100,20 @@ where
     // The process is whole again. So this may take its time, and whoever is killed here ends as in any other call.
     close_for_exec(cx, me)
 }
-/// What Linux keeps with a memory, and here a personality does. It can fail too, and nothing after it can.
+/// What Linux keeps with a memory, and here a personality does. Its page for handlers comes into the new space here too. This can fail, and
+/// nothing after it can.
 fn new_memory<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-) -> Result<Ref<OfTheMemory<S>>, Early> {
-    let memory = me.process.family.member.new_memory(&mut cx.at);
+    space: &Space<S>,
+) -> Result<Ref<OfTheMemory<S>>, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let way_back = signal::maps(space, &mut Steps::new(cx)).map_err(not_started)?;
+    let way_back = way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
+    let member = &me.process.family.member;
+    let memory = member.new_memory(&mut cx.at, way_back);
     if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
         return Err(not_copied(cx, AccessError::NoMemory).into());
     }

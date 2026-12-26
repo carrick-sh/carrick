@@ -138,6 +138,8 @@ where
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
         Call::RtSigreturn => Err(signal::rt_sigreturn(cx, me)),
+        Call::RtSigsuspend => passed.to(|args| signal::rt_sigsuspend(cx, me, args)),
+        Call::Pause => answer(signal::pause(cx, me)),
         Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 

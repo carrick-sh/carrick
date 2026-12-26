@@ -10,7 +10,7 @@ use carrick_ladder::{
     gets_on::{GetsOn, Limits, Work},
     images::Official,
     native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
-    programs::{self, Case, HANDLERS_RUN, Rounds, Runs, TargetArch, Timed},
+    programs::{self, Case, Rounds, Runs, TargetArch, Timed},
     run::{last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
@@ -58,9 +58,7 @@ fn stop(machine: Machine) -> Counts {
         0,
         "calls that nobody has written"
     );
-    if HANDLERS_RUN {
-        assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran")
-    }
+    assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
     assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
     counts
 }
@@ -241,9 +239,9 @@ fn alpines_line_on_a_busy_host() {
     a_thousand_times(Official::Alpine, || Some(Busy::new()))
 }
 
-/// Red until handlers run and `rt_sigsuspend` is written: pull request #5034, for #4825. Nothing else in this file needs them.
-///
-/// Whoever writes them turns `HANDLERS_RUN` over, and these cases have to pass as `debian-lines` does. Then this goes.
+/// `command & wait`, `command & wait $!`, and `trap '…' INT` with a signal. The shell sleeps in `rt_sigsuspend` until its child has ended,
+/// and its handler says so. `tests/slice3.rs` runs each of them in a machine of its own. Here they come one after the other in the same
+/// one, with one CPU and with two.
 #[test]
 #[ignore = "it may ask a registry on the internet"]
 fn lines_that_need_a_handler() {
@@ -529,7 +527,7 @@ struct Line {
     aarch64: Option<Cost>,
 }
 /// glibc has its `memcpy` and the like several times, for older and newer CPUs, each in another page. So how many pages a program
-/// touches would depend on the CPU that it runs on: with AVX hidden, perl had 559 faults and not 554. With this each CPU takes the
+/// touches would depend on the CPU that it runs on: with AVX hidden, perl had 5 faults more. With this each CPU takes the
 /// plainest. The manual of glibc has it under "Hardware Capability Tunables".
 fn the_plainest() -> &'static str {
     match host() {
@@ -548,6 +546,9 @@ fn the_plainest() -> &'static str {
 ///   is each page that it reads first and writes later. perl has two more of each than the others here.
 /// - A program's own arguments cost nothing here.
 /// - Frames are for what a program writes, and for its tables, its lists and its stack. perl writes more, and it has more libraries.
+///   It also goes through new memory in order. So a touch brings several pages there, and four of them it never uses.
+///
+/// - One of the calls is `rt_sigreturn`: dash has a handler for SIGCHLD, and each child's end runs it.
 ///
 /// A `fork` is in all of them but the first, and `(:)` has nothing else.
 const COSTS: [Line; 8] = [
@@ -565,7 +566,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "(:)",
         x86_64: Some(Cost {
-            calls: 8,
+            calls: 9,
             faults: 25,
             flushes: 11,
             copied: 10,
@@ -576,7 +577,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "/bin/true",
         x86_64: Some(Cost {
-            calls: 36,
+            calls: 37,
             faults: 51,
             flushes: 10,
             copied: 11,
@@ -587,7 +588,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "/bin/true 1 2 3",
         x86_64: Some(Cost {
-            calls: 36,
+            calls: 37,
             faults: 51,
             flushes: 10,
             copied: 11,
@@ -598,7 +599,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "seq 1000 > /dev/null",
         x86_64: Some(Cost {
-            calls: 50,
+            calls: 51,
             faults: 65,
             flushes: 10,
             copied: 11,
@@ -609,7 +610,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "head -c 10 /usr/bin/perl > /dev/null",
         x86_64: Some(Cost {
-            calls: 55,
+            calls: 56,
             faults: 70,
             flushes: 10,
             copied: 11,
@@ -620,7 +621,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "head -c 1000000 /usr/bin/perl > /dev/null",
         x86_64: Some(Cost {
-            calls: 420,
+            calls: 421,
             faults: 70,
             flushes: 10,
             copied: 11,
@@ -631,7 +632,7 @@ const COSTS: [Line; 8] = [
     Line {
         does: "PERL_HASH_SEED=0 perl -e 1",
         x86_64: Some(Cost {
-            calls: 172,
+            calls: 173,
             faults: 176,
             flushes: 21,
             copied: 32,

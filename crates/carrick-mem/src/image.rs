@@ -98,12 +98,19 @@ const BITS: usize = u64::BITS as usize;
 #[derive(Clone, Copy)]
 pub struct ImagePage {
     frame: Frame,
-    /// The word with its bit.
-    published: &'static AtomicU64,
-    /// Bare: a mask with one bit.
-    own: u64,
+    /// The word with its bit, and a mask with only that one. A page of the kernel's own file has none, and is published for each
+    /// program: that is one page for each.
+    ///
+    /// Bare: the mask of a word of bits.
+    published: Option<(&'static AtomicU64, u64)>,
 }
 impl ImagePage {
+    pub(crate) fn of_the_kernel(frame: Frame) -> ImagePage {
+        ImagePage {
+            frame,
+            published: None,
+        }
+    }
     pub fn frame(self) -> Frame {
         self.frame
     }
@@ -112,13 +119,16 @@ impl ImagePage {
     /// The bit comes behind the step. So whoever finds it knows that every CPU has heard of this code, and whoever comes at the same
     /// moment and doesn't find it does the step once more.
     pub(crate) fn publish<S: Sys>(self) {
-        let is_done = self.published.load(Acquire) & self.own != 0;
+        let Some((word, own)) = self.published else {
+            return S::A::publish_code(self.frame);
+        };
+        let is_done = word.load(Acquire) & own != 0;
         if !is_done || wrong!(EachProgramPublishesAgain) {
             if wrong!(ItCountsAsPublishedTooEarly) {
-                self.published.fetch_or(self.own, Release);
+                word.fetch_or(own, Release);
             }
             S::A::publish_code(self.frame);
-            self.published.fetch_or(self.own, Release);
+            word.fetch_or(own, Release);
         }
     }
 }
@@ -213,8 +223,7 @@ impl ImageBytes {
         let (word, bit) = (index(nr) / BITS, nr % BITS as u64);
         Some(ImagePage {
             frame: Frame(self.0.first.0 + nr),
-            published: self.0.published.get(word)?,
-            own: 1 << bit,
+            published: Some((self.0.published.get(word)?, 1 << bit)),
         })
     }
     /// Behind the file's end, its last page has zeros. In a damaged image there may be something else, such as another file, and
