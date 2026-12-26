@@ -1325,8 +1325,7 @@ fn a_kill_ends_an_exec_at_each_wait() {
 }
 /// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),
 /// checking that each kill ends the container, leaves nothing behind, stays under `DEEP`, and
-/// lets the next program run cleanly. Structured so image-backed programs (`first_file`, `paths`,
-/// Debian's `true`, and the demonstration) plug directly into this helper once they land.
+/// lets the next program run cleanly.
 fn kill_at_each_wait(programs: &[Program]) {
     let only = env::var("CARRICK_ONLY").ok();
     let wrong = side_by_side(programs, |_, program| {
@@ -1406,8 +1405,8 @@ fn kill_at_each_wait(programs: &[Program]) {
     let wrong = wrong.concat();
     assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
 }
-/// Slice 3's file operations and object-page faults can each be killed while waiting, leaving
-/// nothing behind (3.12).
+/// Slice 3's file operations and object-page faults — including `first_file` and `paths` from our
+/// image — can each be killed while waiting, leaving nothing behind (3.12).
 #[test]
 #[cfg_attr(
     not(carrick_planted),
@@ -1423,11 +1422,46 @@ fn a_kill_ends_file_and_page_waits() {
         "rosharedbus",
     ];
     carrick_bare::alone(LIMIT, || {
-        let programs = Program::all(|name| SLICE_3_KILLS.contains(&name));
+        let mut programs = Program::all(|name| SLICE_3_KILLS.contains(&name));
+        let image: Vec<_> = Program::in_their_images(&FROM_AN_IMAGE)
+            .into_iter()
+            .filter_map(|who| match who {
+                Who::InAnImage(program) => Some(*program),
+                Who::Ours(_) => None,
+            })
+            .collect();
         assert_eq!(
             programs.len(),
             SLICE_3_KILLS.len(),
             "all slice 3 kill programs are present"
+        );
+        assert_eq!(
+            image.len(),
+            FROM_AN_IMAGE.len(),
+            "all slice 3 image kill programs are present"
+        );
+        programs.extend(image);
+        kill_at_each_wait(&programs);
+    })
+}
+/// The same for the official Debian and Alpine programs (`debian-true`, `alpine-true`, shells,
+/// and demonstrations): a kill at any file or object-page wait ends them cleanly. Needs a planted
+/// build.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn a_kill_ends_official_image_waits() {
+    carrick_bare::alone(LIMIT, || {
+        let programs: Vec<_> = Program::in_their_images(&SOMEBODY_ELSES)
+            .into_iter()
+            .filter_map(|who| match who {
+                Who::InAnImage(program) => Some(*program),
+                Who::Ours(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            programs.len(),
+            SOMEBODY_ELSES.len(),
+            "all official image kill programs are present"
         );
         kill_at_each_wait(&programs);
     })
