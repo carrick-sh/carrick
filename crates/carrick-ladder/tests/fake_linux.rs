@@ -28,6 +28,8 @@ use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
     bytes_of,
 };
+#[path = "fake_linux/cuts.rs"]
+mod cuts;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
 #[path = "fake_linux/vfork.rs"]
@@ -205,6 +207,7 @@ const RT_SIGPROCMASK: u64 = 14;
 const RT_SIGRETURN: u64 = 15;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
 const HANDLED: u64 = OWN + 0x500;
 const READV: u64 = 19;
 const WRITEV: u64 = 20;
@@ -1169,16 +1172,16 @@ fn a_childs_handler_that_doesnt_run_is_counted() {
         )
     })
 }
-/// A program with a handler for SIGCHLD hears on Linux of its child's end. That handler doesn't run before slice 5, so it's
-/// counted when it would: not before the program lets the signal through. If it ignores the signal, or has `SA_NOCLDWAIT`, the
-/// child leaves nothing behind, and a wait for it finds nobody: wait(2). `waits_say_what_linux_says` asks real Linux.
+/// A program with a handler for SIGCHLD hears of its child's end, and not before it lets the signal through. If it ignores the signal, or has
+/// `SA_NOCLDWAIT`, the child leaves nothing behind, and a wait for it finds nobody: wait(2). With both a handler and `SA_NOCLDWAIT` the
+/// handler runs all the same. `waits_say_what_linux_says` asks real Linux.
 #[test]
-fn what_a_child_sends_is_counted() {
+fn a_handler_hears_of_a_childs_end() {
     const NOCLDSTOP: u64 = 1;
     const NOCLDWAIT: u64 = 2;
     const HANDLER: u64 = 0x1111;
     const IGNORED: u64 = 1;
-    /// Its handler and its flags. Does the child stay until somebody waits for it? And how often doesn't a handler run?
+    /// Its handler and its flags. Does the child stay until somebody waits for it? And how often does the handler run?
     struct Row(&'static str, [u64; 2], bool, u64);
     let rows = [
         Row("the default", [0, NOCLDSTOP], true, 0),
@@ -1187,16 +1190,22 @@ fn what_a_child_sends_is_counted() {
         Row("a handler for SIGCHLD", [HANDLER, 0], true, 1),
         Row("both", [HANDLER, NOCLDWAIT], false, 1),
     ];
-    alone("what_a_child_sends_is_counted", || {
+    alone("a_handler_hears_of_a_childs_end", || {
         let mut one = OneByOne::new();
-        for Row(name, new, stays, not_run) in rows {
-            let mut gaps = |holds_it_back, lets_it_through| {
+        for Row(name, new, stays, runs) in rows {
+            let mut goes = |holds_it_back, lets_it_through, runs, when| {
                 let mut all = Family::new();
+                let handler = all.handler_marks(HANDLED, 1);
                 let child = all.here();
                 all.ends();
                 let begins = all.here();
-                all.puts(&[new[0], new[1], 0, 0]);
-                all.does(action(Signal::SIGCHLD, TAKES, 0));
+                all.0.push(Step::Store(HANDLED, 0));
+                if new[0] == HANDLER {
+                    all.catches(Signal::SIGCHLD, handler, new[1], 0)
+                } else {
+                    all.puts(&[new[0], new[1], 0, 0]);
+                    all.does(action(Signal::SIGCHLD, TAKES, 0))
+                }
                 all.puts(&[1 << (Signal::SIGCHLD.get() - 1)]);
                 if holds_it_back {
                     all.does(hold_back(TAKES, 0))
@@ -1207,15 +1216,18 @@ fn what_a_child_sends_is_counted() {
                 }
                 all.waits_for_nobody();
                 if lets_it_through {
+                    all.puts(&[1 << (Signal::SIGCHLD.get() - 1)]);
                     all.does(let_through(TAKES))
                 }
+                all.finds_at(HANDLED, runs);
                 all.ends();
-                one.gaps_of(&all, begins)
+                let (end, gaps) = one.goes_through(&all, begins, &[]);
+                assert_eq!(end, EXITED, "{name}{when}: how the parent ended");
+                assert_eq!(gaps, Gaps::NONE, "{name}{when}")
             };
-            let not_run = Gaps::handlers(not_run);
-            assert_eq!(gaps(false, false), not_run, "{name}");
-            assert_eq!(gaps(true, true), not_run, "{name}, once it's let through");
-            assert_eq!(gaps(true, false), Gaps::NONE, "{name}, and it's held back");
+            goes(false, false, runs, "");
+            goes(true, true, runs, ", once it's let through");
+            goes(true, false, 0, ", and it's held back");
         }
         stop(one.host)
     })
@@ -3299,9 +3311,9 @@ fn a_signal_ends_a_pipes_wait() {
         stop(one.host)
     })
 }
-/// A child sleeps in a call, and a signal comes that does nothing by itself, but the program has a handler. The handler runs
-/// and returns through `rt_sigreturn`. If nothing has come of the call so far, it is made again (step c distinguishes
-/// `SA_RESTART` vs EINTR). If a write has a part done, that is its answer: pipe(7) and signal(7).
+/// A child sleeps in a call, and a signal comes that does nothing by itself, but the program has a handler with `SA_RESTART`. The handler
+/// runs and returns through `rt_sigreturn`. If nothing has come of the call so far, it is made again. If a write has a part done, that
+/// is its answer: pipe(7) and signal(7). `cuts::a_handler_decides_what_a_call_answers` has a handler without that flag too.
 #[test]
 fn a_handler_cuts_a_wait_short() {
     let number = u64::from(Signal::SIGWINCH.get());
@@ -3332,7 +3344,7 @@ fn a_handler_cuts_a_wait_short() {
             let child = child(&mut all);
             let begins = all.here();
             all.0.push(Step::Store(HANDLED, 0));
-            all.catches(Signal::SIGWINCH, handler, 0, 0);
+            all.catches(Signal::SIGWINCH, handler, SA_RESTART, 0);
             all.pipes(OWN, 0, [3, 4]);
             first(&mut all);
             all.forks(child, 2);
@@ -3371,50 +3383,62 @@ fn a_handler_cuts_a_wait_short() {
         stop(one.host)
     })
 }
-/// The same in a read of the input: a handler cuts the wait short, runs and returns, and the read is made again once bytes arrive.
+/// The same in a read of the input: a handler cuts the wait short, runs and returns. With `SA_RESTART` the read is made again, and gets the
+/// bytes once they arrive. Without it the read answers EINTR, and they are for the next one.
 #[test]
 fn a_handler_cuts_a_read_of_the_input_short() {
     let number = u64::from(Signal::SIGWINCH.get());
     alone("a_handler_cuts_a_read_of_the_input_short", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        let mut all = Family::new();
-        let handler = all.handler_marks(HANDLED, 1);
-        let child = all.here();
-        all.moves(READ, [0, 100], OWN, bytes(4));
-        all.finds_at(HANDLED, 1);
-        all.ends();
-        let begins = all.here();
-        all.0.push(Step::Store(HANDLED, 0));
-        all.catches(Signal::SIGWINCH, handler, 0, 0);
-        all.moves(READ, [0, 1], OWN, bytes(1));
-        all.forks(child, 2);
-        all.comes_to(FIRST);
-        all.does([KILL, 2, number]);
-        all.comes_to(SECOND);
-        all.waits_for_a_good_one(2);
-        all.ends();
-        host.hold(FIRST);
-        host.hold(SECOND);
-        let program = program(&all.0, begins.0);
-        launch_linux(&mut host, 1, [1, 0, 0], &program);
-        let first = slow.keep_the_recv(&mut host);
-        host.brings(first, b"1");
-        let recv = slow.keep_the_recv(&mut host);
-        only_one_is_at(&host, FIRST);
-        let calls_before = host.counts()[Count::Call as usize];
-        host.let_go(FIRST);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, SECOND);
-        // The parent called `kill`, the child's handler returned via `rt_sigreturn`, and its `read` was made again.
-        assert_eq!(
-            host.counts()[Count::Call as usize] - calls_before,
-            3,
-            "the read was cut short, the handler returned, and the read was made again"
-        );
-        host.brings(recv, b"late");
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        for (job, flags) in [(1, SA_RESTART), (2, 0)] {
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+            let child = all.here();
+            if flags == 0 {
+                all.moves(READ, [0, 100], OWN, Errno::EINTR.into());
+                all.finds_at(HANDLED, 1)
+            }
+            all.moves(READ, [0, 100], OWN, bytes(4));
+            all.finds_at(HANDLED, 1);
+            all.ends();
+            let begins = all.here();
+            all.0.push(Step::Store(HANDLED, 0));
+            all.catches(Signal::SIGWINCH, handler, flags, 0);
+            all.moves(READ, [0, 1], OWN, bytes(1));
+            all.forks(child, 2);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, number]);
+            all.comes_to(SECOND);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            host.hold(FIRST);
+            host.hold(SECOND);
+            let program = program(&all.0, begins.0);
+            launch_linux(&mut host, job, [1, 0, 0], &program);
+            let first = slow.keep_the_recv(&mut host);
+            host.brings(first, b"1");
+            let recv = slow.keep_the_recv(&mut host);
+            only_one_is_at(&host, FIRST);
+            let calls_before = host.counts()[Count::Call as usize];
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, SECOND);
+            // The parent called `kill`, the child's handler returned via `rt_sigreturn`, and its `read` was made again, by the kernel or by
+            // the child itself.
+            assert_eq!(
+                host.counts()[Count::Call as usize] - calls_before,
+                3,
+                "the read was cut short, the handler returned, and the read was made again"
+            );
+            host.brings(recv, b"late");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, EXITED)),
+                "how the parent ended with flags {flags:#x}"
+            )
+        }
         let handlers = host.counts()[Count::HandlerMissed as usize];
         assert_eq!(handlers, 0, "no missed handlers");
         stop(host)

@@ -654,7 +654,7 @@ fn ignored_children_leave_nothing() {
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
             let remains = parent.family.known.with(at, |_, at| {
-                (parent.signals).hears_of_a_child(at, None, SignalSet::EMPTY, |_, remains| remains)
+                (parent.signals).hears_of_a_child(at, None, (SignalSet::EMPTY, None), |_, remains| remains)
             });
             assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
             wants_with_sigchld(at, &parent, ChildSignal::Default);

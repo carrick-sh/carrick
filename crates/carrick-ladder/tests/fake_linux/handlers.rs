@@ -533,7 +533,7 @@ fn a_restarted_call_keeps_its_register() {
     all.ends();
     let child = all.here();
     install_altstack(&mut all, PRIVATE, ALT_LEN.into());
-    all.catches(Signal::SIGUSR1, handler, SA_ONSTACK, 0);
+    all.catches(Signal::SIGUSR1, handler, SA_ONSTACK | SA_RESTART, 0);
     all.forks(grandchild, 3);
     all.waits_for_a_good_one(3);
     all.finds_at(HANDLED, 1);

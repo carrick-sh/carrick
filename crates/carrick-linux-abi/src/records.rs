@@ -1248,6 +1248,18 @@ impl SigInfo {
         }
     }
 }
+impl From<ChildNews> for SigInfo {
+    /// What a handler for SIGCHLD hears: the same as `waitid` says of that child. sigaction(2) has two more numbers behind it, for how long
+    /// the child has run. Nobody counts that yet, so they are 0.
+    fn from(news: ChildNews) -> SigInfo {
+        let ChildNews { what, child } = news;
+        SigInfo {
+            what,
+            child,
+            ..SigInfo::EMPTY
+        }
+    }
+}
 /// What `waitid` says of a child: two parts of a [`SigInfo`], and **no other byte of it**. No page says so.
 /// `tests/records.rs` asks real Linux, on both CPUs.
 ///

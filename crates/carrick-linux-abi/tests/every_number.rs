@@ -92,7 +92,8 @@ mod libcs {
             SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask, SYS_PRCTL SYS_prctl,
             SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,
             SYS_SETPGID SYS_setpgid, SYS_GETPGID SYS_getpgid, SYS_SETSID SYS_setsid, SYS_GETSID SYS_getsid,
-            SYS_TKILL SYS_tkill, SYS_TGKILL SYS_tgkill, SYS_RT_SIGPENDING SYS_rt_sigpending, SYS_SET_TID_ADDRESS SYS_set_tid_address,
+            SYS_TKILL SYS_tkill, SYS_TGKILL SYS_tgkill, SYS_RT_SIGPENDING SYS_rt_sigpending,
+            SYS_RT_SIGSUSPEND SYS_rt_sigsuspend, SYS_SET_TID_ADDRESS SYS_set_tid_address,
             SYS_FUTEX SYS_futex,
             SYS_EXIT_GROUP SYS_exit_group, SYS_WAITID SYS_waitid, SYS_PPOLL SYS_ppoll,
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
@@ -113,7 +114,7 @@ mod libcs {
         #[cfg(target_arch = "x86_64")]
         let more = same! { host:
             SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork, SYS_VFORK SYS_vfork,
-            SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp, SYS_OPEN SYS_open,
+            SYS_PAUSE SYS_pause, SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp, SYS_OPEN SYS_open,
             SYS_READLINK SYS_readlink, SYS_STAT SYS_stat, SYS_LSTAT SYS_lstat, SYS_ACCESS SYS_access, SYS_TIME SYS_time,
         };
         let all = [&both[..], &more[..]].concat();

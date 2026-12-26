@@ -111,11 +111,8 @@ where
         match me.signals().takes(&mut cx.at, process) {
             Next::Nothing => return,
             Next::Ends(signal) => return leaves_no_core(cx, me, signal),
-            Next::Runs { taken, .. } if wrong!(AHandlerNeverRuns) => {
-                let _ = taken;
-                return;
-            }
-            Next::Runs { taken, .. } => {
+            Next::Runs(_) if wrong!(AHandlerNeverRuns) => return,
+            Next::Runs(taken) => {
                 if !deliver_one(cx, me, taken) {
                     return;
                 }
@@ -217,7 +214,7 @@ where
         me.signal.put_room(&mut cx.at, room);
         return DeliverOutcome::ForceSegv;
     };
-    let frame_mask = me.signals().mask(&mut cx.at);
+    let frame_mask = me.signals().frame_mask(&mut cx.at);
     if wrong!(TheMaskChangesBeforeTheFrame) {
         me.signals()
             .apply_handler_mask(&mut cx.at, current.signal, &current.action);

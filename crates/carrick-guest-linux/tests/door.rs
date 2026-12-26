@@ -123,7 +123,7 @@ const SLICE: [&str; 11] = [
     // This one too: glibc and dash start programs with it (#4922).
     "vfork",
     // Slice 5: signal handlers (#4825).
-    "rt_sigreturn",
+    "rt_sigreturn rt_sigsuspend pause",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 13] = [

@@ -170,6 +170,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`rt_sigprocmask`:** All of it.
 
+- **`rt_sigsuspend`:** All of it. Only a handler ends it, and then it answers EINTR, with `SA_RESTART` too. The mask from before is back behind the handler.
+
+- **`pause`, only on x86-64:** The same, without a mask.
+
 - **`rt_sigpending`:** All of it for a whole set of 8 bytes. ENOSYS for less.
 
 - **`rt_sigreturn`:** Copies the signal frame once, checks every field before changing anything, and restores registers, vector state, alternate stack and mask. A bad or unreadable frame sends SIGSEGV.
@@ -676,7 +680,7 @@ Nobody has chosen these for good. Don't rely on them.
   The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
 
 - **A signal with a handler.**
-  Sent signals with `SA_RESTORER` run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). Still missing for now: `SA_RESTART` vs EINTR on interrupted waits (all waits restart for now), `rt_sigsuspend` and `pause`, `SIGCHLD` handlers when a child ends, handlers for faults, arm64 actions without `SA_RESTORER` (counted as unwritten until the trampoline page lands), real sender info in `siginfo_t`, and real-time signal queues.
+  Sent signals with `SA_RESTORER` run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, arm64 actions without `SA_RESTORER` (counted as unwritten until the trampoline page lands), who has sent a signal (`siginfo_t` always says process 1 and user 0), and real-time signal queues.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -799,9 +803,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Threads.** A program can fork, but it has only one thread.
 
-- **Signals.** A program can catch sent signals with a restorer, hold them back and ignore them;
-  `SA_RESTART`/EINTR, `rt_sigsuspend`, `SIGCHLD` handlers, fault handlers, stopping and real-time
-  queues are not there yet.
+- **Signals.** A program can catch the signals that others send, hold them back and ignore them.
+  Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
 
 - **Time.** A program can ask what time it is, but not how long it has worked, and it can't
   sleep.
