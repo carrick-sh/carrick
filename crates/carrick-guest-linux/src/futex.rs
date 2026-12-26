@@ -137,11 +137,7 @@ fn wake<S: Sys>(
     of: FutexOf,
     most: FutexCount,
 ) -> Result<Woken, Early> {
-    let looks = match of {
-        FutexOf::All => !wrong!(NobodyLooksForTheNumber),
-        FutexOf::ThisProcess => wrong!(ItsOwnNumberIsRead),
-    };
-    if looks {
+    if matches!(of, FutexOf::ThisProcess) && wrong!(ItsOwnNumberIsRead) {
         let FutexNumber(_) = number.place().get(cx)?;
     }
     let key = key(cx, number, of)?;
@@ -151,6 +147,7 @@ fn key<S: Sys>(cx: &mut Cx<'_, S>, number: FutexPlace, of: FutexOf) -> Result<Ke
     let (space, at) = (cx.space.number(), number.address());
     match of {
         FutexOf::ThisProcess if !wrong!(PrivateFindsAll) => Ok(Key::Private(space, at)),
+        FutexOf::All if wrong!(NobodyLooksForTheNumber) => Ok(Key::Private(space, at)),
         FutexOf::ThisProcess | FutexOf::All => {
             let whose = cx.space.whose(&mut cx.at, &cx.me, at, Access::Read);
             Ok(Key::of_all(space, at, whose.ok_or(Errno::EFAULT)?))

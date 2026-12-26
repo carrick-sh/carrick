@@ -120,7 +120,7 @@ carrick_wire::mistakes! {
         says "all threads have gone, and the process hasn't ended"];
     /// The first thread that leaves takes all with it that the process has.
     EverybodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
-        says "a process whose thread runs has a space"];
+        says "LEAVE: the last thread left a process that hadn't ended"];
     /// An end tells only a few threads, and nobody tells the others.
     WhoLeavesTellsNobody => ["carrick-kernel model::threads::one::an_end_in_portions"
         says "a process ends, and its thread goes on"];
