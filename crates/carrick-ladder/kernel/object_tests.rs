@@ -4,8 +4,8 @@ use crate::{
     memory_tests::out,
     shared_tests::{Cost, ORDERS, alone, cost, dares, fork, read, write},
     space_tests::{
-        ALL, Active, READ, Space, WRITE, first_in, from_the_first, get, map, map_again, map_at,
-        protect, put, range, relocate, unmap, va,
+        ALL, Active, READ, RUN, Space, WRITE, first_in, from_the_first, get, map, map_again,
+        map_at, protect, put, range, relocate, unmap, va,
     },
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
@@ -26,6 +26,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
         "shared_memory_goes_elsewhere" => alone(cx, shared_memory_goes_elsewhere),
+        "a_page_begins_as_somebody_said" => alone(cx, a_page_begins_as_somebody_said),
         "two_bring_one_page_at_once" => two_bring_one_page_at_once(cx),
         "a_writer_of_shared_memory_goes_on" => a_writer_of_shared_memory_goes_on(cx),
         _ => return false,
@@ -334,6 +335,44 @@ fn the_last_one_frees_it(cx: &mut Cx) {
         let left = out(Count::FrameOut, Count::FrameBack) - before;
         assert_eq!(left, 0, "shared memory stayed behind")
     }
+}
+
+/// A page of shared memory that has something in it before anybody maps it. All find the same page, and nobody can ever write there if
+/// their mapping doesn't let them. It stays for whoever comes later, as long as somebody has the object.
+fn a_page_begins_as_somebody_said(cx: &mut Cx) {
+    const FIRST: [u8; 2] = [0x68, 0x11];
+    cx.drain();
+    let before = out(Count::FrameOut, Count::FrameBack);
+    let object = MemObject::begins_with(&mut cx.at, &FIRST).expect("room for a page");
+    let place = place(0);
+    for turn in ["the first", "the second"] {
+        let space = Active::own(cx);
+        let source = Source {
+            object: object.clone(),
+            first: PageNr(0),
+            most: RUN,
+        };
+        let new = NewMapping {
+            rights: Some(RUN),
+            mark: Mark::default(),
+            what: Mapped::Shared(source),
+        };
+        map_at(cx, &space, Some(place), 1, new).expect("room for a mapping");
+        let last = va(place.get() + PAGE as u64 - 1);
+        let finds = [place, next_to(place), last].map(|at| read(cx, &space, at).expect("mapped").0);
+        let [one, two] = FIRST;
+        assert_eq!(finds, [one, two, 0], "what {turn} program finds");
+        let opens = protect(cx, &space, range(place, 1), Some(ALL));
+        assert_eq!(
+            opens,
+            Err(MapError::Refused),
+            "{turn} program wants to write there"
+        );
+    }
+    drop(object);
+    cx.drain();
+    let left = out(Count::FrameOut, Count::FrameBack) - before;
+    assert_eq!(left, 0, "the page stayed behind")
 }
 
 /// What is left of a cut mapping shows the pages that it had. Pieces of one object are one mapping again when they are alike,

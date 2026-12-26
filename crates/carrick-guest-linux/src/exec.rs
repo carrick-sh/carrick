@@ -74,7 +74,7 @@ where
     if !memory::has_only_old_code(&space, cx, me)? {
         return Err(Errno::EACCES.into());
     }
-    let memory = new_memory(cx, me)?;
+    let memory = new_memory(cx, me, &start)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -103,8 +103,11 @@ where
 fn new_memory<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
+    start: &Start,
 ) -> Result<Ref<OfTheMemory<S>>, Early> {
-    let memory = me.process.family.member.new_memory(&mut cx.at);
+    let member = &me.process.family.member;
+    let way_back = start.way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
+    let memory = member.new_memory(&mut cx.at, way_back);
     if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
         return Err(not_copied(cx, AccessError::NoMemory).into());
     }
@@ -198,10 +201,10 @@ where
     let stack = first_stack(by.cx, told, path, &program).map_err(not_started)?;
     let asked = fits(by.cx, me, chain, &stack);
     if wrong!(ItIsBroughtAllTheSame) {
-        let _too_early = bring(by, chain, &stack, lists, own)?;
+        let _too_early = bring(by, me, chain, &stack, lists, own)?;
     }
     asked?;
-    bring(by, chain, &stack, lists, own)
+    bring(by, me, chain, &stack, lists, own)
 }
 /// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
 fn fits<S: Sys>(
@@ -222,6 +225,7 @@ where
 }
 fn bring<S: Sys>(
     by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
     chain: &Chain<S>,
     stack: &FirstStack<'_>,
     lists: &Lists,
@@ -233,7 +237,8 @@ where
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
-    let start = chain.enter(&space, by, stack, &mut strings);
+    let page = &me.process.linux.way_back;
+    let start = chain.enter(&space, by, stack, &mut strings, page);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
     Ok((space, start))
 }

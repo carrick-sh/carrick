@@ -7,6 +7,7 @@ use super::{
     about::{About, EVERYBODY, Memory, OfTheMemory},
     fewer_in_the_model, signal, tests_beside, wrong,
 };
+use carrick_arch::UserVa;
 use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Group, Itself, Orphans, Pid, Sees, Session, Signal, SignalSet,
@@ -50,7 +51,7 @@ impl<S: Sys> Families<S> {
         });
         let family = Ref::new(at, &self.families, Family { known })?;
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
-        let memory = OfTheMemory::new(at, &self.memories)?;
+        let memory = OfTheMemory::new(at, &self.memories, None)?;
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
@@ -949,9 +950,13 @@ impl<S: Sys> Member<S> {
             }
         }
     }
-    /// For the next program of this process.
-    pub(crate) fn new_memory(&self, at: &mut At<'_, Top>) -> Result<Ref<OfTheMemory<S>>, NoMemory> {
-        OfTheMemory::new(at, &self.all.memories)
+    /// For the next program of this process, whose handlers go back there: [`About::way_back`].
+    pub(crate) fn new_memory(
+        &self,
+        at: &mut At<'_, Top>,
+        way_back: Option<UserVa>,
+    ) -> Result<Ref<OfTheMemory<S>>, NoMemory> {
+        OfTheMemory::new(at, &self.all.memories, way_back)
     }
     /// `None` if that is outside the container, or has gone with it.
     ///

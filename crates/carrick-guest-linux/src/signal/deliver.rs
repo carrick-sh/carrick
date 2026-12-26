@@ -16,11 +16,11 @@ use crate::{
 use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AltstackRestoreCheck, Cpu, FrameBuf, FrameView, HandlerEntry, RestorerPolicy, SigActionFlag,
-    SigCode, Signal, StackChoice, Status, Word, choose_stack,
+    AltstackRestoreCheck, Cpu, FrameBuf, FrameView, HandlerEntry, RegVal, RestorerPolicy,
+    SigActionFlag, SigCode, Signal, StackChoice, Status, Word, choose_stack,
 };
 use carrick_mem::{AccessError, Array, NoMemory, Sys, Transfer, UserRange};
-use carrick_wire::{Count, Racy, check, must, wrong};
+use carrick_wire::{Racy, check, must, wrong};
 
 /// Per-thread heap buffer holding one serialized signal frame.
 pub(super) struct FrameRoom<S: Sys>(Array<u8, S>);
@@ -175,6 +175,26 @@ where
     }
 }
 
+/// Where its handler goes when it's done. `None` if there is no such place.
+fn way_back_of<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, current: &Taken) -> Option<RegVal>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    if current.action.flags.has(SigActionFlag::RESTORER) {
+        return Some(current.action.restorer_reg());
+    }
+    match CpuOf::<S>::RESTORER_POLICY {
+        _ if wrong!(EveryActionHasARestorer) => Some(current.action.restorer_reg()),
+        RestorerPolicy::FaultWithout => None,
+        RestorerPolicy::WayBack(_) => {
+            let its = me.about().way_back(&mut cx.at);
+            Some(RegVal::new(
+                must(its, "each program has one from its start").get(),
+            ))
+        }
+    }
+}
+
 /// Attempts to deliver `current` once; returns `ForceSegv` if frame setup or user write faults.
 fn try_deliver_one<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -184,16 +204,9 @@ fn try_deliver_one<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    if !current.action.flags.has(SigActionFlag::RESTORER) {
-        return match CpuOf::<S>::RESTORER_POLICY {
-            RestorerPolicy::FaultWithout => DeliverOutcome::ForceSegv,
-            RestorerPolicy::KernelTrampolineUnwritten => {
-                // #4825 step e adds the arm64 sigreturn page.
-                S::count(Count::UnknownCall);
-                DeliverOutcome::Stop
-            }
-        };
-    }
+    let Some(restorer) = way_back_of(cx, me, current) else {
+        return DeliverOutcome::ForceSegv;
+    };
     let Some(handler_va) = current.action.handler.user_va() else {
         return DeliverOutcome::ForceSegv;
     };
@@ -246,7 +259,7 @@ where
     let how = Begins {
         signal: current.signal,
         handler: handler_va,
-        restorer: current.action.restorer_reg(),
+        restorer,
         places,
     };
     cx.regs().begin_handler(&how);
@@ -260,7 +273,7 @@ where
 
 /// Delivers one taken signal (falling back to a forced `SIGSEGV` handler if its frame fails).
 /// Returns `true` if the thread stays alive and may check for more signals, `false` if it ended
-/// or encountered an unwritten restorer policy.
+/// before a handler could run.
 fn deliver_one<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, mut current: Taken) -> bool
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,

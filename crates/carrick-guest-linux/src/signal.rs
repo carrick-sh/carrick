@@ -24,8 +24,10 @@ use state::{Then, Unwritten, WaitSignal, misses_a_handler};
 
 mod deliver;
 mod state;
+mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{OfProcess, SentToMany, To, Whose, until_a_signal};
+pub(crate) use way_back::{OnePage, counts, maps};
 
 impl From<Unwritten> for Early {
     fn from(_: Unwritten) -> Self {

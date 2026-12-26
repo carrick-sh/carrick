@@ -252,7 +252,7 @@ fn nobody_goes_before_a_child() {
 /// How many sizes a piece of the heap can have: 64 bytes, 128, and so on up to a page.
 const SIZES: usize = 7;
 /// More pieces of any size than a child needs of its family.
-const ENOUGH: usize = 4;
+const ENOUGH: usize = 5;
 /// No frame is free while `f` runs, and there are only so many pieces of one size. Of the others there are enough.
 fn with_few<R>(
     at: &mut At<'_, Top>,

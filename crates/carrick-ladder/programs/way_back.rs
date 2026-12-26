@@ -4,7 +4,8 @@
 //! Where a handler goes back to if its program doesn't say so: no `SA_RESTORER`, sigreturn(2). The pages say that a C library brings that.
 //! On arm64 real Linux has a place of its own for it, and on x86-64 the program gets SIGSEGV.
 //!
-//! - Whether such a handler runs and comes back: in the first program, in a child with a copy of its memory, in one that has the same
+//! - Whether such a handler runs, even if it never wants to come back.
+//! - Whether it comes back: in the first program, in a child with a copy of its memory, in one that has the same
 //!   memory, and in the next program.
 //! - What is there: the two instructions by which a debugger knows a signal's frame.
 //! - What becomes of the program once it has taken that page out.
@@ -72,16 +73,16 @@ fn one_comes(before: u64) {
     );
     say(b"    in the same place as before ", (back == before).into());
 }
+/// A handler that ends the program itself.
+extern "C" fn ends(_: i32) {
+    exit(5)
+}
 fn say_end(words: &[u8], child: u64) {
     // Whether there is a core dump is for the machine to say. That is the bit 128.
     say(words, (end_of(child) & !128).into())
 }
 fn is_heard() {
-    Action {
-        handler: notes as *const () as u64,
-        ..Action::plain(0)
-    }
-    .set(SIGUSR1)
+    Action::plain(notes as *const () as u64).set(SIGUSR1)
 }
 
 fn main(start: Start) {
@@ -93,6 +94,13 @@ fn main(start: Start) {
         exit(3)
     }
     title(b"a handler without SA_RESTORER");
+    let child = fork();
+    if child == 0 {
+        Action::plain(ends as *const () as u64).set(SIGUSR1);
+        send(SIGUSR1);
+        exit(4)
+    }
+    say_end(b"  one that ends its program with 5, and that ends with ", child);
     let child = fork();
     if child == 0 {
         one_comes(0);
@@ -121,11 +129,13 @@ fn main(start: Start) {
             exit(3)
         }
         say_end(b"    it ends with ", child);
-        title(b"  it takes the page out");
+        title(b"  it takes out the page, and all that is near it");
         let child = fork();
         if child == 0 {
+            // Linux's own mapping there has more than one page, and nobody can cut it. Nothing else of this program is so near.
+            const NEAR: u64 = 16 * PAGE as u64;
             let page = first & !(PAGE as u64 - 1);
-            say(b"    munmap says ", call(MUNMAP, [page, PAGE as u64]));
+            say(b"    munmap says ", call(MUNMAP, [page - NEAR, 2 * NEAR]));
             send(SIGUSR1);
             say(b"    it goes on ", 1);
             exit(3)

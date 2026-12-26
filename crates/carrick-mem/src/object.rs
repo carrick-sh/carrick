@@ -6,7 +6,7 @@ use crate::{
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
 use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
-use carrick_wire::{check, image::FileBytes, must, wrong};
+use carrick_wire::{Record, check, image::FileBytes, must, stop, wrong};
 use core::ptr;
 
 /// Pages that spaces can map: a file's, or shared memory.
@@ -58,6 +58,28 @@ impl<S: Sys> MemObject<S> {
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
         let touched = Locked::new(Touched(Map::new()));
         MemObject::new(at, Back::Zeros { len, touched })
+    }
+    /// A page of such memory that has this at its beginning.
+    pub fn begins_with<H: MaySleep>(
+        at: &mut At<'_, H>,
+        what: &impl Record,
+    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+        let first = PageNr(0);
+        let object = MemObject::zeros(at, Pages(1))?;
+        let page = S::memory().frames.take(at)?;
+        if !wrong!(ItBeginsEmpty) {
+            must(page.bytes().write(0, what), "a page has room for it")
+        }
+        let brings = Brings {
+            page: &mut Some(page),
+            block: &mut Some(NewBlock::take(at)?),
+        };
+        let Below::Everybodys(its) = object.page(first) else {
+            stop("shared memory has every page of its own")
+        };
+        // One more has it only for this moment.
+        drop(its.get(at, brings).map_err(|_| ()));
+        Ok(object)
     }
     fn new<H: MaySleep>(at: &mut At<'_, H>, back: Back<S>) -> Result<Ref<MemObject<S>>, NoMemory> {
         Ref::new(at, &S::memory().objects, MemObject { back })

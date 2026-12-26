@@ -173,6 +173,10 @@ fn the_last_one_frees_it() {
     passes("the_last_one_frees_it", 1_000);
 }
 #[test]
+fn a_page_begins_as_somebody_said() {
+    passes("a_page_begins_as_somebody_said", 1_000);
+}
+#[test]
 fn what_is_left_shows_the_same_pages() {
     passes("what_is_left_shows_the_same_pages", 1_000);
 }

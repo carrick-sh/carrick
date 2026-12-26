@@ -5,7 +5,8 @@
 //! stack for signals has to be.
 use crate::{
     AltstackBounds, AltstackRestoreCheck, Errno, Fd, FileInfo, Gives, Group, HandlerEntry, Pid,
-    Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, TimerSlack, frame,
+    Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, TimerSlack,
+    WayBack, frame,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{low_half, wrong};
@@ -493,7 +494,7 @@ impl Cpu for Aarch64 {
     const LARGE_PAGES: &'static [u32] = &[21, 16, 25, 30];
     const ALTSTACK_BOUNDS: AltstackBounds = AltstackBounds::MemoryOnly;
     const HANDLER_ENTRY: HandlerEntry = HandlerEntry::KeepVectorsAndFlags;
-    const RESTORER_POLICY: RestorerPolicy = RestorerPolicy::KernelTrampolineUnwritten;
+    const RESTORER_POLICY: RestorerPolicy = RestorerPolicy::WayBack(WayBack::ARM64);
     const ALTSTACK_ON_SIGRETURN: AltstackRestoreCheck = AltstackRestoreCheck::AfterRestore;
     const SIGRETURN_FAULT_CODE: SigCode = SigCode::SEGV_ACCERR;
     const LONGEST_FRAME: usize = frame::aarch64::LONGEST_FRAME;

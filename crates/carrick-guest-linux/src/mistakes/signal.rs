@@ -189,4 +189,12 @@ carrick_wire::mistakes! {
     /// `signal::breathe` cuts a long non-waiting call short when a caught signal arrives instead of leaving it for the way out.
     ABreathTakesAHandlersSignal => [
         "carrick-ladder handlers::a_long_call_keeps_a_handlers_signal" says "answer"];
+    /// A handler comes without `SA_RESTORER`, and goes back to whatever its action says all the same. On x86-64 it should never run.
+    EveryActionHasARestorer => ["carrick-ladder cases_that_run_already" says "way_back: not as on Linux"];
+    /// A child has a copy of its parent's memory, and nobody says where the page is in there that a handler goes back to.
+    AChildHasNoWayBack => [
+        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    /// The same for a program that has taken another one's place.
+    ANewProgramHasNoWayBack => [
+        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
 }

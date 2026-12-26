@@ -11,6 +11,7 @@ use crate::{
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
     paths::{self, Last, Path, Place, There, WalkEnd, walk},
+    signal,
 };
 use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
@@ -246,7 +247,9 @@ where
     pub(crate) fn will_have(&self, stack: &FirstStack<'_>) -> Result<Counted, StartError> {
         let interpreter = self.interpreter.as_ref();
         let its = interpreter.map(Opened::program).transpose()?;
-        will_have(stack, its.as_ref())
+        let mut all = will_have(stack, its.as_ref())?;
+        signal::counts::<S>(&mut all);
+        Ok(all)
     }
     /// Puts it all into a new space. `rest` are the caller's strings, but for those that a script
     /// [takes away](Chain::takes_away).
@@ -256,6 +259,7 @@ where
         by: &mut Steps<'a, 'b, S>,
         stack: &FirstStack<'_>,
         rest: &mut F,
+        page: &signal::OnePage<S>,
     ) -> Result<Start, F::Error> {
         let interpreter = self.interpreter.as_ref();
         let mut strings = Both {
@@ -263,7 +267,9 @@ where
             rest,
         };
         let object = &self.program.object;
-        place(space, by, object, interpreter, stack, &mut strings)
+        let start = place(space, by, object, interpreter, stack, &mut strings)?;
+        let way_back = signal::maps(space, by, page)?;
+        Ok(Start { way_back, ..start })
     }
 }
 /// The first program of a container, which nobody has to ask whether it fits.
@@ -274,13 +280,14 @@ pub(crate) fn begin<'a, 'b, S: Sys, F: Strings<Steps<'a, 'b, S>>>(
     told: Told,
     path: &CStr,
     rest: &mut F,
+    page: &signal::OnePage<S>,
 ) -> Result<Start, F::Error>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let program = chain.program()?;
     let stack = first_stack(by.cx, told, path, &program)?;
-    chain.enter(space, by, &stack, rest)
+    chain.enter(space, by, &stack, rest, page)
 }
 /// Another program that has to load this one, if it says so.
 fn loads<S: Sys>(

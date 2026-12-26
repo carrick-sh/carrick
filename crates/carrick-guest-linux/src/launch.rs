@@ -54,7 +54,10 @@ where
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
     let space = by.cx.space.share();
-    chain::begin(&chain, &space, by, given.told, path.text(), &mut rest)
+    let page = &me.process.linux.way_back;
+    let start = chain::begin(&chain, &space, by, given.told, path.text(), &mut rest, page)?;
+    me.about().comes_back_to(&mut by.cx.at, start.way_back);
+    Ok(start)
 }
 /// Where a path in a launch leads, and the path. It may be in parts.
 ///
