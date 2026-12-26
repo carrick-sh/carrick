@@ -2333,6 +2333,42 @@ mod tests {
                 );
             }
 
+            // Writer closes after the Loan is already lent to an idle Tap while nobody is asking.
+            {
+                let fifo = TempFifo::new(if nonblock {
+                    "eof-idle-nb"
+                } else {
+                    "eof-idle-blk"
+                });
+                let reader = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo.0)
+                    .unwrap();
+                let writer = File::options()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo.0)
+                    .unwrap();
+                if !nonblock {
+                    clear_nonblock(&reader);
+                }
+
+                let lending = Lending::new();
+                let loan = lending.tap.lend(reader).unwrap();
+                // Ensure Tap's loop is running and idle with `loan` lent and no waiter for it.
+                lending.has_looked();
+                drop(writer);
+                lending.recv(1, &loan);
+                let eof = lending.kernel.hears_within(WAIT);
+                lending.ends();
+                assert_eq!(
+                    eof,
+                    Some((1, 0, None)),
+                    "Tap didn't hear a named pipe's end that came while nobody was asking (nonblock={nonblock})"
+                );
+            }
+
             // Writer closes while Tap::recv is waiting.
             {
                 let fifo = TempFifo::new(if nonblock {

@@ -7,9 +7,14 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
+    early::SLICES,
     meetings::{Meetings, Met, Place},
     named,
-    native::{NativeRecord, RecordStatus, RunDigest, compare_run, record_of},
+    native::{
+        Conversation, Linux, NativeRecord, RecordStatus, RunDigest, compare_run, early_record_of,
+        record_of,
+    },
+    packed::ForCarrick,
     programs::{self, Case, TargetArch},
     run::{launch, launch_case, status, watched},
     times::MEMORY,
@@ -971,6 +976,52 @@ fn an_input_comes_through_a_named_pipe() {
             let here = RunDigest::of(status(output.end), out, err);
             compare_run(&linux, &linux.kernel, &here).expect("as on Linux");
             stop(machine);
+        }
+
+        // 4. `hears_letters` over a named pipe: guest `O_NONBLOCK` (`EAGAIN`), `FIONREAD`, children sharing the same
+        //    input, killed waiters, 200,000 bytes, and EOF match real Linux.
+        {
+            let arch = host();
+            let (early, case) = SLICES
+                .iter()
+                .find_map(|early| {
+                    early
+                        .run(arch)
+                        .find(|case| case.name == "hears_letters")
+                        .map(|case| (early, case))
+                })
+                .expect("hears_letters case");
+            let image = ForCarrick::new(early, arch).expect("its image");
+            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+            let linux = early_record_of(case, arch, &now).expect("its record");
+            for cpus in [1, 2] {
+                let fifo = TempFifo::new("hears-letters");
+                let (reader, writer) = open_fifo_pair(&fifo, false);
+                let machine = machine(cpus, 256 << 20);
+                is_our_input(&reader);
+                drop(reader);
+                let mut launch = image.launch(case);
+                launch.stdin = Stdin::Inherit;
+                launch.stdout = Stdio::Piped;
+                let mut running = machine.run(launch).expect("a launch");
+                let says = running.take_stdout().expect("a pipe");
+                let talk = thread::spawn(move || {
+                    let mut talk = Conversation::new(says, writer);
+                    let mut said = Vec::new();
+                    talk.read_to_end(&mut said).map(|_| said)
+                });
+                let mut output = wait_output_within(
+                    &machine,
+                    running,
+                    Duration::from_secs(30),
+                    "hears_letters over a named pipe didn't finish",
+                );
+                output.stdout.bytes = talk.join().expect("conversation thread").expect("a pipe");
+                let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+                let here = RunDigest::of(status(output.end), out, err);
+                compare_run(&linux, &linux.kernel, &here).expect("as on Linux");
+                stop(machine);
+            }
         }
     })
 }
