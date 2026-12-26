@@ -1,14 +1,29 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
+    early,
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
+    programs::{Case, Files, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
-use carrick_linux::{Features, File, Program};
-use carrick_linux_abi::Status;
-use carrick_wire::wrong;
-use std::ffi::CString;
+use carrick_elf::{
+    Address, FileHeader, FileKind, FileOffset, Ident, Machine as Cpu, Segment, SegmentFlags,
+    SegmentKind,
+};
+use carrick_linux::{
+    About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
+};
+use carrick_linux_abi::{First, HEAD, Parsed, Payload, Program, Status};
+use carrick_wire::{Writer, wrong};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString},
+    fmt::Display,
+    iter,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -20,6 +35,51 @@ pub fn watched(machine: Machine) -> Machine {
     carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
     carrick_bare::step();
     machine
+}
+/// Until something is so that the kernel tells nobody, such as that every CPU sleeps. A test looks into the machine's memory for that.
+///
+/// If the machine stops meanwhile, this hears of it at once. It never says that something hasn't come, if there's nobody left whom
+/// it could come from: the error is what the kernel has said (#5006). `is_late` says for how long or since when the machine has gone on
+/// for nothing, once that is too much: [`within`], or a [`GetsOn`](crate::gets_on::GetsOn). Then it is ended here, and the error
+/// says how it stood.
+pub fn until<Late: Display>(
+    machine: &Machine,
+    mut is_late: impl FnMut() -> Option<Late>,
+    mut ready: impl FnMut() -> bool,
+) -> Result<(), String> {
+    while !ready() {
+        let late = is_late();
+        if (late.is_some() || !wrong!(NobodyLooksWhetherItRuns))
+            && let Some(why) = machine.over_by_now()
+        {
+            return Err(last_words(why));
+        }
+        if let Some(late) = late {
+            let why = last_words(machine.give_up());
+            return Err(format!("the machine still ran {late}. {why}"));
+        }
+        thread::yield_now()
+    }
+    Ok(())
+}
+/// For [`until`]: from now on it may take so long.
+pub fn within(limit: Duration) -> impl FnMut() -> Option<String> {
+    let since = Instant::now();
+    move || (since.elapsed() > limit).then(|| format!("after {limit:?}"))
+}
+/// What a machine says that is no good any more: the kernel's own words, if there are any.
+pub fn last_words(why: Error) -> String {
+    let Error::Kernel(wreck) = why else {
+        return format!("the machine is no good any more: {why:?}");
+    };
+    if wreck.crashes.is_empty() {
+        return format!("no CPU has stopped: {wreck}");
+    }
+    let why = wreck.crashes.iter().map(|crash| crash.why.as_str());
+    format!(
+        "the kernel gives up: {}",
+        why.collect::<Vec<_>>().join("; ")
+    )
 }
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -34,13 +94,160 @@ pub fn launch(spec: &Spec, args: &[&str]) -> LaunchSpec {
 fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     let file = file(spec);
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Std(_) => linux(features, file, spec.name, args),
+        ProgramKind::Linux | ProgramKind::Std(_) => {
+            let image = kept(spec.name, Form::First, || {
+                image_of(vec![runs(spec.name, file)])
+            });
+            linux(features, image, spec.name, args)
+        }
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
 }
-/// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
+fn cpu() -> Cpu {
+    match host() {
+        TargetArch::X86_64 => Cpu::X86_64,
+        TargetArch::Aarch64 => Cpu::AARCH64,
+    }
+}
+/// A program that wants to be loaded by the one at this path, as others want `ld.so`. It has no code itself.
+pub fn loaded_by(path: &CStr) -> Vec<u8> {
+    without_code(path.to_bytes_with_nul())
+}
+/// A program that nobody can run: it has one page, and may only read that. It's where none of the ladder's programs is. If this
+/// path of an interpreter isn't empty, that one runs in its place.
+pub fn without_code(path: &[u8]) -> Vec<u8> {
+    const AT: Address = Address(0x7000_0000);
+    let its = |kind, offset: usize, len: usize| Segment {
+        kind,
+        flags: SegmentFlags::READ,
+        offset: FileOffset(offset as u64),
+        address: AT,
+        physical: AT,
+        file_len: len as u64,
+        memory_len: len as u64,
+        align: HEAD as u64,
+    };
+    let mut segments = vec![its(SegmentKind::LOAD, 0, HEAD)];
+    if !path.is_empty() {
+        segments.push(its(SegmentKind::INTERPRETER, HEAD, path.len()))
+    }
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine: cpu(),
+        version: 1,
+        entry: AT,
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: segments.len() as u16,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
+    };
+    let mut file = vec![0; HEAD];
+    let mut to = Writer::new(&mut file);
+    to.put(&header).expect("room for a header");
+    for segment in &segments {
+        to.put(segment).expect("room for two")
+    }
+    file.extend(path);
+    file
+}
+/// One of our programs for this machine's CPU, as the kernel reads it. All of their headers are in the first page.
+pub fn parsed(file: &[u8]) -> Program<'_> {
+    let head = file.get(..HEAD).unwrap_or(file);
+    match Program::parse(head, file.len() as u64, cpu()) {
+        Ok(Parsed::Program(program)) => program,
+        Ok(Parsed::More(_)) => panic!("its headers are further back"),
+        Err(why) => panic!("it's no program: {why:?}"),
+    }
+}
+/// A file for an image. It lies at `/` and its name.
+#[derive(Clone, Debug)]
+pub struct InRoot {
+    pub name: String,
+    /// May it be run? If not, `execve` says EACCES.
+    pub runs: bool,
+    pub bytes: Vec<u8>,
+}
+pub fn runs(name: &str, bytes: Vec<u8>) -> InRoot {
+    InRoot {
+        name: name.into(),
+        runs: true,
+        bytes,
+    }
+}
+/// With these files, and what carrick puts into each image.
+pub fn image_of(files: Vec<InRoot>) -> Image {
+    packed(Packer::new(), files)
+}
+/// The same with whatever somebody has packed before.
+pub fn packed(mut packer: Packer<'_>, files: Vec<InRoot>) -> Image {
+    for InRoot { name, runs, bytes } in files {
+        let about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(if runs { 0o755 } else { 0o644 }),
+            modified: WallTime(0),
+        };
+        let at = |path: &str| TreePath::new(format!("/{path}")).expect("a name");
+        if let Some((folder, _)) = name.rsplit_once('/') {
+            let mode = Mode(0o755);
+            let there = packer.folder(&at(folder), About { mode, ..about });
+            there.expect("no file has its name")
+        }
+        let file = packer.file(&at(&name), about, Contents::Here(bytes));
+        file.expect("nothing else is there")
+    }
+    Image::of(packer).expect("room for an image")
+}
+/// One image for each case, however often it runs. A machine keeps every image that it has seen.
+fn kept(name: &str, form: Form, image: impl FnOnce() -> Image) -> Image {
+    static ALL: Mutex<Option<HashMap<(String, Form), Image>>> = Mutex::new(None);
+    let mut all = ALL.lock().expect("a panic ends the test");
+    let all = all.get_or_insert_default();
+    let its = all.entry((name.into(), form));
+    its.or_insert_with(image).clone()
+}
+/// Starts what `first` says, with these variables and no others. A [`Container`] starts each program by the first of its arguments, and
+/// gives it Docker's variables too.
+pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString]) -> LaunchSpec {
+    fn texts(all: &[CString]) -> Vec<&CStr> {
+        all.iter().map(CString::as_c_str).collect()
+    }
+    let (args, env) = (texts(args), texts(env));
+    let len = Payload::len(first, &args, &env).expect("they are all in memory");
+    let mut payload = vec![0; len];
+    Payload::write(first, &args, &env, &mut payload).expect("room for all of it");
+    let any = Container::new(image).command(["any"]);
+    LaunchSpec {
+        payload,
+        ..any.launch().expect("a command")
+    }
+}
+/// The first argument says which file it is too.
+fn by_its_name(features: Features, image: Image, args: &[CString], env: &[CString]) -> LaunchSpec {
+    let first = First {
+        path: args.first().expect("a name"),
+        folder: c"/",
+        features,
+    };
+    start(image, &first, args, env)
+}
+
+/// A case as [`native`] runs it on real Linux: each program is at `/` and its name. Its image is kept for the next time.
 pub fn launch_case(case: &Case) -> LaunchSpec {
+    case_with(case, |runs| kept(runs.name, runs.form, || image_for(runs)))
+}
+/// The same for whoever runs each case once. Its image goes with its machine: each one is an open file, and a Mac allows 256.
+pub fn launch_case_once(case: &Case) -> LaunchSpec {
+    case_with(case, image_for)
+}
+fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     if wrong!(OneNeverEnds) {
         match case.name {
             "first_child" => return launch(named("toy_spins"), &[]),
@@ -48,13 +255,16 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
+    let runs = runs_as(case);
+    let args: Vec<_> = runs.started().iter().map(|arg| text(arg)).collect();
+    let env: Vec<_> = case.env.iter().map(|one| text(one)).collect();
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
-        ..started(case).into()
+        ..by_its_name(Features::default(), image(&runs), &args, &env)
     })
 }
-/// What process 1 is then, and what lies beside it.
-fn started(case: &Case) -> Program {
+/// The form in which it really runs.
+fn runs_as(case: &Case) -> Case {
     let mut runs = *case;
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
@@ -62,22 +272,58 @@ fn started(case: &Case) -> Program {
     if runs.form == Form::Execed && wrong!(NobodyBecomesAProgram) {
         runs.form = Form::Child;
     }
-    let text = |text: String| CString::new(text).expect("no zeros");
-    let args: Vec<_> = runs.started().into_iter().map(text).collect();
-    let env = case.env.iter().map(|one| text(one.to_string()));
-    let brings = runs.beside_it().map(|name| {
-        let (runs, bytes) = brought(name, host()).expect("its file is committed");
-        let path = text(format!("/{name}"));
-        File { path, runs, bytes }
-    });
-    Program {
-        path: args[0].clone(),
-        file: runs.file(host()).expect("its files are committed"),
-        env: env.collect(),
-        features: Features::default(),
-        brings: brings.collect(),
-        args,
+    runs
+}
+/// All that its image has then.
+fn image_for(runs: &Case) -> Image {
+    match runs.files {
+        Files::NotAsked => image_of(files(runs)),
+        Files::Image => packed(what_linux_has(), [files(runs), shells()].concat()),
     }
+}
+/// What `Linux::in_an_image` puts there for real Linux. Docker adds the names of the machine and the null device to that, and carrick
+/// does it by itself: [`Packer`].
+fn what_linux_has() -> Packer<'static> {
+    let about = About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(0o755),
+        modified: WallTime(0),
+    };
+    let at = |path: &str| TreePath::new(format!("/{path}")).expect("a name");
+    let mut all = Packer::new();
+    for folder in early::FOLDERS {
+        let there = all.folder(&at(folder), about);
+        there.expect("no file has its name")
+    }
+    for (path, text) in early::TEXTS {
+        let text = Contents::Here(text.as_bytes().to_vec());
+        let there = all.file(&at(path), about, text);
+        there.expect("nothing else is there")
+    }
+    all
+}
+/// And the programs that old ones look for.
+fn shells() -> Vec<InRoot> {
+    let all = early::PROGRAMS.iter();
+    all.map(|(path, name)| runs(path, file(named(name))))
+        .collect()
+}
+/// What lies at `/` then. Its own file comes first.
+fn files(case: &Case) -> Vec<InRoot> {
+    let path = case.started().swap_remove(0);
+    let name = path.trim_start_matches('/');
+    let own = case.file(host()).expect("its files are committed");
+    let beside = case.beside_it().filter(|its| *its != name);
+    let beside = beside.map(|name| {
+        let (runs, bytes) = brought(name, host()).expect("its file is committed");
+        let name = name.to_string();
+        InRoot { name, runs, bytes }
+    });
+    iter::once(runs(name, own)).chain(beside).collect()
+}
+fn text(text: &str) -> CString {
+    CString::new(text).expect("no zeros")
 }
 /// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
 pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
@@ -91,17 +337,12 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
 }
 /// The same for a Linux program that isn't on any list.
 pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
-    linux(Features::default(), file, name, args)
+    let image = image_of(vec![runs(name, file)]);
+    linux(Features::default(), image, name, args)
 }
-fn linux(features: Features, file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
-    let args = [name].into_iter().chain(args.iter().copied());
-    let args = args.map(|arg| CString::new(arg).expect("no zeros"));
-    with_output(LaunchSpec::from(Program {
-        file,
-        args: args.collect(),
-        features,
-        ..Program::default()
-    }))
+fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchSpec {
+    let args = iter::once(text(&format!("/{name}"))).chain(args.iter().map(|arg| text(arg)));
+    with_output(by_its_name(features, image, &args.collect::<Vec<_>>(), &[]))
 }
 fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
@@ -140,16 +381,15 @@ mod tests {
     fn a_program_after_an_exec_is_another_ones_child() {
         let runs_it = file(named("runs_it"));
         for case in slice_2(host()) {
-            let begins = started(&case.as_a(Form::Execed));
-            let text = |text: &CString| text.to_str().expect("our own names").to_owned();
-            let args: Vec<_> = begins.args.iter().map(text).collect();
+            let case = case.as_a(Form::Execed);
+            let args = runs_as(&case).started();
             let program = format!("/{}", case.program);
-            assert!(begins.file == runs_it, "{} begins as itself", case.name);
-            assert_eq!(text(&begins.path), "/runs_it");
-            assert_eq!(args[..2], ["/runs_it", &program]);
-            assert_eq!(args[2..], *case.args);
-            let mut there = begins.brings.iter();
-            let its_own = there.find(|file| text(&file.path) == program);
+            let want = [&["/runs_it", &program], case.args].concat();
+            assert_eq!(args, want, "{} begins as itself", case.name);
+            let there = files(&case);
+            assert_eq!(there[0].name, "runs_it");
+            assert!(there[0].bytes == runs_it, "what runs {}", case.name);
+            let its_own = there.iter().find(|file| file.name == case.program);
             let its_own = its_own.expect("the program lies beside it");
             assert!(its_own.runs && its_own.bytes == file(case.spec()))
         }

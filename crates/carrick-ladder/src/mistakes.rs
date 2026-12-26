@@ -159,6 +159,30 @@ carrick_wire::mistakes! {
     /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
     ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
         says "renamed"];
+    /// A pull request changes a test, and the mistakes that this test has to notice are left out.
+    ATestsFileDoesntCount => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of crates/carrick-ladder/tests/uses.rs"];
+    /// A helper that nobody knows changes, and with it what many tests notice. All their mistakes are left out.
+    WhatNobodyKnowsIsNothing => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A helper of tests has a mistake planted in it, and only a `mod` line in another file says that it's for tests. So it counts as
+    /// a part of the product, and what those tests notice is left out.
+    AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
+    /// mistake out.
+    ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "nobody hears that a pull request left it out"];
+    /// A crate borrows the tests of another one, and we have their file as `a/../b`. Git says `b`, and a change of it reaches nobody.
+    ABorrowedFileHasAnotherName => ["carrick-ladder reach::tests::every_file_is_known_or_reaches_whoever_could_use_it"
+        says "git has no such files"];
+    /// A crate that only tests use changes, and only its own tests count.
+    OnlyItsOwnTestsCount => ["carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
+    NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
+    NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
+        says "left: []"];
     /// Somebody mistypes the name of a program that they want a record of. Nobody is asked, and the answer is that all is well.
     AnUnknownNameIsFine => ["carrick-ladder ask::tests::a_name_that_nobody_has_is_an_error"
         says "assertion `left == right` failed"];
@@ -238,6 +262,20 @@ carrick_wire::mistakes! {
     AWholeFileIsEverywhere => ["carrick-ladder a_test_that_a_mac_lacks_is_named" says "nobody misses it"];
     /// A test in a module is read as one beside it. So no list names it as we do, and whatever is wrong with it stays unseen.
     AModuleHasNoName => ["carrick-ladder whoever_reads_finds_what_the_compiler_finds" says "the compiler has other tests"];
+    /// Every program of a package starts under Miri, for a single test. That takes minutes.
+    EveryProgramStarts => ["carrick-ladder only_the_program_with_the_test_starts" says "they all start"];
+    /// Somebody renames a test that Miri runs, and hears of it only from CI.
+    ATestThatMiriRanHasGone => ["carrick-ladder under_miri::tests::a_test_that_miri_should_run_is_there"
+        says "Miri runs what isn't there"];
+    /// A test stands behind the last part, below our lists of mistakes. `miri.sh` never comes to it, and all is well.
+    NobodyReadsBehindTheMistakes => ["carrick-ladder under_miri::tests::a_test_behind_the_mistakes_is_an_error"
+        says "it counts as one that runs"];
+    /// A test is for Miri only, and stands in no part. So nobody ever runs it.
+    NobodyWaitsForMiri => ["carrick-ladder under_miri::tests::a_test_that_only_miri_runs_is_missed"
+        says "nobody misses it"];
+    /// The workflow has no step any more for what Miri looks at, and all is well.
+    APartOfMirisIsForgotten => ["carrick-ladder under_miri::tests::a_workflow_that_forgets_miri_is_an_error"
+        says "nobody misses `"];
     /// A test's folder is still there when the test is over.
     AFolderStays => ["carrick-ladder folder::tests::nothing_is_left_of_a_folder" says "stays behind"];
     /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.
@@ -343,6 +381,13 @@ carrick_wire::mistakes! {
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
+    /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
+    NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
+        says "it heard that the machine has stopped only after"];
+    /// The lint for large frames lets every one pass. The tree looks clean, until some thread is deep in the kernel.
+    AnyFrameWillDo => ["carrick-ladder a_large_frame_is_named" says "a large frame passes on x86-64"];
+    /// The compiler no longer writes how large the frames are. So the lint has none to look at, and that looks clean too.
+    ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];

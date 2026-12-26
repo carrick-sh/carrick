@@ -14,9 +14,9 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Fake,
-    hosted::{linux_files, stop},
+    hosted::{File, linux_files, stop},
 };
-use carrick_linux_abi::{Aarch64, Features, File, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
+use carrick_linux_abi::{Aarch64, Features, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
 use carrick_wire::bytes_of;
 use std::string::ToString;
 
@@ -111,7 +111,7 @@ fn letter(answer: &Result<OpenFile<Fake>, Early>) -> char {
             Errno::EINVAL => 'i',
             why => panic!("nobody has said {why:?}"),
         },
-        Err(Early::Unwritten | Early::Dying) => panic!("there is no answer"),
+        Err(Early::NoMemory(_) | Early::Unwritten | Early::Dying) => panic!("there is no answer"),
     }
 }
 #[test]
@@ -132,7 +132,7 @@ fn open_says_what_linux_said() {
             return 'i';
         };
         let path = by.path(path);
-        letter(&match walk(by, from.clone(), path, last(how)) {
+        letter(&match walk(by, from.clone(), &path, last(how)) {
             Ok(found) => opened(found, how, flags),
             Err(why) => Err(by.early(why)),
         })
@@ -300,8 +300,7 @@ fn the_first_mistake_wins() {
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);
         let image = numbers(512);
-        let there = host.map_image(image.file());
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (_, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
         assert_eq!(answers.len(), all.len());
         for ((what, _, want), answer) in all.into_iter().zip(answers) {
             assert_eq!(answer, want.map_or_else(no, i64::from), "{what}")
@@ -401,8 +400,7 @@ fn a_program_goes_into_a_folder_and_reads_a_link() {
             let steps = all.map(|(_, step, _)| step);
             let mut host = boot_on(1);
             let image = numbers(512);
-            let there = host.map_image(image.file());
-            let (out, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+            let (out, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
             assert_eq!(answers.len(), all.len());
             for ((what, _, want), answer) in all.into_iter().zip(answers) {
                 assert_eq!(answer, want.map_or_else(no, i64::from), "{what}")
@@ -439,40 +437,12 @@ fn a_child_and_a_new_program_have_the_folder() {
             let program = linux_files(Features::default(), &[File::unnamed(&first), second]);
             let mut host = boot_on(2);
             let image = numbers(512);
-            let there = host.map_image(image.file());
-            let (out, answers) = runs_in(&mut host, Some(&there), 1, &program);
+            let (out, answers) = runs_in(&mut host, image, 1, &program);
             assert_eq!(out, b"/folder\0/folder\0", "{answers:?}");
             stop(host)
         },
     )
 }
-/// And whoever has none isn't anywhere.
-#[test]
-fn without_an_image_no_path_leads_anywhere() {
-    alone(
-        "open::tests::without_an_image_no_path_leads_anywhere",
-        || {
-            let mut texts = Texts::default();
-            let (root, file) = (texts.at("/"), texts.at("file"));
-            let steps = [
-                call(SYS_OPEN, [root, 0]),
-                call(SYS_OPENAT, [HERE, file, 0]),
-                call(SYS_CHDIR, [root]),
-                call(SYS_GETCWD, [DATA, 100]),
-                call(SYS_READLINK, [file, DATA, 100]),
-                // No descriptor, and one that is no folder.
-                call(SYS_OPENAT, [NOBODY, file, 0]),
-                call(SYS_OPENAT, [1, file, 0]),
-            ];
-            let mut host = boot_on(1);
-            let (_, answers) = runs_in(&mut host, None, 1, &program(&steps, &texts.0));
-            assert_eq!(answers[..5], [no(Errno::ENOENT); 5]);
-            assert_eq!(answers[5..], [Errno::EBADF, Errno::ENOTDIR].map(no));
-            stop(host)
-        },
-    )
-}
-
 /// fcntl(2) and poll(2). Linux 7.0.14 (x86-64) said the same to each of these.
 #[test]
 fn an_open_file_knows_its_flags() {
@@ -526,8 +496,7 @@ fn an_open_file_knows_its_flags() {
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);
         let image = numbers(512);
-        let there = host.map_image(image.file());
-        let (out, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (out, answers) = runs_in(&mut host, image, 1, &program(&steps, &texts.0));
         assert_eq!(answers.len(), all.len());
         for ((what, _, want), answer) in all.into_iter().zip(answers) {
             assert_eq!(answer, want.map_or_else(no, i64::from), "{what}")

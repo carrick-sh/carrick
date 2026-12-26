@@ -2,7 +2,7 @@
 //! time here, and with what real Linux does with the same file.
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{BadProgram, Program};
+use carrick_linux_abi::{BadProgram, Errno, Script};
 use std::ops::Range;
 
 mod build;
@@ -32,6 +32,15 @@ fn program(entry: u64, segments: &[Segment], pages: usize) -> Vec<u8> {
 struct Expected {
     entry: u64,
     parts: Vec<Place>,
+    /// Where the path of its interpreter is. `tests/stack.rs` has what becomes of it.
+    interpreter: Result<Option<Range<usize>>, Errno>,
+}
+impl Expected {
+    /// Without another file.
+    #[cfg(target_os = "linux")]
+    fn runs_alone(&self) -> bool {
+        self.interpreter == Ok(None)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
@@ -55,15 +64,20 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
     if segments.len() > 73 {
         return Err(BadProgram::TooMany);
     }
-    if segments.iter().any(|s| s.kind.0 == 3) {
-        return Err(BadProgram::NotStatic);
-    }
     let entry = u128::from(header.entry.0) + u128::from(moved);
     let mut found = Expected {
         entry: entry as u64,
         parts: Vec::new(),
+        interpreter: match segments.iter().find(|s| s.kind.0 == 3) {
+            None => Ok(None),
+            Some(s) if s.file_len < 2 || s.file_len > 4096 => Err(Errno::ENOEXEC),
+            Some(s) if s.offset.0 >= 1 << 63 => Err(Errno::EINVAL),
+            Some(s) if s.offset.0 + s.file_len > file.len() as u64 => Err(Errno::EIO),
+            Some(s) => Ok(Some(
+                s.offset.0 as usize..(s.offset.0 + s.file_len) as usize,
+            )),
+        },
     };
-    let mut code = Vec::new();
     for s in segments {
         let empty = s.file_len == 0 && s.memory_len == 0;
         let start = u128::from(s.address.0) + u128::from(moved);
@@ -96,9 +110,6 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
         if before.any(|p| p.pages.start < pages.end && pages.start < p.pages.end) {
             return Err(BadProgram::Overlaps(s));
         }
-        if s.flags.0 & 1 != 0 {
-            code.push(to.clone());
-        }
         found.parts.push(Place {
             at: to.start as u64,
             bytes: from.start as usize..from.end as usize,
@@ -109,26 +120,31 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
             }),
         });
     }
-    if !code.iter().any(|c| c.contains(&entry)) {
+    if found.parts.is_empty() || entry >= u128::from(UserVa::END) {
         return Err(BadProgram::BadEntry(header.entry));
     }
     Ok(found)
 }
 /// Reads everything that there is in a program, and wants it to be as the rules say.
 fn look(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
-    let got = Program::parse(file, ours).map(|program| Expected {
+    let got = parse(file, ours).map(|program| Expected {
         entry: program.entry.get(),
+        interpreter: program.interpreter().map(|there| {
+            let there = there?;
+            let start = there.from().0 as usize;
+            Some(start..start + there.len() as usize)
+        }),
         parts: (program.parts())
             .map(|part| {
-                let start = match part.bytes.len() {
-                    0 => 0,
-                    _ => part.bytes.as_ptr().addr() - file.as_ptr().addr(),
-                };
+                let bytes = part.from.map_or(0..0, |from| {
+                    let start = from.from().0 as usize;
+                    start..start + from.len() as usize
+                });
                 let first = part.pages.start.get() / P;
                 assert_eq!(part.pages.start.get() % P, 0);
                 Place {
                     at: part.at.get(),
-                    bytes: start..start + part.bytes.len(),
+                    bytes,
                     pages: first..first + part.pages.pages.0 as u64,
                     rights: part.rights,
                 }
@@ -166,7 +182,6 @@ struct Seen {
     moved: u32,
     unreadable: u32,
     not_a_program: u32,
-    not_static: u32,
     too_many: u32,
     bad_part: u32,
     out_of_reach: u32,
@@ -180,7 +195,6 @@ impl Seen {
             Ok(program) => &mut self.good[program.parts.len().min(4) - 1],
             Err(BadProgram::Elf(_)) => &mut self.unreadable,
             Err(BadProgram::NotAProgram(_)) => &mut self.not_a_program,
-            Err(BadProgram::NotStatic) => &mut self.not_static,
             Err(BadProgram::TooMany) => &mut self.too_many,
             Err(BadProgram::BadPart(_)) => &mut self.bad_part,
             Err(BadProgram::OutOfReach(_)) => &mut self.out_of_reach,
@@ -193,7 +207,6 @@ impl Seen {
             self.moved,
             self.unreadable,
             self.not_a_program,
-            self.not_static,
             self.too_many,
             self.bad_part,
             self.out_of_reach,
@@ -341,6 +354,7 @@ fn a_damaged_program_is_refused_and_never_panics() {
             look(&file[..len], machine).unwrap_or(Expected {
                 entry: 0,
                 parts: Vec::new(),
+                interpreter: Ok(None),
             });
         }
         for at in 0..front {
@@ -372,25 +386,60 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
         let code = load(RX, P, AT, P, P);
         let part = load(SegmentFlags(flags), P, AT + P, P, P);
         let file = program(AT, &[code, part], 1);
-        let program = Program::parse(&file, OURS).ok().unwrap();
+        let program = parse(&file, OURS).ok().unwrap();
         let last = program.parts().last().unwrap();
         assert_eq!(last.rights, rights, "{flags}");
     }
 }
 
+/// Linux says the same: `an_interpreter_is_named_as_on_linux` in `tests/stack.rs`.
+#[test]
+fn the_first_interpreter_counts() {
+    let named = |offset, len| Segment {
+        kind: SegmentKind::INTERPRETER,
+        ..load(SegmentFlags::READ, offset, 0, len, len)
+    };
+    let segments = [load(RX, P, AT + P, P, P), named(P, 9), named(P + 16, 5)];
+    let file = program(AT + P, &segments, 1);
+    let program = parse(&file, OURS).expect("a good one");
+    let there = program.interpreter().expect("no mistake");
+    let there = there.map(|there| (there.from().0, there.len()));
+    assert_eq!(there, Some((P, 9)), "where the name is");
+}
+/// Linux says the same: `a_first_line_is_read_as_on_linux` in `tests/stack.rs`. It looks at 256 bytes, and the last one can only end a
+/// name.
+#[test]
+fn a_name_that_was_cut_off_runs_nothing() {
+    let line = |letters: usize, end: &[u8]| [b"#!", &vec![b'x'; letters][..], end].concat();
+    for (letters, runs) in [(252, true), (253, true), (254, false), (300, false)] {
+        let file = line(letters, b" and more, up to the end of the line\n");
+        let name = Script::read(&file).map(|script| script.map(|script| script.interpreter.len()));
+        let want = if runs {
+            Ok(Some(letters))
+        } else {
+            Err(Errno::ENOEXEC)
+        };
+        assert_eq!(name, want, "{letters} letters");
+    }
+}
 /// What real Linux does with the same files. Each is a whole program that ends with 7.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use carrick_wire::Writer;
+    use std::os::unix::process::ExitStatusExt;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Linux {
         Runs,
+        /// SIGSEGV or SIGBUS has ended it. Nobody can see whether it had started: Linux finds many mistakes only when the old
+        /// program has gone, and ends the new one so.
+        Dies,
+        /// Linux refuses it, or it dies.
         Fails,
         Varies,
     }
-    use Linux::{Fails, Runs, Varies};
+    use Linux::{Dies, Fails, Runs, Varies};
 
     const R: SegmentFlags = SegmentFlags::READ;
     const RW: SegmentFlags = SegmentFlags(6);
@@ -404,13 +453,14 @@ mod linux {
     fn ask(file: &[u8]) -> Linux {
         match run(file, &[c"p"], &[]) {
             Ok((ended, _)) if ended.code() == Some(7) => Runs,
+            Ok((ended, _)) if matches!(ended.signal(), Some(libc::SIGSEGV | libc::SIGBUS)) => Dies,
             Ok(_) => Fails,
-            // What Linux says of a file that it won't run, execve(2). The last two are for a file that names an
-            // interpreter behind its own end. Any other error isn't about the file.
+            // What Linux says of a file that it won't run, execve(2). The others are for a file that names an interpreter
+            // behind its own end, or one that isn't there. Any other error isn't about the file.
             Err(e)
                 if matches!(
                     e.raw_os_error(),
-                    Some(libc::ENOEXEC | libc::EIO | libc::EINVAL)
+                    Some(libc::ENOEXEC | libc::EIO | libc::EINVAL | libc::ENOENT)
                 ) =>
             {
                 Fails
@@ -494,6 +544,12 @@ mod linux {
         let table: Vec<(&str, Linux, bool, Vec<u8>)> = vec![
             ("one part", Runs, true, one(good, AT)),
             ("starts further in", Runs, true, one(good, AT + 0x7f0)),
+            (
+                "starts in a part's page, and not in the part",
+                Runs,
+                true,
+                one(load(RX, P + 0x100, AT + 0x100, 0x100, 0x100), AT),
+            ),
             (
                 "writable code",
                 Runs,
@@ -731,21 +787,39 @@ mod linux {
             ),
             (
                 "starts at the first byte behind it",
-                Fails,
-                false,
+                Dies,
+                true,
                 one(good, AT + P),
             ),
-            ("starts where nothing is", Fails, false, one(good, AT - P)),
+            ("starts where nothing is", Dies, true, one(good, AT - P)),
+            (
+                "starts where a null pointer points",
+                Dies,
+                true,
+                one(good, 0),
+            ),
+            (
+                "starts in the kernel's half",
+                Dies,
+                false,
+                one(good, 1 << 63),
+            ),
+            (
+                "has no part",
+                Dies,
+                false,
+                program(AT, &[other(SegmentKind::NOTE)], 1),
+            ),
             (
                 "starts where no code is",
-                Fails,
-                false,
+                Dies,
+                true,
                 one(load(R, P, AT, P, P), AT),
             ),
             (
                 "starts where nothing may be done",
-                Fails,
-                false,
+                Dies,
+                true,
                 one(load(SegmentFlags(0), P, AT, P, P), AT),
             ),
             (
@@ -817,12 +891,6 @@ mod linux {
                 false,
                 one(load(RX, P, AT, 2 * P, 2 * P), AT),
             ),
-            (
-                "starts in a part's page, and not in the part",
-                Runs,
-                false,
-                one(load(RX, P + 0x100, AT + 0x100, 0x100, 0x100), AT),
-            ),
             // There Linux also looks for a better place.
             (
                 "it can go anywhere, but says that it's in the upper half of ours",
@@ -834,11 +902,13 @@ mod linux {
         let mut wrong = Vec::new();
         for (name, linux, ours, file) in &table {
             let got = look(file, OURS);
-            if got.is_ok() != *ours {
+            let runs = got.as_ref().is_ok_and(Expected::runs_alone);
+            if runs != *ours {
                 wrong.push(format!("{name}: we say {got:?}"));
             }
-            if ![ask(file), Varies].contains(linux) {
-                wrong.push(format!("{name}: Linux doesn't say {linux:?}"));
+            let says = ask(file);
+            if ![says, Varies].contains(linux) && (*linux, says) != (Fails, Dies) {
+                wrong.push(format!("{name}: Linux says {says:?}, and not {linux:?}"));
             }
         }
         assert!(
@@ -849,14 +919,76 @@ mod linux {
         );
     }
 
-    /// Whether it starts with [`code`] that is all there. What isn't is zero for us, and Linux may show
+    /// Ends the program with the byte that is at `at`.
+    fn ends_with(at: u64) -> Vec<u8> {
+        let mut page = vec![0; PAGE];
+        let mut to = Writer::new(&mut page);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // movz x0, low; movk x0, high, lsl 16; ldrb w0, [x0]; mov x8, 94; svc 0
+            let half = |shift: u32| (at >> shift & 0xffff) as u32;
+            for word in [
+                0xd280_0000 | half(0) << 5,
+                0xf2a0_0000 | half(16) << 5,
+                0x3940_0000,
+                0xd280_0bc8,
+                0xd400_0001,
+            ] {
+                to.put(&word).unwrap()
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            // movzx edi, byte [at]; mov eax, 231; syscall
+            to.bytes(b"\x0f\xb6\x3c\x25").unwrap();
+            to.put(&(at as u32)).unwrap();
+            to.bytes(b"\xb8\xe7\x00\x00\x00\x0f\x05").unwrap();
+        }
+        page
+    }
+    /// A part is whole pages of the file. Only where the program may write, and wants more than the file has, are there zeros
+    /// up to the end of the last of them. `load.rs` in `carrick-guest-linux` does the same, and its tests have these rows too.
+    #[test]
+    fn what_is_around_a_parts_bytes() {
+        const THERE: u64 = AT + P;
+        let within = |flags, memory| load(flags, 2 * P + 0x100, THERE + 0x100, 0x100, memory);
+        let mut wrong = Vec::new();
+        for (name, part, at, there) in [
+            ("its own bytes", within(RW, 0x100), 0x1ff, b'x'),
+            ("before it", within(RW, 0x100), 0xff, b'x'),
+            ("before it, only read", within(R, 0x100), 0xff, b'x'),
+            ("behind it", within(RW, 0x100), 0x200, b'x'),
+            ("behind it, only read", within(R, 0x100), 0x200, b'x'),
+            ("one zero is wanted", within(RW, 0x101), 0x200, 0),
+            ("and the rest of the page", within(RW, 0x101), P - 1, 0),
+            ("before those zeros", within(RW, 0x101), 0xff, b'x'),
+            ("zeros are wanted, only read", within(R, 0x101), 0x200, b'x'),
+            ("two pages of zeros", within(RW, 2 * P), 0x200, 0),
+            ("the second of them", within(RW, 2 * P), P + 0x200, 0),
+            ("the second, only read", within(R, 2 * P), P + 0x200, 0),
+        ] {
+            let code = load(RX, P, AT, P, P);
+            let pages = [ends_with(THERE + at), vec![b'x'; PAGE]].concat();
+            let file = file(&header(AT, 2), &[code, part], &pages);
+            look(&file, OURS).expect(name);
+            let (ended, _) = run(&file, &[c"p"], &[]).expect("Linux runs it");
+            if ended.code() != Some(there.into()) {
+                wrong.push(format!("{name}: {ended:?}, and not {there}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whether it starts with [`code`] that is all there and may be run. What isn't is zero for us, and Linux may show
     /// what the file has there.
     fn has_code(program: &Expected, file: &[u8]) -> bool {
         let entry = program.entry;
         program.parts.iter().any(|part| {
             let into = entry.checked_sub(part.at).unwrap_or(u64::MAX) as usize;
             let here = file[part.bytes.clone()].get(into..);
-            entry.is_multiple_of(16) && here.is_some_and(|here| here.starts_with(&code()[..12]))
+            let runs = part.rights.is_some_and(|rights| rights.execute);
+            runs && entry.is_multiple_of(16)
+                && here.is_some_and(|here| here.starts_with(&code()[..12]))
         })
     }
 
@@ -892,24 +1024,21 @@ mod linux {
                     // Linux puts the lowest part where it likes, and we add the same to every address.
                     s.address.0 < 1 << 16 || far || movable()
                 }
-                Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
-                    true
-                }
+                Err(BadProgram::Overlaps(_) | BadProgram::TooMany) => true,
                 // It doesn't look whether they are 64-bit and little-endian.
                 Err(BadProgram::Elf(BadElf::NotElf64)) => file.starts_with(b"\x7fELF"),
-                Err(BadProgram::Elf(_) | BadProgram::NotStatic | BadProgram::NotAProgram(_)) => {
-                    false
-                }
-                Ok(_) => false,
+                Err(BadProgram::Elf(_) | BadProgram::NotAProgram(_) | BadProgram::BadEntry(_))
+                | Ok(_) => false,
             };
             let ends = ours.as_ref().is_ok_and(|program| has_code(program, &file));
-            match (ours.is_ok(), ask(&file)) {
+            let runs = ours.as_ref().is_ok_and(Expected::runs_alone);
+            match (runs, ask(&file)) {
                 (true, Runs) => both += 1,
-                // It runs, and its own code is what fails.
-                (true, Fails) if !ends => {}
+                // It runs, and its own code is what fails, or there is none.
+                (true, Fails | Dies) if !ends => {}
                 // See `program.rs`.
-                (true, Fails) if movable() && begins_with_nothing(&file) => {}
-                (false, Fails) => neither += 1,
+                (true, Fails | Dies) if movable() && begins_with_nothing(&file) => {}
+                (false, Fails | Dies) => neither += 1,
                 (false, Runs) if choice => linux_only += 1,
                 (_, linux) => panic!("Linux says {linux:?}, and we {ours:?}"),
             }

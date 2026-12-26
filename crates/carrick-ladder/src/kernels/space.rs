@@ -18,6 +18,8 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("bytes_that_nobody_may_change"),
     each_cpu("what_a_space_refuses"),
     each_cpu("an_unmapped_page_is_gone_everywhere"),
+    each_cpu("a_moved_page_is_gone_everywhere"),
+    each_cpu("a_forgotten_page_is_gone_everywhere"),
     each_cpu("the_heap_grows_and_shrinks"),
     each_cpu("a_heap_that_meets_a_mapping"),
     each_cpu("a_mapping_is_cut_anywhere"),

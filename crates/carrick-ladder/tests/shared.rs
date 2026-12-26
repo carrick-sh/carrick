@@ -177,6 +177,10 @@ fn what_is_left_shows_the_same_pages() {
     passes("what_is_left_shows_the_same_pages", 1_000);
 }
 #[test]
+fn shared_memory_goes_elsewhere() {
+    passes("shared_memory_goes_elsewhere", 1_000);
+}
+#[test]
 fn two_bring_one_page_at_once() {
     passes("two_bring_one_page_at_once", 5_000);
 }

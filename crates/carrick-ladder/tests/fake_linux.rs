@@ -11,15 +11,16 @@ use carrick_ladder::{
     fake_cpu::{Asked, FakeCpu, Host, Step, stops_at, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, ROOM, SLEEPER, Sleeper, Slow,
-        THERE, boot_linux, boot_with, code, kill, launch, launch_as, linux_file, linux_files,
-        linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
+        DONE, Dice, EXITED, File, HERE, HOUR, KILLED, LEAVE, LinuxLaunch, PAGE, Part, ROOM,
+        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, code, kill, launch, launch_as,
+        launch_linux, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
+        with_a_fifth, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX,
-    MoreRights, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
+    NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -154,11 +155,11 @@ const FIRST: u64 = OWN + PAGE as u64 / 2;
 const SECOND: u64 = FIRST + 8;
 
 /// It begins at this step.
-fn program(steps: &[Step], begins: u64) -> Vec<u8> {
+fn program(steps: &[Step], begins: u64) -> LinuxLaunch {
     program_with(&[7; PAGE], steps, begins)
 }
 /// With these bytes at the far place.
-fn program_with(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
+fn program_with(far: &[u8], steps: &[Step], begins: u64) -> LinuxLaunch {
     let file = file(far, steps, begins);
     linux_files(Features::default(), &[File::unnamed(&file)])
 }
@@ -193,7 +194,9 @@ const PRIVATE: u32 = 2;
 const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const MPROTECT: u64 = 10;
+const MADVISE: u64 = 28;
 const MUNMAP: u64 = 11;
+const MREMAP: u64 = 25;
 const BRK: u64 = 12;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
@@ -340,12 +343,12 @@ fn a_child_without_memory(call: [u64; 3]) {
 }
 /// One of the processes of this program comes to [`FIRST`]. Once it or another one is at the `last` place, all the memory is gone, and
 /// only then does it go on. The first process has to end well.
-fn without_memory_from(last: u64, program: &[u8]) {
+fn without_memory_from(last: u64, program: &LinuxLaunch) {
     let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
     [FIRST, last, HERE, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], program);
+    launch_linux(&mut host, 1, [0, 1, 0], program);
     slow.serve(&mut host, |_, _| ());
     only_one_is_at(&host, FIRST);
 
@@ -497,6 +500,18 @@ impl Family {
             Errno::ENOMEM.into()
         };
         self.asks([MPROTECT, with_a_third(at, may), len.into()], answer)
+    }
+    /// madvise(2), for all of it.
+    fn advises(&mut self, [at, len]: [u32; 2], advice: u32) {
+        self.asks([MADVISE, with_a_third(at, advice), len.into()], ().into())
+    }
+    /// What is in the first place gets that length, or is in the second one then, however `flags` say it.
+    fn moves_it(&mut self, [from, to]: [[u32; 2]; 2], flags: u32, answer: Result<u32, Errno>) {
+        let there = |at: u32| UserVa::new(at.into()).expect("a user address");
+        let answer = answer.map_or_else(Answer::from, |at| there(at).into());
+        let call = with_a_fifth(MREMAP, to[0]);
+        let args = [with_a_third(from[0], to[1]), with_a_fourth(from[1], flags)];
+        self.asks([call, args[0], args[1]], answer)
     }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
@@ -660,7 +675,7 @@ fn a_child_has_its_own_descriptors() {
     all.ends();
     alone("a_child_has_its_own_descriptors", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -907,7 +922,7 @@ impl OneByOne {
         places.iter().for_each(|&at| self.host.hold(at));
         self.ran += 1;
         let program = program(&all.0, begins.0);
-        launch_as(&mut self.host, LINUX, self.ran, [0; 3], &program);
+        launch_linux(&mut self.host, self.ran, [0; 3], &program);
         self.slow.serve(&mut self.host, |_, _| ());
         for (n, &at) in places.iter().enumerate() {
             let mut held: Vec<_> = self.host.held().into_iter().map(|(_, at)| at).collect();
@@ -1008,7 +1023,7 @@ fn a_program_hears_what_its_machine_has() {
         let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
         // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
         [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         for (at, held) in [(FIRST, 2), (SECOND, 1)] {
             assert_eq!(host.held().len(), held, "whoever has come so far");
@@ -1589,7 +1604,7 @@ fn a_parent_has_the_number_before_its_child_runs() {
         let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
         host.hold(PLACE);
         host.hold(FIRST);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         assert_eq!(held, [PLACE], "the child runs before its number is there");
@@ -1770,7 +1785,7 @@ fn closes_beside_its_parent(name: &str, last: Option<u32>) {
     alone(name, || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let childs = only_one_is_at(&host, FIRST);
         assert_eq!(slow.open.len(), 1, "the child still has the output");
@@ -1824,7 +1839,7 @@ fn whoever_hears_of_a_low_end_finds_the_high_one() {
     alone("whoever_hears_of_a_low_end_finds_the_high_one", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let at = |place| {
@@ -2007,7 +2022,7 @@ fn a_clock_never_goes_back() {
         let mut host = linux_then(2);
         let mut slow = Slow::new(PAGE);
         [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let [(one, _), (other, _)] = held[..] else {
@@ -2162,7 +2177,7 @@ fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
         host.stop_the_clock();
         launch_as(&mut host, SLEEPER, 1, [0; 3], &code(&[LEAVE]));
         host.hold(FIRST);
-        launch_as(&mut host, LINUX, 2, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 2, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.hold(ENDS);
@@ -2289,7 +2304,7 @@ fn a_child_becomes_another_beside_its_parent() {
         [FIRST, SECOND, THIRD]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        launch_linux(&mut host, 1, [0, 1, 0], &payload);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         assert_eq!(slow.open.len(), 1, "the child still has the output");
@@ -2400,7 +2415,7 @@ fn a_pipe_says_that_a_child_is_another_program() {
         [FIRST, SECOND, THIRD]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         // The parent has read that the first one failed, and sleeps in the pipe again.
         only_one_is_at(&host, FIRST);
@@ -2458,7 +2473,7 @@ fn an_idle_cpu_keeps_no_space() {
         let (mut host, mut slow) = (linux_with(3), Slow::new(PAGE));
         let holds = [FIRST, SECOND, THIRD];
         holds.into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let has_its_cpu = held.iter().any(|(_, at)| *at == SECOND);
@@ -2542,7 +2557,7 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         slow.serve(&mut host, |_, _| ());
         let holds = [FIRST, YIELDS, WANTS];
         holds.into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 2, [0; 3], &program);
+        launch_linux(&mut host, 2, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let others = (0..CPUS).map(CpuId);
@@ -2575,6 +2590,111 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         host.let_go_waker(its);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(2, EXITED)), "how the parent ended");
+        launch(&mut host, 3, [0; 3], &code_of_a_gift());
+        slow.serve(&mut host, |_, _| ());
+        stop(host)
+    })
+}
+/// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
+/// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to
+/// wait for the frames of the stacks.
+///
+/// The program's CPU stops in between: it has told the parent of the end, and is about to wake that one's CPU.
+#[test]
+fn an_end_waits_for_the_stack_too() {
+    const HAVE_STACKS: u64 = SECOND;
+    const WANTS: u64 = SECOND + 8;
+    const BEGINS: u64 = WANTS + 8;
+    const WORD: u64 = BEGINS + 8;
+    /// So many programs have a stack each, and are all there at once. The thief is the last of the 15.
+    const STACKS: u32 = 14;
+    /// So many frames there are for everything, once those have ended. One program touches too many pages. The other one needs more than
+    /// this, and fewer than there are with eight stacks.
+    const FRAMES: u32 = 20;
+    const TOO_MANY: u32 = 50;
+    const MORE: u32 = FRAMES + 16;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    const OTHER: u32 = 2;
+    const FIRST_OF_THEM: u32 = 3;
+    const CHILD: u32 = FIRST_OF_THEM + STACKS;
+    let touches = |all: &mut Family, many: u32| {
+        let steps = (0..many).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+        all.0.extend(steps)
+    };
+    let mut all = Family::new();
+    let other = all.here();
+    all.comes_to(WANTS);
+    touches(&mut all, MORE);
+    all.ends();
+    let child = all.here();
+    all.comes_to(FIRST);
+    touches(&mut all, TOO_MANY);
+    all.ends();
+    // One in the memory of the other, and each sleeps until the next one has ended.
+    let ends = all.here();
+    all.ends();
+    let have_stacks = all.here();
+    all.0.push(Step::Call(VFORK));
+    all.back(ends, 0);
+    let times = (STACKS - 2).into();
+    all.0.push(Step::Repeat { back: 2, times });
+    all.moves(WRITE, [4, 8], WORD, bytes(8));
+    all.comes_to(HAVE_STACKS);
+    all.ends();
+    let begins = all.here();
+    // It may be its CPU that hears of the thief, and only once it goes on.
+    all.comes_to(BEGINS);
+    all.maps([PLACE, TOO_MANY * LEN], 3, 0, true);
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(other, OTHER);
+    all.forks(have_stacks, FIRST_OF_THEM);
+    // Then those are all there, and the next number is the child's.
+    all.moves(READ, [3, 8], WORD, bytes(8));
+    all.forks(child, CHILD);
+    // From here on that page is its own, and a wait needs no memory for it.
+    all.0.push(Step::Store(WORD, 0));
+    all.waits_for_one_that(CHILD, SIGKILL);
+    all.waits_for_a_good_one(OTHER);
+    // Until nobody is left.
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    let n = Answer::from(Errno::ECHILD).register();
+    all.0.push(Step::Until { back: 1, n });
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone("an_end_waits_for_the_stack_too", || {
+        let (mut host, mut slow) = (with_a_thief(5), Slow::new(PAGE));
+        let holds = [BEGINS, FIRST, HAVE_STACKS, WANTS, HERE];
+        holds.into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, BEGINS);
+        let takes = [Step::Load(HERE), Step::Call([TAKE_AWAY, FRAMES.into(), 0])];
+        launch(&mut host, 2, [0; 3], &code(&takes));
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(BEGINS);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 4, "all are there: {:x?}", host.held());
+        host.let_go(HAVE_STACKS);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(HERE);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        assert_eq!(held.len(), 2, "memory is taken: {held:x?}");
+        let its = held.iter().find(|(_, at)| *at == FIRST);
+        let (its, _) = *its.expect("the child is about to fill memory");
+        host.hold_waker(its);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let stops = held.iter().any(|(cpu, at)| *cpu == its && *at != FIRST);
+        assert!(stops, "it is about to wake its parent: {held:x?}");
+        host.let_go(WANTS);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go_waker(its);
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "a stack was on its way back");
         launch(&mut host, 3, [0; 3], &code_of_a_gift());
         slow.serve(&mut host, |_, _| ());
         stop(host)
@@ -2655,7 +2775,7 @@ fn beside_a_refused_child(name: &str, then: Then) {
         let before = host.out();
         let holds = [BEGINS, IN_THE_MIDDLE, FILLS];
         holds.into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 2, [0; 3], &program);
+        launch_linux(&mut host, 2, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         host.let_go(BEGINS);
         slow.serve(&mut host, |_, _| ());
@@ -2707,7 +2827,7 @@ fn one_program_ends_where_one_is_enough() {
 /// one is on its way back. Whoever needs that is refused a frame to cut one from, and goes on with the piece that has come back. It ends
 /// only if there is something else that it doesn't get. Which sizes it needs, and when, is the kernel's own business, so this tries all
 /// of them, with ever more frames until there are enough each time.
-fn all_pieces(name: &str, program: &[u8]) {
+fn all_pieces(name: &str, program: &LinuxLaunch) {
     alone(name, || {
         let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
         let mut jobs = (1..).step_by(2);
@@ -2721,7 +2841,7 @@ fn all_pieces(name: &str, program: &[u8]) {
                 [FIRST, SECOND, HAS_DROPPED, THERE]
                     .into_iter()
                     .for_each(|at| host.hold(at));
-                launch_as(&mut host, LINUX, job, [0; 3], program);
+                launch_linux(&mut host, job, [0; 3], program);
                 slow.serve(&mut host, |_, _| ());
                 only_one_is_at(&host, FIRST);
                 let steps = [
@@ -2827,7 +2947,7 @@ fn one_cpu_is_enough_for_an_end() {
         slow.serve(&mut host, |_, _| ());
         let before = host.out();
         [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 2, [0; 3], &program);
+        launch_linux(&mut host, 2, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, SECOND);
         let had = host.out().frames;
@@ -2919,7 +3039,7 @@ fn a_pipeline_waits_for_the_memory_of_an_old_program() {
         launch(&mut host, 1, [0; 3], &code(&takes));
         slow.serve(&mut host, |_, _| ());
         [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 2, [0; 3], &payload);
+        launch_linux(&mut host, 2, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let at = |place| {
@@ -2962,7 +3082,7 @@ fn whoever_closes_many_gives_way() {
         for (job, (way, is_killed)) in (1..).zip(each) {
             let mut slow = Slow::new(PAGE);
             host.hold(FIRST);
-            launch_as(&mut host, LINUX, job, [0; 3], way);
+            launch_linux(&mut host, job, [0; 3], way);
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, FIRST);
             if is_killed {
@@ -2985,7 +3105,7 @@ fn whoever_closes_many_gives_way() {
 }
 /// The launch of a parent whose child makes this call, and has all of them. The parent comes to [`FIRST`] in the middle.
 /// Afterwards the child, or its new program, has none of them.
-fn closes_many(closes: [u64; 3]) -> Vec<u8> {
+fn closes_many(closes: [u64; 3]) -> LinuxLaunch {
     const CLOSES_ON_EXEC: u64 = 0o2_000_000;
     const NEVER_WAITS: u64 = 0o4000;
     const DUP_AND_MARK: u64 = 1030;
@@ -3192,7 +3312,7 @@ fn a_signal_ends_a_read_of_the_input() {
             host.hold(FIRST);
             host.hold(SECOND);
             let program = program(&all.0, begins.0);
-            launch_as(&mut host, LINUX, job, [job, 0, 0], &program);
+            launch_linux(&mut host, job, [job, 0, 0], &program);
             let first = slow.keep_the_recv(&mut host);
             host.brings(first, b"1");
             let recv = slow.keep_the_recv(&mut host);
@@ -3219,7 +3339,7 @@ fn an_end_leaves_no_recv_out() {
         all.moves(READ, [0, 100], OWN, bytes(100));
         all.ends();
         let program = program(&all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program);
+        launch_linux(&mut host, 1, [1, 0, 0], &program);
         let recv = slow.keep_the_recv(&mut host);
         kill(&mut host, 1);
         let is_close = |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
@@ -3467,13 +3587,25 @@ enum Changes {
     Unmaps,
     MapsOver,
     Closes,
+    /// `mremap`, to a place where no page table fits as it is.
+    Moves,
+    /// `MADV_DONTNEED`.
+    Empties,
+    /// `MADV_DONTFORK`, for mappings with holes in between.
+    Advises,
     /// The kernel goes over all mappings, to count what the program has: `RLIMIT_AS`.
     CountsAll,
 }
 impl Changes {
     fn comes(self, all: &mut Family) {
-        if !matches!(self, Changes::CountsAll) {
-            return Much::Pages.comes(all);
+        match self {
+            Changes::CountsAll => {}
+            Changes::Advises => return Much::Mappings.comes(all),
+            Changes::Unmaps
+            | Changes::MapsOver
+            | Changes::Closes
+            | Changes::Moves
+            | Changes::Empties => return Much::Pages.comes(all),
         }
         const LIMIT: u32 = OWN as u32 + 16;
         all.0.push(Step::Store(LIMIT.into(), 1 << 40));
@@ -3483,8 +3615,21 @@ impl Changes {
     }
     fn does(self, all: &mut Family) {
         const NOTHING: u32 = 0;
+        const MAY_MOVE: u32 = 1;
+        const TO: u32 = 2;
+        const DONT_NEED: u32 = 4;
+        const DONT_FORK: u32 = 10;
         let place = [MANY_PAGES, 10 * BLOCK];
         match self {
+            Changes::Moves => {
+                let to = 0x3000_0000 + 100 * PAGE as u32;
+                all.moves_it([place, [to, place[1]]], MAY_MOVE | TO, Ok(to))
+            }
+            Changes::Empties => all.advises(place, DONT_NEED),
+            Changes::Advises => {
+                let at = with_a_third(place[0], DONT_FORK);
+                all.asks([MADVISE, at, place[1].into()], Errno::ENOMEM.into())
+            }
             Changes::Unmaps => all.does([MUNMAP, place[0].into(), place[1].into()]),
             Changes::MapsOver => all.maps(place, READ_AND_WRITE, 0, true),
             Changes::Closes => all.allows(place, NOTHING, true),
@@ -3521,7 +3666,7 @@ fn long_calls(
     for (job, (what, (all, begins))) in (1..).zip(each) {
         let mut slow = Slow::new(PAGE);
         held.iter().for_each(|&at| host.hold(at));
-        launch_as(host, LINUX, job, [0; 3], &program(&all.0, begins.0));
+        launch_linux(host, job, [0; 3], &program(&all.0, begins.0));
         slow.serve(host, |_, _| ());
         only_one_is_at(host, FIRST);
         host.let_go(FIRST);
@@ -3543,7 +3688,7 @@ fn a_long_fork_gives_way() {
 #[test]
 fn a_long_change_gives_way() {
     use Changes::*;
-    let each = long_changes(&[Unmaps, MapsOver, Closes, CountsAll]);
+    let each = long_changes(&[Unmaps, MapsOver, Closes, Moves, Empties, Advises, CountsAll]);
     alone("a_long_change_gives_way", || {
         let mut host = linux_with(1);
         long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
@@ -3555,7 +3700,8 @@ fn a_long_change_gives_way() {
 #[test]
 fn a_kill_ends_a_long_change() {
     const MOST_AFTER: u64 = 2;
-    let each = long_changes(&[Changes::Unmaps, Changes::MapsOver]);
+    use Changes::*;
+    let each = long_changes(&[Unmaps, MapsOver, Moves, Empties]);
     alone("a_kill_ends_a_long_change", || {
         let mut host = linux_with(1);
         let flushes = |host: &Host| host.counts()[Count::Flush as usize];
@@ -3628,7 +3774,7 @@ fn a_kill_stops_a_fork_of_very_many_mappings() {
         for at in [FIRST, SECOND, THIRD] {
             host.hold(at)
         }
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let has = host.out().pieces;
         assert!(
@@ -3685,7 +3831,7 @@ fn a_signal_ends_a_long_fork() {
         let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.let_go(FIRST);
@@ -3732,7 +3878,7 @@ fn a_long_write_goes_on_where_it_was() {
     alone("a_long_write_goes_on_where_it_was", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let program = program_with(&far, &all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program);
+        launch_linux(&mut host, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         let want: Vec<_> = pieces.flat_map(|(at, len)| &far[at..at + len]).collect();
@@ -3886,7 +4032,7 @@ fn a_kill_finds_who_sleeps_at_a_pipe() {
     all.ends();
     alone("a_kill_finds_who_sleeps_at_a_pipe", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [(1, News::Loaded)], "all three sleep");
         kill(&mut host, 1);
@@ -3898,7 +4044,7 @@ fn a_kill_finds_who_sleeps_at_a_pipe() {
 /// Nobody takes any order into account here: one process does all of it, and has to end well.
 fn does(family: Family, begins: Begin, what: &str) {
     let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-    launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
+    launch_linux(&mut host, 1, [0; 3], &program(&family.0, begins.0));
     slow.serve(&mut host, |_, _| ());
     assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{what}");
     stop(host)
@@ -4011,7 +4157,7 @@ fn a_program_reads_its_input() {
     alone("a_program_reads_its_input", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let program = program(&all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program);
+        launch_linux(&mut host, 1, [1, 0, 0], &program);
         let recv = slow.keep_the_recv(&mut host);
         host.hold(FIRST);
         host.hold(SECOND);
@@ -4056,7 +4202,7 @@ fn a_read_with_memory_for_one_page() {
             host.hold(at)
         }
         slow.input.push_back(input.clone());
-        launch_as(&mut host, LINUX, 1, [1, 2, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [1, 2, 0], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         a_thief_comes(&mut host, &mut slow, SECOND);
@@ -4108,7 +4254,7 @@ fn a_program_counts_its_input() {
     all.ends();
     alone("a_program_counts_its_input", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [1, 0, 0], &program(&all.0, begins.0));
         let recv = slow.keep_the_recv(&mut host);
         host.hold(FIRST);
         host.hold(SECOND);
@@ -4149,7 +4295,7 @@ fn the_count_goes_on_without_a_read() {
     all.ends();
     alone("the_count_goes_on_without_a_read", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [1, 0, 0], &program(&all.0, begins.0));
         let recv = slow.keep_the_recv(&mut host);
         for at in [FIRST, SECOND, THIRD, FOURTH] {
             host.hold(at)
@@ -4189,7 +4335,7 @@ fn an_input_that_the_host_refuses() {
     alone("an_input_that_the_host_refuses", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let program = program(&all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program);
+        launch_linux(&mut host, 1, [1, 0, 0], &program);
         let open = slow.keep_the_open(&mut host);
         host.answer(open, refused(HostError::Closed));
         slow.serve(&mut host, |_, _| ());
@@ -4259,7 +4405,7 @@ fn a_status_without_a_place() {
     all.ends();
     alone("a_status_without_a_place", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -4397,7 +4543,7 @@ fn a_signal_ends_a_long_getrandom() {
             .into_iter()
             .for_each(|at| host.hold(at));
         let program = program(&all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        launch_linux(&mut host, 1, [0; 3], &program);
         for at in [SECOND, WITHIN] {
             slow.serve(&mut host, |_, _| ());
             host.let_go(at)
@@ -4430,7 +4576,7 @@ fn a_broken_pipe_ends_its_writer() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
         // The stream is open. Without that nobody would send yet, and the CPU that hears of it may be the one that is held.
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, SECOND);
@@ -4516,7 +4662,7 @@ fn quits_beside_a_fork(whom: u64) -> Vec<u64> {
     for at in [FIRST, SECOND, LATER, LAST] {
         host.hold(at)
     }
-    launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
     slow.serve(&mut host, |_, _| ());
     // Until now all stacks were new ones too.
     host.hold(Host::NEW_STACK);
@@ -4560,7 +4706,7 @@ fn a_kill_beside_a_fork() {
         });
         let mut slow = Slow::new(PAGE);
         host.hold(FIRST);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, 1));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, 1));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.hold(Host::NEW_STACK);
@@ -4598,7 +4744,7 @@ fn a_kill_beside_a_fork() {
 /// The model in `carrick-kernel/src/model/exits.rs` tries the orders in which two of them can leave. Here it is chance who meets whom.
 #[test]
 fn a_crowd_that_forks_is_killed() {
-    const CONTAINERS: u32 = if cfg!(miri) { 3 } else { 300 };
+    const CONTAINERS: u32 = 300;
     // The first process forks for ever. Its child, to which `fork` answers 0, goes on, and so do that one's own.
     let fork = Step::Call([CLONE, SIGCHLD, 0]);
     let steps = [
@@ -4612,7 +4758,7 @@ fn a_crowd_that_forks_is_killed() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let payload = program(&steps, 0);
         for job in 1..=CONTAINERS {
-            launch_as(&mut host, LINUX, job, [0; 3], &payload);
+            launch_linux(&mut host, job, [0; 3], &payload);
             slow.serve_until(&mut host, job, News::Loaded);
             let until = Instant::now() + Duration::from_micros(u64::from(job % 50) * 20);
             while Instant::now() < until {
@@ -4638,7 +4784,7 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// others may ask about it and what is said of its memory among them, five times for its three descriptors, twice for what Linux
 /// knows of a process and its thread, and the rest for the kernel's half. That part grows by one for each mapping, and by one for
 /// each 2 MiB in which the program has touched a page. The list of those pages needs nothing, because the child gets its parent's.
-/// Nobody has touched [`OWN`] yet: with that page there would be one more.
+/// It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be one more.
 const PLACES: u32 = 29;
 /// The first fourteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is five there: the vector state, the process, its place in the container, the thread and its stack. Nobody copies a mapping or a
@@ -4647,7 +4793,7 @@ const PLACES_OF_A_VFORK: u32 = 18;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 15 | 0b11 << 23;
+const HAS_ITS_OWN: u64 = 1 << 15 | 0b11 << 24;
 /// The vector state, and the place in the container.
 const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 14 | 1 << 16;
 
@@ -4878,7 +5024,7 @@ fn a_launch_without_memory_is_refused() {
         let mut host = short::<true>();
         let mut slow = Slow::new(PAGE);
         let ends = [Step::Call([EXIT_GROUP, 0, 0])];
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&ends, 0));
+        launch_linux(&mut host, 1, [0; 3], &program(&ends, 0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
@@ -4916,7 +5062,7 @@ fn a_parent_without_memory_for_the_number_is_killed() {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
         let mut ends_the_parent = |frames: &u32| {
             let job = frames + 1;
-            launch_as(&mut host, LINUX, job, [0; 3], &lends(*frames));
+            launch_linux(&mut host, job, [0; 3], &lends(*frames));
             slow.serve(&mut host, |_, _| ());
             match slow.news.last() {
                 Some(&(of, News::Ended(how))) if of == job => News::Ended(how) == EXITED,
@@ -4943,7 +5089,7 @@ fn a_fork_without_memory_is_refused() {
     alone("a_fork_without_memory_is_refused", || {
         let mut host = short::<false>();
         let mut slow = Slow::new(PAGE);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -4965,7 +5111,7 @@ fn shared_memory_without_its_object_is_refused() {
     alone("shared_memory_without_its_object_is_refused", || {
         let mut host = short::<false>();
         let mut slow = Slow::new(PAGE);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
@@ -4985,6 +5131,9 @@ fn a_promise_is_for_one_mapping() {
     /// Less than all memory. Two are more.
     const BIG: u32 = (RAM / 4 * 3) as u32;
     const PLACE: u32 = 1 << 28;
+    /// Far from there.
+    const FEW: u32 = 1 << 27;
+    const FIXED: u32 = 2;
     /// How each child ends.
     const CHILD: u32 = 7;
     let (first, second) = ([PLACE, BIG], [PLACE + BIG, BIG]);
@@ -5023,16 +5172,56 @@ fn a_promise_is_for_one_mapping() {
     has_no_child(&mut all);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
+    // What a child doesn't get needs no promise for it. And whoever throws the pages away keeps their promise.
+    let (dont_need, dont_fork, do_fork) = (4, 10, 11);
+    all.advises(both, dont_fork);
+    all.forks(child, 3);
+    all.waits_for_one_that(3, (CHILD << 8).into());
+    all.advises(both, do_fork);
+    has_no_child(&mut all);
+    all.advises(both, dont_need);
+    all.allows(both, READ, true);
+    has_no_child(&mut all);
+    all.allows(both, WRITE, true);
     // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
     all.maps(both, WRITE, 0, true);
     has_no_child(&mut all);
     all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
     all.maps(both, WRITE, 0, false);
     all.maps(both, WRITE, NORESERVE, true);
-    all.forks(child, 3);
-    all.waits_for_one_that(3, (CHILD << 8).into());
+    all.forks(child, 4);
+    all.waits_for_one_that(4, (CHILD << 8).into());
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
+    // When one gets longer, only what is new counts. When it's at two places, all of it does.
+    let there = |len| [PLACE + 2 * BIG, len];
+    let (stays, may, leaves_zeros) = (0, 1, 1 | 2 | 4);
+    all.maps(both, NOTHING, 0, true);
+    all.maps(first, WRITE, 0, true);
+    all.asks([MUNMAP, second[0].into(), second[1].into()], ().into());
+    all.moves_it([first, [PLACE, 3 * BIG]], stays, Err(Errno::ENOMEM));
+    all.moves_it([first, [PLACE, 3 * BIG]], may, Err(Errno::ENOMEM));
+    all.moves_it([first, both], stays, Ok(PLACE));
+    all.moves_it([both, there(2 * BIG)], leaves_zeros, Err(Errno::ENOMEM));
+    all.moves_it([first, there(BIG)], leaves_zeros, Ok(there(BIG)[0]));
+    // Half of a mapping could be written to for a while. If somebody has touched it, it stays a mapping of its own, and `mremap` moves
+    // no two. On Linux a read is no such touch unless it used a large page: docs/linux.md.
+    let (half, few) = (4 * PAGE as u32, 8 * PAGE as u32);
+    let (whole, second, longer) = ([FEW, few], [FEW + half, half], [FEW + few, 2 * few]);
+    let not_in_one = Err(Errno::EFAULT);
+    let reads = Step::Load(second[0].into());
+    let writes = Step::Store(second[0].into(), 1);
+    for (touch, answer) in [
+        (None, Ok(longer[0])),
+        (Some(reads), not_in_one),
+        (Some(writes), not_in_one),
+    ] {
+        all.maps(whole, READ, 0, true);
+        all.allows(second, WRITE, true);
+        all.0.extend(touch);
+        all.allows(second, READ, true);
+        all.moves_it([whole, longer], may | FIXED, answer)
+    }
     all.ends();
     alone("a_promise_is_for_one_mapping", || {
         does(all, begins, "how a program that asks for much memory ended")
@@ -5070,7 +5259,7 @@ fn a_program_at_the_top_has_no_heap() {
     let program = linux_program(Features::default(), &parts, AT + begins.0 * Step::LEN);
     alone("a_program_at_the_top_has_no_heap", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        launch_linux(&mut host, 1, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             slow.news.last(),
@@ -5128,7 +5317,7 @@ fn a_new_program_has_its_own_heap() {
     let payload = linux_files(Features::default(), &files);
     alone("a_new_program_has_its_own_heap", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             slow.news.last(),
@@ -5213,7 +5402,7 @@ fn a_new_program_fits_into_its_limits() {
     alone("a_new_program_fits_into_its_limits", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         for (ran, (arguments, stack)) in (1..).zip([(0, 33), (MANY, 73)]) {
-            launch_as(&mut host, LINUX, ran, [0; 3], &calls(arguments, stack));
+            launch_linux(&mut host, ran, [0; 3], &calls(arguments, stack));
             slow.serve(&mut host, |_, _| ());
             let (last, well) = (slow.news.last(), Some(&(ran, EXITED)));
             assert_eq!(
@@ -5258,7 +5447,7 @@ fn a_program_that_is_too_large_takes_nothing() {
         let mut frames = |refused, what| {
             ran += 1;
             let before = host.counts()[Count::FrameOut as usize];
-            launch_as(&mut host, LINUX, ran, [0; 3], &calls(refused, what));
+            launch_linux(&mut host, ran, [0; 3], &calls(refused, what));
             slow.serve(&mut host, |_, _| ());
             let last = slow.news.last();
             assert_eq!(last, Some(&(ran, EXITED)), "how the old program ended");
@@ -5269,6 +5458,61 @@ fn a_program_that_is_too_large_takes_nothing() {
             let [_, once, often] = [6, 1, 6].map(|refused| frames(refused, what));
             assert_eq!(often, once, "frames, however often {what:?} refuses it")
         }
+        stop(host)
+    })
+}
+/// A process has said that it gets no new code, and then `execve` finds a program with a part that can be written and run. That is EACCES,
+/// and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process: docs/linux.md. It can still become
+/// one whose code nobody can write to, and that one gets no new code either.
+///
+/// Its child has said so only for the memory that it had, and gets the bad one: that begins with new memory, as on Linux (6.12, x86-64).
+#[test]
+fn a_new_program_brings_no_new_code() {
+    const SET_MDWE: u64 = 65;
+    const GET_MDWE: u64 = 66;
+    /// `PR_MDWE_REFUSE_EXEC_GAIN` and `PR_MDWE_NO_INHERIT`
+    const ONLY_HERE: u64 = 3;
+    let mut good = Family::new();
+    let begins = good.here();
+    good.asks([PRCTL, GET_MDWE, 0], NewCode::Never.into());
+    good.ends();
+    let good = file(&[], &good.0, begins.0);
+    let both = Part {
+        at: AT,
+        may: SegmentFlags(SegmentFlags::WRITE.0 | SegmentFlags::EXECUTE.0),
+        bytes: &code(&[Step::Call([EXIT_GROUP, 4, 0])]),
+        len: PAGE,
+    };
+    let bad = linux_file(&[both], AT);
+
+    let (good_path, bad_path) = (FAR, FAR + 8);
+    let mut all = Family::new();
+    let child = all.here();
+    all.does([PRCTL, SET_MDWE, ONLY_HERE]);
+    all.does([EXECVE, bad_path, 0]);
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_one_that(2, 4 << 8);
+    all.does([PRCTL, SET_MDWE, 1]);
+    all.asks([EXECVE, bad_path, 0], Errno::EACCES.into());
+    all.does([EXECVE, good_path, 0]);
+    let first = file(b"/good\0\0\0/bad\0", &all.0, begins.0);
+    let named = |path, file| File {
+        path,
+        ..File::unnamed(file)
+    };
+    let files = [
+        File::unnamed(&first),
+        named(c"/good", &good[..]),
+        named(c"/bad", &bad[..]),
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_new_program_brings_no_new_code", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
         stop(host)
     })
 }
@@ -5317,6 +5561,8 @@ fn a_limit_stops_no_stack_and_no_smaller_heap() {
 /// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these that only write. In 858,000 calls no
 /// answer was another one. Nor in 364,000 calls of 20,100 programs that also read, as long as Linux may use large pages by itself
 /// (`docs/linux.md`). A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
+/// The list in C, with `mremap` in it, has gone beside Linux 6.12.115 with 40,000 programs that write. It was so for 650,000 calls,
+/// 195,000 of them `mremap`, and 608 programs stopped there.
 #[derive(Default)]
 struct Promises([Option<Promised>; 8]);
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5403,6 +5649,48 @@ impl Promises {
         self.join();
         at >= end
     }
+    /// `mremap`, from so many to so many. Without a place the mapping stays where it is.
+    fn relocate(
+        &mut self,
+        [first, n]: [usize; 2],
+        [to, m]: [usize; 2],
+        how: Moves,
+    ) -> Result<(), Errno> {
+        let its = self.0[first].ok_or(Errno::EFAULT)?;
+        let place = to..to + m;
+        if how != Moves::Stays && place.start < first + n && first < place.end {
+            return Err(Errno::EINVAL);
+        }
+        let grows = m.saturating_sub(n);
+        let mapping = self.mapping(first);
+        // To cut something off, nobody has to know what it is.
+        if (how != Moves::Stays || grows > 0) && mapping.end < first + n.min(m) {
+            return Err(Errno::EFAULT);
+        }
+        let more = if how == Moves::LeavesZeros { m } else { grows };
+        if its.promise == Promise::Given && more > Self::FIT {
+            return Err(Errno::ENOMEM);
+        }
+        if how == Moves::Stays {
+            let behind = self.0.get(first + n..first + m).unwrap_or_default();
+            if grows > 0 && (mapping.end > first + n || behind.iter().any(Option::is_some)) {
+                return Err(Errno::ENOMEM);
+            }
+            // Of what stays, nothing changes.
+            self.0[first + n.min(m)..first + n].fill(None);
+            self.0[first + n.min(m)..first + m].fill(Some(its));
+            self.join();
+            return Ok(());
+        }
+        let zeros = (how == Moves::LeavesZeros).then_some(Promised {
+            is_touched: false,
+            ..its
+        });
+        self.0[first..][..n].fill(zeros);
+        self.0[place].fill(Some(its));
+        self.join();
+        Ok(())
+    }
     fn touch(&mut self, n: usize) {
         let mapping = self.mapping(n);
         for one in self.0[mapping].iter_mut().flatten() {
@@ -5416,25 +5704,65 @@ impl Promises {
         })
     }
 }
+/// Three ways to call `mremap`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moves {
+    Stays,
+    To,
+    LeavesZeros,
+}
+impl Moves {
+    fn flags(self) -> u32 {
+        match self {
+            Moves::Stays => 0,
+            Moves::To => 1 | 2,
+            Moves::LeavesZeros => 1 | 2 | 4,
+        }
+    }
+}
 const MAY_WRITE: u32 = 3;
-/// Programs that map, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
+/// Programs that map, move, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
 #[test]
 fn promises_are_kept_as_a_list_says() {
-    const PROGRAMS: u32 = 150;
+    const PROGRAMS: u32 = 400;
     const CHILD: u32 = 7;
     let mut dice = Dice(0x4710);
-    let mut one = || {
+    let mut one = |reads_first: bool| {
         let (mut all, mut list) = (Family::new(), Promises::default());
-        let (mut said, mut refused) = (Vec::new(), [0; 3]);
+        let (mut said, mut refused) = (Vec::new(), [0; 4]);
         let child = all.here();
         all.0.push(Step::Call([EXIT_GROUP, CHILD.into(), 0]));
         let (begins, mut number) = (all.here(), 1);
+        if reads_first {
+            let is_right = "by the list it works";
+            for first in [0, 2] {
+                assert!(list.map(first, 2, MAY_WRITE, false), "{is_right}");
+                all.maps(Promises::place(first, 2), MAY_WRITE, 0, true)
+            }
+            list.touch(0);
+            all.0.push(Step::Load(Promises::place(0, 1)[0].into()));
+            for may in [1, MAY_WRITE] {
+                assert!(list.allow(0, 4, may), "{is_right}");
+                all.allows(Promises::place(0, 4), may, true)
+            }
+        }
         for _ in 0..24 {
             let first = dice.below(8);
             let n = 1 + dice.below(4.min(8 - first));
+            let what = dice.below(24);
+            // Other rights and moves are often for a whole mapping. By chance alone few are long enough, and nearly each move is a
+            // mistake.
+            let is_whole = matches!(what, 7..12 | 18..) && dice.below(2) == 0;
+            let is_whole = is_whole && list.0[first].is_some();
+            let its = if is_whole {
+                list.mapping(first)
+            } else {
+                first..first + n
+            };
+            let (first, n) = (its.start, its.len());
             let may = [0, 1, MAY_WRITE][dice.below(3)];
             let here = Promises::place(first, n);
-            match dice.below(18) {
+            match what {
                 0..6 => {
                     let waived = dice.below(4) == 0;
                     let works = list.map(first, n, may, waived);
@@ -5478,18 +5806,37 @@ fn promises_are_kept_as_a_list_says() {
                     all.waits_for_one_that(number, (CHILD << 8).into());
                     said.push("no fork, but a vfork".into())
                 }
+                18.. => {
+                    let how = [Moves::Stays, Moves::To, Moves::LeavesZeros][dice.below(3)];
+                    let to = match how {
+                        Moves::Stays => first,
+                        Moves::To => dice.below(8),
+                        Moves::LeavesZeros => dice.below(9 - n),
+                    };
+                    let m = match how {
+                        Moves::Stays | Moves::To => 1 + dice.below(8 - to),
+                        Moves::LeavesZeros => n,
+                    };
+                    let answer = list.relocate([first, n], [to, m], how);
+                    let there = Promises::place(to, m);
+                    all.moves_it([here, there], how.flags(), answer.map(|()| there[0]));
+                    refused[3] += u32::from(answer == Err(Errno::ENOMEM));
+                    said.push(format!("move {first} {n} to {to} {m} {how:?}: {answer:?}"))
+                }
                 _ => {}
             }
         }
         all.ends();
         (all, begins, said, refused)
     };
-    let programs: Vec<_> = (0..PROGRAMS).map(|_| one()).collect();
+    // Reading a page is a touch too. That shows only in a mapping that is too long to be promised once more, and few programs come
+    // to that by chance. So the first one begins with it.
+    let programs: Vec<_> = (0..PROGRAMS).map(|n| one(n == 0)).collect();
     alone("promises_are_kept_as_a_list_says", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        let mut all = [0; 3];
+        let mut all = [0; 4];
         for (job, (family, begins, said, refused)) in (1..).zip(&programs) {
-            launch_as(&mut host, LINUX, job, [0; 3], &program(&family.0, begins.0));
+            launch_linux(&mut host, job, [0; 3], &program(&family.0, begins.0));
             slow.serve(&mut host, |_, _| ());
             let news = slow.news.last();
             assert_eq!(
@@ -5501,7 +5848,7 @@ fn promises_are_kept_as_a_list_says() {
                 .zip(refused)
                 .for_each(|(all, one)| *all += one)
         }
-        println!("ENOMEM for a map, a change of rights and a fork: {all:?}");
+        println!("ENOMEM for a map, a change of rights, a fork and a move: {all:?}");
         assert!(all.iter().all(|n| *n > 0), "nothing asked for too much");
         stop(host)
     })
@@ -5541,7 +5888,7 @@ fn a_signal_during_an_execve(name: &'static str, signal: u64) {
         [FIRST, SECOND, THERE]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         // Not before, because the loader comes here too.
         host.hold(FAR);
