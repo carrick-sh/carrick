@@ -1174,7 +1174,7 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// itself with 125 or more.
 ///
 /// The front of [`Form::Child`] says in the same way how its child ended, and so does the program that starts
-/// the one of [`Form::Execed`](programs::Form::Execed).
+/// the one of [`Form::Execed`].
 pub fn status(said: RecordStatus) -> Result<RecordStatus, String> {
     match said {
         RecordStatus::Exited(0..125) => Ok(said),
