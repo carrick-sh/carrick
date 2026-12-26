@@ -180,7 +180,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 
 ### The rule for what isn't written yet
 
-As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The door then answers ENOSYS and counts an `UnknownCall`. No program on the slice's list may cause one, and the runner checks that. **What changes nothing isn't unwritten.** So `O_CREAT` on a read-only root is written, because Linux says EROFS there too.
+As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The door then answers ENOSYS and counts an `UnknownCall`. No program on the slice's list may cause one when the slice closes. The runner checks that of our own programs. Seven of Debian's still make some (`ls`, `sed`, `grep`, `find` twice, `id` and `bash`), though they answer as on Linux: `statfs`, `fstatfs`, `mincore`, `getgroups`, `socket` and `getpeername`. The pull request that writes these brings the check for the images too. **What changes nothing isn't unwritten.** So `O_CREAT` on a read-only root is written, because Linux says EROFS there too.
 
 ### What must already fit the later slices
 
@@ -1417,7 +1417,7 @@ pub const HANDLERS_RUN: bool = false;
 | | `false`: until the thin version lands | `true`: from then on |
 |---|---|---|
 | The demonstration, and every other line of this slice | right, with status 0 | the same |
-| `UnknownCall` | 0 for every program | 0 for every program |
+| `UnknownCall` | 0 for every program, once Debian's have their last six calls (3.1) | 0 for every program |
 | `HandlerMissed` | Any number for a program with a shell in it. In the pipeline it's 1 to 3 *(inferred)*, because several SIGCHLD that wait are merged into one. So the test has no number there. 0 for every other program of this slice | 0 for every program |
 | `waits_behind`, `waits_for_it` and `traps` (3.0) | They have records and don't run. Their facts say that they wait for slice 5, and the switch doesn't move them | Whoever turns it over also moves them to what must pass, and they say what their records say |
 | `docs/linux.md`, what doesn't work | "A signal with a handler": in dash and busybox `command & wait` never ends (in bash it does), and `trap '…' INT` and `trap '…' TERM` do nothing | the row goes |
