@@ -86,6 +86,44 @@ impl GuestRam {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// How many bytes of this mapping are currently resident in host RAM, counted by host pages.
+    #[cfg(not(miri))]
+    pub fn resident_bytes(&self) -> io::Result<u64> {
+        if self.len == 0 {
+            return Ok(0);
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| io::Error::other("host page size is not positive"))?;
+        let whole = self
+            .len
+            .checked_div(page)
+            .ok_or_else(|| io::Error::other("host page size is zero"))?;
+        let extra = usize::from(self.len.checked_rem(page).unwrap_or(0) != 0);
+        let pages = whole
+            .checked_add(extra)
+            .ok_or_else(|| io::Error::other("page count overflow"))?;
+        let mut flags = vec![0u8; pages];
+        // SAFETY: `self.host` is 2 MiB-aligned and mapped for `self.len` bytes; `flags` has one
+        // byte per host page covering `self.len`.
+        let rc = unsafe {
+            libc::mincore(
+                self.host.as_ptr().cast(),
+                self.len,
+                flags.as_mut_ptr().cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let resident = flags.iter().filter(|&&b| b & 1 != 0).count();
+        (resident as u64)
+            .checked_mul(page as u64)
+            .ok_or_else(|| io::Error::other("resident byte count overflow"))
+    }
     /// One check, and the answer can't go stale.
     pub fn bytes(&self, at: Gpa, len: u64) -> Result<Racy<'_>, OutsideRam> {
         let size = |n: u64| usize::try_from(n).map_err(|_| OutsideRam);

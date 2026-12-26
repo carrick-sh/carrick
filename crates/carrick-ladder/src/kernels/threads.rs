@@ -19,4 +19,5 @@ pub(super) const ROWS: &[TestSpec] = &[
     in_all("an_idle_machine_fills_stock_and_rests"),
     in_all("allocations_wake_a_sleeping_cpu_to_refill"),
     in_all("stock_changes_no_refusal_limit"),
+    in_all("ready_memory_zero_does_no_stock_work"),
 ];

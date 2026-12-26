@@ -3,7 +3,7 @@ use crate::{CpuCount, GuestRam, HostFacts, Machine, RegisterValue, most_ram, ram
 use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
-    REACH, Seed, SlotTable, Stumbling, TraceRing, bytes_of, planted, wrong,
+    REACH, READY_MEMORY_DEFAULT, Seed, SlotTable, Stumbling, TraceRing, bytes_of, planted, wrong,
 };
 
 /// Whatever both sides use starts on a page of its own.
@@ -28,6 +28,9 @@ pub struct Start<'a> {
     pub seed: [u8; 32],
     /// So many bytes for whoever starts the machine, such as a test. No kernel looks there.
     pub own: u64,
+    /// The most bytes of memory that idle CPUs may keep ready ahead of time, `Some(0)` to turn it
+    /// off, or `None` for the kernel's default.
+    pub ready_memory: Option<u64>,
 }
 /// A kernel that is ready to run.
 #[derive(Clone, Debug)]
@@ -161,6 +164,9 @@ impl KernelFile {
             seed: seed.0,
             stumbling: stumbling.0,
             wall: start.facts.wall,
+            ready_memory: start
+                .ready_memory
+                .map_or(READY_MEMORY_DEFAULT, |bytes| bytes.min(ram.len())),
         };
         write(ram, at, bytes_of(&record));
         write(ram, seed, &start.seed);

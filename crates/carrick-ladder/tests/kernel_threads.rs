@@ -112,3 +112,13 @@ fn stock_changes_no_refusal_limit() {
     let end = passes("stock_changes_no_refusal_limit", 1);
     println!("refusal parity exact at {} frames (0 lost)", end.out[1]);
 }
+#[test]
+fn ready_memory_zero_does_no_stock_work() {
+    let end = machine::passes_told(&KERNEL, "ready_memory_zero_does_no_stock_work", 2, |rec| {
+        rec.ready_memory = 0;
+    });
+    println!(
+        "ready_memory(0): allocated and freed {} frames with 0 stock steps and 0 wakes",
+        end.out[1]
+    );
+}

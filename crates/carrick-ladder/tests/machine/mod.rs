@@ -50,6 +50,13 @@ pub fn passes_on_bell(
     println!("{test}: {end}");
     end
 }
+/// Runs a test with a modified boot record and asserts that it halts cleanly with `HaltCode::DONE`.
+pub fn passes_told(kernel: &TestKernel, test: &str, cpus: u32, change: fn(&mut BootRecord)) -> End {
+    let end = alone(|| run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
+    println!("{test}: {end}");
+    assert_eq!(end.halt, HaltCode::DONE, "{end}");
+    end
+}
 /// The guest itself stops the machine. Returns what the CPU that did so has left.
 pub fn stops(kernel: &TestKernel, test: &str, cpus: u32) -> Crash {
     let mut crashes = stops_with(kernel, test, cpus, |_| {});

@@ -66,6 +66,7 @@ impl Machine {
             system,
             cpus: 2,
             memory: 1 << 30,
+            ready_memory: None,
             seed: None,
             kick_signal: None,
         }
@@ -123,6 +124,12 @@ impl Machine {
     #[doc(hidden)]
     pub fn stock_pages(&self) -> u64 {
         self.0.link.stock_pages()
+    }
+    /// How many bytes of guest RAM are currently resident in host RAM, counted by host pages (#4821).
+    #[doc(hidden)]
+    #[cfg(not(miri))]
+    pub fn resident_bytes(&self) -> io::Result<Option<u64>> {
+        self.0.link.resident_bytes()
     }
     /// Why this machine is no more, and `None` as long as it runs. For a test that looks into its memory for something that the
     /// kernel tells nobody: that would never come, and nobody would wake the test.
@@ -249,6 +256,7 @@ pub struct Builder {
     system: System,
     cpus: u32,
     memory: u64,
+    ready_memory: Option<u64>,
     seed: Option<[u8; 32]>,
     kick_signal: Option<i32>,
 }
@@ -258,9 +266,23 @@ impl Builder {
         self.cpus = n;
         self
     }
-    /// Whole blocks of 2 MiB. The host finds memory only for what is used.
+    /// Whole blocks of 2 MiB. The host finds memory only for what is used and for what idle CPUs
+    /// keep ready ahead of time ([`Builder::ready_memory`]).
     pub fn memory(mut self, bytes: u64) -> Builder {
         self.memory = bytes;
+        self
+    }
+    /// The most memory, in bytes, that idle CPUs may keep ready ahead of time so a program's first
+    /// touch finds host-backed zero pages. This is an upper bound and no promise: the kernel never
+    /// keeps more than a quarter of [`Builder::memory`], and may keep less when memory is short or
+    /// when rounding down to host-backed batches.
+    ///
+    /// Zero turns it off: idle CPUs do no background work, nothing is woken to refill it, and no
+    /// memory is brought in ahead of time. On x86-64 with 1 GiB of RAM, an idle machine holds
+    /// around 40 MiB with the default (the kernel's own tables plus up to 32 MiB kept ready) and
+    /// around 10 MiB with zero.
+    pub fn ready_memory(mut self, bytes: u64) -> Builder {
+        self.ready_memory = Some(bytes);
         self
     }
     /// All of the machine's chance comes from it. Without one, the host's own.
@@ -309,6 +331,9 @@ impl Builder {
             facts: &facts,
             seed,
             own: 0,
+            ready_memory: (!wrong!(BuilderIgnoresReadyMemory))
+                .then_some(self.ready_memory)
+                .flatten(),
         };
         let loaded = kernel.load(vm.ram(), &first)?;
         let vm = Arc::new(vm);

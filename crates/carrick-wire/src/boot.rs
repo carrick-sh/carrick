@@ -14,8 +14,11 @@ use core::{
 /// boot record says where a test and the kernel find each other (#4752). It is 6 because a launch says where its
 /// image is (#4838). It is 7 because a `Recv` names its stream's ring, a `Close` says what came before it, and the
 /// record has the wall clock (#4862). It is 8 because `Stumbling` carries the deepest stack depth (#5006). It is 9
-/// because [`TraceRing`](crate::TraceRing) reports how many pages are currently in the pre-touched zero-frame stock (#4821).
+/// because [`TraceRing`](crate::TraceRing) reports how many pages are currently in the pre-touched zero-frame stock
+/// and [`BootRecord::ready_memory`] carries the embedder's stock limit (#4821).
 pub const PROTOCOL: u32 = 9;
+/// Value of [`BootRecord::ready_memory`] asking the kernel to use its own default stock limits.
+pub const READY_MEMORY_DEFAULT: u64 = u64::MAX;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
 /// So many personalities may be in one kernel file.
@@ -80,6 +83,9 @@ record! {
         pub stumbling: u64,
         /// What the wall clock said when the counter was 0.
         pub wall: WallTime,
+        /// The most bytes of memory that idle CPUs may keep ready ahead of time, `0` to turn it off,
+        /// or [`READY_MEMORY_DEFAULT`] for the kernel's own default (#4821).
+        pub ready_memory: u64,
     }
 }
 impl BootRecord {
@@ -90,7 +96,7 @@ impl BootRecord {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<BootRecord>() == 144 && PROTOCOL == 9);
+    laid_out(size_of::<BootRecord>() == 152 && PROTOCOL == 9);
     laid_out(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
     laid_out(offset_of!(BootRecord, cpus) == 8);
     laid_out(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
@@ -102,6 +108,7 @@ const _: () = {
     laid_out(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
     laid_out(offset_of!(BootRecord, stumbling) == 128);
     laid_out(offset_of!(BootRecord, wall) == 136);
+    laid_out(offset_of!(BootRecord, ready_memory) == 144);
 };
 
 /// All of the machine's chance comes from these 32 bytes. The boot record can't have them, because everybody reads

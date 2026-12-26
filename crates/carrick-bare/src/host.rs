@@ -685,6 +685,7 @@ fn run_inner<B: Backend>(
         facts: &facts,
         seed: [0; 32],
         own: size_of::<Shared>() as u64,
+        ready_memory: None,
     };
     let loaded = kernel.load(ram, &start).expect("room for the guest");
     assert_eq!(

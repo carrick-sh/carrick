@@ -288,6 +288,95 @@ mod carrick {
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");
         }
     }
+    /// Checks the shipped kernel's idle resident memory with default stock vs `ready_memory(0)`,
+    /// matching the figures documented on `carrick::Builder::ready_memory`.
+    #[test]
+    fn idle_shipped_kernel_respects_ready_memory() {
+        use carrick_mem::STOCK_FLOOR;
+        use carrick_wire::Event;
+
+        const RAM: u64 = 1 << 30;
+        const PAGE: u64 = 4096;
+
+        let snapshot = |ready: Option<u64>| -> (u64, u64) {
+            let mut builder = Machine::builder(System::from_kernel_file(SHIPS.clone()))
+                .cpus(2)
+                .memory(RAM);
+            if let Some(bytes) = ready {
+                builder = builder.ready_memory(bytes);
+            }
+            let machine = watched(builder.start(LIMIT.time() / 2).expect("a machine"));
+            loop {
+                let traces = machine.trace();
+                if traces.len() == 2
+                    && traces
+                        .iter()
+                        .all(|cpu| cpu.last().map(|noted| noted.event) == Some(Event::Idle))
+                {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let stocked = machine.stock_pages();
+            let resident = machine
+                .resident_bytes()
+                .expect("mincore on guest RAM")
+                .expect("machine is connected");
+            stop(machine);
+            (stocked, resident)
+        };
+
+        alone(move || {
+            let (zero_stock, zero_res) = snapshot(Some(0));
+            let (def_stock, def_res) = snapshot(None);
+            println!(
+                "shipped idle 1 GiB resident MiB (stock pages): zero={:.2} ({zero_stock}), default={:.2} ({def_stock})",
+                zero_res as f64 / (1u64 << 20) as f64,
+                def_res as f64 / (1u64 << 20) as f64,
+            );
+            assert_eq!(zero_stock, 0, "ready_memory(0) kept stock pages");
+            let zero_limit = if cfg!(carrick_planted) {
+                16 << 20
+            } else {
+                12 << 20
+            };
+            assert!(
+                zero_res <= zero_limit,
+                "shipped ready_memory(0) held {} MiB (limit {} MiB)",
+                zero_res >> 20,
+                zero_limit >> 20
+            );
+            assert!(
+                def_stock > 0 && def_stock <= STOCK_FLOOR.0 as u64,
+                "shipped default stock pages out of range: {def_stock}"
+            );
+            assert!(
+                def_res <= zero_res + (STOCK_FLOOR.0 as u64) * PAGE + (4 << 20),
+                "shipped default resident memory exceeded kernel + STOCK_FLOOR: {} MiB vs {} MiB",
+                def_res >> 20,
+                zero_res >> 20
+            );
+            let thp_never = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                .is_ok_and(|s| s.contains("[never]"));
+            let min_growth = if cfg!(target_os = "macos")
+                || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && !thp_never)
+            {
+                24 << 20
+            } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                6 << 20
+            } else {
+                1
+            };
+            let growth = def_res.saturating_sub(zero_res);
+            assert!(
+                growth >= min_growth,
+                "shipped default idle stock backed too little host memory: growth={} MiB (default={} MiB, zero={} MiB)",
+                growth >> 20,
+                def_res >> 20,
+                zero_res >> 20
+            );
+        })
+    }
     pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
         let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));
         let machine = match seed {

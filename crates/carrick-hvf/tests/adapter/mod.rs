@@ -700,6 +700,7 @@ fn a_freshly_loaded_kernel_runs() {
         facts: &m.facts,
         seed: [0; 32],
         own: 0,
+        ready_memory: None,
     };
     let load = |n: u32| {
         // mov x2, #n; str x2, [x0]; hvc #1; and back to the start.

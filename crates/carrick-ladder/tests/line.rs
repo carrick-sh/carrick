@@ -926,6 +926,7 @@ fn left_over(ram: u64, cpus: u32) -> u64 {
         },
         seed: [0; 32],
         own: 0,
+        ready_memory: None,
     };
     let ram = GuestRam::new(RAM_BASE, ram).expect("RAM");
     let kernel = KernelFile::parse(&KERNEL, OURS).expect("our kernel");

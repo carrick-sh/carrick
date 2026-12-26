@@ -243,6 +243,7 @@ pub(super) fn start(
         facts: &facts,
         seed: [7; 32],
         own: 0,
+        ready_memory: None,
     };
     let loaded = KernelFile::none().load(&machine.ram, &start);
     let at = loaded.expect("more RAM than a kernel begins with").entry;

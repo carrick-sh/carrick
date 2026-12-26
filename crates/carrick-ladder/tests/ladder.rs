@@ -742,3 +742,128 @@ fn a_resting_machine_reports_its_stock_pages() {
         stop(machine);
     })
 }
+
+/// Idle memory and stock pages under `Builder::ready_memory`: default keeps up to `STOCK_FLOOR`
+/// ready, zero turns pre-touching off completely (leaving only the kernel's own resident pages),
+/// and an explicit cap keeps ready memory at or below the cap.
+#[test]
+fn idle_machine_respects_ready_memory() {
+    use carrick_mem::STOCK_FLOOR;
+    use carrick_wire::Event;
+
+    const RAM: u64 = 1 << 30;
+    const CAP: u64 = 8 << 20;
+    const PAGE: u64 = 4096;
+
+    let idle_snapshot = |ready: Option<u64>, run_program: bool| -> (u64, u64) {
+        let kernel = System::from_kernel_file(KERNEL.clone());
+        let mut builder = Machine::builder(kernel).cpus(2).memory(RAM);
+        if let Some(bytes) = ready {
+            builder = builder.ready_memory(bytes);
+        }
+        let machine = watched(builder.start(LIMIT.time() / 2).expect("a machine"));
+        let both_idle = || {
+            let traces = machine.trace();
+            traces.len() == 2
+                && traces
+                    .iter()
+                    .all(|cpu| cpu.last().map(|noted| noted.event) == Some(Event::Idle))
+        };
+        while !both_idle() {
+            thread::yield_now();
+        }
+        if run_program {
+            let output = ends_well(start(&machine, "touches", &["none"]));
+            assert_eq!(
+                (output.end.code, &output.stdout.bytes[..]),
+                (0, b"00000 pages\n".as_slice())
+            );
+            while !both_idle() {
+                thread::yield_now();
+            }
+        }
+        let stocked = machine.stock_pages();
+        let resident = machine
+            .resident_bytes()
+            .expect("mincore on guest RAM")
+            .expect("machine is connected");
+        stop(machine);
+        (stocked, resident)
+    };
+
+    alone(move || {
+        let (zero_stock, zero_res) = idle_snapshot(Some(0), false);
+        let (zero_after_stock, _zero_after_res) = idle_snapshot(Some(0), true);
+        let (cap_stock, cap_res) = idle_snapshot(Some(CAP), false);
+        let (def_stock, def_res) = idle_snapshot(None, false);
+        println!(
+            "idle 1 GiB resident MiB (stock pages): zero={:.2} ({zero_stock}, after run={zero_after_stock}), 8MiB={:.2} ({cap_stock}), default={:.2} ({def_stock})",
+            zero_res as f64 / (1u64 << 20) as f64,
+            cap_res as f64 / (1u64 << 20) as f64,
+            def_res as f64 / (1u64 << 20) as f64,
+        );
+        assert_eq!(
+            zero_stock, 0,
+            "ready_memory(0) kept stock pages: {zero_stock}"
+        );
+        assert_eq!(
+            zero_after_stock, 0,
+            "ready_memory(0) kept stock pages after running a program: {zero_after_stock}"
+        );
+        let zero_limit = if cfg!(carrick_planted) {
+            20 << 20
+        } else {
+            14 << 20
+        };
+        assert!(
+            zero_res <= zero_limit,
+            "ready_memory(0) kept too much resident memory: {} MiB (limit {} MiB)",
+            zero_res >> 20,
+            zero_limit >> 20
+        );
+        assert!(
+            cap_stock > 0 && cap_stock <= CAP / PAGE,
+            "ready_memory(8 MiB) out of range: {cap_stock} pages"
+        );
+        assert!(
+            cap_res <= zero_res + CAP + (4 << 20),
+            "ready_memory(8 MiB) resident memory exceeded cap: {} MiB vs base {} MiB",
+            cap_res >> 20,
+            zero_res >> 20
+        );
+        assert!(
+            def_stock > cap_stock && def_stock <= STOCK_FLOOR.0 as u64,
+            "default stock pages out of range: {def_stock} (cap was {cap_stock}, floor {})",
+            STOCK_FLOOR.0
+        );
+        assert!(
+            def_res > zero_res,
+            "default stock did not back extra host pages: default={def_res}, zero={zero_res}"
+        );
+        assert!(
+            def_res <= zero_res + (STOCK_FLOOR.0 as u64) * PAGE + (4 << 20),
+            "default idle resident memory exceeded kernel + STOCK_FLOOR: default={} MiB, zero={} MiB",
+            def_res >> 20,
+            zero_res >> 20
+        );
+        let thp_never = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .is_ok_and(|s| s.contains("[never]"));
+        let min_growth = if cfg!(target_os = "macos")
+            || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && !thp_never)
+        {
+            24 << 20
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            6 << 20
+        } else {
+            1
+        };
+        let growth = def_res.saturating_sub(zero_res);
+        assert!(
+            growth >= min_growth,
+            "default idle stock backed too little host memory: growth={} MiB (default={} MiB, zero={} MiB)",
+            growth >> 20,
+            def_res >> 20,
+            zero_res >> 20
+        );
+    })
+}

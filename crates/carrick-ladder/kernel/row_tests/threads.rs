@@ -41,6 +41,7 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
             row.allocations_wake_a_sleeping_cpu_to_refill()
         }
         "stock_changes_no_refusal_limit" => row.stock_changes_no_refusal_limit(),
+        "ready_memory_zero_does_no_stock_work" => row.ready_memory_zero_does_no_stock_work(),
         _ => return false,
     }
     true
@@ -508,6 +509,59 @@ impl Row<'_, '_, '_> {
             "stock changed the refusal limit: {with_stock} with stock vs {without_stock} without"
         );
         shared().out[1].store(with_stock as u64, Relaxed);
+        round_done();
+    }
+    /// With `record.ready_memory == 0`, idle CPUs do no background stock work on boot, and
+    /// allocating + freeing memory wakes nobody and leaves stock empty.
+    fn ready_memory_zero_does_no_stock_work(&mut self) {
+        self.wait_for_stacks(OURS);
+        let frames = &Machine::memory().frames;
+        let other = 1 - Cpu::cpu().id.0;
+        spin_until_or("other CPU never went idle", || {
+            last_event(other) == Event::Idle as u32
+        });
+        let before = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            before.target == Pages(0)
+                && !before.filling
+                && before.steps.0 == 0
+                && before.wakes.0 == 0
+                && before.stocked == Pages(0)
+                && before.in_flight == Pages(0),
+            "ready_memory(0) did stock work on boot: {before:?}"
+        );
+        assert!(
+            !frames.wants_stock(self.at) && frames.claim_stock(&mut self.at.lend()).is_none(),
+            "ready_memory(0) did stock work when asked"
+        );
+        let trace_before = trace_of(other).next.load(Acquire);
+        let take_count = frames.all().0 / 3;
+        let mut held: Array<Counted<Machine>, Machine> = Array::new();
+        held.reserve(self.at, take_count)
+            .expect("room for held frames");
+        for _ in 0..take_count {
+            held.push(frames.take(self.at).expect("frame"))
+                .ok()
+                .expect("fits");
+        }
+        let mid = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            mid.steps.0 == 0 && mid.wakes.0 == 0 && mid.stocked == Pages(0) && !mid.filling,
+            "ready_memory(0) did stock work under allocation: {mid:?}"
+        );
+        while held.pop().is_some() {}
+        drain_here::<Machine>(&mut self.at.lend());
+        let after = frames.stock_stats(&mut self.at.lend());
+        assert!(
+            after.steps.0 == 0 && after.wakes.0 == 0 && after.stocked == Pages(0) && !after.filling,
+            "ready_memory(0) did stock work after free: {after:?}"
+        );
+        assert_eq!(
+            trace_of(other).next.load(Acquire),
+            trace_before,
+            "ready_memory(0) did stock work: woke sleeping CPU"
+        );
+        shared().out[1].store(take_count as u64, Relaxed);
         round_done();
     }
 }

@@ -6,7 +6,8 @@ use carrick_machine::{
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
-    REACH, RegisterValue, Seed, SlotTable, Stumbling, TraceRing, Writer, bytes_of,
+    REACH, READY_MEMORY_DEFAULT, RegisterValue, Seed, SlotTable, Stumbling, TraceRing, Writer,
+    bytes_of,
 };
 use std::{
     cell::Cell,
@@ -125,6 +126,7 @@ fn start(cpus: u32, own: u64) -> Start<'static> {
         facts: &FACTS,
         seed: [5; 32],
         own,
+        ready_memory: None,
     }
 }
 fn ram() -> GuestRam {
@@ -184,7 +186,7 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.record, RAM + 0x5000);
     let want = BootRecord {
         protocol: PROTOCOL,
-        bytes: 144,
+        bytes: 152,
         cpus: 3,
         ram_base: RAM,
         ram_len: LEN,
@@ -193,10 +195,11 @@ fn a_kernel_lands_where_it_says() {
         counter_hz: 1_000_000,
         platform: [1, 2, 3, 4],
         wall: WallTime(-5),
+        ready_memory: READY_MEMORY_DEFAULT,
         ..record
     };
     assert_eq!(record, want);
-    assert_eq!(read(&ram, entry.record, 144), bytes_of(&want));
+    assert_eq!(read(&ram, entry.record, 152), bytes_of(&want));
     assert_eq!(read(&ram, record.seed, 32), [5; 32]);
     assert_eq!(own.0, record.free_base, "nobody wanted a place");
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
@@ -559,4 +562,43 @@ fn wrong_note_size_and_elf32_are_refused() {
         }))],
     );
     assert!(KernelFile::parse(&cross, other_arch).is_ok());
+}
+
+#[test]
+fn ready_memory_is_written_and_clamped() {
+    let file = kernel_of(PAGE);
+    let ram = ram();
+    let cases = [
+        (None, READY_MEMORY_DEFAULT),
+        (Some(0), 0),
+        (Some(8 << 20), 8 << 20),
+        (Some(u64::MAX), ram.len()),
+    ];
+    for (asked, want) in cases {
+        let mut s = start(2, 0);
+        s.ready_memory = asked;
+        let loaded = file.load(&ram, &s).unwrap();
+        assert_eq!(
+            loaded.record.ready_memory, want,
+            "ready_memory({asked:?}) in BootRecord"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "asks the host via mincore")]
+fn guest_ram_resident_bytes_counts_touched_pages() {
+    let ram = GuestRam::new(Gpa(RAM), 4 << 20).unwrap();
+    assert_eq!(
+        ram.resident_bytes().unwrap(),
+        0,
+        "fresh mapping is untouched"
+    );
+    ram.write(Gpa(RAM), &[&[1u8; 8]]).unwrap();
+    let after = ram.resident_bytes().unwrap();
+    assert!(after > 0, "written page must be resident");
+    assert!(
+        after <= 2 << 20,
+        "one write touches at most one 2 MiB host block, got {after}"
+    );
 }

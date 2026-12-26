@@ -151,6 +151,14 @@ impl Link {
         let wire = self.wire.get();
         wire.map_or(0, |wire| stock_pages(&wire.ram, &wire.record))
     }
+    /// How many bytes of guest RAM are currently resident in host RAM, counted by host pages (#4821).
+    #[cfg(not(miri))]
+    pub fn resident_bytes(&self) -> io::Result<Option<u64>> {
+        self.wire
+            .get()
+            .map(|wire| wire.ram.resident_bytes())
+            .transpose()
+    }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.
     pub fn stumbling(&self) -> Option<&Stumbling> {
@@ -776,7 +784,7 @@ impl GuestBuf {
 pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use carrick_wire::{Command, Cursor, WallTime};
+    use carrick_wire::{Command, Cursor, READY_MEMORY_DEFAULT, WallTime};
     use std::thread;
 
     /// Behind the slot table.
@@ -803,6 +811,7 @@ pub(crate) mod fake {
             seed: 0,
             stumbling: 0,
             wall: WallTime(0),
+            ready_memory: READY_MEMORY_DEFAULT,
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone(Entries::default())),

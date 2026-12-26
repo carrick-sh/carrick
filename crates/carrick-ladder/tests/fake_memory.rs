@@ -70,8 +70,13 @@ use std::{
 fn memory() -> &'static Memory<Fake> {
     Fake::memory()
 }
-/// Every CPU does `test` once.
-fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
+fn on_with_stock(
+    cpus: u32,
+    ram: u64,
+    rounds: u32,
+    stock_limit: carrick_mem::StockLimit,
+    test: impl Fn(&mut Cx) + Sync,
+) {
     static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
         test: AtomicU32::new(0),
         rounds: AtomicU32::new(0),
@@ -91,7 +96,7 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         drain: own_errands,
     };
     let free = setup.free();
-    Fake::run(setup, |cpu, _, _| {
+    Fake::run_with_stock(setup, stock_limit, |cpu, _, _| {
         let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
         // SAFETY: this thread's own, which nobody else has. It uses neither the token nor the word that it
         // was given.
@@ -104,6 +109,10 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         let done = SHARED.done[cpu].load(Relaxed);
         assert!(done >= rounds, "CPU {cpu} did {done} rounds of {rounds}");
     }
+}
+/// Every CPU does `test` once.
+fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
+    on_with_stock(cpus, ram, rounds, carrick_mem::StockLimit::Default, test)
 }
 
 /// The rows of `kernel/memory.rs`, but for those that are machine code.
@@ -6413,6 +6422,169 @@ fn a_refusal_waits_until_in_flight_stock_commits() {
                 nothing_is_out(cx, "refusal after in-flight stock")
             }
             cx.meet()
+        })
+    })
+}
+
+/// `StockLimit::Most(Pages(0))` turns pre-touching off completely: no initial filling, no claims,
+/// and allocating + freeing memory triggers zero refill wakes.
+#[test]
+fn stock_limit_zero_never_claims_or_wakes() {
+    use carrick_mem::{StockLimit, StockSteps, StockWakes};
+
+    alone("stock_limit_zero_never_claims_or_wakes", || {
+        on_with_stock(1, SMALL, 0, StockLimit::Most(Pages(0)), |cx| {
+            let frames = &memory().frames;
+            let stats = frames.stock_stats(&mut cx.at.lend());
+            assert!(
+                !stats.filling && stats.target == Pages(0),
+                "ready_memory(0) started filling stock: {stats:?}"
+            );
+            assert!(
+                !frames.wants_stock(&mut cx.at),
+                "ready_memory(0) started filling stock: wants_stock was true"
+            );
+            if let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+                panic!("ready_memory(0) started filling stock: claim_stock returned a batch");
+            }
+            let half = frames.all().0 / 2;
+            let mut held = Vec::with_capacity(half);
+            for _ in 0..half {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            let mid = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                (mid.target, mid.stocked, mid.steps, mid.wakes, mid.filling),
+                (Pages(0), Pages(0), StockSteps(0), StockWakes(0), false),
+                "ready_memory(0) started filling stock during allocation: {mid:?}"
+            );
+            drop(held);
+            cx.drain();
+            let after = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                (
+                    after.target,
+                    after.stocked,
+                    after.steps,
+                    after.wakes,
+                    after.filling
+                ),
+                (Pages(0), Pages(0), StockSteps(0), StockWakes(0), false),
+                "ready_memory(0) started filling stock after free: {after:?}"
+            );
+            nothing_is_out(cx, "stock_limit(0)")
+        })
+    })
+}
+
+/// `StockLimit::Most(limit)` caps both floor (`STOCK_FLOOR.min(limit)`) and ceiling (`limit`)
+/// when `limit` is below `STOCK_FLOOR`.
+#[test]
+fn stock_limit_caps_floor_and_ceiling() {
+    use carrick_mem::StockLimit;
+
+    alone("stock_limit_caps_floor_and_ceiling", || {
+        let cap = Pages(32);
+        on_with_stock(1, SMALL, 0, StockLimit::Most(cap), |cx| {
+            let frames = &memory().frames;
+            assert!(
+                frames.all().0 / 4 > cap.0,
+                "RAM must be large enough that `cap` is strictly below `all / 4`"
+            );
+            let initial = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                initial.target, cap,
+                "stock limit was ignored at boot: {initial:?}"
+            );
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            let filled = frames.stock_stats(&mut cx.at.lend());
+            assert!(
+                filled.stocked.0 > 0 && filled.stocked <= cap,
+                "stock limit was ignored while filling: {filled:?}"
+            );
+            // Allocate enough frames that `out / 2 > cap`: target must stay capped at `cap`.
+            let mut held = Vec::new();
+            for _ in 0..cap.0 * 4 {
+                held.push(frames.take(&mut cx.at).expect("frame"));
+            }
+            let loaded = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                loaded.target, cap,
+                "stock limit was ignored under load: {loaded:?}"
+            );
+            while let Some(batch) = frames.claim_stock(&mut cx.at.lend()) {
+                let touched = batch.touch();
+                frames.commit_stock(&mut cx.at.lend(), touched);
+            }
+            let refilled = frames.stock_stats(&mut cx.at.lend());
+            assert!(
+                refilled.stocked <= cap,
+                "stock limit was ignored on refill: {refilled:?}"
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "stock_limit small cap")
+        })
+    })
+}
+
+/// `StockLimit::Most(limit)` larger than `all / 4` is still bounded by a quarter of RAM.
+#[test]
+fn stock_limit_still_respects_quarter_ram() {
+    use carrick_mem::StockLimit;
+
+    alone("stock_limit_still_respects_quarter_ram", || {
+        let huge = Pages(1 << 20);
+        on_with_stock(1, SMALL, 0, StockLimit::Most(huge), |cx| {
+            let frames = &memory().frames;
+            let quarter = Pages(frames.all().0 / 4);
+            let stats = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                stats.target, quarter,
+                "quarter-of-RAM cap must still bound StockLimit::Most: {stats:?}"
+            );
+            nothing_is_out(cx, "stock_limit quarter cap")
+        })
+    })
+}
+
+/// `StockLimit::Most(limit)` above `STOCK_FLOOR` keeps `STOCK_FLOOR` as the floor and grows up to
+/// `limit` as `out / 2` rises (still bounded by `all / 4`).
+#[test]
+#[cfg_attr(miri, ignore = "Miri caps RAM to 4 MiB")]
+fn stock_limit_grows_above_floor_up_to_cap() {
+    use carrick_mem::{STOCK_FLOOR, StockLimit};
+
+    alone("stock_limit_grows_above_floor_up_to_cap", || {
+        let mid = Pages(STOCK_FLOOR.0 + (16 << 20) / PAGE); // 48 MiB
+        on_with_stock(1, 256 << 20, 0, StockLimit::Most(mid), |cx| {
+            let frames = &memory().frames;
+            let initial = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                initial.target, STOCK_FLOOR,
+                "floor must stay STOCK_FLOOR when limit > STOCK_FLOOR: {initial:?}"
+            );
+            // Hold 128 MiB so `out / 2 = 64 MiB > mid (48 MiB)`: target must clamp at `mid`.
+            let need = (128 << 20) / PAGE;
+            let mut held = Vec::with_capacity(need / 512 + 1);
+            while frames.all().0 - frames.free(&mut cx.at.lend()).0 < need {
+                let mut run = Array::<u64, Fake>::new();
+                run.reserve(&mut cx.at, 512 * PAGE / 8).expect("2 MiB run");
+                held.push(run);
+            }
+            let loaded = frames.stock_stats(&mut cx.at.lend());
+            assert_eq!(
+                loaded.target, mid,
+                "stock limit was ignored above STOCK_FLOOR: {loaded:?}"
+            );
+            drop(held);
+            cx.drain();
+            nothing_is_out(cx, "stock_limit mid cap")
         })
     })
 }

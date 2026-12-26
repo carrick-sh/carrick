@@ -882,6 +882,16 @@ carrick_wire::mistakes! {
     StockPagesNotReported => [
         "carrick-ladder a_resting_machine_reports_its_stock_pages"
             says "resting machine reported no stock"];
+    /// `Frames` ignores a configured `StockLimit` and uses the default stock bounds.
+    StockIgnoresLimit => [
+        "carrick-ladder stock_limit_zero_never_claims_or_wakes"
+            says "ready_memory(0) started filling stock",
+        "carrick-ladder stock_limit_caps_floor_and_ceiling"
+            says "stock limit was ignored",
+        "carrick-ladder idle_machine_respects_ready_memory"
+            says "ready_memory(0) kept stock pages",
+        "carrick-ladder ready_memory_zero_does_no_stock_work"
+            says "ready_memory(0) did stock work"];
     /// A mapping goes to another place, a block at a time, and a thread that touches a page meanwhile doesn't wait for it.
     ATouchMeetsAMove => [
         "carrick-ladder rows::a_touch_beside_a_move" says "it met a move",

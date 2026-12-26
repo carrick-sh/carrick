@@ -27,7 +27,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
-use carrick_mem::{ImageBytes, Space};
+use carrick_mem::{ImageBytes, Space, StockLimit};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -537,6 +537,14 @@ impl Fake {
         setup: Setup,
         cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
     ) -> &'static Machine {
+        Fake::run_with_stock(setup, StockLimit::Default, cpu)
+    }
+    /// As [`Fake::run`], with an explicit [`StockLimit`] (#4821).
+    pub fn run_with_stock(
+        setup: Setup,
+        stock_limit: StockLimit,
+        cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
+    ) -> &'static Machine {
         let machine = Machine::new(&setup);
         let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
@@ -544,7 +552,8 @@ impl Fake {
             let run = move || {
                 HERE.set(Some(id));
                 // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
-                let mut at = unsafe { Fake::enter(id, free, images, setup.drain) };
+                let mut at =
+                    unsafe { Fake::enter_with_stock(id, free, images, setup.drain, stock_limit) };
                 let word = Word::new(OwnSeat::default());
                 WORDS[index(id.0.into())].store((&raw const word).cast_mut(), Release);
                 // SAFETY: it's this thread's, which never ends.

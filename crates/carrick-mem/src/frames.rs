@@ -82,13 +82,25 @@ impl<S: Sys> Memory<S> {
     /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
     /// never moves again.
     pub unsafe fn new(free: Range<Gpa>, images: Range<Gpa>) -> Memory<S> {
+        // SAFETY: the caller's.
+        unsafe { Memory::with_stock(free, images, StockLimit::Default) }
+    }
+    /// As [`Memory::new`], with an explicit limit on how much memory idle CPUs may keep ready ahead of time (#4821).
+    ///
+    /// # Safety
+    /// As for [`Memory::new`].
+    pub unsafe fn with_stock(
+        free: Range<Gpa>,
+        images: Range<Gpa>,
+        stock_limit: StockLimit,
+    ) -> Memory<S> {
         let rest = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
         check(rest.0 <= free.end.0, "there is no free memory");
         Memory {
             // SAFETY: the caller's.
             stacks: unsafe { Stacks::new(free.start) },
             // SAFETY: the caller's.
-            frames: unsafe { Frames::new(rest..free.end) },
+            frames: unsafe { Frames::new(rest..free.end, stock_limit) },
             heap: Heap::new(),
             spaces: Pool::of_memory::<S>(|| &S::memory().all_spaces),
             all_spaces: Live(Locked::new(Links::new())),
@@ -156,6 +168,14 @@ const LARGEST: u8 = 9;
 pub const STOCK_FLOOR: Pages = Pages((32 << 20) / PAGE);
 /// Maximum stock of ready frames (#4821).
 pub const STOCK_CEILING: Pages = Pages((128 << 20) / PAGE);
+/// How much memory idle CPUs may keep ready ahead of time (#4821).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockLimit {
+    /// The kernel's own default ([`STOCK_FLOOR`]..=[`STOCK_CEILING`], capped at a quarter of RAM).
+    Default,
+    /// At most this many pages (`Pages(0)` turns pre-touching off completely).
+    Most(Pages),
+}
 
 /// A run's length as a power of two (`0..=LARGEST`, i.e. 1 to 512 frames).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -530,6 +550,8 @@ struct FreeFrames<S: Sys> {
     stock_wakes: StockWakes,
     /// Whether idle CPUs should keep filling stock.
     filling: Filling,
+    /// Embedder-configured cap on ready memory, or [`StockLimit::Default`].
+    stock_limit: StockLimit,
     /// How many somebody has, and in how many runs.
     ///
     /// Bare: a count of frames.
@@ -820,9 +842,17 @@ impl<S: Sys> FreeFrames<S> {
         };
         Pages(index(ready))
     }
-    /// Desired ready stock: half of `out`, clamped to `[STOCK_FLOOR, STOCK_CEILING]` and capped at `all / 4`.
+    /// Desired ready stock: half of `out`, clamped to `[floor, ceiling]` and capped at `all / 4`.
     fn stock_target(&self, Pages(all): Pages) -> Pages {
-        let want = (self.out / 2).clamp(STOCK_FLOOR.0 as u64, STOCK_CEILING.0 as u64);
+        let (floor, ceiling) = match self.stock_limit {
+            StockLimit::Most(Pages(most)) if !wrong!(StockIgnoresLimit) => {
+                (STOCK_FLOOR.0.min(most) as u64, most as u64)
+            }
+            StockLimit::Default | StockLimit::Most(_) => {
+                (STOCK_FLOOR.0 as u64, STOCK_CEILING.0 as u64)
+            }
+        };
+        let want = (self.out / 2).clamp(floor, ceiling);
         let cap = (all as u64) / 4;
         Pages(index(want.min(cap)))
     }
@@ -900,7 +930,7 @@ impl<S: Sys> Frames<S> {
         clippy::disallowed_methods,
         reason = "a table of our own, not bytes that mean something"
     )]
-    unsafe fn new(free: Range<Gpa>) -> Frames<S> {
+    unsafe fn new(free: Range<Gpa>, stock_limit: StockLimit) -> Frames<S> {
         const {
             let Pages(step) = S::A::STOCK_STEP;
             check(
@@ -921,6 +951,10 @@ impl<S: Sys> Frames<S> {
         let first = start + end.saturating_sub(start).div_ceil(1 + words);
         let count = index(end.saturating_sub(first));
         let table = S::A::window(Frame(start)).cast::<AtomicU32>();
+        let filling = match stock_limit {
+            StockLimit::Most(Pages(0)) if !wrong!(StockIgnoresLimit) => Filling::Stopped,
+            StockLimit::Default | StockLimit::Most(_) => Filling::Fill,
+        };
         Frames {
             free: Gate::new(FreeFrames {
                 runs: array::from_fn(|_| FreeList::new()),
@@ -933,7 +967,8 @@ impl<S: Sys> Frames<S> {
                 stocking: Pages(0),
                 stock_steps: StockSteps(0),
                 stock_wakes: StockWakes(0),
-                filling: Filling::Fill,
+                filling,
+                stock_limit,
                 out: 0,
                 runs_out: 0,
                 line: Line {
