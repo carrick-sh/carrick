@@ -942,7 +942,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 **Who calls them** *(traced on Debian 13)*. `mremap` comes from glibc's `realloc`, always with `MREMAP_MAYMOVE` alone: 98 times in `bash -c 'x=$(seq 100000)'`, two or three times in dash, 57 times in a small Python program. Of all advice I saw only `MADV_DONTNEED` and `MADV_FREE`: in `sort` with a large file, `curl`, Python and `rustc`. `gcc`, `git`, `tar`, `xz` and `openssl` gave none.
 
-**So it comes in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing waits for the loader that maps a program from its image (3.5): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. Until then the kernel doesn't know that there is a file, because `load.rs` copies the parts into private memory. So the program finds zeros. docs/linux.md says so, and `advice data` stays on the list of unfinished cases.
+**So it comes in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing waited for the loader that maps a program from its image (3.6): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. `advice data` holds it to that.
 
 **We follow the newest stable Linux** (#4936). What may be different there is marked *(version)*. Real Linux 7.0 and 7.3 have been asked one of these questions, and 6.12 all of them.
 
