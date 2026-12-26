@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
-use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallTime};
+use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
@@ -61,6 +61,7 @@ static RINGS: Zeros<[TraceRing; CPUS]> = Zeros::new();
 static SLOTS: Zeros<SlotTable> = Zeros::new();
 static OWNERS: Zeros<Owners> = Zeros::new();
 static SEED: Zeros<Seed> = Zeros::new();
+static WALL: Zeros<WallClock> = Zeros::new();
 static HEADS: [CpuHead; CPUS] = [
     CpuHead::new(CpuId(0)),
     CpuHead::new(CpuId(1)),
@@ -188,7 +189,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     // Nobody here asks what time it is.
     let times = Times {
         hz: NonZeroU64::MIN,
-        wall_at_zero: WallTime(0),
+        wall: WALL.all(),
     };
     let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all(), times);
     let home = home::<Loom<ONE>>();

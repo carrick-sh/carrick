@@ -95,8 +95,31 @@ crate::mistakes! {
     /// Somebody works out how long a tick is, rounds that, and multiplies by it. At 24 MHz the clock loses 23 minutes in a day, and on
     /// a counter that is faster than 1 GHz it stands still.
     ATickIsWholeNanoseconds => ["carrick-wire a_year_is_right_to_the_nanosecond" says "ticks at"];
+    /// A moment lies between two ticks, and whoever waits for it goes on at the first of them. So it sleeps for less than it asked.
+    AMomentIsRoundedDown => [
+        "carrick-wire no_moment_comes_too_early" says "too early",
+        "carrick-ladder sleeping::a_sleep_ends_with_its_tick_and_not_before" says "an hour: a tick too early"];
+    /// A program waits until a time that has long passed, and sleeps for as long as that is ago.
+    BeforeIsAsFarAsAfter => [
+        "carrick-wire a_wall_clock_says_how_long_ago_that_was" says "it's later",
+        "carrick-ladder sleeping::a_time_that_has_come_is_no_sleep" says "how the parent ended"];
     /// Behind the last time that a number can say comes the first.
     AWallClockGoesRound => ["carrick-wire a_wall_clock_ends_and_doesnt_begin_again" says "it has gone round"];
+    /// The host has corrected the wall clock, and each CPU goes by that at once.
+    ACorrectedClockJumps => ["carrick-wire a_corrected_clock_never_goes_back" says "a jump"];
+    /// A clock that is a millisecond ahead is set back by that. A program that looks twice sees the time go back.
+    EachCorrectionIsAJump => ["carrick-wire a_corrected_clock_never_goes_back" says "a jump"];
+    /// Somebody has set the host's clock by a year, and ours goes faster for a second.
+    NoClockEverJumps => ["carrick-wire a_clock_that_is_far_away_jumps" says "it isn't right at once"];
+    /// A CPU looks at the setting while the host writes it, and takes a half of each.
+    TheWallIsReadInHalves => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    /// The host writes the new setting over the one that counts.
+    TheHostWritesOverIt => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    /// The host doesn't say in which order it writes, or a CPU doesn't care. Each is enough to lose it.
+    ASettingIsWrittenRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    ASettingIsReadRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    ASettingIsSaidRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    ASettingIsHeardRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
 
     // What an arm64 CPU says of itself.
     /// A CPU without floating point says so with all ones, and that is more than enough.

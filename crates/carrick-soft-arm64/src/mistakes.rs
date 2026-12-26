@@ -6,8 +6,8 @@ carrick_wire::mistakes! {
     CodeChangeTellsNobody => ["carrick-soft-arm64 rewrite" says "it called code that was gone"] only_on "aarch64-linux";
     /// The host writes new code, and the CPU runs the old one.
     HostWritesTellNobody => ["carrick-soft-arm64 adapter::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
-    /// The boot record says that the counter began in 1970.
-    TheWallClockIsLeftOut => ["carrick-soft-arm64 adapter::a_counter_begins_with_its_machine" says "the wall clock said"] only_on "aarch64-linux";
+    /// Whoever asks the machine what its counter says hears of the host's. So its wall clock is as late as the host has been running before.
+    ItsCounterIsTheHosts => ["carrick-soft-arm64 adapter::a_counter_begins_with_its_machine" says "the wall clock said"] only_on "aarch64-linux";
     /// Translated code reads the host's counter as it is, and the handler takes off what that said when the machine began.
     TranslatedCodeReadsTheHostsClock => [
         "carrick-soft-arm64 translate::inline_pair_tests::a_read_of_the_clock_takes_off_what_was_before" says "what it reads"] only_on "x86_64";

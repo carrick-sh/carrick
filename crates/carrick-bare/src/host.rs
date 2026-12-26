@@ -3,7 +3,7 @@ use crate::{CountRule, Shared, TRAP_STACK, TestRule, TestSpec};
 use carrick_arch::StackUse;
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, ImageFile, KernelFile, Loaded, Next,
-    Roster, Start, Stop, VmConfig, crashes, run_cpu, said,
+    Roster, Start, Stop, VmConfig, WallTime, crashes, run_cpu, said,
 };
 use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
@@ -669,6 +669,7 @@ fn run_inner<B: Backend>(
         cpus,
         facts: &facts,
         seed: [0; 32],
+        wall: WallTime(0),
         own: size_of::<Shared>() as u64,
     };
     let loaded = kernel.load(ram, &start).expect("room for the guest");
@@ -978,7 +979,7 @@ mod tests {
     use carrick_elf::*;
     use carrick_machine::{
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
-        Sealed, Seat, Seated, WallTime,
+        Sealed, Seat, Seated, Ticks,
     };
     use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
@@ -1061,7 +1062,6 @@ mod tests {
             ram.listen(move |at, len| news.heard.lock().unwrap().push((at, len)));
             let facts = HostFacts {
                 counter_hz: NonZeroU64::new(1).unwrap(),
-                wall: WallTime(0),
                 max_ram: cfg.ram,
                 images_base: Gpa(0),
                 images_len: 0,
@@ -1071,6 +1071,9 @@ mod tests {
         }
         fn ram(&self) -> &Arc<GuestRam> {
             &self.ram
+        }
+        fn now(&self) -> Ticks {
+            Ticks(0)
         }
         fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
             panic!("unused")

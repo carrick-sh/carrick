@@ -1,5 +1,5 @@
 //! Which numbers are a clock, and what the older calls say of the time.
-use carrick_linux_abi::{Answer, ClockId, FromArg, Seconds, TimeVal};
+use carrick_linux_abi::{Answer, ClockId, FromAnyArg, FromArg, Seconds, SleepTime, TimeVal};
 use carrick_wire::{Cursor, WallTime, bytes_of};
 
 /// Which numbers are a clock. `clocks` in `carrick-ladder` asks real Linux for most of them, and `c_library_clocks` has how the C library
@@ -46,6 +46,20 @@ fn a_number_is_a_clock_or_isnt() {
         for kind in 0..8 {
             let clock = may_be && kind != 3 && kind != 7;
             is((!one << 3 | kind).into(), clock.then_some(CpuTimeOfOne));
+        }
+    }
+}
+/// clock_nanosleep(2): one flag says that it's a time until when, and no other one says anything. `clock_nanosleep` in `carrick-ladder`
+/// asks real Linux.
+#[test]
+fn only_one_flag_says_until_when() {
+    for others in [0, !1]
+        .into_iter()
+        .chain((1..u64::BITS).map(|bit| 1 << bit))
+    {
+        for (flag, means) in [(0, SleepTime::HowLong), (1, SleepTime::UntilWhen)] {
+            let flags = others | flag;
+            assert_eq!(SleepTime::from_any_arg(flags), means, "flags {flags:#x}")
         }
     }
 }

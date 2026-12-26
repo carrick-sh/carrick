@@ -64,6 +64,7 @@ mod process;
 mod read;
 mod regs;
 mod signal;
+mod sleep;
 mod sockets;
 mod start;
 mod users;

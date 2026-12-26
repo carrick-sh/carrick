@@ -14,10 +14,15 @@ use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
 use carrick_linux_abi::{AuxKey, Program, Signal, Status};
+use carrick_machine::LOOKS;
 use carrick_wire::Cursor;
 use std::{
     collections::BTreeMap,
-    sync::LazyLock,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -299,6 +304,12 @@ mod carrick {
             has(&BOTH, "a host wait"),
             "the planted wait gate has another name now"
         );
+    }
+    /// It goes by this wall clock.
+    pub fn machine_with(clock: impl Fn() -> SystemTime + Send + 'static) -> Machine {
+        let machine = Machine::builder(System::from_kernel_file(BOTH.clone()));
+        let machine = machine.memory(64 << 20).wall_clock(clock);
+        watched(machine.start(LIMIT.time() / 2).expect("a machine"))
     }
     pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
         let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));
@@ -1895,6 +1906,60 @@ fn the_wall_clock_is_the_hosts() {
             assert_eq!(String::from_utf8_lossy(&got.stderr.bytes), case.err);
             got.stdout.bytes
         });
+        carrick::stop(machine);
+    })
+}
+
+/// Somebody sets the host's clock while a machine runs, or a laptop has slept. The machine looks at it once a second. The clock that says how
+/// long the machine has been running doesn't go by it.
+#[test]
+fn a_program_sees_that_somebody_has_set_the_clock() {
+    const HOUR: Duration = Duration::from_secs(3_600);
+    carrick::alone(|| {
+        let is_set = Arc::new(AtomicBool::new(false));
+        let (tell, asked) = mpsc::channel();
+        let its = is_set.clone();
+        let machine = carrick::machine_with(move || {
+            let ahead = if its.load(Relaxed) {
+                HOUR
+            } else {
+                Duration::ZERO
+            };
+            // Once the test has seen enough, it hears no more.
+            let _ = tell.send(());
+            SystemTime::now() + ahead
+        });
+        let look = || {
+            Look::new(|case| {
+                let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+                got.stdout.bytes
+            })
+        };
+        let first = look();
+        is_set.store(true, Relaxed);
+        // The machine may be in the middle of a look, which asks so many times. After it comes one that sees the new time from its start to its
+        // end. When the next one begins, the machine has set its clock.
+        asked.try_iter().for_each(drop);
+        (0..=2 * LOOKS).for_each(|_| asked.recv().expect("it asks once a second"));
+        let second = look();
+        for (what, its, ahead) in [
+            ("nobody has set it yet", &first, Duration::ZERO),
+            ("the clock was set an hour ahead", &second, HOUR),
+        ] {
+            let about = Duration::from_secs(1);
+            let may = its.before.0 + ahead - about..=its.after.0 + ahead + about;
+            let says = its.wall;
+            assert!(
+                may.contains(&says),
+                "{what}: {says:?}, and not one of {may:?}"
+            );
+        }
+        let its = second.since_zero - first.since_zero;
+        let most = second.after.1 - first.before.1;
+        assert!(
+            its <= most.mul_f64(1.01),
+            "the other clock went on by {its:?} in {most:?}"
+        );
         carrick::stop(machine);
     })
 }

@@ -38,6 +38,7 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::process",
             "carrick_guest_linux::regs",
             "carrick_guest_linux::signal",
+            "carrick_guest_linux::sleep",
             "carrick_guest_linux::sockets",
             "carrick_guest_linux::start",
             "carrick_guest_linux::users",

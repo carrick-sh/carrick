@@ -4,11 +4,20 @@ pub const PROGRAM: Program = Program::manual(
     "fork_signals",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "in `many_ends` it says how each of the three children has ended, and goes on",
+            ),
             ..Facts::of(Case::plain("fork_signals"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it counts how many children have ended otherwise, and goes on",
+            ),
+            may_never_end: Some("it waits for a signal from a child"),
             unheard: Some(NotYetHeard {
                 until: Slice(5),
                 why: SIGNALS,
