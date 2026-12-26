@@ -223,7 +223,8 @@ fn a_frame_ends_with_the_stack() {
         send(SIGUSR1);
     };
     // Far from the end of the stack. The places behind are as far from a multiple of 64.
-    let top = end - 256;
+    // What is above is enough for the shortest stack that `sigaltstack` takes on any CPU.
+    let top = end - 2 * PAGE as u64;
     sends(low, top);
     let bottom = BOTTOM.load(SeqCst);
     title(b"a frame on the other stack, for a signal that comes while the thread is on it");
