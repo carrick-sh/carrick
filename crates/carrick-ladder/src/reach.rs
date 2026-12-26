@@ -695,8 +695,8 @@ impl<'a> Rule<'a> {
         let its = (self.tree).that(|at, its| at != file && its.names.contains(base(file)));
         its.collect()
     }
-    /// Whoever reads this document, and what of them counts now that it has changed. They haven't changed themselves, so that's only
-    /// their own tests, and those that run a program which reads it.
+    /// Whoever reads this document, and what counts now that it has changed. They haven't changed themselves. So of a test only that one
+    /// counts, and of a program whoever runs it. Of any other source nobody knows for whom it reads, so it counts as if it had changed.
     fn readers(&self, document: &str) -> BTreeMap<File, What> {
         let mut all = BTreeMap::new();
         let mut next = self.who_names(document);
@@ -705,27 +705,29 @@ impl<'a> Rule<'a> {
                 continue;
             };
             let file = place.key();
-            let only_its_tests = What::Tests(BTreeSet::new());
-            let what = match self.what(file) {
-                What::Named(users) => {
-                    next.extend(users);
-                    only_its_tests
+            // A program outside of all packages.
+            let is_apart = self.tree.packages.of_file(file).is_none();
+            let mut what = self.what(file);
+            let users = match &what {
+                What::Named(users) => Some(users.clone()),
+                What::Anything if is_apart && !wrong!(NobodyAsksWhoRunsIt) => {
+                    Some(self.who_names(file)).filter(|users| !users.is_empty())
                 }
-                _ if self.tree.packages.of_file(file).is_none() => {
-                    if !wrong!(NobodyAsksWhoRunsIt) {
-                        next.extend(self.who_names(file))
-                    }
-                    only_its_tests
+                What::Anything if is_apart => Some(Vec::new()),
+                _ if wrong!(ItsOwnTestsAreAll) && self.have_tests.contains(&file[..]) => {
+                    Some(Vec::new())
                 }
-                What::Tests(programs) => What::Tests(programs),
-                _ if self.have_tests.contains(&file[..]) => only_its_tests,
-                // Nobody knows for whom it reads that.
-                what @ (What::List
+                What::Tests(_)
+                | What::List
                 | What::ForPrograms { .. }
                 | What::Ships { .. }
                 | What::In { .. }
-                | What::Anything) => what,
+                | What::Anything => None,
             };
+            if let Some(users) = users {
+                next.extend(users);
+                what = What::Tests(BTreeSet::new())
+            }
             place.insert(what);
         }
         all
@@ -978,7 +980,7 @@ mod tests {
         planted("carrick_mem::Nobodys", &[by("carrick-mem nobody_has_it")]),
     ];
     /// What ships is carrick-linux with carrick-mem. Its tests use carrick-model, and nobody says what that is.
-    const FILES: [(&str, &str); 33] = [
+    const FILES: [(&str, &str); 34] = [
         (
             "Cargo.toml",
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]",
@@ -1044,11 +1046,21 @@ mod tests {
             "crates/carrick-ladder/Cargo.toml",
             "[package]\nname = \"carrick-ladder\"\n[dependencies]\ncarrick-linux = { path = \"../carrick-linux\" }",
         ),
-        ("crates/carrick-ladder/src/lib.rs", ""),
-        ("crates/carrick-ladder/src/folder.rs", ""),
+        ("crates/carrick-ladder/src/lib.rs", "mod pages;"),
+        (
+            "crates/carrick-ladder/src/folder.rs",
+            "const PAGE: &str = \"docs/folders.md\";",
+        ),
+        (
+            "crates/carrick-ladder/src/pages.rs",
+            "const PAGE: &str = \"docs/helped.md\";\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {}\n}",
+        ),
         ("crates/carrick-ladder/src/bin/sorts.rs", "fn main() {}"),
         ("crates/carrick-ladder/kernel/rows.rs", ""),
-        ("crates/carrick-ladder/tests/machine/mod.rs", ""),
+        (
+            "crates/carrick-ladder/tests/machine/mod.rs",
+            "const PAGE: &str = \"docs/machines.md\";",
+        ),
         (
             "crates/carrick-ladder/tests/uses.rs",
             "use carrick_ladder::folder;\n#[test]\nfn helped() {\n    folder::go(\"hello\", include_str!(\"some.txt\"), \"tells.rs\")\n}",
@@ -1068,10 +1080,7 @@ mod tests {
         ("third_party/empty.txt", ""),
         ("scripts/empty.txt", ""),
         // Two programs of their own. A test runs the second one.
-        (
-            "scripts/keeps.rs",
-            "const PAGE: &str = \"docs/the-design.md\";",
-        ),
+        ("scripts/keeps.rs", "const PAGE: &str = \"docs/kept.md\";"),
         (
             "scripts/tells/tells.rs",
             "const PAGE: &str = \"docs/told.md\";",
@@ -1137,9 +1146,15 @@ mod tests {
             // Nobody reads the first one.
             ("docs/new.md", &[]),
             ("crates/carrick-mem/NEW.md", &[]),
-            // Whoever names a document hasn't changed with it. Only the tests count that read it, or that run a program which does.
+            // Whoever names a document hasn't changed with it. A test does so, a part of one, and a program that a test runs.
             ("docs/the-design.md", &["Real"]),
+            ("docs/machines.md", &["Real"]),
             ("docs/told.md", &["Far"]),
+            // Of these nobody knows for whom they read it, also if they have tests of their own. The last one is a program that no
+            // test names.
+            ("docs/folders.md", OF_THE_LADDER),
+            ("docs/helped.md", OF_THE_LADDER),
+            ("docs/kept.md", EACH),
             ("crates/carrick-ladder/src/bin/sorts.rs", &["Real"]),
             // From here on nobody knows what the file is for. In a package only tests that can run through it count.
             ("crates/carrick-model/src/lib.rs", &["Near", "Order"]),

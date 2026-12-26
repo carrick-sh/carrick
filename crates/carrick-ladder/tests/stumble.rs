@@ -40,6 +40,8 @@
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
 use carrick_ladder::{
     facts::{self, ABORTS, Came, exits},
     gets_on::{GetsOn, Limits, Work},
@@ -50,6 +52,7 @@ use carrick_ladder::{
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
     Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
+    wrong,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -756,10 +759,11 @@ impl Together {
     const ONE_IN: u32 = 4;
     /// Whatever goes wrong on another machine, this one hears of it.
     fn machine(&self, cpus: u32) -> Stumbles {
-        Stumbles {
-            is_wrong: Arc::clone(&self.is_wrong),
-            ..Stumbles::new(cpus)
+        let mut new = Stumbles::new(cpus);
+        if !wrong!(ItKeepsItToItself) {
+            new.is_wrong = Arc::clone(&self.is_wrong)
         }
+        new
     }
     fn went(&self, deepest: u64, who: impl FnOnce() -> String) {
         let mut most = self.deepest.lock().expect("nobody panics with it");
@@ -1014,12 +1018,13 @@ fn nobody_waits_beside_a_mistake() {
         let [program] = &all[..] else {
             panic!("there is one `{AGAIN}`")
         };
-        let mut test = Stumbles::new(1);
+        let together = Together::default();
+        let mut test = together.machine(1);
         let its = test.looks_at(program, Stumble::NoMemory, 0);
         let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
         let mut faults = (its.kinds.iter()).filter(|turns| turns.kind.doing == Doing::Fault);
         let first = faults.next().expect("it touches a page").first;
-        test.is_wrong.store(true, Relaxed);
+        together.is_wrong.store(true, Relaxed);
         // It lacks a page and waits for somebody who ends it, and nobody will.
         let place = Spots::Late(first);
         let ran = test.stumble(program, Stumble::NoMemory, place, &mut Budget::of_one_in(1));

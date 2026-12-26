@@ -6,8 +6,10 @@ carrick_wire::mistakes! {
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
     /// A test has found what is wrong, and goes on waiting for a program that never ends.
-    OneMistakeIsntEnough => ["carrick-ladder gets_on::tests::nobody_waits_in_vain" says "it is wrong anyway",
-        "carrick-ladder nobody_waits_beside_a_mistake" says "it still ran for 30s without a call or a fault"] only_waits 1;
+    OneMistakeIsntEnough => ["carrick-ladder gets_on::tests::nobody_waits_in_vain" says "it is wrong anyway"];
+    /// One of the machines beside each other has found it, and doesn't tell the others.
+    ItKeepsItToItself => ["carrick-ladder nobody_waits_beside_a_mistake"
+        says "it still ran for 30s without a call or a fault"] only_waits 1;
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -175,10 +177,13 @@ carrick_wire::mistakes! {
     /// Somebody mends a word in a document. A program that names it counts as changed too, and because nobody knows what that one
     /// decides, each mistake is tried.
     WhoeverReadsHasChanged => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
-        says "after a change of docs/the-design.md"];
+        says "after a change of docs/told.md"];
     /// A test runs a program, and that reads a document. The document changes, and what the test notices is left out.
     NobodyAsksWhoRunsIt => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of docs/told.md"];
+    /// A source reads a document, and has a test of its own. That one counts, and nobody knows that others use this source too.
+    ItsOwnTestsAreAll => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of docs/helped.md"];
     /// One pull request in a batch changes the lock file. So everything is in reach, and nobody hears that another one left a
     /// mistake out.
     ABatchIsOneChange => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
