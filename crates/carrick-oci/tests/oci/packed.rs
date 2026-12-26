@@ -540,6 +540,29 @@ fn a_pack_that_was_interrupted_isnt_used() {
     }
 }
 
+/// Forces the order behind #5142: the child's input closes while it is paused in `say` at the first `Unpacks`, before
+/// `SIGKILL` stops that thread. It must not unwind and delete the half-written file that a killed process leaves behind.
+#[test]
+fn closing_input_while_packing_keeps_the_half() {
+    if let Some(folder) = that_folder() {
+        return packs(&folder);
+    }
+    let registry = Registry::new();
+    registry.add("a", "1", &two_layers());
+    let folder = Folder::new();
+    let store = Store::open(folder.path()).unwrap();
+    drop(pull(&store, &registry, "a:1").unwrap());
+    let test = "packed::closing_input_while_packing_keeps_the_half";
+    let mut other = Other::new(test, &folder, &registry.name("a:1"));
+    let step = other.step();
+    assert!(is_packing(&step), "expected a packing step, got {step}");
+    other.close_input_and_wait();
+    let there = folder.files("packed");
+    let named = there.iter().filter(|it| !it.ends_with(".lock")).count();
+    assert_eq!(named, 0, "half of it has a name, at {step}");
+    assert_eq!(folder.files("partial").len(), 1, "{step}");
+}
+
 /// Three processes die one after the other while they pack the same image. Each has deleted what the one before has left.
 #[test]
 fn whoever_packs_next_deletes_the_half() {
