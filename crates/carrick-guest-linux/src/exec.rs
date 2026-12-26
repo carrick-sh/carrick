@@ -253,6 +253,14 @@ fn bring<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    if wrong!(AnExecTakesASpare) {
+        drop(
+            S::memory()
+                .frames
+                .take(&mut by.cx.at)
+                .or(Err(Errno::ENOMEM))?,
+        )
+    }
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;

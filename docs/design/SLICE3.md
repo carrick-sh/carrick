@@ -233,9 +233,9 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 **And one image of our own,** `yardstick`, that a test builds from a folder and from layers (`src/yardstick.rs`). It has links in chains and circles, hard links, an unreadable file, scripts, a folder with several thousand names, names of 255 bytes, and names that aren't UTF-8. In its folder form everybody's owner is whoever built it, and it can read everything, or it couldn't be packed. A Mac's file system can't hold all of these names in a folder, so there the test builds it with `Packer` alone.
 
-**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong. `scripts/official-images.sh` runs all tests that need these images, and no other command does. The night runs it. **No arm64 machine has run their programs on carrick yet.** The records for arm64 are real Linux's. GitHub's arm64 machines have no virtual machines, and an image becomes one archive with Docker's help, which a Mac may not have. A Mac without Docker needs the folder `archives` of an arm64 Linux with Docker where the script's first two tests have run, below the folder that `CARRICK_IMAGES` names. The archives' names come from the images' digests, so nobody has to rename them. Then `official-images.sh` runs the programs there on carrick. Once the ladder lets `carrick-oci` put the layers together, a Mac needs only the registry.
+**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong. `scripts/official-images.sh` runs all tests that need these images, and no other command does. The night runs it. **On arm64 only a Mac runs their programs on carrick,** and only by hand: 3.13 says what has run there. The records for arm64 are real Linux's. GitHub's arm64 machines have no virtual machines. The tests put an image's layers together with `carrick-oci`, as carrick does for whoever runs an image, so a Mac needs only the registry, and no Docker. Whether Docker puts them together the same way is a question of its own: `crates/carrick-oci/tests/oci/docker.rs` compares the two on Linux.
 
-**Before 3.8 can pack layers,** 3.6 already needs Debian's `true`. So 3.0 also keeps each image as one archive, from `docker export`. As soon as 3.2 has landed, somebody unpacks it on Linux, as root, and `Image::pack` makes the packed file from that folder. `Image::open` reads that on any machine, also on a Mac: the file belongs to a CPU, and not to a host. It has root as everybody's owner, which doesn't matter yet. When 3.8 has landed, all of this goes.
+**Before 3.8 could pack layers,** 3.0 kept each image as one archive, from `docker export`, and the tests packed that. Nothing does this any more: 3.8's own way has taken its place.
 
 **arm64 is traced too,** in both images, on 7.0 *(traced, <https://github.com/carrick-sh/carrick/issues/4805#issuecomment-8038138377>)*. In the place of `access`, `stat`, `dup2`, `pipe` and `fork` it has `faccessat`, `newfstatat`, `dup3`, `pipe2` and `clone`. Three things differ otherwise:
 
@@ -844,6 +844,8 @@ pub(crate) struct Next(pub Position);
 | `PageCopied` | only pages that it writes |
 | `Fault` | the number for each of the programs above, after section 4, item 1 |
 
+**Where the budget is held.** `a_start_costs_exactly_this` has all five for a start of our own `costs`, on one CPU and on two, and every pull request runs it. `what_a_start_costs` has them for programs of Debian, and runs at night, because those come from a registry.
+
 **What has to be cached to stay under Docker's time? Nothing new.** The image's pages are already in the machine's memory, and each start maps the same ones. *What I'd not build without a measurement:* a parsed form of the program's head (reading it is one look at a page that is there), and page tables that several programs share.
 
 **How a program is loaded.** `Program::parse` wants the whole file in one slice (`crates/carrick-linux-abi/src/program.rs`). Now it gets the head, and says what it wants mapped:
@@ -1440,17 +1442,19 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 **Where each of these is tested.** The images come from a registry the first time, and no check may depend on somebody else's server. So whatever needs one is ignored in an ordinary run: `cargo test -p carrick-ladder --test images --test slice3 -- --include-ignored` runs it.
 
-| What | Test |
-|---|---|
-| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` |
-| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT` | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` |
-| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` |
-| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` |
-| Two containers on one image | `a_neighbour_is_killed` |
-| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` |
-| 2,000 starts | `nothing_is_left_of_two_thousand_starts` |
-| The counts | `what_a_start_costs`. How many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest |
-| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` |
+"Both" means that all of it has passed on x86-64 with KVM and on an M4 with macOS 27. On the M4 that was `--test images` with all that is ignored, at `f883953088`: 17 passed, in 18 seconds, with nothing beside it.
+
+| What | Test | Has run on |
+|---|---|---|
+| The demonstration, 1,000 times, on a quiet host and beside 16 busy threads | `debians_line_a_thousand_times` and three more in `tests/images/closing.rs` | both |
+| Pipelines, `$(...)`, loops, `(exit 3)`, `trap … EXIT`, each byte that goes through a pipe, and standard error | the cases `debian-lines` and `alpine-lines`, in `tests/slice3.rs` | x86-64 only |
+| What needs a handler: `command & wait`, `command & wait $!`, `trap '…' INT` | `lines_that_need_a_handler` | both |
+| A megabyte for `sort`, in three ways | `a_megabyte_is_sorted` | both |
+| Two containers on one image | `a_neighbour_is_killed` | both |
+| Other code at one address | `two_programs_with_other_code_take_turns`, with our own `by_turns` | both |
+| 2,000 starts | `nothing_is_left_of_two_thousand_starts` | both |
+| The counts | `a_start_costs_exactly_this`, for a program of ours, in every run. `what_a_start_costs`, for Debian's: how many pages an ordinary program touches depends on which `memcpy` glibc chooses for the CPU, so the test tells it to take the plainest | both; the first one on x86-64 with KVM and on our own arm64 CPU |
+| The times | `against-docker starts debian-true debian-pipeline alpine-pipeline` | an M4, below |
 
 **The times on an M4,** as how many times as long carrick took as Docker, at `1fdce3f0c3`. Two runs, each the median of ten turns on each side. x86-64 on a real machine isn't measured yet:
 
@@ -1463,7 +1467,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 *For orientation only:* on one busy x86-64 machine without a container, the best of many rounds of fork, `execve`, exit and wait took 226 µs for an empty static program, 340 for an empty dynamic one, 349 for `true`, 399 for `dash -c :` and 531 for `seq` *(asked)*.
 
-*Tests:* all of this is tests. *Planted:* slice 2's `AHandlerIsForgotten`, which a pipeline must notice too; and the runner gets a record with a wrong line, and must say so.
+*Tests:* all of this is tests. *Planted:* `ChildrenEndUnheard`, which `lines_that_need_a_handler` notices; `AnExecTakesASpare`, which `a_start_costs_exactly_this` notices; and the runner gets a record with a wrong line, and must say so. Slice 2's `AHandlerIsForgotten` was meant here too. But it's only about handlers for faults, and none of these lines has one.
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 

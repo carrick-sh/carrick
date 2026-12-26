@@ -13,6 +13,8 @@ carrick_wire::mistakes! {
     AnExecForgetsTheStackLimit => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
     /// However small the stack limit is, 128 KiB of strings fit onto the new stack.
     ASmallStackHoldsAll => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
+    /// Each `execve` takes a frame too many, and gives it back at once. Nothing is lost, and no program can tell.
+    AnExecTakesASpare => ["carrick-ladder a_start_costs_exactly_this" says "25 rounds of exec on 1 CPUs"];
     /// A program is killed when the next one is all there but for its first step. That one's memory never comes back.
     AKilledExecKeepsItsNewSpace => ["carrick-ladder a_kill_ends_an_exec_at_each_wait" says "frames are out"];
     /// The thread is called as its new program before that one is there. If there never is one, the old program has the name.
