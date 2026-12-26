@@ -75,7 +75,13 @@ fn sh(image: &Image, line: &str) -> LaunchSpec {
     run(image, &["sh", "-c", line])
 }
 fn run(image: &Image, words: &[&str]) -> LaunchSpec {
-    let container = Container::new(image.clone()).command(words.iter().copied());
+    run_with(image, words, &[])
+}
+/// And with these variables.
+fn run_with(image: &Image, words: &[&str], env: &[&str]) -> LaunchSpec {
+    let mut container = Container::new(image.clone()).command(words.iter().copied());
+    let env = env.iter().map(|one| one.as_bytes().to_vec());
+    container.env.extend(env);
     LaunchSpec {
         stdout: ALL,
         stderr: ALL,
@@ -522,7 +528,18 @@ struct Line {
     x86_64: Option<Cost>,
     aarch64: Option<Cost>,
 }
-/// The image has a digest, and there is one CPU, so each number is the same each time. They are what `DESIGN.md`, section 7, "Speed",
+/// glibc has its `memcpy` and the like several times, for older and newer CPUs, each in another page. So how many pages a program touches
+/// would depend on the CPU that it runs on: with AVX hidden, perl had 559 faults and not 554. With this each CPU takes the plainest. The manual
+/// of glibc has it under "Hardware Capability Tunables".
+fn the_plainest() -> &'static str {
+    match host() {
+        TargetArch::X86_64 => {
+            "GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX2,-AVX,-ERMS,-FSRM,-BMI2,-SSSE3,-SSE4_1,-SSE4_2"
+        }
+        TargetArch::Aarch64 => "GLIBC_TUNABLES=glibc.cpu.name=generic",
+    }
+}
+/// The image has a digest, there is one CPU, and each C library takes [`the_plainest`]. So each number is the same each time. They are what `DESIGN.md`, section 7, "Speed",
 /// and `SLICE3.md`, 3.6, ask for:
 ///
 /// - Whoever opens a file of the image and reads it pays for the calls, and for nothing else. A megabyte takes no page fault and no
@@ -582,7 +599,7 @@ const COSTS: [Line; 8] = [
         does: "seq 1000 > /dev/null",
         x86_64: Some(Cost {
             calls: 50,
-            faults: 169,
+            faults: 168,
             flushes: 6,
             copied: 11,
             frames: 37,
@@ -593,7 +610,7 @@ const COSTS: [Line; 8] = [
         does: "head -c 10 /usr/bin/perl > /dev/null",
         x86_64: Some(Cost {
             calls: 55,
-            faults: 179,
+            faults: 181,
             flushes: 6,
             copied: 11,
             frames: 38,
@@ -604,7 +621,7 @@ const COSTS: [Line; 8] = [
         does: "head -c 1000000 /usr/bin/perl > /dev/null",
         x86_64: Some(Cost {
             calls: 420,
-            faults: 179,
+            faults: 181,
             flushes: 6,
             copied: 11,
             frames: 38,
@@ -615,10 +632,10 @@ const COSTS: [Line; 8] = [
         does: "PERL_HASH_SEED=0 perl -e 1",
         x86_64: Some(Cost {
             calls: 172,
-            faults: 554,
+            faults: 559,
             flushes: 10,
             copied: 32,
-            frames: 118,
+            frames: 120,
         }),
         aarch64: None,
     },
@@ -632,7 +649,8 @@ fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> u64 {
         // Both numbers have as many digits, and so have all that the shell counts with.
         let (from, to) = (1_000, 1_000 + rounds);
         let line = format!("i={from}; while [ $i -lt {to} ]; do {does_it}; i=$((i+1)); done");
-        let output = does(&machine, sh(image, &line));
+        let shell = run_with(image, &["sh", "-c", &line], &[the_plainest()]);
+        let output = does(&machine, shell);
         let end = status(output.end);
         assert_eq!(end, RecordStatus::Exited(0), "{line}: {output:?}");
         stop(machine)
