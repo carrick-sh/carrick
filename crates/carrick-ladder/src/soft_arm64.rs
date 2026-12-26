@@ -107,10 +107,16 @@ pub const RUN: [Part; 7] = [
     },
 ];
 /// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
-pub const NOT_YET: [(TestFile, &str); 1] = [(
-    ladder("kernel_times"),
-    "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
-)];
+pub const NOT_YET: [(TestFile, &str); 2] = [
+    (
+        ladder("kernel_times"),
+        "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
+    ),
+    (
+        ladder("images"),
+        "it runs a thousand pipelines of two images, so it needs a part of its own, and `checks.yml` has none for it yet (#5051)",
+    ),
+];
 
 /// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.
 ///
@@ -244,7 +250,6 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fits"),
     ladder("frames"),
     ladder("habits"),
-    ladder("images"),
     ladder("inputs"),
     ladder("interface"),
     ladder("jobs"),

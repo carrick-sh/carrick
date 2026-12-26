@@ -8,8 +8,8 @@ use carrick_ladder::{
     gets_on::{GetsOn, Limits, Work},
     images::Official,
     native::RecordStatus,
-    programs::{self, HANDLERS_RUN, TargetArch},
-    run::{last_words, launch, status, watched},
+    programs::{self, Case, HANDLERS_RUN, TargetArch},
+    run::{last_words, launch, launch_case, status, watched},
     toy::InUse,
 };
 use carrick_linux::{Container, Image};
@@ -69,9 +69,11 @@ fn stop(machine: Machine) -> Counts {
     assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
     counts
 }
+fn host() -> TargetArch {
+    TargetArch::host().expect("one of our two CPUs")
+}
 fn packed(image: Official) -> Image {
-    let arch = TargetArch::host().expect("one of our two CPUs");
-    image.packed(arch).unwrap_or_else(|why| panic!("{why}"))
+    image.packed(host()).unwrap_or_else(|why| panic!("{why}"))
 }
 /// This line in the image's own shell.
 fn sh(image: &Image, line: &str) -> LaunchSpec {
@@ -105,7 +107,8 @@ fn says(output: &Output, want: &Said<'_>, what: &str) {
     };
     assert_eq!(said, *want, "{what}")
 }
-/// Waits for its end, for as long as the machine gets on. A slow machine is no mistake, however busy its host is.
+/// Waits for its end, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program that
+/// asks for something that nobody has written may ask for it again and again, so that one is over at once.
 #[track_caller]
 fn ends(machine: &Machine, running: Running) -> Output {
     let work = || {
@@ -126,6 +129,10 @@ fn ends(machine: &Machine, running: Running) -> Output {
         if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
             let why = last_words(machine.give_up());
             panic!("the machine still ran {stuck}. {why}")
+        }
+        if machine.count_so_far(Count::UnknownCall) != 0 {
+            let why = last_words(machine.give_up());
+            panic!("a program makes a call that nobody has written. {why}")
         }
     }
     let output = waits.join().unwrap_or_else(|panic| resume_unwind(panic));
@@ -217,14 +224,16 @@ const LINES: [(&str, u8, &str); 11] = [
 ];
 /// The first line of Debian's `/etc/passwd`.
 const ROOT: &str = "root:x:0:0:root:/root:/bin/bash\n";
-/// And what both do with one. Without it, dash and Alpine's shell never hear of a child that ends while they wait in the
-/// background's way.
+/// And what both do with one. `wait` sleeps in `rt_sigsuspend` until SIGCHLD has a handler that ran, in dash and in Alpine's shell.
 const WITH_A_HANDLER: [(&str, u8, &str); 3] = [
     ("true & wait $!; echo $?", 0, "0\n"),
     ("seq 3 & wait", 0, "1\n2\n3\n"),
-    (A_TRAP, 0, "hi\nafter\n"),
+    (
+        "trap 'echo hi' INT; kill -INT $$; echo after",
+        0,
+        "hi\nafter\n",
+    ),
 ];
-const A_TRAP: &str = "trap 'echo hi' INT; kill -INT $$; echo after";
 
 /// Alpine's root has another shell in its `/etc/passwd`.
 fn in_this(image: Official, out: &str) -> String {
@@ -240,13 +249,15 @@ fn all_say(lines: &'static [(&str, u8, &str)]) {
             for cpus in [1, 2] {
                 let machine = machine(cpus);
                 for &(line, code, out) in lines {
+                    let what = format!("`{line}` in {official:?} on {cpus} CPUs");
+                    // A test that fails shows how far it came.
+                    eprintln!("{what}");
                     let output = does(&machine, sh(&image, line));
                     let want = Said {
                         end: RecordStatus::Exited(code),
                         out: &in_this(official, out),
                         err: "",
                     };
-                    let what = format!("`{line}` in {official:?} on {cpus} CPUs");
                     says(&output, &want, &what)
                 }
                 stop(machine);
@@ -258,14 +269,10 @@ fn all_say(lines: &'static [(&str, u8, &str)]) {
 fn a_shells_lines() {
     all_say(&LINES)
 }
-/// `HANDLERS_RUN` says whether these have to be right already. If it says no, the last one shows that it's still true: whoever
-/// makes handlers run turns it over in the same pull request, or this fails.
+/// Red until handlers run and `rt_sigsuspend` is written: pull request #5034, for #4825. Nothing else in this file needs them.
 #[test]
 fn lines_that_need_a_handler() {
-    if HANDLERS_RUN {
-        return all_say(&WITH_A_HANDLER);
-    }
-    all_say(&[(A_TRAP, 0, "after\n")])
+    all_say(&WITH_A_HANDLER)
 }
 
 /// A bit more than a megabyte: numbers in no order, a line each. The same ones every time.
@@ -356,7 +363,7 @@ fn a_megabyte_is_sorted() {
 
 /// What the ones do that are killed: they wait, they compute, and their children come and go.
 const KILLED: [&str; 3] = [
-    "echo here; cat",
+    "echo here; sort",
     "echo here; while :; do :; done",
     "echo here; while :; do seq 1000 | sort -rn | head -3; done",
 ];
@@ -441,59 +448,215 @@ fn nothing_is_left_of_two_thousand_starts() {
     })
 }
 
+/// Two programs have different code at the same address, from other pages of one image. They take turns 100,000 times, and each runs
+/// its own. On one CPU they follow each other there, and on two they change CPUs too.
+#[test]
+fn different_code_at_one_address() {
+    const TURNS: u32 = 100_000;
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            let mut listed = programs::slice_2(host());
+            let listed = listed.find(|case| case.name == "by_turns");
+            let case = Case {
+                args: &["100000"],
+                ..*listed.expect("it is on the list")
+            };
+            let output = does(&machine, launch_case(&case));
+            let out = format!(
+                "right answers of this program: {TURNS}\nright answers of the other one: {TURNS}\n"
+            );
+            let want = Said {
+                end: RecordStatus::Exited(0),
+                out: &out,
+                err: "",
+            };
+            says(&output, &want, &format!("on {cpus} CPUs"));
+            stop(machine);
+        }
+    })
+}
+/// What one round of a shell's loop costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    calls: u64,
+    faults: u64,
+    flushes: u64,
+    copied: u64,
+    frames: u64,
+}
+/// A line of Debian's shell, and what it costs on each of our CPUs. `None` if nobody has asked that CPU yet.
+struct Line {
+    does: &'static str,
+    x86_64: Option<Cost>,
+    aarch64: Option<Cost>,
+}
+/// The image has a digest, and there is one CPU, so each number is the same each time. They are what `DESIGN.md`, section 7, "Speed",
+/// and `SLICE3.md`, 3.6, ask for:
+///
+/// - Whoever opens a file of the image and reads it pays for the calls, and for nothing else. A megabyte takes no page fault and no
+///   frame more than 10 bytes.
+/// - An `execve` has the same flushes whatever the program's size. Each `mprotect` of what the program has written is one more, and so
+///   is each page that it reads first and writes later. perl has two more of each than the others here.
+/// - A program's own arguments cost nothing here.
+/// - Frames are for what a program writes, and for its tables, its lists and its stack. perl writes more, and it has more libraries.
+///
+/// A `fork` is in all of them but the first, and `(:)` has nothing else.
+const COSTS: [Line; 8] = [
+    Line {
+        does: "read x < /etc/passwd",
+        x86_64: Some(Cost {
+            calls: 40,
+            faults: 0,
+            flushes: 0,
+            copied: 0,
+            frames: 0,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "(:)",
+        x86_64: Some(Cost {
+            calls: 8,
+            faults: 27,
+            flushes: 11,
+            copied: 10,
+            frames: 23,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "/bin/true",
+        x86_64: Some(Cost {
+            calls: 36,
+            faults: 135,
+            flushes: 6,
+            copied: 11,
+            frames: 35,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "/bin/true 1 2 3",
+        x86_64: Some(Cost {
+            calls: 36,
+            faults: 135,
+            flushes: 6,
+            copied: 11,
+            frames: 35,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "seq 1000 > /dev/null",
+        x86_64: Some(Cost {
+            calls: 50,
+            faults: 169,
+            flushes: 6,
+            copied: 11,
+            frames: 37,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "head -c 10 /usr/bin/perl > /dev/null",
+        x86_64: Some(Cost {
+            calls: 55,
+            faults: 179,
+            flushes: 6,
+            copied: 11,
+            frames: 38,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "head -c 1000000 /usr/bin/perl > /dev/null",
+        x86_64: Some(Cost {
+            calls: 420,
+            faults: 179,
+            flushes: 6,
+            copied: 11,
+            frames: 38,
+        }),
+        aarch64: None,
+    },
+    Line {
+        does: "PERL_HASH_SEED=0 perl -e 1",
+        x86_64: Some(Cost {
+            calls: 172,
+            faults: 554,
+            flushes: 10,
+            copied: 32,
+            frames: 118,
+        }),
+        aarch64: None,
+    },
+];
 /// So many rounds, in the shell, on one CPU, where nothing depends on who is faster. What twice as many cost more is what so many
 /// cost.
-fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> f64 {
+fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> u64 {
     const ROUNDS: u64 = 100;
     let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
         let machine = machine(1);
-        let line = format!("i=0; while [ $i -lt {rounds} ]; do {does_it}; i=$((i+1)); done");
+        // Both numbers have as many digits, and so have all that the shell counts with.
+        let (from, to) = (1_000, 1_000 + rounds);
+        let line = format!("i={from}; while [ $i -lt {to} ]; do {does_it}; i=$((i+1)); done");
         let output = does(&machine, sh(image, &line));
-        assert_eq!(status(output.end), RecordStatus::Exited(0), "{line}");
+        let end = status(output.end);
+        assert_eq!(end, RecordStatus::Exited(0), "{line}: {output:?}");
         stop(machine)
     });
+    let does_it = does_it.to_owned();
     move |what| {
-        let [some, twice] = [&some, &twice].map(|all| all.kernel[what as usize] as f64);
-        (twice - some) / ROUNDS as f64
+        let [some, twice] = [&some, &twice].map(|all| all.kernel[what as usize]);
+        let more = twice - some;
+        assert_eq!(
+            more % ROUNDS,
+            0,
+            "{does_it}: not each round costs the same {what:?}"
+        );
+        more / ROUNDS
     }
 }
-const COUNTS: [Count; 18] = [
-    Count::Call,
-    Count::HandlerMissed,
-    Count::Fault,
-    Count::Switch,
-    Count::Wake,
-    Count::Request,
-    Count::Doorbell,
-    Count::Reply,
-    Count::Flush,
-    Count::PageCopied,
-    Count::FrameOut,
-    Count::FrameBack,
-    Count::PieceOut,
-    Count::StackOut,
-    Count::StackBack,
-    Count::Copy,
-    Count::FrameUnused,
-    Count::ListCopied,
-];
 #[test]
 fn what_a_start_costs() {
     alone(|| {
         let debian = packed(Official::Debian);
-        for line in [
-            "read x < /etc/passwd",
-            "(:)",
-            "/bin/true",
-            "/bin/true 1 2 3",
-            "seq 1000 > /dev/null",
-            "/usr/bin/perl -e 1",
-        ] {
-            let each = each_round(&debian, line);
-            eprintln!("{line}");
-            for what in COUNTS {
-                eprintln!("    {what:?} {}", each(what))
+        let mut wrong = Vec::new();
+        for line in COSTS {
+            let each = each_round(&debian, line.does);
+            for nothing in [
+                Count::Request,
+                Count::Doorbell,
+                Count::Reply,
+                Count::FrameUnused,
+            ] {
+                assert_eq!(each(nothing), 0, "{nothing:?} for {}", line.does)
+            }
+            assert_eq!(
+                each(Count::FrameBack),
+                each(Count::FrameOut),
+                "{}",
+                line.does
+            );
+            let costs = Cost {
+                calls: each(Count::Call),
+                faults: each(Count::Fault),
+                flushes: each(Count::Flush),
+                copied: each(Count::PageCopied),
+                frames: each(Count::FrameOut),
+            };
+            let listed = match host() {
+                TargetArch::X86_64 => line.x86_64,
+                TargetArch::Aarch64 => line.aarch64,
+            };
+            if listed != Some(costs) {
+                wrong.push(format!(
+                    "`{}` costs {costs:?}, and the list says {listed:?}",
+                    line.does
+                ))
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"))
     })
 }
