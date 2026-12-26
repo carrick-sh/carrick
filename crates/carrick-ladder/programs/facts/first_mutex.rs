@@ -5,6 +5,7 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
     "first_mutex",
     &[Facts {
         due: Due::With(Slice(4)),
+        may_miss: &[FUTEX],
         ..Facts::of(Case::plain("first_mutex"))
     }],
 );
