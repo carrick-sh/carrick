@@ -166,7 +166,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`arch_prctl`, only on x86-64:** Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL.
 
-- **`prctl`:** `PR_SET_NAME` and `PR_GET_NAME`: what the thread is called, at most 15 bytes. A new program has the last part of the path that somebody has run, and a script has its own, not its interpreter's. A child has its parent's. `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. It belongs to the memory, so a parent and its child of `vfork` have it together, until the child has become another program. A process that has ended keeps what it was at its end, whatever others in the same memory set after that (Linux 6.12: `vforks` with `others`). Nobody writes a core file yet, whatever it says. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: once a process has said that no program gives it more rights, it can't take that back, and its children and all later programs have it too. It changes nothing yet, because no program gets rights from its file here. Every other operation is EINVAL and is counted, also those that Linux knows.
+- **`prctl`:** What a process says about itself, and what it asks: the operations in the table below. EINVAL for every other one. Those that Linux knows are counted, and so is every number below 1000, because a later Linux may know it.
 
 - **`rt_sigaction`:** It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
 
@@ -255,6 +255,29 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`exit_group`:** All of it.
 
 **Every other call answers ENOSYS.**
+
+**What `prctl` can do.** A child has what its parent has said, and so has the next program after `execve`, unless it
+says otherwise here. That is as on Linux.
+
+Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and `PR_SET_MDWE`. So a parent and its child of
+`vfork` have them together, until the child has become another program (Linux 6.12: `vforks`, `new_code`).
+
+| Operation | What it does |
+|---|---|
+| `PR_SET_NAME` `PR_GET_NAME` | What the thread is called, at most 15 bytes. A new program has the last part of the path that somebody has run, and a script has its own, not its interpreter's. A child has its parent's |
+| `PR_SET_DUMPABLE` `PR_GET_DUMPABLE` | Whether the process may leave a core file. After `execve` it may. A process that has ended keeps what it was at its end, whatever others in the same memory say after that (Linux 6.12: `vforks` with `others`). Nobody writes one yet |
+| `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the process more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
+| `PR_SET_CHILD_SUBREAPER` `PR_GET_CHILD_SUBREAPER` | Orphans from below come to this process, and not to process 1. A child doesn't have it, and the next program does |
+| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when its parent ends. A child doesn't have it, and the next program does |
+| `PR_SET_KEEPCAPS` `PR_GET_KEEPCAPS` | Whether the process keeps its capabilities as another user. It's forgotten after `execve`. Nothing goes by it, because nobody can become another user yet |
+| `PR_GET_SECUREBITS` | The same as a bit. No other bit can be set |
+| `PR_CAPBSET_READ` | Which capabilities a program may ever have: the 14 that Docker gives a container. Every program is root, and has all of them |
+| `PR_CAP_AMBIENT` | The set is empty, and stays so. To raise one is EPERM, because no process can pass one on yet |
+| `PR_SET_TIMERSLACK` `PR_GET_TIMERSLACK` | It remembers how late timers may come. They are always as exact as they can be |
+| `PR_SET_TIMING` `PR_GET_TIMING` | Only 0, as on Linux |
+| `PR_SET_THP_DISABLE` `PR_GET_THP_DISABLE` | It remembers whether the process wants no huge pages, and nothing goes by it. EINVAL for the flag that Linux has since 6.18, and that is counted |
+| `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. With `PR_MDWE_NO_INHERIT` that is only for the memory that the process has: neither a child nor the next program has it. For `execve`, see "Different on purpose" |
+| `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any. A call that is refused changes nothing. On Linux 6.12 it does if the time isn't one of the three, such as 3 or 2^32: that is EINVAL, and a thread that has said neither "early" nor "late" hears "late" from then on |
 
 ## Container images
 
@@ -458,6 +481,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the process may not have so many addresses or so much data, `execve` answers ENOMEM and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process.
   *Why:* This is kinder than Linux on purpose. Whoever asked hears of it, and can do something else.
 
+- **`execve` in a process that gets no new code** (`PR_SET_MDWE` with 1).
+  If a part of the new program can be written and run, `execve` answers EACCES and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process.
+  *Why:* The same.
+
 - **The stack goes past the limit for addresses.**
   `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV. If a program moves pages out of the stack with `mremap`, to a place that it names right below the stack, all of the stack may count.
   *Why:* The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has. And we tell such pages from the stack only by where they are.
@@ -482,9 +509,17 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here.
   *Why:* A pipe that has nothing in it isn't readable.
 
+- **An answer whose end is in a bad address, on arm64.**
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl` and `FIONREAD` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
+
 - **A child gets both ends of a new pipe, or neither.**
   On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads.
   *Why:* Both files get their numbers in one step.
+
+- **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
+  16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
+  *Why:* With thousands of children nobody else could do anything meanwhile.
 
 - **A long `mmap` over old memory, or a long `mprotect`, that another thread sees.**
   It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks. No program can see it yet, because there are no threads.
@@ -627,6 +662,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **No time slices.**
   A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits with it, and is the next one after that. Linux gives each of them a turn. This goes away with time slices, in slice 4.
 
+- **Code from a pipe.**
+  An `mmap` that wants to run what a pipe has says ENODEV, because a pipe has no pages. So does Linux 6.12. Linux 7.0 says EPERM. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
+
 - **A wrong path when no number is free.**
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
@@ -716,9 +754,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **A wake where nobody can write.**
   `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG` answers 0 in a page of the program's own memory that it can only read. Linux 6.12 says EFAULT. Nobody can have a lock there.
-
-- **An answer that is half in a bad address.**
-  `wait4` with its status, `time`, `gettimeofday` with its seconds, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)).
 
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.

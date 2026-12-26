@@ -649,6 +649,65 @@ fn programs_from_the_manuals() {
     })
 }
 
+/// A process ends, and 3,000 children get another parent, and most of them a signal. The kernel counts its steps in each hold of its one
+/// lock, and stops if there are too many. Meanwhile some children begin to want the signal, and others don't want it any more.
+///
+/// Whether they meet their parent's end is up to the CPUs. The scenarios of `exits.rs` in `carrick-kernel` force every order.
+#[test]
+fn three_thousand_hear_of_one_end() {
+    const SAYS: &str = "thousands want a signal
+  died of it, or asked too late 2000
+  wanted none any more 1000
+  all others 0
+";
+    let case = Case {
+        args: &["thousands"],
+        ..Case::plain("heirs")
+    };
+    alone(move || {
+        for cpus in [1, 4] {
+            let machine = machine(cpus, 1 << 30);
+            let running = machine.run(launch_case(&case)).expect("a launch");
+            let output = running.wait_with_output().expect("it runs");
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(said, SAYS, "on {cpus} CPUs: {:?}", output.end);
+            assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
+            stop(machine);
+        }
+    })
+}
+
+/// An orphan has a thousand processes above it, and goes to process 1, or to one that is halfway up or nearly at the top. However far that is,
+/// no hold of the kernel's lock is too long.
+#[test]
+fn an_orphan_goes_a_long_way_up() {
+    const SAYS: &str = "whose child an orphan is, 0 for the one above them all
+  nobody wants it 0
+  number 1 does 1
+  number 1 does, and one half the way up 500
+  number 1 says so once all are there 1
+  and takes it back then 0
+";
+    let case = Case {
+        args: &["deep"],
+        ..Case::plain("nested")
+    };
+    alone(move || {
+        for cpus in [1, 2, 4] {
+            let machine = machine(cpus, 1 << 30);
+            let running = machine.run(launch_case(&case)).expect("a launch");
+            let output = running.wait_with_output().expect("it runs");
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(
+                said, SAYS,
+                "whose child an orphan is: not as on Linux, on {cpus} CPUs: {:?}",
+                output.end
+            );
+            assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
+            stop(machine);
+        }
+    })
+}
 /// This case, with another input than its own.
 fn gets(case: &Case, stdin: Stdin) -> LaunchSpec {
     LaunchSpec {

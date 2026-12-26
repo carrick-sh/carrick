@@ -1,13 +1,14 @@
 //! What a program can ask about any process in its container: its limits, and where its robust list is. It can change the limits too.
-//! Beside them is what a process says about itself: what it's called, and that no program gives it new rights. And what it says about its
-//! memory: whether that may leave a core file.
+//! Beside them is what a process says about itself: what it's called, that no program gives it new rights, and all that [`Itself`] has. And
+//! what it says about its memory: [`ItsMemory`].
 //!
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
 use carrick_linux_abi::{
-    Dumpable, Errno, Gid, Limit, Limits, MoreRights, Resource, Rlimit, ThreadName, Uid, Word,
+    Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit,
+    ThreadName, Uid, Word,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
@@ -19,7 +20,7 @@ pub(crate) struct About<S: Sys> {
 }
 struct All<S: Sys> {
     limits: Limits,
-    dumpable: Whose<S>,
+    memory: Whose<S>,
     /// Where the list of the locks begins that its thread still has when it ends, as that says itself. Nobody looks there yet: that
     /// comes with the futexes in slice 4. Until then a process has one thread, so what is a thread's is in here once.
     robust_list: Word,
@@ -27,6 +28,7 @@ struct All<S: Sys> {
     name: ThreadName,
     /// Its thread's too. Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
     more_rights: MoreRights,
+    itself: Itself,
 }
 /// What memory a child has.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,13 +39,13 @@ pub(crate) enum Memory {
     /// parent ends that sleep. A signal that it would take itself waits until then.
     Lent,
 }
-/// Whether whoever has a memory may leave a core file. PR_SET_DUMPABLE(2const) says that of a process, but on Linux it belongs to the
-/// memory. So a child of `vfork` changes its parent's too, and one of `fork` has a copy (6.12, x86-64: `vforks`). The processes that are
-/// in one memory have this one together.
+/// What has been said about a memory. The pages of prctl(2) say that of a process, but on Linux it belongs to the memory. So a child of
+/// `vfork` changes its parent's too, and one of `fork` has a copy (6.12, x86-64: `vforks`, `new_code`). The processes that are in one
+/// memory have this one together.
 pub(crate) struct OfTheMemory<S: Sys> {
-    dumpable: Locked<Said, ObjectL, S>,
+    said: Locked<Said, ObjectL, S>,
 }
-struct Said(Dumpable);
+struct Said(ItsMemory);
 impl Law for Said {
     /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -52,39 +54,36 @@ impl<S: Sys> Pooled for OfTheMemory<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> OfTheMemory<S> {
-    /// For a new program, which may leave a core file: execve(2).
+    /// For a new program. What the old one's memory says about it comes later: [`About::begin_again`].
     pub(crate) fn new(
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
     ) -> Result<Ref<Self>, NoMemory> {
-        OfTheMemory::that_says(at, all, Dumpable::Yes)
+        OfTheMemory::that_says(at, all, ItsMemory::FIRST)
     }
     fn that_says(
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
-        dumpable: Dumpable,
+        what: ItsMemory,
     ) -> Result<Ref<Self>, NoMemory> {
-        let dumpable = Locked::new(Said(dumpable));
-        Ref::new(at, all, OfTheMemory { dumpable })
+        let said = Locked::new(Said(what));
+        Ref::new(at, all, OfTheMemory { said })
     }
-    fn now(&self, at: &mut At<'_, SignalsL>) -> Dumpable {
-        self.dumpable.with(at, |said, _| said.0)
-    }
-    fn sets(&self, at: &mut At<'_, SignalsL>, to: Dumpable) {
-        self.dumpable.with(at, |said, _| said.0 = to)
+    fn says<R>(&self, at: &mut At<'_, SignalsL>, says: impl FnOnce(&mut ItsMemory) -> R) -> R {
+        self.said.with(at, |Said(its), _| says(its))
     }
 }
-/// Whose word on core files goes for a process.
+/// Whose word on the memory goes for a process.
 enum Whose<S: Sys> {
     /// Its memory's.
     ItsMemorys(Ref<OfTheMemory<S>>),
     /// It has ended, and has no memory any more. So this is what that said last, whatever others say of it since.
-    ItsOwn(Dumpable),
+    ItsOwn(ItsMemory),
 }
 impl<S: Sys> Whose<S> {
-    fn now(&self, at: &mut At<'_, SignalsL>) -> Dumpable {
+    fn now(&self, at: &mut At<'_, SignalsL>) -> ItsMemory {
         match self {
-            Whose::ItsMemorys(memory) => memory.now(at),
+            Whose::ItsMemorys(memory) => memory.says(at, |its| *its),
             Whose::ItsOwn(last) => *last,
         }
     }
@@ -96,8 +95,8 @@ impl<S: Sys> Whose<S> {
     }
 }
 impl<S: Sys> Law for All<S> {
-    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, and [`ThreadName`] is
-    /// always a good name.
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, [`ThreadName`] is always a
+    /// good name, and what is in [`Itself`] never depends on each other.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for About<S> {
@@ -115,13 +114,15 @@ impl<S: Sys> About<S> {
         memory: Ref<OfTheMemory<S>>,
         name: ThreadName,
         more_rights: MoreRights,
+        itself: Itself,
     ) -> Self {
         let all = All {
             limits,
-            dumpable: Whose::ItsMemorys(memory),
+            memory: Whose::ItsMemorys(memory),
             robust_list: Word::ZERO,
             name,
             more_rights,
+            itself,
         };
         About {
             all: Locked::new(all),
@@ -135,7 +136,13 @@ impl<S: Sys> About<S> {
         } else {
             MoreRights::Allowed
         };
-        About::new(limits, memory, ThreadName::new(&[]), more_rights)
+        About::new(
+            limits,
+            memory,
+            ThreadName::new(&[]),
+            more_rights,
+            Itself::FIRST,
+        )
     }
     /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
     /// real Linux that has its parent's too. So it has the name of whoever has forked. But it has no robust list, whatever its parent has.
@@ -146,10 +153,11 @@ impl<S: Sys> About<S> {
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
-        let (mut limits, its, mut dumpable, list) = self.all.with(at, |all, at| {
-            let its = all.dumpable.memory().clone();
-            (all.limits, its, all.dumpable.now(at), all.robust_list)
+        let (mut limits, its, said, list) = self.all.with(at, |all, at| {
+            let its = all.memory.memory().clone();
+            (all.limits, its, all.memory.now(at), all.robust_list)
         });
+        let mut copy = said.copied();
         let (mut name, mut more_rights) = (self.name(at), self.more_rights(at));
         if wrong!(AChildHasNoName) {
             name = ThreadName::new(&[])
@@ -161,7 +169,7 @@ impl<S: Sys> About<S> {
             limits = Limits::new(first_limit)
         }
         if wrong!(EveryChildMayLeaveACore) {
-            dumpable = Dumpable::Yes
+            copy.dumpable = Dumpable::Yes
         }
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
@@ -170,9 +178,10 @@ impl<S: Sys> About<S> {
         let its = if is_lent || wrong!(ACopyHasItsParentsWord) {
             its
         } else {
-            OfTheMemory::that_says(at, all, dumpable)?
+            OfTheMemory::that_says(at, all, copy)?
         };
-        let child = About::new(limits, its, name, more_rights);
+        let itself = self.itself(at, |itself| *itself).for_a_child();
+        let child = About::new(limits, its, name, more_rights, itself);
         if wrong!(AChildHasItsParentsRobustList) {
             child.sets_robust_list(at, list)
         }
@@ -196,12 +205,14 @@ impl<S: Sys> About<S> {
     pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
         self.limit(at, Resource::LockedMemory).soft
     }
-    pub(crate) fn dumpable(&self, at: &mut At<'_, Top>) -> Dumpable {
-        self.all.with(at, |all, at| all.dumpable.now(at))
-    }
-    pub(crate) fn sets_dumpable(&self, at: &mut At<'_, Top>, to: Dumpable) {
+    /// What the process says about its memory, or somebody else who has that too.
+    pub(crate) fn its_memory<R>(
+        &self,
+        at: &mut At<'_, Top>,
+        says: impl FnOnce(&mut ItsMemory) -> R,
+    ) -> R {
         self.all
-            .with(at, |all, at| all.dumpable.memory().sets(at, to))
+            .with(at, |all, at| all.memory.memory().says(at, says))
     }
     /// Whether another program may give the process more rights than it has.
     pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
@@ -210,10 +221,19 @@ impl<S: Sys> About<S> {
     pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
         self.all.with(at, |all, _| all.more_rights = to)
     }
+    /// What else the process says about itself, or has said.
+    pub(crate) fn itself<R>(
+        &self,
+        at: &mut At<'_, impl Level>,
+        says: impl FnOnce(&mut Itself) -> R,
+    ) -> R {
+        self.all.with(at, |all, _| says(&mut all.itself))
+    }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
         self.all.with(at, |all, at| {
-            let wants = all.dumpable.now(at) == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
+            let wants =
+                all.memory.now(at).dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
             wants && all.limits.of(Resource::Core).soft != Limit(0)
         })
     }
@@ -244,7 +264,7 @@ impl<S: Sys> About<S> {
     pub(crate) fn robust_list_for_another(&self, at: &mut At<'_, Top>) -> Option<Word> {
         // Both at one moment: whoever says that others may look has put away before what they shouldn't see.
         self.all.with(at, |all, at| {
-            let may_look = all.dumpable.now(at) == Dumpable::Yes || wrong!(EverybodyMayLook);
+            let may_look = all.memory.now(at).dumpable == Dumpable::Yes || wrong!(EverybodyMayLook);
             may_look.then_some(all.robust_list)
         })
     }
@@ -258,8 +278,7 @@ impl<S: Sys> About<S> {
         self.all.with(at, |all, _| all.name)
     }
     /// For the next program, which has this name and a new `memory`. The limits stay, getrlimit(2), and so does what the process says about
-    /// new rights. But it may leave a core file again: execve(2). Not so on Linux if it has rights that the old one hadn't, and here no
-    /// program has any of its own.
+    /// new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
     ///
     /// Whoever else is in the old memory keeps what that says.
     pub(crate) fn begin_again(
@@ -270,10 +289,13 @@ impl<S: Sys> About<S> {
     ) {
         // Both at once: nobody else may see the old list because the new program lets everybody look.
         let old = self.all.with(at, |all, at| {
+            let old = all.memory.now(at);
+            let mut next = old.for_another_program();
             if wrong!(ANewProgramLeavesNoCore) {
-                let old = all.dumpable.now(at);
-                memory.sets(at, old)
+                next.dumpable = old.dumpable
             }
+            memory.says(at, |its| *its = next);
+            all.itself = all.itself.for_another_program();
             if !wrong!(ARobustListStays) {
                 all.robust_list = Word::ZERO
             }
@@ -284,10 +306,12 @@ impl<S: Sys> About<S> {
                 all.more_rights = MoreRights::Allowed
             }
             if wrong!(AnExecveSpeaksForTheOldMemory) {
-                all.dumpable.memory().sets(at, Dumpable::Yes);
+                all.memory
+                    .memory()
+                    .says(at, |its| its.dumpable = Dumpable::Yes);
                 return None;
             }
-            Some(mem::replace(&mut all.dumpable, Whose::ItsMemorys(memory)))
+            Some(mem::replace(&mut all.memory, Whose::ItsMemorys(memory)))
         });
         drop(old)
     }
@@ -304,8 +328,8 @@ impl<S: Sys> About<S> {
             if wrong!(TheDeadFollowTheirMemory) {
                 return None;
             }
-            let last = all.dumpable.now(at);
-            Some(mem::replace(&mut all.dumpable, Whose::ItsOwn(last)))
+            let last = all.memory.now(at);
+            Some(mem::replace(&mut all.memory, Whose::ItsOwn(last)))
         });
         drop(old)
     }

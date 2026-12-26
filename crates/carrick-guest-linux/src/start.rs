@@ -2,7 +2,7 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LengthOf, LinuxRegs, NotCopied, Place, PlaceOrNull, Text, Undecided,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
     about::{About, Stays},
     args::not_copied,
     arguments,
@@ -13,11 +13,11 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, MoreRights, Prctl, Resource,
-    Rlimit, RobustList, ThreadName, Tid, UtsText, Utsname, Word, Zero,
+    ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Resource, Rlimit, RobustList, Tid,
+    UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Ref, Sys, Transfer, UserRange};
-use carrick_wire::{Count, Racy, must, wrong};
+use carrick_wire::{Racy, must, wrong};
 use core::ffi::CStr;
 
 arguments! {
@@ -58,78 +58,6 @@ where
         }
         ArchPrctl::Cpuid | ArchPrctl::States | ArchPrctl::ShadowStack => Err(Early::Unwritten),
     }
-}
-arguments! {
-    pub(crate) struct PrctlArgs {
-        operation: Prctl,
-        value: Arg,
-        third: Arg,
-        fourth: Arg,
-        fifth: Arg,
-    }
-}
-/// prctl(2), so far only for what the thread is called, for whether the process may leave a core file, and whether another program may
-/// give it more rights. What the last one doesn't need has to be 0. The others take anything there.
-///
-/// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
-/// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
-pub(crate) fn prctl<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    args: PrctlArgs,
-) -> Result<Answer, Early> {
-    match args.operation.read() {
-        Prctl::Dumpable => Ok(me.about().dumpable(&mut cx.at).into()),
-        Prctl::SetDumpable => {
-            let to = args.value.read().read(Errno::EINVAL)?;
-            me.about().sets_dumpable(&mut cx.at, to);
-            Ok(().into())
-        }
-        Prctl::SetName => {
-            let name = name_at(cx, args.value.read().text())?;
-            me.about().is_called(&mut cx.at, name);
-            Ok(().into())
-        }
-        Prctl::Name => {
-            let name = me.about().name(&mut cx.at);
-            args.value.read().place().put(cx, name)?;
-            Ok(().into())
-        }
-        Prctl::SetNoNewPrivs => {
-            let to: MoreRights = args.value.read().read(Errno::EINVAL)?;
-            let others = [args.third, args.fourth, args.fifth];
-            others.into_iter().try_for_each(|one| zero(one.read()))?;
-            me.about().sets_more_rights(&mut cx.at, to);
-            Ok(().into())
-        }
-        Prctl::NoNewPrivs => {
-            let others = [args.value, args.third, args.fourth, args.fifth];
-            others.into_iter().try_for_each(|one| zero(one.read()))?;
-            Ok(me.about().more_rights(&mut cx.at).into())
-        }
-        Prctl::Another => {
-            if !wrong!(AnotherOperationIsNoGap) {
-                S::count(Count::UnknownCall)
-            }
-            Err(Errno::EINVAL.into())
-        }
-    }
-}
-/// Linux looks at no more bytes than a name can have. So what is behind them may be a hole.
-fn name_at<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ThreadName, NotCopied> {
-    let (mut all, mut len) = ([0; ThreadName::LONGEST], 0usize);
-    while let Some(into) = all.get_mut(len..).filter(|left| !left.is_empty()) {
-        let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
-        let come = come.map_err(|why| not_copied(cx, why))?;
-        if come.contains(&0) && !wrong!(ANameGoesOnBehindItsZero) {
-            break;
-        }
-        len = len.saturating_add(come.len())
-    }
-    Ok(ThreadName::new(&all))
-}
-fn zero(what: Arg) -> Result<(), Errno> {
-    what.read::<Zero>(Errno::EINVAL).map(|_| ())
 }
 arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }

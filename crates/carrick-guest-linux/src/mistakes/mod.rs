@@ -19,6 +19,7 @@ mod memory;
 mod open;
 mod paths;
 mod pipe;
+mod prctl;
 mod process;
 mod read;
 mod regs;
@@ -47,6 +48,7 @@ carrick_wire::mistakes_of!(
     open,
     paths,
     pipe,
+    prctl,
     process,
     read,
     regs,
