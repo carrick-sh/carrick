@@ -1,8 +1,8 @@
 //! The pages of 2 MiB, which a parent and its children may have together.
-use crate::{Counted, PageRef, Sys};
+use crate::{Counted, PageRef, Sys, frames::bury_list, space::Settled};
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
 use carrick_wire::{check, laid_out, must, wrong};
-use core::{hint, marker::PhantomData, ops::Range};
+use core::{hint, marker::PhantomData, mem::ManuallyDrop, ops::Range};
 
 /// How many places a list has.
 pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
@@ -54,12 +54,13 @@ impl<S: Sys> List<S> {
         // SAFETY: as above, and nobody else has a count on it. So nobody gets one either, but from this one.
         Some(unsafe { S::A::window(self.frame).cast().as_mut() })
     }
-    /// The same list for one more space. From now on nobody may write to any of its pages but those that are everybody's, so
+    /// The same list for one more space, which is why nobody may still have to look at any of its pages. From now on nobody may write to any of its pages but those that are everybody's, so
     /// every CPU has to forget that it could before the other space is used (PAGE).
-    pub(crate) fn share(&self) -> List<S> {
-        S::memory().frames.share(self.frame);
+    pub(crate) fn share(list: &Settled<'_, S>) -> List<S> {
+        let frame = list.list().frame;
+        S::memory().frames.share(frame);
         List {
-            frame: self.frame,
+            frame,
             from: PhantomData,
         }
     }
@@ -76,8 +77,8 @@ impl<S: Sys> List<S> {
     /// space has it.
     ///
     /// Bare: places in a list, as a range for a slice.
-    pub(crate) fn names(&mut self, old: &List<S>, places: Range<usize>) {
-        let theirs = old.slots().get(places.clone());
+    pub(crate) fn names(&mut self, old: &Settled<'_, S>, places: Range<usize>) {
+        let theirs = old.list().slots().get(places.clone());
         let ours = self.slots_mut().and_then(|ours| ours.get_mut(places));
         let both = must(ours.zip(theirs), "PAGE: a new list is its space's own");
         for (ours, theirs) in both.0.iter_mut().zip(both.1) {
@@ -91,27 +92,40 @@ impl<S: Sys> Drop for List<S> {
     /// The count itself says who that is. Whoever looked first and let go after that could meet another one who does the same, and
     /// each would leave the pages to the other.
     fn drop(&mut self) {
-        // SAFETY: `new` or `share` got it from a count, and the list goes with it.
-        let count = unsafe { Counted::<S>::from_frame(self.frame) };
-        let empty = |frame| {
-            // SAFETY: that was the last count, so nobody else has the list, and nobody will.
-            let slots: &mut [PageSlot<S>; SLOTS] = unsafe { S::A::window(frame).cast().as_mut() };
+        #[cfg(carrick_planted)]
+        self.goes_wrong();
+        if !S::memory().frames.let_go(self.frame) {
+            return;
+        }
+        let slots = S::A::window(self.frame).cast::<PageSlot<S>>();
+        let pages = (0..SLOTS).filter_map(|place| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a list's place, as `slots` has it"
+            )]
+            // SAFETY: that was the last count, so nobody else has the list, and nobody will. What was counted for the slot goes
+            // with what comes out here, and not with the slot.
+            let page = unsafe { ManuallyDrop::new(slots.add(place).read()) };
+            page.counted().filter(|_| !wrong!(LooksIfItsTheLast))
+        });
+        // SAFETY: as above, and each place is read just before its page comes out.
+        unsafe { bury_list::<S>(self.frame, pages) }
+    }
+}
+#[cfg(carrick_planted)]
+impl<S: Sys> List<S> {
+    /// Two mistakes: the pages go before the count says whose they are.
+    fn goes_wrong(&self) {
+        let is_last = wrong!(LooksIfItsTheLast) && !self.is_shared();
+        if wrong!(TheFirstEmptiesTheList) || is_last {
+            // SAFETY: none. That's the mistake.
+            let slots: &mut [PageSlot<S>; SLOTS] =
+                unsafe { S::A::window(self.frame).cast().as_mut() };
             slots.fill_with(PageSlot::empty)
-        };
-        if wrong!(TheFirstEmptiesTheList) {
-            empty(count.frame())
         }
         if wrong!(LooksIfItsTheLast) {
-            if !count.is_shared() {
-                empty(count.frame())
-            }
             dawdle(self)
         }
-        count.let_go(|frame| {
-            if !wrong!(LooksIfItsTheLast) {
-                empty(frame)
-            }
-        })
     }
 }
 /// For the mistakes: another CPU has to come in between. So this one takes its time, and looks at the list once more. A test on
@@ -154,6 +168,8 @@ impl<S: Sys> Others<'_, S> {
 const RAM: u64 = 0;
 const IMAGE: u64 = 1;
 const EVERYBODYS: u64 = 2;
+/// RAM too. It came with another page, and maybe nobody has used it. If there is no memory, somebody looks: [`unused`](crate::unused).
+const UNUSED: u64 = 3;
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
@@ -182,6 +198,23 @@ impl<S: Sys> PageSlot<S> {
             word,
             from: PhantomData,
         }
+    }
+    /// It's zeros, and it came with another page that somebody needed.
+    pub(crate) fn unused(page: Counted<S>) -> PageSlot<S> {
+        let mut slot = PageSlot::new(PageRef::Ram(page));
+        if !wrong!(NobodyMarksWhatCameAlong) {
+            slot.word |= UNUSED
+        }
+        slot
+    }
+    /// Has nobody looked yet whether it's used?
+    pub(crate) fn may_be_unused(&self) -> bool {
+        self.word & 3 == UNUSED
+    }
+    /// It is used, and nobody has to look again.
+    pub(crate) fn is_used(&mut self) {
+        check(self.may_be_unused(), "nobody knows it yet");
+        self.word &= !UNUSED
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
         (self.word != 0).then_some(Frame(self.word >> 2))
@@ -224,7 +257,7 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more list. If it isn't everybody's, nobody may write there from now on. So every CPU has already
     /// forgotten that it could (PAGE): it did when this list was shared.
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    fn share(&self) -> PageSlot<S> {
         if let Some(frame) = self.counted()
             && !wrong!(ACopiedListCountsNothing)
         {

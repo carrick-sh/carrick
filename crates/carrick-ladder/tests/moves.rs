@@ -36,6 +36,10 @@ fn a_longer_mapping_is_one() {
 fn a_touch_beside_a_move() {
     passes("a_touch_beside_a_move", 300);
 }
+#[test]
+fn new_pages_stay_out_of_a_move() {
+    passes("new_pages_stay_out_of_a_move", 240);
+}
 /// Nothing passes or fails here but by itself, so only a person runs it, with nothing else on the machine. The kernel's own
 /// checks would be measured too, so they are off:
 ///

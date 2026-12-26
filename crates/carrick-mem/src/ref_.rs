@@ -7,10 +7,10 @@ use crate::{
     NoMemory, Sys,
     frames::on_its_way,
     heap::Size,
-    live::{Links, List, Live},
+    live::{Links, List, Live, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, Errand, Keep, LayoutL, Locked, MaySleep};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, MayWaitForever};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -55,7 +55,7 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for Ref<T> {}
 impl<T: Pooled> Ref<T> {
     /// Without memory, `v` is dropped here and now. Nobody calls its [`last`](Pooled::last), because it
     /// never was an object. So whatever only `last` can undo is done after this.
-    pub fn new<H: MaySleep>(
+    pub fn new<H: MayWaitForever>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         v: T,
@@ -64,7 +64,7 @@ impl<T: Pooled> Ref<T> {
     }
     /// As [`new`](Ref::new), for a large object (STACK). `make` runs only once there is room. `fill` then has the object where it
     /// stays, and nobody else knows of it yet. So what it brings goes there at once, and never over this thread's stack.
-    pub fn made<H: MaySleep>(
+    pub fn made<H: MayWaitForever>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         make: impl FnOnce() -> T,
@@ -96,7 +96,7 @@ impl<T: Pooled> Ref<T> {
             (&raw mut (*inner).value).write(make());
             fill(&mut (*inner).value)
         }
-        if let Some(live) = pool.list {
+        if let Some(live) = pool.list.get() {
             // SAFETY: the front of the same piece, which is ours. It leaves the list before it goes.
             unsafe { live.join(&mut at.lend(), piece.cast()) }
         }
@@ -115,7 +115,7 @@ unsafe fn end<T: Pooled>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         let pool = inner.as_ref().pool;
         let piece = inner.cast::<u8>().byte_sub(pool.front());
         // First of all, because from here on nobody may look at it.
-        if let Some(live) = pool.list {
+        if let Some(live) = pool.list.get() {
             live.leave(at, piece.cast())
         }
         inner.as_mut().value.last(at);
@@ -199,13 +199,28 @@ pub struct Pool<T> {
     common: Common,
     holds: PhantomData<fn() -> T>,
 }
+/// Whether a pool can say who is live.
+enum Lists {
+    No,
+    Kept(&'static dyn List),
+    /// It's a part of [`Sys::memory`], as the pool is. So nobody can name it before that is there.
+    OfMemory(fn() -> &'static dyn List),
+}
+impl Lists {
+    fn get(&self) -> Option<&'static dyn List> {
+        match self {
+            Lists::No => None,
+            Lists::Kept(list) => Some(*list),
+            Lists::OfMemory(list) => Some(list()),
+        }
+    }
+}
 /// What doesn't depend on the type, so that a `Ref<dyn Trait>` can reach it.
 struct Common {
     size: Size,
-    /// If it can say who is live.
-    list: Option<&'static dyn List>,
-    /// From the heap of [`Sys::memory`], at the latest level that may sleep.
-    take: fn(&mut At<'_, LayoutL>, Size) -> Result<NonNull<u8>, NoMemory>,
+    list: Lists,
+    /// From the heap of [`Sys::memory`], at the latest level at which whoever finds none may look for pages that nobody has used.
+    take: fn(&mut At<'_, ChangeL>, Size) -> Result<NonNull<u8>, NoMemory>,
     /// Back to it, at a drain point.
     give: unsafe fn(&mut At<'_, Drain>, NonNull<u8>, Size),
     /// Puts an object whose last `Ref` has gone on this CPU's drain list.
@@ -213,7 +228,7 @@ struct Common {
     live: AtomicUsize,
 }
 impl Common {
-    const fn new<S: Sys>(size: Size, list: Option<&'static dyn List>) -> Common {
+    const fn new<S: Sys>(size: Size, list: Lists) -> Common {
         Common {
             size,
             list,
@@ -249,7 +264,7 @@ impl Common {
     ///
     /// Bare: a count of bytes.
     fn front(&self) -> usize {
-        if self.list.is_some() {
+        if !matches!(self.list, Lists::No) {
             size_of::<Links>()
         } else {
             0
@@ -267,11 +282,11 @@ impl<T: Pooled> Pool<T> {
     /// It allocates nothing yet. Only [`live`](Pool::live) knows anything of its objects.
     pub const fn new<S: Sys>() -> Pool<T> {
         let size = const { Self::size::<Inner<T>>() };
-        Self::of(Common::new::<S>(size, None))
+        Self::of(Common::new::<S>(size, Lists::No))
     }
     /// This one can also say which ones are live: see [`after`](Pool::after). That costs each of them two
     /// pointers, and a lock as it comes and as it goes.
-    pub fn listed<S: Sys, H: MaySleep>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
+    pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
         const {
             check(
                 offset_of!(Listed<T>, inner) == size_of::<Links>(),
@@ -280,7 +295,12 @@ impl<T: Pooled> Pool<T> {
         };
         let live = S::memory().keep(at, Live::<S>(Locked::new(Links::new())))?;
         let size = const { Self::size::<Listed<T>>() };
-        Ok(Self::of(Common::new::<S>(size, Some(live))))
+        Ok(Self::of(Common::new::<S>(size, Lists::Kept(live))))
+    }
+    /// The same for a pool of [`Sys::memory`], whose list is there too.
+    pub(crate) const fn of_memory<S: Sys>(list: fn() -> &'static dyn List) -> Pool<T> {
+        let size = const { Self::size::<Listed<T>>() };
+        Self::of(Common::new::<S>(size, Lists::OfMemory(list)))
     }
     const fn size<What>() -> Size {
         match Size::of(Layout::new::<What>()) {
@@ -303,7 +323,14 @@ impl<T: Pooled> Pool<T> {
     /// Others may come and go meanwhile. One whose last [`Ref`] has gone isn't live, though it may not have
     /// ended yet.
     pub fn after(&self, at: &mut At<'_, Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>> {
-        let list = must(self.common.list, "this pool doesn't know who is live");
+        self.next(at, Way::ToTheNewest, last)
+    }
+    /// The next live one before `last`, or the newest. So nobody meets one that was made after he began.
+    pub(crate) fn before(&self, at: &mut At<'_, Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>> {
+        self.next(at, Way::ToTheOldest, last)
+    }
+    fn next(&self, at: &mut At<'_, Drain>, way: Way, last: Option<&Ref<T>>) -> Option<Ref<T>> {
+        let list = must(self.common.list.get(), "this pool doesn't know who is live");
         let last = last.map(|last| {
             let ours = ptr::eq(last.inner().pool, &raw const self.common);
             check(
@@ -319,7 +346,7 @@ impl<T: Pooled> Pool<T> {
             let more = |n| (n != 0 || wrong!(WalkFindsTheDead)).then_some(n + 1);
             count.fetch_update(Relaxed, Relaxed, more).is_ok()
         };
-        let next = list.after(at, last, &live)?;
+        let next = list.next(at, way, last, &live)?;
         // SAFETY: as above, and `live` has just counted this `Ref`.
         Some(Ref(unsafe { next.add(1) }.cast()))
     }
