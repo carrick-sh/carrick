@@ -1,0 +1,37 @@
+# How long does each test take under Miri that is in none of its parts yet? This only measures (#4994), and with these times the
+# tests get their parts. It runs the code of the commit that somebody names, so it has no secrets and no cache.
+name: miri-times
+run-name: "times under Miri at ${{ inputs.commit }}"
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit to measure, with all its 40 digits
+        required: true
+        type: string
+permissions:
+  contents: read
+cache-mode: none
+# One at a time: a run takes 20 machines.
+concurrency: miri-times
+jobs:
+  miri-times:
+    runs-on: ubuntu-24.04
+    # Each test has ten minutes at most, and a share has about 24 of them.
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/20, 2/20, 3/20, 4/20, 5/20, 6/20, 7/20, 8/20, 9/20, 10/20, 11/20, 12/20, 13/20, 14/20, 15/20, 16/20, 17/20, 18/20, 19/20, 20/20]
+    steps:
+      # Never write an input into a command itself: a shell would read it.
+      - run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "this is no commit with all its 40 digits: $COMMIT" >&2; exit 1; }
+        env:
+          COMMIT: ${{ inputs.commit }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - run: scripts/miri.sh install
+      - run: scripts/miri.sh times ${{ matrix.part }}
