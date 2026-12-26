@@ -13,7 +13,8 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_time,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_at_zero,
+    wall_clock,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -125,11 +126,11 @@ impl Link {
         })
     }
     pub fn entry_refusals(&self) -> u64 {
-        self.wire.get().map_or(0, |wire| wire.entries().refused)
+        self.wire.get().map_or(0, |wire| wire.says().refused)
     }
     /// How often a CPU came back from the guest.
     pub fn exits(&self) -> u64 {
-        self.wire.get().map_or(0, |wire| wire.entries().exits)
+        self.wire.get().map_or(0, |wire| wire.says().exits)
     }
     /// What everybody waits for just now, a line for each thing. For people, when somebody gives up: a CPU that goes on may have
     /// changed all of it already.
@@ -154,6 +155,24 @@ impl Link {
         }
         let len = size_of::<Stumbling>() as u64;
         ram.bytes(Gpa(record.stumbling), len).ok()?.view(0)
+    }
+    /// Sets the machine's wall clock right, if it isn't. False once every CPU has left. Only one thread calls it. Nobody runs code from
+    /// there, so [`GuestRam::wrote`] needn't hear of it.
+    pub fn sets_the_clock(&self, wall: &dyn Fn() -> SystemTime) -> bool {
+        let Some(wire) = self.wire.get() else {
+            return true;
+        };
+        let looks = |vm: &Vm| {
+            let hz = wire.hz();
+            let right = wall_at_zero(hz, || vm.now(), wall);
+            let clock = wall_clock(&wire.ram, &wire.record);
+            if let Some(setting) = clock.get().corrected(vm.now(), hz, right)
+                && !wrong!(NobodySetsTheClock)
+            {
+                clock.set(setting)
+            }
+        };
+        wire.with_vm(looks).is_some()
     }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
@@ -272,13 +291,16 @@ enum Hypervisor {
     Here(Arc<Vm>),
     /// Every CPU has left, so nobody interrupts or kicks any more. The machine has us as its bell. So if we
     /// kept it, neither would ever go.
-    Gone(Entries),
+    Gone(Says),
 }
-/// How often a CPU went to the guest and came back, or couldn't go.
-#[derive(Clone, Copy, Default)]
-struct Entries {
+/// What it says of the machine, or said last.
+#[derive(Clone, Copy)]
+struct Says {
+    /// How often a CPU couldn't go to the guest, and how often one came back from there.
     refused: u64,
     exits: u64,
+    /// The machine's counter.
+    now: Ticks,
 }
 
 /// The machine's memory, and what of it is ours to write.
@@ -377,15 +399,10 @@ impl Wire {
             })
             .collect();
         let notes = trace(&self.ram, &self.record);
-        // The boot record says what the wall clock was when the CPUs' counter was 0. A note from just now would say the same of it, and an
-        // older one says a later time, by its age. If somebody has set the clock since the machine began, the ages are wrong by that
-        // much, and may be negative.
-        let now = wall_time(SystemTime::now());
-        let hz = NonZeroU64::new(self.record.counter_hz).unwrap_or(NonZeroU64::MIN);
-        let age = |time| {
-            let zero = now.saturating_sub(Ticks(time).since_zero(hz));
-            zero.0.saturating_sub(self.record.wall.0) / 1_000
-        };
+        // Once every CPU has left, the ages count until then.
+        let hz = self.hz();
+        let now = self.says().now.since_zero(hz);
+        let age = |time| now.saturating_sub(Ticks(time).since_zero(hz)).as_micros();
         let latest = notes.iter().flatten().map(|note| note.time).max();
         let youngest = latest.map(age).unwrap_or_default();
         let from = if wrong!(AgesCountFromTheLastNote) {
@@ -423,18 +440,25 @@ impl Wire {
             Hypervisor::Gone(_) => None,
         }
     }
-    fn entries(&self) -> Entries {
+    fn says(&self) -> Says {
         match &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
-            Hypervisor::Here(vm) => Entries {
+            Hypervisor::Here(vm) => Says {
                 refused: vm.entry_refusals(),
                 exits: vm.exits(),
+                now: vm.now(),
             },
-            Hypervisor::Gone(entries) => *entries,
+            Hypervisor::Gone(says) => *says,
         }
+    }
+    /// How fast its counter is.
+    ///
+    /// Bare: so many ticks in a second, and never 0.
+    fn hz(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.record.counter_hz).unwrap_or(NonZeroU64::MIN)
     }
     /// Every CPU has left. What did their kernel say last?
     fn disconnect(&self) -> Vec<Crash> {
-        let gone = Hypervisor::Gone(self.entries());
+        let gone = Hypervisor::Gone(self.says());
         let mut vm = self.vm.write().unwrap_or_else(PoisonError::into_inner);
         *vm = gone;
         drop(vm);
@@ -770,7 +794,7 @@ impl GuestBuf {
 pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use carrick_wire::{Command, Cursor, WallTime};
+    use carrick_wire::{Command, Cursor};
     use std::thread;
 
     /// Behind the slot table.
@@ -796,10 +820,14 @@ pub(crate) mod fake {
             platform: [0; 4],
             seed: 0,
             stumbling: 0,
-            wall: WallTime(0),
+            wall: 0,
         };
         Arc::new(Wire {
-            vm: RwLock::new(Hypervisor::Gone(Entries::default())),
+            vm: RwLock::new(Hypervisor::Gone(Says {
+                refused: 0,
+                exits: 0,
+                now: Ticks(0),
+            })),
             ram: Arc::new(ram),
             record,
             out: (0..SLOTS).map(|_| AtomicBool::new(true)).collect(),

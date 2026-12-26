@@ -3,7 +3,8 @@ use crate::{HvfCpu, check};
 use applevisor_sys::*;
 use carrick_machine::{
     Backend, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts,
-    HostTicks, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+    HostTicks, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig,
+    most_ram,
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{
@@ -61,7 +62,6 @@ impl Backend for Hvf {
         let counter = Counter::begin(host_ticks);
         let facts = HostFacts {
             counter_hz: hz,
-            wall: counter.wall_at_zero(hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -89,6 +89,9 @@ impl Backend for Hvf {
     }
     fn ram(&self) -> &Arc<GuestRam> {
         &self.ram
+    }
+    fn now(&self) -> Ticks {
+        self.counter.now()
     }
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
         self.images.add(image, |at, image, _| {

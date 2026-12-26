@@ -14,7 +14,7 @@
 //! - That the host looks no further once half a ring has gone, or after so many looks. That is so that others get their
 //!   turn, and no order of anything depends on it.
 extern crate std;
-use crate::{BadSlot, Ends, Gpa, Shared, Span, Written, index};
+use crate::{BadSlot, Ends, Gpa, Setting, Shared, Span, WallClock, WallTime, Written, index};
 use loom::{
     sync::{
         Arc, Condvar, Mutex,
@@ -43,6 +43,7 @@ mod holds {
         room_comes_with_the_answer = super::room_comes_with_the_answer, Some(4);
         a_line_that_has_gone_waits_for_no_reader = super::a_line_that_has_gone_waits_for_no_reader, None;
         a_kill_at_any_point = super::a_kill_at_any_point, Some(3);
+        a_setting_is_whole = super::a_setting_is_whole, None;
     }
 }
 
@@ -572,4 +573,27 @@ fn a_tail_too_far_ahead_is_refused() {
         let taken = std::iter::from_fn(|| ends.pop().unwrap()).count();
         assert_eq!(taken, 4);
     }
+}
+
+/// The host sets the clock twice, so it comes back to the place where the first setting was. A CPU that looks meanwhile finds one of the
+/// three, in one piece, and never an older one than before.
+fn a_setting_is_whole() {
+    let settings = [1, 2, 3].map(|zero| Setting::always(WallTime(zero)));
+    let clock = Arc::new(WallClock::new(AtomicU32::new, AtomicU64::new));
+    let [first, second, third] = settings;
+    clock.set(first);
+    let host = beside(&clock, move |clock| {
+        clock.set(second);
+        clock.set(third);
+    });
+    let mut last = 0;
+    for _ in 0..2 {
+        let found = clock.get();
+        let nth = settings.iter().position(|one| *one == found);
+        let nth = nth.unwrap_or_else(|| panic!("a setting in pieces: {found:?}"));
+        assert!(nth >= last, "an older setting than before");
+        last = nth;
+    }
+    host.join().unwrap();
+    assert_eq!(clock.get(), third, "the last one is lost");
 }

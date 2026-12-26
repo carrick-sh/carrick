@@ -1,10 +1,6 @@
-//! When a machine's counter begins, and what its wall clock says of that.
-use carrick_machine::{Counter, HostTicks, Ticks, wall_time};
-use std::{
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::{Duration, SystemTime},
-};
+//! When a machine's counter begins.
+use carrick_machine::{Counter, HostTicks, Ticks};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The host has been up for a year, by a counter that is as fast as this.
 const HZ: u64 = 1_000_000_000;
@@ -26,18 +22,4 @@ fn a_counter_begins_with_its_machine() {
     // One of the host's CPUs may be a little behind the one that made the machine.
     HOST.store(A_YEAR - 1, Relaxed);
     assert_eq!(first.now(), Ticks(0), "before the machine there is nothing");
-}
-/// The host's wall clock then, and not when the host began.
-#[test]
-fn the_wall_clock_of_a_counter() {
-    let hz = NonZeroU64::new(HZ).expect("it runs");
-    // Somebody may set the wall clock a little meanwhile.
-    const ABOUT: Duration = Duration::from_secs(1);
-    let before = SystemTime::now();
-    let says = Counter::begin(|| HostTicks(A_YEAR)).wall_at_zero(hz);
-    let may = wall_time(before - ABOUT)..=wall_time(SystemTime::now() + ABOUT);
-    assert!(
-        may.contains(&says),
-        "the wall clock said {says:?}, and not one of {may:?}"
-    );
 }

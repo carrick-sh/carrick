@@ -47,6 +47,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     ) -> Result<(Self, HostFacts), CreateError>;
     /// One mapping, which never moves.
     fn ram(&self) -> &Arc<GuestRam>;
+    /// What a CPU of the machine would read from its counter now.
+    fn now(&self) -> Ticks;
     /// Read-only, until the machine ends.
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError>;
     /// Makes a CPU on the thread that will run it.
@@ -105,8 +107,6 @@ pub trait Bell: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct HostFacts {
     pub counter_hz: NonZeroU64,
-    /// [`Counter::wall_at_zero`].
-    pub wall: WallTime,
     /// As much as the guest's physical addresses can reach.
     pub max_ram: u64,
     /// Where [`Images`] go, for the boot record.
@@ -123,7 +123,7 @@ pub const LOOKS: usize = 8;
 /// What the wall clock said when the counter was 0. Perhaps nobody had a wall clock then. It's only what a guest adds to its
 /// own counter.
 ///
-/// `counter` reads the one that the guest has, and `wall` is `SystemTime::now`. Nobody can read both at once, and between two
+/// `counter` is [`Backend::now`], and `wall` is `SystemTime::now`, or what an embedder has instead. Nobody can read both at once, and between two
 /// reads the host may let something else run. So this reads the counter before and after the wall clock, [`LOOKS`] times, and
 /// goes by the look whose two counts are closest together. The wall clock was read somewhere between those, so half their
 /// distance is the most that a guest's clock can be off by.

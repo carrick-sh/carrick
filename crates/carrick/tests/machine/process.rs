@@ -974,8 +974,9 @@ fn the_library_changes_nothing() {
             {
                 let mut ours = threads();
                 ours.retain(|name| name.starts_with("carrick"));
-                let cpus = ["carrick CPU 0", "carrick CPU 1"];
-                let others = ["carrick Stderr", "carrick Stdout", "carrick pipes"];
+                let cpus = ["CPU 0", "CPU 1"].map(|its| format!("carrick {its}"));
+                let others =
+                    ["Stderr", "Stdout", "clock", "pipes"].map(|its| format!("carrick {its}"));
                 assert_eq!(ours, [&cpus[..], &others].concat());
             }
             // While a program has both kinds. It ends once there is another.

@@ -1,9 +1,9 @@
 //! What time it is. The machine has one counter and one distance from there to the wall clock (`core.md` 10.3). Each personality
-//! gives a time the form that its programs know, and none can set a clock.
+//! gives a time the form that its programs know, and none can set a clock. The host sets the wall clock now and then.
 use crate::Kernel;
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
-use carrick_wire::{BootRecord, WallTime, must, wrong};
+use carrick_wire::{BootRecord, Setting, WallClock, WallTime, must, wrong};
 use core::{num::NonZeroU64, time::Duration};
 
 /// One moment, on both clocks.
@@ -12,8 +12,7 @@ pub struct Now {
     /// Since the counter was 0. That never goes back on one CPU. Two may differ by as much as the host's do, a few dozen
     /// nanoseconds (#5028). A system call takes longer than that.
     pub since_zero: Duration,
-    /// As right as the host's wall clock was when the machine began. If somebody sets that later, or the host sleeps, nobody
-    /// here notices.
+    /// What the host's wall clock says, within what a [`Setting`] calls right enough. It goes back only if somebody has set the host's.
     pub wall: WallTime,
 }
 /// How the counter becomes a time, as the host has said it.
@@ -21,10 +20,10 @@ pub struct Now {
 pub(crate) struct Times {
     /// Bare: how many ticks a second has, and it's never 0.
     pub(crate) hz: NonZeroU64,
-    pub(crate) wall_at_zero: WallTime,
+    pub(crate) wall: &'static WallClock,
 }
 impl Times {
-    pub(crate) fn new(record: &BootRecord) -> Times {
+    pub(crate) fn new(record: &BootRecord, wall: &'static WallClock) -> Times {
         let mut hz = record.counter_hz;
         if wrong!(EveryClockIsSlow) {
             hz *= 2
@@ -34,19 +33,20 @@ impl Times {
                 NonZeroU64::new(hz),
                 "the host says that the counter stands still",
             ),
-            wall_at_zero: record.wall,
+            wall,
         }
     }
+    /// The counter has been read already. The other way round, a CPU could find a setting, stay away for a second, and then read a time by it
+    /// that all others have corrected meanwhile.
     fn at(&self, now: Ticks) -> Now {
-        let since_zero = now.since_zero(self.hz);
-        let zero = if wrong!(WallIsForgotten) {
-            WallTime(0)
+        let setting = if wrong!(WallIsForgotten) {
+            Setting::always(WallTime(0))
         } else {
-            self.wall_at_zero
+            self.wall.get()
         };
         Now {
-            since_zero,
-            wall: zero.saturating_add(since_zero),
+            since_zero: now.since_zero(self.hz),
+            wall: setting.shows(now, self.hz),
         }
     }
 }
