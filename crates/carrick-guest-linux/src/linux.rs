@@ -5,7 +5,9 @@ use crate::{
     descriptors::{Closing, OpenFile},
     door,
     family::{BEGINS, Families, Member},
-    files, launch, memory,
+    farewell, files,
+    futex::Futexes,
+    launch, memory,
     node::Node,
     paths,
     pipe::{self, Pipes},
@@ -28,6 +30,7 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) futexes: Futexes<S>,
 }
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
@@ -37,6 +40,7 @@ impl<S: Sys> Default for Linux<S> {
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             pipes: Pipes::default(),
+            futexes: Futexes::new(),
         }
     }
 }
@@ -124,6 +128,35 @@ impl<S: Sys> LinuxThread<S> {
         let process = Ref::new(at, &linux.processes, process)?;
         Ok(linux.roles(at, process, thread)?)
     }
+    /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
+    /// new thread must not find says here what becomes of it.
+    pub(crate) fn beside(
+        &self,
+        at: &mut At<'_, Top>,
+        family: process::OfThread<S>,
+    ) -> Result<Ref<dyn ThreadRole<S>>, NoMemory>
+    where
+        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+    {
+        let LinuxThread {
+            process,
+            family: _,
+            files,
+            pipe,
+            memory,
+            signal,
+        } = self;
+        let thread = LinuxThread {
+            process: process.clone(),
+            family,
+            files: files.clone(),
+            pipe: pipe.clone(),
+            memory: memory.clone(),
+            signal: signal.beside(at),
+        };
+        let thread = Ref::new(at, &process.linux.threads, thread)?;
+        Ok(as_dyn!(thread, dyn ThreadRole<S>))
+    }
     /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
     /// next program must not find says here what becomes of it. `memory` and `name` are the new one's.
     pub(crate) fn begin_again(
@@ -135,7 +168,7 @@ impl<S: Sys> LinuxThread<S> {
     ) {
         let LinuxThread {
             process,
-            family: _,
+            family,
             files: _,
             pipe: _,
             memory: _,
@@ -152,6 +185,8 @@ impl<S: Sys> LinuxThread<S> {
             paths: _,
             memory: _,
         } = &**process;
+        // That place was in the old memory.
+        family.will_clear(at, None);
         member.begins_again(at);
         // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
         // in 40,000 tries (6.12, x86-64).
@@ -193,9 +228,10 @@ where
             paths: paths::OfProcess::new(root),
             memory: Default::default(),
         };
+        let family = process::OfThread::of_the_first(&process.family.member);
         let thread = |process| LinuxThread {
             process,
-            family: Default::default(),
+            family,
             files: Default::default(),
             pipe: Default::default(),
             memory: Default::default(),
@@ -280,7 +316,17 @@ where
         }
         signal::on_the_way_out(cx, self)
     }
-    fn ending(&self, _: &mut Exiting<'_, S>) {}
+    /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.
+    fn ending(&self, exiting: &mut Exiting<'_, S>) {
+        let member = &self.process.family.member;
+        if wrong!(TheNumberGoesFirst) {
+            member.thread_goes(&mut exiting.at(), self.family.tid)
+        }
+        farewell::says_farewell(self, exiting);
+        if !wrong!(TheNumberGoesFirst) {
+            member.thread_goes(&mut exiting.at(), self.family.tid)
+        }
+    }
     #[cfg(carrick_planted)]
     fn page_wait_until(&self) -> carrick_sync::Until {
         signal::until_a_signal()

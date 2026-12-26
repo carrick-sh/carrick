@@ -605,7 +605,7 @@ carrick_wire::mistakes! {
             says "a fault that never ends"];
     /// A list of one's own names all pages of the old one, and doesn't count them.
     ACopiedListCountsNothing => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "bytes of page 0 got lost"];
+        says "PAGE: a frame's count is wrong"];
     /// The old list goes before the new one has counted its pages. So for a moment the other space finds that it has them alone.
     TheOldListGoesFirst => ["carrick-ladder a_parent_comes_in_at_any_look_of_its_child"
         says "what the child has: Writes(0) at look",
@@ -880,7 +880,8 @@ carrick_wire::mistakes! {
     /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.
     StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
     /// Files that lie at the same place in two images become one mapping.
-    TwoImagesAreOne => ["carrick-ladder objects::two_images_stay_apart" says "a page of another image"];
+    TwoImagesAreOne => ["carrick-ladder objects::two_images_stay_apart" says "a page of another image",
+        "carrick-ladder objects::whose_a_place_in_a_file_is" says "a file of another image"];
     /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
     LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
     /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
@@ -930,6 +931,29 @@ carrick_wire::mistakes! {
     MoreOfTheKernelIsBehind => ["carrick-ladder a_program_reads_a_page_of_the_kernel" says "the page behind it"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
+    /// Shared memory has ended, and the next piece gets its address. Whoever still means the old one finds the new one.
+    AnObjectsAddressIsItsName => [
+        "carrick-ladder rows::nobody_gets_a_number_twice" says "one name for two objects",
+        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects"];
+    /// The same for a program's memory.
+    ASpacesAddressIsItsNumber => ["carrick-ladder rows::nobody_gets_a_number_twice" says "one number for two spaces"];
+    /// Two programs have mapped other parts of the same memory, and whoever asks counts from where each mapping begins. So they don't
+    /// find each other, or find somebody else.
+    APlaceCountsFromTheMapping => [
+        "carrick-ladder rows::whose_a_place_is" says "the same byte at another address",
+        "carrick-ladder objects::whose_a_place_in_a_file_is" says "the same byte at another address"];
+    /// All of a page counts as one place.
+    APageIsOnePlace => [
+        "carrick-ladder rows::whose_a_place_is" says "the byte behind it",
+        "carrick-ladder whose_a_place_is" says "the byte behind it"];
+    /// A place in shared memory looks like one that only this program has.
+    ASharedPlaceIsACopy => ["carrick-ladder rows::whose_a_place_is" says "everybody has it"];
+    /// Somebody owns a place where nobody may do anything.
+    WhatIsShutIsSomebodys => ["carrick-ladder rows::whose_a_place_is" says "nobody may read there"];
+    /// And one behind the end of what is mapped.
+    ThereIsNoEnd => [
+        "carrick-ladder rows::whose_a_place_is" says "behind the object",
+        "carrick-ladder objects::whose_a_place_in_a_file_is" says "behind the file"];
     /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
     NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
     /// A page comes with its neighbour, and nobody looks whether all of it is the file's.

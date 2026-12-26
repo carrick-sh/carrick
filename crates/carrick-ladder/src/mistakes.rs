@@ -324,6 +324,15 @@ carrick_wire::mistakes! {
     ALongTestIsLost => ["carrick-ladder every_long_test_runs_once" says "left out, and in no part"];
     /// The part with a long test's file runs it too. That costs minutes, and nobody hears of it.
     ALongTestRunsTwice => ["carrick-ladder every_long_test_runs_once" says "runs with its file too"];
+    /// A test needs a kernel that checks itself no longer, and still nobody runs it with the one that ships.
+    AnOldReasonStays => ["carrick-ladder ships::tests::an_old_reason_is_an_error" says "it passes, whatever it says"];
+    /// It fails there for a reason that nobody knows, and that is taken for the known one.
+    AnyFailureWillDo => ["carrick-ladder ships::tests::an_old_reason_is_an_error" says "it fails for another reason"];
+    /// A test says the listed words on its way, and then the kernel crashes. The words are there, and nobody hears of the crash.
+    AWordOnTheWayWillDo => ["carrick-ladder ships::tests::an_old_reason_is_an_error" says "it said so on its way"];
+    /// Most tests of the kernel have it from a module that they share. None of them would run with the one that ships.
+    ASharedModuleIsNobodys => ["carrick-ladder ships::tests::whoever_asks_for_a_kernel_is_found"
+        says "it has the kernel from the module `machine`"];
     /// No part of a run in parts tries a mistake, and each part is green.
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// The slowest tests come in one part, and everybody waits for that one.
@@ -453,6 +462,12 @@ carrick_wire::mistakes! {
     /// The setting is right, and too few huge pages were left. Nobody notices.
     NobodyCountsTheHugePages => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
         says "30 of 32"];
+    /// `touches` takes new memory in every round, and enough huge pages for one round only looks fine.
+    OneRoundOfHugePagesIsEnough => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
+        says "127 for 300 rounds"];
+    /// A `touches` row took less than a second in Docker or others had the CPUs, and nobody says so.
+    AShortMeasureSaysNothing => ["carrick-ladder times::tests::a_short_or_disturbed_measure_says_so"
+        says "short run"];
     /// Nobody tells `rewrite` how much memory to take, so it counts as a small one, and runs without huge pages.
     NobodyKnowsWhatItTakes => ["carrick-ladder times::tests::whoever_has_much_in_use_needs_huge_pages"
         says "who needs huge pages"];

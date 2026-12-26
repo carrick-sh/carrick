@@ -4,7 +4,11 @@ pub const PROGRAM: Program = Program::manual(
     "clone",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case::plain("clone"))
         },
         Facts {
@@ -59,6 +63,9 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            otherwise_on_arm64: Some(
+                "a thread pointer may be any number there, and on x86-64 it has to be an address that a program can have",
+            ),
             ..Facts::of(Case {
                 name: "clone-threads",
                 args: &["threads"],

@@ -141,9 +141,9 @@ impl Row<'_, '_, '_> {
             }
         }
         // Its payload, and what all who have that share; both roles, the container, the space's frame and the space, the
-        // process, its place in the container, and the thread.
+        // process, its place in the container, the thread, and its place in the process.
         assert_eq!(
-            places, 0b11_1111_1111,
+            places, 0b111_1111_1111,
             "a launch has failed at these places"
         );
         all.give_back(self.at);

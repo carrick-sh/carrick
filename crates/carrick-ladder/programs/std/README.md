@@ -50,6 +50,10 @@ Slice 4 has 29, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aarch64.tar.
 - **`schedaffinitythreads` lost two lines** with numbers that depend on the machine.
 - **A call that fails ends the program, also in a second thread or a child.** `must` in `src/lib.rs` looks at the answer of each call that nothing else looks at. Without it, `altstacktid`, `execpipe`, `forkcowwaitoutput` and `threadbarrier` waited for ever if a call wasn't there.
 
+## Two of our own
+
+`first_mutex` and `trees` aren't from the old carrick. They are here because they need a C library: the one asks for musl's threads and its mutex, and the other for its allocator, which has one lock for all threads. Their files are in slice 4's archives.
+
 ## What a record is worth
 
 **Every run of the tests asks real Linux about each case once,** and compares: `the_records_are_what_linux_says`. For a record that is missing, or whose program or container has changed, it does more. It asks 20 times, half of them at once, and wants the same answer each time. Then it prints the new record, and fails until that is committed, unless somebody came for it. After five minutes it begins no other one, because GitHub ends a job that takes too long. Each record is in the log at once. So GitHub's job `records` has several parts, on a machine each, and `CARRICK_PART` says which one it is. If there are still too many, they take several runs. `CARRICK_RECORD=all` makes it do so for all of them.

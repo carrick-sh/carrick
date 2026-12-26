@@ -8,9 +8,9 @@ carrick_wire::mistakes! {
     /// A parent waits for one child, and gets the end of another one that ended first.
     AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
     /// Two children have ended, and the first wait gets one of them with the other one's end.
-    TwoSwapTheirEnds => ["carrick-ladder storm" says "not how this one ended"];
+    TwoSwapTheirEnds => ["carrick-ladder a_storm_on_one_cpu_and_on_many" says "not how this one ended"];
     /// A child ends, and its parent doesn't wake. Once another one ends it does, and then it sees both.
-    AnEndIsntSeen => ["carrick-ladder storm" says "somebody waits for what is there"];
+    AnEndIsntSeen => ["carrick-ladder a_storm_on_one_cpu_and_on_many" says "somebody waits for what is there"];
     /// Several children have ended, and a wait for any of them takes the one that ended first. Linux takes the one that came
     /// to this parent first.
     WhoeverEndsFirstIsFirst => [
@@ -363,4 +363,10 @@ carrick_wire::mistakes! {
     NoSignalIsSigchld => [
         "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
+    /// Whoever names a second thread of a process hears that nobody has that number.
+    NobodyHasASecondThread => ["carrick-ladder threads::a_threads_number_goes_last"
+        says "who has the thread's number"];
+    /// A thread has gone, and its number still stands for its process.
+    AThreadsNumberStaysTaken => ["carrick-ladder threads::a_threads_number_goes_last"
+        says "a number is still taken, and the whole family has gone"];
 }

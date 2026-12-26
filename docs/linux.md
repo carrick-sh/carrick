@@ -62,6 +62,12 @@ on x86-64, and the others on both CPUs:
   shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
   most of those go on without it.
 
+- **`read -t` in Alpine's shell** doesn't wait yet. Its small programs and its shell are Busybox,
+  and that asks `poll` with a time limit, which answers ENOSYS here. Busybox takes that for the
+  end of the input: `read -t 5 line` ends with 1 at once if nothing is there yet. `read` without
+  `-t` waits as on Linux. Debian's `sh` has no `-t`. `bash` asks `pselect6`, which isn't there
+  either, and says so.
+
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
 the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
@@ -154,9 +160,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
-- **`poll`, only on x86-64:** Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most.
+- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, for room in an output that is full, or for a file, a folder, the null device or an output that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
 
-- **`ppoll`:** The same. The signal mask changes nothing yet.
+- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. If it doesn't have to wait, that mask changes nothing yet: with a time of 0, Linux answers EINTR if the mask lets a signal through that was waiting.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -196,15 +202,15 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`kill`:** To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root.
 
-- **`tkill`:** The same, for one thread. A process has only one.
+- **`tkill`:** The same, for one thread. What waits is kept for the whole process so far: below, "All threads of a process share one mask".
 
 - **`tgkill`:** The same.
 
 - **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 
-- **`futex`:** Only `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without. It answers 0, because nobody can wait yet. Any other operation is ENOSYS, and counted as unknown. The C library wakes others in programs with one thread too, and ends the program if it hears ENOSYS.
+- **`futex`:** `FUTEX_WAIT` without a time, `FUTEX_WAIT_BITSET` without a time and with all bits set (with `FUTEX_CLOCK_REALTIME` or without), and `FUTEX_WAKE`, all with `FUTEX_PRIVATE_FLAG` or without. Without it a number in shared memory is one for everybody who has that, at whatever address. Any other operation is ENOSYS, and so is a wait with a time or a subset of bits. Both are counted as unknown.
 
-- **`set_robust_list`:** It remembers the list, and nobody looks at it. That needs threads.
+- **`set_robust_list`:** It remembers the list, and nobody looks at it yet, also when a thread ends.
 
 - **`get_robust_list`:** All of it, for every process in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
 
@@ -242,7 +248,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`execve`:** It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
-- **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`, which does nothing (below, "A child in its parent's memory"). `CLONE_VM` with `CLONE_VFORK`, and none of those three, is `vfork`, on a stack of its own too: so do glibc's `posix_spawn`, `system` and `popen` ask when `clone3` answers ENOSYS. ENOSYS for every other flag.
+- **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`. `CLONE_VM` with `CLONE_VFORK`, and none of those three, is `vfork`, on a stack of its own too: so do glibc's `posix_spawn`, `system` and `popen` ask when `clone3` answers ENOSYS. **`CLONE_THREAD` makes a thread,** if it shares the memory, the actions, the folders and the descriptors, as `pthread_create` asks. All four flags for its number and `CLONE_SETTLS` work with it. EINVAL for flags that Linux doesn't take together. ENOSYS for every other flag.
 
 - **`fork`, only on x86-64:** All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals.
 
@@ -270,9 +276,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sched_yield`:** All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside.
 
-- **`set_tid_address`:** It answers, and doesn't keep the address. Only beside a `vfork` can anybody see that: below, "A child in its parent's memory".
+- **`set_tid_address`:** All of it. As a thread ends, a 0 goes there and one who waits there goes on, if anybody else has its memory.
 
-- **`exit`:** All of it. A process has only one thread.
+- **`exit`:** All of it. Only the caller ends, and the process with its last thread.
 
 - **`exit_group`:** All of it.
 
@@ -310,10 +316,12 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
+| `poll`, `ppoll` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
 - What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
+- A `poll` that is ended writes its list back all the same, and it says that nothing was found.
 - If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
 - A signal without a handler that does nothing ends no wait.
 - `fork`, `vfork` and `clone` never answer EINTR. If a signal has come to a whole group meanwhile, its handler runs first, and then the call is made once more. A parent that sleeps in `vfork` hears only what ends it.
@@ -573,7 +581,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
 
 - **A child gets both ends of a new pipe, or neither.**
-  On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads.
+  On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does.
   *Why:* Both files get their numbers in one step.
 
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
@@ -581,7 +589,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* With thousands of children nobody else could do anything meanwhile.
 
 - **A long `mmap` over old memory, or a long `mprotect`, that another thread sees.**
-  It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks. No program can see it yet, because there are no threads.
+  It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks.
   *Why:* Nobody waits for a whole gigabyte to touch a page. A program whose threads use memory while another one replaces it can't rely on either.
 
 - **`uname` says that this is carrick.**
@@ -617,7 +625,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* No program can have a list there.
 
 - **`poll` at the last bytes of an input.**
-  It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more.
+  It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
 
 - **`FIONREAD` before the first `read` of an input.**
@@ -757,7 +765,15 @@ Nobody has chosen these for good. Don't rely on them.
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
 
 - **A child in its parent's memory.**
-  If a process ends while another one has the same memory, Linux puts a 0 at the address that `set_tid_address` or `CLONE_CHILD_CLEARTID` has named, and the other one sees it. Here the word stays as it is. That takes a child of `vfork` that calls `set_tid_address` itself, or a parent that is killed while it sleeps. And as nothing ever stops, a parent that sleeps in `vfork` can't be stopped either.
+  As nothing ever stops, a parent that sleeps in `vfork` can't be stopped either.
+
+- **All threads of a process share one mask,** and what waits for one of them waits for all.
+  On Linux each thread has a set of signals of its own that it holds back, and signals of its own that wait. Here `rt_sigprocmask` changes the set for the whole process, and `tkill` sends to the process. A signal wakes only the first thread. While one thread sleeps in `rt_sigsuspend`, that call answers ENOSYS to the others. Once a glibc thread has ended, its whole process holds back all signals, until each thread has a mask of its own.
+  *Why:* It isn't written yet. Slice 4 brings it, and until then programs whose threads only compute and wait for each other can run.
+
+- **The last word of a thread that is killed** can be missing.
+  Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.
+  *Why:* The page may come from a host that never answers, and a killed program has to end.
 
 - **A core file.**
   There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0.
@@ -878,7 +894,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
 
-- **Threads.** A program can fork, but it has only one thread.
+- **Most of what threads need.** A program can start threads and wait for them, and little more. A wait at a futex has no time limit, a mutex
+  can't have an owner, and only a process's first thread can run another program.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.

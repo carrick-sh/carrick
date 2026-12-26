@@ -13,10 +13,10 @@ use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
     KernelPage, Leaves, MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Ref, Source,
-    TouchError,
+    TouchError, Whose,
 };
 use carrick_wire::Count;
-use core::ops::Range;
+use core::{ops::Range, ptr};
 
 /// False if `test` isn't in this file.
 pub fn row(cx: &mut Cx, test: &str) -> bool {
@@ -27,6 +27,8 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
         "shared_memory_goes_elsewhere" => alone(cx, shared_memory_goes_elsewhere),
+        "whose_a_place_is" => alone(cx, whose_a_place_is),
+        "nobody_gets_a_number_twice" => alone(cx, nobody_gets_a_number_twice),
         "a_program_reads_a_page_of_the_kernel" => alone(cx, a_program_reads_a_page_of_the_kernel),
         "two_bring_one_page_at_once" => two_bring_one_page_at_once(cx),
         "a_writer_of_shared_memory_goes_on" => a_writer_of_shared_memory_goes_on(cx),
@@ -339,13 +341,15 @@ fn the_last_one_frees_it(cx: &mut Cx) {
 }
 
 /// The kernel's file may have a page for all programs: `signal/way_back.rs` in `carrick-guest-linux`. They read it and run it, and that is all.
-/// It takes no memory, so a program that has it and ends gives back as much as it took.
+/// It takes no memory, so a program that has it and ends gives back as much as it took. Each has an object of its own over it, and still both
+/// mean the same page.
 fn a_program_reads_a_page_of_the_kernel(cx: &mut Cx) {
     static OURS: KernelPage<[u8; 2], { PAGE - 2 }> = KernelPage::new([0x68, 0x11]);
     let place = place(0);
     let last = va(place.get() + PAGE as u64 - 1);
     cx.drain();
     let before = out(Count::FrameOut, Count::FrameBack);
+    let mut firsts = None;
     for turn in ["the first", "the second"] {
         let space = Active::own(cx);
         let object = MemObject::of_the_kernel(&mut cx.at, &OURS).expect("room for an object");
@@ -362,6 +366,12 @@ fn a_program_reads_a_page_of_the_kernel(cx: &mut Cx) {
         map_at(cx, &space, Some(place), 2, new).expect("room for a mapping");
         let finds = [place, next_to(place), last].map(|at| read(cx, &space, at).expect("mapped").0);
         assert_eq!(finds, [0x68, 0x11, 0], "what {turn} program finds");
+        let (its, _) = space
+            .whose(&mut cx.at, &cx.me, place)
+            .expect("somebody has that page");
+        let first = *firsts.get_or_insert(its);
+        assert_eq!(its, first, "one page has two names");
+        assert_ne!(its, Whose::Own, "it's everybody's");
         let behind = read(cx, &space, next_to(last));
         let is_no_more = matches!(behind, Err(TouchError::PastTheEnd));
         assert!(
@@ -512,6 +522,118 @@ fn shared_memory_goes_elsewhere(cx: &mut Cx) {
         [22, 12],
         "the last place has it"
     );
+}
+
+/// Who else can get to an address. Whoever has the same byte of shared memory hears the same, wherever it's mapped, and nobody else does.
+/// Nobody owns what can't be read. Not one page is touched for the answer.
+fn whose_a_place_is(cx: &mut Cx) {
+    const PRIVATE: usize = 10;
+    const SHUT: usize = 11;
+    const AGAIN: usize = 20;
+    const AWAY: usize = 40;
+    let whose = |cx: &mut Cx, space: &Space, page: usize| {
+        let found = space.whose(&mut cx.at, &cx.me, next_to(place(page)));
+        found.map(|(whose, rights)| (whose, rights.write))
+    };
+    let parent = Active::own(cx).leave();
+    share(cx, &parent, range(place(0), 4), WRITE);
+    share(cx, &parent, range(place(4), 1), READ);
+    map(cx, &parent, Some(place(PRIVATE)), 1, READ).expect("room");
+    map(cx, &parent, Some(place(SHUT)), 1, WRITE).expect("room");
+    let child = fork(cx, &parent);
+    let shared = [0, 1, 2, 3].map(|page| {
+        let (its, may_write) = whose(cx, &parent, page).expect("it's there");
+        assert!(may_write, "it may be written");
+        assert!(matches!(its, Whose::Shared(_)), "everybody has it: {its:?}");
+        assert_eq!(
+            whose(cx, &child, page),
+            Some((its, true)),
+            "a child has the same"
+        );
+        its
+    });
+    for (n, one) in shared.iter().enumerate() {
+        assert!(!shared[..n].contains(one), "page {n} is another place")
+    }
+    let next = parent.whose(&mut cx.at, &cx.me, place(1));
+    let next = next.expect("it's there").0;
+    assert_ne!(next, shared[1], "the byte behind it");
+    let (other, may_write) = whose(cx, &parent, 4).expect("it's there");
+    assert!(!may_write, "it may only be read");
+    assert!(!shared.contains(&other), "another piece of memory");
+
+    // The second page is at two other addresses, and one page less is before it there.
+    map_again(cx, &parent, place(1), range(place(AGAIN), 5)).expect("room");
+    relocate(
+        cx,
+        &child,
+        range(place(1), 1),
+        range(place(AWAY), 1),
+        Leaves::Nothing,
+    )
+    .expect("room");
+    protect(cx, &parent, range(place(AGAIN), 1), Some(READ)).expect("it's mapped");
+    for (space, page, may_write) in [(&parent, AGAIN, false), (&child, AWAY, true)] {
+        let now = whose(cx, space, page);
+        assert_eq!(
+            now,
+            Some((shared[1], may_write)),
+            "the same byte at another address"
+        )
+    }
+    assert_eq!(whose(cx, &child, 1), None, "it has moved");
+    assert_eq!(whose(cx, &parent, AGAIN + 3), None, "behind the object");
+
+    for (space, page, may_write) in [(&parent, PRIVATE, false), (&child, SHUT, true)] {
+        let now = whose(cx, space, page);
+        assert_eq!(now, Some((Whose::Own, may_write)), "nobody else has it")
+    }
+    for page in [0, SHUT] {
+        protect(cx, &parent, range(place(page), 1), None).expect("it's mapped");
+        assert_eq!(whose(cx, &parent, page), None, "nobody may read there")
+    }
+    assert_eq!(whose(cx, &parent, 30), None, "nothing is mapped there")
+}
+/// Shared memory ends, and so does a space, and the next one of each comes to the same address. It is another one all the same. So is a
+/// space's copy.
+fn nobody_gets_a_number_twice(cx: &mut Cx) {
+    const ROUNDS: usize = 4;
+    const NOBODY: &str = "nobody has come to the place of another";
+    // Otherwise this shows nothing.
+    let has_come_back = |places: [usize; ROUNDS]| {
+        let again = |n: usize| places[..n].contains(&places[n]);
+        assert!((1..ROUNDS).any(again), "{NOBODY}: {places:x?}")
+    };
+    let space = Active::own(cx);
+    let (mut names, mut places) = ([None; ROUNDS], [0; ROUNDS]);
+    for round in 0..ROUNDS {
+        let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room for an object");
+        places[round] = ptr::from_ref(&*object).addr();
+        show(cx, &space, range(place(0), 1), WRITE, object);
+        let its = space.whose(&mut cx.at, &cx.me, place(0));
+        let its = its.expect("it's there").0;
+        assert!(!names.contains(&Some(its)), "one name for two objects");
+        names[round] = Some(its);
+        unmap(cx, &space, range(place(0), 1)).expect("nobody kills it");
+        cx.drain()
+    }
+    has_come_back(places);
+    drop(space);
+    cx.drain();
+    let mut numbers = [None; 2 * ROUNDS];
+    for round in 0..ROUNDS {
+        let space = Active::own(cx).leave();
+        places[round] = ptr::from_ref(&*space).addr();
+        let child = fork(cx, &space);
+        for (n, one) in [&space, &child].into_iter().enumerate() {
+            let its = one.number();
+            assert!(!numbers.contains(&Some(its)), "one number for two spaces");
+            numbers[2 * round + n] = Some(its)
+        }
+        drop((space, child));
+        cx.drain()
+    }
+    has_come_back(places)
 }
 
 /// Parent and child touch the same new page of shared memory. The child comes when its parent has found nothing there and
